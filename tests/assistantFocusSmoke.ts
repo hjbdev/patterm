@@ -144,6 +144,41 @@ assert.deepEqual(
   assert.equal(sendView?.target, 'Check the diff');
   assert.deepEqual(sendView?.meta.map((m) => m.text), ['queued']);
 
+  // get_process_output reads `content`, timer_list accepts bare arrays,
+  // spawn_process shell-quotes argv, and truncated memory searches recover complete notes.
+  const procOut = buildPattermToolView(buildTranscriptTool('mcp__patterm__get_process_output', { input: { process_id: 'process_1' }, state: 'completed' }, JSON.stringify({ content: 'Ready on port 5173', mode: 'grid', content_bytes: 18, truncated: false })));
+  assert.deepEqual(procOut?.sections, [{ kind: 'prose', text: 'Ready on port 5173', mono: true }]);
+
+  const timersView = buildPattermToolView(buildTranscriptTool('mcp__patterm__timer_list', { input: {}, state: 'completed' }, JSON.stringify([{ timer_id: 'timer_1', kind: 'delay', status: 'pending', body: 'Check build' }])));
+  assert.deepEqual(timersView?.meta.map((m) => m.text), ['1 timer']);
+  assert.equal(timersView?.sections[0]?.kind, 'list');
+  if (timersView?.sections[0]?.kind === 'list') {
+    assert.equal(timersView.sections[0].items.length, 1);
+    assert.equal(timersView.sections[0].items[0]?.title, 'Check build');
+  }
+
+  const spawnProc = buildPattermToolView(buildTranscriptTool('mcp__patterm__spawn_process', { input: { argv: ['bash', '-lc', 'echo ready'] }, state: 'completed' }, JSON.stringify({ process_id: 'process_1', kind: 'command' })));
+  assert.equal(spawnProc?.command, "bash -lc 'echo ready'");
+
+  const truncatedSearch = buildPattermToolView(buildTranscriptTool(
+    'mcp_patterm_assistant_memory_search',
+    { input: { query: 'test' }, state: 'completed' },
+    '{"revision":42,"text":"[Targeted memory search. Active facts only.]\\n- memory_abc [high; project_a; 2026-11-28; by assistant] \\"Surviving note\\" [active]\\n- memory_cut [low; workspace; 2026-11-28; by assistant] \\"Truncated mid-line'
+  ));
+  assert.equal(truncatedSearch?.sections[0]?.kind, 'memory-notes');
+  if (truncatedSearch?.sections[0]?.kind === 'memory-notes') {
+    assert.equal(truncatedSearch.sections[0].notes.length, 1);
+    assert.equal(truncatedSearch.sections[0].notes[0]?.text, 'Surviving note');
+    assert.match(truncatedSearch.sections[0].footer ?? '', /truncated/i);
+  }
+
+  const truncatedFigure = buildPattermToolView(buildTranscriptTool(
+    'mcp_patterm_call',
+    { input: { tool: 'html_render', arguments: '{"title":"Card","html":"<p>cut' }, state: 'completed' },
+    JSON.stringify({ ok: true, ref: '[patterm_figure:fig_1]' })
+  ));
+  assert.ok(truncatedFigure?.rawInput, 'truncated gateway figure keeps rawInput for fallback display');
+
   const thirdParty = buildTranscriptTool('mcp__github__search_code', { input: { query: 'test' }, state: { status: 'completed' } }, '{}');
   assert.equal(buildPattermToolView(thirdParty), null, 'third-party MCP tools keep generic rendering');
 }

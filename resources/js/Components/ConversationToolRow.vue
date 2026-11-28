@@ -144,7 +144,8 @@ import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue
 import { Check, Circle, Copy, Loader2 } from 'lucide-vue-next';
 import TranscriptImage from './TranscriptImage.vue';
 import ToolCollapse from './ToolCollapse.vue';
-import { isSavedFigure, subagentSummary, toggleTranscriptRow, transcriptRowOpen, type TranscriptMessage } from '../lib/integratedConversation';
+import { figureToolInput, isSavedFigure, subagentSummary, toggleTranscriptRow, transcriptRowOpen, type TranscriptMessage } from '../lib/integratedConversation';
+import { figurePage } from '../../../app/Services/HtmlFigure';
 import { toolProcessCall } from '../lib/assistantFocus';
 import { buildPattermToolView, type PattermTone } from '../lib/pattermToolDisplay';
 import { filesPatch, formatToolDuration, isUnifiedPatch, outputTail, parseGrepOutput, parseNumberedOutput, shellExitCode, toolDurationMs, withoutExitCode } from '../lib/toolDetail';
@@ -178,6 +179,7 @@ const showRaw = ref(false);
 const fullOutput = ref(false);
 const children = computed(() => props.message.children ?? []);
 const drawn = computed(() => isSavedFigure(tool.value));
+const drawnPage = computed(() => drawn.value && Boolean(figurePage(figureToolInput(tool.value))));
 const pattermView = computed(() => buildPattermToolView(tool.value));
 // A non-zero exit code, when the harness reports one, counts as a failure.
 const exitCode = computed(() => {
@@ -226,12 +228,12 @@ const patch = computed(() => filesPatch(tool.value.patch ?? pattermView.value?.p
 const rawFiles = computed(() => (tool.value.files ?? []).filter((file) => !isUnifiedPatch(file.patch) && (file.name || file.patch)));
 const patchFiles = computed(() => (patch.value.match(/^diff --git /gm) ?? []).length);
 const hasPattermRaw = computed(() => Boolean(pattermView.value && (pattermView.value.rawInput || pattermView.value.rawOutput)));
-const showPattermDetail = computed(() => Boolean(pattermView.value && !drawn.value && !showRaw.value && pattermView.value.sections.length));
-const showPattermRaw = computed(() => Boolean(pattermView.value && !drawn.value && !showPattermDetail.value && hasPattermRaw.value && !patch.value));
+const showPattermDetail = computed(() => Boolean(pattermView.value && !drawnPage.value && !showRaw.value && pattermView.value.sections.length));
+const showPattermRaw = computed(() => Boolean(pattermView.value && !drawnPage.value && !showPattermDetail.value && hasPattermRaw.value && !patch.value));
 // A failed call's error is usually its output; show it once. For structured
 // Patterm views (which replace raw output), always show the error banner.
 const separateError = computed(() => Boolean(tool.value.error && (showPattermDetail.value || tool.value.error.trim() !== tool.value.output?.trim())));
-const showOutput = computed(() => Boolean(!pattermView.value && tool.value.output && !drawn.value));
+const showOutput = computed(() => Boolean(!pattermView.value && tool.value.output && !drawnPage.value));
 const showArguments = computed(() => !pattermView.value && !displayCommand.value && !tool.value.output && !patch.value && !tool.value.files?.length && !tool.value.checklist?.length && !children.value.length && tool.value.input !== undefined);
 const hasBlock = computed(() => Boolean(displayCommand.value || separateError.value || patch.value || rawFiles.value.length || showPattermDetail.value || showPattermRaw.value || showOutput.value || showArguments.value));
 

@@ -102,7 +102,13 @@ export function buildPattermToolView(tool: TranscriptTool): PattermToolView | nu
   const toolName = bareToolName(rawName);
   const args = unwrapped.args;
   const output = parseToolOutput(tool);
-  const rawInput = Object.keys(args).length ? prettyJson(args) : undefined;
+  const rawInput = Object.keys(args).length
+    ? prettyJson(args)
+    : typeof tool.input === 'string' && tool.input.trim()
+      ? tool.input
+      : tool.input && typeof tool.input === 'object' && Object.keys(tool.input as Record<string, unknown>).length
+        ? prettyJson(tool.input)
+        : undefined;
   const rawOutput = output.text || undefined;
 
   const built = formatKnownTool(toolName, args, output);
@@ -252,8 +258,8 @@ function formatKnownTool(name: string, args: Record<string, unknown>, output: Pa
 
   // --- Shared memory ---
   if (name === 'assistant_memory_write') return formatMemoryWrite(args, out);
-  if (name === 'assistant_memory_search') return formatMemorySearch(args, out);
-  if (name === 'assistant_memory_read') return formatMemoryRead(args, out);
+  if (name === 'assistant_memory_search') return formatMemorySearch(args, out, output.text);
+  if (name === 'assistant_memory_read') return formatMemoryRead(args, out, output.text);
   if (name === 'memory_review_activity') return formatMemoryReviewActivity(args, out);
   if (name === 'memory_review_checkpoint') {
     const rev = num(out.checkpointed_conversations ?? out.conversations);
@@ -362,7 +368,7 @@ function formatKnownTool(name: string, args: Record<string, unknown>, output: Pa
   if (name === 'diff_file') return formatDiffFile(args, out, output.text);
 
   // --- Timers ---
-  if (name.startsWith('timer_')) return formatTimer(name, args, out);
+  if (name.startsWith('timer_')) return formatTimer(name, args, out, output.json);
 
   // --- Routines ---
   if (name.startsWith('routine_')) return formatRoutine(name, args, out);
@@ -549,33 +555,41 @@ function formatMemoryWrite(args: Record<string, unknown>, out: Record<string, un
   };
 }
 
-function formatMemorySearch(args: Record<string, unknown>, out: Record<string, unknown>): PartialView {
+function formatMemorySearch(args: Record<string, unknown>, out: Record<string, unknown>, rawText: string): PartialView {
   const query = str(args.query);
   const ids = strArray(args.ids);
   const history = args.history === true;
   const hasProjectFilter = 'project_id' in args && args.project_id !== undefined;
   const projectFilter = args.project_id === null ? null : str(args.project_id);
-  const text = str(out.text) ?? '';
+  const truncatedText = !str(out.text) && !Object.keys(out).length ? extractTruncatedJsonString(rawText, 'text') : null;
+  const text = str(out.text) ?? truncatedText ?? '';
+  const truncated = truncatedText !== null;
   const parsed = parseMemoryText(text);
   const omitted = num(out.omitted) ?? parsed.omitted;
 
   const target = query ?? (ids.length === 1 ? shortId(ids[0]) : ids.length > 1 ? `${ids.length} IDs` : undefined);
   const meta: PattermMetaItem[] = [];
-  if (text) meta.push({ text: `${parsed.notes.length} ${plural(parsed.notes.length, 'match', 'matches')}` });
+  if (text) meta.push({ text: `${parsed.notes.length}${truncated ? '+' : ''} ${plural(parsed.notes.length, 'match', 'matches')}` });
   if (history) meta.push({ text: 'with history' });
 
   const scopeParts: PattermMetaPart[] = [];
   if (hasProjectFilter) scopeParts.push({ projectId: projectFilter ?? null });
   if (history) scopeParts.push({ value: 'including history' });
 
+  const footerParts: string[] = [];
+  if (omitted > 0) footerParts.push(`${omitted} older or larger ${plural(omitted, 'note')} not loaded.`);
+  if (truncated) footerParts.push('Output was truncated.');
+
   const sections: PattermSection[] = [];
   if (scopeParts.length) sections.push({ kind: 'meta-strip', parts: scopeParts });
-  if (text || Object.keys(out).length) {
+  if (truncated && !parsed.notes.length) {
+    sections.push({ kind: 'notice', text: 'Output was truncated before any complete notes.', tone: 'muted' });
+  } else if (text || Object.keys(out).length) {
     sections.push({
       kind: 'memory-notes',
       notes: parsed.notes,
       empty: 'No matching memory notes.',
-      footer: omitted > 0 ? `${omitted} older or larger ${plural(omitted, 'note')} not loaded.` : undefined
+      footer: footerParts.length ? footerParts.join(' ') : undefined
     });
   }
 
@@ -588,13 +602,15 @@ function formatMemorySearch(args: Record<string, unknown>, out: Record<string, u
   };
 }
 
-function formatMemoryRead(args: Record<string, unknown>, out: Record<string, unknown>): PartialView {
+function formatMemoryRead(args: Record<string, unknown>, out: Record<string, unknown>, rawText: string): PartialView {
   const since = num(args.since_revision);
   const enabled = typeof out.enabled === 'boolean' ? out.enabled : undefined;
   const revision = num(out.revision);
   const requiresRefresh = out.requiresRefresh === true;
   const pressure = objectOf(out.pressure);
-  const text = str(out.text) ?? '';
+  const truncatedText = !str(out.text) && !Object.keys(out).length ? extractTruncatedJsonString(rawText, 'text') : null;
+  const text = str(out.text) ?? truncatedText ?? '';
+  const truncated = truncatedText !== null;
   const parsed = parseMemoryText(text);
 
   const target = enabled === false
@@ -610,20 +626,26 @@ function formatMemoryRead(args: Record<string, unknown>, out: Record<string, unk
     meta.push({ text: 'refresh needed', tone: 'warning' });
   } else if (text) {
     const count = parsed.notes.length;
-    meta.push({ text: `${count} ${parsed.isDelta || since !== undefined ? plural(count, 'change') : plural(count, 'note')}` });
+    meta.push({ text: `${count}${truncated ? '+' : ''} ${parsed.isDelta || since !== undefined ? plural(count, 'change') : plural(count, 'note')}` });
   }
+
+  const footerParts: string[] = [];
+  if (parsed.omitted > 0) footerParts.push(`${parsed.omitted} older or larger ${plural(parsed.omitted, 'note')} not loaded.`);
+  if (truncated) footerParts.push('Output was truncated.');
 
   const sections: PattermSection[] = [];
   if (enabled === false) {
     sections.push({ kind: 'notice', text: 'Saved memory is disabled.', tone: 'muted' });
   } else if (requiresRefresh) {
     sections.push({ kind: 'notice', text: parsed.notice ?? 'Changes did not fit; full snapshot refresh required.', tone: 'warning' });
+  } else if (truncated && !parsed.notes.length) {
+    sections.push({ kind: 'notice', text: 'Output was truncated before any complete notes.', tone: 'muted' });
   } else if (text) {
     sections.push({
       kind: 'memory-notes',
       notes: parsed.notes,
       empty: parsed.isDelta || since !== undefined ? 'No memory changes.' : 'No saved memory notes.',
-      footer: parsed.omitted > 0 ? `${parsed.omitted} older or larger ${plural(parsed.omitted, 'note')} not loaded.` : undefined
+      footer: footerParts.length ? footerParts.join(' ') : undefined
     });
   }
   const overTokens = num(pressure.overTargetApproxTokens) ?? parsed.pressureTokens;
@@ -825,7 +847,7 @@ function formatSpawnAgent(args: Record<string, unknown>, out: Record<string, unk
 
 function formatSpawnProcess(args: Record<string, unknown>, out: Record<string, unknown>): PartialView {
   const argv = strArray(args.argv);
-  const command = argv.join(' ');
+  const command = argv.map(shellQuoteArg).join(' ');
   const name = str(args.name, out.name);
   const kind = str(args.kind, out.kind);
   const cwd = str(args.working_dir);
@@ -955,14 +977,18 @@ function formatConversationOutput(args: Record<string, unknown>, out: Record<str
 }
 
 function formatProcessOutput(args: Record<string, unknown>, out: Record<string, unknown>, rawText: string): PartialView {
-  const text = str(out.output, out.text) ?? (Object.keys(out).length ? '' : rawText);
+  const text = str(out.content, out.output, out.text) ?? (Object.keys(out).length ? '' : rawText);
   const mode = str(out.mode, args.mode);
   const lines = text ? text.split('\n').length : 0;
+  const sections: PattermSection[] = text
+    ? [{ kind: 'prose', text, mono: true }]
+    : [{ kind: 'notice', text: 'No output captured.' }];
+  if (out.truncated === true) sections.push({ kind: 'notice', text: 'Output truncated.', tone: 'muted' });
   return {
     title: 'Process output',
     target: mode,
     meta: lines ? [{ text: `${lines} ${plural(lines, 'line')}` }] : [],
-    sections: text ? [{ kind: 'prose', text, mono: true }] : [{ kind: 'notice', text: 'No output captured.' }],
+    sections,
     copyText: text || undefined
   };
 }
@@ -1385,16 +1411,17 @@ function formatDiffFile(args: Record<string, unknown>, out: Record<string, unkno
 // Timers & routines
 // ============================================================================
 
-function formatTimer(name: string, args: Record<string, unknown>, out: Record<string, unknown>): PartialView {
+function formatTimer(name: string, args: Record<string, unknown>, out: Record<string, unknown>, rawJson: Record<string, unknown> | unknown[] | null): PartialView {
   if (name === 'timer_list') {
-    const timers = arr(out.timers).map(record);
+    const hasList = Array.isArray(rawJson) || Array.isArray(out.timers);
+    const timers = (Array.isArray(rawJson) ? rawJson : arr(out.timers)).map(record);
     return {
       title: 'List timers',
-      meta: out.timers ? [{ text: `${timers.length} ${plural(timers.length, 'timer')}` }] : [],
+      meta: hasList ? [{ text: `${timers.length} ${plural(timers.length, 'timer')}` }] : [],
       sections: [{
         kind: 'list',
         items: timers.map((t) => ({
-          title: str(t.label, t.body, t.id) ?? 'Timer',
+          title: str(t.label, t.body, t.timer_id, t.id) ?? 'Timer',
           subtitle: str(t.kind, t.condition),
           meta: str(t.status)
         })),
@@ -1977,6 +2004,39 @@ function objectOf(value: unknown): Record<string, unknown> {
 function tryParseJson(text: string): unknown {
   if (!text || (text[0] !== '{' && text[0] !== '[' && text[0] !== '"')) return null;
   try { return JSON.parse(text); } catch { return null; }
+}
+
+// Recovers complete text from a truncated JSON object string field (such as a
+// native Antigravity transcript that cut a large memory search/read reply).
+function extractTruncatedJsonString(raw: string, key: string): string | null {
+  const match = new RegExp(`"${key}"\\s*:\\s*"`).exec(raw);
+  if (!match) return null;
+  let out = '';
+  for (let i = match.index + match[0].length; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === '"') return out;
+    if (ch === '\\') {
+      if (i + 1 >= raw.length) break;
+      const next = raw[++i]!;
+      if (next === 'n') out += '\n';
+      else if (next === 'r') out += '\r';
+      else if (next === 't') out += '\t';
+      else if (next === '"' || next === '\\' || next === '/') out += next;
+      else if (next === 'u' && i + 4 < raw.length) {
+        const hex = raw.slice(i + 1, i + 5);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) { out += String.fromCharCode(parseInt(hex, 16)); i += 4; }
+      }
+      continue;
+    }
+    out += ch;
+  }
+  return out || null;
+}
+
+const SAFE_SHELL_ARG = /^[A-Za-z0-9_./:@%+=,-]+$/;
+function shellQuoteArg(arg: string): string {
+  if (!arg) return "''";
+  return SAFE_SHELL_ARG.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
 function prettyJson(value: unknown): string {
