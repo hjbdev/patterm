@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { findProcess } from '../resources/js/lib/agentMentions';
 import { bareToolName, isBackgroundMessage, toolProcessCall } from '../resources/js/lib/assistantFocus';
 import { buildTranscriptTool, type TranscriptMessage } from '../resources/js/lib/integratedConversation';
+import { buildPattermToolView, parseMemoryText } from '../resources/js/lib/pattermToolDisplay';
 import type { ProcessRecord, ProjectWorkbench, SessionRecord } from '../resources/js/types';
 
 function session(id: string, processId: string, title: string, exitedAt: string | null = null): SessionRecord {
@@ -65,6 +66,87 @@ assert.deepEqual(toolProcessCall(buildTranscriptTool('mcp__patterm__get_process_
 assert.equal(toolProcessCall(toolOf(call('get_process_output', { process_id: 'process_1' }, '', 'failed'))), null);
 assert.equal(toolProcessCall(toolOf(call('list_processes', { project_id: 'project_a' }))), null);
 assert.equal(toolProcessCall(toolOf(call('send_message', { target_process_id: 'assistant' }))), null);
+// Antigravity direct and gateway calls resolve the same process links.
+assert.deepEqual(
+  toolProcessCall(buildTranscriptTool('mcp_patterm_send_message', { input: { target_process_id: 'process_5', message: 'hi', toolSummary: 'Ping' }, state: { status: 'completed' } }, 'ok')),
+  { tool: 'send_message', processId: 'process_5' }
+);
+assert.deepEqual(
+  toolProcessCall(buildTranscriptTool('mcp_patterm_call', { input: { tool: 'get_conversation_output', arguments: { process_id: 'process_6' }, toolSummary: 'Read' }, state: { status: 'completed' } }, '{}')),
+  { tool: 'get_conversation_output', processId: 'process_6' }
+);
+
+// First-party Patterm MCP tools format cleanly across memory, messaging, and context.
+{
+  const writeTool = buildTranscriptTool(
+    'mcp_patterm_call',
+    {
+      input: {
+        tool: 'assistant_memory_write',
+        arguments: {
+          mode: 'supersede',
+          lines: [{ text: 'Prefer concise tool displays', importance: 'high', project_id: 'project_a' }],
+          replaces: ['memory_old_1'],
+          evidence: 'conv_123'
+        },
+        toolSummary: 'Save preference'
+      },
+      state: { status: 'completed' }
+    },
+    'Created At: 2026-11-28T13:00:00+01:00\nCompleted At: 2026-11-28T13:00:01+01:00\n{"revision":42,"ids":["memory_new_1"],"retired":["memory_old_1"],"pressure":null}'
+  );
+  const writeView = buildPattermToolView(writeTool);
+  assert.equal(writeView?.title, 'Supersede memory');
+  assert.equal(writeView?.target, 'Prefer concise tool displays');
+  assert.deepEqual(writeView?.meta.map((m) => m.text), ['high', 'replaces 1']);
+  assert.equal(writeView?.sections[0]?.kind, 'memory-notes');
+  if (writeView?.sections[0]?.kind === 'memory-notes') {
+    assert.equal(writeView.sections[0].notes[0]?.text, 'Prefer concise tool displays');
+    assert.equal(writeView.sections[0].notes[0]?.projectId, 'project_a');
+    assert.equal(writeView.sections[0].notes[0]?.importance, 'high');
+    assert.match(writeView.sections[0].footer ?? '', /Replaces memory_old_1.*Evidence: conv_123/);
+  }
+  assert.equal(writeView?.copyText, 'Prefer concise tool displays');
+
+  const searchOutput = JSON.stringify({
+    revision: 42,
+    text: '[Targeted memory search. Active facts only.]\n- memory_abc [high; project_a; 2026-11-28; by assistant] "Line one\\nwith \\"quotes\\"" [active]\n- memory_def [low; workspace; 2026-11-27; by agent Reviewer] "Workspace fact" [replaced]\n[3 older or larger notes not loaded; use assistant_memory_search.]',
+    omitted: 3
+  });
+  const searchTool = buildTranscriptTool('mcp__patterm__assistant_memory_search', { input: { query: 'tool displays', history: true }, state: { status: 'completed' } }, searchOutput);
+  const searchView = buildPattermToolView(searchTool);
+  assert.equal(searchView?.title, 'Memory search');
+  assert.equal(searchView?.target, 'tool displays');
+  assert.deepEqual(searchView?.meta.map((m) => m.text), ['2 matches', 'with history']);
+  const parsed = parseMemoryText(JSON.parse(searchOutput).text);
+  assert.equal(parsed.notes.length, 2);
+  assert.equal(parsed.notes[0]?.text, 'Line one\nwith "quotes"');
+  assert.equal(parsed.notes[1]?.projectId, null);
+  assert.equal(parsed.notes[1]?.status, 'replaced');
+  assert.equal(parsed.omitted, 3);
+
+  const readDelta = JSON.stringify({
+    enabled: true,
+    revision: 44,
+    requiresRefresh: false,
+    pressure: { overTargetApproxTokens: 120, candidates: [] },
+    text: '[Memory changes 42 → 44. Retire every replaced/forgotten ID below.]\n- memory_new [medium; workspace; 2026-11-28; by assistant] "Fresh note"\n- memory_old: replaced by memory_new'
+  });
+  const readTool = buildTranscriptTool('mcpToolCall', { input: { server: 'patterm', tool: 'assistant_memory_read', arguments: { since_revision: 42 } }, state: 'completed' }, readDelta);
+  const readView = buildPattermToolView(readTool);
+  assert.equal(readView?.title, 'Memory read');
+  assert.equal(readView?.target, 'Changes 42 → 44');
+  assert.deepEqual(readView?.meta.map((m) => m.text), ['2 changes']);
+  assert.equal(readView?.sections.some((section) => section.kind === 'notice' && section.tone === 'warning'), true);
+
+  const sendView = buildPattermToolView(buildTranscriptTool('mcp__patterm__send_message', { input: { target_process_id: 'process_2', message: 'Check the diff\nThanks' }, state: { status: 'completed' } }, JSON.stringify({ ok: true, delivery: 'queued', detail: 'Held until turn ends' })));
+  assert.equal(sendView?.title, 'Send message');
+  assert.equal(sendView?.target, 'Check the diff');
+  assert.deepEqual(sendView?.meta.map((m) => m.text), ['queued']);
+
+  const thirdParty = buildTranscriptTool('mcp__github__search_code', { input: { query: 'test' }, state: { status: 'completed' } }, '{}');
+  assert.equal(buildPattermToolView(thirdParty), null, 'third-party MCP tools keep generic rendering');
+}
 
 // Process IDs resolve in any project, the preferred one first.
 assert.equal(findProcess(projects, 'process_2')?.projectId, 'project_b');

@@ -100,14 +100,16 @@ test('every harness spelling of html_render is a figure; the reply maps its imag
   const opencode = { ...claude, name: 'patterm_ab12_html_render', target: 'patterm_ab12: html_render' };
   const agyDirect = { ...claude, name: 'mcp_patterm_html_render', target: 'patterm: html_render', input: { ...claude.input, toolSummary: 'Render pipeline figure' } };
   const agyLazy = { ...claude, name: 'call_mcp_tool', target: 'patterm: html_render', input: { ServerName: 'patterm', ToolName: 'html_render', Arguments: claude.input, toolSummary: 'Render via lazy MCP' } };
+  const agyGateway = { ...claude, name: 'mcp_patterm_call', target: 'patterm: html_render', input: { tool: 'html_render', arguments: claude.input, toolSummary: 'Render via gateway' } };
   const other = { ...claude, name: 'mcp__other__html_render', target: 'other: html_render' };
-  assert.ok(ui.isFigureTool(claude) && ui.isFigureTool(codex) && ui.isFigureTool(opencode) && ui.isFigureTool(agyDirect) && ui.isFigureTool(agyLazy));
+  assert.ok(ui.isFigureTool(claude) && ui.isFigureTool(codex) && ui.isFigureTool(opencode) && ui.isFigureTool(agyDirect) && ui.isFigureTool(agyLazy) && ui.isFigureTool(agyGateway));
   assert.ok(!ui.isFigureTool(other) && !ui.isFigureTool({ ...claude, family: 'generic' }));
   assert.ok(!ui.isFigureTool({ ...claude, target: 'patterm: ui_save' }), 'retired ui_save calls are ordinary tool rows');
   assert.deepEqual(ui.figureToolInput(codex), claude.input);
   assert.deepEqual(ui.figurePage(ui.figureToolInput(codex)), claude.input);
   assert.deepEqual(ui.figurePage(ui.figureToolInput(agyDirect)), claude.input, 'Antigravity toolSummary metadata does not break strict figure parsing');
   assert.deepEqual(ui.figurePage(ui.figureToolInput(agyLazy)), claude.input, 'Antigravity call_mcp_tool Arguments unwrap cleanly');
+  assert.deepEqual(ui.figurePage(ui.figureToolInput(agyGateway)), claude.input, 'Antigravity gateway call arguments unwrap cleanly');
   assert.equal(ui.figurePage({ title: 'x' }), null, 'a call without a page shows nothing');
   assert.deepEqual(ui.figureImages({ ...claude, output: JSON.stringify({ ok: true, images: { 'shot.png': 'a'.repeat(64), bad: 'x' } }) }), { 'shot.png': 'a'.repeat(64) });
   const row = (id, tool) => ({ id, role: 'assistant', kind: 'tool', text: '', tool });

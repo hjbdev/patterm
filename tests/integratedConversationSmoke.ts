@@ -499,6 +499,10 @@ assert.equal(normaliseUsage({ lastModelActivityAt: 'yesterday' }), null);
   const lazyMcp = buildTranscriptTool('call_mcp_tool', { input: { ServerName: 'patterm', ToolName: 'todo_list' }, state: { status: 'completed' } }, '');
   assert.equal(lazyMcp.family, 'mcp');
   assert.equal(lazyMcp.target, 'patterm: todo_list');
+  const gatewayMcp = buildTranscriptTool('call_mcp_tool', { input: { ServerName: 'patterm', ToolName: 'call', Arguments: { tool: 'assistant_memory_write', arguments: { mode: 'note', lines: [] } } }, state: { status: 'completed' } }, '');
+  assert.equal(gatewayMcp.target, 'patterm: assistant_memory_write');
+  const helpMcp = buildTranscriptTool('mcp__patterm__help', { input: { tool: 'todo_list' }, state: { status: 'completed' } }, '');
+  assert.equal(helpMcp.target, 'patterm: help');
 }
 
 console.log('integrated conversation smoke passed');
