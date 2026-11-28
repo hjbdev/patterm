@@ -146,8 +146,9 @@ assert.deepEqual(
 
   // get_process_output reads `content`, timer_list accepts bare arrays,
   // spawn_process shell-quotes argv, and truncated memory searches recover complete notes.
-  const procOut = buildPattermToolView(buildTranscriptTool('mcp__patterm__get_process_output', { input: { process_id: 'process_1' }, state: 'completed' }, JSON.stringify({ content: 'Ready on port 5173', mode: 'grid', content_bytes: 18, truncated: false })));
-  assert.deepEqual(procOut?.sections, [{ kind: 'prose', text: 'Ready on port 5173', mono: true }]);
+  const procOut = buildPattermToolView(buildTranscriptTool('mcp__patterm__get_process_output', { input: { process_id: 'process_1' }, state: 'completed' }, JSON.stringify({ content: '  warnings:\n    - port busy\n', mode: 'grid', content_bytes: 28, truncated: false })));
+  assert.deepEqual(procOut?.sections, [{ kind: 'prose', text: '  warnings:\n    - port busy', mono: true }]);
+  assert.equal(procOut?.copyText, '  warnings:\n    - port busy\n');
 
   const timersView = buildPattermToolView(buildTranscriptTool('mcp__patterm__timer_list', { input: {}, state: 'completed' }, JSON.stringify([{ timer_id: 'timer_1', kind: 'delay', status: 'pending', body: 'Check build' }])));
   assert.deepEqual(timersView?.meta.map((m) => m.text), ['1 timer']);
@@ -159,6 +160,8 @@ assert.deepEqual(
 
   const spawnProc = buildPattermToolView(buildTranscriptTool('mcp__patterm__spawn_process', { input: { argv: ['bash', '-lc', 'echo ready'] }, state: 'completed' }, JSON.stringify({ process_id: 'process_1', kind: 'command' })));
   assert.equal(spawnProc?.command, "bash -lc 'echo ready'");
+  const spawnShell = buildPattermToolView(buildTranscriptTool('mcp__patterm__spawn_process', { input: { argv: ['echo ready | cat'], shell: true }, state: 'completed' }, JSON.stringify({ process_id: 'process_1', kind: 'command' })));
+  assert.equal(spawnShell?.command, 'echo ready | cat');
 
   const truncatedSearch = buildPattermToolView(buildTranscriptTool(
     'mcp_patterm_assistant_memory_search',

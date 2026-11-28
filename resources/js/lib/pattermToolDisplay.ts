@@ -847,7 +847,7 @@ function formatSpawnAgent(args: Record<string, unknown>, out: Record<string, unk
 
 function formatSpawnProcess(args: Record<string, unknown>, out: Record<string, unknown>): PartialView {
   const argv = strArray(args.argv);
-  const command = argv.map(shellQuoteArg).join(' ');
+  const command = args.shell === true ? argv.join(' ') : argv.map(shellQuoteArg).join(' ');
   const name = str(args.name, out.name);
   const kind = str(args.kind, out.kind);
   const cwd = str(args.working_dir);
@@ -977,11 +977,12 @@ function formatConversationOutput(args: Record<string, unknown>, out: Record<str
 }
 
 function formatProcessOutput(args: Record<string, unknown>, out: Record<string, unknown>, rawText: string): PartialView {
-  const text = str(out.content, out.output, out.text) ?? (Object.keys(out).length ? '' : rawText);
+  const raw = [out.content, out.output, out.text].find((value): value is string => typeof value === 'string' && value.trim().length > 0);
+  const text = raw ?? (Object.keys(out).length ? '' : rawText);
   const mode = str(out.mode, args.mode);
-  const lines = text ? text.split('\n').length : 0;
+  const lines = text ? text.replace(/\n$/, '').split('\n').length : 0;
   const sections: PattermSection[] = text
-    ? [{ kind: 'prose', text, mono: true }]
+    ? [{ kind: 'prose', text: text.replace(/\n$/, ''), mono: true }]
     : [{ kind: 'notice', text: 'No output captured.' }];
   if (out.truncated === true) sections.push({ kind: 'notice', text: 'Output truncated.', tone: 'muted' });
   return {
