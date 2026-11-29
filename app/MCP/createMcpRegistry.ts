@@ -1846,36 +1846,38 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
   );
 
   const EXECUTE_BASE_DESCRIPTION = 'Run plain JavaScript in Patterm\'s confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures.';
-  registry.register(
-    {
-      name: 'execute',
-      namespace: 'meta',
-      changes: [],
-      description: EXECUTE_BASE_DESCRIPTION,
-      describe: (context) => {
+  if (services.codeMode) {
+    registry.register(
+      {
+        name: 'execute',
+        namespace: 'meta',
+        changes: [],
+        description: EXECUTE_BASE_DESCRIPTION,
+        describe: (context) => {
+          const codeMode = services.codeMode?.();
+          if (!codeMode) return EXECUTE_BASE_DESCRIPTION;
+          const namespaces = codeMode.namespaceListFor(context);
+          return `${EXECUTE_BASE_DESCRIPTION} Available namespaces: ${namespaces.join(', ')}.`;
+        },
+        unavailable: (context) => {
+          if (!services.codeMode?.()) return 'Code mode is unavailable.';
+          // OpenCode runs its own native code mode and fetches its shared catalog
+          // without an agent identity.
+          if (!context.identity) return 'Code mode requires a Patterm agent identity.';
+          const harness = callerHarness(context);
+          if (harness && !harnessUsesCodeMode(harness)) return 'This harness uses its built-in code mode.';
+          return null;
+        },
+        inputSchema: { type: 'object', required: ['code'] }
+      },
+      (args, context) => {
         const codeMode = services.codeMode?.();
-        if (!codeMode) return EXECUTE_BASE_DESCRIPTION;
-        const namespaces = codeMode.namespaceListFor(context);
-        return `${EXECUTE_BASE_DESCRIPTION} Available namespaces: ${namespaces.join(', ')}.`;
-      },
-      unavailable: (context) => {
-        if (!services.codeMode?.()) return 'Code mode is unavailable.';
-        // OpenCode runs its own native code mode and fetches its shared catalog
-        // without an agent identity.
-        if (!context.identity) return 'Code mode requires a Patterm agent identity.';
-        const harness = callerHarness(context);
-        if (harness && !harnessUsesCodeMode(harness)) return 'This harness uses its built-in code mode.';
-        return null;
-      },
-      inputSchema: { type: 'object', required: ['code'] }
-    },
-    (args, context) => {
-      const codeMode = services.codeMode?.();
-      if (!codeMode) throw new Error('Code mode is unavailable.');
-      const input = executeInput.parse(args);
-      return codeMode.execute(input, context, context.signal);
-    }
-  );
+        if (!codeMode) throw new Error('Code mode is unavailable.');
+        const input = executeInput.parse(args);
+        return codeMode.execute(input, context, context.signal);
+      }
+    );
+  }
 
   const searchConversationHistory = (args: unknown, context: McpCallContext) => {
     const current = caller(context);
@@ -2710,7 +2712,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     timer_resume: timerIdInput,
     whoami: z.object({ include_tools: z.boolean().optional() }),
     'help': helpInput,
-    'execute': executeInput,
+    ...(services.codeMode ? { 'execute': executeInput } : {}),
     search_conversation_history: conversationHistoryToolInput,
     'search': searchArtifactsInput,
     'history_list': historyListInput,
