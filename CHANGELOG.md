@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Native ACP `elicitation/create` support for Antigravity, exposing
+  `ask_question` and MCP forms in the shared composer dock and pairing
+  `<key>_other` fields so custom answers submit without duplicate fields.
+- Unified rendering for Antigravity `update_steps` step checklists (including
+  `skipped` and `failed` states) and standalone `handoff` plan rows
+  (`enter_plan_mode`, `exit_plan_mode`, `EnterPlanMode`, `ExitPlanMode`) with
+  scrollable Markdown plans outside collapsed tool groups.
+- Structured workflow inspection in the background task drawer for both Claude
+  dynamic `Workflow` runs (`phases`, `workflow_progress`, logs, outputs, and
+  persisted `workflows/<runId>.json` agent transcripts) and Antigravity
+  `run_workflow` runs (`tasks/task-<step>.log`, `steps/<step>/output.txt`, and
+  child conversations), plus text output recovery for Antigravity `tool:` tasks
+  and `row.model` preservation in Antigravity history imports.
+- Antigravity `/swarm` message board tracking and inspector showing live member
+  status (`working`, `waiting`, `stopped`, `killed`), chronological board
+  messages, idle-hibernation-safe completion status, and breadcrumb drill-down
+  into individual worker and workflow-agent transcripts.
 - Central MCP code mode powered by Psychoscript for harnesses without native
   code mode (Antigravity, Codex, and Claude). Core Patterm orchestration tools
   stay declared directly alongside `help` and `execute`, while peripheral

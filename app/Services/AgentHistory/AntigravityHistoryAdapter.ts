@@ -62,7 +62,7 @@ export class AntigravityHistoryAdapter implements ProviderHistoryAdapter {
           })) : {};
           add(row, `tool:${index}`, { role: 'assistant', kind: 'tool_call', toolName, toolInputSummary: JSON.stringify(args), toolStatus: String(row.status ?? ''), metadata: { source: 'agy-jsonl', type: row.type, callId } });
         }
-        if (nonNegative(row.input_tokens) + nonNegative(row.output_tokens) + nonNegative(row.cache_read_tokens)) usage.push({ model: null, occurredAt: time, inputTokens: nonNegative(row.input_tokens), cacheReadTokens: nonNegative(row.cache_read_tokens), cacheWriteTokens: 0, cacheWrite1hTokens: 0, outputTokens: nonNegative(row.output_tokens), reasoningTokens: 0, costUsd: null, subagent: false });
+        if (nonNegative(row.input_tokens) + nonNegative(row.output_tokens) + nonNegative(row.cache_read_tokens)) usage.push({ model: stringValue(row.model), occurredAt: time, inputTokens: nonNegative(row.input_tokens), cacheReadTokens: nonNegative(row.cache_read_tokens), cacheWriteTokens: 0, cacheWrite1hTokens: 0, outputTokens: nonNegative(row.output_tokens), reasoningTokens: 0, costUsd: null, subagent: false });
       } else if (row.type === 'GENERIC' && row.source === 'MODEL' && pendingTools.length) {
         const tool = pendingTools.shift()!;
         const cleaned = content.replace(/^(?:(?:Created At|Completed At): [^\n]*\n)+/, '').trimStart();

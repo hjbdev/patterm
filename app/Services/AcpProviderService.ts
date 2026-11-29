@@ -15,13 +15,21 @@ import {
 } from '../Agents/AgentProtocol';
 import { resolveSessionRuntimeState } from '../Agents/SessionRuntimeState';
 import { SupervisedHostClient } from '../Runtime/SupervisedHostClient';
-import type { IntegratedControls } from './IntegratedAgentService';
+import type { IntegratedControls, IntegratedFormAction } from './IntegratedAgentService';
 import type { ResolvedIntegratedPrompt } from './IntegratedInput';
-import type { IntegratedConversationListener } from './IntegratedConversation';
+import { textTaskOutput, type IntegratedConversationListener, type IntegratedWorkflowOutput } from './IntegratedConversation';
 import { TurnBusyError, UncertainDeliveryError } from './IntegratedDelivery';
 import { detachedHostLauncher, integratedHostReady, IntegratedHostTransportError, stopHostProcess, type IntegratedHostLauncher } from './IntegratedHostLauncher';
 import { claudeMcpServers } from '../Harness/McpDelivery';
-import { antigravityParentSubagentIds, readAntigravityTaskOutput, type AntigravityTaskOutput } from './AntigravityTaskOutput';
+import {
+  antigravityParentSubagentIds,
+  antigravityWorkflowLogPath,
+  antigravityWorkflowOutputPath,
+  readAntigravitySwarmBoardOutput,
+  readAntigravityTaskOutput,
+  readAntigravityWorkflowOutput,
+  type AntigravityTaskOutput
+} from './AntigravityTaskOutput';
 import type { TranscriptImageStore } from './TranscriptImageStore';
 
 type Row = Record<string, any>;
@@ -31,7 +39,7 @@ export const ACP_CAPABILITIES: AgentCapabilities = defaultAgentCapabilities({
   hibernation: { supported: true },
   archiveFallback: 'never',
   input: { steering: true, nativeQueue: false, configureWhileBusy: false, routineDigest: false },
-  interactions: { permissions: true, questions: false, forms: false, parentReadAutoApprove: true, choiceFormsAsQuestions: false },
+  interactions: { permissions: true, questions: false, forms: true, parentReadAutoApprove: true, choiceFormsAsQuestions: true },
   features: {
     goals: false,
     compact: true,
@@ -186,9 +194,49 @@ export class AcpProviderService implements AgentAdapter {
   // background work: ACP has no per-task cancel.
   async stopTask(processId: string, taskId: string): Promise<void> { await this.host.call(this.runtime(processId).socketPath, 'stopTask', { taskId }); }
   async taskOutput(processId: string, taskId: string, since?: string | null, cursor?: string | null): Promise<AntigravityTaskOutput> {
-    // A background command's output arrives on its tool row when it ends.
-    if (taskId.startsWith('tool:')) return { format: 'missing', version: null };
     const runtime = this.runtime(processId);
+    if (taskId.startsWith('tool:')) {
+      try {
+        const reply = await this.host.call<Row>(runtime.socketPath, 'toolOutput', { taskId });
+        if (typeof reply?.text === 'string' && reply.text.length > 0) return textTaskOutput(reply.text, false, since);
+      } catch {
+        // Older hosts without toolOutput fall through to missing.
+      }
+      return { format: 'missing', version: null };
+    }
+    const wfMatch = /^wf:(\d{1,12})$/.exec(taskId);
+    if (wfMatch) {
+      const step = wfMatch[1]!;
+      let owned = false;
+      let meta: { title?: string; status?: IntegratedWorkflowOutput['status'] } | null = null;
+      try {
+        const reply = await this.host.call<Row>(runtime.socketPath, 'hasTask', { taskId });
+        owned = reply?.owned === true;
+      } catch { /* older host */ }
+      try {
+        const reply = await this.host.call<Row>(runtime.socketPath, 'taskMeta', { taskId });
+        if (reply?.meta && typeof reply.meta === 'object') meta = reply.meta as { title?: string; status?: IntegratedWorkflowOutput['status'] };
+      } catch { /* older host */ }
+      if (!runtime.resumeId) return { format: 'missing', version: null };
+      const logPath = antigravityWorkflowLogPath(runtime.resumeId, step, this.env);
+      const outPath = antigravityWorkflowOutputPath(runtime.resumeId, step, this.env);
+      const onDisk = Boolean((logPath && fs.existsSync(logPath)) || (outPath && fs.existsSync(outPath)));
+      if (!owned && !onDisk) throw new Error('That workflow does not belong to this session');
+      return readAntigravityWorkflowOutput(runtime.resumeId, step, this.env, since, meta);
+    }
+    const swarmMatch = /^swarm:([A-Za-z0-9_-]{1,128})$/.exec(taskId);
+    if (swarmMatch) {
+      const swarmSessionId = swarmMatch[1]!;
+      let owned = swarmSessionId === runtime.resumeId;
+      if (!owned) {
+        try {
+          const reply = await this.host.call<Row>(runtime.socketPath, 'hasTask', { taskId });
+          owned = reply?.owned === true;
+        } catch { /* older host */ }
+      }
+      if (!owned) throw new Error('That swarm does not belong to this session');
+      return readAntigravitySwarmBoardOutput(swarmSessionId, this.env, since);
+    }
     let owned = false;
     try {
       const reply = await this.host.call<Row>(runtime.socketPath, 'hasTask', { taskId });
@@ -203,6 +251,7 @@ export class AcpProviderService implements AgentAdapter {
   }
   async replyPermission(processId: string, requestId: string, reply: 'once' | 'always' | 'reject'): Promise<void> { await this.host.call(this.runtime(processId).socketPath, 'permission', { requestId, reply }); }
   async replyQuestion(): Promise<void> { throw new Error('Antigravity questions are answered in the conversation'); }
+  async replyForm(processId: string, formId: string, answer: Record<string, unknown>, action: IntegratedFormAction = 'accept'): Promise<void> { await this.host.call(this.runtime(processId).socketPath, 'form', { formId, answer, action }); }
   async reconcile(processId: string, messageId: string) {
     const result = await this.host.call<Row>(this.runtime(processId).socketPath, 'delivery', { clientMessageId: messageId });
     return result.state === 'accepted' ? 'accepted' as const : 'unknown' as const;

@@ -1,6 +1,14 @@
 import fs from 'node:fs';
-import type { IntegratedConversationMessage, IntegratedTask } from '../Services/IntegratedConversation';
-import { antigravityTranscriptPath, extractAntigravitySubagentId } from '../Services/AntigravityTaskOutput';
+import type { IntegratedConversationMessage, IntegratedTask, IntegratedWorkflowOutput } from '../Services/IntegratedConversation';
+import {
+  antigravityTranscriptPath,
+  antigravityWorkflowAgentIds,
+  antigravityWorkflowLogPath,
+  antigravityWorkflowOutputPath,
+  extractAntigravitySubagentId,
+  parseAntigravityWorkflowLog,
+  readAntigravitySwarmSummary
+} from '../Services/AntigravityTaskOutput';
 import { buildTranscriptTool, toolActivityLabel } from '../Services/TranscriptProjection';
 
 type Row = Record<string, unknown>;
@@ -52,6 +60,17 @@ interface TrackedSubagent {
   hasRows: boolean;
 }
 
+interface TrackedWorkflow {
+  id: string;
+  step: string;
+  label: string;
+  status: IntegratedTask['status'];
+  detail?: string;
+  settled: boolean;
+  logSize: number;
+  outputSize: number;
+}
+
 export interface AntigravitySubagentTrackerOptions {
   sessionId: string;
   hostEnv: NodeJS.ProcessEnv;
@@ -70,6 +89,9 @@ export class AntigravitySubagentTracker {
   private readonly observedInvokes = new Map<string, PendingInvoke>();
   private readonly unlinkedInvokes: PendingInvoke[] = [];
   private readonly subagents = new Map<string, TrackedSubagent>();
+  private readonly workflows = new Map<string, TrackedWorkflow>();
+  private swarmTask: IntegratedTask | null = null;
+  private readonly ownedChildIds = new Set<string>();
   private readonly toolRowToSubagent = new Map<string, string>();
   private readonly pollMs: number;
   private timer: NodeJS.Timeout | null = null;
@@ -154,6 +176,25 @@ export class AntigravitySubagentTracker {
       return;
     }
 
+    if (name === 'run_workflow') {
+      const desc = typeof input.Description === 'string' && input.Description.trim() ? input.Description.trim()
+        : typeof input.description === 'string' && input.description.trim() ? input.description.trim()
+          : 'Workflow';
+      const step = extractWorkflowStep(rawOutput) ?? extractWorkflowStep(outputText);
+      if (step) this.registerWorkflow(step, desc);
+      this.syncNow();
+      return;
+    }
+
+    if (name === 'swarm') {
+      const memberId = extractSwarmConversationId(rawOutput) ?? extractSwarmConversationId(outputText);
+      if (memberId) this.addOwnedChild(memberId);
+      this.syncSwarm();
+      this.notifyTasksIfChanged();
+      this.updateTimer();
+      return;
+    }
+
     if (name === 'send_message') {
       const recipient = typeof input.Recipient === 'string' ? input.Recipient : typeof input.recipient === 'string' ? input.recipient : '';
       const subagent = recipient ? this.subagents.get(recipient) : undefined;
@@ -196,6 +237,8 @@ export class AntigravitySubagentTracker {
         this.pollSubagent(subagent, initialLoad);
       }
     }
+    this.syncWorkflows();
+    this.syncSwarm();
     if (this.initialLoadPending && !this.parentTail?.hasMore) {
       this.initialLoadPending = false;
       for (const subagent of this.subagents.values()) {
@@ -209,7 +252,7 @@ export class AntigravitySubagentTracker {
   }
 
   tasks(): IntegratedTask[] {
-    return [...this.subagents.values()].slice(-MAX_TASKS).map((subagent) => ({
+    const subagentTasks: IntegratedTask[] = [...this.subagents.values()].map((subagent) => ({
       id: subagent.id,
       label: subagent.label,
       kind: subagent.kind,
@@ -217,10 +260,39 @@ export class AntigravitySubagentTracker {
       ...(subagent.detail ? { detail: subagent.detail } : {}),
       stoppable: false
     }));
+    const workflowTasks: IntegratedTask[] = [...this.workflows.values()].map((wf) => ({
+      id: wf.id,
+      label: wf.label,
+      kind: 'workflow',
+      status: wf.status,
+      ...(wf.detail ? { detail: wf.detail } : {}),
+      stoppable: false
+    }));
+    const all = [
+      ...subagentTasks,
+      ...workflowTasks,
+      ...(this.swarmTask ? [this.swarmTask] : [])
+    ];
+    return all.slice(-MAX_TASKS);
   }
 
   hasTask(taskId: string): boolean {
-    return this.subagents.has(taskId);
+    return this.subagents.has(taskId)
+      || this.workflows.has(taskId)
+      || this.swarmTask?.id === taskId
+      || this.ownedChildIds.has(taskId);
+  }
+
+  taskMeta(taskId: string): { title?: string; status?: IntegratedWorkflowOutput['status'] } | null {
+    const wf = this.workflows.get(taskId);
+    if (wf) {
+      const status: IntegratedWorkflowOutput['status'] = wf.status === 'failed' || wf.status === 'stopped' || wf.status === 'completed'
+        ? wf.status
+        : 'running';
+      return { title: wf.label, status };
+    }
+    if (this.swarmTask?.id === taskId) return { title: this.swarmTask.label };
+    return null;
   }
 
   stop(): void {
@@ -242,7 +314,9 @@ export class AntigravitySubagentTracker {
       || Boolean(this.parentTail?.hasMore)
       || [...this.subagents.values()].some((subagent) =>
         subagent.status === 'running' || subagent.status === 'pending' || subagent.tail.hasMore
-      );
+      )
+      || [...this.workflows.values()].some((wf) => wf.status === 'running' || wf.status === 'pending')
+      || this.swarmTask?.status === 'running';
     if (needsPoll) this.ensurePolling();
     else if (this.timer) {
       clearInterval(this.timer);
@@ -481,10 +555,44 @@ export class AntigravitySubagentTracker {
               const prompt = typeof call.args.Prompt === 'string' ? call.args.Prompt : matched?.prompt ?? '';
               this.registerSubagent(id, matched?.toolRowId ?? null, label, kind, role, prompt);
             }
+          } else if (call.name === 'run_workflow') {
+            const content = typeof row.content === 'string' ? row.content : '';
+            const step = extractWorkflowStep(content);
+            if (step) {
+              const descMatch = /\bTask Description:\s*([^\n]+)/.exec(content);
+              const desc = descMatch?.[1]?.trim()
+                || (typeof call.args.Description === 'string' ? call.args.Description.trim() : '')
+                || 'Workflow';
+              this.registerWorkflow(step, desc);
+            }
+          } else if (call.name === 'swarm') {
+            const memberId = extractSwarmConversationId(row.content);
+            if (memberId) this.addOwnedChild(memberId);
           }
           continue;
         }
         if (row.type === 'SYSTEM_MESSAGE' && typeof row.content === 'string') {
+          const wfMatch = /\bsender=[A-Za-z0-9_-]{1,128}\/task-(\d{1,12})\b[^\n]*\bcontent=([\s\S]*?)(?:\n<\/SYSTEM_MESSAGE>|$)/.exec(row.content);
+          if (wfMatch?.[1]) {
+            const step = wfMatch[1];
+            const body = wfMatch[2] ?? '';
+            const wfHeader = /\bWorkflow\s+"([^"]+)"\s+(completed|failed|stopped)\./i.exec(body);
+            const wf = this.workflows.get(`wf:${step}`) ?? (wfHeader ? this.registerWorkflow(step, wfHeader[1]!) : undefined);
+            if (!wf) continue;
+            const outcome = wfHeader?.[2]?.toLowerCase();
+            wf.status = outcome === 'failed' || /^Task id [^\n]+ failed/i.test(body)
+              ? 'failed'
+              : outcome === 'stopped'
+                ? 'stopped'
+                : 'completed';
+            wf.settled = true;
+            wf.logSize = -1;
+            continue;
+          }
+          if (/content=\[(?:swarm|board)\]/i.test(row.content)) {
+            this.syncSwarm();
+            continue;
+          }
           const match = /\[Message\][^\n]*\bsender=([A-Za-z0-9_-]{1,128})\b[^\n]*\bcontent=([\s\S]*?)(?:\n<\/SYSTEM_MESSAGE>|$)/.exec(row.content);
           if (!match?.[1]) continue;
           const subagent = this.subagents.get(match[1]);
@@ -638,6 +746,89 @@ export class AntigravitySubagentTracker {
       && Date.now() - subagent.tail.mtimeMs > SETTLED_IDLE_MS) {
       subagent.status = 'completed';
     }
+  }
+
+  private addOwnedChild(id: string): void {
+    if (id && id !== this.options.sessionId) this.ownedChildIds.add(id);
+  }
+
+  private registerWorkflow(step: string, label: string): TrackedWorkflow {
+    const id = `wf:${step}`;
+    const existing = this.workflows.get(id);
+    if (existing) {
+      if (label && label !== 'Workflow' && existing.label === 'Workflow') existing.label = label;
+      return existing;
+    }
+    const created: TrackedWorkflow = {
+      id,
+      step,
+      label: label || `Workflow (${step})`,
+      status: 'running',
+      settled: false,
+      logSize: -1,
+      outputSize: -1
+    };
+    this.workflows.set(id, created);
+    return created;
+  }
+
+  private syncWorkflows(): void {
+    for (const wf of this.workflows.values()) {
+      const logPath = antigravityWorkflowLogPath(this.options.sessionId, wf.step, this.options.hostEnv);
+      const outPath = antigravityWorkflowOutputPath(this.options.sessionId, wf.step, this.options.hostEnv);
+      const logSize = statSize(logPath);
+      const outputSize = statSize(outPath);
+      if (wf.settled && logSize === wf.logSize && outputSize === wf.outputSize) continue;
+      if (logSize === wf.logSize && outputSize === wf.outputSize) continue;
+      wf.logSize = logSize;
+      wf.outputSize = outputSize;
+      const logText = logPath && logSize > 0 ? readUtf8Safe(logPath) : '';
+      const outputText = outPath && outputSize > 0 ? readUtf8Safe(outPath) : '';
+      if (!logText && !outputText) continue;
+      const parsed = parseAntigravityWorkflowLog(logText, {
+        title: wf.label,
+        ...(wf.settled ? { status: wf.status === 'failed' ? 'failed' : wf.status === 'stopped' ? 'stopped' : 'completed' } : {}),
+        outputText,
+        env: this.options.hostEnv
+      });
+      for (const id of antigravityWorkflowAgentIds(parsed)) {
+        this.addOwnedChild(id);
+      }
+      if (parsed.title && wf.label === 'Workflow') wf.label = parsed.title;
+      if (!wf.settled && (parsed.status === 'completed' || parsed.status === 'failed' || parsed.status === 'stopped')) {
+        wf.status = parsed.status;
+        wf.settled = true;
+      }
+      const phaseTitle = parsed.phases.at(-1)?.title;
+      const doneCount = parsed.agents.filter((agent) => agent.state === 'completed' || agent.state === 'failed').length;
+      if (parsed.agents.length) {
+        wf.detail = `${phaseTitle ? `${phaseTitle} · ` : ''}${doneCount}/${parsed.agents.length} agents`;
+      } else if (phaseTitle) {
+        wf.detail = phaseTitle;
+      }
+    }
+  }
+
+  private syncSwarm(): void {
+    const summary = readAntigravitySwarmSummary(this.options.sessionId, this.options.hostEnv);
+    if (!summary) return;
+    for (const workerId of summary.workerIds) this.addOwnedChild(workerId);
+    const status: IntegratedTask['status'] = summary.activeWorkers > 0
+      ? 'running'
+      : summary.totalWorkers > 0 && summary.killedWorkers === summary.totalWorkers
+        ? 'stopped'
+        : 'completed';
+    const detail = summary.activeWorkers > 0
+      ? `${summary.activeWorkers} working · ${summary.messageCount} ${summary.messageCount === 1 ? 'msg' : 'msgs'}`
+      : `${summary.totalWorkers} ${summary.totalWorkers === 1 ? 'worker' : 'workers'} · ${summary.messageCount} ${summary.messageCount === 1 ? 'msg' : 'msgs'}`;
+    this.swarmTask = {
+      id: `swarm:${this.options.sessionId}`,
+      label: summary.board.title || 'Swarm',
+      kind: 'swarm',
+      status,
+      detail,
+      stoppable: false
+    };
   }
 
   private notifyTasksIfChanged(): void {
@@ -804,4 +995,36 @@ function isoTimestamp(value: unknown): string | undefined {
   if (typeof value !== 'string' || !value) return undefined;
   const time = Date.parse(value);
   return Number.isFinite(time) && time > 0 ? new Date(time).toISOString() : undefined;
+}
+
+function statSize(filePath: string | null): number {
+  if (!filePath) return -1;
+  try { return fs.statSync(filePath).size; } catch { return -1; }
+}
+
+function readUtf8Safe(filePath: string): string {
+  try { return fs.readFileSync(filePath, 'utf8'); } catch { return ''; }
+}
+
+function extractWorkflowStep(value: unknown): string | null {
+  const text = typeof value === 'string'
+    ? value
+    : value && typeof value === 'object'
+      ? JSON.stringify(value)
+      : '';
+  if (!text) return null;
+  const byTaskId = /\btask id:\s*[A-Za-z0-9_-]+\/task-(\d{1,12})\b/i.exec(text);
+  if (byTaskId?.[1]) return byTaskId[1];
+  const byLog = /\btask-(\d{1,12})\.log\b/.exec(text);
+  return byLog?.[1] ?? null;
+}
+
+function extractSwarmConversationId(value: unknown): string | null {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const cid = (value as Record<string, unknown>).conversation_id;
+    if (typeof cid === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(cid)) return cid;
+  }
+  const text = typeof value === 'string' ? value : value && typeof value === 'object' ? JSON.stringify(value) : '';
+  const match = /"conversation_id"\s*:\s*"([A-Za-z0-9_-]{1,128})"/.exec(text);
+  return match?.[1] ?? null;
 }

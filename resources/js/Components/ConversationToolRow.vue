@@ -15,6 +15,7 @@
         :aria-expanded="expandable ? open : undefined"
         @click="toggle"
       >
+        <ArrowRightLeft v-if="tool.family === 'handoff'" class="size-[0.95em] shrink-0 text-primary" aria-hidden="true" />
         <span class="shrink-0 font-[440]" :class="failed ? 'text-destructive' : 'text-foreground'">{{ displayTitle }}</span>
         <Loader2 v-if="tool.status === 'running'" class="size-[0.95em] shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none" aria-label="Running" />
         <span v-if="target" class="tool-row-target min-w-0 truncate" :title="targetTooltip">{{ target }}</span>
@@ -48,8 +49,10 @@
           <li v-for="(item, index) in tool.checklist" :key="index" class="flex min-w-0 items-start gap-1.5">
             <Check v-if="item.status === 'completed'" class="mt-0.5 size-[1.1em] shrink-0 text-muted-foreground" aria-hidden="true" />
             <Loader2 v-else-if="item.status === 'in_progress'" class="mt-0.5 size-[1.1em] shrink-0 text-primary" aria-hidden="true" />
+            <X v-else-if="item.status === 'failed'" class="mt-0.5 size-[1.1em] shrink-0 text-destructive" aria-hidden="true" />
+            <Minus v-else-if="item.status === 'skipped'" class="mt-0.5 size-[1.1em] shrink-0 text-muted-foreground" aria-hidden="true" />
             <Circle v-else class="mt-1 h-[0.75em] w-[1.1em] shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span class="min-w-0 break-words" :class="item.status === 'completed' ? 'text-muted-foreground line-through' : item.status === 'in_progress' ? 'font-[440] text-foreground' : 'text-foreground'">{{ item.text }}</span>
+            <span class="min-w-0 break-words" :class="item.status === 'completed' || item.status === 'skipped' ? 'text-muted-foreground line-through' : item.status === 'failed' ? 'text-destructive' : item.status === 'in_progress' ? 'font-[440] text-foreground' : 'text-foreground'">{{ item.text }}</span>
             <span class="sr-only">{{ item.status.replace('_', ' ') }}</span>
           </li>
         </ul>
@@ -74,6 +77,13 @@
           </div>
 
           <div v-if="separateError" class="tool-section tool-section-failed"><pre class="tool-output text-destructive">{{ tool.error }}</pre></div>
+
+          <div v-if="showPlan" class="tool-section">
+            <div class="max-h-96 overflow-y-auto px-3 py-2 text-xs">
+              <Markdown :source="tool.plan!" />
+            </div>
+            <div class="tool-section-actions"><button type="button" class="tool-action" aria-label="Copy plan" @click="copy('plan', tool.plan)"><Check v-if="copied === 'plan'" /><Copy v-else /></button></div>
+          </div>
 
           <div v-if="patch" class="tool-section">
             <DiffPatchView :patch="patch" :cache-key="`${processId}:${message.id}`" :diff-style="split ? 'split' : 'unified'" :disable-file-header="patchFiles <= 1" bare :on-rendered="diffRendered" />
@@ -141,7 +151,8 @@
 
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue';
-import { Check, Circle, Copy, Loader2 } from 'lucide-vue-next';
+import { ArrowRightLeft, Check, Circle, Copy, Loader2, Minus, X } from 'lucide-vue-next';
+import Markdown from './Markdown.vue';
 import TranscriptImage from './TranscriptImage.vue';
 import ToolCollapse from './ToolCollapse.vue';
 import { figureToolInput, isSavedFigure, subagentSummary, toggleTranscriptRow, transcriptRowOpen, type TranscriptMessage } from '../lib/integratedConversation';
@@ -191,7 +202,7 @@ const failed = computed(() => tool.value.status === 'failed' || Boolean(exitCode
 const latest = computed(() => subagentSummary(children.value));
 const toolProcess = computed(() => toolProcessCall(tool.value, props.message.text)?.processId ?? null);
 const expandable = computed(() => Boolean(children.value.length || props.message.archived || props.message.redactionCount || tool.value.command || tool.value.output || tool.value.patch || tool.value.error
-  || tool.value.files?.length || tool.value.input !== undefined || pattermView.value?.sections.length));
+  || tool.value.plan || tool.value.files?.length || tool.value.input !== undefined || pattermView.value?.sections.length));
 const displayTitle = computed(() => pattermView.value?.title ?? tool.value.title);
 // File tools show the file name; the full path stays in the tooltip.
 const PATH_FAMILIES = new Set(['read', 'list', 'edit', 'write', 'patch']);
@@ -233,9 +244,10 @@ const showPattermRaw = computed(() => Boolean(pattermView.value && !drawnPage.va
 // A failed call's error is usually its output; show it once. For structured
 // Patterm views (which replace raw output), always show the error banner.
 const separateError = computed(() => Boolean(tool.value.error && (showPattermDetail.value || tool.value.error.trim() !== tool.value.output?.trim())));
+const showPlan = computed(() => Boolean(!pattermView.value && tool.value.plan));
 const showOutput = computed(() => Boolean(!pattermView.value && tool.value.output && !drawnPage.value));
-const showArguments = computed(() => !pattermView.value && !displayCommand.value && !tool.value.output && !patch.value && !tool.value.files?.length && !tool.value.checklist?.length && !children.value.length && tool.value.input !== undefined);
-const hasBlock = computed(() => Boolean(displayCommand.value || separateError.value || patch.value || rawFiles.value.length || showPattermDetail.value || showPattermRaw.value || showOutput.value || showArguments.value));
+const showArguments = computed(() => !pattermView.value && !displayCommand.value && !tool.value.output && !patch.value && !showPlan.value && !tool.value.files?.length && !tool.value.checklist?.length && !children.value.length && tool.value.input !== undefined);
+const hasBlock = computed(() => Boolean(displayCommand.value || separateError.value || showPlan.value || patch.value || rawFiles.value.length || showPattermDetail.value || showPattermRaw.value || showOutput.value || showArguments.value));
 
 const numberedLines = computed(() => tool.value.family === 'read' && tool.value.output ? parseNumberedOutput(tool.value.output) : null);
 const grepGroups = computed(() => tool.value.family === 'grep' && tool.value.output ? parseGrepOutput(tool.value.output) : null);

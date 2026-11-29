@@ -13,6 +13,8 @@ const KIND_LABELS: Record<string, string> = {
   bash: 'Shell',
   local_workflow: 'Workflow',
   workflow: 'Workflow',
+  swarm: 'Swarm',
+  team: 'Team',
   monitor_mcp: 'Monitor',
   monitor: 'Monitor'
 };

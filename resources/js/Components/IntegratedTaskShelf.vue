@@ -68,7 +68,7 @@
 
 <script setup lang="ts">
 import { computed, ref, type Component } from 'vue';
-import { Activity, Bot, ChevronRight, ChevronUp, CircleDashed, SquareTerminal, Workflow } from 'lucide-vue-next';
+import { Activity, Bot, ChevronRight, ChevronUp, CircleDashed, SquareTerminal, Users, Workflow } from 'lucide-vue-next';
 import { Button } from './ui/button';
 import IntegratedTaskStatusIcon from './IntegratedTaskStatusIcon.vue';
 import { taskIsActive, type IntegratedTask } from '../lib/integratedConversation';
@@ -83,6 +83,8 @@ const KIND_ICONS: Record<string, Component> = {
   Teammate: Bot,
   Shell: SquareTerminal,
   Workflow,
+  Swarm: Users,
+  Team: Users,
   Monitor: Activity
 };
 

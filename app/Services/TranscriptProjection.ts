@@ -8,7 +8,7 @@ import type { AgentCapabilitiesDto } from '../Agents/AgentCapabilitiesDto';
 import { normaliseGoal, type IntegratedGoal, type IntegratedGoalSupport } from './IntegratedGoal';
 export * from './IntegratedGoal';
 
-export type TranscriptToolFamily = 'shell' | 'read' | 'list' | 'glob' | 'grep' | 'edit' | 'write' | 'patch' | 'web' | 'task' | 'todo' | 'skill' | 'mcp' | 'generic';
+export type TranscriptToolFamily = 'shell' | 'read' | 'list' | 'glob' | 'grep' | 'edit' | 'write' | 'patch' | 'web' | 'task' | 'todo' | 'handoff' | 'skill' | 'mcp' | 'generic';
 export type TranscriptToolStatus = 'running' | 'completed' | 'failed' | 'pending';
 
 export interface TranscriptToolFile {
@@ -54,10 +54,12 @@ export interface TranscriptTool {
   patch?: string;
   changes?: { additions: number; deletions: number };
   files?: TranscriptToolFile[];
+  // Plan text presented on a plan-mode handoff card.
+  plan?: string;
   // Images the tool returned, such as a read screenshot.
   images?: TranscriptImage[];
   // A todo or plan tool's list, in order.
-  checklist?: Array<{ text: string; status: 'pending' | 'in_progress' | 'completed' }>;
+  checklist?: Array<{ text: string; status: 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed' }>;
 }
 
 export interface TranscriptMessage {
@@ -106,6 +108,68 @@ export interface TranscriptAttachment {
   sha256?: string;
   mime?: string;
   image: boolean;
+}
+
+export interface IntegratedWorkflowPhase {
+  index: number;
+  title: string;
+  status?: 'pending' | 'running' | 'completed' | 'failed';
+}
+
+export interface IntegratedWorkflowAgent {
+  id: string;
+  label: string;
+  phaseIndex?: number;
+  phaseTitle?: string;
+  model?: string;
+  state: 'pending' | 'running' | 'completed' | 'failed';
+  durationMs?: number;
+  tokens?: number;
+  toolCalls?: number;
+  prompt?: string;
+  result?: string;
+  taskId?: string;
+  inspectable?: boolean;
+}
+
+export interface IntegratedWorkflowOutput {
+  title?: string;
+  status: 'running' | 'completed' | 'failed' | 'stopped';
+  phases: IntegratedWorkflowPhase[];
+  agents: IntegratedWorkflowAgent[];
+  logs?: string[];
+  result?: string;
+  durationMs?: number;
+  totalTokens?: number;
+  totalToolCalls?: number;
+  summary?: string;
+}
+
+export interface IntegratedBoardMember {
+  name: string;
+  role?: string;
+  model?: string;
+  status: 'working' | 'waiting' | 'stopped' | 'killed';
+  taskId?: string;
+  inspectable?: boolean;
+  waitSince?: number;
+  workspaceMode?: string;
+}
+
+export interface IntegratedBoardMessage {
+  seq: number;
+  agent: string;
+  time?: string;
+  kind?: string;
+  text: string;
+}
+
+export interface IntegratedBoardOutput {
+  title?: string;
+  swarmId?: string;
+  backend?: string;
+  members: IntegratedBoardMember[];
+  messages: IntegratedBoardMessage[];
 }
 
 export interface IntegratedPermission {
@@ -959,8 +1023,9 @@ const TOOL_FAMILY_BY_NAME: Record<string, TranscriptToolFamily> = {
   write: 'write', writefile: 'write', createfile: 'write', create: 'write', save: 'write',
   patch: 'patch', applypatch: 'patch', filechange: 'patch', diff: 'patch',
   webfetch: 'web', websearch: 'web', searchweb: 'web', fetch: 'web', browse: 'web', readwebpage: 'web',
-  task: 'task', agent: 'task', subagent: 'task', invokesubagent: 'task', runworkflow: 'task', delegate: 'task', subagentactivity: 'task',
-  todowrite: 'todo', todoread: 'todo', todo: 'todo', updateplan: 'todo', taskcreate: 'todo', taskupdate: 'todo', tasklist: 'todo', taskget: 'todo',
+  task: 'task', agent: 'task', subagent: 'task', invokesubagent: 'task', runworkflow: 'task', workflow: 'task', swarm: 'task', delegate: 'task', subagentactivity: 'task',
+  todowrite: 'todo', todoread: 'todo', todo: 'todo', updateplan: 'todo', updatesteps: 'todo', taskcreate: 'todo', taskupdate: 'todo', tasklist: 'todo', taskget: 'todo',
+  enterplanmode: 'handoff', exitplanmode: 'handoff',
   skill: 'skill', useskill: 'skill',
   mcptoolcall: 'mcp', dynamictoolcall: 'mcp', callmcptool: 'mcp'
 };
@@ -968,7 +1033,7 @@ const TOOL_FAMILY_BY_NAME: Record<string, TranscriptToolFamily> = {
 const TOOL_TITLES: Record<TranscriptToolFamily, string> = {
   shell: 'Bash', read: 'Read', list: 'List', glob: 'Glob', grep: 'Search',
   edit: 'Edit', write: 'Write', patch: 'File changes', web: 'Fetch',
-  task: 'Task', todo: 'Todos', skill: 'Skill', mcp: 'MCP', generic: 'Tool'
+  task: 'Task', todo: 'Todos', handoff: 'Handoff', skill: 'Skill', mcp: 'MCP', generic: 'Tool'
 };
 
 export function buildTranscriptTool(name: string, detail: { input?: unknown; state?: unknown; result?: unknown; images?: unknown; row?: Record<string, unknown> }, output: string): TranscriptTool {
@@ -979,11 +1044,12 @@ export function buildTranscriptTool(name: string, detail: { input?: unknown; sta
   const family = toolFamily(name, input, row);
   const status = toolStatus(state, output);
   const changeSet = toolChangeSet(family, input, state, detail.result);
-  const target = toolTarget(family, name, input, row, detail.result);
+  const handoff = family === 'handoff' ? toolHandoff(name, input, row, detail.result) : null;
+  const target = handoff?.target ?? toolTarget(family, name, input, row, detail.result);
   const args = toolArgs(family, input);
   const command = family === 'shell' ? firstString(input.command, input.cmd, input.CommandLine, row.command) : undefined;
   const error = toolError(state, row, output);
-  const title = family === 'generic' && name ? name : TOOL_TITLES[family];
+  const title = handoff?.title ?? (family === 'generic' && name ? name : TOOL_TITLES[family]);
   const checklist = family === 'todo' ? toolChecklist(input) : [];
   // Projected rows name their images; native rows (OpenCode) keep them as
   // stored file parts of the tool result.
@@ -1001,6 +1067,7 @@ export function buildTranscriptTool(name: string, detail: { input?: unknown; sta
     ...(command ? { command } : {}),
     ...(output ? { output } : {}),
     ...(error ? { error } : {}),
+    ...(handoff?.plan ? { plan: handoff.plan } : {}),
     ...(images.length ? { images } : {}),
     ...(checklist.length ? { checklist, target: checklistSummary(checklist) } : {}),
     ...(changeSet ? { patch: changeSet.patch, changes: { additions: changeSet.additions, deletions: changeSet.deletions }, ...(changeSet.files.length ? { files: changeSet.files } : {}) } : {})
@@ -1027,23 +1094,50 @@ function imageHash(value: unknown): string | undefined {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) ? value : undefined;
 }
 
-// Claude's TodoWrite (todos: content/status/activeForm) and Codex update_plan
-// (plan: step/status) share one checklist shape.
+// Claude's TodoWrite (todos: content/status/activeForm), Codex update_plan
+// (plan: step/status), and Antigravity update_steps (steps: title/status) share one checklist shape.
 function toolChecklist(input: Record<string, unknown>): NonNullable<TranscriptTool['checklist']> {
-  const items = Array.isArray(input.todos) ? input.todos : Array.isArray(input.plan) ? input.plan : [];
+  const items = Array.isArray(input.todos) ? input.todos : Array.isArray(input.plan) ? input.plan : Array.isArray(input.steps) ? input.steps : [];
   return items.map(record).flatMap((item) => {
-    const text = firstString(item.content, item.step, item.subject, item.text);
+    const text = firstString(item.content, item.step, item.subject, item.title, item.text);
     if (!text) return [];
     const raw = String(item.status ?? '').replace(/[^a-z]/gi, '').toLowerCase();
-    const status = raw === 'completed' || raw === 'done' ? 'completed' as const : raw === 'inprogress' ? 'in_progress' as const : 'pending' as const;
+    const status = raw === 'completed' || raw === 'done' ? 'completed' as const
+      : raw === 'inprogress' ? 'in_progress' as const
+        : raw === 'skipped' ? 'skipped' as const
+          : raw === 'failed' || raw === 'error' ? 'failed' as const
+            : 'pending' as const;
     return [{ text: status === 'in_progress' ? firstString(item.activeForm) ?? text : text, status }];
   });
 }
 
 function checklistSummary(checklist: NonNullable<TranscriptTool['checklist']>): string {
   const done = checklist.filter((item) => item.status === 'completed').length;
+  const failed = checklist.filter((item) => item.status === 'failed').length;
   const current = checklist.find((item) => item.status === 'in_progress');
-  return `${done}/${checklist.length} done${current ? ` · ${current.text}` : ''}`;
+  const detail = failed ? ` · ${failed} failed` : current ? ` · ${current.text}` : '';
+  return `${done}/${checklist.length} done${detail}`;
+}
+
+function firstHandoffLine(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const line = value.split(/\r?\n/).map((part) => part.replace(/^#+\s*/, '').trim()).find(Boolean);
+  if (!line) return undefined;
+  return line.length > 120 ? `${line.slice(0, 117)}…` : line;
+}
+
+function toolHandoff(name: string, input: Record<string, unknown>, row: Record<string, unknown>, result?: unknown): { title: string; target?: string; plan?: string } {
+  const key = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const entering = key === 'enterplanmode';
+  const title = entering ? 'Enter plan mode' : 'Exit plan mode';
+  const plan = !entering ? firstString(input.plan, record(result).plan, row.plan) : undefined;
+  const reason = firstString(input.reason, input.summary, input.message, row.reason);
+  const target = firstHandoffLine(reason ?? plan) ?? firstString(input.planFilePath, input.filePath);
+  return {
+    title,
+    ...(target ? { target } : {}),
+    ...(plan ? { plan } : {})
+  };
 }
 
 function toolFamily(name: string, input: Record<string, unknown>, row: Record<string, unknown>): TranscriptToolFamily {
@@ -1146,7 +1240,7 @@ function toolTarget(family: TranscriptToolFamily, name: string, input: Record<st
   }
   if (family === 'glob' || family === 'grep') return firstString(input.pattern, input.query, input.glob, input.regex);
   if (family === 'web') return firstString(input.url, input.query);
-  if (family === 'task') return firstString(input.description, input.Role, input.role, input.Description, input.prompt, input.Prompt, input.task);
+  if (family === 'task') return firstString(input.description, input.Role, input.role, input.Description, input.prompt, input.Prompt, input.task, input.title, input.Title, input.workflowName, input.brief, input.name, input.action);
   if (family === 'skill') return firstString(input.skill, input.name, input.id);
   if (family === 'mcp') {
     const call = unwrapMcpCall(name, input, row);
@@ -1396,8 +1490,8 @@ export function groupTranscriptMessages(input: TranscriptMessage[]): TranscriptR
     if (message.role === 'assistant' && message.kind !== 'tool' && !message.text.trim()) continue;
     const tool = message.tool;
     if (message.kind === 'tool' && isQuietMemoryRead(tool)) continue;
-    // A subagent row keeps its own row so its nested transcript stays visible.
-    if (message.kind === 'reasoning' || (message.kind === 'tool' && tool && !message.children?.length)) {
+    // A subagent or plan handoff keeps its own row instead of merging into a tool group.
+    if (message.kind === 'reasoning' || (message.kind === 'tool' && tool && !message.children?.length && tool.family !== 'handoff')) {
       group.push(message);
       continue;
     }

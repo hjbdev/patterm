@@ -10,6 +10,7 @@ import { resolveCommand } from '../Platform/Executable';
 import { ipcPath, removeStaleIpc, restrictIpc } from '../Platform/Ipc';
 import { killProcessTree } from '../Platform/ProcessTree';
 import { isTranscriptImageHash, TranscriptImageStore, type TranscriptImageRef } from '../Services/TranscriptImageStore';
+import type { ClaudeLiveWorkflowAgent, ClaudeLiveWorkflowState } from '../Services/ClaudeTaskOutput';
 import { QUIET_DIGEST_INSTRUCTION, QUIET_REPLY, recordQuietReply } from '../Services/ClaudeQuietReplies';
 
 interface HostConfig {
@@ -147,6 +148,7 @@ let quietTurn: {
 // Background work Claude reports: background shells, workflows, monitors, and
 // background agents. The newest few finished tasks stay visible.
 const tasks = new Map<string, JsonRecord>();
+const workflowStates = new Map<string, ClaudeLiveWorkflowState>();
 const TASK_LIMIT = 20;
 // Claude also registers foreground tool calls as tasks so they can be moved to
 // the background; those stay hidden until they are. Ambient tasks are
@@ -399,6 +401,15 @@ async function handle(socket: net.Socket, request: JsonRecord): Promise<void> {
     if (!tasks.has(taskId)) throw new Error('Claude background task is no longer known');
     writeClaude({ type: 'control_request', request_id: randomUUID(), request: { subtype: 'stop_task', task_id: taskId } });
     respond(socket, id, {});
+    return;
+  }
+  if (request.method === 'taskState') {
+    const taskId = String(params.taskId ?? '');
+    const runId = typeof params.runId === 'string' ? params.runId : '';
+    const workflow = workflowStates.get(taskId)
+      ?? (runId ? [...workflowStates.values()].find((entry) => entry.runId === runId) : undefined)
+      ?? null;
+    respond(socket, id, { workflow });
     return;
   }
   if (request.method === 'form') {
@@ -1119,6 +1130,7 @@ function applyToolResults(event: JsonRecord): void {
     };
     messages[index] = next;
     publish({ kind: 'replace', message: next });
+    recordWorkflowToolResult(toolUseId, structured, output);
     applied = true;
   }
   if (applied) trimMessages();
@@ -1228,21 +1240,124 @@ function matchModel(name: string): JsonRecord | undefined {
   return best?.item;
 }
 
+function ensureWorkflowState(taskId: string): ClaudeLiveWorkflowState {
+  let current = workflowStates.get(taskId);
+  if (!current) {
+    current = { taskId, status: 'running', phases: [], agents: [] };
+    workflowStates.set(taskId, current);
+  }
+  return current;
+}
+
+function recordWorkflowToolResult(toolUseId: string, structured: unknown, output: string): void {
+  const row = record(structured);
+  const directTaskId = typeof row.taskId === 'string' ? row.taskId : '';
+  const existingTaskId = directTaskId || [...workflowStates.values()].find((entry) => entry.toolUseId && entry.toolUseId === toolUseId)?.taskId || '';
+  const isWorkflow = Boolean(existingTaskId && (
+    row.taskType === 'local_workflow'
+    || row.taskType === 'workflow'
+    || typeof row.runId === 'string'
+    || workflowStates.has(existingTaskId)
+  ));
+  if (!isWorkflow) return;
+  const wf = ensureWorkflowState(existingTaskId);
+  if (toolUseId && !wf.toolUseId) wf.toolUseId = toolUseId;
+  if (typeof row.workflowName === 'string' && row.workflowName) wf.workflowName = row.workflowName;
+  // Use only tool_use_result's runId (never stream event.run_id, which names the session task instead).
+  if (typeof row.runId === 'string' && row.runId) wf.runId = row.runId;
+  else if (!wf.runId) {
+    const match = /\bRun ID:\s*([A-Za-z0-9_-]{1,128})\b/.exec(output);
+    if (match?.[1]) wf.runId = match[1];
+  }
+  if (typeof row.transcriptDir === 'string' && row.transcriptDir) wf.transcriptDir = row.transcriptDir;
+  if (typeof row.scriptPath === 'string' && row.scriptPath) wf.scriptPath = row.scriptPath;
+  if (typeof row.summary === 'string' && row.summary) wf.summary = row.summary;
+}
+
+function mergeWorkflowProgress(state: ClaudeLiveWorkflowState, items: unknown): void {
+  if (!Array.isArray(items)) return;
+  for (const raw of items) {
+    const item = record(raw);
+    if (item.type === 'workflow_phase') {
+      const index = typeof item.index === 'number' && Number.isFinite(item.index) ? item.index : state.phases.length + 1;
+      const title = typeof item.title === 'string' && item.title.trim() ? item.title : `Phase ${index}`;
+      const existing = state.phases.find((phase) => phase.index === index);
+      if (existing) existing.title = title;
+      else state.phases.push({ index, title });
+      continue;
+    }
+    if (item.type !== 'workflow_agent') continue;
+    const index = typeof item.index === 'number' && Number.isFinite(item.index) ? item.index : undefined;
+    const phaseIndex = typeof item.phaseIndex === 'number' && Number.isFinite(item.phaseIndex) ? item.phaseIndex : undefined;
+    const agentId = typeof item.agentId === 'string' && item.agentId ? item.agentId : undefined;
+    const label = typeof item.label === 'string' && item.label ? item.label : agentId ?? 'Agent';
+    const existing = state.agents.find((agent) =>
+      (agentId && agent.agentId === agentId)
+      || (agent.label === label && agent.phaseIndex === phaseIndex && agent.index === index)
+    );
+    const update: ClaudeLiveWorkflowAgent = existing ?? { label };
+    if (!existing) state.agents.push(update);
+    update.label = label;
+    if (index !== undefined) update.index = index;
+    if (phaseIndex !== undefined) update.phaseIndex = phaseIndex;
+    if (typeof item.phaseTitle === 'string' && item.phaseTitle) update.phaseTitle = item.phaseTitle;
+    if (agentId) update.agentId = agentId;
+    if (typeof item.model === 'string' && item.model) update.model = item.model;
+    if (typeof item.state === 'string' && item.state) update.state = item.state;
+    if (typeof item.startedAt === 'number') update.startedAt = item.startedAt;
+    if (typeof item.queuedAt === 'number') update.queuedAt = item.queuedAt;
+    if (typeof item.lastProgressAt === 'number') update.lastProgressAt = item.lastProgressAt;
+    if (typeof item.attempt === 'number') update.attempt = item.attempt;
+    if (typeof item.promptPreview === 'string' && item.promptPreview) update.promptPreview = item.promptPreview;
+    if (typeof item.promptFramed === 'string' && item.promptFramed) update.promptFramed = item.promptFramed;
+    if (typeof item.tokens === 'number') update.tokens = item.tokens;
+    if (typeof item.toolCalls === 'number') update.toolCalls = item.toolCalls;
+    if (typeof item.durationMs === 'number') update.durationMs = item.durationMs;
+    if (typeof item.resultPreview === 'string') update.resultPreview = item.resultPreview;
+  }
+}
+
 function receiveTask(event: JsonRecord): void {
   const id = typeof event.task_id === 'string' ? event.task_id : '';
   if (!id) return;
+  const isWorkflow = workflowStates.has(id)
+    || event.task_type === 'local_workflow'
+    || event.task_type === 'workflow'
+    || typeof event.workflow_name === 'string'
+    || Array.isArray(event.workflow_progress);
   const current = tasks.get(id) ?? { id, label: 'Background task', status: 'running', stoppable: true };
   const next: JsonRecord = { ...current };
+  if (isWorkflow) {
+    const wf = ensureWorkflowState(id);
+    if (typeof event.tool_use_id === 'string' && event.tool_use_id && !wf.toolUseId) wf.toolUseId = event.tool_use_id;
+    if (typeof event.workflow_name === 'string' && event.workflow_name) wf.workflowName = event.workflow_name;
+    if (typeof event.description === 'string' && event.description) wf.description = event.description;
+    if (typeof event.output_file === 'string' && event.output_file) wf.outputFile = event.output_file;
+    if (typeof event.summary === 'string' && event.summary) wf.summary = event.summary;
+    const usageRow = record(event.usage);
+    if (typeof usageRow.total_tokens === 'number') wf.totalTokens = usageRow.total_tokens;
+    if (typeof usageRow.tool_uses === 'number') wf.totalToolCalls = usageRow.tool_uses;
+    if (typeof usageRow.duration_ms === 'number') wf.durationMs = usageRow.duration_ms;
+    mergeWorkflowProgress(wf, event.workflow_progress);
+  }
   if (event.subtype === 'task_started') {
     next.label = String(event.workflow_name ?? event.description ?? current.label);
     const kind = event.task_type ?? event.subagent_type;
     if (typeof kind === 'string') next.kind = kind;
     next.status = 'running';
+    if (isWorkflow) workflowStates.get(id)!.status = 'running';
     if (event.is_backgrounded === false) foregroundTasks.add(id);
     if (event.ambient === true) ambientTasks.add(id);
   } else if (event.subtype === 'task_progress') {
-    const detail = event.summary ?? (typeof event.last_tool_name === 'string' ? `Using ${event.last_tool_name}` : undefined);
-    if (typeof detail === 'string') next.detail = detail;
+    const wf = workflowStates.get(id);
+    if (wf && wf.agents.length) {
+      const done = wf.agents.filter((agent) => agent.state === 'done' || agent.state === 'completed' || agent.state === 'failed' || agent.state === 'error').length;
+      const phaseTitle = wf.phases.at(-1)?.title ?? wf.agents.at(-1)?.phaseTitle;
+      next.detail = `${phaseTitle ? `${phaseTitle} · ` : ''}${done}/${wf.agents.length} agents`;
+    } else {
+      const detail = event.summary ?? (typeof event.last_tool_name === 'string' ? `Using ${event.last_tool_name}` : undefined);
+      if (typeof detail === 'string') next.detail = detail;
+    }
   } else if (event.subtype === 'task_updated') {
     const patch = record(event.patch);
     if (typeof patch.status === 'string') next.status = patch.status === 'killed' ? 'stopped' : patch.status;
@@ -1250,9 +1365,15 @@ function receiveTask(event: JsonRecord): void {
     if (typeof patch.error === 'string') next.detail = patch.error;
     if (patch.is_backgrounded === true) foregroundTasks.delete(id);
     if (patch.is_backgrounded === false) foregroundTasks.add(id);
+    const wf = workflowStates.get(id);
+    if (wf && typeof next.status === 'string') {
+      wf.status = next.status === 'failed' ? 'failed' : next.status === 'stopped' ? 'stopped' : next.status === 'completed' ? 'completed' : 'running';
+    }
   } else {
     next.status = event.status === 'failed' ? 'failed' : event.status === 'stopped' ? 'stopped' : 'completed';
     if (typeof event.summary === 'string' && event.summary) next.detail = event.summary;
+    const wf = workflowStates.get(id);
+    if (wf) wf.status = next.status as ClaudeLiveWorkflowState['status'];
   }
   next.stoppable = next.status === 'running' || next.status === 'pending' || next.status === 'paused';
   tasks.delete(id);
@@ -1262,6 +1383,7 @@ function receiveTask(event: JsonRecord): void {
     if (tasks.size <= TASK_LIMIT) break;
     if (task.stoppable) continue;
     tasks.delete(key);
+    workflowStates.delete(key);
     foregroundTasks.delete(key);
     ambientTasks.delete(key);
   }
