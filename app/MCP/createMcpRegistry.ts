@@ -1812,19 +1812,30 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     return row?.harness ?? null;
   };
 
+  const DIRECT_HELP_DESCRIPTION = 'Return one tool\'s schema and usage notes, or list the Patterm tools you can call.';
+  const CODEMODE_HELP_DESCRIPTION = 'Inspect or search tools across Patterm and configured external MCP servers. Returns signatures, descriptions, schemas, and permission policies.';
   registry.register(
     {
       name: 'help',
       namespace: 'meta',
-      description: 'Inspect or search tools across Patterm and configured external MCP servers. Returns signatures, descriptions, schemas, and permission policies.',
+      description: DIRECT_HELP_DESCRIPTION,
+      describe: (context) => {
+        const harness = callerHarness(context);
+        return services.codeMode?.() && harness && harnessUsesCodeMode(harness)
+          ? CODEMODE_HELP_DESCRIPTION
+          : DIRECT_HELP_DESCRIPTION;
+      },
       inputSchema: { type: 'object' },
-      usageNotes: ['Pass tool (or "server.tool") for one tool\'s full schema, server to list one MCP server\'s tools, or query to search across all available namespaces.']
+      usageNotes: ['Pass tool for one tool\'s full schema, or query to narrow the list. In code-mode harnesses, pass server or "server.tool" to inspect external MCP servers.']
     },
     (args, context) => {
       const input = helpInput.parse(args);
       const codeMode = services.codeMode?.();
       const harness = callerHarness(context);
       if (codeMode && (!harness || harnessUsesCodeMode(harness))) return codeMode.help(input, context);
+      if (input.server && input.server.toLowerCase() !== 'patterm') {
+        throw new Error('Direct help only inspects Patterm tools; external MCP servers are managed natively in this harness.');
+      }
       if (input.tool) return registry.helpPublic(input.tool);
       const words = (input.query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
       const tools = registry.publicTools(context)

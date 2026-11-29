@@ -27,6 +27,7 @@ export interface PooledMcpClient {
   client: Client;
   server: McpServer;
   tools: ExternalMcpTool[] | null;
+  activeCalls: number;
   lastUsedAt: number;
   closed: boolean;
 }
@@ -62,7 +63,7 @@ export class McpHubService {
     this.reaper = setInterval(() => {
       const cutoff = Date.now() - idleMs;
       for (const [id, entry] of [...this.clients.entries()]) {
-        if (entry.server.transport === 'stdio' && entry.lastUsedAt < cutoff) {
+        if (entry.server.transport === 'stdio' && entry.activeCalls === 0 && entry.lastUsedAt < cutoff) {
           void this.closeClient(id, entry);
         }
       }
@@ -221,7 +222,7 @@ export class McpHubService {
     const transport = server.transport === 'http'
       ? this.httpTransport(server)
       : this.stdioTransport(server, (chunk) => { stderr = (stderr + chunk).slice(-2000); });
-    const entry: PooledClient = { client, server, tools: null, lastUsedAt: Date.now(), closed: false };
+    const entry: PooledClient = { client, server, tools: null, activeCalls: 0, lastUsedAt: Date.now(), closed: false };
     client.onclose = () => {
       entry.closed = true;
       entry.tools = null;

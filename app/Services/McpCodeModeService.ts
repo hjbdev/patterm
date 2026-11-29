@@ -317,18 +317,25 @@ export class McpCodeModeService {
               const suggestions = suggestNames(toolName, prepared.available);
               throw Host.fail('UnknownTool', `Unknown tool ${entry.namespace}.${toolName}`, suggestions);
             }
-            await this.permissions.authorize({
-              serverKey: entry.server.id,
-              serverName: entry.server.name,
-              toolName,
-              description: descriptor.description,
-              annotations: descriptor.annotations,
-              args,
-              processId: caller.processId,
-              signal: call.signal,
-              onWaitingChange
-            });
-            const result = await this.hub.dispatchCall(prepared.entry, toolName, args, call.signal);
+            prepared.entry.activeCalls += 1;
+            let result;
+            try {
+              await this.permissions.authorize({
+                serverKey: entry.server.id,
+                serverName: entry.server.name,
+                toolName,
+                description: descriptor.description,
+                annotations: descriptor.annotations,
+                args,
+                processId: caller.processId,
+                signal: call.signal,
+                onWaitingChange
+              });
+              result = await this.hub.dispatchCall(prepared.entry, toolName, args, call.signal);
+            } finally {
+              prepared.entry.activeCalls = Math.max(0, prepared.entry.activeCalls - 1);
+              prepared.entry.lastUsedAt = Date.now();
+            }
             if (result.images.length) images.push(...result.images);
             calls.push({ server: entry.server.name, tool: toolName, ok: true, ms: Math.round(performance.now() - started) });
             return result.value;
