@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { DatabaseService } from './DatabaseService';
 
-// Global MCP servers that Patterm manages across harnesses. Harnesses without
-// native code mode (claude, codex, agy) receive code-mode servers through
-// Patterm's hub and only direct servers natively; OpenCode has native code mode
-// and receives all of its assigned servers directly.
+// Global MCP servers that Patterm manages across every harness. Harnesses
+// without native code mode (claude, codex, agy) receive code-mode servers
+// through Patterm's hub and only direct servers natively; OpenCode has native
+// code mode and receives all enabled servers directly.
 export const MCP_HARNESSES = ['claude', 'codex', 'opencode', 'agy'] as const;
 export type McpHarness = typeof MCP_HARNESSES[number];
 export const CODEMODE_HARNESSES = new Set<string>(['claude', 'codex', 'agy']);
@@ -141,7 +141,7 @@ export class McpServerRegistry {
     const values = [
       input.name, input.transport, stdio?.command ?? null, JSON.stringify(stdio?.args ?? []), JSON.stringify(stdio?.env ?? {}),
       http?.url ?? null, JSON.stringify(http?.headers ?? {}), http?.auth ?? 'none', http?.oauth_client_id ?? null,
-      http?.oauth_client_secret ?? null, http?.oauth_scopes ?? null, JSON.stringify(unique(input.harnesses)), input.enabled ? 1 : 0, input.delivery
+      http?.oauth_client_secret ?? null, http?.oauth_scopes ?? null, JSON.stringify([...MCP_HARNESSES]), input.enabled ? 1 : 0, input.delivery
     ];
     this.database.connection.transaction(() => {
       if (existing) {
@@ -177,17 +177,13 @@ export class McpServerRegistry {
   forHarness(harness: string): McpLaunchServer[] {
     const codeMode = harnessUsesCodeMode(harness);
     return this.list()
-      .filter((server) => server.enabled && (server.harnesses as string[]).includes(harness) && (!codeMode || server.delivery === 'direct'))
+      .filter((server) => server.enabled && (!codeMode || server.delivery === 'direct'))
       .map(toLaunchServer);
   }
 
-  // Enabled servers exposed inside Patterm's code-mode hub for a harness.
-  forHarnessCodeMode(harness: string | null): McpServer[] {
-    return this.list().filter((server) =>
-      server.enabled
-      && server.delivery === 'codemode'
-      && (!harness || (server.harnesses as string[]).includes(harness))
-    );
+  // Enabled servers exposed inside Patterm's code-mode hub.
+  forHarnessCodeMode(_harness?: string | null): McpServer[] {
+    return this.list().filter((server) => server.enabled && server.delivery === 'codemode');
   }
 
   listToolPermissions(serverKey?: string): McpToolPermissionRule[] {
@@ -225,7 +221,7 @@ function toLaunchServer(server: McpServer): McpLaunchServer {
 function toServer(row: Row): McpServer {
   const delivery: McpDeliveryMode = row.delivery === 'direct' ? 'direct' : 'codemode';
   const base = {
-    id: row.id, name: row.name, harnesses: parseJson(row.harnesses, [] as McpHarness[]).filter((value) => (MCP_HARNESSES as readonly string[]).includes(value)),
+    id: row.id, name: row.name, harnesses: [...MCP_HARNESSES],
     enabled: row.enabled === 1, delivery, created_at: row.created_at, updated_at: row.updated_at
   };
   if (row.transport === 'stdio') {
@@ -239,8 +235,4 @@ function toServer(row: Row): McpServer {
 
 function parseJson<T>(value: string, fallback: T): T {
   try { return JSON.parse(value) as T; } catch { return fallback; }
-}
-
-function unique<T>(values: T[]): T[] {
-  return [...new Set(values)];
 }
