@@ -696,7 +696,12 @@ async function createApplicationResources(
   let mcpCodeMode: McpCodeModeService | null = null;
   // Only Patterm's own servers: the user manages native Codex servers in Codex.
   defer(codexAppServer.onMcpStartupFailure((processId, failure) => {
-    const server = mcpServerRegistry.forHarness('codex').find((entry) => entry.name === failure.server);
+    const codexServers = mcpServerRegistry.forHarness('codex');
+    const server = codexServers.find((entry) => entry.name === failure.server)
+      ?? codexServers.find((entry) =>
+        failure.server === `patterm_${entry.name}`
+        || (failure.server.startsWith(`patterm_${entry.name}_`) && /^\d+$/.test(failure.server.slice(`patterm_${entry.name}_`.length)))
+      );
     if (server) raiseNotification({ processId, source: 'runtime', kind: 'failure', ...codexMcpStartupNotice(server, failure.error), dedupeKey: `mcp-startup:${server.name}` });
   }));
   const mcpServers = new McpServerActions(mcpServerRegistry, mcpOAuth, new McpServerImportService(mcpServerRegistry, { env: resolvedEnv }), {

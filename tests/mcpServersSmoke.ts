@@ -11,7 +11,7 @@ import { buildSync } from 'esbuild';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { McpServerActions } from '../app/Actions/McpServerActions';
-import { claudeMcpServers, codexMcpOverrides, codexMcpStartupNotice, headersHelperCommand, openCodeMcpConfigs } from '../app/Harness/McpDelivery';
+import { claudeMcpServers, codexMcpOverrides, codexMcpStartupNotice, headersHelperCommand, openCodeMcpConfigs, readCodexNativeMcpConfig } from '../app/Harness/McpDelivery';
 import { McpHelperAccess, MCP_HELPER_CUTOVER_KEY } from '../app/MCP/McpHelperAccess';
 import { McpSocketServer } from '../app/MCP/McpSocketServer';
 import { McpToolRegistry } from '../app/MCP/ToolRegistry';
@@ -211,6 +211,30 @@ async function main(): Promise<void> {
     assert.ok(!codex.join(' ').includes('secret'), 'secrets stay out of Codex arguments');
     assert.ok(codex.includes('mcp_servers.linear-acme.bearer_token_env_var="PATTERM_MCP_PROXY"'));
     assert.ok(codex.join(' ').includes('--mcp-proxy-headers'));
+    // Opposite-transport collisions with native Codex config.toml entries never
+    // merge `command` and `url` under the same table.
+    const codexHome = path.join(dir, 'codex-home');
+    const codexWork = path.join(dir, 'codex-work', 'sub');
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(path.join(dir, 'codex-work', '.codex'), { recursive: true });
+    fs.mkdirSync(codexWork, { recursive: true });
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), [
+      '[mcp_servers.linear-acme]', 'command = "node"', 'args = ["linear.js"]', '',
+      '[mcp_servers.railway]', 'url = "https://railway.example/mcp"', ''
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'codex-work', '.codex', 'config.toml'), [
+      '[mcp_servers.open]', 'command = "node"', 'args = ["open.js"]', ''
+    ].join('\n'));
+    const nativeCodex = readCodexNativeMcpConfig({ CODEX_HOME: codexHome }, codexWork);
+    const codexResolved = codexMcpOverrides(servers, patterm, nativeCodex);
+    assert.ok(codexResolved.includes('mcp_servers.linear-acme.enabled=false'), 'user-level colliding stdio server is disabled');
+    assert.ok(codexResolved.includes(`mcp_servers.patterm_linear-acme.url="${patterm.httpProxyUrl}/${remote.id}"`), 'Patterm HTTP server mounts under non-colliding key');
+    assert.ok(!codexResolved.some((entry) => entry.startsWith('mcp_servers.linear-acme.url=')), 'never mixes url onto native stdio table');
+    assert.ok(codexResolved.includes('mcp_servers.railway.enabled=false'), 'user-level colliding HTTP server is disabled');
+    assert.ok(codexResolved.some((entry) => entry.startsWith('mcp_servers.patterm_railway.command=')), 'Patterm stdio server mounts under non-colliding key');
+    assert.ok(!codexResolved.some((entry) => entry.startsWith('mcp_servers.railway.command=')), 'never mixes command onto native HTTP table');
+    assert.ok(!codexResolved.includes('mcp_servers.open.enabled=false'), 'project-only native entry is not disabled so untrusted projects stay valid');
+    assert.ok(codexResolved.includes(`mcp_servers.patterm_open.url="${patterm.httpProxyUrl}/${open.id}"`), 'project-only collision still mounts under non-colliding key');
     const linear = servers.find((server) => server.name === 'linear-acme')!;
     for (const error of ['failed to refresh OAuth tokens: invalid_grant', 'requires OAuth reauthentication. Run codex mcp login linear-acme.', 'not logged in']) {
       const notice = codexMcpStartupNotice(linear, error);
