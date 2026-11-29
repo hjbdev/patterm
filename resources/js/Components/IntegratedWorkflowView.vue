@@ -36,7 +36,8 @@
               id: agent.taskId,
               label: agent.label,
               kind: 'Agent',
-              status: agentTaskStatus(agent.state)
+              status: agentTaskStatus(agent.state),
+              terminal: agent.state === 'completed' || agent.state === 'failed'
             })"
           >
             <IntegratedTaskStatusIcon :status="agentTaskStatus(agent.state)" class="mt-0.5" />
@@ -99,6 +100,7 @@ export interface WorkflowDrillTarget {
   label: string;
   kind?: string;
   status?: IntegratedTask['status'];
+  terminal?: boolean;
 }
 
 const props = defineProps<{ workflow: IntegratedWorkflowOutput }>();

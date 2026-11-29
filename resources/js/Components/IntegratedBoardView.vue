@@ -23,7 +23,8 @@
               id: member.taskId,
               label: member.name,
               kind: member.role || 'Worker',
-              status: memberTaskStatus(member.status)
+              status: memberTaskStatus(member.status),
+              terminal: member.status === 'killed'
             })"
           >
             <span class="h-2 w-2 shrink-0 rounded-full" :class="memberDotClass(member.status)" aria-hidden="true" />
@@ -69,6 +70,7 @@ export interface BoardDrillTarget {
   label: string;
   kind?: string;
   status?: IntegratedTask['status'];
+  terminal?: boolean;
 }
 
 defineProps<{ board: IntegratedBoardOutput }>();

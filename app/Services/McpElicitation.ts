@@ -43,6 +43,9 @@ export interface ElicitationRequest {
   mode?: string | undefined;
   schema?: unknown;
   url?: string | undefined;
+  // Antigravity ask_question pairs optional `<key>_other` string properties
+  // alongside choice fields. Keep this off for standard MCP/Claude/Codex forms.
+  pairOtherFields?: boolean | undefined;
 }
 
 // Unsupported property shapes are dropped. A form whose every property was
@@ -63,7 +66,9 @@ export function elicitationForm(request: ElicitationRequest): ElicitationForm {
   const schema = record(request.schema);
   const required = new Set(Array.isArray(schema.required) ? schema.required.filter((key): key is string => typeof key === 'string') : []);
   const properties = record(schema.properties);
-  const { otherKeys, pairs } = pairedOtherFields(properties, required);
+  const { otherKeys, pairs } = request.pairOtherFields === true
+    ? pairedOtherFields(properties, required)
+    : { otherKeys: new Set<string>(), pairs: new Map<string, string>() };
   const fields = Object.entries(properties).flatMap(([key, value]) => {
     if (otherKeys.has(key)) return [];
     const field = elicitationField(key, record(value), required.has(key));
@@ -79,7 +84,7 @@ function pairedOtherFields(properties: JsonRecord, required: Set<string>): { oth
   const pairs = new Map<string, string>();
   for (const [key, value] of Object.entries(properties)) {
     const candidate = `${key}_other`;
-    if (!Object.hasOwn(properties, candidate) || required.has(candidate)) continue;
+    if (required.has(key) || !Object.hasOwn(properties, candidate) || required.has(candidate)) continue;
     const field = elicitationField(key, record(value), required.has(key));
     if (!field || (field.type !== 'string' && field.type !== 'multiselect') || !field.options.length) continue;
     if (!isPairedOtherProperty(record(properties[candidate]))) continue;

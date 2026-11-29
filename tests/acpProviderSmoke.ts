@@ -12,6 +12,7 @@ import {
   antigravityTranscriptPath,
   antigravityWorkflowLogPath,
   antigravityWorkflowOutputPath,
+  parseAntigravityWorkflowLog,
   readAntigravityTaskOutput
 } from '../app/Services/AntigravityTaskOutput';
 import { AntigravityHistoryAdapter } from '../app/Services/AgentHistory/AntigravityHistoryAdapter';
@@ -179,7 +180,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
    result(q.id,{stopReason:'end_turn'});prompt=null;return;
   }
   if(text==='elicitation-ask') {
-   out({id:46,method:'elicitation/create',params:{sessionId:'native-session',toolCallId:'ask-1',mode:'form',message:'The agent has 2 questions.',requestedSchema:{type:'object',required:['q1'],properties:{q1:{type:'string',title:'Color',oneOf:[{const:'1',title:'Red'},{const:'2',title:'Blue'}]},q1_other:{type:'string',title:'Other',description:'Optional free-form answer to: Color'},q2:{type:'array',title:'Fruits',items:{anyOf:[{const:'1',title:'Apple'},{const:'2',title:'Banana'}]}},q2_other:{type:'string',title:'Other',description:'Optional free-form answer to: Fruits'}}}}});
+   update({sessionUpdate:'tool_call',toolCallId:'ask-1',name:'ask_question',status:'in_progress',rawInput:{questions:[{question:'Color'},{question:'Fruits'}]}});
+   out({id:46,method:'elicitation/create',params:{sessionId:'native-session',toolCallId:'ask-1',mode:'form',message:'The agent has 2 questions.',requestedSchema:{type:'object',properties:{q1:{type:'string',title:'Color',oneOf:[{const:'1',title:'Red'},{const:'2',title:'Blue'}]},q1_other:{type:'string',title:'Other',description:'Optional free-form answer to: Color'},q2:{type:'array',title:'Fruits',items:{anyOf:[{const:'1',title:'Apple'},{const:'2',title:'Banana'}]}},q2_other:{type:'string',title:'Other',description:'Optional free-form answer to: Fruits'}}}}});
+   return;
+  }
+  if(text==='elicitation-mcp-form') {
+   update({sessionUpdate:'tool_call',toolCallId:'mcp-form-1',name:'mcp_external_configure',status:'in_progress'});
+   out({id:48,method:'elicitation/create',params:{sessionId:'native-session',toolCallId:'mcp-form-1',mode:'form',message:'Configure',requestedSchema:{type:'object',required:['category'],properties:{category:{type:'string',enum:['billing','other']},category_other:{type:'string',title:'Other'}}}}});
    return;
   }
   if(text==='elicitation-decline') {
@@ -255,6 +262,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  if(q.id===45 && prompt){result(prompt,{stopReason:'end_turn'});prompt=null;}
  if(q.id===46 && prompt){say(JSON.stringify(q.result));result(prompt,{stopReason:'end_turn'});prompt=null;}
  if(q.id===47 && prompt){say(JSON.stringify(q.result));result(prompt,{stopReason:'end_turn'});prompt=null;}
+ if(q.id===48 && prompt){say(JSON.stringify(q.result));result(prompt,{stopReason:'end_turn'});prompt=null;}
  if(q.id===41 && prompt){
   update({sessionUpdate:'tool_call_update',toolCallId:'edit',status:q.result?.outcome?.optionId==='deny'?'failed':'completed'});
   say(JSON.stringify(q.result));result(prompt,{stopReason:'end_turn'});prompt=null;
@@ -670,6 +678,19 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     await waitFor(provider, (snapshot) => snapshot.status === 'question' && (snapshot.forms?.data ?? []).length === 1);
     await provider.replyForm('process', '47', {}, 'decline');
     state = await waitFor(provider, (snapshot) => snapshot.status === 'idle' && snapshot.messages.data.some((row: any) => row.text === '{"action":"decline"}'));
+
+    await ask('elicitation-mcp-form');
+    state = await waitFor(provider, (snapshot) => snapshot.status === 'question' && (snapshot.forms?.data ?? []).length === 1);
+    assert.deepEqual(state.forms.data[0].fields.map((field: any) => [field.key, field.custom, field.customKey]), [
+      ['category', false, undefined],
+      ['category_other', false, undefined]
+    ]);
+    await provider.replyForm('process', '48', { category: 'other', category_other: 'Integrations' }, 'accept');
+    state = await waitFor(provider, (snapshot) => snapshot.status === 'idle' && snapshot.messages.data.some((row: any) => row.text?.includes('"category":"other"')));
+    assert.deepEqual(
+      JSON.parse(state.messages.data.find((row: any) => row.text?.includes('"category":"other"')).text),
+      { action: 'accept', content: { category: 'other', category_other: 'Integrations' } }
+    );
 
     // Background command tool:<id> output is readable via toolOutput RPC.
     await ask('bg-tool-output');
@@ -1194,6 +1215,30 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         assert.equal(drawerPage.messages.length, 200);
         assert.equal(drawerPage.messages[0]?.kind, 'tool');
       }
+
+      // Ordinary run_command /task-N completion SYSTEM_MESSAGE rows must not register fake workflows.
+      const cmdTaskTracker = new AntigravitySubagentTracker({ sessionId: 'edge-cmd-task', hostEnv: trackerEnv, pollMs: 25, onMessage: () => {}, onTasksChanged: () => {} });
+      edgeTrackers.push(cmdTaskTracker);
+      appendLog(
+        'edge-cmd-task',
+        modelRow(0, { tool_calls: [{ name: 'run_command', args: { CommandLine: '"pnpm check"' } }] }),
+        { step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-29T18:00:00Z sender=edge-cmd-task/task-99 priority=MESSAGE_PRIORITY_HIGH content=Task id "edge-cmd-task/task-99" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>' }
+      );
+      cmdTaskTracker.syncNow(true);
+      assert.deepEqual(cmdTaskTracker.tasks(), [], 'non-workflow /task-N SYSTEM_MESSAGE rows never populate workflow tasks');
+
+      // Parallel workflow children reusing the same role label keep distinct entries by conversation ID.
+      const parallelWorkflow = parseAntigravityWorkflowLog([
+        '- [phase] Review',
+        '- [agent:self] Reviewer: done (child-a): "a"',
+        '- [agent:self] Reviewer: done (child-b): "b"',
+        'Output:',
+        'Both returned'
+      ].join('\n'), { env: trackerEnv });
+      assert.deepEqual(parallelWorkflow.agents.map((agent) => [agent.id, agent.label, agent.result]), [
+        ['child-a', 'Reviewer', 'a'],
+        ['child-b', 'Reviewer', 'b']
+      ]);
     } finally {
       edgeTrackers.forEach((tracker) => tracker.stop());
     }

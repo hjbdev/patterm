@@ -121,7 +121,7 @@ export function antigravityParentSubagentIds(parentSessionId: string, env: NodeJ
     for (const entry of fs.readdirSync(tasksDir)) {
       if (!/^task-\d+\.log$/.test(entry)) continue;
       const log = fs.readFileSync(path.join(tasksDir, entry), 'utf8');
-      for (const match of log.matchAll(/\(([A-Za-z0-9_-]{1,128})\)/g)) addId(match[1]);
+      for (const match of log.matchAll(/^\s*(?:-\s+)?\[agent:[^\]]+\][^\n]*\(([A-Za-z0-9_-]{1,128})\)/gm)) addId(match[1]);
     }
   } catch { /* no workflow task logs yet */ }
   // Swarm members.json lists every member's conversation_id.
@@ -236,6 +236,7 @@ export function parseAntigravityWorkflowLog(
 
   const phases: IntegratedWorkflowPhase[] = [];
   const agents: IntegratedWorkflowAgent[] = [];
+  const unidentified = new Set<IntegratedWorkflowAgent>();
   const logs: string[] = [];
   let currentPhase: IntegratedWorkflowPhase | null = null;
 
@@ -266,18 +267,21 @@ export function parseAntigravityWorkflowLog(
             : 'pending';
       const transcriptFile = conversationId ? antigravityTranscriptPath(conversationId, env) : null;
       const inspectable = Boolean(transcriptFile && fs.existsSync(transcriptFile));
-      const existing = agents.find((candidate) =>
-        (conversationId && candidate.id === conversationId)
-        || (candidate.label === label && candidate.phaseIndex === currentPhase?.index)
-      );
+      const existing = conversationId
+        ? agents.find((candidate) => !unidentified.has(candidate) && candidate.id === conversationId)
+          ?? agents.find((candidate) => unidentified.has(candidate) && candidate.label === label && candidate.phaseIndex === currentPhase?.index)
+        : agents.find((candidate) => unidentified.has(candidate) && candidate.label === label && candidate.phaseIndex === currentPhase?.index);
       if (existing) {
-        if (conversationId) existing.id = conversationId;
+        if (conversationId) {
+          unidentified.delete(existing);
+          existing.id = conversationId;
+        }
         existing.state = state;
         if (agentResult) existing.result = agentResult;
         if (inspectable && conversationId) existing.taskId = conversationId;
         existing.inspectable = inspectable;
       } else {
-        agents.push({
+        const created: IntegratedWorkflowAgent = {
           id: conversationId ?? `agy-agent-${agents.length + 1}`,
           label,
           ...(currentPhase ? { phaseIndex: currentPhase.index, phaseTitle: currentPhase.title } : {}),
@@ -285,7 +289,9 @@ export function parseAntigravityWorkflowLog(
           ...(agentResult ? { result: agentResult } : {}),
           ...(inspectable && conversationId ? { taskId: conversationId } : {}),
           inspectable
-        });
+        };
+        if (!conversationId) unidentified.add(created);
+        agents.push(created);
       }
       continue;
     }
@@ -296,15 +302,18 @@ export function parseAntigravityWorkflowLog(
       const conversationId = startMatch[3] && CONVERSATION_ID.test(startMatch[3]) ? startMatch[3] : undefined;
       const transcriptFile = conversationId ? antigravityTranscriptPath(conversationId, env) : null;
       const inspectable = Boolean(transcriptFile && fs.existsSync(transcriptFile));
-      if (!agents.some((candidate) => (conversationId && candidate.id === conversationId) || (candidate.label === label && candidate.phaseIndex === currentPhase?.index))) {
-        agents.push({
+      const duplicate = Boolean(conversationId && agents.some((candidate) => !unidentified.has(candidate) && candidate.id === conversationId));
+      if (!duplicate) {
+        const created: IntegratedWorkflowAgent = {
           id: conversationId ?? `agy-agent-${agents.length + 1}`,
           label,
           ...(currentPhase ? { phaseIndex: currentPhase.index, phaseTitle: currentPhase.title } : {}),
           state: 'running',
           ...(inspectable && conversationId ? { taskId: conversationId } : {}),
           inspectable
-        });
+        };
+        if (!conversationId) unidentified.add(created);
+        agents.push(created);
       }
       continue;
     }

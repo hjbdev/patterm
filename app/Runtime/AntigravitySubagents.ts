@@ -574,9 +574,16 @@ export class AntigravitySubagentTracker {
           const wfMatch = /\bsender=[A-Za-z0-9_-]{1,128}\/task-(\d{1,12})\b[^\n]*\bcontent=([\s\S]*?)(?:\n<\/SYSTEM_MESSAGE>|$)/.exec(row.content);
           if (wfMatch?.[1]) {
             const step = wfMatch[1];
-            const wf = this.registerWorkflow(step, 'Workflow');
             const body = wfMatch[2] ?? '';
-            wf.status = /\bWorkflow\s+"[^"]+"\s+failed\b/i.test(body) || /^Task id [^\n]+ failed/i.test(body) ? 'failed' : 'completed';
+            const wfHeader = /\bWorkflow\s+"([^"]+)"\s+(completed|failed|stopped)\./i.exec(body);
+            const wf = this.workflows.get(`wf:${step}`) ?? (wfHeader ? this.registerWorkflow(step, wfHeader[1]!) : undefined);
+            if (!wf) continue;
+            const outcome = wfHeader?.[2]?.toLowerCase();
+            wf.status = outcome === 'failed' || /^Task id [^\n]+ failed/i.test(body)
+              ? 'failed'
+              : outcome === 'stopped'
+                ? 'stopped'
+                : 'completed';
             wf.settled = true;
             wf.logSize = -1;
             continue;
@@ -777,7 +784,7 @@ export class AntigravitySubagentTracker {
       const logText = logPath && logSize > 0 ? readUtf8Safe(logPath) : '';
       const outputText = outPath && outputSize > 0 ? readUtf8Safe(outPath) : '';
       if (!logText && !outputText) continue;
-      for (const match of (logText || outputText).matchAll(/\(([A-Za-z0-9_-]{1,128})\)/g)) {
+      for (const match of (logText || outputText).matchAll(/^\s*(?:-\s+)?\[agent:[^\]]+\][^\n]*\(([A-Za-z0-9_-]{1,128})\)/gm)) {
         if (match[1]) this.addOwnedChild(match[1]);
       }
       const parsed = parseAntigravityWorkflowLog(logText, {

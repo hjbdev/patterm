@@ -94,6 +94,7 @@ interface DrillTarget {
   label: string;
   kind?: string;
   status?: IntegratedTask['status'];
+  terminal?: boolean;
 }
 
 const props = defineProps<{ processId: string; task: IntegratedTask; projectPath?: string | null; canStop: boolean; stopping: boolean }>();
@@ -102,14 +103,21 @@ const emit = defineEmits<{ close: []; stop: [] }>();
 const root = ref<HTMLElement>();
 const textViewport = ref<HTMLElement>();
 const drillStack = ref<DrillTarget[]>([]);
+const active = computed(() => {
+  const leaf = drillStack.value.at(-1);
+  if (!leaf) return taskIsActive(props.task);
+  return !leaf.terminal && taskIsActive(props.task);
+});
 const currentTarget = computed(() => {
   const leaf = drillStack.value.at(-1);
   if (!leaf) return props.task;
+  const leafStatus = leaf.status ?? 'completed';
+  const status = !active.value && leafStatus === 'running' ? props.task.status : leafStatus;
   return {
     id: leaf.id,
     label: leaf.label,
     ...(leaf.kind ? { kind: leaf.kind } : {}),
-    status: leaf.status ?? 'completed',
+    status,
     stoppable: false
   } satisfies IntegratedTask;
 });
@@ -129,7 +137,6 @@ const loadingOlder = ref(false);
 const olderError = ref('');
 const loading = ref(false);
 const error = ref('');
-const active = computed(() => taskIsActive(currentTarget.value));
 let version: string | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let generation = 0;
@@ -248,9 +255,9 @@ watch(() => props.task.id, () => {
 watch(currentTaskId, (id, oldId) => {
   if (id !== oldId) reset();
 });
-// One last read picks up the final output once the task settles.
+// Refresh immediately when active transitions in either direction (settling or waking).
 watch(active, (running, wasRunning) => {
-  if (wasRunning && !running) void read();
+  if (wasRunning !== running) void read();
   schedule();
 });
 

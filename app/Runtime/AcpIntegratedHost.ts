@@ -753,13 +753,17 @@ function receive(frame: Row): void {
       return;
     }
     const id = String(frame.id);
+    const toolCallId = typeof params.toolCallId === 'string' ? params.toolCallId : '';
+    const toolRow = toolCallId ? messages.find((row) => row.id === `tool:${toolCallId}`) : undefined;
+    const pairOtherFields = toolRow?.tool?.name === 'ask_question';
     const form = elicitationForm({
       id,
       message: String(params.message ?? ''),
       title: typeof params.title === 'string' ? params.title : undefined,
       mode: typeof params.mode === 'string' ? params.mode : undefined,
       schema: params.requestedSchema,
-      url: typeof params.url === 'string' ? params.url : undefined
+      url: typeof params.url === 'string' ? params.url : undefined,
+      pairOtherFields
     });
     forms.set(id, { id, rpcId: frame.id, form });
     block = null; backgroundActivity(); state(); publish({ kind: 'pending' }); return;

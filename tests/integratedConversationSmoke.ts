@@ -560,9 +560,9 @@ assert.equal(normaliseUsage({ lastModelActivityAt: 'yesterday' }), null);
   const form = elicitationForm({
     id: 'f1',
     message: 'Questions',
+    pairOtherFields: true,
     schema: {
       type: 'object',
-      required: ['q1'],
       properties: {
         q1: { type: 'string', title: 'Color', oneOf: [{ const: '1', title: 'Red' }, { const: '2', title: 'Blue' }] },
         q1_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: Color' },
@@ -578,6 +578,25 @@ assert.equal(normaliseUsage({ lastModelActivityAt: 'yesterday' }), null);
   assert.deepEqual(elicitationContent(form, { q1: '1', q2: ['1', 'Mango'] }), { q1: '1', q2: ['1'], q2_other: 'Mango' });
   assert.deepEqual(elicitationContent(form, { q1: 'Purple' }), { q1_other: 'Purple' });
   assert.deepEqual(elicitationContent(form, { q1_other: 'Green' }), { q1_other: 'Green' });
+
+  // Standard MCP / Claude / Codex forms never collapse `<key>_other` into `customKey`.
+  const standardForm = elicitationForm({
+    id: 'f2',
+    message: 'Choose a category',
+    schema: {
+      type: 'object',
+      required: ['category'],
+      properties: {
+        category: { type: 'string', enum: ['billing', 'other'] },
+        category_other: { type: 'string', title: 'Other' }
+      }
+    }
+  });
+  assert.deepEqual(standardForm.fields.map((field) => [field.key, field.required, field.custom, field.customKey]), [
+    ['category', true, false, undefined],
+    ['category_other', false, false, undefined]
+  ]);
+  assert.deepEqual(elicitationContent(standardForm, { category: 'other', category_other: 'Integrations' }), { category: 'other', category_other: 'Integrations' });
 }
 
 console.log('integrated conversation smoke passed');
