@@ -250,11 +250,11 @@ export class McpServerActions {
   }
 
   socketHandlers(access: McpHelperAccess): McpServerSocketHandlers {
-    // A helper gets only enabled servers assigned to its agent's harness.
+    // A helper gets only enabled servers for active agents.
     const allowed = (serverId: string, caller: McpHelperCaller): McpServer => {
       const server = this.registry.get(serverId);
-      const harness = access.harness(caller);
-      if (!server.enabled || (harness && !(server.harnesses as string[]).includes(harness))) throw new Error(`${server.name} is not enabled for this agent`);
+      access.harness(caller);
+      if (!server.enabled) throw new Error(`${server.name} is not enabled for this agent`);
       return server;
     };
     const remote = (serverId: string, caller: McpHelperCaller): McpHttpServer => {

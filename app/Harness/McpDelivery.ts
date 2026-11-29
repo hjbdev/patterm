@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { parse as parseToml } from 'smol-toml';
 import type { McpServerSpec } from './HarnessProvider';
 import type { McpLaunchServer } from '../Services/McpServerRegistry';
 import { escapeCmdArgument } from '../Platform/Executable';
+import { userHome } from '../Platform/ServiceProcess';
 
 // A public marker, never a credential. Supplying a bearer disables Codex's
 // native OAuth lookup; the helper authenticates the proxy in a separate header.
@@ -65,13 +69,92 @@ export function claudeMcpServers(
   }));
 }
 
+export interface CodexNativeMcpConfig {
+  transports: Map<string, Set<'stdio' | 'http'>>;
+  names: Set<string>;
+}
+
+// Reads Codex's native config.toml layers (system, user, and project; read-only)
+// to detect existing `[mcp_servers.<name>]` entries whose transport differs from
+// a Patterm Direct server. Codex merges `-c` overrides field-by-field onto
+// native tables, so mixing `command` and `url` under the same name prevents
+// Codex from starting.
+export function readCodexNativeMcpConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  cwd?: string,
+  options: { systemConfigDir?: string } = {}
+): CodexNativeMcpConfig {
+  const transports = new Map<string, Set<'stdio' | 'http'>>();
+  const names = new Set<string>();
+  const systemDir = options.systemConfigDir ?? (process.platform === 'win32'
+    ? path.join(env.ProgramData || 'C:\\ProgramData', 'OpenAI', 'Codex')
+    : '/etc/codex');
+  const codexHome = env.CODEX_HOME || path.join(userHome(env), '.codex');
+  const seen = new Set<string>();
+
+  const ingest = (filePath: string) => {
+    const resolved = path.resolve(filePath);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    const parsed = readTomlFile(resolved);
+    const mcpServers = parsed?.mcp_servers;
+    if (!mcpServers || typeof mcpServers !== 'object' || Array.isArray(mcpServers)) return;
+    for (const [name, raw] of Object.entries(mcpServers as Record<string, unknown>)) {
+      names.add(name);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const table = raw as Record<string, unknown>;
+      const found: Array<'stdio' | 'http'> = [];
+      if (typeof table.url === 'string' && table.url.trim()) found.push('http');
+      if (typeof table.command === 'string' && table.command.trim()) found.push('stdio');
+      if (!found.length) continue;
+      let set = transports.get(name);
+      if (!set) {
+        set = new Set();
+        transports.set(name, set);
+      }
+      for (const transport of found) set.add(transport);
+    }
+  };
+
+  ingest(path.join(systemDir, 'config.toml'));
+  ingest(path.join(systemDir, 'managed_config.toml'));
+  ingest(path.join(codexHome, 'config.toml'));
+  if (cwd) {
+    const projectPaths: string[] = [];
+    let current = path.resolve(cwd);
+    for (;;) {
+      projectPaths.push(path.join(current, '.codex', 'config.toml'));
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+    for (const filePath of projectPaths.reverse()) ingest(filePath);
+  }
+
+  return { transports, names };
+}
+
 // Codex `-c` values appear in `ps` and in Patterm's process records, so a
 // local server with environment runs through the exec bridge, which fetches
 // it from Patterm. `enabled = true` overrides a same-named native entry that
-// is turned off.
-export function codexMcpOverrides(servers: McpLaunchServer[], patterm: McpServerSpec): string[] {
+// is turned off. When a native entry uses the opposite transport, mount
+// Patterm's server under a non-colliding `patterm_<name>` key so Codex never
+// merges `command` and `url` and keeps the native server intact.
+export function codexMcpOverrides(
+  servers: McpLaunchServer[],
+  patterm: McpServerSpec,
+  native?: CodexNativeMcpConfig
+): string[] {
+  const used = new Set<string>([
+    'patterm',
+    ...servers.map((server) => server.name),
+    ...(native?.names ?? [])
+  ]);
   return servers.flatMap((server) => {
-    const key = `mcp_servers.${server.name}`;
+    const existing = native?.transports.get(server.name);
+    const collides = existing !== undefined && [...existing].some((transport) => transport !== server.transport);
+    const targetName = collides ? uniqueCodexServerName(server.name, used) : server.name;
+    const key = `mcp_servers.${targetName}`;
     if (server.transport === 'http') {
       if (!patterm.httpProxyUrl) throw new Error('Patterm MCP HTTP proxy is unavailable');
       return [
@@ -89,6 +172,25 @@ export function codexMcpOverrides(servers: McpLaunchServer[], patterm: McpServer
       `${key}.enabled=true`
     ];
   });
+}
+
+function uniqueCodexServerName(name: string, used: Set<string>): string {
+  let candidate = `patterm_${name}`;
+  let index = 2;
+  while (used.has(candidate)) {
+    candidate = `patterm_${name}_${index++}`;
+  }
+  used.add(candidate);
+  return candidate;
+}
+
+function readTomlFile(filePath: string): Record<string, unknown> | null {
+  try {
+    const parsed = parseToml(fs.readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
 }
 
 export function openCodeMcpConfigs(servers: McpLaunchServer[], patterm: McpServerSpec): Record<string, Record<string, unknown>> {

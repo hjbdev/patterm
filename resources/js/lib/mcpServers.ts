@@ -2,7 +2,6 @@ import { computed, onScopeDispose, readonly, ref, shallowRef, watch } from 'vue'
 import { topicChanged, topicRead, useTopicRefresh } from './serverQuery';
 
 export type McpHarness = 'claude' | 'codex' | 'opencode' | 'agy';
-export const MCP_HARNESSES: readonly McpHarness[] = ['claude', 'codex', 'opencode', 'agy'];
 export type McpDeliveryMode = 'codemode' | 'direct';
 export type McpToolPolicy = 'allow' | 'ask' | 'deny';
 
@@ -35,7 +34,7 @@ export interface McpSignInState { signed_in: boolean; expires_at: string | null;
 interface McpServerCommon {
   id: string;
   name: string;
-  harnesses: McpHarness[];
+  harnesses?: McpHarness[];
   enabled: boolean;
   delivery: McpDeliveryMode;
   override_count: number;
@@ -82,7 +81,6 @@ export interface McpServerDraft {
   command: string;
   args: string;
   env: KeyValueRow[];
-  harnesses: McpHarness[];
   enabled: boolean;
   delivery: McpDeliveryMode;
 }
@@ -347,7 +345,6 @@ export function newMcpServerDraft(): McpServerDraft {
     command: '',
     args: '',
     env: [],
-    harnesses: [...MCP_HARNESSES],
     enabled: true,
     delivery: 'codemode'
   };
@@ -367,7 +364,7 @@ function recordFromRows(rows: KeyValueRow[]): Record<string, string> {
 }
 
 export function draftFromServer(server: McpServerView): McpServerDraft {
-  const draft = { ...newMcpServerDraft(), id: server.id, name: server.name, transport: server.transport, harnesses: [...server.harnesses], enabled: server.enabled, delivery: server.delivery ?? 'codemode' };
+  const draft = { ...newMcpServerDraft(), id: server.id, name: server.name, transport: server.transport, enabled: server.enabled, delivery: server.delivery ?? 'codemode' };
   if (server.transport === 'http') {
     return {
       ...draft,
@@ -389,7 +386,6 @@ export function payloadFromDraft(draft: McpServerDraft): Record<string, unknown>
   const common = {
     ...(draft.id ? { id: draft.id } : {}),
     name: draft.name.trim(),
-    harnesses: [...draft.harnesses],
     enabled: draft.enabled,
     delivery: draft.delivery
   };

@@ -111,6 +111,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Enabled MCP servers in Settings › MCP servers now apply to every harness
+  automatically (including servers added before Antigravity support), and the
+  per-harness server toggles have been removed.
 - A failed tool call stays in its group instead of splitting the run of calls
   around it. The group's header counts the failures, such as "Used 22 Bash ·
   1 failed", and the call shows in red once the group is opened.
