@@ -8,6 +8,7 @@ import { AcpProviderService } from '../app/Services/AcpProviderService';
 import { serializeRuntimeState } from '../app/Agents/SessionRuntimeState';
 import { AntigravitySubagentTracker } from '../app/Runtime/AntigravitySubagents';
 import {
+  antigravityParentSubagentIds,
   antigravitySwarmDir,
   antigravityTranscriptPath,
   antigravityWorkflowLogPath,
@@ -1239,6 +1240,32 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         ['child-a', 'Reviewer', 'a'],
         ['child-b', 'Reviewer', 'b']
       ]);
+
+      // Trailing parenthetical tags inside workflow result text (such as "(P1)") must not
+      // hijack child conversation ID ownership in either tracker or disk fallback checks.
+      const p1ChildId = '254ea2d0-e285-4339-9593-465ae0009080';
+      const p1PendingChildId = '354ea2d0-e285-4339-9593-465ae0009081';
+      appendLog(p1ChildId, modelRow(0, { status: 'DONE', content: 'Found a failing test.' }));
+      const p1LogPath = antigravityWorkflowLogPath('edge-wf-p1', '4', trackerEnv)!;
+      fs.mkdirSync(path.dirname(p1LogPath), { recursive: true });
+      fs.writeFileSync(
+        p1LogPath,
+        [
+          '- [phase] Review',
+          `- [agent:self] Reviewer: done (${p1ChildId}): "Failing regression (P1)"`,
+          `- [agent:self] Verifier: running (${p1PendingChildId}): "Pending check (P2)"`,
+          'Output:',
+          'Review complete'
+        ].join('\n')
+      );
+      const p1Tracker = new AntigravitySubagentTracker({ sessionId: 'edge-wf-p1', hostEnv: trackerEnv, pollMs: 25, onMessage: () => {}, onTasksChanged: () => {} });
+      edgeTrackers.push(p1Tracker);
+      p1Tracker.observeToolCall('tool:wf-p1', 'run_workflow', { Description: 'Review' }, 'Tool is running as a background task with task id: edge-wf-p1/task-4', null);
+      assert.equal(p1Tracker.hasTask(p1ChildId), true);
+      assert.equal(p1Tracker.hasTask(p1PendingChildId), true);
+      assert.equal(p1Tracker.hasTask('P1'), false);
+      assert.equal(p1Tracker.hasTask('P2'), false);
+      assert.deepEqual([...antigravityParentSubagentIds('edge-wf-p1', trackerEnv)], [p1ChildId, p1PendingChildId]);
     } finally {
       edgeTrackers.forEach((tracker) => tracker.stop());
     }

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import type { IntegratedConversationMessage, IntegratedTask, IntegratedWorkflowOutput } from '../Services/IntegratedConversation';
 import {
   antigravityTranscriptPath,
+  antigravityWorkflowAgentIds,
   antigravityWorkflowLogPath,
   antigravityWorkflowOutputPath,
   extractAntigravitySubagentId,
@@ -784,15 +785,15 @@ export class AntigravitySubagentTracker {
       const logText = logPath && logSize > 0 ? readUtf8Safe(logPath) : '';
       const outputText = outPath && outputSize > 0 ? readUtf8Safe(outPath) : '';
       if (!logText && !outputText) continue;
-      for (const match of (logText || outputText).matchAll(/^\s*(?:-\s+)?\[agent:[^\]]+\][^\n]*\(([A-Za-z0-9_-]{1,128})\)/gm)) {
-        if (match[1]) this.addOwnedChild(match[1]);
-      }
       const parsed = parseAntigravityWorkflowLog(logText, {
         title: wf.label,
         ...(wf.settled ? { status: wf.status === 'failed' ? 'failed' : wf.status === 'stopped' ? 'stopped' : 'completed' } : {}),
         outputText,
         env: this.options.hostEnv
       });
+      for (const id of antigravityWorkflowAgentIds(parsed)) {
+        this.addOwnedChild(id);
+      }
       if (parsed.title && wf.label === 'Workflow') wf.label = parsed.title;
       if (!wf.settled && (parsed.status === 'completed' || parsed.status === 'failed' || parsed.status === 'stopped')) {
         wf.status = parsed.status;

@@ -80,6 +80,15 @@ export function extractAntigravitySubagentId(value: unknown): string | null {
   return uri?.[1] ?? null;
 }
 
+/** Extracts non-synthetic child conversation IDs from a parsed Antigravity workflow log. */
+export function antigravityWorkflowAgentIds(workflow: IntegratedWorkflowOutput): string[] {
+  const ids: string[] = [];
+  for (const agent of workflow.agents) {
+    if (agent.taskId || !agent.id.startsWith('agy-agent-')) ids.push(agent.taskId ?? agent.id);
+  }
+  return ids;
+}
+
 // Subagent, workflow child, and swarm worker conversation IDs spawned by a
 // parent session, read from its native disk artifacts. Used to check ownership
 // even after a host restart.
@@ -115,13 +124,13 @@ export function antigravityParentSubagentIds(parentSessionId: string, env: NodeJ
   }
   if (!CONVERSATION_ID.test(parentSessionId)) return ids;
   const generated = path.join(antigravityBrainDir(env), parentSessionId, '.system_generated');
-  // Workflow task logs record spawned agent conversation IDs in parens.
+  // Workflow task logs record spawned agent conversation IDs; reuse the workflow parser.
   const tasksDir = path.join(generated, 'tasks');
   try {
     for (const entry of fs.readdirSync(tasksDir)) {
       if (!/^task-\d+\.log$/.test(entry)) continue;
       const log = fs.readFileSync(path.join(tasksDir, entry), 'utf8');
-      for (const match of log.matchAll(/^\s*(?:-\s+)?\[agent:[^\]]+\][^\n]*\(([A-Za-z0-9_-]{1,128})\)/gm)) addId(match[1]);
+      for (const id of antigravityWorkflowAgentIds(parseAntigravityWorkflowLog(log, { env }))) addId(id);
     }
   } catch { /* no workflow task logs yet */ }
   // Swarm members.json lists every member's conversation_id.
