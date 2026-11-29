@@ -130,6 +130,9 @@ import { sendAgentInput } from './Services/AgentInputService';
 import { BotInbox } from './Services/BotInbox';
 import { ensurePersonalProject } from './Services/PersonalProject';
 import { McpServerRegistry } from './Services/McpServerRegistry';
+import { McpHubService } from './Services/McpHubService';
+import { McpPermissionGate } from './Services/McpPermissionGate';
+import { McpCodeModeService } from './Services/McpCodeModeService';
 import { codexMcpStartupNotice } from './Harness/McpDelivery';
 import { McpOAuthService } from './Services/McpOAuthService';
 import { McpServerImportService } from './Services/McpServerImportService';
@@ -677,6 +680,20 @@ async function createApplicationResources(
     log: (event, data) => debugLog.write('mcp-servers', event, data)
   });
   defer(() => mcpOAuth.dispose());
+  const mcpHub = new McpHubService(mcpServerRegistry, mcpOAuth, {
+    env: resolvedEnv,
+    onCatalogChanged: () => mcpSocketServer?.notifyCatalogChanged(),
+    log: (event, data) => debugLog.write('mcp-hub', event, data)
+  });
+  defer(() => mcpHub.dispose());
+  const mcpPermissionGate = new McpPermissionGate(mcpServerRegistry, {
+    onChanged: (processId) => integrated.notifyMcpPermissionsChanged(processId),
+    onRuleSaved: () => notifyChanged(['mcp-servers'])
+  });
+  defer(() => mcpPermissionGate.dispose());
+  integrated.setMcpPermissions(mcpPermissionGate);
+  let mcpRegistry: McpToolRegistry | null = null;
+  let mcpCodeMode: McpCodeModeService | null = null;
   // Only Patterm's own servers: the user manages native Codex servers in Codex.
   defer(codexAppServer.onMcpStartupFailure((processId, failure) => {
     const server = mcpServerRegistry.forHarness('codex').find((entry) => entry.name === failure.server);
@@ -685,7 +702,12 @@ async function createApplicationResources(
   const mcpServers = new McpServerActions(mcpServerRegistry, mcpOAuth, new McpServerImportService(mcpServerRegistry, { env: resolvedEnv }), {
     redirectsToOrigin: Boolean(options.publicOrigin),
     env: resolvedEnv,
-    onChanged: () => notifyChanged(['mcp-servers'])
+    hub: mcpHub,
+    pattermTools: () => mcpRegistry?.publicTools() ?? [],
+    onChanged: () => {
+      notifyChanged(['mcp-servers']);
+      mcpSocketServer?.notifyCatalogChanged();
+    }
   });
   const launchingIdentities = new LaunchingMcpIdentities();
   const mcpServerHandlers = mcpServers.socketHandlers(new McpHelperAccess(database, (token) => openCodeServer.isBridgeToken(token), launchingIdentities));
@@ -954,8 +976,28 @@ async function createApplicationResources(
     assistantMemory,
     launchingIdentities,
     crossHost,
-    discord
+    discord,
+    codeMode: () => mcpCodeMode
   });
+  mcpRegistry = mcp;
+  mcpCodeMode = new McpCodeModeService(
+    mcp,
+    mcpServerRegistry,
+    mcpHub,
+    mcpPermissionGate,
+    (context) => {
+      const identity = context.identity;
+      if (!identity) return { harness: null, processId: null };
+      const launchingHarness = launchingIdentities.harness(identity);
+      const row = database.connection.prepare('select harness, process_id from sessions where mcp_identity = ? and exited_at is null')
+        .get(identity) as { harness: string | null; process_id: string | null } | undefined;
+      return {
+        harness: row?.harness ?? launchingHarness ?? null,
+        processId: row?.process_id ?? null
+      };
+    },
+    notifyChanged
+  );
   registerAutoSummaryControl(mcp, autoSummaryActions);
   registerSemanticSearchTools(mcp, semanticSearchActions);
   registerTabLayoutTools(mcp, new TabLayoutActions(database, settings));

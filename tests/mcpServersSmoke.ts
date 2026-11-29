@@ -20,6 +20,9 @@ import { McpOAuthService } from '../app/Services/McpOAuthService';
 import { McpServerImportService } from '../app/Services/McpServerImportService';
 import { McpServerRegistry } from '../app/Services/McpServerRegistry';
 import { McpHttpProxyService } from '../app/Services/McpHttpProxyService';
+import { McpHubService } from '../app/Services/McpHubService';
+import { McpPermissionGate, PATTERM_SERVER_KEY } from '../app/Services/McpPermissionGate';
+import { McpCodeModeService } from '../app/Services/McpCodeModeService';
 
 import { removeTree } from './fixtures/TempTree';
 // A minimal authorization server and MCP server: discovery, dynamic client
@@ -87,7 +90,19 @@ async function startFakeService() {
       if (message.method === 'initialize') {
         return json(200, { jsonrpc: '2.0', id: message.id, result: { protocolVersion: message.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1' } } });
       }
-      if (message.method === 'tools/list') return json(200, { jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] } });
+      if (message.method === 'tools/list') {
+        return json(200, {
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            tools: [
+              { name: 'echo', description: 'Echo arguments back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } },
+              { name: 'read_item', description: 'Read an item.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, annotations: { readOnlyHint: true } },
+              { name: 'mutate_item', description: 'Update an item.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, annotations: { readOnlyHint: false } }
+            ]
+          }
+        });
+      }
       if (message.method === 'tools/call') return json(200, { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify(message.params) }] } });
       return json(200, { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } });
     }
@@ -158,12 +173,17 @@ async function main(): Promise<void> {
     assert.throws(() => registry.save({ name: 'patterm', transport: 'stdio', command: 'x' }), /reserved/);
     assert.throws(() => registry.save({ name: 'bad name', transport: 'stdio', command: 'x' }), /letters/);
     assert.throws(() => registry.save({ name: 'x', transport: 'http', url: 'ftp://example.com' }), /http/);
-    const local = registry.save({ name: 'railway', transport: 'stdio', command: 'railway', args: ['mcp'], env: { RAILWAY_TOKEN: 'secret' }, harnesses: ['claude', 'codex'] });
-    const remote = registry.save({ name: 'linear-acme', transport: 'http', url: `${service.base}/mcp` });
-    const open = registry.save({ name: 'open', transport: 'http', url: 'https://example.com/mcp', auth: 'none' });
+    const local = registry.save({ name: 'railway', transport: 'stdio', command: 'railway', args: ['mcp'], env: { RAILWAY_TOKEN: 'secret' }, harnesses: ['claude', 'codex'], delivery: 'direct' });
+    const remote = registry.save({ name: 'linear-acme', transport: 'http', url: `${service.base}/mcp`, delivery: 'direct' });
+    const open = registry.save({ name: 'open', transport: 'http', url: 'https://example.com/mcp', auth: 'none', delivery: 'direct' });
+    const pooled = registry.save({ name: 'pooled-notes', transport: 'http', url: 'https://notes.example.com/mcp', auth: 'none' });
+    assert.equal(pooled.delivery, 'codemode', 'new servers default to code mode');
     assert.throws(() => registry.save({ name: 'LINEAR-ACME', transport: 'stdio', command: 'x' }), /already exists/);
-    assert.deepEqual(registry.forHarness('codex').map((server) => server.name), ['linear-acme', 'open', 'railway']);
+    assert.deepEqual(registry.forHarness('codex').map((server) => server.name), ['linear-acme', 'open', 'railway'], 'codex receives only direct servers natively');
+    assert.deepEqual(registry.forHarnessCodeMode('codex').map((server) => server.name), ['pooled-notes'], 'code-mode servers are routed through Patterm hub');
+    assert.deepEqual(registry.forHarness('opencode').map((server) => server.name), ['linear-acme', 'open', 'pooled-notes'], 'opencode receives all assigned servers directly');
     assert.equal(registry.forHarness('codex').find((server) => server.name === 'open')?.transport === 'http' && (registry.forHarness('codex').find((server) => server.name === 'open') as { managedHeaders: boolean }).managedHeaders, false);
+    registry.delete(pooled.id);
 
     // Delivery: secrets never appear in configs or arguments for remote servers.
     const patterm = { httpProxyUrl: 'http://127.0.0.1:12345', command: '/usr/bin/node', args: ['/opt/patterm/shim.js'], env: { ELECTRON_RUN_AS_NODE: '1', PATTERM_MCP_SOCKET: '/tmp/p.sock', PATTERM_MCP_IDENTITY: 'mcp_1' } };
@@ -300,7 +320,7 @@ async function main(): Promise<void> {
     const actions = new McpServerActions(registry, oauth, importer, { redirectsToOrigin: false });
     const tested = await actions.test({ id: remote.id });
     assert.equal(tested.error, null);
-    assert.deepEqual(tested.tools, ['echo']);
+    assert.deepEqual(tested.tools, ['echo', 'read_item', 'mutate_item']);
     const unreachable = registry.save({ name: 'missing', transport: 'stdio', command: path.join(dir, 'no-such-command') });
     assert.equal((await actions.test({ id: unreachable.id })).ok, false);
     assert.deepEqual(await actions.pasteCallback({ url: 'https://example.com/' }), { handled: false });
@@ -397,7 +417,7 @@ async function main(): Promise<void> {
     } } }));
     service.state.access = 'at-revoked-by-proxy';
     service.state.refresh = (JSON.parse(String((database.connection.prepare('select tokens from mcp_server_credentials where server_id = ?').get(remote.id) as { tokens: string }).tokens)) as { refresh_token: string }).refresh_token;
-    assert.deepEqual((await proxied.listTools()).tools.map((entry) => entry.name), ['echo'], 'Patterm refreshes upstream credentials through the proxy');
+    assert.deepEqual((await proxied.listTools()).tools.map((entry) => entry.name), ['echo', 'read_item', 'mutate_item'], 'Patterm refreshes upstream credentials through the proxy');
     assert.deepEqual((await proxied.callTool({ name: 'echo', arguments: { text: 'through Patterm' } })).content,
       [{ type: 'text', text: JSON.stringify({ name: 'echo', arguments: { text: 'through Patterm' } }) }]);
     if (process.env.PATTERM_TEST_CODEX) {
@@ -447,10 +467,104 @@ async function main(): Promise<void> {
     service.state.access = 'at-revoked';
     service.state.refresh = (JSON.parse(String((database.connection.prepare('select tokens from mcp_server_credentials where server_id = ?').get(remote.id) as { tokens: string }).tokens)) as { refresh_token: string }).refresh_token;
     const listedByBridge = await bridged.listTools();
-    assert.deepEqual(listedByBridge.tools.map((entry) => entry.name), ['echo']);
+    assert.deepEqual(listedByBridge.tools.map((entry) => entry.name), ['echo', 'read_item', 'mutate_item']);
     assert.deepEqual((await bridged.callTool({ name: 'echo', arguments: { text: 'through the bridge' } })).content,
       [{ type: 'text', text: JSON.stringify({ name: 'echo', arguments: { text: 'through the bridge' } }) }]);
     await bridged.close();
+
+    // Code mode (Psychoscript) + hub + per-tool permission gate.
+    registry.save({ id: remote.id, name: remote.name, transport: 'http', url: `${service.base}/mcp`, delivery: 'codemode', enabled: true });
+    const hub = new McpHubService(registry, oauth);
+    cleanups.push(() => hub.dispose());
+    const permChanges: string[] = [];
+    const gate = new McpPermissionGate(registry, { onChanged: (processId) => permChanges.push(processId) });
+    cleanups.push(() => gate.dispose());
+    const pattermReg = new McpToolRegistry();
+    pattermReg.register(
+      { name: 'todo_create', namespace: 'todo', description: 'Create a todo.', inputSchema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] } },
+      (args) => ({ created: (args as { title?: string }).title })
+    );
+    pattermReg.register(
+      { name: 'todo_delete', namespace: 'todo', description: 'Delete a todo.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
+      (args) => ({ deleted: (args as { id?: string }).id })
+    );
+    const codeMode = new McpCodeModeService(
+      pattermReg,
+      registry,
+      hub,
+      gate,
+      () => ({ harness: 'agy', processId: 'proc_agy' })
+    );
+
+    const overview = await codeMode.help({}, { identity: 'mcp_agy' }) as { namespaces: Array<{ server: string; namespace: string }> };
+    assert.ok(overview.namespaces.some((n) => n.server === 'patterm' && n.namespace === 'patterm'), 'patterm namespace is present');
+    assert.ok(overview.namespaces.some((n) => n.server === 'linear-acme' && n.namespace === 'linear_acme'), 'hyphenated server names become valid JS identifiers');
+    const serverHelp = await codeMode.help({ server: 'linear-acme' }, { identity: 'mcp_agy' }) as { tools: Array<{ name: string; policy: string }> };
+    assert.deepEqual(serverHelp.tools.map((t) => [t.name, t.policy]), [['echo', 'ask'], ['read_item', 'allow'], ['mutate_item', 'ask']], 'external reads allow by default while writes and unannotated tools ask');
+
+    // Chaining non-destructive Patterm peripheral + read-only external MCP tool runs with zero prompts.
+    const autoRun = await codeMode.execute({
+      code: 'const [todo, item] = await Promise.all([patterm.todo_create({ title: "Ship hub" }), linear_acme.read_item({ id: "LIN-1" })]); return { todo, item };'
+    }, { identity: 'mcp_agy' });
+    assert.equal(autoRun.ok, true, `code mode auto run failed: ${JSON.stringify(autoRun.error)}`);
+    assert.deepEqual(autoRun.value, {
+      todo: { created: 'Ship hub' },
+      item: { name: 'read_item', arguments: { id: 'LIN-1' } }
+    });
+    assert.equal(autoRun.calls.length, 2);
+
+    // Unannotated / write external tool asks; Allow once lets it run once, Always allow saves global rule.
+    const oncePromise = codeMode.execute({ code: 'return await linear_acme.echo({ text: "once" })' }, { identity: 'mcp_agy' });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const pendingOnce = gate.pendingFor('proc_agy');
+    assert.equal(pendingOnce.length, 1);
+    assert.equal(pendingOnce[0]!.action, 'linear-acme.echo');
+    assert.equal(gate.reply('proc_agy', pendingOnce[0]!.id, 'once'), true);
+    const onceResult = await oncePromise;
+    assert.equal(onceResult.ok, true);
+    assert.deepEqual(onceResult.value, { name: 'echo', arguments: { text: 'once' } });
+
+    const alwaysPromise = codeMode.execute({ code: 'return await linear_acme.mutate_item({ id: "LIN-2" })' }, { identity: 'mcp_agy' });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const pendingAlways = gate.pendingFor('proc_agy');
+    assert.equal(pendingAlways.length, 1);
+    assert.equal(pendingAlways[0]!.action, 'linear-acme.mutate_item');
+    gate.reply('proc_agy', pendingAlways[0]!.id, 'always');
+    assert.equal((await alwaysPromise).ok, true);
+    assert.equal(registry.getToolPermission(remote.id, 'mutate_item'), 'allow', 'Always allow persists a global rule');
+    // Second call runs without prompting.
+    const secondMutate = await codeMode.execute({ code: 'return await linear_acme.mutate_item({ id: "LIN-3" })' }, { identity: 'mcp_agy' });
+    assert.equal(secondMutate.ok, true);
+    assert.equal(gate.pendingFor('proc_agy').length, 0);
+
+    // Deny rule blocks immediately.
+    registry.setToolPermission(remote.id, 'mutate_item', 'deny');
+    const deniedRun = await codeMode.execute({ code: 'return await linear_acme.mutate_item({ id: "LIN-4" })' }, { identity: 'mcp_agy' });
+    assert.equal(deniedRun.ok, false);
+    assert.equal(deniedRun.error?.kind, 'PermissionDenied');
+
+    // Destructive Patterm peripheral tool asks and propagates user denial feedback.
+    const destructivePromise = codeMode.execute({ code: 'return await patterm.todo_delete({ id: "t1" })' }, { identity: 'mcp_agy' });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const pendingDestructive = gate.pendingFor('proc_agy');
+    assert.equal(pendingDestructive.length, 1);
+    assert.equal(pendingDestructive[0]!.action, 'patterm.todo_delete');
+    gate.reply('proc_agy', pendingDestructive[0]!.id, 'reject', 'keep that todo');
+    const destructiveResult = await destructivePromise;
+    assert.equal(destructiveResult.ok, false);
+    assert.match(destructiveResult.error?.message ?? '', /keep that todo/);
+
+    // Actions permission views & overrides work for both external servers and Patterm.
+    const permActions = new McpServerActions(registry, oauth, new McpServerImportService(registry, { home: dir }), {
+      redirectsToOrigin: false,
+      hub,
+      pattermTools: () => pattermReg.publicTools()
+    });
+    const pattermPerms = await permActions.listToolPermissions({ server_key: PATTERM_SERVER_KEY });
+    assert.equal(pattermPerms.tools.find((t) => t.name === 'todo_delete')?.default_policy, 'ask');
+    assert.equal(pattermPerms.tools.find((t) => t.name === 'todo_create')?.default_policy, 'allow');
+    permActions.setToolPermission({ server_key: remote.id, tool_name: 'mutate_item', policy: null });
+    assert.equal(registry.getToolPermission(remote.id, 'mutate_item'), null, 'null resets override back to default');
 
     console.log('mcp servers smoke passed');
   } finally {

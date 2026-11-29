@@ -99,7 +99,9 @@ export class McpSocketServer {
 
   private handleConnection(socket: net.Socket): void {
     this.sockets.add(socket);
+    const disconnect = new AbortController();
     socket.once('close', () => {
+      disconnect.abort(new Error('MCP client disconnected'));
       this.sockets.delete(socket);
       this.catalogSubscribers.delete(socket);
     });
@@ -107,7 +109,7 @@ export class McpSocketServer {
     const lines = createInterface({ input: socket, crlfDelay: Infinity });
     lines.on('line', (line) => {
       if (line.trim()) {
-        void this.handleLine(line, socket);
+        void this.handleLine(line, socket, disconnect.signal);
       }
     });
     socket.on('error', () => {
@@ -115,7 +117,7 @@ export class McpSocketServer {
     });
   }
 
-  private async handleLine(line: string, socket: net.Socket): Promise<void> {
+  private async handleLine(line: string, socket: net.Socket, signal: AbortSignal): Promise<void> {
     let id: unknown = null;
     try {
       const request = JSON.parse(line) as SocketRequest;
@@ -155,7 +157,7 @@ export class McpSocketServer {
       // Only Patterm's own UI acts as the owner. A socket caller is always an
       // agent, and the registry refuses an identity it doesn't know.
       if (!identity) throw new Error('MCP call has no Patterm agent identity. Start the agent from Patterm.');
-      const result = await this.registry.callPublic(request.tool, request.args, { identity });
+      const result = await this.registry.callPublic(request.tool, request.args, { identity, signal });
       const topics = this.registry.changedTopics(request.tool);
       if (topics.length) this.notifyChanged?.(topics);
       this.write(socket, { id, result });

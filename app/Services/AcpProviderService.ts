@@ -79,9 +79,10 @@ export class AcpProviderService implements AgentAdapter {
     const key = randomUUID();
     const socketPath = path.join(directory, `${key}.sock`);
     const configPath = path.join(directory, `${key}.json`);
-    // agy drops the largest MCP tools once their declarations pass its size
-    // budget, so Patterm declares its most used tools and a gateway to the rest.
-    const patterm = { ...input.mcp, env: { ...input.mcp.env, PATTERM_MCP_GATEWAY: '1' } };
+    // agy has a shared MCP tool declaration budget and no native code mode, so
+    // Patterm declares core orchestration tools plus help/execute and routes
+    // peripheral Patterm tools and code-mode external servers through it.
+    const patterm = { ...input.mcp, env: { ...input.mcp.env, PATTERM_MCP_CODEMODE: '1' } };
     const servers = { ...claudeMcpServers(input.mcpServers ?? [], input.mcp, { httpNative: false }), patterm };
     const mcpServers = Object.entries(servers).map(([name, value]) => {
       const server = value as { command: string; args: string[]; env: Record<string, string> };

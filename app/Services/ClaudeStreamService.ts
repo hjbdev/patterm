@@ -103,7 +103,7 @@ export class ClaudeStreamService implements AgentAdapter {
     const socketPath = path.join(directory, `${key}.sock`);
     const configPath = path.join(directory, `${key}.json`);
     const mcpConfigPath = path.join(directory, `${key}-mcp.json`);
-    const patterm = { command: input.mcp.command, args: input.mcp.args, env: input.mcp.env };
+    const patterm = { command: input.mcp.command, args: input.mcp.args, env: { ...input.mcp.env, PATTERM_MCP_CODEMODE: '1' } };
     const mcpConfig = { mcpServers: { ...claudeMcpServers(input.mcpServers ?? [], input.mcp), patterm } };
     fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), { mode: 0o600 });
     // Memory reaches Claude through a prompt hook that takes the file the host

@@ -74,6 +74,7 @@ import { REMOTE_READ_TOOLS, type CrossHostService } from '../Services/CrossHostS
 import { isUserProjectKind } from '../Services/PersonalProject';
 import { processStatusSetInput, statusSetInput, type StatusLabelActions } from '../Actions/StatusLabelActions';
 import { STATUS_LABEL_COLORS, createStatusLabelInput, type StatusLabel } from '../Services/StatusLabels';
+import { DEFAULT_EXECUTE_TIMEOUT_SECONDS, MAX_EXECUTE_TIMEOUT_SECONDS, type McpCodeModeService } from '../Services/McpCodeModeService';
 
 const CONVERSATION_OUTPUT_HINT = 'Use get_conversation_output for the latest answer, turn state, last report, and older messages.';
 
@@ -139,11 +140,13 @@ interface RegistryServices {
   bots?: Pick<BotService, 'allows'> & Partial<Pick<BotService, 'handlesRequests'>>;
   assistantInbox?: Pick<BotInbox, 'hold'>;
   assistantMemory?: AssistantMemoryService;
-  launchingIdentities?: Pick<LaunchingMcpIdentities, 'role'>;
+  launchingIdentities?: Pick<LaunchingMcpIdentities, 'role' | 'harness'>;
   routines?: RoutineService;
   crossHost?: CrossHostService;
   // Bots' Discord connections, for discord_reply and Settings › Bots.
   discord?: Pick<DiscordService, 'reply' | 'status' | 'list' | 'setToken' | 'enabledFor' | 'anyEnabled'>;
+  // Code-mode sandbox for peripheral Patterm tools and external MCP servers.
+  codeMode?: () => McpCodeModeService | null;
 }
 
 const processRestartInput = z.object({ process_id: z.string().min(1) });
@@ -310,9 +313,14 @@ const timerReportInput = timerIdleInput;
 
 const projectIdInput = z.object({ project_id: z.string().min(1) });
 const helpInput = z.object({
-  tool: z.string().min(1).optional().describe('A tool name, for its full description, usage notes and schema. Omit to list tools.'),
-  query: z.string().trim().max(200).optional().describe('Words that listed tools must all match, in their name or description.')
+  tool: z.string().min(1).optional().describe('A tool name (or "server.tool") for its full description, signature, schema, and permission policy. Omit to list tools.'),
+  server: z.string().trim().min(1).max(100).optional().describe('List tools on one namespace, such as "patterm" or an external MCP server name.'),
+  query: z.string().trim().max(200).optional().describe('Words that listed tools must all match across server, name, and description.')
 });
+const executeInput = z.object({
+  code: z.string().min(1).max(200_000).describe('Plain JavaScript (ES2024 strict mode, top-level await and return; no TypeScript syntax). Call tools as async methods on their namespace, e.g. return await patterm.todo_list({}).'),
+  timeout_seconds: z.number().int().min(1).max(MAX_EXECUTE_TIMEOUT_SECONDS).default(DEFAULT_EXECUTE_TIMEOUT_SECONDS).optional().describe(`Execution time limit in seconds (default ${DEFAULT_EXECUTE_TIMEOUT_SECONDS}, max ${MAX_EXECUTE_TIMEOUT_SECONDS}). Pauses while waiting for user approval.`)
+}).strict();
 
 const terminalProcessInput = z.object({
   process_id: z.string().min(1),
@@ -1799,18 +1807,53 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     {
       name: 'help',
       namespace: 'meta',
-      description: 'Return one tool\'s schema and usage notes, or list the tools you can call.',
+      description: 'Inspect or search tools across Patterm and configured external MCP servers. Returns signatures, descriptions, schemas, and permission policies.',
       inputSchema: { type: 'object' },
-      usageNotes: ['Use when a tool needs detailed guidance, such as revision guards or lease renewal. Without tool, it lists each tool with the first sentence of its description; query narrows the list.']
+      usageNotes: ['Pass tool (or "server.tool") for one tool\'s full schema, server to list one MCP server\'s tools, or query to search across all available namespaces.']
     },
     (args, context) => {
       const input = helpInput.parse(args);
+      const codeMode = services.codeMode?.();
+      if (codeMode) return codeMode.help(input, context);
       if (input.tool) return registry.helpPublic(input.tool);
       const words = (input.query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
       const tools = registry.publicTools(context)
         .filter((tool) => words.every((word) => `${tool.name} ${tool.description}`.toLowerCase().includes(word)))
         .map((tool) => ({ name: tool.name, description: tool.description.split(/(?<=\.)\s/)[0] }));
       return { tools };
+    }
+  );
+
+  const EXECUTE_BASE_DESCRIPTION = 'Run plain JavaScript in Patterm\'s confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures.';
+  registry.register(
+    {
+      name: 'execute',
+      namespace: 'meta',
+      changes: [],
+      description: EXECUTE_BASE_DESCRIPTION,
+      describe: (context) => {
+        const codeMode = services.codeMode?.();
+        if (!codeMode) return EXECUTE_BASE_DESCRIPTION;
+        const namespaces = codeMode.namespaceListFor(context);
+        return `${EXECUTE_BASE_DESCRIPTION} Available namespaces: ${namespaces.join(', ')}.`;
+      },
+      unavailable: (context) => {
+        if (!services.codeMode?.()) return 'Code mode is unavailable.';
+        // OpenCode runs its own native code mode and fetches its shared catalog
+        // without an agent identity.
+        if (!context.identity) return 'Code mode requires a Patterm agent identity.';
+        const harness = services.launchingIdentities?.harness?.(context.identity)
+          ?? (services.database.connection.prepare('select harness from sessions where mcp_identity = ? and exited_at is null').get(context.identity) as { harness?: string } | undefined)?.harness;
+        if (harness === 'opencode') return 'OpenCode uses its built-in code mode.';
+        return null;
+      },
+      inputSchema: { type: 'object', required: ['code'] }
+    },
+    (args, context) => {
+      const codeMode = services.codeMode?.();
+      if (!codeMode) throw new Error('Code mode is unavailable.');
+      const input = executeInput.parse(args);
+      return codeMode.execute(input, context, context.signal);
     }
   );
 
@@ -2647,6 +2690,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     timer_resume: timerIdInput,
     whoami: z.object({ include_tools: z.boolean().optional() }),
     'help': helpInput,
+    'execute': executeInput,
     search_conversation_history: conversationHistoryToolInput,
     'search': searchArtifactsInput,
     'history_list': historyListInput,

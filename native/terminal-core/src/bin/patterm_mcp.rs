@@ -47,7 +47,8 @@ impl EnvConfig {
         let opencode_bridge = env::var("PATTERM_OPENCODE_BRIDGE")
             .ok()
             .filter(|s| !s.is_empty());
-        let gateway = env::var("PATTERM_MCP_GATEWAY").ok().as_deref() == Some("1");
+        let gateway = env::var("PATTERM_MCP_CODEMODE").ok().as_deref() == Some("1")
+            || env::var("PATTERM_MCP_GATEWAY").ok().as_deref() == Some("1");
         let catalogue_refresh_ms = env::var("PATTERM_MCP_CATALOGUE_REFRESH_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -968,14 +969,13 @@ fn parse_catalogue(value: Value) -> Result<Vec<ToolDescriptor>> {
     Ok(tools)
 }
 
-// Antigravity declares MCP tools only up to a shared size budget, about
-// 60 KB across every server, then drops the largest, with no way to call
-// them. Patterm's full catalogue alone nearly fills it. Its sessions get a
-// gateway instead: the tools agents call most, declared in full, plus help
-// to list and explain the rest and call to run them. Keep in step with
-// mcp/shim.ts.
-const GATEWAY_TOOLS: &[&str] = &[
+// Harnesses without native code mode (Antigravity, Codex, Claude) declare
+// Patterm's core orchestration tools directly plus `help` and `execute`,
+// routing peripheral Patterm tools and external MCP servers through code mode.
+// Keep in step with mcp/shim.ts.
+const CORE_TOOLS: &[&str] = &[
     "help",
+    "execute",
     "whoami",
     "get_project_status",
     "session_context",
@@ -995,48 +995,33 @@ const GATEWAY_TOOLS: &[&str] = &[
     "reference_attach",
     "worktree_create",
     "assistant_memory_search",
+    "stay_quiet",
+    "parent_request_reply",
+    "agent_request_reply",
+    "discord_reply",
+    "assistant_overview",
+    "assistant_memory_read",
+    "assistant_memory_write",
 ];
-const GATEWAY_CALL: &str = "call";
-
-fn gateway_call() -> ToolDescriptor {
-    ToolDescriptor {
-        name: GATEWAY_CALL.to_string(),
-        namespace: "meta".to_string(),
-        description: "Run any Patterm tool by name, including those this session does not declare directly. Call help first for the tool's schema and usage notes, then pass its arguments unchanged.".to_string(),
-        usage_notes: Vec::new(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "tool": { "type": "string", "minLength": 1, "description": "The Patterm tool name, such as todo_list." },
-                "arguments": { "type": "object", "description": "The tool's arguments, as its help schema describes." }
-            },
-            "required": ["tool"],
-            "additionalProperties": false
-        }),
-        annotations: None,
-    }
-}
 
 // The tools this session declares to its client.
-fn advertised(tools: Vec<ToolDescriptor>, gateway: bool) -> Vec<ToolDescriptor> {
-    if !gateway {
+fn advertised(tools: Vec<ToolDescriptor>, code_mode: bool) -> Vec<ToolDescriptor> {
+    if !code_mode {
         return tools;
     }
-    let mut core: Vec<ToolDescriptor> = tools
+    tools
         .into_iter()
-        .filter(|tool| GATEWAY_TOOLS.contains(&tool.name.as_str()))
-        .collect();
-    core.push(gateway_call());
-    core
+        .filter(|tool| CORE_TOOLS.contains(&tool.name.as_str()))
+        .collect()
 }
 
-fn describe_tool(tool: &ToolDescriptor, gateway: bool) -> String {
+fn describe_tool(tool: &ToolDescriptor, code_mode: bool) -> String {
     let mut parts = vec![tool.description.as_str()];
     if tool.namespace.starts_with("cli.") {
         parts.extend(tool.usage_notes.iter().map(String::as_str));
     }
-    if gateway && tool.name == "help" {
-        parts.push("This session declares only Patterm's most used tools: list the rest with help, then run them with call.");
+    if code_mode && tool.name == "help" {
+        parts.push("This session declares core Patterm tools directly; inspect peripheral Patterm tools and external MCP servers with help, then run them with execute.");
     }
     parts.join(" ")
 }
@@ -1512,22 +1497,6 @@ fn handle_tool_call(
         );
         return;
     }
-
-    // call forwards the named tool; its handler validates the arguments.
-    let (name, arguments) = if cfg.gateway && name == GATEWAY_CALL {
-        let inner = arguments
-            .get("tool")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let inner_args = match arguments.get("arguments") {
-            None | Some(Value::Null) => json!({}),
-            Some(value) => value.clone(),
-        };
-        (inner, inner_args)
-    } else {
-        (name, arguments)
-    };
 
     let mut req = Map::new();
     req.insert("tool".to_string(), json!(name));

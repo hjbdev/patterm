@@ -241,15 +241,15 @@ function isImage(value: unknown): value is { data: string; mimeType: string } {
   return Boolean(value && typeof value === 'object' && typeof (value as { data?: unknown }).data === 'string' && typeof (value as { mimeType?: unknown }).mimeType === 'string');
 }
 
-// Antigravity declares MCP tools only up to a shared size budget, about
-// 60 KB across every server, then drops the largest, with no way to call
-// them. Patterm's full catalogue alone nearly fills it. Its sessions get a
-// gateway instead: the tools agents call most, declared in full, plus help
-// to list and explain the rest and call to run them.
-const GATEWAY = process.env.PATTERM_MCP_GATEWAY === '1';
-// Chosen by how often agents across harnesses call them.
-const GATEWAY_TOOLS = new Set([
+// Harnesses without native code mode (Antigravity, Codex, Claude) declare
+// Patterm's core orchestration tools directly plus `help` and `execute`,
+// routing peripheral Patterm tools and external MCP servers through code mode.
+// Legacy PATTERM_MCP_GATEWAY=1 is still honoured for running hosts.
+const CODE_MODE = process.env.PATTERM_MCP_CODEMODE === '1' || process.env.PATTERM_MCP_GATEWAY === '1';
+// Keep in step with native/terminal-core/src/bin/patterm_mcp.rs.
+const CORE_TOOLS = new Set([
   'help',
+  'execute',
   'whoami',
   'get_project_status',
   'session_context',
@@ -268,35 +268,30 @@ const GATEWAY_TOOLS = new Set([
   'status_set',
   'reference_attach',
   'worktree_create',
-  'assistant_memory_search'
+  'assistant_memory_search',
+  // Role-gated orchestration tools; only present in catalogues for callers
+  // whose role exposes them (bots, assistant, parent agents).
+  'stay_quiet',
+  'parent_request_reply',
+  'agent_request_reply',
+  'discord_reply',
+  'assistant_overview',
+  'assistant_memory_read',
+  'assistant_memory_write'
 ]);
-const GATEWAY_CALL = 'call';
-
-const gatewayCall: McpToolDescriptor = {
-  name: GATEWAY_CALL,
-  namespace: 'meta',
-  description: 'Run any Patterm tool by name, including those this session does not declare directly. Call help first for the tool\'s schema and usage notes, then pass its arguments unchanged.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      tool: { type: 'string', minLength: 1, description: 'The Patterm tool name, such as todo_list.' },
-      arguments: { type: 'object', description: 'The tool\'s arguments, as its help schema describes.' }
-    },
-    required: ['tool'],
-    additionalProperties: false
-  }
-};
 
 // The tools this session declares to its client.
 function advertised(catalogue: McpToolDescriptor[]): McpToolDescriptor[] {
-  if (!GATEWAY) return catalogue;
-  return [...catalogue.filter((tool) => GATEWAY_TOOLS.has(tool.name)), gatewayCall];
+  if (!CODE_MODE) return catalogue;
+  return catalogue.filter((tool) => CORE_TOOLS.has(tool.name));
 }
 
 function describe(tool: McpToolDescriptor): string {
   const notes = tool.namespace.startsWith('cli.') ? tool.usageNotes ?? [] : [];
-  const gatewayNote = GATEWAY && tool.name === 'help' ? ['This session declares only Patterm\'s most used tools: list the rest with help, then run them with call.'] : [];
-  return [tool.description, ...notes, ...gatewayNote].join(' ');
+  const codeModeNote = CODE_MODE && tool.name === 'help'
+    ? ['This session declares core Patterm tools directly; inspect peripheral Patterm tools and external MCP servers with help, then run them with execute.']
+    : [];
+  return [tool.description, ...notes, ...codeModeNote].join(' ');
 }
 
 const SCHEMA_MAPS = new Set(['properties', 'patternProperties', '$defs', 'definitions']);
@@ -359,10 +354,7 @@ async function main(): Promise<void> {
   const servers: Array<{ server: McpServer; tools: Map<string, RegisteredTool> }> = [];
 
   const handler = (name: string) => async (args: Record<string, unknown>, context: { mcpReq: { _meta?: Record<string, unknown> } }) => {
-    const request = name === GATEWAY_CALL && GATEWAY
-      ? { tool: String(args.tool), args: args.arguments ?? {} }
-      : { tool: name, args };
-    const result = await registryRequest(request, context.mcpReq._meta);
+    const result = await registryRequest({ tool: name, args }, context.mcpReq._meta);
     // A result may carry screenshots for the agent to look at.
     const { mcp_images: images, ...rest } = result && typeof result === 'object' && !Array.isArray(result) ? result as { mcp_images?: unknown } : { mcp_images: undefined };
     const text = { type: 'text' as const, text: JSON.stringify(Array.isArray(images) ? rest : result, null, 2) };

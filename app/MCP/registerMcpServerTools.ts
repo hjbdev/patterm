@@ -5,7 +5,8 @@ import type { McpToolRegistry } from './ToolRegistry';
 export const MCP_SERVER_TOOLS = [
   'mcp_servers_list', 'mcp_servers_save', 'mcp_servers_delete', 'mcp_servers_import',
   'mcp_servers_test', 'mcp_servers_signin_start', 'mcp_servers_signin_complete',
-  'mcp_servers_signin_cancel', 'mcp_servers_signout', 'mcp_callback_paste'
+  'mcp_servers_signin_cancel', 'mcp_servers_signout', 'mcp_callback_paste',
+  'mcp_tool_permissions_list', 'mcp_tool_permissions_set'
 ] as const;
 
 export function registerMcpServerTools(registry: McpToolRegistry, actions: McpServerActions): void {
@@ -23,4 +24,6 @@ export function registerMcpServerTools(registry: McpToolRegistry, actions: McpSe
   hidden('mcp_servers_signin_cancel', 'Cancel a sign-in in progress.', false, (args) => actions.cancelSignIn(args));
   hidden('mcp_servers_signout', 'Forget a remote MCP server\'s tokens.', false, (args) => actions.signOut(args));
   hidden('mcp_callback_paste', 'Finish a sign-in from a pasted redirect address, if it belongs to one.', false, (args) => actions.pasteCallback(args));
+  hidden('mcp_tool_permissions_list', 'List tools and code-mode permission rules for Patterm or an MCP server.', false, (args) => actions.listToolPermissions(args));
+  hidden('mcp_tool_permissions_set', 'Set or reset a code-mode permission rule for one MCP tool.', true, (args) => actions.setToolPermission(args));
 }
