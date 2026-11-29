@@ -39,9 +39,6 @@
           <span v-if="statusLabel(server)" class="text-[11px] font-normal" :class="statusClass(server)">{{ statusLabel(server) }}</span>
           <span v-if="server.delivery === 'direct'" class="text-[11px] font-normal text-muted-foreground">Direct</span>
           <span v-if="!server.enabled" class="text-[11px] font-normal text-muted-foreground">Disabled</span>
-          <span class="flex items-center gap-1">
-            <AgentIcon v-for="harness in server.harnesses" :key="harness" :harness="harness" class="h-3 w-3 text-muted-foreground" :title="harnessLabel(harness)" />
-          </span>
         </template>
         <template #meta><span class="font-mono text-[11px]" :title="mcpServerSummary(server)">{{ mcpServerSummary(server) }}</span></template>
         <template #actions>
@@ -149,17 +146,6 @@
             <p class="mt-1 text-[11px] text-muted-foreground">Code mode pools this server in Patterm with per-tool permissions for Antigravity, Codex, and Claude. Use Direct for local servers that depend on the agent's working directory.</p>
           </fieldset>
 
-          <fieldset>
-            <legend class="text-xs text-muted-foreground">Give to</legend>
-            <div class="mt-2 flex flex-wrap gap-x-4 gap-y-2">
-              <label v-for="harness in MCP_HARNESSES" :key="harness" class="flex items-center gap-2 text-xs">
-                <Checkbox :model-value="editor.harnesses.includes(harness)" @update:model-value="setHarness(harness, Boolean($event))" />
-                <AgentIcon :harness="harness" class="h-3.5 w-3.5" />
-                {{ harnessLabel(harness) }}
-              </label>
-            </div>
-          </fieldset>
-
           <label class="flex items-center gap-2 text-xs">
             <Checkbox v-model="editor.enabled" />
             Enabled
@@ -229,7 +215,6 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from './ui/input';
 import { Switch } from './ui/switch';
 import { Textarea } from './ui/textarea';
-import AgentIcon from './AgentIcon.vue';
 import KeyValueEditor from './KeyValueEditor.vue';
 import SettingsChoice from './settings/SettingsChoice.vue';
 import SettingsItem from './settings/SettingsItem.vue';
@@ -238,7 +223,6 @@ import SettingsSection from './settings/SettingsSection.vue';
 import { autosave } from '../Composables/useSettingsAutosave';
 import { harnessLabel } from '../lib/harnesses';
 import {
-  MCP_HARNESSES,
   draftFromServer,
   errorMessage,
   mcpServerSummary,
@@ -246,7 +230,6 @@ import {
   newMcpServerDraft,
   openSignInPage,
   useMcpServers,
-  type McpHarness,
   type McpImportResult,
   type McpServerDraft,
   type McpServerView,
@@ -379,12 +362,6 @@ function openEditor(server: McpServerView | null): void {
   editorName.value = server?.name ?? '';
   editorError.value = '';
   editorOpen.value = true;
-}
-
-function setHarness(harness: McpHarness, checked: boolean): void {
-  const selected = new Set(editor.value.harnesses);
-  if (checked) selected.add(harness); else selected.delete(harness);
-  editor.value.harnesses = MCP_HARNESSES.filter((value) => selected.has(value));
 }
 
 async function submit(): Promise<void> {

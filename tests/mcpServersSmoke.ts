@@ -11,7 +11,7 @@ import { buildSync } from 'esbuild';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { McpServerActions } from '../app/Actions/McpServerActions';
-import { claudeMcpServers, codexMcpOverrides, codexMcpStartupNotice, headersHelperCommand, openCodeMcpConfigs } from '../app/Harness/McpDelivery';
+import { claudeMcpServers, codexMcpOverrides, codexMcpStartupNotice, headersHelperCommand, openCodeMcpConfigs, readCodexNativeMcpConfig } from '../app/Harness/McpDelivery';
 import { McpHelperAccess, MCP_HELPER_CUTOVER_KEY } from '../app/MCP/McpHelperAccess';
 import { McpSocketServer } from '../app/MCP/McpSocketServer';
 import { McpToolRegistry } from '../app/MCP/ToolRegistry';
@@ -177,11 +177,14 @@ async function main(): Promise<void> {
     const remote = registry.save({ name: 'linear-acme', transport: 'http', url: `${service.base}/mcp`, delivery: 'direct' });
     const open = registry.save({ name: 'open', transport: 'http', url: 'https://example.com/mcp', auth: 'none', delivery: 'direct' });
     const pooled = registry.save({ name: 'pooled-notes', transport: 'http', url: 'https://notes.example.com/mcp', auth: 'none' });
+    // Legacy rows saved with a subset of harnesses (e.g. before Antigravity existed) still apply to every harness.
+    database.connection.prepare('update mcp_servers set harnesses = ? where id = ?').run(JSON.stringify(['claude', 'codex']), pooled.id);
     assert.equal(pooled.delivery, 'codemode', 'new servers default to code mode');
     assert.throws(() => registry.save({ name: 'LINEAR-ACME', transport: 'stdio', command: 'x' }), /already exists/);
     assert.deepEqual(registry.forHarness('codex').map((server) => server.name), ['linear-acme', 'open', 'railway'], 'codex receives only direct servers natively');
     assert.deepEqual(registry.forHarnessCodeMode('codex').map((server) => server.name), ['pooled-notes'], 'code-mode servers are routed through Patterm hub');
-    assert.deepEqual(registry.forHarness('opencode').map((server) => server.name), ['linear-acme', 'open', 'pooled-notes'], 'opencode receives all assigned servers directly');
+    assert.deepEqual(registry.forHarnessCodeMode('agy').map((server) => server.name), ['pooled-notes'], 'legacy harness subsets still reach Antigravity in code mode');
+    assert.deepEqual(registry.forHarness('opencode').map((server) => server.name), ['linear-acme', 'open', 'pooled-notes', 'railway'], 'opencode receives all enabled servers directly');
     assert.equal(registry.forHarness('codex').find((server) => server.name === 'open')?.transport === 'http' && (registry.forHarness('codex').find((server) => server.name === 'open') as { managedHeaders: boolean }).managedHeaders, false);
     registry.delete(pooled.id);
 
@@ -208,6 +211,33 @@ async function main(): Promise<void> {
     assert.ok(!codex.join(' ').includes('secret'), 'secrets stay out of Codex arguments');
     assert.ok(codex.includes('mcp_servers.linear-acme.bearer_token_env_var="PATTERM_MCP_PROXY"'));
     assert.ok(codex.join(' ').includes('--mcp-proxy-headers'));
+    // Opposite-transport collisions with native Codex config.toml entries
+    // (system, user, or project) mount under `patterm_<name>` without mixing
+    // `command` and `url` or disabling the native server.
+    const codexSystem = path.join(dir, 'codex-system');
+    const codexHome = path.join(dir, 'codex-home');
+    const codexWork = path.join(dir, 'codex-work', 'sub');
+    fs.mkdirSync(codexSystem, { recursive: true });
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(path.join(dir, 'codex-work', '.codex'), { recursive: true });
+    fs.mkdirSync(codexWork, { recursive: true });
+    fs.writeFileSync(path.join(codexSystem, 'config.toml'), [
+      '[mcp_servers.linear-acme]', 'command = "node"', 'args = ["linear.js"]', ''
+    ].join('\n'));
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), [
+      '[mcp_servers.railway]', 'url = "https://railway.example/mcp"', ''
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'codex-work', '.codex', 'config.toml'), [
+      '[mcp_servers.open]', 'command = "node"', 'args = ["open.js"]', ''
+    ].join('\n'));
+    const nativeCodex = readCodexNativeMcpConfig({ CODEX_HOME: codexHome }, codexWork, { systemConfigDir: codexSystem });
+    const codexResolved = codexMcpOverrides(servers, patterm, nativeCodex);
+    assert.ok(codexResolved.includes(`mcp_servers.patterm_linear-acme.url="${patterm.httpProxyUrl}/${remote.id}"`), 'system-config collision mounts HTTP server under non-colliding key');
+    assert.ok(!codexResolved.some((entry) => entry.startsWith('mcp_servers.linear-acme.')), 'never mixes url onto or disables native system stdio table');
+    assert.ok(codexResolved.some((entry) => entry.startsWith('mcp_servers.patterm_railway.command=')), 'user-config collision mounts stdio server under non-colliding key');
+    assert.ok(!codexResolved.some((entry) => entry.startsWith('mcp_servers.railway.')), 'never mixes command onto or disables native user HTTP table');
+    assert.ok(codexResolved.includes(`mcp_servers.patterm_open.url="${patterm.httpProxyUrl}/${open.id}"`), 'project-config collision mounts under non-colliding key');
+    assert.ok(!codexResolved.some((entry) => entry.startsWith('mcp_servers.open.')), 'never touches native project table');
     const linear = servers.find((server) => server.name === 'linear-acme')!;
     for (const error of ['failed to refresh OAuth tokens: invalid_grant', 'requires OAuth reauthentication. Run codex mcp login linear-acme.', 'not logged in']) {
       const notice = codexMcpStartupNotice(linear, error);
@@ -324,7 +354,7 @@ async function main(): Promise<void> {
     const unreachable = registry.save({ name: 'missing', transport: 'stdio', command: path.join(dir, 'no-such-command') });
     assert.equal((await actions.test({ id: unreachable.id })).ok, false);
     assert.deepEqual(await actions.pasteCallback({ url: 'https://example.com/' }), { handled: false });
-    // Helpers get only enabled servers assigned to their agent's harness.
+    // Helpers get enabled servers for any active agent harness.
     const stamp = new Date().toISOString();
     database.connection.prepare(`insert into projects (id, name, path, created_at, updated_at) values ('project_1', 'p', ?, ?, ?)`).run(dir, stamp, stamp);
     const agent = (identity: string, harness: string, startedAt = stamp, exitedAt: string | null = null) => database.connection.prepare(
@@ -343,10 +373,10 @@ async function main(): Promise<void> {
     handlers.proxyHeaders = (server, caller) => proxy.headers(server, caller);
     const as = (identity: string | null, opencodeBridge?: unknown) => ({ identity, opencodeBridge });
     assert.deepEqual(handlers.exec(local.id, as('mcp_claude')), { command: 'railway', args: ['mcp'], env: { RAILWAY_TOKEN: 'secret' } });
-    assert.throws(() => handlers.exec(local.id, as('mcp_opencode')), /not enabled for this agent/, 'servers not assigned to the harness are refused');
+    assert.deepEqual(handlers.exec(local.id, as('mcp_opencode')), { command: 'railway', args: ['mcp'], env: { RAILWAY_TOKEN: 'secret' } }, 'enabled servers apply to every harness');
     assert.throws(() => handlers.exec(local.id, as('mcp_gone')), /Unknown or inactive agent identity/, 'exited agents are refused');
     assert.throws(() => handlers.exec(local.id, as('mcp_unknown')), /Unknown or inactive agent identity/);
-    assert.throws(() => handlers.exec(local.id, as(null, 'bridge-token')), /not enabled for this agent/, 'OpenCode helpers act for the opencode harness');
+    assert.deepEqual(handlers.exec(local.id, as(null, 'bridge-token')), { command: 'railway', args: ['mcp'], env: { RAILWAY_TOKEN: 'secret' } }, 'OpenCode helpers can use enabled servers');
     assert.throws(() => handlers.exec(local.id, as(null, 'forged')), /Invalid OpenCode bridge identity/);
     // Helpers without an identity work only while agents from before the cutover run.
     const cutover = (database.connection.prepare(`select value from settings where key = ?`).get(MCP_HELPER_CUTOVER_KEY) as { value: string }).value;
