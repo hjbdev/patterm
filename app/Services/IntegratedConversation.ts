@@ -105,7 +105,7 @@ function outputVersion(value: unknown): string {
 }
 
 // The queue shape and stream status are shared with the renderer's projection.
-export { HELD_QUEUE_EVENT_ID, type IntegratedDeliveryStatus, type IntegratedQueuedMessage } from './TranscriptProjection';
+export { HELD_QUEUE_EVENT_ID, MCP_PERMISSION_EVENT_ID, type IntegratedDeliveryStatus, type IntegratedQueuedMessage } from './TranscriptProjection';
 
 export interface IntegratedConversationEvent {
   processId: string;

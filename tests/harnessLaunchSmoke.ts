@@ -15,6 +15,7 @@ import { RestartAgentSessionAction } from '../app/Actions/RestartAgentSessionAct
 import { TimerService } from '../app/Services/TimerService';
 import { ResumeConversationAgentAction } from '../app/Actions/ResumeConversationAgentAction';
 import { HarnessLauncher } from '../app/Services/HarnessLauncher';
+import { AgentContextService } from '../app/Services/AgentContextService';
 import type { SpawnSink } from '../app/Services/ProcessLauncher';
 import type { TerminalService } from '../app/Services/TerminalService';
 import { TimelineService } from '../app/Services/TimelineService';
@@ -182,7 +183,7 @@ async function main(): Promise<void> {
     const projectContext = firstPrepare.context;
     assert.match(projectContext, new RegExp(`Project: ${projectId}`), 'project-level claude receives project identity');
     assert.match(projectContext, /Orient with get_project_status/, 'project-level claude receives an orientation pointer');
-    assert.match(projectContext, /Agent-facing tools are available directly; where only a core set is declared, list the rest with help/, 'project-level claude receives direct tool guidance');
+    assert.match(projectContext, /Core orchestration tools are declared directly; use help to inspect peripheral Patterm tools and external MCP servers, and execute/, 'project-level claude receives code-mode tool guidance');
     assert.match(projectContext, /never to satisfy host-internal planning\/review requirements/, 'project-level claude is told not to use Patterm delegation for host workflows');
     assert.match(projectContext, /report_to_parent/, 'project-level claude receives child completion report guidance');
     assert.match(projectContext, /send_message the child that already reported instead of spawning a replacement/, 'project-level claude reuses reported children for follow-ups');
@@ -193,9 +194,12 @@ async function main(): Promise<void> {
     assert.match(projectContext, /never invent labels from IDs/, 'project-level claude keeps exact process names');
     assert.match(projectContext, /call request_close with a short summary/, 'project-level claude learns when to ask to be closed');
     assert.match(projectContext, /status_set/, 'project-level claude learns to pin a status label while it waits');
-    assert.match(projectContext, /call html_render \(load them through tool search/, 'Integrated agents learn to show pages with html_render');
+    assert.match(projectContext, /call html_render \(directly or via execute as patterm\.html_render/, 'Integrated agents learn to show pages with html_render');
     // Far under OpenCode's 8 KiB instruction cap, which also holds memory.
     assert.ok(projectContext.length < 2700, 'project-level context stays compact');
+    const openCodeContext = new AgentContextService().build(projectId, { figures: true, codeMode: false });
+    assert.match(openCodeContext, /Agent-facing Patterm tools are available directly/, 'OpenCode keeps direct tool guidance');
+    assert.doesNotMatch(openCodeContext, /execute to run them/, 'OpenCode is not directed to Patterm execute');
 
     const sessionRow = database.connection
       .prepare(`select harness, session_role, process_id, resume_status, cwd, mcp_identity, last_title, interface_mode from sessions where id = ?`)

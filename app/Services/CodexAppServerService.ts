@@ -2036,10 +2036,12 @@ export class CodexRpcClient {
 }
 
 function codexMcpOverrides(mcp: AgentLaunchInput['mcp']): string[] {
+  const env = { ...mcp.env, PATTERM_MCP_CODEMODE: '1' };
   return [
     `mcp_servers.patterm.command=${JSON.stringify(mcp.command)}`,
     `mcp_servers.patterm.args=[${mcp.args.map((value) => JSON.stringify(value)).join(',')}]`,
-    ...Object.entries(mcp.env).map(([key, value]) => `mcp_servers.patterm.env.${key}=${JSON.stringify(value)}`)
+    'mcp_servers.patterm.tool_timeout_sec=600',
+    ...Object.entries(env).map(([key, value]) => `mcp_servers.patterm.env.${key}=${JSON.stringify(value)}`)
   ];
 }
 

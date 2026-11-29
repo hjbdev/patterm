@@ -331,6 +331,7 @@ import {
   goalIsOpen,
   normaliseGoalSupport,
   HELD_QUEUE_EVENT_ID,
+  MCP_PERMISSION_EVENT_ID,
   isSessionUnavailableError,
   mergeTranscriptWindows,
   replaceLiveWindow,
@@ -1690,9 +1691,9 @@ function applyStreamEvent(event: ConversationStreamEvent): void {
     if (event.id === 'connection_error') messages.value = applyConversationStreamEvent(messages.value, event);
     return;
   }
-  // Patterm's held queue changed. Re-read it without touching the native
-  // revision order.
-  if (event.id === HELD_QUEUE_EVENT_ID) {
+  // Patterm's held queue or code-mode permissions changed. Re-read the
+  // snapshot without touching the native revision order.
+  if (event.id === HELD_QUEUE_EVENT_ID || event.id === MCP_PERMISSION_EVENT_ID) {
     flushPendingAppends();
     void refresh();
     return;

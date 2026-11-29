@@ -4,7 +4,7 @@ import { UpdateSessionTitleAction } from '../Actions/UpdateSessionTitleAction';
 import type { DatabaseService } from './DatabaseService';
 import type { IntegratedInputResolver, IntegratedPromptInput, IntegratedWorktreeFile, ResolvedIntegratedPrompt } from './IntegratedInput';
 import { TurnBusyError, UncertainDeliveryError, type IntegratedDeliveryState } from './IntegratedDelivery';
-import { HELD_QUEUE_EVENT_ID, type IntegratedConversationEvent, type IntegratedConversationListener, type IntegratedQueuedMessage } from './IntegratedConversation';
+import { HELD_QUEUE_EVENT_ID, MCP_PERMISSION_EVENT_ID, type IntegratedConversationEvent, type IntegratedConversationListener, type IntegratedQueuedMessage } from './IntegratedConversation';
 import { pendingAsk } from './IntegratedAsking';
 import type { AgentHistoryReadService } from './AgentHistory/AgentHistoryReadService';
 import type { UsageService } from './UsageService';
@@ -33,6 +33,7 @@ import {
   type AgentTaskOutput
 } from '../Agents/AgentProtocol';
 import { hostSocketPathFromRow, isHibernatedRuntimeState, parseArgvArray, updateSessionRuntimeState } from '../Agents/SessionRuntimeState';
+import type { McpPermissionGate } from './McpPermissionGate';
 
 const ARCHIVE_PAGE_SIZE = 80;
 const ARCHIVE_CURSOR_PREFIX = 'archive:';
@@ -162,6 +163,33 @@ export class IntegratedAgentService {
   private hibernation: IntegratedHibernationOptions | null = null;
   private hibernationTimer: NodeJS.Timeout | null = null;
   private sweepingIdleHosts = false;
+  private mcpPermissions: McpPermissionGate | null = null;
+
+  setMcpPermissions(gate: McpPermissionGate | null): void {
+    this.mcpPermissions = gate;
+  }
+
+  notifyMcpPermissionsChanged(processId: string): void {
+    const key = this.ledgerKey(processId);
+    const event: IntegratedConversationEvent = { processId: key, revision: -1, kind: 'pending', id: MCP_PERMISSION_EVENT_ID };
+    const subscription = this.conversationSubscriptions.get(key) ?? this.conversationSubscriptions.get(processId);
+    if (subscription?.listeners.size) {
+      for (const listener of subscription.listeners) {
+        try { listener(event); } catch { /* listeners own their failures */ }
+      }
+      return;
+    }
+    this.refreshObserved(key);
+  }
+
+  private withMcpPermissions(key: string, conversation: AgentConversationSnapshot): AgentConversationSnapshot {
+    const extra = this.mcpPermissions?.pendingFor(key) ?? [];
+    if (!extra.length) return conversation;
+    const raw = conversation.permissions;
+    const existing = Array.isArray(raw) ? raw : Array.isArray((raw as { data?: unknown[] } | undefined)?.data) ? (raw as { data: unknown[] }).data : [];
+    const status = conversation.status === 'working' || conversation.status === 'idle' ? 'waiting_permission' : conversation.status;
+    return { ...conversation, status, permissions: { data: [...existing, ...extra] } } as AgentConversationSnapshot;
+  }
 
   setHibernation(options: IntegratedHibernationOptions | null): void {
     if (this.hibernationTimer) {
@@ -421,7 +449,7 @@ export class IntegratedAgentService {
       };
     }
     const sequence = this.sequence(key);
-    let conversation = await this.forProcess(processId).conversation(processId);
+    let conversation = this.withMcpPermissions(key, await this.forProcess(processId).conversation(processId));
     this.markSnapshot(key, conversation, sequence);
     this.logUnhandled(key, conversation);
     this.recordLimits(key, conversation);
@@ -448,7 +476,7 @@ export class IntegratedAgentService {
   async peekConversation(processId: string): Promise<AgentConversationSnapshot> {
     const key = this.ledgerKey(processId);
     if (!this.isLive(key) || this.hibernated.has(key)) return this.savedConversation(processId);
-    const conversation = await this.forProcess(processId).conversation(processId);
+    const conversation = this.withMcpPermissions(key, await this.forProcess(processId).conversation(processId));
     const { commands: _commands, models: _models, ...transcript } = conversation;
     const held = this.heldQueue(key);
     if (!held.length) return transcript;
@@ -1134,11 +1162,20 @@ export class IntegratedAgentService {
   // The user's Stop. OpenCode then takes up messages still steering the
   // stopped turn, as its own clients do; other stops never resume.
   async interrupt(processId: string): Promise<void> {
-    if (this.hibernated.has(this.ledgerKey(processId))) return;
+    const key = this.ledgerKey(processId);
+    this.mcpPermissions?.cancelForProcess(key);
+    if (this.hibernated.has(key)) return;
     return this.forProcess(processId).interrupt(processId, { resume: true });
   }
 
-  replyPermission(processId: string, requestId: string, reply: 'once' | 'always' | 'reject', message?: string): Promise<void> {
+  async replyPermission(processId: string, requestId: string, reply: 'once' | 'always' | 'reject', message?: string): Promise<void> {
+    const key = this.ledgerKey(processId);
+    if (this.mcpPermissions?.handles(requestId)) {
+      if (!this.mcpPermissions.reply(key, requestId, reply, message)) {
+        throw new Error('This MCP tool permission request is no longer pending');
+      }
+      return;
+    }
     return this.forProcess(processId).replyPermission(processId, requestId, reply, message);
   }
 
@@ -1367,6 +1404,7 @@ export class IntegratedAgentService {
 
   async stop(processId: string): Promise<void> {
     const key = this.ledgerKey(processId);
+    this.mcpPermissions?.cancelForProcess(key);
     const pendingHibernate = this.hibernating.get(key);
     if (pendingHibernate) await pendingHibernate;
     const pendingWake = this.waking.get(key);
@@ -1644,7 +1682,9 @@ export class IntegratedAgentService {
       return;
     }
     const sequence = this.sequence(key);
-    void this.forProcess(key).conversation(key).then((conversation) => this.markSnapshot(key, conversation, sequence)).catch(() => undefined);
+    void this.forProcess(key).conversation(key)
+      .then((conversation) => this.markSnapshot(key, this.withMcpPermissions(key, conversation), sequence))
+      .catch(() => undefined);
   }
 
   // Coalesced snapshot read. It never overwrites a newer streamed status.
@@ -1656,7 +1696,8 @@ export class IntegratedAgentService {
     }
     const sequence = this.sequence(key);
     const tasksSince = this.tasksSequence(key);
-    observer.refreshing = this.forProcess(key).conversation(key).then((conversation) => {
+    observer.refreshing = this.forProcess(key).conversation(key).then((raw) => {
+      const conversation = this.withMcpPermissions(key, raw);
       if (!observer.closed) {
         this.markSnapshot(key, conversation, sequence);
         // Only these reads (and live task-count events with a newer sequence)

@@ -182,32 +182,33 @@ async function main(): Promise<void> {
     assert.equal((await modern.callTool({ name: 'routine_schedule_once', arguments: {} })).isError, true, 'new tools validate against their schema');
     assert.deepEqual(calls.at(-1), { tool: 'routine_schedule_once', args: { at: 'tomorrow' }, version: 2 });
 
-    // Antigravity's gateway declares the core tools in full, plus call to
-    // run any other by name. Packaged builds use the native shim, so it gets
-    // the same checks whenever it has been built. Not on Windows: this test
-    // registry closes the pipe after each reply, which the native shim's
-    // second request there reports as a disconnect. Patterm's registry keeps
-    // the connection open.
-    catalogue = descriptors.map((tool) => tool.name === 'whoami' ? { ...tool, usageNotes: ['Kept in full.'] } : tool);
+    // Harnesses without native code mode declare core tools in full, plus help
+    // and execute to discover and run peripheral Patterm tools and external MCP
+    // servers. Packaged builds use the native shim, so it gets the same checks
+    // whenever it has been built. Not on Windows: this test registry closes the
+    // pipe after each reply, which the native shim's second request there
+    // reports as a disconnect. Patterm's registry keeps the connection open.
+    catalogue = [
+      ...descriptors.map((tool) => tool.name === 'whoami' ? { ...tool, usageNotes: ['Kept in full.'] } : tool),
+      { name: 'execute', namespace: 'meta', description: 'Run JS in Patterm code mode.', inputSchema: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } }
+    ];
     const native = path.resolve('native/terminal-core/target', process.env.PATTERM_NATIVE_PROFILE ?? 'debug', process.platform === 'win32' ? 'patterm-mcp.exe' : 'patterm-mcp');
     const shims: Array<[string, string, string[]]> = [['JS', process.execPath, [executable]], ...(process.platform !== 'win32' && fs.existsSync(native) ? [['native', native, []] as [string, string, string[]]] : [])];
-    if (shims.length === 1) console.log('mcp shim smoke: native shim not built, gateway checked on the JS shim only');
+    if (shims.length === 1) console.log('mcp shim smoke: native shim not built, code mode checked on the JS shim only');
     for (const [label, command, args] of shims) {
-      const gateway = new Client({ name: `shim-gateway-${label}`, version: '1' });
+      const codeMode = new Client({ name: `shim-codemode-${label}`, version: '1' });
       try {
-        await gateway.connect(new StdioClientTransport({ command, args, env: { PATTERM_MCP_SOCKET: socketPath, PATTERM_MCP_GATEWAY: '1' }, stderr: 'pipe' }));
-        const gatewayList = await gateway.listTools();
-        assert.deepEqual(gatewayList.tools.map(({ name }) => name), ['whoami', 'spawn_process', 'help', 'call'], `the ${label} gateway declares core tools, help and call`);
-        assert.match(gatewayList.tools.find(({ name }) => name === 'whoami')!.description!, /Kept in full\./, `${label} core tools keep their usage notes`);
-        assert.match(gatewayList.tools.find(({ name }) => name === 'help')!.description!, /run them with call/);
-        const viaCall = await gateway.callTool({ name: 'call', arguments: { tool: 'todo_create', arguments: { title: 'Through the gateway' } } });
-        assert.notEqual(viaCall.isError, true, `${label} call succeeds: ${JSON.stringify(viaCall.content)}`);
-        assert.deepEqual(calls.at(-1), { tool: 'todo_create', args: { title: 'Through the gateway' }, version: 2 }, `${label} call forwards the named tool and its arguments`);
-        await gateway.callTool({ name: 'call', arguments: { tool: 'whoami' } });
-        assert.deepEqual(calls.at(-1), { tool: 'whoami', args: {}, version: 2 }, `${label} call without arguments sends an empty object`);
-        assert.equal((await gateway.callTool({ name: 'call', arguments: {} })).isError, true, `${label} call requires a tool name`);
+        await codeMode.connect(new StdioClientTransport({ command, args, env: { PATTERM_MCP_SOCKET: socketPath, PATTERM_MCP_CODEMODE: '1' }, stderr: 'pipe' }));
+        const listed = await codeMode.listTools();
+        assert.deepEqual(listed.tools.map(({ name }) => name), ['whoami', 'spawn_process', 'help', 'execute'], `the ${label} code-mode shim declares core tools, help and execute (and retires call)`);
+        assert.match(listed.tools.find(({ name }) => name === 'whoami')!.description!, /Kept in full\./, `${label} core tools keep their usage notes`);
+        assert.match(listed.tools.find(({ name }) => name === 'help')!.description!, /run them with execute/);
+        const viaExecute = await codeMode.callTool({ name: 'execute', arguments: { code: 'return await patterm.todo_create({ title: "Through code mode" })' } });
+        assert.notEqual(viaExecute.isError, true, `${label} execute succeeds: ${JSON.stringify(viaExecute.content)}`);
+        assert.deepEqual(calls.at(-1), { tool: 'execute', args: { code: 'return await patterm.todo_create({ title: "Through code mode" })' }, version: 2 }, `${label} execute forwards to the registry`);
+        assert.equal((await codeMode.callTool({ name: 'execute', arguments: {} })).isError, true, `${label} execute requires code`);
       } finally {
-        await gateway.close();
+        await codeMode.close();
       }
     }
   } finally {

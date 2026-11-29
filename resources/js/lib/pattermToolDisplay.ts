@@ -484,6 +484,7 @@ function formatKnownTool(name: string, args: Record<string, unknown>, output: Pa
     };
   }
   if (name === 'help') return formatHelp(args, out, output.text);
+  if (name === 'execute') return formatExecute(args, out, output.text);
   if (name === 'whoami') return formatWhoami(out);
 
   return formatGenericPattermTool(name, args, out, output.text);
@@ -1847,6 +1848,51 @@ function formatHelp(args: Record<string, unknown>, out: Record<string, unknown>,
     title: 'Tool help',
     target: toolArg ?? query ?? (tools.length ? `${tools.length} tools` : undefined),
     meta: tools.length ? [{ text: `${tools.length} tools` }] : [],
+    sections
+  };
+}
+
+function formatExecute(args: Record<string, unknown>, out: Record<string, unknown>, rawText: string): PartialView {
+  const code = str(args.code);
+  const calls = Array.isArray(out.calls) ? out.calls.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object')) : [];
+  const logs = strArray(out.logs);
+  const errObj = out.error && typeof out.error === 'object' ? out.error as Record<string, unknown> : null;
+  const errMessage = errObj ? str(errObj.message) : undefined;
+  const callNames = calls.map((c) => `${str(c.server) ?? 'mcp'}.${str(c.tool) ?? 'tool'}`);
+  const uniqueCalls = [...new Set(callNames)];
+  const target = uniqueCalls.length
+    ? uniqueCalls.slice(0, 3).join(', ') + (uniqueCalls.length > 3 ? ` +${uniqueCalls.length - 3}` : '')
+    : code ? firstLine(code) : undefined;
+  const meta: PattermMetaItem[] = [];
+  if (calls.length) meta.push({ text: `${calls.length} ${calls.length === 1 ? 'call' : 'calls'}` });
+  if (out.ok === false) meta.push({ text: 'failed', tone: 'destructive' });
+
+  const sections: PattermSection[] = [];
+  if (errMessage) sections.push({ kind: 'notice', text: errMessage, tone: 'destructive' });
+  if (calls.length) {
+    sections.push({
+      kind: 'list',
+      label: 'Tool calls',
+      items: calls.map((c) => ({
+        title: `${str(c.server) ?? 'mcp'}.${str(c.tool) ?? 'tool'}`,
+        subtitle: str(c.error),
+        meta: typeof c.ms === 'number' ? formatToolDuration(c.ms) : undefined,
+        status: c.ok === false ? 'failed' : 'completed'
+      }))
+    });
+  }
+  if (code) sections.push({ kind: 'prose', label: 'Code', text: code, mono: true });
+  if (logs.length) sections.push({ kind: 'prose', label: 'Logs', text: logs.join('\n'), mono: true, muted: true });
+  if (out.value !== undefined) {
+    const rendered = typeof out.value === 'string' ? out.value : prettyJson(out.value);
+    if (rendered) sections.push({ kind: 'prose', label: 'Result', text: rendered, mono: true });
+  } else if (!sections.length && rawText) {
+    sections.push({ kind: 'prose', text: rawText, mono: true });
+  }
+  return {
+    title: 'Code mode',
+    target,
+    meta,
     sections
   };
 }

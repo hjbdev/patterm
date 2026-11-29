@@ -1,13 +1,20 @@
 import { DEFAULT_CHANGE_TOPICS, type ChangeTopic } from '../Services/ChangeTopics';
 
+export type McpToolAnnotations = {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+};
+
 export interface McpToolDescriptor {
   name: string;
   namespace: string;
   description: string;
   inputSchema: Record<string, unknown>;
   usageNotes?: string[];
-  // MCP tool hints. Harnesses that honour them ask before a destructive call.
-  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
+  // MCP tool hints. Harnesses and Patterm's code-mode gate honour them.
+  annotations?: McpToolAnnotations;
   hidden?: boolean;
   // Client-visible data a successful call can change. Reads declare none.
   // Tools that omit it count as changing workbench and context data.
@@ -15,10 +22,13 @@ export interface McpToolDescriptor {
   // Why the tool is off for this caller, or null while it is on. An
   // unavailable tool leaves the caller's catalog and rejects its calls.
   unavailable?: (context: McpCallContext) => string | null;
+  // Optional caller-specific description override for dynamic catalogues.
+  describe?: (context: McpCallContext) => string;
 }
 
 export interface McpCallContext {
   identity?: string | null;
+  signal?: AbortSignal;
   // A call made for an agent on a paired host, scoped to the local project
   // linked with that agent's project. `agent` names the calling agent, on
   // its own host, for calls that record who made them.
@@ -50,6 +60,7 @@ const READ_ONLY_TOOL_NAMES = new Set([
   'whoami',
   'help',
   'search',
+  'session_context',
   'history_sources',
   'history_import_status',
   'history_list',
@@ -64,8 +75,57 @@ const READ_ONLY_TOOL_NAMES = new Set([
   'diff_current',
   'diff_file',
   'harness_presets',
-  'harness_models'
+  'harness_models',
+  'todo_list',
+  'todo_get',
+  'scratchpad_list',
+  'scratchpad_get',
+  'notification_list',
+  'status_label_list',
+  'template_list',
+  'template_get',
+  'routine_list',
+  'routine_get',
+  'routine_runs',
+  'routine_log',
+  'list_decisions',
+  'secret_list',
+  'assistant_memory_read',
+  'assistant_memory_search',
+  'assistant_overview',
+  'assistant_focus',
+  'assistant_project_list',
+  'host_read',
+  'html_preview',
+  'memory_review_activity'
 ]);
+
+const DESTRUCTIVE_TOOL_NAMES = new Set([
+  'todo_delete',
+  'scratchpad_delete',
+  'worktree_abandon',
+  'worktree_detach',
+  'reference_detach',
+  'stop_process',
+  'close_process',
+  'restart_process',
+  'send_input',
+  'timer_cancel',
+  'routine_delete',
+  'secret_run',
+  'secret_write'
+]);
+
+export function effectiveToolAnnotations(descriptor: Pick<McpToolDescriptor, 'name' | 'annotations'>): McpToolAnnotations {
+  const base: McpToolAnnotations = descriptor.annotations ? { ...descriptor.annotations } : {};
+  if (base.destructiveHint === undefined) {
+    base.destructiveHint = DESTRUCTIVE_TOOL_NAMES.has(descriptor.name);
+  }
+  if (base.readOnlyHint === undefined) {
+    base.readOnlyHint = !base.destructiveHint && READ_ONLY_TOOL_NAMES.has(descriptor.name);
+  }
+  return base;
+}
 
 const TOOL_NAME = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
 
@@ -100,7 +160,11 @@ export class McpToolRegistry {
   // Without a caller, every public tool is listed.
   publicTools(context?: McpCallContext): McpToolDescriptor[] {
     return [...this.tools.values()].map(({ descriptor }) => descriptor).filter(({ hidden, unavailable }) => !hidden && !(context && unavailable?.(context)))
-      .map(({ unavailable: _unavailable, ...descriptor }) => descriptor)
+      .map(({ unavailable: _unavailable, describe, ...descriptor }) => ({
+        ...descriptor,
+        ...(describe && context ? { description: describe(context) } : {}),
+        annotations: effectiveToolAnnotations(descriptor)
+      }))
       .sort((a, b) => a.name.localeCompare(b.name, 'en'));
   }
 
@@ -116,12 +180,13 @@ export class McpToolRegistry {
       throw new Error(`unknown MCP tool ${toolName}`);
     }
 
-    return tool.descriptor;
+    const { unavailable: _unavailable, describe: _describe, ...descriptor } = tool.descriptor;
+    return { ...descriptor, annotations: effectiveToolAnnotations(descriptor) };
   }
 
   helpPublic(toolName: string): McpToolDescriptor {
-    const { unavailable: _unavailable, ...descriptor } = this.publicTool(toolName).descriptor;
-    return descriptor;
+    const { unavailable: _unavailable, describe: _describe, ...descriptor } = this.publicTool(toolName).descriptor;
+    return { ...descriptor, annotations: effectiveToolAnnotations(descriptor) };
   }
 
   // Hears every completed call, for usage telemetry. It sees names only.

@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Central MCP code mode powered by Psychoscript for harnesses without native
+  code mode (Antigravity, Codex, and Claude). Core Patterm orchestration tools
+  stay declared directly alongside `help` and `execute`, while peripheral
+  Patterm tools and external MCP servers run inside a confined JavaScript
+  sandbox through Patterm's pooled MCP client hub (`patterm.<tool>` and
+  `<server>.<tool>`), eliminating Antigravity's shared catalogue cutoff and
+  retiring the legacy `call` gateway tool.
+- Per-tool code-mode permissions using MCP tool annotations and saved overrides
+  in Settings → MCP servers. External MCP servers auto-allow `readOnlyHint`
+  tools and ask for writes or unannotated tools; Patterm's own peripheral tools
+  auto-allow non-destructive calls and ask on destructive ones. Approvals
+  surface in the conversation permission dock (`Allow once`, `Always allow`,
+  `Deny`) and can be managed per tool alongside an optional Direct delivery
+  mode for `cwd`-dependent local servers.
 - Structured displays for Patterm's first-party MCP tools in agent conversations.
   Memory writes, searches, and reads show readable notes with importance,
   resolved project scope, author, date, replacements, evidence, and pressure
