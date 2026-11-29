@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Structured displays for Patterm's first-party MCP tools in agent conversations.
+  Memory writes, searches, and reads show readable notes with importance,
+  resolved project scope, author, date, replacements, evidence, and pressure
+  warnings instead of escaped JSON. Messaging, sub-agent spawning, todos,
+  scratchpads, links, decisions, timers, routines, worktrees, diffs, secrets,
+  browser, and process tools show human-readable titles, inline previews,
+  structured details, and a Raw toggle to inspect the underlying JSON.
+  Antigravity gateway `call` invocations now unwrap cleanly for tool displays,
+  process links, and `html_render` figures.
 - Decline an agent's request for help in its browser. The "Needs you" banner
   has a Decline button beside Done: it clears the request and its notification,
   and tells the agent not to ask again for the same thing.

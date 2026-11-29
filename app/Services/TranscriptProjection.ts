@@ -1073,6 +1073,8 @@ const CLAUDE_MCP = /^mcp__(.+?)__(.+)$/;
 const AGY_PATTERM_MCP = /^mcp_(patterm)_(.+)$/;
 const AGY_GENERIC_MCP = /^mcp_(.+)$/;
 const OPENCODE_BRIDGE = /^patterm_[0-9a-f]{12}_(.+)$/;
+const PATTERM_PREFIXED = /^(patterm[\w-]*)[:.]\s*(.+)$/i;
+const PATTERM_SERVER = /^patterm[\w-]*$/i;
 
 function mcpNameParts(name: string): { server?: string | undefined; tool?: string | undefined } {
   const claude = CLAUDE_MCP.exec(name);
@@ -1082,7 +1084,57 @@ function mcpNameParts(name: string): { server?: string | undefined; tool?: strin
   const agy = AGY_GENERIC_MCP.exec(name);
   if (agy) return { tool: agy[1] };
   const bridge = OPENCODE_BRIDGE.exec(name);
-  return bridge ? { server: 'patterm', tool: bridge[1] } : {};
+  if (bridge) return { server: 'patterm', tool: bridge[1] };
+  const prefixed = PATTERM_PREFIXED.exec(name);
+  return prefixed ? { server: prefixed[1], tool: prefixed[2] } : {};
+}
+
+function parseJsonArgs(value: unknown): Record<string, unknown> {
+  if (typeof value === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return record(parsed);
+    } catch {
+      return {};
+    }
+  }
+  return record(value);
+}
+
+function stripToolSummary(value: Record<string, unknown>): Record<string, unknown> {
+  if (!('toolSummary' in value)) return value;
+  const { toolSummary: _summary, ...rest } = value;
+  return rest;
+}
+
+export interface UnwrappedMcpCall {
+  server?: string | undefined;
+  tool?: string | undefined;
+  args: Record<string, unknown>;
+  patterm: boolean;
+}
+
+// Normalises MCP tool calls across Claude, Codex, OpenCode, Antigravity
+// (direct and lazy call_mcp_tool), and Patterm's Antigravity gateway (`call`).
+export function unwrapMcpCall(name: string, rawInput: unknown, row: Record<string, unknown> = {}): UnwrappedMcpCall {
+  const input = record(rawInput);
+  const parts = mcpNameParts(name);
+  const server = firstString(row.server, parts.server, input.server, input.ServerName);
+  let tool = firstString(row.tool, parts.tool, input.tool, input.ToolName, input.name);
+  const wrapped = !parts.tool && !row.tool && (typeof input.server === 'string' || typeof input.ServerName === 'string');
+  let args = wrapped
+    ? parseJsonArgs(input.arguments ?? input.Arguments ?? input.args ?? input.input)
+    : rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
+      ? stripToolSummary(input)
+      : parseJsonArgs(rawInput);
+  args = stripToolSummary(args);
+  const patterm = Boolean(server && PATTERM_SERVER.test(server));
+  // Antigravity's Patterm gateway calls `call({ tool, arguments })`.
+  if (patterm && tool === 'call' && typeof args.tool === 'string' && args.tool) {
+    tool = args.tool;
+    args = stripToolSummary(parseJsonArgs(args.arguments ?? args.args));
+  }
+  return { server, tool, args, patterm };
 }
 
 function toolTarget(family: TranscriptToolFamily, name: string, input: Record<string, unknown>, row: Record<string, unknown>, result?: unknown): string | undefined {
@@ -1096,10 +1148,8 @@ function toolTarget(family: TranscriptToolFamily, name: string, input: Record<st
   if (family === 'task') return firstString(input.description, input.Role, input.role, input.Description, input.prompt, input.Prompt, input.task);
   if (family === 'skill') return firstString(input.skill, input.name, input.id);
   if (family === 'mcp') {
-    const parts = mcpNameParts(name);
-    const server = firstString(input.server, input.ServerName, row.server, parts.server);
-    const tool = firstString(input.tool, input.ToolName, row.tool, parts.tool, input.name);
-    return [server, tool].filter(Boolean).join(': ') || undefined;
+    const call = unwrapMcpCall(name, input, row);
+    return [call.server, call.tool].filter(Boolean).join(': ') || undefined;
   }
   return firstString(input.path, input.Path, input.name, input.query, input.command, input.CommandLine, input.description, input.Description, input.Role, input.target, input.reason, input.task_id)
     ?? firstString(record(Array.isArray(input.questions) ? input.questions[0] : undefined).question);
@@ -1374,7 +1424,8 @@ export function isQuietMemoryRead(tool: TranscriptTool | undefined): boolean {
 }
 
 // The page an agent sent. Codex nests MCP arguments (sometimes as JSON text),
-// Antigravity wraps lazy calls in call_mcp_tool { ServerName, Arguments }, and
+// Antigravity wraps lazy calls in call_mcp_tool { ServerName, Arguments },
+// Patterm's Antigravity gateway wraps calls in call { tool, arguments }, and
 // Antigravity injects a harness-only toolSummary field on every MCP call.
 export function figureToolInput(tool: TranscriptTool): unknown {
   const input = tool.input && typeof tool.input === 'object' ? tool.input as Record<string, unknown> : null;
@@ -1383,6 +1434,15 @@ export function figureToolInput(tool: TranscriptTool): unknown {
   else if (input && typeof input.ServerName === 'string' && 'Arguments' in input) args = input.Arguments;
   if (typeof args === 'string') {
     try { args = JSON.parse(args); } catch { return null; }
+  }
+  if (args && typeof args === 'object' && !Array.isArray(args)) {
+    const recordArgs = args as Record<string, unknown>;
+    if (typeof recordArgs.tool === 'string' && /^html[._]render$/i.test(recordArgs.tool) && 'arguments' in recordArgs) {
+      args = recordArgs.arguments;
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args); } catch { return null; }
+      }
+    }
   }
   if (args && typeof args === 'object' && !Array.isArray(args) && 'toolSummary' in args) {
     const { toolSummary: _summary, ...rest } = args as Record<string, unknown>;

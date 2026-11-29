@@ -15,14 +15,17 @@
         :aria-expanded="expandable ? open : undefined"
         @click="toggle"
       >
-        <span class="shrink-0 font-[440]" :class="failed ? 'text-destructive' : 'text-foreground'">{{ tool.title }}</span>
+        <span class="shrink-0 font-[440]" :class="failed ? 'text-destructive' : 'text-foreground'">{{ displayTitle }}</span>
         <Loader2 v-if="tool.status === 'running'" class="size-[0.95em] shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none" aria-label="Running" />
-        <span v-if="target" class="tool-row-target min-w-0 truncate" :title="tool.target">{{ target }}</span>
+        <span v-if="target" class="tool-row-target min-w-0 truncate" :title="targetTooltip">{{ target }}</span>
         <span v-if="children.length && !open && latest" class="min-w-0 truncate text-muted-foreground/80">{{ latest }}</span>
         <span v-if="duration" class="tool-row-duration">{{ duration }}</span>
         <span class="tool-row-meta">
           <span v-if="children.length">{{ children.length }} {{ children.length === 1 ? 'step' : 'steps' }}</span>
-          <span v-for="arg in tool.args ?? []" :key="arg">{{ arg }}</span>
+          <template v-if="pattermView">
+            <span v-for="(item, index) in pattermView.meta" :key="index" :class="metaToneClass(item.tone)">{{ item.text }}</span>
+          </template>
+          <span v-else v-for="arg in tool.args ?? []" :key="arg">{{ arg }}</span>
           <span v-if="tool.changes" aria-label="Diff changes">
             <span v-if="tool.changes.additions" class="text-diff-add">+{{ tool.changes.additions }}</span>
             <span v-if="tool.changes.additions && tool.changes.deletions">{{ ' ' }}</span>
@@ -58,16 +61,16 @@
           </template>
         </div>
         <p v-if="message.redactionCount" class="text-muted-foreground">{{ message.redactionCount }} redacted</p>
-        <p v-if="!children.length && !tool.command && !tool.output && !tool.patch && !tool.files?.length && tool.input === undefined && !tool.checklist?.length" class="text-muted-foreground">No input or output captured.</p>
+        <p v-if="!children.length && !hasBlock && !tool.checklist?.length && !drawn" class="text-muted-foreground">No input or output captured.</p>
 
         <!-- A rendered page shows here, in case the reply never placed it. -->
         <HtmlFigureCard v-if="drawn" :message="message" />
 
         <div v-if="hasBlock" class="tool-block">
-          <div v-if="tool.command" class="tool-section tool-section-command">
+          <div v-if="displayCommand" class="tool-section tool-section-command">
             <span class="tool-prompt" aria-hidden="true">$</span>
             <ToolCode :groups="commandLines" lang="shellscript" />
-            <div class="tool-section-actions"><button type="button" class="tool-action" aria-label="Copy command" @click="copy('command', tool.command)"><Check v-if="copied === 'command'" /><Copy v-else /></button></div>
+            <div class="tool-section-actions"><button type="button" class="tool-action" aria-label="Copy command" @click="copy('command', displayCommand)"><Check v-if="copied === 'command'" /><Copy v-else /></button></div>
           </div>
 
           <div v-if="separateError" class="tool-section tool-section-failed"><pre class="tool-output text-destructive">{{ tool.error }}</pre></div>
@@ -87,7 +90,36 @@
             </div>
           </div>
 
-          <div v-if="showOutput" class="tool-section" :class="{ 'tool-section-failed': failed && !separateError }">
+          <!-- First-party Patterm MCP structured view, with Raw toggle -->
+          <template v-if="showPattermDetail">
+            <div class="tool-section">
+              <PattermToolDetail :view="pattermView!" />
+              <div class="tool-section-actions">
+                <button v-if="hasPattermRaw" type="button" class="tool-action tool-action-text" @click="showRaw = true">Raw</button>
+                <button v-if="pattermView!.copyText" type="button" class="tool-action" aria-label="Copy details" @click="copy('patterm', pattermView!.copyText)"><Check v-if="copied === 'patterm'" /><Copy v-else /></button>
+              </div>
+            </div>
+          </template>
+          <template v-else-if="showPattermRaw">
+            <div v-if="pattermView!.rawInput" class="tool-section">
+              <div class="tool-patterm-label">Input</div>
+              <ToolCode :groups="[{ lines: pattermView!.rawInput.split('\n').map((text) => ({ text })) }]" lang="json" />
+              <div class="tool-section-actions">
+                <button v-if="pattermView!.sections.length" type="button" class="tool-action tool-action-text" @click="showRaw = false">Pretty</button>
+                <button type="button" class="tool-action" aria-label="Copy arguments" @click="copy('input', pattermView!.rawInput)"><Check v-if="copied === 'input'" /><Copy v-else /></button>
+              </div>
+            </div>
+            <div v-if="pattermView!.rawOutput" class="tool-section" :class="{ 'tool-section-failed': failed && !separateError }">
+              <div v-if="pattermView!.rawInput" class="tool-patterm-label">Output</div>
+              <pre class="tool-output">{{ pattermView!.rawOutput }}</pre>
+              <div class="tool-section-actions">
+                <button v-if="!pattermView!.rawInput && pattermView!.sections.length" type="button" class="tool-action tool-action-text" @click="showRaw = false">Pretty</button>
+                <button type="button" class="tool-action" aria-label="Copy output" @click="copy('output', pattermView!.rawOutput)"><Check v-if="copied === 'output'" /><Copy v-else /></button>
+              </div>
+            </div>
+          </template>
+
+          <div v-else-if="showOutput" class="tool-section" :class="{ 'tool-section-failed': failed && !separateError }">
             <ToolCode v-if="numberedLines" :groups="[{ lines: numberedLines }]" :lang-file="tool.target" numbered />
             <ToolCode v-else-if="grepGroups" :groups="grepGroups" numbered per-line :pattern="grepPattern" :ignore-case="grepIgnoreCase" />
             <template v-else>
@@ -112,10 +144,13 @@ import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue
 import { Check, Circle, Copy, Loader2 } from 'lucide-vue-next';
 import TranscriptImage from './TranscriptImage.vue';
 import ToolCollapse from './ToolCollapse.vue';
-import { isSavedFigure, subagentSummary, toggleTranscriptRow, transcriptRowOpen, type TranscriptMessage } from '../lib/integratedConversation';
+import { figureToolInput, isSavedFigure, subagentSummary, toggleTranscriptRow, transcriptRowOpen, type TranscriptMessage } from '../lib/integratedConversation';
+import { figurePage } from '../../../app/Services/HtmlFigure';
 import { toolProcessCall } from '../lib/assistantFocus';
+import { buildPattermToolView, type PattermTone } from '../lib/pattermToolDisplay';
 import { filesPatch, formatToolDuration, isUnifiedPatch, outputTail, parseGrepOutput, parseNumberedOutput, shellExitCode, toolDurationMs, withoutExitCode } from '../lib/toolDetail';
 import ProcessMention from './ProcessMention.vue';
+import PattermToolDetail from './PattermToolDetail.vue';
 
 // Pierre and Shiki load with the first opened row rather than with the app.
 const loadDiff = () => import('./DiffPatchView.vue');
@@ -140,9 +175,12 @@ const open = ref(props.active || transcriptRowOpen(props.processId, props.messag
 watch(() => props.active, (active) => { if (active) open.value = true; });
 const copied = ref<string | null>(null);
 const split = ref(false);
+const showRaw = ref(false);
 const fullOutput = ref(false);
 const children = computed(() => props.message.children ?? []);
 const drawn = computed(() => isSavedFigure(tool.value));
+const drawnPage = computed(() => drawn.value && Boolean(figurePage(figureToolInput(tool.value))));
+const pattermView = computed(() => buildPattermToolView(tool.value));
 // A non-zero exit code, when the harness reports one, counts as a failure.
 const exitCode = computed(() => {
   if (tool.value.family !== 'shell') return null;
@@ -153,15 +191,21 @@ const failed = computed(() => tool.value.status === 'failed' || Boolean(exitCode
 const latest = computed(() => subagentSummary(children.value));
 const toolProcess = computed(() => toolProcessCall(tool.value, props.message.text)?.processId ?? null);
 const expandable = computed(() => Boolean(children.value.length || props.message.archived || props.message.redactionCount || tool.value.command || tool.value.output || tool.value.patch || tool.value.error
-  || tool.value.files?.length || tool.value.input !== undefined));
+  || tool.value.files?.length || tool.value.input !== undefined || pattermView.value?.sections.length));
+const displayTitle = computed(() => pattermView.value?.title ?? tool.value.title);
 // File tools show the file name; the full path stays in the tooltip.
 const PATH_FAMILIES = new Set(['read', 'list', 'edit', 'write', 'patch']);
 const target = computed(() => {
+  if (pattermView.value) return pattermView.value.target ?? '';
   const value = tool.value.target;
   // Beside a process chip, the bare tool name leaves the chip room.
   if (value && toolProcess.value) return value.replace(/^[^:]+:\s*/, '');
   if (!value || !PATH_FAMILIES.has(tool.value.family)) return value ?? '';
   return value.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || value;
+});
+const targetTooltip = computed(() => {
+  if (!pattermView.value) return tool.value.target;
+  return [tool.value.target, pattermView.value.target].filter(Boolean).join(' — ');
 });
 const duration = computed(() => {
   if (tool.value.status === 'running') return '';
@@ -178,15 +222,20 @@ const inputText = computed(() => {
   try { return JSON.stringify(input, null, 2) ?? String(input); } catch { return String(input); }
 });
 
-const commandLines = computed(() => [{ lines: (tool.value.command ?? '').split('\n').map((text) => ({ text })) }]);
-const patch = computed(() => filesPatch(tool.value.patch, tool.value.files));
+const displayCommand = computed(() => tool.value.command ?? pattermView.value?.command);
+const commandLines = computed(() => [{ lines: (displayCommand.value ?? '').split('\n').map((text) => ({ text })) }]);
+const patch = computed(() => filesPatch(tool.value.patch ?? pattermView.value?.patch, tool.value.files));
 const rawFiles = computed(() => (tool.value.files ?? []).filter((file) => !isUnifiedPatch(file.patch) && (file.name || file.patch)));
 const patchFiles = computed(() => (patch.value.match(/^diff --git /gm) ?? []).length);
-// A failed call's error is usually its output; show it once.
-const separateError = computed(() => Boolean(tool.value.error && tool.value.error.trim() !== tool.value.output?.trim()));
-const showOutput = computed(() => Boolean(tool.value.output && !drawn.value));
-const showArguments = computed(() => !tool.value.command && !tool.value.output && !patch.value && !tool.value.files?.length && !tool.value.checklist?.length && !children.value.length && tool.value.input !== undefined);
-const hasBlock = computed(() => Boolean(tool.value.command || separateError.value || patch.value || rawFiles.value.length || showOutput.value || showArguments.value));
+const hasPattermRaw = computed(() => Boolean(pattermView.value && (pattermView.value.rawInput || pattermView.value.rawOutput)));
+const showPattermDetail = computed(() => Boolean(pattermView.value && !drawnPage.value && !showRaw.value && pattermView.value.sections.length));
+const showPattermRaw = computed(() => Boolean(pattermView.value && !drawnPage.value && !showPattermDetail.value && hasPattermRaw.value && !patch.value));
+// A failed call's error is usually its output; show it once. For structured
+// Patterm views (which replace raw output), always show the error banner.
+const separateError = computed(() => Boolean(tool.value.error && (showPattermDetail.value || tool.value.error.trim() !== tool.value.output?.trim())));
+const showOutput = computed(() => Boolean(!pattermView.value && tool.value.output && !drawnPage.value));
+const showArguments = computed(() => !pattermView.value && !displayCommand.value && !tool.value.output && !patch.value && !tool.value.files?.length && !tool.value.checklist?.length && !children.value.length && tool.value.input !== undefined);
+const hasBlock = computed(() => Boolean(displayCommand.value || separateError.value || patch.value || rawFiles.value.length || showPattermDetail.value || showPattermRaw.value || showOutput.value || showArguments.value));
 
 const numberedLines = computed(() => tool.value.family === 'read' && tool.value.output ? parseNumberedOutput(tool.value.output) : null);
 const grepGroups = computed(() => tool.value.family === 'grep' && tool.value.output ? parseGrepOutput(tool.value.output) : null);
@@ -218,6 +267,14 @@ function ready(): Promise<unknown> {
 
 function diffRendered(): void {
   markDiffDrawn?.();
+}
+
+function metaToneClass(tone: PattermTone | undefined): string {
+  if (tone === 'destructive') return 'text-destructive';
+  if (tone === 'warning') return 'text-warning';
+  if (tone === 'success') return 'text-diff-add';
+  if (tone === 'accent') return 'text-foreground';
+  return '';
 }
 
 function rawLineClass(line: string): string {
