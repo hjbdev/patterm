@@ -78,6 +78,69 @@ try {
 
   assert.equal(readClaudeTaskOutput(location, 'unknown').format, 'missing');
   assert.throws(() => readClaudeTaskOutput(location, '../agent-a1b2c3'), /Invalid background task id/);
+
+  // Workflow `.output` JSON files project into the structured `workflow` format.
+  fs.writeFileSync(path.join(tasks, 'wjson1.output'), JSON.stringify({
+    summary: 'Audit repo',
+    agentCount: 1,
+    logs: ['[phase] Audit', 'done'],
+    result: 'All checks passed',
+    totalTokens: 1200,
+    totalToolCalls: 2,
+    workflowProgress: [
+      { type: 'workflow_phase', index: 1, title: 'Audit' },
+      { type: 'workflow_agent', index: 1, label: 'auditor', phaseIndex: 1, phaseTitle: 'Audit', agentId: 'a777', model: 'claude-haiku-5-5', state: 'done', tokens: 1200, toolCalls: 2, durationMs: 350, resultPreview: 'clean' }
+    ]
+  }));
+  const jsonWf = readClaudeTaskOutput(location, 'wjson1');
+  assert.equal(jsonWf.format, 'workflow');
+  if (jsonWf.format === 'workflow') {
+    assert.equal(jsonWf.workflow.status, 'completed');
+    assert.equal(jsonWf.workflow.phases[0]?.title, 'Audit');
+    assert.equal(jsonWf.workflow.agents[0]?.label, 'auditor');
+    assert.equal(jsonWf.workflow.result, 'All checks passed');
+    assert.equal(jsonWf.workflow.agents[0]?.inspectable, false);
+  }
+
+  // Persisted workflows/<runId>.json and subagents/workflows/<runId>/agent-<id>.jsonl
+  // survive temp-dir cleanup and support agent transcript drill-down.
+  const workflowsDir = path.join(root, 'config', 'projects', project, sessionId, 'workflows');
+  const wfSubagentsDir = path.join(subagents, 'workflows', 'wf_disk_1');
+  fs.mkdirSync(workflowsDir, { recursive: true });
+  fs.mkdirSync(wfSubagentsDir, { recursive: true });
+  fs.writeFileSync(path.join(wfSubagentsDir, 'agent-a999.jsonl'), [
+    { type: 'user', sessionId, isSidechain: true, agentId: 'a999', message: { role: 'user', content: 'Inspect files' } },
+    { type: 'assistant', sessionId, isSidechain: true, agentId: 'a999', message: { role: 'assistant', content: [{ type: 'text', text: 'Looks good' }] } }
+  ].map((row) => JSON.stringify(row)).join('\n'));
+  fs.writeFileSync(path.join(workflowsDir, 'wf_disk_1.json'), JSON.stringify({
+    runId: 'wf_disk_1',
+    taskId: 'wdisk1',
+    workflowName: 'disk-wf',
+    summary: 'Persisted workflow',
+    status: 'completed',
+    phases: [{ index: 1, title: 'Verify' }],
+    workflowProgress: [
+      { type: 'workflow_agent', index: 1, label: 'verifier', phaseIndex: 1, phaseTitle: 'Verify', agentId: 'a999', model: 'claude-sonnet-5', state: 'done', durationMs: 500, resultPreview: 'Looks good' }
+    ],
+    logs: ['verified'],
+    result: 'OK',
+    durationMs: 500,
+    totalTokens: 900,
+    totalToolCalls: 1
+  }));
+  const diskWf = readClaudeTaskOutput(location, 'wdisk1');
+  assert.equal(diskWf.format, 'workflow');
+  if (diskWf.format === 'workflow') {
+    assert.equal(diskWf.workflow.title, 'disk-wf');
+    assert.equal(diskWf.workflow.agents[0]?.inspectable, true);
+    assert.equal(diskWf.workflow.agents[0]?.taskId, 'wf-agent:wf_disk_1:a999');
+  }
+  const drill = readClaudeTaskOutput(location, 'wf-agent:wf_disk_1:a999');
+  assert.equal(drill.format, 'messages');
+  if (drill.format === 'messages') {
+    assert.deepEqual(drill.messages.map((message) => message.text), ['Inspect files', 'Looks good']);
+  }
+  assert.throws(() => readClaudeTaskOutput(location, 'wf-agent:../bad:a999'), /Invalid background task id/);
 } finally {
   removeTree(root);
 }

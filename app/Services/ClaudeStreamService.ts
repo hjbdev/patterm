@@ -20,7 +20,7 @@ import type { IntegratedConversationListener, IntegratedConversationMessage } fr
 import type { ResolvedIntegratedPrompt } from './IntegratedInput';
 import { quietReplyDirectory } from './ClaudeQuietReplies';
 import type { MemoryUpdate } from './MemoryPushService';
-import { claudeConversationSaved, readClaudeTaskOutput, type ClaudeTaskOutput } from './ClaudeTaskOutput';
+import { claudeConversationSaved, readClaudeTaskOutput, type ClaudeLiveWorkflowState, type ClaudeTaskOutput } from './ClaudeTaskOutput';
 import { ClaudeGoalReader } from './ClaudeGoal';
 import { snapshotWithGoal, type IntegratedGoalAction } from './IntegratedGoal';
 import { containsReferenceToken, referenceToken } from './PromptReferences';
@@ -365,7 +365,17 @@ export class ClaudeStreamService implements AgentAdapter {
 
   async taskOutput(processId: string, taskId: string, since?: string | null, cursor?: string | null): Promise<ClaudeTaskOutput> {
     const runtime = this.runtime(processId);
-    return readClaudeTaskOutput({ cwd: runtime.cwd, sessionId: runtime.sessionId, env: this.env }, taskId, since, cursor);
+    const wfMatch = /^wf-agent:([A-Za-z0-9_-]{1,128}):/.exec(taskId);
+    let liveWorkflow: ClaudeLiveWorkflowState | null = null;
+    try {
+      const reply = record(await callHost(runtime.socketPath, 'taskState', { taskId, ...(wfMatch?.[1] ? { runId: wfMatch[1] } : {}) }));
+      if (reply.workflow && typeof reply.workflow === 'object' && !Array.isArray(reply.workflow)) {
+        liveWorkflow = reply.workflow as ClaudeLiveWorkflowState;
+      }
+    } catch {
+      // Older hosts without taskState fall back to on-disk task/workflow artifacts.
+    }
+    return readClaudeTaskOutput({ cwd: runtime.cwd, sessionId: runtime.sessionId, env: this.env }, taskId, since, cursor, liveWorkflow);
   }
 
   async replyPermission(processId: string, requestId: string, reply: 'once' | 'always' | 'reject', message?: string): Promise<void> {

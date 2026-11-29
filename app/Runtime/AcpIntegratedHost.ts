@@ -9,6 +9,7 @@ import { killProcessTree } from '../Platform/ProcessTree';
 import type { IntegratedConversationMessage } from '../Services/IntegratedConversation';
 import { TranscriptImageStore } from '../Services/TranscriptImageStore';
 import { readAcpSettings, writeAcpSettings } from '../Services/AcpSessionSettings';
+import { elicitationContent, elicitationForm, type ElicitationForm } from '../Services/McpElicitation';
 import { watchAntigravityPrompt } from './AntigravityPromptReceipt';
 import { AntigravitySubagentTracker } from './AntigravitySubagents';
 
@@ -62,6 +63,7 @@ const images = config.imageDirectory ? new TranscriptImageStore(config.imageDire
 const subscribers = new Set<net.Socket>();
 const requests = new Map<string, { resolve: (result: Row) => void; reject: (error: Error) => void; timer: NodeJS.Timeout | null }>();
 const permissions = new Map<string, Row>();
+const forms = new Map<string, { id: string; rpcId: unknown; form: ElicitationForm }>();
 const messages: IntegratedConversationMessage[] = [];
 const subagentMessages: IntegratedConversationMessage[] = [];
 let droppedMessages = 0;
@@ -128,6 +130,7 @@ child.on('exit', (code) => {
   for (const request of requests.values()) { if (request.timer) clearTimeout(request.timer); request.reject(error); }
   requests.clear();
   permissions.clear();
+  forms.clear();
   active = false;
   if (!stopping) fail(error);
 });
@@ -188,15 +191,15 @@ function publish(event: Row): void {
 // waits for the earlier prompt's receipt, which must not be mistaken for its
 // own, and an unconfirmed Stop keeps input out.
 function acceptsPrompt(): boolean {
-  return !cancelling && permissions.size === 0 && !configuring && (!active || (userConfirmed && !admission));
+  return !cancelling && permissions.size === 0 && forms.size === 0 && !configuring && (!active || (userConfirmed && !admission));
 }
 // A tool left running after its turn is not model work: a daemon can outlive
 // the session. Only fresh output or an approval keeps the agent working.
 function busy(): boolean {
-  return active || backgroundQuiet !== null || permissions.size > 0 || cancelling;
+  return active || backgroundQuiet !== null || permissions.size > 0 || forms.size > 0 || cancelling;
 }
 function state(): void {
-  const next = failed ? 'error' : permissions.size ? 'permission' : busy() ? 'working' : loaded ? 'idle' : status;
+  const next = failed ? 'error' : permissions.size ? 'permission' : forms.size ? 'question' : busy() ? 'working' : loaded ? 'idle' : status;
   const detail = next !== 'working' ? '' : cancelling ? 'Stopping…' : active ? ''
     : runningTools.size ? 'Background tools running…' : 'Recent background activity';
   if (next === status && detail === workingDetail) return;
@@ -218,6 +221,7 @@ function backgroundActivity(): void {
 function stopBackground(): void {
   write({ method: 'session/cancel', params: { sessionId } });
   cancelPermissions();
+  cancelForms();
   if (backgroundQuiet) { clearTimeout(backgroundQuiet); backgroundQuiet = null; }
   for (const id of runningTools) { const command = backgroundCommands.get(id); if (command) command.stopRequested = true; }
   if (runningTools.size) {
@@ -248,6 +252,8 @@ function backgroundTasks(): Row[] {
     const index = messages.findIndex((message) => message.id === id);
     if (active && index >= 0 && !messages.slice(index + 1).some((message) => message.role === 'assistant')) continue;
     const row = messages[index];
+    const toolName = typeof row?.tool?.name === 'string' ? row.tool.name : '';
+    if (toolName === 'run_workflow' || toolName === 'invoke_subagent' || toolName === 'swarm') continue;
     const input = (row?.tool?.input ?? {}) as Row;
     const command = input.CommandLine ?? input.command;
     const label = typeof command === 'string' && command ? command : String(row?.tool?.name ?? 'Background command');
@@ -291,7 +297,7 @@ function endTurn(stopReason: string | null): void {
   } else finishCancellation();
   const stopped = stopReason && Object.hasOwn(STOP_REASONS, stopReason) ? STOP_REASONS[stopReason] : null;
   if (stopped) replace({ id: randomUUID(), role: 'assistant', kind: 'notice', level: 'warning', text: stopped });
-  active = false; userEcho = null; promptAnchorId = null; block = null; cancelPermissions();
+  active = false; userEcho = null; promptAnchorId = null; block = null; cancelPermissions(); cancelForms();
   subagents?.syncNow();
   setImmediate(() => { if (!stopping && status !== 'error') { state(); if (runningTools.size) publish({ kind: 'pending', backgroundTasks: runningTaskCount() }); } });
   saveSettings();
@@ -299,6 +305,7 @@ function endTurn(stopReason: string | null): void {
 function cancelTurn(): void {
   write({ method: 'session/cancel', params: { sessionId } });
   cancelPermissions();
+  cancelForms();
   cancelling = true;
   cancelWatchingTools = false;
   cancelDeadline = setTimeout(() => {
@@ -313,6 +320,13 @@ function cancelPermissions(): void {
     catch { /* native stdin may already be closed */ }
   }
   permissions.clear();
+}
+function cancelForms(): void {
+  for (const entry of forms.values()) {
+    try { write({ id: entry.rpcId, result: { action: 'cancel' } }); }
+    catch { /* native stdin may already be closed */ }
+  }
+  forms.clear();
 }
 function fail(error: Error, fatal = true): void {
   clearPromptWatch();
@@ -332,6 +346,7 @@ function fail(error: Error, fatal = true): void {
   workingDetail = '';
   failed = fatal;
   permissions.clear();
+  forms.clear();
   finishTools(error.message);
   status = 'error'; statusDetail = error.message; publish({ kind: 'status', status, detail: statusDetail, backgroundTasks: runningTaskCount() });
 }
@@ -731,6 +746,24 @@ function receive(frame: Row): void {
     permissions.set(id, { id, rpcId: frame.id, options: params.options ?? [], action: tool.title ?? 'Tool permission', resources, tool_kind: toolKind, ...(patch ? { patch } : {}), ...(typeof command === 'string' ? { command } : {}), ...(typeof tool.rawInput?.Reason === 'string' ? { detail: tool.rawInput.Reason } : {}), once: Boolean(once), always: Boolean(always), ...(once ? { onceLabel: once.name } : {}), ...(always ? { alwaysLabel: always.name } : {}), ...(reject ? { rejectLabel: reject.name } : {}) });
     block = null; backgroundActivity(); state(); publish({ kind: 'pending' }); return;
   }
+  if (frame.method === 'elicitation/create' && frame.id !== undefined) {
+    const params = (frame.params ?? {}) as Row;
+    if ((typeof params.sessionId === 'string' && params.sessionId !== sessionId) || !loaded || cancelling || failed || stopping) {
+      write({ id: frame.id, result: { action: 'cancel' } });
+      return;
+    }
+    const id = String(frame.id);
+    const form = elicitationForm({
+      id,
+      message: String(params.message ?? ''),
+      title: typeof params.title === 'string' ? params.title : undefined,
+      mode: typeof params.mode === 'string' ? params.mode : undefined,
+      schema: params.requestedSchema,
+      url: typeof params.url === 'string' ? params.url : undefined
+    });
+    forms.set(id, { id, rpcId: frame.id, form });
+    block = null; backgroundActivity(); state(); publish({ kind: 'pending' }); return;
+  }
   if (frame.method !== 'session/update') {
     if (frame.id !== undefined) write({ id: frame.id, error: { code: -32601, message: 'Client capability not supported by Patterm' } });
     return;
@@ -806,7 +839,7 @@ function receive(frame: Row): void {
 }
 
 async function start(): Promise<void> {
-  const init = await rpc('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'Patterm', version: '0.5.0' } });
+  const init = await rpc('initialize', { protocolVersion: 1, clientCapabilities: { elicitation: { form: {}, url: {} } }, clientInfo: { name: 'Patterm', version: '0.5.0' } });
   if (init.protocolVersion !== 1) throw new Error('Unsupported ACP protocol version');
   const capabilities = init.agentCapabilities ?? {};
   nativeClose = Boolean(capabilities.sessionCapabilities?.close ?? capabilities.session_capabilities?.close);
@@ -972,6 +1005,7 @@ function snapshot(): Row {
     ...(splicedBeforeWindow ? { history_spliced_id: splicedBeforeWindow } : {}),
     permissions: { data: [...permissions.values()].map(({ rpcId: _rpcId, options: _options, ...permission }) => permission) },
     questions: { data: [] },
+    forms: { data: [...forms.values()].map((entry) => entry.form) },
     tasks: [...(subagents?.tasks() ?? []), ...backgroundTasks()],
     usage,
     revision,
@@ -984,6 +1018,14 @@ async function handle(method: string, params: Row): Promise<unknown> {
   if (method === 'older') return olderPage(params.cursor);
   if (method === 'controls') return controlState();
   if (method === 'hasTask') return { owned: Boolean(subagents?.hasTask(String(params.taskId ?? ''))) };
+  if (method === 'taskMeta') return { meta: subagents?.taskMeta(String(params.taskId ?? '')) ?? null };
+  if (method === 'toolOutput') {
+    const taskId = String(params.taskId ?? '');
+    const row = messages.find((message) => message.id === taskId);
+    const stateOutput = (row?.tool?.state as Row | undefined)?.output;
+    const text = rawOutputText(stateOutput) || (typeof row?.text === 'string' ? row.text : '');
+    return { text };
+  }
   if (method === 'delivery') return { state: deliveries.has(params.clientMessageId) ? 'accepted' : 'unknown' };
   if (method === 'stop') {
     await stopNative();
@@ -1056,7 +1098,7 @@ async function handle(method: string, params: Row): Promise<unknown> {
       }
       if (turnId !== currentTurn) return;
       active = false; userEcho = null; promptAnchorId = null;
-      cancelPermissions(); fail(error, error instanceof NativeAcpTransportError); publish({ kind: 'pending' });
+      cancelPermissions(); cancelForms(); fail(error, error instanceof NativeAcpTransportError); publish({ kind: 'pending' });
     }).catch(fail);
     await accepted;
     return { accepted: true };
@@ -1084,6 +1126,17 @@ async function handle(method: string, params: Row): Promise<unknown> {
     if (!option && params.reply !== 'reject') throw new Error('This permission choice was not offered by the agent');
     write({ id: request.rpcId, result: { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } } });
     permissions.delete(String(params.requestId)); backgroundActivity(); state(); publish({ kind: 'pending' }); return {};
+  }
+  if (method === 'form') {
+    const formId = String(params.formId ?? '');
+    const entry = forms.get(formId);
+    if (!entry) throw new Error('ACP input request is no longer pending');
+    const action = params.action === 'decline' || params.action === 'cancel' ? params.action : 'accept';
+    const content = action === 'accept'
+      ? elicitationContent(entry.form, (params.answer && typeof params.answer === 'object' && !Array.isArray(params.answer) ? params.answer : {}) as Record<string, unknown>)
+      : null;
+    write({ id: entry.rpcId, result: { action, ...(content ? { content } : {}) } });
+    forms.delete(formId); backgroundActivity(); state(); publish({ kind: 'pending' }); return {};
   }
   if (method === 'configure') {
     if (busy()) throw new Error('Wait for the ACP turn to finish before changing settings');
@@ -1169,7 +1222,7 @@ function stopNative(): Promise<void> {
   requests.clear();
   shutdown = (async () => {
     if (nativeClose && loaded && child.exitCode === null && child.signalCode === null) {
-      try { cancelPermissions(); } catch { /* the native pipe may already be closed */ }
+      try { cancelPermissions(); cancelForms(); } catch { /* the native pipe may already be closed */ }
       await rpc('session/close', { sessionId }, 2000).catch(() => undefined);
     }
     if (child.pid) await killProcessTree(child.pid).catch(() => undefined);

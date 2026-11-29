@@ -7,7 +7,13 @@ import { pathToFileURL } from 'node:url';
 import { AcpProviderService } from '../app/Services/AcpProviderService';
 import { serializeRuntimeState } from '../app/Agents/SessionRuntimeState';
 import { AntigravitySubagentTracker } from '../app/Runtime/AntigravitySubagents';
-import { antigravityTranscriptPath, readAntigravityTaskOutput } from '../app/Services/AntigravityTaskOutput';
+import {
+  antigravitySwarmDir,
+  antigravityTranscriptPath,
+  antigravityWorkflowLogPath,
+  antigravityWorkflowOutputPath,
+  readAntigravityTaskOutput
+} from '../app/Services/AntigravityTaskOutput';
 import { AntigravityHistoryAdapter } from '../app/Services/AgentHistory/AntigravityHistoryAdapter';
 import { DatabaseService } from '../app/Services/DatabaseService';
 import { TurnBusyError, UncertainDeliveryError } from '../app/Services/IntegratedDelivery';
@@ -172,6 +178,30 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
    update({sessionUpdate:'tool_call',toolCallId:'kill-sub',name:'manage_subagents',status:'completed',rawInput:{Action:'kill',ConversationIds:['sub-direct-1']}});
    result(q.id,{stopReason:'end_turn'});prompt=null;return;
   }
+  if(text==='elicitation-ask') {
+   out({id:46,method:'elicitation/create',params:{sessionId:'native-session',toolCallId:'ask-1',mode:'form',message:'The agent has 2 questions.',requestedSchema:{type:'object',required:['q1'],properties:{q1:{type:'string',title:'Color',oneOf:[{const:'1',title:'Red'},{const:'2',title:'Blue'}]},q1_other:{type:'string',title:'Other',description:'Optional free-form answer to: Color'},q2:{type:'array',title:'Fruits',items:{anyOf:[{const:'1',title:'Apple'},{const:'2',title:'Banana'}]}},q2_other:{type:'string',title:'Other',description:'Optional free-form answer to: Fruits'}}}}});
+   return;
+  }
+  if(text==='elicitation-decline') {
+   out({id:47,method:'elicitation/create',params:{sessionId:'native-session',mode:'form',message:'Decline test',requestedSchema:{type:'object',properties:{note:{type:'string'}}}}});
+   return;
+  }
+  if(text==='bg-tool-output') {
+   update({sessionUpdate:'tool_call',toolCallId:'cmd-out',name:'run_command',status:'in_progress',rawInput:{CommandLine:'echo hi'}});
+   say('Started bg tool.');
+   setTimeout(()=>{
+    update({sessionUpdate:'tool_call_update',toolCallId:'cmd-out',status:'completed',rawOutput:{output:'command stdout line'}});
+   },25);
+   result(q.id,{stopReason:'end_turn'});prompt=null;return;
+  }
+  if(text==='run-workflow') {
+   update({sessionUpdate:'tool_call',toolCallId:'wf-call-4',name:'run_workflow',status:'completed',rawInput:{Description:'Smoke workflow'},rawOutput:'Tool is running as a background task with task id: native-session/task-4\nTask Description: Smoke workflow\nTask logs are available at: file:///tmp/task-4.log'});
+   result(q.id,{stopReason:'end_turn'});prompt=null;return;
+  }
+  if(text==='swarm-turn') {
+   update({sessionUpdate:'tool_call',toolCallId:'swarm-call-1',name:'swarm',status:'completed',rawInput:{action:'add',name:'checker'},rawOutput:'{"status":"added","conversation_id":"swarm-worker-1"}'});
+   result(q.id,{stopReason:'end_turn'});prompt=null;return;
+  }
   if(text==='failure-after-echo') return out({id:q.id,error:{code:-32000,message:'Native acknowledged turn failed'}});
    if(text==='read-permission') {
     out({id:41,method:'session/request_permission',params:{sessionId:'native-session',toolCall:{toolCallId:'read',kind:'read',title:'Read file',rawInput:{Path:'probe.txt'}},options:[{optionId:'allow',kind:'allow_once',name:'Allow'}]}});
@@ -223,6 +253,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  }
  if(q.id===44 && prompt){result(prompt,{stopReason:'end_turn'});prompt=null;}
  if(q.id===45 && prompt){result(prompt,{stopReason:'end_turn'});prompt=null;}
+ if(q.id===46 && prompt){say(JSON.stringify(q.result));result(prompt,{stopReason:'end_turn'});prompt=null;}
+ if(q.id===47 && prompt){say(JSON.stringify(q.result));result(prompt,{stopReason:'end_turn'});prompt=null;}
  if(q.id===41 && prompt){
   update({sessionUpdate:'tool_call_update',toolCallId:'edit',status:q.result?.outcome?.optionId==='deny'?'failed':'completed'});
   say(JSON.stringify(q.result));result(prompt,{stopReason:'end_turn'});prompt=null;
@@ -258,7 +290,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     assert.equal(creation.params._meta.antigravity.systemPrompt.append, input.context);
     assert.deepEqual(creation.params.mcpServers.map((server: any) => server.name).sort(), ['Extra-One', 'patterm'], 'all configured servers are delivered');
     assert.deepEqual(creation.params.mcpServers.find((server: any) => server.name === 'patterm').env, [{ name: 'PATTERM_MCP_IDENTITY', value: 'private-identity' }, { name: 'PATTERM_MCP_CODEMODE', value: '1' }], 'agy gets Patterm code mode');
-    assert.deepEqual(frames()[0].params.clientCapabilities, {}, 'unimplemented filesystem and terminal capabilities are not advertised');
+    assert.deepEqual(frames()[0].params.clientCapabilities, { elicitation: { form: {}, url: {} } }, 'ACP advertises elicitation client capability while leaving unimplemented filesystem/terminal off');
     if (process.platform !== 'win32') assert.equal(fs.statSync(prepared.runtimeState!.configPath!).mode & 0o777, 0o600);
     await assert.rejects(provider.prepare({ ...input, resumeId: prepared.resumeId }), /already attached/);
     const selector = async (id: string) => (await provider.controls('process')).selectors.find((option) => option.id === id);
@@ -621,6 +653,97 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     assert.equal((await provider.taskOutput('process', 'sub-direct-1', subOutput.format === 'messages' ? subOutput.version : null)).format, 'unchanged');
     await assert.rejects(provider.taskOutput('process', 'other-session-subagent'), /does not belong/);
 
+    // ACP elicitation/create pairs <key>_other fields into choice fields and delivers form replies.
+    await ask('elicitation-ask');
+    state = await waitFor(provider, (snapshot) => snapshot.status === 'question' && (snapshot.forms?.data ?? []).length === 1);
+    assert.deepEqual(state.forms.data[0].fields.map((field: any) => [field.key, field.custom, field.customKey]), [
+      ['q1', true, 'q1_other'],
+      ['q2', true, 'q2_other']
+    ]);
+    await provider.replyForm('process', '46', { q1: 'Purple', q2: ['1', 'Mango'] }, 'accept');
+    state = await waitFor(provider, (snapshot) => snapshot.status === 'idle' && snapshot.messages.data.some((row: any) => row.text?.includes('q1_other')));
+    assert.deepEqual(
+      JSON.parse(state.messages.data.find((row: any) => row.text?.includes('q1_other')).text),
+      { action: 'accept', content: { q1_other: 'Purple', q2: ['1'], q2_other: 'Mango' } }
+    );
+    await ask('elicitation-decline');
+    await waitFor(provider, (snapshot) => snapshot.status === 'question' && (snapshot.forms?.data ?? []).length === 1);
+    await provider.replyForm('process', '47', {}, 'decline');
+    state = await waitFor(provider, (snapshot) => snapshot.status === 'idle' && snapshot.messages.data.some((row: any) => row.text === '{"action":"decline"}'));
+
+    // Background command tool:<id> output is readable via toolOutput RPC.
+    await ask('bg-tool-output');
+    state = await waitFor(provider, (snapshot) => snapshot.status === 'idle' && (snapshot.tasks ?? []).some((task: any) => task.id === 'tool:cmd-out' && task.status === 'completed'));
+    const bgToolOutput = await provider.taskOutput('process', 'tool:cmd-out');
+    assert.deepEqual(bgToolOutput.format === 'text' ? bgToolOutput.text : null, 'command stdout line');
+
+    // Antigravity run_workflow surfaces as a structured workflow task with child transcript drill-down.
+    const wfLogPath = antigravityWorkflowLogPath('native-session', '4', env)!;
+    const wfOutPath = antigravityWorkflowOutputPath('native-session', '4', env)!;
+    const wfChildLog = antigravityTranscriptPath('wf-child-1', env)!;
+    fs.mkdirSync(path.dirname(wfLogPath), { recursive: true });
+    fs.mkdirSync(path.dirname(wfOutPath), { recursive: true });
+    fs.mkdirSync(path.dirname(wfChildLog), { recursive: true });
+    fs.writeFileSync(wfChildLog, JSON.stringify({ step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: now, content: 'hello' }) + '\n');
+    fs.writeFileSync(wfLogPath, [
+      '- [phase] Discover',
+      '- step 1',
+      '- [agent:self] Return the word hello: done (wf-child-1): "hello"',
+      '- [phase] Finish',
+      '- hello',
+      'Output:',
+      'hello'
+    ].join('\n') + '\n');
+    fs.writeFileSync(wfOutPath, 'Workflow "Smoke workflow" completed.\nOutput:\nhello\n');
+    await ask('run-workflow');
+    state = await waitFor(provider, (snapshot) => snapshot.status === 'idle' && (snapshot.tasks ?? []).some((task: any) => task.id === 'wf:4'));
+    const wfOutput = await provider.taskOutput('process', 'wf:4');
+    assert.equal(wfOutput.format, 'workflow');
+    if (wfOutput.format === 'workflow') {
+      assert.equal(wfOutput.workflow.title, 'Smoke workflow');
+      assert.equal(wfOutput.workflow.status, 'completed');
+      assert.deepEqual(wfOutput.workflow.phases.map((p) => p.title), ['Discover', 'Finish']);
+      assert.equal(wfOutput.workflow.agents[0]?.inspectable, true);
+      assert.equal(wfOutput.workflow.agents[0]?.taskId, 'wf-child-1');
+      assert.equal(wfOutput.workflow.result, 'hello');
+    }
+    const wfChildOutput = await provider.taskOutput('process', 'wf-child-1');
+    assert.equal(wfChildOutput.format, 'messages');
+
+    // Antigravity swarm surfaces as a hibernation-safe board task with inspectable worker transcripts.
+    const swarmDir = antigravitySwarmDir('native-session', env)!;
+    const workerLog = antigravityTranscriptPath('swarm-worker-1', env)!;
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.mkdirSync(path.dirname(workerLog), { recursive: true });
+    fs.writeFileSync(workerLog, JSON.stringify({ step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: now, content: 'Checked workspace.' }) + '\n');
+    fs.writeFileSync(path.join(swarmDir, 'swarm.json'), JSON.stringify({ version: 1, backend: 'local', swarm_id: 'native-session' }));
+    fs.writeFileSync(path.join(swarmDir, 'board.jsonl'), [
+      JSON.stringify({ seq: 1, agent: 'coordinator', time: '2026-11-29 18:00:00', kind: 'brief', text: '@checker Check status' }),
+      JSON.stringify({ seq: 2, agent: 'checker', time: '2026-11-29 18:00:02', text: '@coordinator [done] ok' })
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(swarmDir, 'members.json'), JSON.stringify({
+      title: 'probe-swarm',
+      members: {
+        coordinator: { conversation_id: 'native-session', role: 'coordinator', phase: 'RUNNING', wait_since: 2, killed: false, model: 'gemini-4-hydrogen-low' },
+        checker: { conversation_id: 'swarm-worker-1', role: 'worker', phase: 'RUNNING', wait_since: 2, killed: false, workspace_mode: 'inherit', model: 'gemini-4-hydrogen-low' }
+      }
+    }));
+    await ask('swarm-turn');
+    state = await waitFor(provider, (snapshot) => snapshot.status === 'idle' && (snapshot.tasks ?? []).some((task: any) => task.id === 'swarm:native-session'));
+    assert.equal(state.tasks.find((task: any) => task.id === 'swarm:native-session')?.status, 'completed', 'all workers waiting on the board settles swarm task status so idle hibernation is unblocked');
+    const boardOutput = await provider.taskOutput('process', 'swarm:native-session');
+    assert.equal(boardOutput.format, 'board');
+    if (boardOutput.format === 'board') {
+      assert.equal(boardOutput.board.title, 'probe-swarm');
+      const checker = boardOutput.board.members.find((m) => m.name === 'checker');
+      assert.equal(checker?.status, 'waiting');
+      assert.equal(checker?.inspectable, true);
+      assert.equal(checker?.taskId, 'swarm-worker-1');
+      assert.equal(boardOutput.board.messages.length, 2);
+    }
+    const workerOutput = await provider.taskOutput('process', 'swarm-worker-1');
+    assert.equal(workerOutput.format, 'messages');
+
     // A file that appears after dispatch can contain historical input.
     fs.unlinkSync(nativeLog);
     fs.unlinkSync(trace + '.no-echo-done');
@@ -776,7 +899,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     const log = path.join(logDirectory, 'transcript.jsonl');
     const nativeRows = [
       { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: now, content: '<USER_REQUEST>\nHello\n</USER_REQUEST>\n<ADDITIONAL_METADATA>hidden</ADDITIONAL_METADATA>' },
-      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: now, content: 'Reply', input_tokens: 10, output_tokens: 2 },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: now, model: 'gemini-4-neon', content: 'Reply', input_tokens: 10, output_tokens: 2 },
       { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: now, tool_calls: [{ name: 'write_file', args: { Path: '"a.txt"', Content: '"new"' } }, { name: 'read_file', args: { Path: '"b.txt"' } }] },
       { step_index: 3, source: 'MODEL', type: 'GENERIC', created_at: now, content: 'Created file.', status: 'DONE' },
       { step_index: 4, source: 'MODEL', type: 'GENERIC', created_at: now, content: 'Read b.txt.', status: 'DONE' },
@@ -802,6 +925,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     assert.equal(history.messages[6]?.metadata?.type, 'reasoning');
     assert.equal(history.messages[6]?.text, 'Internal reasoning');
     assert.equal(history.usage?.[0]?.inputTokens, 10);
+    assert.equal(history.usage?.[0]?.model, 'gemini-4-neon');
     assert(!JSON.stringify(history).includes('hidden'));
 
     // Edge cases for subagent pairing, mid-turn progress updates, multi-chunk
