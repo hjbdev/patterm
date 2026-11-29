@@ -69,30 +69,34 @@ export function claudeMcpServers(
   }));
 }
 
-export interface CodexNativeMcpEntry {
-  transports: Set<'stdio' | 'http'>;
-  // True when defined in CODEX_HOME/config.toml (always loaded by Codex);
-  // false when only in a project .codex/config.toml (ignored when untrusted).
-  alwaysLoaded: boolean;
-}
-
 export interface CodexNativeMcpConfig {
-  entries: Map<string, CodexNativeMcpEntry>;
+  transports: Map<string, Set<'stdio' | 'http'>>;
   names: Set<string>;
 }
 
-// Reads Codex's native config.toml files (read-only) to detect existing
-// `[mcp_servers.<name>]` entries whose transport differs from a Patterm Direct
-// server. Codex merges `-c` overrides field-by-field onto native tables, so
-// mixing `command` and `url` under the same name prevents Codex from starting.
-export function readCodexNativeMcpConfig(env: NodeJS.ProcessEnv = process.env, cwd?: string): CodexNativeMcpConfig {
-  const entries = new Map<string, CodexNativeMcpEntry>();
+// Reads Codex's native config.toml layers (system, user, and project; read-only)
+// to detect existing `[mcp_servers.<name>]` entries whose transport differs from
+// a Patterm Direct server. Codex merges `-c` overrides field-by-field onto
+// native tables, so mixing `command` and `url` under the same name prevents
+// Codex from starting.
+export function readCodexNativeMcpConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  cwd?: string,
+  options: { systemConfigDir?: string } = {}
+): CodexNativeMcpConfig {
+  const transports = new Map<string, Set<'stdio' | 'http'>>();
   const names = new Set<string>();
+  const systemDir = options.systemConfigDir ?? (process.platform === 'win32'
+    ? path.join(env.ProgramData || 'C:\\ProgramData', 'OpenAI', 'Codex')
+    : '/etc/codex');
   const codexHome = env.CODEX_HOME || path.join(userHome(env), '.codex');
-  const userConfigPath = path.resolve(codexHome, 'config.toml');
+  const seen = new Set<string>();
 
-  const ingest = (filePath: string, alwaysLoaded: boolean) => {
-    const parsed = readTomlFile(filePath);
+  const ingest = (filePath: string) => {
+    const resolved = path.resolve(filePath);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    const parsed = readTomlFile(resolved);
     const mcpServers = parsed?.mcp_servers;
     if (!mcpServers || typeof mcpServers !== 'object' || Array.isArray(mcpServers)) return;
     for (const [name, raw] of Object.entries(mcpServers as Record<string, unknown>)) {
@@ -103,39 +107,39 @@ export function readCodexNativeMcpConfig(env: NodeJS.ProcessEnv = process.env, c
       if (typeof table.url === 'string' && table.url.trim()) found.push('http');
       if (typeof table.command === 'string' && table.command.trim()) found.push('stdio');
       if (!found.length) continue;
-      const existing = entries.get(name);
-      if (existing) {
-        for (const transport of found) existing.transports.add(transport);
-        if (alwaysLoaded) existing.alwaysLoaded = true;
-      } else {
-        entries.set(name, { transports: new Set(found), alwaysLoaded });
+      let set = transports.get(name);
+      if (!set) {
+        set = new Set();
+        transports.set(name, set);
       }
+      for (const transport of found) set.add(transport);
     }
   };
 
-  ingest(userConfigPath, true);
+  ingest(path.join(systemDir, 'config.toml'));
+  ingest(path.join(systemDir, 'managed_config.toml'));
+  ingest(path.join(codexHome, 'config.toml'));
   if (cwd) {
     const projectPaths: string[] = [];
     let current = path.resolve(cwd);
     for (;;) {
-      const candidate = path.join(current, '.codex', 'config.toml');
-      if (candidate !== userConfigPath) projectPaths.push(candidate);
+      projectPaths.push(path.join(current, '.codex', 'config.toml'));
       const parent = path.dirname(current);
       if (parent === current) break;
       current = parent;
     }
-    for (const filePath of projectPaths.reverse()) ingest(filePath, false);
+    for (const filePath of projectPaths.reverse()) ingest(filePath);
   }
 
-  return { entries, names };
+  return { transports, names };
 }
 
 // Codex `-c` values appear in `ps` and in Patterm's process records, so a
 // local server with environment runs through the exec bridge, which fetches
 // it from Patterm. `enabled = true` overrides a same-named native entry that
 // is turned off. When a native entry uses the opposite transport, mount
-// Patterm's server under a non-colliding `patterm_<name>` key (and disable the
-// user-level native entry) so Codex never merges `command` and `url`.
+// Patterm's server under a non-colliding `patterm_<name>` key so Codex never
+// merges `command` and `url` and keeps the native server intact.
 export function codexMcpOverrides(
   servers: McpLaunchServer[],
   patterm: McpServerSpec,
@@ -147,15 +151,13 @@ export function codexMcpOverrides(
     ...(native?.names ?? [])
   ]);
   return servers.flatMap((server) => {
-    const existing = native?.entries.get(server.name);
-    const collides = existing !== undefined && [...existing.transports].some((transport) => transport !== server.transport);
+    const existing = native?.transports.get(server.name);
+    const collides = existing !== undefined && [...existing].some((transport) => transport !== server.transport);
     const targetName = collides ? uniqueCodexServerName(server.name, used) : server.name;
-    const prefix = collides && existing.alwaysLoaded ? [`mcp_servers.${server.name}.enabled=false`] : [];
     const key = `mcp_servers.${targetName}`;
     if (server.transport === 'http') {
       if (!patterm.httpProxyUrl) throw new Error('Patterm MCP HTTP proxy is unavailable');
       return [
-        ...prefix,
         `${key}.url=${tomlString(`${patterm.httpProxyUrl}/${encodeURIComponent(server.id)}`)}`,
         `${key}.enabled=true`,
         `${key}.bearer_token_env_var="PATTERM_MCP_PROXY"`,
@@ -164,7 +166,6 @@ export function codexMcpOverrides(
     }
     const run = Object.keys(server.env).length > 0 ? shim(patterm, '--mcp-exec', server.id) : { command: server.command, args: server.args, env: {} };
     return [
-      ...prefix,
       `${key}.command=${tomlString(run.command)}`,
       `${key}.args=${tomlStringArray(run.args)}`,
       ...Object.entries(run.env).map(([name, value]) => `${key}.env.${name}=${tomlString(value)}`),
