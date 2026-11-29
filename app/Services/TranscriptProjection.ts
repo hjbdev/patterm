@@ -238,6 +238,7 @@ export interface IntegratedQueuedMessage {
 // the native revision order, so clients re-read the snapshot without
 // advancing their revision.
 export const HELD_QUEUE_EVENT_ID = 'patterm_held_queue';
+export const MCP_PERMISSION_EVENT_ID = 'patterm_mcp_permission';
 
 export interface ConversationProjection {
   messages: TranscriptMessage[];

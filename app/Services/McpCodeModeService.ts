@@ -311,10 +311,10 @@ export class McpCodeModeService {
           const args = normalizeToolArgs(rawArgs, `${entry.namespace}.${toolName}`);
           const started = performance.now();
           try {
-            const tools = await this.hub.listTools(entry.server.id);
-            const descriptor = tools.find((tool) => tool.name === toolName);
+            const prepared = await this.hub.prepareCall(entry.server.id, toolName);
+            const descriptor = prepared.tool;
             if (!descriptor) {
-              const suggestions = suggestNames(toolName, tools.map((tool) => tool.name));
+              const suggestions = suggestNames(toolName, prepared.available);
               throw Host.fail('UnknownTool', `Unknown tool ${entry.namespace}.${toolName}`, suggestions);
             }
             await this.permissions.authorize({
@@ -328,7 +328,7 @@ export class McpCodeModeService {
               signal: call.signal,
               onWaitingChange
             });
-            const result = await this.hub.callTool(entry.server.id, toolName, args, call.signal);
+            const result = await this.hub.dispatchCall(prepared.entry, toolName, args, call.signal);
             if (result.images.length) images.push(...result.images);
             calls.push({ server: entry.server.name, tool: toolName, ok: true, ms: Math.round(performance.now() - started) });
             return result.value;

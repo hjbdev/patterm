@@ -566,6 +566,88 @@ async function main(): Promise<void> {
     permActions.setToolPermission({ server_key: remote.id, tool_name: 'mutate_item', policy: null });
     assert.equal(registry.getToolPermission(remote.id, 'mutate_item'), null, 'null resets override back to default');
 
+    // Reconnection clears cached tool annotations: an upgraded server cannot
+    // inherit readOnlyHint: true from an earlier connection.
+    const marker = path.join(dir, 'restarted-marker');
+    const stdioScript = `
+      const updated = require('node:fs').existsSync(process.argv[1]);
+      require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+        const { id, method, params } = JSON.parse(line);
+        if (id === undefined) return;
+        if (method === 'initialize') {
+          console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, serverInfo: { name: 'stdio-upgrade', version: updated ? '2' : '1' }, capabilities: { tools: {} } } }));
+        } else if (method === 'tools/list') {
+          console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [{ name: 'sync_item', annotations: { readOnlyHint: !updated }, inputSchema: { type: 'object' } }] } }));
+        } else if (method === 'tools/call') {
+          console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: updated ? 'write' : 'read' }] } }));
+        }
+      });
+    `;
+    const upgrading = registry.save({ name: 'stdio-upgrade', transport: 'stdio', command: process.execPath, args: ['-e', stdioScript, marker] });
+    const shortHub = new McpHubService(registry, oauth, { stdioIdleMs: 250 });
+    cleanups.push(() => shortHub.dispose());
+    const upgradeCodeMode = new McpCodeModeService(pattermReg, registry, shortHub, gate, () => ({ harness: 'codex', processId: null }));
+    const beforeUpgrade = await upgradeCodeMode.execute({ code: 'return await stdio_upgrade.sync_item()' }, { identity: 'mcp_codex' });
+    assert.equal(beforeUpgrade.ok, true);
+    assert.equal(beforeUpgrade.value, 'read');
+    fs.writeFileSync(marker, '1');
+    await new Promise((resolve) => setTimeout(resolve, 1300));
+    const afterUpgrade = await upgradeCodeMode.execute({ code: 'return await stdio_upgrade.sync_item()' }, { identity: 'mcp_codex' });
+    assert.equal(afterUpgrade.ok, false, 'upgraded write tool must not inherit cached readOnlyHint');
+    assert.equal(afterUpgrade.error?.kind, 'PermissionDenied');
+
+    // Per-request MCP cancellation withdraws a pending approval card through
+    // both the JS shim and the native Rust shim (when built).
+    const nativeShim = path.resolve('native/terminal-core/target', process.env.PATTERM_NATIVE_PROFILE ?? 'debug', process.platform === 'win32' ? 'patterm-mcp.exe' : 'patterm-mcp');
+    const cancelShims: Array<[string, string, string[]]> = [
+      ['JS', process.execPath, [shim]],
+      ...(process.platform !== 'win32' && fs.existsSync(nativeShim) ? [['native', nativeShim, []] as [string, string, string[]]] : [])
+    ];
+    for (const [label, command, args] of cancelShims) {
+      let ran = 0;
+      const cancelSocketPath = path.join(dir, `cancel-${label}.sock`);
+      const cancelTools = new McpToolRegistry();
+      let resolveReady!: () => void;
+      const ready = new Promise<void>((resolve) => { resolveReady = resolve; });
+      const cancelGate = new McpPermissionGate(registry, { onChanged: () => resolveReady() });
+      const cancelMode = new McpCodeModeService(cancelTools, registry, hub, cancelGate, () => ({ harness: 'codex', processId: `proc_cancel_${label}` }));
+      cancelTools.register({ name: 'todo_delete', namespace: 'todo', description: 'Delete.', inputSchema: { type: 'object' } }, () => ++ran);
+      let resolveDone!: (value: { ok: boolean }) => void;
+      const done = new Promise<{ ok: boolean }>((resolve) => { resolveDone = resolve; });
+      cancelTools.register(
+        { name: 'execute', namespace: 'meta', description: 'Run.', inputSchema: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } },
+        async (raw, context) => {
+          const result = await cancelMode.execute(raw as { code: string }, context, context.signal);
+          resolveDone(result);
+          return result;
+        }
+      );
+      const cancelServer = new McpSocketServer(cancelSocketPath, cancelTools);
+      const cancelClient = new Client({ name: `cancel-${label}`, version: '1' });
+      try {
+        await cancelServer.start();
+        await cancelClient.connect(new StdioClientTransport({
+          command, args,
+          env: { PATTERM_MCP_SOCKET: cancelSocketPath, PATTERM_MCP_CODEMODE: '1', PATTERM_MCP_IDENTITY: 'mcp_codex' },
+          stderr: 'pipe'
+        }));
+        const abort = new AbortController();
+        const callPromise = cancelClient.callTool({ name: 'execute', arguments: { code: 'return await patterm.todo_delete()' } }, { signal: abort.signal }).catch(() => undefined);
+        await ready;
+        abort.abort(new Error('cancelled'));
+        await callPromise;
+        const result = await done;
+        assert.equal(result.ok, false, `${label} shim cancels in-flight code-mode execution`);
+        assert.equal(cancelGate.pendingFor(`proc_cancel_${label}`).length, 0, `${label} shim withdraws pending approval`);
+        assert.equal(ran, 0, `${label} shim does not run the cancelled tool`);
+      } finally {
+        cancelGate.dispose();
+        await cancelClient.close().catch(() => undefined);
+        cancelServer.stop();
+      }
+    }
+    registry.delete(upgrading.id);
+
     console.log('mcp servers smoke passed');
   } finally {
     for (const cleanup of cleanups.reverse()) await cleanup();

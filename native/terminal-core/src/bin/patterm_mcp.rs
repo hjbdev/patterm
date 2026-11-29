@@ -534,7 +534,32 @@ impl PersistentSocket {
         }
     }
 
-    fn request(&self, mut payload: Map<String, Value>) -> Result<SocketResponse> {
+    fn request(&self, payload: Map<String, Value>) -> Result<SocketResponse> {
+        self.request_with_id(payload, |_| {})
+    }
+
+    fn send_cancel(&self, cancel_id: u64) {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(ref mut writer) = guard.writer {
+            let line = serde_json::to_string(&json!({
+                "version": 2,
+                "op": "cancel",
+                "cancelId": cancel_id
+            }))
+            .unwrap_or_default();
+            if !line.is_empty() {
+                let _ = writer
+                    .write_all(line.as_bytes())
+                    .and_then(|_| writer.write_all(b"\n"))
+                    .and_then(|_| writer.flush());
+            }
+        }
+    }
+
+    fn request_with_id<F>(&self, mut payload: Map<String, Value>, on_id: F) -> Result<SocketResponse>
+    where
+        F: FnOnce(u64),
+    {
         let (rx, id) = {
             let mut guard = self.state.lock().unwrap();
             if guard.writer.is_none() {
@@ -647,6 +672,7 @@ impl PersistentSocket {
             }
             (rx, id)
         };
+        on_id(id);
 
         match rx.recv() {
             Ok(Ok(resp)) => Ok(resp),
@@ -1309,6 +1335,7 @@ fn run_stdio_server(cfg: EnvConfig) -> Result<()> {
         });
     }
 
+    let inflight: Arc<Mutex<HashMap<String, InflightCall>>> = Arc::new(Mutex::new(HashMap::new()));
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let mut line = String::new();
@@ -1330,7 +1357,28 @@ fn run_stdio_server(cfg: EnvConfig) -> Result<()> {
         };
         let id = msg.get("id").cloned();
         let Some(req_id) = id else {
-            // Notification (e.g. notifications/initialized, notifications/cancelled): no reply.
+            if method == "notifications/cancelled" {
+                if let Some(target) = msg.get("params").and_then(|p| p.get("requestId")) {
+                    let key = serde_json::to_string(target).unwrap_or_default();
+                    let sock_id = {
+                        let mut map = inflight.lock().unwrap();
+                        match map.get_mut(&key) {
+                            Some(InflightCall::Starting { cancelled }) => {
+                                *cancelled = true;
+                                None
+                            }
+                            Some(InflightCall::Running { sock_id, cancelled }) => {
+                                *cancelled = true;
+                                Some(*sock_id)
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some(sock_id) = sock_id {
+                        sock.send_cancel(sock_id);
+                    }
+                }
+            }
             continue;
         };
         match method {
@@ -1404,12 +1452,20 @@ fn run_stdio_server(cfg: EnvConfig) -> Result<()> {
             }
             "tools/call" => {
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                let req_key = serde_json::to_string(&req_id).unwrap_or_default();
+                inflight
+                    .lock()
+                    .unwrap()
+                    .insert(req_key.clone(), InflightCall::Starting { cancelled: false });
                 let sock = Arc::clone(&sock);
                 let catalogue = Arc::clone(&catalogue);
                 let stdout = Arc::clone(&stdout);
+                let inflight = Arc::clone(&inflight);
                 let cfg = cfg.clone();
                 thread::spawn(move || {
-                    handle_tool_call(req_id, params, &sock, &catalogue, &stdout, &cfg);
+                    handle_tool_call(
+                        req_id, &req_key, params, &sock, &catalogue, &stdout, &inflight, &cfg,
+                    );
                 });
             }
             _ => {
@@ -1430,14 +1486,42 @@ fn run_stdio_server(cfg: EnvConfig) -> Result<()> {
     Ok(())
 }
 
+enum InflightCall {
+    Starting { cancelled: bool },
+    Running { sock_id: u64, cancelled: bool },
+}
+
 fn handle_tool_call(
     req_id: Value,
+    req_key: &str,
     params: Value,
     sock: &PersistentSocket,
     catalogue: &Mutex<CatalogueState>,
     stdout: &Arc<Mutex<io::Stdout>>,
+    inflight: &Mutex<HashMap<String, InflightCall>>,
     cfg: &EnvConfig,
 ) {
+    struct InflightGuard<'a> {
+        map: &'a Mutex<HashMap<String, InflightCall>>,
+        key: &'a str,
+    }
+    impl Drop for InflightGuard<'_> {
+        fn drop(&mut self) {
+            self.map.lock().unwrap().remove(self.key);
+        }
+    }
+    let _guard = InflightGuard {
+        map: inflight,
+        key: req_key,
+    };
+    let is_cancelled = || match inflight.lock().unwrap().get(req_key) {
+        Some(InflightCall::Starting { cancelled })
+        | Some(InflightCall::Running { cancelled, .. }) => *cancelled,
+        None => true,
+    };
+    if is_cancelled() {
+        return;
+    }
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -1506,8 +1590,29 @@ fn handle_tool_call(
         return;
     }
 
-    match sock.request(req) {
+    match sock.request_with_id(req, |sock_id| {
+        let already_cancelled = {
+            let mut map = inflight.lock().unwrap();
+            match map.get_mut(req_key) {
+                Some(entry) => {
+                    let cancelled = match entry {
+                        InflightCall::Starting { cancelled }
+                        | InflightCall::Running { cancelled, .. } => *cancelled,
+                    };
+                    *entry = InflightCall::Running { sock_id, cancelled };
+                    cancelled
+                }
+                None => true,
+            }
+        };
+        if already_cancelled {
+            sock.send_cancel(sock_id);
+        }
+    }) {
         Ok(resp) => {
+            if is_cancelled() {
+                return;
+            }
             let mut content = format_tool_content(resp.result);
             if let Some(notice) = catalogue.lock().unwrap().pending_notice(cfg.relist_grace_ms) {
                 content.push(json!({ "type": "text", "text": notice }));
@@ -1522,6 +1627,9 @@ fn handle_tool_call(
             );
         }
         Err(err) => {
+            if is_cancelled() {
+                return;
+            }
             send_tool_error(req_id, &err.to_string(), catalogue, stdout, cfg);
         }
     }

@@ -15,6 +15,7 @@ import { RestartAgentSessionAction } from '../app/Actions/RestartAgentSessionAct
 import { TimerService } from '../app/Services/TimerService';
 import { ResumeConversationAgentAction } from '../app/Actions/ResumeConversationAgentAction';
 import { HarnessLauncher } from '../app/Services/HarnessLauncher';
+import { AgentContextService } from '../app/Services/AgentContextService';
 import type { SpawnSink } from '../app/Services/ProcessLauncher';
 import type { TerminalService } from '../app/Services/TerminalService';
 import { TimelineService } from '../app/Services/TimelineService';
@@ -196,6 +197,9 @@ async function main(): Promise<void> {
     assert.match(projectContext, /call html_render \(directly or via execute as patterm\.html_render/, 'Integrated agents learn to show pages with html_render');
     // Far under OpenCode's 8 KiB instruction cap, which also holds memory.
     assert.ok(projectContext.length < 2700, 'project-level context stays compact');
+    const openCodeContext = new AgentContextService().build(projectId, { figures: true, codeMode: false });
+    assert.match(openCodeContext, /Agent-facing Patterm tools are available directly/, 'OpenCode keeps direct tool guidance');
+    assert.doesNotMatch(openCodeContext, /execute to run them/, 'OpenCode is not directed to Patterm execute');
 
     const sessionRow = database.connection
       .prepare(`select harness, session_role, process_id, resume_status, cwd, mcp_identity, last_title, interface_mode from sessions where id = ?`)

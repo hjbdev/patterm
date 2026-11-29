@@ -4,7 +4,7 @@ import { UpdateSessionTitleAction } from '../Actions/UpdateSessionTitleAction';
 import type { DatabaseService } from './DatabaseService';
 import type { IntegratedInputResolver, IntegratedPromptInput, IntegratedWorktreeFile, ResolvedIntegratedPrompt } from './IntegratedInput';
 import { TurnBusyError, UncertainDeliveryError, type IntegratedDeliveryState } from './IntegratedDelivery';
-import { HELD_QUEUE_EVENT_ID, type IntegratedConversationEvent, type IntegratedConversationListener, type IntegratedQueuedMessage } from './IntegratedConversation';
+import { HELD_QUEUE_EVENT_ID, MCP_PERMISSION_EVENT_ID, type IntegratedConversationEvent, type IntegratedConversationListener, type IntegratedQueuedMessage } from './IntegratedConversation';
 import { pendingAsk } from './IntegratedAsking';
 import type { AgentHistoryReadService } from './AgentHistory/AgentHistoryReadService';
 import type { UsageService } from './UsageService';
@@ -171,7 +171,7 @@ export class IntegratedAgentService {
 
   notifyMcpPermissionsChanged(processId: string): void {
     const key = this.ledgerKey(processId);
-    const event: IntegratedConversationEvent = { processId: key, revision: 0, kind: 'pending' };
+    const event: IntegratedConversationEvent = { processId: key, revision: -1, kind: 'pending', id: MCP_PERMISSION_EVENT_ID };
     const subscription = this.conversationSubscriptions.get(key) ?? this.conversationSubscriptions.get(processId);
     if (subscription?.listeners.size) {
       for (const listener of subscription.listeners) {

@@ -75,6 +75,7 @@ import { isUserProjectKind } from '../Services/PersonalProject';
 import { processStatusSetInput, statusSetInput, type StatusLabelActions } from '../Actions/StatusLabelActions';
 import { STATUS_LABEL_COLORS, createStatusLabelInput, type StatusLabel } from '../Services/StatusLabels';
 import { DEFAULT_EXECUTE_TIMEOUT_SECONDS, MAX_EXECUTE_TIMEOUT_SECONDS, type McpCodeModeService } from '../Services/McpCodeModeService';
+import { harnessUsesCodeMode } from '../Services/McpServerRegistry';
 
 const CONVERSATION_OUTPUT_HINT = 'Use get_conversation_output for the latest answer, turn state, last report, and older messages.';
 
@@ -1803,6 +1804,14 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     (_args, context) => whoami(services.database, context.identity ?? null, Boolean(asRecord(_args).include_tools), registry)
   );
 
+  const callerHarness = (context: McpCallContext): string | null => {
+    if (!context.identity) return null;
+    const launching = services.launchingIdentities?.harness?.(context.identity);
+    if (launching) return launching;
+    const row = services.database.connection.prepare('select harness from sessions where mcp_identity = ? and exited_at is null').get(context.identity) as { harness?: string } | undefined;
+    return row?.harness ?? null;
+  };
+
   registry.register(
     {
       name: 'help',
@@ -1814,7 +1823,8 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     (args, context) => {
       const input = helpInput.parse(args);
       const codeMode = services.codeMode?.();
-      if (codeMode) return codeMode.help(input, context);
+      const harness = callerHarness(context);
+      if (codeMode && (!harness || harnessUsesCodeMode(harness))) return codeMode.help(input, context);
       if (input.tool) return registry.helpPublic(input.tool);
       const words = (input.query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
       const tools = registry.publicTools(context)
@@ -1842,9 +1852,8 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
         // OpenCode runs its own native code mode and fetches its shared catalog
         // without an agent identity.
         if (!context.identity) return 'Code mode requires a Patterm agent identity.';
-        const harness = services.launchingIdentities?.harness?.(context.identity)
-          ?? (services.database.connection.prepare('select harness from sessions where mcp_identity = ? and exited_at is null').get(context.identity) as { harness?: string } | undefined)?.harness;
-        if (harness === 'opencode') return 'OpenCode uses its built-in code mode.';
+        const harness = callerHarness(context);
+        if (harness && !harnessUsesCodeMode(harness)) return 'This harness uses its built-in code mode.';
         return null;
       },
       inputSchema: { type: 'object', required: ['code'] }

@@ -23,12 +23,15 @@ export interface ExternalMcpCallResult {
   images: ExternalMcpImage[];
 }
 
-interface PooledClient {
+export interface PooledMcpClient {
   client: Client;
   server: McpServer;
+  tools: ExternalMcpTool[] | null;
   lastUsedAt: number;
   closed: boolean;
 }
+
+type PooledClient = PooledMcpClient;
 
 const CONNECT_TIMEOUT_MS = 20_000;
 const STDIO_IDLE_MS = 5 * 60_000;
@@ -72,12 +75,12 @@ export class McpHubService {
   }
 
   async listTools(serverId: string, options: { refresh?: boolean } = {}): Promise<ExternalMcpTool[]> {
-    if (!options.refresh) {
-      const cached = this.catalogues.get(serverId);
-      if (cached) return cached;
+    const existing = this.clients.get(serverId);
+    if (!options.refresh && existing && !existing.closed && existing.tools) {
+      return existing.tools;
     }
     const inflight = this.listing.get(serverId);
-    if (inflight) return inflight;
+    if (inflight && !options.refresh) return inflight;
     const work = this.fetchTools(serverId).finally(() => {
       if (this.listing.get(serverId) === work) this.listing.delete(serverId);
     });
@@ -85,8 +88,28 @@ export class McpHubService {
     return work;
   }
 
-  async callTool(serverId: string, toolName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ExternalMcpCallResult> {
+  // Acquires a live connection and guarantees the returned tool descriptor
+  // (including its annotations) came from that exact connection.
+  async prepareCall(
+    serverId: string,
+    toolName: string
+  ): Promise<{ entry: PooledMcpClient; tool: ExternalMcpTool | null; available: string[] }> {
     const entry = await this.getClient(serverId);
+    entry.lastUsedAt = Date.now();
+    const tools = entry.tools ?? await this.fetchToolsOn(serverId, entry);
+    const tool = tools.find((candidate) => candidate.name === toolName) ?? null;
+    return { entry, tool, available: tools.map((candidate) => candidate.name) };
+  }
+
+  async dispatchCall(
+    entry: PooledMcpClient,
+    toolName: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<ExternalMcpCallResult> {
+    if (entry.closed) {
+      throw new Error(`${entry.server.name} disconnected before ${toolName} could run`);
+    }
     entry.lastUsedAt = Date.now();
     try {
       const response = await entry.client.callTool(
@@ -97,10 +120,15 @@ export class McpHubService {
       return parseCallToolResponse(response, entry.server.name, toolName);
     } catch (error) {
       if (entry.closed || isTransportClosedError(error)) {
-        await this.closeClient(serverId, entry);
+        await this.closeClient(entry.server.id, entry);
       }
       throw error;
     }
+  }
+
+  async callTool(serverId: string, toolName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ExternalMcpCallResult> {
+    const entry = await this.getClient(serverId);
+    return this.dispatchCall(entry, toolName, args, signal);
   }
 
   invalidate(serverId: string): void {
@@ -122,6 +150,10 @@ export class McpHubService {
 
   private async fetchTools(serverId: string): Promise<ExternalMcpTool[]> {
     const entry = await this.getClient(serverId);
+    return this.fetchToolsOn(serverId, entry);
+  }
+
+  private async fetchToolsOn(serverId: string, entry: PooledClient): Promise<ExternalMcpTool[]> {
     entry.lastUsedAt = Date.now();
     const tools: ExternalMcpTool[] = [];
     let cursor: string | undefined;
@@ -141,7 +173,10 @@ export class McpHubService {
         cursor = page.nextCursor;
       } while (cursor && tools.length < MAX_TOOLS_PER_SERVER);
       entry.lastUsedAt = Date.now();
-      this.catalogues.set(serverId, tools);
+      if (!entry.closed) {
+        entry.tools = tools;
+        this.catalogues.set(serverId, tools);
+      }
       return tools;
     } catch (error) {
       if (entry.closed || isTransportClosedError(error)) {
@@ -173,6 +208,8 @@ export class McpHubService {
           tools: {
             autoRefresh: false,
             onChanged: () => {
+              const current = this.clients.get(serverId);
+              if (current) current.tools = null;
               this.catalogues.delete(serverId);
               this.options.onCatalogChanged?.(serverId);
             }
@@ -184,10 +221,14 @@ export class McpHubService {
     const transport = server.transport === 'http'
       ? this.httpTransport(server)
       : this.stdioTransport(server, (chunk) => { stderr = (stderr + chunk).slice(-2000); });
-    const entry: PooledClient = { client, server, lastUsedAt: Date.now(), closed: false };
+    const entry: PooledClient = { client, server, tools: null, lastUsedAt: Date.now(), closed: false };
     client.onclose = () => {
       entry.closed = true;
-      if (this.clients.get(serverId) === entry) this.clients.delete(serverId);
+      entry.tools = null;
+      if (this.clients.get(serverId) === entry) {
+        this.clients.delete(serverId);
+        this.catalogues.delete(serverId);
+      }
     };
     const timeoutMs = this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -250,7 +291,11 @@ export class McpHubService {
 
   private async closeClient(serverId: string, entry: PooledClient): Promise<void> {
     entry.closed = true;
-    if (this.clients.get(serverId) === entry) this.clients.delete(serverId);
+    entry.tools = null;
+    if (this.clients.get(serverId) === entry) {
+      this.clients.delete(serverId);
+      this.catalogues.delete(serverId);
+    }
     await entry.client.close().catch(() => undefined);
   }
 }

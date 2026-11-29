@@ -181,19 +181,33 @@ function getPersistentSocket(): Promise<net.Socket> {
   });
 }
 
-async function registryRequestRaw(request: ShimRequest, meta?: Record<string, unknown>): Promise<{ result: unknown; push: boolean }> {
+async function registryRequestRaw(request: ShimRequest, meta?: Record<string, unknown>, signal?: AbortSignal): Promise<{ result: unknown; push: boolean }> {
   const bridge = process.env.PATTERM_OPENCODE_BRIDGE;
   const sessionId = openCodeSessionId(meta);
   if (bridge && 'tool' in request && typeof sessionId !== 'string') throw new Error('OpenCode MCP call is missing session metadata');
+  if (signal?.aborted) throw new Error('MCP request cancelled');
   const client = await getPersistentSocket();
+  if (signal?.aborted) {
+    settle(client);
+    throw new Error('MCP request cancelled');
+  }
   const id = nextRequestId++;
   const payload = `${JSON.stringify({ id, version: 2, ...request, ...(bridge && 'tool' in request
     ? { opencodeBridge: bridge, opencodeSessionId: sessionId }
     : bridge && 'server' in request ? { opencodeBridge: bridge }
       : { identity: process.env.PATTERM_MCP_IDENTITY ?? null }) })}\n`;
+  let onAbort: (() => void) | null = null;
   return new Promise((resolve, reject) => {
     pendingRequests.set(id, { owner: client, resolve, reject });
     pendingOrder.push(id);
+    if (signal) {
+      onAbort = () => {
+        if (isLive(client)) {
+          client.write(`${JSON.stringify({ version: 2, op: 'cancel', cancelId: id })}\n`);
+        }
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     client.ref();
     client.write(payload, (error) => {
       if (error) {
@@ -205,6 +219,7 @@ async function registryRequestRaw(request: ShimRequest, meta?: Record<string, un
       }
     });
   }).then((value) => {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     const reply = value as { result: unknown; push: boolean };
     if (reply.push && !isLive(persistentSocket) && isLive(client)) {
       persistentSocket = client;
@@ -213,13 +228,14 @@ async function registryRequestRaw(request: ShimRequest, meta?: Record<string, un
     settle(client);
     return reply;
   }, (error) => {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     settle(client);
     throw error;
   });
 }
 
-async function registryRequest(request: ShimRequest, meta?: Record<string, unknown>): Promise<unknown> {
-  return (await registryRequestRaw(request, meta)).result;
+async function registryRequest(request: ShimRequest, meta?: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+  return (await registryRequestRaw(request, meta, signal)).result;
 }
 
 type Signatures = Map<string, string>;
@@ -353,8 +369,8 @@ async function main(): Promise<void> {
   let noticed: Signatures | null = null;
   const servers: Array<{ server: McpServer; tools: Map<string, RegisteredTool> }> = [];
 
-  const handler = (name: string) => async (args: Record<string, unknown>, context: { mcpReq: { _meta?: Record<string, unknown> } }) => {
-    const result = await registryRequest({ tool: name, args }, context.mcpReq._meta);
+  const handler = (name: string) => async (args: Record<string, unknown>, context: { mcpReq: { _meta?: Record<string, unknown>; signal?: AbortSignal } }) => {
+    const result = await registryRequest({ tool: name, args }, context.mcpReq._meta, context.mcpReq.signal);
     // A result may carry screenshots for the agent to look at.
     const { mcp_images: images, ...rest } = result && typeof result === 'object' && !Array.isArray(result) ? result as { mcp_images?: unknown } : { mcp_images: undefined };
     const text = { type: 'text' as const, text: JSON.stringify(Array.isArray(images) ? rest : result, null, 2) };
