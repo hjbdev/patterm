@@ -53,7 +53,7 @@ patterm
 ```
 
 Install and sign in to the agent CLIs you want to use separately. Add a project
-folder, then use **+** or `/` to open a new conversation. Choose a CLI, project and
+folder, then use **+** or Ctrl+N to open a new conversation. Choose a CLI, project and
 model, attach files if needed, and send the first message. Releases bundle
 Node, Electron and the terminal engine; check for updates in Settings › About.
 
@@ -68,8 +68,11 @@ conversation.
 Antigravity, Codex and Claude receive core Patterm orchestration tools directly.
 They use `help` and `execute` to reach other Patterm tools and code-mode MCP
 servers in a confined JavaScript sandbox. Patterm checks permissions for each
-tool call. MCP servers can also be delivered directly to the CLI. OpenCode uses
-its native code mode. Enabled MCP servers are available to every harness.
+tool call. OpenCode uses its native code mode. Enabled MCP servers are
+available to every harness. Servers use Code mode by default, including ones
+added before 0.6.0. A local server that depends on the agent's working
+directory should use **Direct** under Settings › MCP servers › Delivery, so the
+CLI starts it itself at launch.
 
 New Antigravity sessions use **Auto** when the account and platform offer it.
 In Auto, Patterm approves native MCP requests, including writes, on servers
@@ -88,10 +91,12 @@ blobs are not used because agy 1.5.8 silently ignores them.
 Follow-up messages steer a running turn; they wait while a permission request
 is open.
 
-The Usage page reads Antigravity's model-group quotas and reset times through
-`agy --print /usage --output-format json`, at most once a minute while the page
-is open. This native command makes no model request and needs no active agent
-or history import. Failed refreshes keep the last figures and their Seen time.
+Patterm reads Antigravity's model-group quotas and reset times through
+`agy --print /usage --output-format json`, with the Usage page open or closed:
+every ten minutes while an Antigravity agent is running, about hourly otherwise,
+and at most once a minute while the Usage page is open. This native command
+makes no model request and needs no history import. Failed refreshes keep the
+last figures and their Seen time.
 
 To keep agents running on a machine that stays on, run Patterm as a background
 service and open it in any browser:
@@ -114,6 +119,22 @@ Agents can render HTML figures in replies with `html_render`; saved templates
 let them fill a versioned page with data. Manage figures and inspect template
 versions in Settings › Figures. Local agents can use `stay_quiet` to finish a
 turn without a turn-finished notification.
+
+### Rolling back an update
+
+`install.sh` unpacks each release into `~/.local/share/patterm/versions/<version>`
+and points `~/.local/share/patterm/current` at the one in use. It keeps the
+previous version, and if an update fails its health check it names the version
+to go back to. To roll back an update that migrated the databases:
+
+1. Use **Quit Patterm** and confirm `patterm.service` and every
+   `patterm-terminal@…` unit are inactive.
+2. Restore the newest `backups/pre-migration-*` set in the data directory
+   (`~/.local/share/patterm-server` unless you chose another), following steps
+   2 and 3 of [the backup guide](docs/running-from-source.md#automatic-backups).
+3. Point `current` back at the previous version, for example
+   `ln -sfn versions/0.5.0 ~/.local/share/patterm/current`, then run
+   `systemctl --user start patterm.service`.
 
 ## What Patterm is not
 

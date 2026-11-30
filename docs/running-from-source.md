@@ -90,11 +90,12 @@ The environment file uses systemd syntax; do not source it as a shell script.
 
 ## Server settings
 
-The browser uses shareable URLs for projects, agent and process terminals,
-worktrees, agent diffs, and conversation history. Refresh and Back/Forward
+The browser uses shareable URLs for projects, agent conversations, process
+terminals, worktrees, and conversation history. Refresh and Back/Forward
 preserve the selected page. History links can include `conversation` and
-`message` query parameters. Opening a terminal link does not resume a stopped
-agent or launch a process. Electron uses the same routes after `#` in its local URL.
+`message` query parameters. Older agent diff links open that agent's
+conversation. Opening an agent or process link does not resume a stopped agent
+or launch a process. Electron uses the same routes after `#` in its local URL.
 
 | Setting | Default or requirement |
 | --- | --- |
