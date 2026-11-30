@@ -826,7 +826,12 @@ export class AgentHistoryImportService {
       this.readingsTable ??= Boolean(db.prepare(`select 1 from sqlite_master where type = 'table' and name = 'provider_rate_limit_readings'`).get());
       if (this.readingsTable && conversation.rateLimitReadings?.length) {
         const cutoff = new Date(Date.now() - RATE_LIMIT_READING_RETENTION_MS).toISOString();
-        const reading = db.prepare(`insert or ignore into provider_rate_limit_readings (provider, label, used_percent, observed_at) values (?, ?, ?, ?)`);
+        // Only a change from the reading before it is stored: an unchanged
+        // figure adds nothing to the window's history.
+        const reading = db.prepare(`
+          insert or ignore into provider_rate_limit_readings (provider, label, used_percent, observed_at)
+          select ?1, ?2, ?3, ?4 where (select used_percent from provider_rate_limit_readings where provider = ?1 and label = ?2 and observed_at <= ?4 order by observed_at desc limit 1) is not ?3
+        `);
         for (const entry of conversation.rateLimitReadings) {
           if (entry.observedAt >= cutoff) reading.run(conversation.provider, entry.label, entry.usedPercent, entry.observedAt);
         }

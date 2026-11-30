@@ -85,6 +85,7 @@ import { GitService } from './Services/GitService';
 import { HarnessDiscoveryService } from './Services/HarnessDiscoveryService';
 import { HarnessLauncher } from './Services/HarnessLauncher';
 import { HarnessModelCatalogService } from './Services/HarnessModelCatalogService';
+import { ModelPriceService } from './Services/ModelPriceService';
 import { HarnessPresetService } from './Services/HarnessPresetService';
 import { OpenCodeServerService } from './Services/OpenCodeServerService';
 import { CodexAppServerService } from './Services/CodexAppServerService';
@@ -323,6 +324,8 @@ async function createApplicationResources(
   debugLog.write('startup', 'terminal.ready', { elapsed_ms: Date.now() - terminalStartedAt, available: terminal.isAvailable() });
 
   const settings = new SettingsService(database);
+  const modelPrices = new ModelPriceService({ settings, debugLog });
+  defer(() => modelPrices.dispose());
   const assistantMemory = new AssistantMemoryService(database, settings);
   const harnessPresets = new HarnessPresetService(settings);
   // Terminal hosts outlive the app on installed Linux services and on Windows
@@ -929,7 +932,7 @@ async function createApplicationResources(
   });
   defer(() => routines.dispose());
 
-  const usage = new UsageService(database, historyDatabase);
+  const usage = new UsageService(database, historyDatabase, () => new Map(settings.bots().bots.map((bot) => [bot.id, bot.name])));
   defer(() => usage.dispose());
   // Summing transcript usage takes seconds on a large history; do it once
   // after startup settles, so the usage page opens straight away.
@@ -1132,6 +1135,7 @@ async function createApplicationResources(
       debugLog,
       harnessDiscovery,
       modelCatalog,
+      modelPrices,
       historyImportQueue,
       historyWatcher,
       timeline,
@@ -1289,12 +1293,15 @@ async function runBackgroundStartup(input: {
   debugLog: DebugLogService;
   harnessDiscovery: HarnessDiscoveryService;
   modelCatalog: HarnessModelCatalogService;
+  modelPrices: ModelPriceService;
   historyImportQueue: AgentHistoryImportQueueService;
   historyWatcher: AgentHistoryWatcherService;
   timeline: TimelineService;
   notifyChanged: () => void;
 }): Promise<void> {
   queueHistoryStartupImport(input);
+  // API prices for the Usage page, from a public list, refreshed daily.
+  input.modelPrices.start();
 
   const discoveryStartedAt = Date.now();
   try {

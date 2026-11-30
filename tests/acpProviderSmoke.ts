@@ -930,7 +930,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     fs.writeFileSync(log, nativeRows.map((row) => JSON.stringify(row)).join('\n') + '\n');
     fs.copyFileSync(log, path.join(logDirectory, 'transcript_full.jsonl'));
     const adapter = new AntigravityHistoryAdapter();
-    assert.equal(adapter.parserVersion, 'agy-jsonl-v2');
+    assert.equal(adapter.parserVersion, 'agy-jsonl-v3');
     assert.deepEqual(adapter.discoverFiles(path.join(directory, 'native-history')), [log]);
     const history = adapter.parseFile(log).conversations[0]!;
     assert.equal(history.providerConversationId, 'native-history');

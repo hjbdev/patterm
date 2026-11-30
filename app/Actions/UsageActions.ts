@@ -9,11 +9,12 @@ export const usageSummaryInput = z.object({
 export class GetUsageSummaryAction {
   constructor(private readonly usage: UsageService, private readonly quotas?: Pick<AntigravityQuotaService, 'refresh'>) {}
 
-  async execute(raw: unknown) {
+  // Detail adds each window's chart series, which only Patterm's pages draw.
+  async execute(raw: unknown, detail = false) {
     const { days } = usageSummaryInput.parse(raw ?? {});
     // The Antigravity CLI takes seconds to report its quota. Its windows are
     // stored when it answers and appear on the page's next poll.
     void this.quotas?.refresh();
-    return this.usage.cachedSummary(days);
+    return this.usage.cachedSummary(days, new Date(), detail);
   }
 }

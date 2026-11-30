@@ -10,7 +10,7 @@ import { CodexHistoryAdapter } from '../app/Services/AgentHistory/CodexHistoryAd
 import { ProviderHistoryDiscoveryService } from '../app/Services/AgentHistory/ProviderHistoryDiscoveryService';
 import { DatabaseService } from '../app/Services/DatabaseService';
 import { HistoryDatabaseService } from '../app/Services/HistoryDatabaseService';
-import { modelPrice } from '../app/Services/ModelPrices';
+import { modelPrice, parseLiteLlmPrices, setModelPrices } from '../app/Services/ModelPrices';
 import { AutoSummaryUsageService } from '../app/Services/AutoSummaryUsageService';
 import { UsageService, usagePace } from '../app/Services/UsageService';
 import { AntigravityQuotaService } from '../app/Services/AntigravityQuotaService';
@@ -18,6 +18,24 @@ import { GetUsageSummaryAction } from '../app/Actions/UsageActions';
 import { writeNodeCli } from './fixtures/IntegratedFakeCli';
 
 import { removeTree } from './fixtures/TempTree';
+
+// Prices in the shape of LiteLLM's list, which Patterm fetches at runtime.
+const anthropic = (input: number, output: number, read: number, write: number, write1h: number) => ({ litellm_provider: 'anthropic', mode: 'chat', input_cost_per_token: input / 1e6, output_cost_per_token: output / 1e6, cache_read_input_token_cost: read / 1e6, cache_creation_input_token_cost: write / 1e6, cache_creation_input_token_cost_above_1hr: write1h / 1e6 });
+const openai = (input: number, output: number, read: number, write: number) => ({ litellm_provider: 'openai', mode: 'chat', input_cost_per_token: input / 1e6, output_cost_per_token: output / 1e6, cache_read_input_token_cost: read / 1e6, cache_creation_input_token_cost: write / 1e6 });
+const prices = parseLiteLlmPrices({
+  sample_spec: { litellm_provider: 'one of https://docs.litellm.ai/docs/providers', input_cost_per_token: 0, output_cost_per_token: 0 },
+  'claude-opus-5-5': anthropic(4, 20, 0.2, 5, 8),
+  'claude-haiku-4-5': anthropic(1, 5, 0.1, 1.25, 2),
+  'claude-sonnet-5-5': anthropic(2, 10, 0.1, 2.5, 4),
+  'gpt-6-sol': openai(2, 10, 0.2, 2.5),
+  'gpt-6.1-terra': openai(1, 5, 0.05, 1.25),
+  'azure/gpt-6-sol': { ...openai(20, 100, 2, 25), litellm_provider: 'azure' },
+  'text-embedding-4': { ...openai(1, 0, 0, 0), mode: 'embedding' },
+  'gemini/gemini-4-neon': { litellm_provider: 'gemini', mode: 'chat', input_cost_per_token: 3e-6, output_cost_per_token: 15e-6, cache_read_input_token_cost: 0.15e-6 }
+});
+assert.deepEqual(Object.keys(prices).sort(), ['claude-haiku-4-5', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gemini-4-neon', 'gpt-6-sol', 'gpt-6.1-terra'], 'only first-party chat models are read, and Gemini loses its prefix');
+assert.deepEqual(prices['gemini-4-neon'], { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3, cacheWrite1h: 3 }, 'unlisted cache writes cost the input price');
+setModelPrices(prices, 'fixture');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-usage-'));
 const now = new Date();
 const at = (minutesAgo: number) => new Date(now.getTime() - minutesAgo * 60_000).toISOString();
@@ -177,9 +195,11 @@ async function main(): Promise<void> {
     // A host without observation times cannot date its windows.
     usage.recordLimits('claude', [{ label: 'Weekly limit', usedPercent: 50 }]);
     usage.recordLimits('codex', [{ label: '5h limit', usedPercent: 10, observedAt: at(60) }]);
+    // An unchanged figure adds nothing; a late older one that differs is kept.
     usage.recordLimits('codex', [{ label: '5h limit', usedPercent: 10, observedAt: at(50) }]);
+    usage.recordLimits('codex', [{ label: '5h limit', usedPercent: 8, observedAt: at(70) }]);
     const readings = appDatabase.connection.prepare(`select harness, used_percent as usedPercent from harness_rate_limit_readings order by harness, observed_at`).all() as Array<{ harness: string; usedPercent: number }>;
-    assert.deepEqual(readings.map((row) => [row.harness, row.usedPercent]), [['claude', 5], ['claude', 63], ['codex', 10], ['codex', 10]], 'live readings keep every observation, including a late older one');
+    assert.deepEqual(readings.map((row) => [row.harness, row.usedPercent]), [['claude', 5], ['claude', 63], ['codex', 8], ['codex', 10]], 'live readings keep each change, including a late older one');
 
     const summary = usage.summary(7, now);
     assert.equal(summary.dayKeys.length, 7);
@@ -202,7 +222,10 @@ async function main(): Promise<void> {
     assert.ok(Math.abs(summary.totals.costUsd - expected) < 1e-12, `API cost is ${summary.totals.costUsd}, expected ${expected}`);
     assert.equal(summary.totals.unpricedTokens, 0);
     assert.ok(modelPrice('claude-haiku-4-5-20251001'), 'dated snapshots share their alias price');
-    assert.equal(modelPrice('codex-auto-review'), null, 'unpublished models have no price');
+    assert.equal(modelPrice('gemini-flash-worker-agy'), null, 'unpublished models have no price');
+    assert.equal(modelPrice('codex-auto-review')?.input, 0, 'auto-review checks are free on ChatGPT plans');
+    assert.equal(modelPrice('gpt-6.1-terra-fast'), modelPrice('gpt-6.1-terra'), 'speed tiers share their model price');
+    assert.equal(modelPrice('gemini-4-neon-high'), modelPrice('gemini-4-neon'), 'effort levels share their model price');
     assert.deepEqual(summary.projects.map((row) => row.name), ['Usage project'], 'linked conversations are named after their project');
     assert.deepEqual(summary.limits.map((limit) => [limit.harness, limit.label, limit.usedPercent, limit.expired]), [
       ['claude', '5h limit', 63, false],
@@ -431,7 +454,7 @@ async function main(): Promise<void> {
         await quotaAction.execute({ days: 1 });
         assert.equal(invocations().length, count, 'failures are throttled too');
       }
-      assert.equal((appDatabase.connection.prepare("select count(*) as count from harness_rate_limit_readings where harness = 'agy'").get() as { count: number }).count, 8, 'only two successful native observations were persisted');
+      assert.equal((appDatabase.connection.prepare("select count(*) as count from harness_rate_limit_readings where harness = 'agy'").get() as { count: number }).count, 5, 'two successful native observations stored four windows and one change');
       assert.equal(quotaUsage.summary(1).limits.filter(limit => limit.harness === 'claude').length, 2, 'Antigravity refresh never changes other harness windows');
       quotaNow += 61_000;
       fs.writeFileSync(replyFile, JSON.stringify(quotaReport));
