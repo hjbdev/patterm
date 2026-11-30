@@ -175,26 +175,20 @@ export class AgentHistoryReadService {
     if (input.provider) params.provider = input.provider;
     const notHidden = input.resumable ? `and ${NOT_HIDDEN}` : '';
     if (input.resumable) params.hidden_sessions = resumeParams(sessions).hidden_sessions;
-    const inScope = connection.prepare(`
-      select 1 from conversations
-      where id = @id and project_id = @project_id ${provider} ${notHidden}
-        and exists (select 1 from conversation_messages where conversation_id = conversations.id)
-    `);
+    const conversations = {
+      sql: `select id from conversations where project_id = @project_id ${provider} ${notHidden}
+        and exists (select 1 from conversation_messages where conversation_id = conversations.id)`,
+      params
+    };
     // A conversation ranks by its best visible match, the first one reached.
     // Snippets are built afterwards for the winners only.
     const hidden = this.visibility.hiddenMessages(connection);
-    const scoped = new Map<string, boolean>();
     const found = new Set<string>();
     const hits: Array<{ conversation_id: string; score: number; kind: string; owner_id: string }> = [];
-    for (const match of rankedHistoryMatches(connection, query, CONVERSATION_SEARCH_WEIGHTS)) {
+    for (const match of rankedHistoryMatches(connection, query, { weights: CONVERSATION_SEARCH_WEIGHTS, conversations })) {
       const conversationId = match.conversation_id;
       if (!conversationId || found.has(conversationId)) continue;
-      let ok = scoped.get(conversationId);
-      if (ok === undefined) {
-        ok = inScope.get({ ...params, id: conversationId }) !== undefined;
-        scoped.set(conversationId, ok);
-      }
-      if (!ok || (match.kind === 'conversation_message' && hidden(match.owner_id))) continue;
+      if (match.kind === 'conversation_message' && hidden(match.owner_id)) continue;
       found.add(conversationId);
       hits.push({ conversation_id: conversationId, score: match.score, kind: match.kind, owner_id: match.owner_id });
       if (hits.length >= input.limit) break;
@@ -371,17 +365,18 @@ export class AgentHistoryReadService {
     const query = buildFtsQuery(input.query);
     if (!query) return { query: input.query, results: [] };
     const connection = this.database.connection;
-    const conversation = connection.prepare(`
-      select * from conversations where id = @id and project_id = @project_id ${input.provider ? 'and provider = @provider' : ''}
-    `);
-    const params: Record<string, unknown> = { project_id: input.project_id, ...(input.provider ? { provider: input.provider } : {}) };
+    const inScope = {
+      sql: `select id from conversations where project_id = @project_id ${input.provider ? 'and provider = @provider' : ''}`,
+      params: { project_id: input.project_id, ...(input.provider ? { provider: input.provider } : {}) }
+    };
+    const conversation = connection.prepare(`select * from conversations where id = ?`);
     const hidden = this.visibility.hiddenMessages(connection);
     const conversations = new Map<string, ConversationRow | undefined>();
     const rows: ConversationSearchRow[] = [];
-    for (const match of rankedHistoryMatches(connection, query)) {
+    for (const match of rankedHistoryMatches(connection, query, { conversations: inScope })) {
       const conversationId = match.conversation_id;
       if (!conversationId) continue;
-      if (!conversations.has(conversationId)) conversations.set(conversationId, conversation.get({ ...params, id: conversationId }) as ConversationRow | undefined);
+      if (!conversations.has(conversationId)) conversations.set(conversationId, conversation.get(conversationId) as ConversationRow | undefined);
       const row = conversations.get(conversationId);
       if (!row || (match.kind === 'conversation_message' && hidden(match.owner_id))) continue;
       rows.push({ ...row, kind: match.kind, owner_id: match.owner_id, conversation_id: row.id, preview: historyMatchSnippet(connection, query, match.rowid), score: match.score });
@@ -391,7 +386,7 @@ export class AgentHistoryReadService {
   }
 
   // History rows for workspace search, which merges them with the app's own
-  // records. A project scope here follows the indexed row.
+  // records. A project scope here also follows the indexed row.
   searchArtifacts(raw: z.input<typeof historyArtifactSearchInput>): HistoryArtifactRow[] {
     const input = historyArtifactSearchInput.parse(raw);
     if (!this.database || !databaseAvailable(this.database)) return [];
@@ -403,7 +398,10 @@ export class AgentHistoryReadService {
     const rows: HistoryArtifactRow[] = [];
     try {
       const hidden = this.visibility.hiddenMessages(connection);
-      for (const match of rankedHistoryMatches(connection, query)) {
+      const inProject = input.project_id
+        ? { sql: 'select id from conversations where project_id = @project_id', params: { project_id: input.project_id } }
+        : undefined;
+      for (const match of rankedHistoryMatches(connection, query, inProject ? { conversations: inProject } : {})) {
         if (input.project_id && match.project_id !== input.project_id) continue;
         if (kinds && !kinds.has(match.kind)) continue;
         if (match.kind === 'conversation_message' && hidden(match.owner_id)) continue;

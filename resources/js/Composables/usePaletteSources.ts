@@ -71,10 +71,11 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
   });
   watch([options.query, options.searchEnabled, options.open], () => {
     if (searchTimer) clearTimeout(searchTimer);
+    // Newer text replaces any queued search once its own pause ends.
+    queuedSearch = null;
     const text = options.query.value.trim();
     if (!options.open.value || !options.searchEnabled.value || text.length < 2) {
       ++searchToken;
-      queuedSearch = null;
       searchResults.value = [];
       searching.value = false;
       return;
