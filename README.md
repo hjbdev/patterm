@@ -53,7 +53,8 @@ patterm
 ```
 
 Install and sign in to the agent CLIs you want to use separately. Add a project
-folder, then use **+** or Ctrl+N to open a new conversation. Choose a CLI, project and
+folder, then use **+** to open a new conversation (or Ctrl+N in the desktop
+app and installed browser app). Choose a CLI, project and
 model, attach files if needed, and send the first message. Releases bundle
 Node, Electron and the terminal engine; check for updates in Settings › About.
 
@@ -127,8 +128,11 @@ and points `~/.local/share/patterm/current` at the one in use. It keeps the
 previous version, and if an update fails its health check it names the version
 to go back to. To roll back an update that migrated the databases:
 
-1. Use **Quit Patterm** and confirm `patterm.service` and every
-   `patterm-terminal@…` unit are inactive.
+1. Use **Quit Patterm**. If Patterm won't start, stop it from a shell with
+   `systemctl --user stop patterm.service 'patterm-terminal@*.service' 'patterm-integrated-*'`.
+   Either way, check that
+   `systemctl --user list-units 'patterm.service' 'patterm-terminal@*' 'patterm-integrated-*'`
+   lists nothing still active.
 2. Restore the newest `backups/pre-migration-*` set in the data directory
    (`~/.local/share/patterm-server` unless you chose another), following steps
    2 and 3 of [the backup guide](docs/running-from-source.md#automatic-backups).
