@@ -81,8 +81,9 @@ export interface ParsedRateLimit {
   observedAt: string;
 }
 
-// Longer than the longest quota window, so a window's readings outlive it.
-export const RATE_LIMIT_READING_RETENTION_MS = 8 * 24 * 60 * 60_000;
+// About five weekly windows, so the Usage page can compare a window with the
+// ones before it. Only changes are stored, a few dozen a day per window.
+export const RATE_LIMIT_READING_RETENTION_MS = 35 * 24 * 60 * 60_000;
 
 export interface ParsedRateLimitReading {
   label: string;

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Usage page quota history: each subscription has a card with a tile per
+  window, a chart of the window's readings with the previous window faded
+  behind it and the current pace dashed to the reset, and a "What used this
+  window" list ranking the threads that used it, with routines, bots and the
+  assistant marked. Each rise is shared across the usage
+  since the rise before it, weighted by API price, so the figures are estimates.
+  `usage_summary` returns the same attribution to the assistant and workspace
+  routines, which can now call it.
 - Composer-first desktop home, collapsible desktop **TerminalDrawer** (`Ctrl+\``)
   with quick-launch New terminal action, and mobile **Terminals** bottom sheet
   in `PhoneHome` for managing PTYs and dev servers outside the agent sidebar.
@@ -123,6 +131,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Codex auto-review checks count as free, since they no longer use ChatGPT plan
+  limits. Added API prices for GPT-6.1 Terra, GPT-6.2 Sol and Astra, Claude Fable
+  5.2, Claude Haiku 5.5 and Gemini 4 models, and priced speed tiers and
+  Antigravity effort levels as their model.
+- Quota readings are kept for 35 days instead of 8, and only changes are stored.
+- The Usage page no longer lists Claude's `seven_day_overage_included` allowance.
 - Opening `/` on desktop or switching projects now lands directly on that
   project's empty New conversation composer (with per-project draft scoping and
   no project picker when a project is selected), instead of jumping to the most
@@ -400,6 +414,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Claude Sonnet 5.5 cache reads are priced at $0.10 per million tokens, not $0.20.
+- Antigravity history is imported again so older responses record their model.
 - An agent waiting on a code-mode MCP tool approval now shows as needing you
   and raises the permission notification, like a native approval prompt.
 - HTML figures rendered via `patterm.html_render` inside code-mode `execute`

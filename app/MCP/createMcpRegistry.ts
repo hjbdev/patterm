@@ -378,7 +378,6 @@ const conversationHistoryToolInput = conversationHistorySearchInput.omit({ proje
 export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
   const registry = new McpToolRegistry();
   registerProjectContextTools(registry, services.actions.projectContext);
-  if (services.usage) registerUsageTools(registry, services.usage);
   const caller = (context: McpCallContext) => {
     if (context.remote) return remoteCaller(services.database, context.remote);
     const row = resolveCaller(services.database, context.identity ?? null);
@@ -395,6 +394,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     const session = services.database.connection.prepare('select session_role from sessions where mcp_identity = ? and exited_at is null').get(context.identity) as { session_role: string } | undefined;
     return session?.session_role ?? services.launchingIdentities?.role(context.identity) ?? null;
   };
+  if (services.usage) registerUsageTools(registry, services.usage, (context) => ['assistant', 'routine'].includes(sessionRole(context) ?? '') ? null : 'Only the assistant and workspace routines can read usage, which covers every project.');
   const visibleToAssistant = (context: McpCallContext) => sessionRole(context) === 'assistant';
   // Shared memory: every local agent session reads and adds to one store.
   // Paired hosts and Patterm's own UI have no memory access.

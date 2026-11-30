@@ -929,7 +929,7 @@ async function createApplicationResources(
   });
   defer(() => routines.dispose());
 
-  const usage = new UsageService(database, historyDatabase);
+  const usage = new UsageService(database, historyDatabase, () => new Map(settings.bots().bots.map((bot) => [bot.id, bot.name])));
   defer(() => usage.dispose());
   // Summing transcript usage takes seconds on a large history; do it once
   // after startup settles, so the usage page opens straight away.

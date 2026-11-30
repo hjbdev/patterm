@@ -177,9 +177,11 @@ async function main(): Promise<void> {
     // A host without observation times cannot date its windows.
     usage.recordLimits('claude', [{ label: 'Weekly limit', usedPercent: 50 }]);
     usage.recordLimits('codex', [{ label: '5h limit', usedPercent: 10, observedAt: at(60) }]);
+    // An unchanged figure adds nothing; a late older one that differs is kept.
     usage.recordLimits('codex', [{ label: '5h limit', usedPercent: 10, observedAt: at(50) }]);
+    usage.recordLimits('codex', [{ label: '5h limit', usedPercent: 8, observedAt: at(70) }]);
     const readings = appDatabase.connection.prepare(`select harness, used_percent as usedPercent from harness_rate_limit_readings order by harness, observed_at`).all() as Array<{ harness: string; usedPercent: number }>;
-    assert.deepEqual(readings.map((row) => [row.harness, row.usedPercent]), [['claude', 5], ['claude', 63], ['codex', 10], ['codex', 10]], 'live readings keep every observation, including a late older one');
+    assert.deepEqual(readings.map((row) => [row.harness, row.usedPercent]), [['claude', 5], ['claude', 63], ['codex', 8], ['codex', 10]], 'live readings keep each change, including a late older one');
 
     const summary = usage.summary(7, now);
     assert.equal(summary.dayKeys.length, 7);
@@ -202,7 +204,10 @@ async function main(): Promise<void> {
     assert.ok(Math.abs(summary.totals.costUsd - expected) < 1e-12, `API cost is ${summary.totals.costUsd}, expected ${expected}`);
     assert.equal(summary.totals.unpricedTokens, 0);
     assert.ok(modelPrice('claude-haiku-4-5-20251001'), 'dated snapshots share their alias price');
-    assert.equal(modelPrice('codex-auto-review'), null, 'unpublished models have no price');
+    assert.equal(modelPrice('gemini-flash-worker-agy'), null, 'unpublished models have no price');
+    assert.equal(modelPrice('codex-auto-review')?.input, 0, 'auto-review checks are free on ChatGPT plans');
+    assert.equal(modelPrice('gpt-6.1-terra-fast'), modelPrice('gpt-6.1-terra'), 'speed tiers share their model price');
+    assert.equal(modelPrice('gemini-4-neon-high'), modelPrice('gemini-4-neon'), 'effort levels share their model price');
     assert.deepEqual(summary.projects.map((row) => row.name), ['Usage project'], 'linked conversations are named after their project');
     assert.deepEqual(summary.limits.map((limit) => [limit.harness, limit.label, limit.usedPercent, limit.expired]), [
       ['claude', '5h limit', 63, false],
@@ -431,7 +436,7 @@ async function main(): Promise<void> {
         await quotaAction.execute({ days: 1 });
         assert.equal(invocations().length, count, 'failures are throttled too');
       }
-      assert.equal((appDatabase.connection.prepare("select count(*) as count from harness_rate_limit_readings where harness = 'agy'").get() as { count: number }).count, 8, 'only two successful native observations were persisted');
+      assert.equal((appDatabase.connection.prepare("select count(*) as count from harness_rate_limit_readings where harness = 'agy'").get() as { count: number }).count, 5, 'two successful native observations stored four windows and one change');
       assert.equal(quotaUsage.summary(1).limits.filter(limit => limit.harness === 'claude').length, 2, 'Antigravity refresh never changes other harness windows');
       quotaNow += 61_000;
       fs.writeFileSync(replyFile, JSON.stringify(quotaReport));
