@@ -4,6 +4,7 @@ import { HistoryMessageVisibility } from './HistoryMessageVisibility';
 import { HISTORY_IMPORT_STALE_MS } from './AgentHistoryTypes';
 import type { AgentHistoryDb } from './AgentHistoryDb';
 import { proseLabel, proseText, type ProseMessage } from './SummaryProseIndex';
+import { OPENCODE_BACKING_REASON } from './ConversationLinker';
 
 export const historyListInput = z.object({
   project_id: z.string().min(1).optional(),
@@ -15,6 +16,19 @@ export const historyListInput = z.object({
   limit: z.number().int().positive().max(100).default(30),
   offset: z.number().int().nonnegative().default(0)
 });
+
+// The history browser: a project's conversations as families, a root with
+// every subagent thread under it, paged by root.
+export const historyFamiliesInput = z.object({
+  project_id: z.string().min(1),
+  provider: z.enum(['claude', 'codex', 'opencode', 'agy']).optional(),
+  limit: z.number().int().positive().max(100).default(40),
+  offset: z.number().int().nonnegative().default(0)
+});
+
+// A Patterm agent and the agent that started it, each by its native
+// conversation, so a child's conversation can sit under its parent's.
+export interface ConversationParentLink { provider: string; resumeId: string; parentProvider: string; parentResumeId: string }
 
 export const historyGetInput = z.object({
   conversation_id: z.string().min(1),
@@ -35,6 +49,10 @@ export const conversationSearchInput = z.object({
   project_id: z.string().min(1),
   provider: z.enum(['claude', 'codex', 'opencode', 'agy']).optional(),
   resumable: z.boolean().default(false),
+  // Harness helper threads: transcripts that repeat another conversation,
+  // and Codex's Guardian approval reviews.
+  include_duplicates: z.boolean().default(true),
+  include_approval_reviews: z.boolean().default(true),
   limit: z.number().int().positive().max(50).default(30)
 });
 
@@ -175,8 +193,14 @@ export class AgentHistoryReadService {
     if (input.provider) params.provider = input.provider;
     const notHidden = input.resumable ? `and ${NOT_HIDDEN}` : '';
     if (input.resumable) params.hidden_sessions = resumeParams(sessions).hidden_sessions;
+    const helpers = [
+      input.include_duplicates ? '' : `and not ${duplicateSql('conversations.')}`,
+      input.include_approval_reviews ? '' : `and not ${approvalReviewSql('conversations.')}`
+    ].join(' ');
+    if (!input.include_duplicates) params.backing = OPENCODE_BACKING_REASON;
+    if (!input.include_approval_reviews) params.guardian = GUARDIAN_PROMPT;
     const conversations = {
-      sql: `select id from conversations where project_id = @project_id ${provider} ${notHidden}
+      sql: `select id from conversations where project_id = @project_id ${provider} ${notHidden} ${helpers}
         and exists (select 1 from conversation_messages where conversation_id = conversations.id)`,
       params
     };
@@ -285,6 +309,105 @@ export class AgentHistoryReadService {
       limit @limit offset @offset
     `).all(params) as Array<ConversationRow & { session_closed_at?: string | null }>;
     return { conversations: rows.map((row) => input.resumable ? { ...mapConversation(row), sessionClosedAt: row.session_closed_at ?? null } : mapConversation(row)) };
+  }
+
+  // Root conversations, newest first, each with its whole subagent tree. A
+  // thread's parent is the native one it records (Codex and OpenCode
+  // subagents), else the conversation of the Patterm agent that started it.
+  // A parent outside the project, or without messages, leaves it a root.
+  families(raw: z.input<typeof historyFamiliesInput>, links: readonly ConversationParentLink[] = []) {
+    const input = historyFamiliesInput.parse(raw);
+    const empty = { conversations: [], descendants: [], total: 0, hasMore: false };
+    if (!this.database || !databaseAvailable(this.database)) return empty;
+    const tree = this.familyTree(input.project_id, links);
+    const roots = tree.rows.filter((row) => !tree.parentOf.has(row.id) && (!input.provider || row.provider === input.provider));
+    const page = roots.slice(input.offset, input.offset + input.limit);
+    const descendants: Array<{ id: string; parent: string }> = [];
+    const seen = new Set(page.map((row) => row.id));
+    const queue = page.map((row) => row.id);
+    while (queue.length) {
+      const id = queue.shift()!;
+      for (const child of tree.childrenOf.get(id) ?? []) {
+        if (seen.has(child)) continue;
+        seen.add(child);
+        descendants.push({ id: child, parent: id });
+        queue.push(child);
+      }
+    }
+    const records = new Map(this.conversationsByIds([...seen]).map((row) => [row.id, row]));
+    const counts = new Map<string, number>();
+    for (const { parent } of descendants) {
+      for (let at: string | undefined = parent; at; at = tree.parentOf.get(at)) counts.set(at, (counts.get(at) ?? 0) + 1);
+    }
+    const shape = (id: string, parent: string | null) => {
+      const record = records.get(id);
+      return record ? { ...record, parentConversationId: parent, descendantCount: counts.get(id) ?? 0, threadRole: threadRole(record) } : null;
+    };
+    return {
+      conversations: page.flatMap((row) => shape(row.id, null) ?? []),
+      descendants: descendants.flatMap(({ id, parent }) => shape(id, parent) ?? []),
+      total: roots.length,
+      hasMore: roots.length > input.offset + input.limit
+    };
+  }
+
+  // The top of each conversation's family, for search results that land on a
+  // subagent's thread.
+  familyRoots(projectId: string, ids: readonly string[], links: readonly ConversationParentLink[] = []): Map<string, { id: string; title: string | null }> {
+    if (!ids.length || !this.database || !databaseAvailable(this.database)) return new Map();
+    const tree = this.familyTree(projectId, links);
+    const titles = new Map(tree.rows.map((row) => [row.id, row.title]));
+    const roots = new Map<string, { id: string; title: string | null }>();
+    for (const id of ids) {
+      let top = id;
+      for (let guard = 0; tree.parentOf.has(top) && guard < 64; guard++) top = tree.parentOf.get(top)!;
+      if (top !== id) roots.set(id, { id: top, title: titles.get(top) ?? null });
+    }
+    return roots;
+  }
+
+  private familyTree(projectId: string, links: readonly ConversationParentLink[]) {
+    const rows = this.database!.connection.prepare(`
+      with links as materialized (
+        select json_extract(value, '$[0]') as provider, json_extract(value, '$[1]') as resume_id,
+          json_extract(value, '$[2]') as parent_provider, json_extract(value, '$[3]') as parent_resume_id
+        from json_each(@links)
+      ),
+      listed as materialized (
+        select id, provider, provider_conversation_id, metadata, coalesce(session_title, title) as title, coalesce(updated_at, imported_at) as at
+        from conversations
+        where project_id = @project_id and exists (select 1 from conversation_messages where conversation_id = conversations.id)
+          and not ${duplicateSql('')}
+      )
+      select listed.id, listed.provider, listed.title, coalesce(
+        (select parent.id from conversations parent where parent.provider = listed.provider and parent.project_id = @project_id
+          and parent.provider_conversation_id = coalesce(json_extract(listed.metadata, '$.parentThreadId'), json_extract(listed.metadata, '$.parentId'))),
+        (select parent.id from links join conversations parent on parent.provider = links.parent_provider and parent.provider_conversation_id = links.parent_resume_id
+          where links.provider = listed.provider and links.resume_id = listed.provider_conversation_id and parent.project_id = @project_id limit 1)
+      ) as parent_id
+      from listed order by listed.at desc
+    `).all({ project_id: projectId, backing: OPENCODE_BACKING_REASON, links: JSON.stringify(links.map((link) => [link.provider, link.resumeId, link.parentProvider, link.parentResumeId])) }) as Array<{ id: string; provider: string; title: string | null; parent_id: string | null }>;
+    const listed = new Set(rows.map((row) => row.id));
+    const parentOf = new Map<string, string>();
+    for (const row of rows) {
+      if (row.parent_id && row.parent_id !== row.id && listed.has(row.parent_id)) parentOf.set(row.id, row.parent_id);
+    }
+    // A cycle, such as two sessions resuming each other, would hide both;
+    // the first conversation met on it becomes a root instead.
+    for (const row of rows) {
+      const path = new Set<string>();
+      for (let at: string | undefined = row.id; at && parentOf.has(at); at = parentOf.get(at)) {
+        if (path.has(at)) { parentOf.delete(at); break; }
+        path.add(at);
+      }
+    }
+    // Oldest first under each parent, in the order they were started.
+    const childrenOf = new Map<string, string[]>();
+    for (const row of [...rows].reverse()) {
+      const parent = parentOf.get(row.id);
+      if (parent) childrenOf.set(parent, [...childrenOf.get(parent) ?? [], row.id]);
+    }
+    return { rows, parentOf, childrenOf };
   }
 
   get(raw: z.input<typeof historyGetInput>) {
@@ -448,6 +571,28 @@ function mapConversationSearchResult(row: ConversationSearchRow) { return { kind
 // The session's title wins over the native one, usually the first prompt. The
 // column is optional so reads keep working before the worker migrates.
 function displayTitle(row: { title: string | null; session_title?: string | null }): string | null { return row.session_title || row.title; }
+// OpenCode's claude-agent transcripts repeat its own conversation, including
+// each one continued from a compaction checkpoint.
+export function duplicatesOpenCode(record: { provider: string; nativeTitle: string | null; linkReason: string | null }): boolean {
+  return record.linkReason === OPENCODE_BACKING_REASON || (record.provider === 'claude' && Boolean(record.nativeTitle?.startsWith('<conversation-checkpoint>')));
+}
+// The same test in SQL, binding @backing; `at` qualifies the columns.
+function duplicateSql(at: string): string {
+  return `(${at}link_reason is @backing or (${at}provider = 'claude' and coalesce(${at}title, '') like '<conversation-checkpoint>%'))`;
+}
+
+// Codex runs a Guardian thread to judge each auto-approved action. It records
+// its parent but not what it is, and its first prompt makes a poor title. The
+// prompt opens "…history whose request action you are assessing" for a first
+// review and "…history added since your last approval assessment" after.
+const GUARDIAN_PROMPT = 'The following is the Codex agent history ';
+export function threadRole(record: { provider: string; nativeTitle: string | null; metadata: Record<string, unknown> }): 'approval_review' | null {
+  return record.provider === 'codex' && typeof record.metadata.parentThreadId === 'string' && record.nativeTitle?.startsWith(GUARDIAN_PROMPT) ? 'approval_review' : null;
+}
+// The same test in SQL, binding @guardian; the prompt holds no LIKE wildcards.
+function approvalReviewSql(at: string): string {
+  return `(${at}provider = 'codex' and json_extract(${at}metadata, '$.parentThreadId') is not null and coalesce(${at}title, '') like @guardian || '%')`;
+}
 function parseJson(value: string) { try { return JSON.parse(value) as Record<string, unknown>; } catch { return {}; } }
 function importBatchStatus(row: ImportBatchRow, activeBatchIds: Set<string>): string {
   if (row.status !== 'running' || activeBatchIds.has(row.id)) return row.status;

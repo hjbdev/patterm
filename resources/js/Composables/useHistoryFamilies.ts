@@ -1,0 +1,217 @@
+import { computed, inject, provide, reactive, ref, shallowRef, watch, type InjectionKey } from 'vue';
+import { useRouter } from 'vue-router';
+import { toast } from 'vue-sonner';
+import { buildFamilies, type HistoryFamiliesPage, type HistoryNode, type HistorySearchHit, type HistoryThread } from '../lib/historyFamilies';
+import { topicCall, useTopicRefresh } from '../lib/serverQuery';
+import { isOpenCodeVersionMismatch } from '../../../app/Services/OpenCodeServiceErrors';
+import { toastLaunchError } from '../lib/launchErrors';
+import { useWorkbenchNavigation } from './useWorkbenchNavigation';
+
+export type HistoryProvider = 'claude' | 'codex' | 'opencode' | 'agy';
+
+const PAGE_SIZE = 40;
+const SEARCH_DELAY_MS = 180;
+
+// One list per window: the sidebar, the history page and the phone list all
+// read the same families, so scrolling one keeps its place in the others.
+const state = reactive({
+  projectId: null as string | null,
+  provider: null as HistoryProvider | null,
+  total: 0,
+  hasMore: true,
+  loading: false,
+  error: ''
+});
+const roots = shallowRef<HistoryThread[]>([]);
+const descendants = shallowRef<HistoryThread[]>([]);
+// Families whose subagents show, kept while the window is open.
+const open = reactive(new Set<string>());
+const query = ref('');
+// Codex's Guardian approval reviews crowd out real threads, so search leaves
+// them out unless asked.
+const searchReviews = ref(false);
+const hits = shallowRef<HistorySearchHit[]>([]);
+const searching = ref(false);
+let generation = 0;
+let searchGeneration = 0;
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+function reset(projectId: string | null, provider: HistoryProvider | null): void {
+  generation++;
+  state.projectId = projectId;
+  state.provider = provider;
+  state.total = 0;
+  state.hasMore = true;
+  state.loading = false;
+  state.error = '';
+  roots.value = [];
+  descendants.value = [];
+}
+
+async function loadMore(): Promise<void> {
+  if (!state.projectId || state.loading || !state.hasMore) return;
+  const read = generation;
+  state.loading = true;
+  try {
+    const page = await topicCall<HistoryFamiliesPage>('history', 'history_families', {
+      project_id: state.projectId,
+      ...(state.provider ? { provider: state.provider } : {}),
+      limit: PAGE_SIZE,
+      offset: roots.value.length
+    });
+    if (read !== generation) return;
+    const known = new Set(roots.value.map((thread) => thread.id));
+    roots.value = [...roots.value, ...page.conversations.filter((thread) => !known.has(thread.id))];
+    descendants.value = [...descendants.value, ...page.descendants];
+    state.total = page.total;
+    state.hasMore = page.hasMore;
+  } catch (caught) {
+    if (read === generation) state.error = caught instanceof Error ? caught.message : 'Could not load conversation history';
+  } finally {
+    if (read === generation) state.loading = false;
+  }
+}
+
+// New imports land at the top: read again as many families as are shown.
+async function refresh(): Promise<void> {
+  if (!state.projectId) return;
+  const read = ++generation;
+  try {
+    const page = await topicCall<HistoryFamiliesPage>('history', 'history_families', {
+      project_id: state.projectId,
+      ...(state.provider ? { provider: state.provider } : {}),
+      limit: Math.min(100, Math.max(PAGE_SIZE, roots.value.length)),
+      offset: 0
+    });
+    if (read !== generation) return;
+    roots.value = page.conversations;
+    descendants.value = page.descendants;
+    state.total = page.total;
+    state.hasMore = page.hasMore;
+  } catch {
+    // The next import or scroll tries again; keep what is shown.
+  }
+}
+
+function runSearch(): void {
+  if (searchTimer) clearTimeout(searchTimer);
+  const text = query.value.trim();
+  const read = ++searchGeneration;
+  if (!text || !state.projectId) {
+    hits.value = [];
+    searching.value = false;
+    return;
+  }
+  searching.value = true;
+  searchTimer = setTimeout(async () => {
+    try {
+      const result = await window.patterm.call('history_search', {
+        query: text,
+        project_id: state.projectId,
+        ...(state.provider ? { provider: state.provider } : {}),
+        include_duplicates: false,
+        include_approval_reviews: searchReviews.value,
+        limit: 40
+      }) as { conversations?: HistorySearchHit[] };
+      if (read === searchGeneration) hits.value = result.conversations ?? [];
+    } catch {
+      if (read === searchGeneration) hits.value = [];
+    } finally {
+      if (read === searchGeneration) searching.value = false;
+    }
+  }, SEARCH_DELAY_MS);
+}
+watch([query, searchReviews, () => state.provider], runSearch);
+
+export function useHistoryFamilies(projectId: () => string | null) {
+  const router = useRouter();
+  const { selectLaunchedAgent } = useWorkbenchNavigation();
+  watch(projectId, (id) => {
+    if (id === state.projectId && (roots.value.length || state.loading)) return;
+    reset(id, state.provider);
+    query.value = '';
+    void loadMore();
+  }, { immediate: true });
+  useTopicRefresh(['history'], () => void refresh());
+
+  const families = computed<HistoryNode[]>(() => buildFamilies(roots.value, descendants.value));
+  const threads = computed(() => new Map([...roots.value, ...descendants.value].map((thread) => [thread.id, thread])));
+
+  function setProvider(provider: HistoryProvider | null): void {
+    if (provider === state.provider) return;
+    reset(state.projectId, provider);
+    void loadMore();
+  }
+
+  function toggle(id: string, next = !open.has(id)): void {
+    if (next) open.add(id);
+    else open.delete(id);
+  }
+
+  // Opens the families above a thread, so the selected row is in view.
+  function reveal(id: string): void {
+    for (let at = threads.value.get(id)?.parentConversationId; at; at = threads.value.get(at)?.parentConversationId) open.add(at);
+  }
+
+  function select(id: string, messageId?: string | null): void {
+    if (!state.projectId) return;
+    reveal(id);
+    void router.push({ name: 'history', params: { projectId: state.projectId }, query: { conversation: id, ...(messageId ? { message: messageId } : {}) } });
+  }
+
+  const resuming = ref<string | null>(null);
+  async function resume(thread: Pick<HistoryThread, 'id' | 'projectId'>): Promise<void> {
+    if (!state.projectId || resuming.value) return;
+    resuming.value = thread.id;
+    try {
+      const result = await window.patterm.call('history_resume', { conversation_id: thread.id, project_id: state.projectId }) as { session_id?: unknown };
+      if (typeof result?.session_id === 'string') await selectLaunchedAgent(result.session_id);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      const remote = thread.id.includes(':') || Boolean(state.projectId.includes(':'));
+      if (isOpenCodeVersionMismatch(message) && !remote) toastLaunchError(cause, message, () => void resume(thread));
+      else toast.error('Could not resume the conversation', { description: message });
+    } finally {
+      resuming.value = null;
+    }
+  }
+
+  return {
+    families,
+    threads,
+    total: computed(() => state.total),
+    hasMore: computed(() => state.hasMore),
+    loading: computed(() => state.loading),
+    error: computed(() => state.error),
+    provider: computed(() => state.provider),
+    setProvider,
+    loadMore,
+    open,
+    toggle,
+    reveal,
+    select,
+    resume,
+    resuming,
+    query,
+    searchReviews,
+    hits,
+    searching
+  };
+}
+
+export type HistoryFamilies = ReturnType<typeof useHistoryFamilies>;
+
+export const historyFamiliesKey: InjectionKey<HistoryFamilies> = Symbol('historyFamilies');
+
+// For a list and the rows inside it.
+export function provideHistoryFamilies(projectId: () => string | null): HistoryFamilies {
+  const families = useHistoryFamilies(projectId);
+  provide(historyFamiliesKey, families);
+  return families;
+}
+
+export function injectHistoryFamilies(): HistoryFamilies {
+  const families = inject(historyFamiliesKey);
+  if (!families) throw new Error('History families missing');
+  return families;
+}

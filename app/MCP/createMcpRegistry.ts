@@ -34,7 +34,7 @@ import { AgentHistoryImportService, historyConfigureInput, historyImportInput } 
 import type { AgentHistoryImportQueueService } from '../Services/AgentHistory/AgentHistoryImportQueueService';
 import { ConversationMediaService, mediaGetInput, mediaListInput } from '../Services/AgentHistory/ConversationMediaService';
 import type { HybridHistorySearchService } from '../Services/SemanticSearch/HybridHistorySearchService';
-import { AgentHistoryReadService, type ConversationSessionState, conversationHistorySearchInput, conversationSearchInput, historyGetInput, historyListInput } from '../Services/AgentHistory/AgentHistoryReadService';
+import { AgentHistoryReadService, type ConversationParentLink, type ConversationSessionState, conversationHistorySearchInput, conversationSearchInput, historyFamiliesInput, threadRole, historyGetInput, historyListInput } from '../Services/AgentHistory/AgentHistoryReadService';
 import type { AgentHistorySourceService } from '../Services/AgentHistory/AgentHistorySourceService';
 import type { AgentHistoryWatcherService } from '../Services/AgentHistory/AgentHistoryWatcherService';
 import { resolvePtyProcessId, withResolvedPtyProcessId } from '../Services/ProcessIdentity';
@@ -2018,6 +2018,23 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
 
   registry.register(
     {
+      name: 'history_families',
+      namespace: 'history',
+      hidden: true,
+      description: 'List a project\'s imported conversations as families: root conversations, newest first, each with its subagent threads.',
+      inputSchema: { type: 'object', required: ['project_id'] },
+      changes: []
+    },
+    (args, context) => {
+      const input = historyFamiliesInput.omit({ project_id: true }).extend({ project_id: z.string().min(1).optional() }).parse(args);
+      const projectId = projectFor(context, input.project_id);
+      if (!projectId) throw new Error('no project is available');
+      return requireHistoryRead(services).families({ ...input, project_id: projectId }, conversationParentLinks(services.database, projectId));
+    }
+  );
+
+  registry.register(
+    {
       name: 'history_search',
       namespace: 'history',
       hidden: true,
@@ -2025,13 +2042,17 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
       inputSchema: { type: 'object', required: ['query'] },
       changes: []
     },
-    (args, context) => {
+    async (args, context) => {
       const input = conversationSearchInput.omit({ project_id: true }).extend({ project_id: z.string().min(1).optional() }).parse(args);
       const projectId = projectFor(context, input.project_id);
       if (!projectId) throw new Error('no project is available');
       const sessions = input.resumable ? conversationSessionStates(services.database, projectId) : [];
       const search = { ...input, project_id: projectId };
-      return services.historySearch ? services.historySearch.searchConversations(search, sessions) : requireHistoryRead(services).searchConversations(search, sessions);
+      const found = await (services.historySearch ? services.historySearch.searchConversations(search, sessions) : requireHistoryRead(services).searchConversations(search, sessions));
+      // A hit in a subagent's thread names the family it belongs to, and
+      // says when it is a Guardian approval review.
+      const roots = requireHistoryRead(services).familyRoots(projectId, found.conversations.map((conversation) => conversation.id), conversationParentLinks(services.database, projectId));
+      return { ...found, conversations: found.conversations.map((conversation) => ({ ...conversation, root: roots.get(conversation.id) ?? null, threadRole: threadRole(conversation) })) };
     }
   );
 
@@ -2774,6 +2795,19 @@ function asRecord(args: unknown): Record<string, unknown> {
 }
 
 // Roles and close times of a project's sessions, for the /resume picker.
+// Each Patterm child agent with the agent that started it, by native
+// conversation: session → process → parent process → that process's session.
+function conversationParentLinks(database: DatabaseService, projectId: string): ConversationParentLink[] {
+  return database.connection.prepare(`
+    select child.harness as provider, child.resume_id as resumeId, parent.harness as parentProvider, parent.resume_id as parentResumeId
+    from sessions child
+    join processes on processes.id = child.process_id
+    join sessions parent on parent.process_id = processes.parent_process_id
+    where child.project_id = ? and child.harness is not null and child.resume_id is not null
+      and parent.harness is not null and parent.resume_id is not null
+  `).all(projectId) as unknown as ConversationParentLink[];
+}
+
 function conversationSessionStates(database: DatabaseService, projectId: string | null | undefined): ConversationSessionState[] {
   if (!projectId) return [];
   return database.connection

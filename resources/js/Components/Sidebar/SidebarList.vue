@@ -1,5 +1,8 @@
 <template>
   <div class="flex h-full min-h-0 flex-col">
+    <!-- On a project's history page the list holds its past conversations. -->
+    <HistorySidebarPanel v-if="historyPanel" :project-id="sidebar.projectId.value" />
+    <template v-else>
     <!-- Desktop header: project/All-agents title (opens view options), one-click
          "Needs you" filter, and + launch button. On a phone the top bar and
          scrollable triage strip own these instead. -->
@@ -140,6 +143,7 @@
       </div>
     </div>
     <GetStarted v-if="placement !== 'phone'" placement="docked" class="mx-0.5 mb-2" />
+    </template>
     <slot v-if="placement === 'phone'" name="footer" />
     <!-- Project pages and the project terminal drawer live in the sidebar footer. -->
     <div v-else class="flex shrink-0 items-center gap-0.5 border-t border-white/[0.06] px-1 pt-2">
@@ -204,12 +208,12 @@ import { tabSnoozed } from '../../lib/snooze';
 import { projectSnoozed } from '../../lib/projectSnooze';
 import SnoozedProjectHeader from '../SnoozedProjectHeader.vue';
 import HostBadge from '../HostBadge.vue';
+import HistorySidebarPanel from '../history/HistorySidebarPanel.vue';
 import type { ProjectSummary } from '../../types';
 
 // The sidebar's list. Subtitles show on every row or none, and which families
 // are open is the user's choice, remembered on this device. Selecting an agent
 // opens it.
-withDefaults(defineProps<{ placement?: 'docked' | 'drawer' | 'phone' }>(), { placement: 'docked' });
 const route = useRoute();
 const router = useRouter();
 const sidebar = useSidebar();
@@ -254,6 +258,9 @@ function toggleTerminals(): void {
     toast.error(caught instanceof Error ? caught.message : 'Could not open terminal');
   });
 }
+
+const props = withDefaults(defineProps<{ placement?: 'docked' | 'drawer' | 'phone' }>(), { placement: 'docked' });
+const historyPanel = computed(() => props.placement !== 'phone' && sidebar.page.value === 'history' && !sidebar.allAgents.value && Boolean(sidebar.projectId.value));
 
 const pendingLaunches = useHarnessLaunchesFor(() => sidebar.shownProjectIds.value);
 const expansion = useSidebarExpansion(() => sidebar.expansionScope.value);
