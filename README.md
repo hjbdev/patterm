@@ -17,26 +17,29 @@ worktrees, diffs and history stay in one window. The native CLIs do the work.
 ## What you can do
 
 - **Work in conversations.** See native permission requests, plans and diffs,
-  and inline charts, tables and diagrams. Run shells and commands in terminals.
+  and inline charts, tables and diagrams. Run shells and commands in the
+  Terminals drawer (Ctrl+`), or the Terminals sheet on a phone.
 - **Let agents start helpers.** Agents start helpers, message them and wait for
-  their reports. Each one nests under the agent that started it.
+  their reports. Each one nests under the agent that started it. See supported
+  native workflow runs and swarms alongside the conversation.
 - **Know when you're needed.** Permission prompts, questions and finished work
   land in one list, and notifications can follow you to your phone.
 - **Review before anything lands.** Give a helper its own worktree, then read its
   changes file by file. Patterm never commits for you.
 - **Keep plans outside the chat.** Todos with blockers and owners, and Markdown
   scratchpads that agents read and write too.
-- **Find old conversations.** Search Claude Code, Codex, OpenCode and
-  Antigravity history, including sessions started outside Patterm.
+- **Find old conversations.** Browse and search Claude Code, Codex, OpenCode
+  and Antigravity history, including sessions started outside Patterm.
 - **Watch your limits.** See available Claude Code, Codex and Antigravity
-  limits and reset times.
+  limits, reset times and quota history. Compare subscription costs with
+  estimated API prices and get alerts for runaway threads.
 - **Work while you're away.** Routines start an agent on a schedule, and notify
-  you when it reports.
+  you when it reports. Bots can also answer mentions and DMs on Discord.
 - **Pair your machines.** Agents on your dev box and your desktop can message
   each other, and you see all of them in one window. Manage remote settings,
   notifications, routines and usage from the host switcher.
-- **Organise your workspace.** Group agent and process tabs in folders, search
-  settings, and use the Get started checklist on a new install.
+- **Organise your workspace.** Group agents in sidebar folders, pin context
+  panels beside a conversation, and search settings.
 - **Share secrets with care.** Agents can request credentials without putting
   their values in the conversation; see [agent secrets](docs/agent-secrets.md).
 
@@ -50,7 +53,7 @@ patterm
 ```
 
 Install and sign in to the agent CLIs you want to use separately. Add a project
-folder, then use **+** to open a new conversation. Choose a CLI, project and
+folder, then use **+** or `/` to open a new conversation. Choose a CLI, project and
 model, attach files if needed, and send the first message. Releases bundle
 Node, Electron and the terminal engine; check for updates in Settings › About.
 
@@ -59,13 +62,19 @@ and run `agy acp --login` on the machine hosting Patterm, then choose
 **Antigravity** in a new conversation. Model choices come from `agy models`;
 you can configure profiles and MCP servers in Settings. Native history imports
 automatically. Hidden memory updates and automatic idle compaction are not
-supported for agy yet; native questions appear in the conversation rather than
-Patterm forms. Antigravity uses `help` and `call` to reach Patterm tools beyond
-its core catalogue, avoiding the CLI’s MCP declaration size limit.
+supported for agy yet. Native questions and supported MCP forms appear in the
+conversation.
+
+Antigravity, Codex and Claude receive core Patterm orchestration tools directly.
+They use `help` and `execute` to reach other Patterm tools and code-mode MCP
+servers in a confined JavaScript sandbox. Patterm checks permissions for each
+tool call. MCP servers can also be delivered directly to the CLI. OpenCode uses
+its native code mode. Enabled MCP servers are available to every harness.
 
 New Antigravity sessions use **Auto** when the account and platform offer it.
-In Auto, Patterm approves MCP reads **and writes** on servers supplied to the
-session. Change **MCP in Auto** to **Ask for MCP tools** to review those requests;
+In Auto, Patterm approves native MCP requests, including writes, on servers
+supplied to the session. Code-mode calls also pass Patterm's per-tool permission
+checks. Change **MCP in Auto** to **Ask for MCP tools** to review native requests;
 Default and Plan modes leave MCP approval to agy's native rules. Shell, file and web
 requests still follow agy's native policy, and native deny rules still block.
 This is scoped client approval, not `--dangerously-skip-permissions`, and never

@@ -109,9 +109,10 @@ agent or launch a process. Electron uses the same routes after `#` in its local 
 The browser UI and API share one origin. HTTP and WebSocket requests validate
 Host and Origin; browser calls run as the owner and cannot choose another
 process identity. The CLI MCP socket remains local and answers only agents
-Patterm started: each call must carry a running agent's identity, and MCP server
-helpers get only the servers assigned to that agent's harness. Host/Origin
-checks are not a substitute for restricting tailnet access.
+Patterm started: each call must carry a running agent's identity. Enabled MCP
+servers are available to every harness, either directly or through Patterm's
+code-mode hub. Host/Origin checks are not a substitute for restricting tailnet
+access.
 
 Only your account and root (`tailscaled`, which runs Tailscale Serve) can
 connect to the listener; connections from other accounts on the machine are
