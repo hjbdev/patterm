@@ -45,6 +45,9 @@ export interface QuotaThread {
   responses: number;
   // Codex automatic review checks, which ChatGPT plans do not count.
   freeResponses: number;
+  lastHourPercent: number;
+  firstUsedAt: string | null;
+  lastUsedAt: string | null;
 }
 
 export interface QuotaAttribution {
@@ -63,7 +66,46 @@ export interface QuotaWindowHistory {
   lengthMinutes: number;
   points: QuotaPoint[];
   previous: { start: string; end: string; points: QuotaPoint[] } | null;
+  previousPeak: number | null;
   attribution: QuotaAttribution | null;
+  valuePerPointUsd: number | null;
+}
+
+export interface UsagePlanValue {
+  harness: string;
+  label: string | null;
+  currency: string;
+  monthlyPrice: number | null;
+  valuePerPointUsd: number | null;
+  weeklyCapacityUsd: number | null;
+  // In the plan's currency.
+  monthlyCapacity: number | null;
+  valuePerUnit: number | null;
+  unusedAtLastReset: { percent: number; value: number | null } | null;
+}
+
+export interface UsagePlanSettings {
+  currency: string;
+  usdRate: number;
+  plans: { claude: number | null; codex: number | null; agy: number | null };
+  runawayAlerts: boolean;
+}
+
+export async function loadUsagePlanSettings(host?: string | null): Promise<UsagePlanSettings> {
+  return await window.patterm.call('settings_usage_plans_get', {}, host ?? undefined) as UsagePlanSettings;
+}
+
+export async function saveUsagePlanSettings(settings: UsagePlanSettings, host?: string | null): Promise<UsagePlanSettings> {
+  return await window.patterm.call('settings_usage_plans_update', settings, host ?? undefined) as UsagePlanSettings;
+}
+
+export function formatMoney(value: number, currency: string): string {
+  try {
+    const whole = value >= 100 || Number.isInteger(value);
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency, minimumFractionDigits: whole ? 0 : 2, maximumFractionDigits: whole ? 0 : 2 }).format(value);
+  } catch {
+    return `${value.toFixed(value >= 100 ? 0 : 2)} ${currency}`;
+  }
 }
 
 export interface UsageSkill {
@@ -86,6 +128,7 @@ export interface UsageSummary {
   models: Array<UsageTokens & { provider: string; model: string | null }>;
   projects: Array<UsageTokens & { projectId: string | null; name: string | null }>;
   limits: UsageLimit[];
+  plans?: UsagePlanValue[];
   skills: UsageSkill[];
 }
 
@@ -194,9 +237,11 @@ export function quotaCaveats(limit: UsageLimit): string[] {
   const caveats = ['Estimates: quotas are account-wide and move in whole 1% steps. Each rise is shared across the usage since the rise before it, weighted by API price, so an interval that mixes models can be misattributed.'];
   if (limit.harness === 'codex') caveats.push('Codex auto-review checks are free on ChatGPT plans and are left out. GPT models in OpenCode are assumed to use the same ChatGPT account. Fast tiers use quota faster than their API price suggests.');
   if (limit.harness === 'claude') caveats.push('Claude reports its quota only during Integrated sessions, so its readings are sparse and these figures coarser.');
-  if (limit.harness === 'agy') caveats.push('Antigravity reports its quota only when this page opens, so its readings are sparse and these figures coarse.');
+  if (limit.harness === 'agy') caveats.push('Antigravity reports its quota only when asked. Patterm asks every ten minutes while one of its sessions runs and hourly otherwise, so these figures are coarser than Codex\'s.');
   return caveats;
 }
+
+export const PLAN_CAVEAT = 'Value per point is the API price of the usage behind this weekly window\'s rises and the previous window\'s, so it shifts with the models you use. Antigravity\'s counts its Gemini pool only.';
 
 export function formatPoints(value: number): string {
   return value >= 10 ? `${Math.round(value)}%` : `${Number(value.toFixed(1))}%`;

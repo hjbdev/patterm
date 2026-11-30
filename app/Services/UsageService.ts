@@ -3,6 +3,8 @@ import type { HistoryDatabaseService } from './HistoryDatabaseService';
 import { RATE_LIMIT_READING_RETENTION_MS } from './AgentHistory/AgentHistoryTypes';
 import { apiCost, modelPrice, modelPricesVersion } from './ModelPrices';
 import { QuotaAttributionService, type QuotaWindowHistory } from './QuotaAttribution';
+import { usagePlanSettingsInput, type UsagePlanSettings } from './UsagePlanSettings';
+import { planValues, type UsagePlanValue } from './UsagePlanValue';
 
 export interface UsageTokens {
   inputTokens: number;
@@ -59,6 +61,8 @@ export interface UsageSummary {
   models: Array<UsageTokens & { provider: string; model: string | null }>;
   projects: Array<UsageTokens & { projectId: string | null; name: string | null }>;
   limits: UsageLimit[];
+  // What each subscription's quota is worth at API prices.
+  plans: UsagePlanValue[];
   skills: UsageSkill[];
 }
 
@@ -130,7 +134,12 @@ export class UsageService {
   // Each window's history changes only with new readings or usage rows.
   private readonly windowHistories = new Map<string, { signature: string; computedAt: number; value: QuotaWindowHistory | null }>();
 
-  constructor(private readonly database: DatabaseService, private readonly history: HistoryDatabaseService | null, botNames?: () => Map<string, string>) {
+  constructor(
+    private readonly database: DatabaseService,
+    private readonly history: HistoryDatabaseService | null,
+    botNames?: () => Map<string, string>,
+    private readonly planSettings: () => UsagePlanSettings = () => usagePlanSettingsInput.parse({})
+  ) {
     this.attribution = new QuotaAttributionService(database, botNames);
   }
 
@@ -189,6 +198,11 @@ export class UsageService {
     else if (this.isStale(db, longest, now)) this.scheduleRefresh();
     const first = range.dayKeys[0]!;
     return this.build(range, db, this.cache.groups.filter((group) => group.day >= first), now, detail);
+  }
+
+  // Every quota window with its history and threads, for background checks.
+  currentLimits(now = new Date()): UsageLimit[] {
+    return this.limits(this.historyConnection(), now, false);
   }
 
   // Fills the cache ahead of the first visit to the dashboard.
@@ -264,7 +278,8 @@ export class UsageService {
       .sort((a, b) => processed(b) - processed(a));
     const names = this.projectNames(projectRows.map((row) => row.projectId).filter((id): id is string => Boolean(id)));
     const projects = projectRows.map((row) => ({ ...row, name: row.projectId ? names.get(row.projectId) ?? null : null }));
-    return { since, days, dayKeys, historyAvailable: Boolean(db), totals, autoSummaries, daily, models, projects, limits: this.limits(db, now, detail), skills: db ? this.skills(db, since) : [] };
+    const limits = this.limits(db, now, detail);
+    return { since, days, dayKeys, historyAvailable: Boolean(db), totals, autoSummaries, daily, models, projects, limits, plans: planValues(limits, this.planSettings()), skills: db ? this.skills(db, since) : [] };
   }
 
   private historyGroups(db: HistoryConnection, since: string): UsageGroup[] {

@@ -2,7 +2,29 @@
   <!-- One subscription's quota: a tile per window, then the selected window's
        history and the threads that used it. -->
   <article class="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4" data-component="usage-quota-card">
-    <h2 class="text-sm font-medium">{{ harnessLabel(group.harness) }}</h2>
+    <header class="flex items-baseline gap-2">
+      <h2 class="text-sm font-medium">{{ harnessLabel(group.harness) }}</h2>
+      <span v-if="plan?.monthlyPrice" class="ml-auto text-xs text-muted-foreground">{{ formatMoney(plan.monthlyPrice, plan.currency) }} a month</span>
+    </header>
+    <dl v-if="plan && plan.valuePerPointUsd !== null" class="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4" data-component="usage-plan-value" :title="PLAN_CAVEAT">
+      <div>
+        <dt class="text-[11px] text-muted-foreground">API value per 1%</dt>
+        <dd class="mt-0.5 text-base font-semibold tabular-nums">{{ formatUsd(plan.valuePerPointUsd) }}</dd>
+      </div>
+      <div>
+        <dt class="text-[11px] text-muted-foreground">API value per week</dt>
+        <dd class="mt-0.5 text-base font-semibold tabular-nums">{{ formatUsd(plan.weeklyCapacityUsd ?? 0) }}</dd>
+      </div>
+      <div v-if="plan.valuePerUnit !== null">
+        <dt class="text-[11px] text-muted-foreground">Value for money</dt>
+        <dd class="mt-0.5 text-base font-semibold tabular-nums" :title="`${formatMoney(plan.monthlyCapacity ?? 0, plan.currency)} of API use a month for ${formatMoney(plan.monthlyPrice ?? 0, plan.currency)}`">{{ plan.valuePerUnit.toFixed(1) }}×</dd>
+      </div>
+      <div v-if="plan.unusedAtLastReset">
+        <dt class="text-[11px] text-muted-foreground">Unused at last reset</dt>
+        <dd class="mt-0.5 text-base font-semibold tabular-nums">{{ Math.round(plan.unusedAtLastReset.percent) }}%<span v-if="plan.unusedAtLastReset.value && plan.unusedAtLastReset.percent >= 0.5" class="ml-1 text-xs font-normal text-muted-foreground">{{ formatMoney(plan.unusedAtLastReset.value, plan.currency) }}</span></dd>
+      </div>
+    </dl>
+    <p v-if="plan && plan.valuePerPointUsd !== null && plan.monthlyPrice === null" class="mt-1.5 text-[11px] text-muted-foreground/80">Add the plan's price in Settings › Usage to compare it with what you pay.</p>
     <div v-for="pool in group.pools" :key="pool.name ?? ''" class="mt-3" data-component="usage-quota-pool">
       <p v-if="pool.windows.every(isUnused)" class="text-xs text-muted-foreground">{{ pool.name ?? 'Quota' }} <span class="text-muted-foreground/70">· not used this window</span></p>
       <template v-else>
@@ -80,6 +102,7 @@
                 <summary class="cursor-pointer list-none rounded hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">About these estimates</summary>
                 <ul class="mt-2 space-y-1.5 text-[11px] text-muted-foreground/80">
                   <li v-for="caveat in quotaCaveats(limit)" :key="caveat">{{ caveat }}</li>
+                  <li v-if="plan?.valuePerPointUsd !== null && plan?.label === limit.label">{{ PLAN_CAVEAT }}</li>
                 </ul>
               </details>
             </div>
@@ -95,11 +118,11 @@ import { ref } from 'vue';
 import { RouterLink, type RouteLocationRaw } from 'vue-router';
 import QuotaHistoryChart from './QuotaHistoryChart.vue';
 import { relativeTime } from '../lib/format';
-import { formatPoints, formatUsd, harnessLabel, isUnused, primaryWindow, quotaCaveats, threadKind, threadLabel, untilLabel, windowName, type QuotaGroup, type QuotaPool, type QuotaThread, type UsageLimit } from '../lib/usage';
+import { PLAN_CAVEAT, formatMoney, formatPoints, formatUsd, harnessLabel, isUnused, primaryWindow, quotaCaveats, threadKind, threadLabel, untilLabel, windowName, type QuotaGroup, type QuotaPool, type QuotaThread, type UsageLimit, type UsagePlanValue } from '../lib/usage';
 
 const TOP_ROWS = 3;
 
-const props = defineProps<{ group: QuotaGroup; now: number; link: (thread: QuotaThread) => RouteLocationRaw | null }>();
+const props = defineProps<{ group: QuotaGroup; plan: UsagePlanValue | null; now: number; link: (thread: QuotaThread) => RouteLocationRaw | null }>();
 
 const choices = ref(new Map<string, string>());
 const expanded = ref(new Set<string>());

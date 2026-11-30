@@ -22,7 +22,7 @@ export const BROWSER_TOOLS = new Set([
   'routine_list', 'routine_get', 'routine_create', 'routine_update', 'routine_delete', 'routine_run_now', 'routine_run', 'routine_runs', 'routine_log',
   'usage_summary', 'auto_summary_control', 'settings_summaries_get', 'settings_summaries_update', 'settings_summaries_test',
   'settings_notifications_get', 'settings_notifications_update', 'notifications_test',
-  'settings_idle_compaction_get', 'settings_idle_compaction_update',
+  'settings_idle_compaction_get', 'settings_idle_compaction_update', 'settings_usage_plans_get', 'settings_usage_plans_update',
   'onboarding_status', 'onboarding_update',
   'settings_status_labels_get', 'settings_status_label_save', 'settings_status_label_delete', 'process_status_set',
   'settings_bots_get', 'settings_bots_update', 'bot_start', 'bot_state', 'bot_voice_start', 'bot_voice_stop', 'bot_set_focus_mode',

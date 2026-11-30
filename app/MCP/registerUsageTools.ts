@@ -1,9 +1,10 @@
 import type { GetUsageSummaryAction } from '../Actions/UsageActions';
+import type { SettingsService } from '../Services/SettingsService';
 import type { McpCallContext, McpToolRegistry } from './ToolRegistry';
 
 // Usage covers every project, so only callers with workspace scope (the
 // assistant and workspace routines) see it. Patterm's own pages call it directly.
-export function registerUsageTools(registry: McpToolRegistry, summary: GetUsageSummaryAction, unavailable: (context: McpCallContext) => string | null) {
+export function registerUsageTools(registry: McpToolRegistry, summary: GetUsageSummaryAction, unavailable: (context: McpCallContext) => string | null, settings?: Pick<SettingsService, 'usagePlanSettings' | 'updateUsagePlanSettings'>) {
   registry.register(
     {
       name: 'usage_summary',
@@ -22,5 +23,15 @@ export function registerUsageTools(registry: McpToolRegistry, summary: GetUsageS
     // Agents get the attribution without chart series; pages, here or on a
     // paired host, call without an agent identity.
     (args, context) => summary.execute(args, !context.identity)
+  );
+  if (!settings) return;
+  // Owner-only: plan prices and alerts for the Usage page.
+  registry.register(
+    { name: 'settings_usage_plans_get', namespace: 'settings', description: 'Read subscription prices, the dollar exchange rate and runaway alerts for the Usage page.', hidden: true, changes: [], inputSchema: { type: 'object' } },
+    () => settings.usagePlanSettings()
+  );
+  registry.register(
+    { name: 'settings_usage_plans_update', namespace: 'settings', description: 'Save subscription prices, the dollar exchange rate and runaway alerts.', hidden: true, changes: ['settings'], inputSchema: { type: 'object' } },
+    (args) => settings.updateUsagePlanSettings(args)
   );
 }

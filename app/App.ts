@@ -67,6 +67,7 @@ import { SnoozeActions } from './Actions/SnoozeActions';
 import { ProjectSnoozeActions } from './Actions/ProjectSnoozeActions';
 import { GetUsageSummaryAction } from './Actions/UsageActions';
 import { UsageService } from './Services/UsageService';
+import { UsageAlertService } from './Services/UsageAlertService';
 import { AntigravityQuotaService } from './Services/AntigravityQuotaService';
 import { harnessProviders } from './Harness/providers';
 import { AgentHistoryImportService } from './Services/AgentHistory/AgentHistoryImportService';
@@ -932,8 +933,11 @@ async function createApplicationResources(
   });
   defer(() => routines.dispose());
 
-  const usage = new UsageService(database, historyDatabase, () => new Map(settings.bots().bots.map((bot) => [bot.id, bot.name])));
+  const usage = new UsageService(database, historyDatabase, () => new Map(settings.bots().bots.map((bot) => [bot.id, bot.name])), () => settings.usagePlanSettings());
   defer(() => usage.dispose());
+  const usageAlerts = new UsageAlertService({ database, usage, settings: () => settings.usagePlanSettings(), raise: (input) => notificationService.raise(input) });
+  usageAlerts.start();
+  defer(() => usageAlerts.dispose());
   // Summing transcript usage takes seconds on a large history; do it once
   // after startup settles, so the usage page opens straight away.
   const warmUsage = setTimeout(() => {
@@ -942,6 +946,7 @@ async function createApplicationResources(
   warmUsage.unref?.();
   defer(() => clearTimeout(warmUsage));
   const antigravityQuotas = new AntigravityQuotaService({ database, usage, env: resolvedEnv, debugLog });
+  antigravityQuotas.startPolling();
   defer(() => antigravityQuotas.dispose());
   integrated.setUsage(usage);
   const mcp = createMcpRegistry({

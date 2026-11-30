@@ -39,6 +39,7 @@ export class AntigravityQuotaService {
   private lastAttempt: { executable: string; at: number } | null = null;
   private cancel: (() => void) | null = null;
   private disposed = false;
+  private poller: ReturnType<typeof setInterval> | null = null;
   private readonly now: () => number;
 
   constructor(private readonly options: Options) {
@@ -65,8 +66,21 @@ export class AntigravityQuotaService {
     return this.pending;
   }
 
+  // Antigravity reports its quota only when asked. While one of its sessions
+  // runs, ask every ten minutes so its windows have a history; otherwise hourly.
+  startPolling(intervalMs = 10 * 60_000): void {
+    if (this.poller || this.disposed) return;
+    this.poller = setInterval(() => {
+      const live = this.options.database.connection.prepare(`select 1 from sessions where harness = 'agy' and exited_at is null limit 1`).get();
+      if (live || !this.lastAttempt || this.now() - this.lastAttempt.at >= 60 * 60_000) void this.refresh();
+    }, intervalMs);
+    this.poller.unref?.();
+  }
+
   dispose(): void {
     this.disposed = true;
+    if (this.poller) clearInterval(this.poller);
+    this.poller = null;
     this.cancel?.();
   }
 

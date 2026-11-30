@@ -114,7 +114,7 @@ interface RegistryServices {
   renderedFigures?: RenderedFigureStore;
   // Draws pages off screen for html_preview; only the desktop app has one.
   pagePreviewer?: PagePreviewer;
-  settings?: Pick<SettingsService, 'figuresEnabled' | 'updateFiguresEnabled' | 'updateHarnessPresets'>;
+  settings?: Pick<SettingsService, 'figuresEnabled' | 'updateFiguresEnabled' | 'updateHarnessPresets' | 'usagePlanSettings' | 'updateUsagePlanSettings'>;
   harnessPresets?: HarnessPresetService;
   modelCatalog?: HarnessModelCatalogService;
   // Hidden Integrated tools are called only by the UI, so their prompts count
@@ -394,7 +394,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     const session = services.database.connection.prepare('select session_role from sessions where mcp_identity = ? and exited_at is null').get(context.identity) as { session_role: string } | undefined;
     return session?.session_role ?? services.launchingIdentities?.role(context.identity) ?? null;
   };
-  if (services.usage) registerUsageTools(registry, services.usage, (context) => ['assistant', 'routine'].includes(sessionRole(context) ?? '') ? null : 'Only the assistant and workspace routines can read usage, which covers every project.');
+  if (services.usage) registerUsageTools(registry, services.usage, (context) => ['assistant', 'routine'].includes(sessionRole(context) ?? '') ? null : 'Only the assistant and workspace routines can read usage, which covers every project.', services.settings);
   const visibleToAssistant = (context: McpCallContext) => sessionRole(context) === 'assistant';
   // Shared memory: every local agent session reads and adds to one store.
   // Paired hosts and Patterm's own UI have no memory access.
