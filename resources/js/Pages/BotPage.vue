@@ -1,8 +1,12 @@
 <template>
-  <div ref="root" class="flex h-full min-h-0 flex-col">
+  <div ref="root" class="flex h-full min-h-0 flex-col" :class="!tiled && 'bg-background'">
     <div v-if="!row" class="p-5 text-sm text-muted-foreground">This bot no longer exists. Manage bots in Settings › Bots.</div>
     <div v-else class="flex min-h-0 flex-1">
-      <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div
+        class="flex min-h-0 min-w-0 flex-1 flex-col"
+        :class="tiled && ['overflow-hidden rounded-xl border bg-background transition-colors duration-150', panels.focus.value === 'chat' ? 'border-white/30' : 'border-white/[0.06]']"
+        @pointerenter="panels.hover('chat')"
+      >
         <!-- Laid out like an agent's header, lined up with the conversation,
              with a way back to the list on a phone. -->
         <header class="relative z-10 shrink-0 bg-background" :class="phoneLayout ? 'pb-1' : 'pb-3 pt-4'">
@@ -13,7 +17,7 @@
               <div class="truncate text-sm font-medium">{{ row.bot.name }}<span v-if="row.bot.host" class="ml-1.5 font-normal text-muted-foreground">{{ row.bot.host }}</span></div>
               <div class="truncate text-xs text-muted-foreground">{{ purviewLabel }}</div>
             </div>
-            <button v-if="browser?.running" type="button" :class="CHIP" @click="peek = { kind: 'browser' }"><Globe :class="CHIP_ICON" /><span :class="CHIP_LABEL">Browser</span><span v-if="browser.help" class="h-1.5 w-1.5 rounded-full bg-foreground" aria-label="needs you" /></button>
+            <button v-if="browser?.running" type="button" :class="CHIP" @click="openPeek({ kind: 'browser' })"><Globe :class="CHIP_ICON" /><span :class="CHIP_LABEL">Browser</span><span v-if="browser.help" class="h-1.5 w-1.5 rounded-full bg-foreground" aria-label="needs you" /></button>
             <SecretsChip v-if="row.session && hasSecrets(row.session.processId)" :process-id="row.session.processId" />
             <Button v-if="row.waitingHelper && row.waitingHelperProjectId" variant="ghost" size="sm" class="h-7 text-xs text-warning hover:text-warning" @click="openHelper">Open waiting helper</Button>
             <Button v-if="relay?.voice.available || mode === 'voice'" variant="ghost" size="icon" class="h-8 w-8 rounded-tab" :disabled="!live" :aria-pressed="mode === 'voice'" :aria-label="mode === 'voice' ? 'Back to chat' : 'Voice call'" :title="mode === 'voice' ? 'Back to chat' : 'Voice call'" @click="mode = mode === 'voice' ? 'chat' : 'voice'">
@@ -35,7 +39,7 @@
                 <DropdownMenuItem :disabled="busy" @select="restart(false)">Restart</DropdownMenuItem>
                 <DropdownMenuItem :disabled="busy" @select="restart(true)">New conversation</DropdownMenuItem>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem :disabled="!projectId" @select="peek = { kind: 'context' }">Session context</DropdownMenuItem>
+                <DropdownMenuItem :disabled="!projectId" @select="openPeek({ kind: 'context' })">Session context</DropdownMenuItem>
                 <!-- A paired host's bot is set up on that host. -->
                 <DropdownMenuItem v-if="!row.bot.host" @select="openSettings">Bot settings</DropdownMenuItem>
               </DropdownMenuContent>
@@ -82,15 +86,26 @@
           </div>
         </div>
       </div>
-      <!-- The bot's browser or session context, beside its conversation while
-           there's room and a sheet otherwise, as on an agent's page. -->
-      <aside v-if="docked && peek && projectId && row.session" role="complementary" :aria-label="peekLabel" class="flex shrink-0 flex-col border-l border-border/30 bg-background" :style="{ width: `${paneWidth}px`, maxWidth: '100%' }" @keydown.esc.stop.prevent="peek = null">
-        <PeekPane v-model:peek="peek" :project-id="projectId" :session-id="row.session.id" :process-id="row.session.processId" :summary="row.session.summary" @close="peek = null" />
-      </aside>
-      <Sheet :open="Boolean(peek && projectId && !docked)" @update:open="open => { if (!open) peek = null }">
-        <SheetContent side="right" hide-close aria-describedby="" class="flex w-[85vw] flex-col gap-0 border-border/30 p-0 pt-[env(safe-area-inset-top)] max-sm:w-full max-sm:max-w-none" :class="peek?.kind === 'browser' ? 'max-w-4xl' : 'max-w-sm'">
+      <!-- Panels pinned beside the bot tile at its right, matching agent pages;
+           without room or on a phone, peeks fall back to a sheet. -->
+      <PinnedZone v-if="panels.available.value && row.session && projectId" ref="zone" :panels="panels">
+        <template #panel="{ kind }">
+          <PinnedPanel
+            :kind="kind"
+            :project-id="projectId"
+            :session="row.session"
+            :browser="panels.browserPeek.value"
+            :image="panels.imagePeek.value"
+            @peek="openPeek"
+            @image="panels.imagePeek.value = $event"
+            @browser-opened="browserOpened"
+          />
+        </template>
+      </PinnedZone>
+      <Sheet :open="sheetOpen" @update:open="open => { if (!open) close() }">
+        <SheetContent side="right" hide-close aria-describedby="" class="flex w-[85vw] flex-col gap-0 border-border/30 p-0 pt-[env(safe-area-inset-top)] max-sm:w-full max-sm:max-w-none" :class="peek?.kind === 'context' ? 'max-w-sm' : peek?.kind === 'browser' ? 'max-w-4xl' : 'max-w-2xl'" @open-auto-focus="focusSheet" @close-auto-focus="returnFocus">
           <SheetTitle class="sr-only">{{ peekLabel }}</SheetTitle>
-          <PeekPane v-if="peek && projectId && row.session" v-model:peek="peek" :project-id="projectId" :session-id="row.session.id" :process-id="row.session.processId" :summary="row.session.summary" @close="peek = null" />
+          <PeekPane v-if="peek && projectId && row.session" v-model:peek="peek" :project-id="projectId" :session-id="row.session.id" :process-id="row.session.processId" :summary="row.session.summary" @close="close" />
         </SheetContent>
       </Sheet>
     </div>
@@ -101,12 +116,13 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue';
 defineOptions({ name: 'BotPage' });
 import { useRoute, useRouter } from 'vue-router';
-import { useElementSize } from '@vueuse/core';
 import { AudioLines, Check, Globe, MessageSquare, MoreHorizontal } from 'lucide-vue-next';
 import AssistantVoice from '../Components/Assistant/AssistantVoice.vue';
 import BotAvatar from '../Components/BotAvatar.vue';
 import IntegratedConversation from '../Components/IntegratedConversation.vue';
 import PeekPane from '../Components/peek/PeekPane.vue';
+import PinnedPanel from '../Components/tiling/PinnedPanel.vue';
+import PinnedZone from '../Components/tiling/PinnedZone.vue';
 import PhoneBackButton from '../Components/Phone/PhoneBackButton.vue';
 import { useSidebar } from '../Components/Sidebar/sidebarContext';
 import { CHIP, CHIP_ICON, CHIP_LABEL } from '../Components/session-context/rowAction';
@@ -115,6 +131,7 @@ import { Button } from '../Components/ui/button';
 import { Sheet, SheetContent, SheetTitle } from '../Components/ui/sheet';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../Components/ui/dropdown-menu';
 import { useBots } from '../Composables/useBots';
+import { usePinnedPanels, workspaceTiled } from '../Composables/usePinnedPanels';
 import { setViewedProcess } from '../Composables/useNotifications';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { restartBot, startBot } from '../lib/bots';
@@ -125,8 +142,10 @@ import { botMentionables, mentionLaunchers as buildMentionLaunchers } from '../l
 import type { HarnessPreset } from '../lib/paletteSources';
 import { harnessPresets } from '../lib/serverQuery';
 import type { HarnessInstallationRecord } from '../types';
-import type { Peek } from '../lib/peek';
+import { peekedProcessId, type Peek } from '../lib/peek';
 import { phoneLayout } from '../lib/phoneLayout';
+import { touchScreen } from '../lib/touch';
+import { onWorkspaceRequest } from '../lib/workspaceRequests';
 import { hasSecrets } from '../lib/secrets';
 import { nextWaiting } from '../lib/sidebarTree';
 
@@ -147,13 +166,9 @@ const streamStatus = ref('');
 onMounted(startBotEvents);
 // The bot's route names it by bot ID, so the page says which process is in
 // view: its replies are read here rather than announced.
-let shown = false;
-const showViewed = () => setViewedProcess(shown ? row.value?.session?.processId ?? null : null);
+const pageActive = ref(true);
+const showViewed = () => setViewedProcess(pageActive.value ? row.value?.session?.processId ?? null : null);
 watch(() => row.value?.session?.processId, showViewed);
-onMounted(() => { shown = true; showViewed(); });
-onActivated(() => { shown = true; showViewed(); });
-onDeactivated(() => { shown = false; showViewed(); });
-onBeforeUnmount(() => { shown = false; showViewed(); });
 watch(() => row.value?.bot.id, () => { mode.value = 'chat'; });
 // A call ends with voice turned off, a non-Codex profile, or a stopped bot.
 watch(() => !live.value || relay.value?.voice.available === false, (unavailable) => { if (unavailable) mode.value = 'chat'; });
@@ -221,14 +236,123 @@ watch(() => [row.value?.session?.processId, row.value?.bot.host ?? null] as cons
     .catch(() => { /* Harnesses are still offered. */ });
 }, { immediate: true });
 
-const peek = ref<Peek | null>(null);
-const peekLabel = computed(() => peek.value?.kind === 'browser' ? 'Peek: browser' : 'Session context');
 const root = ref<HTMLElement | null>(null);
-const { width: rootWidth } = useElementSize(root);
-const paneWidth = computed(() => peek.value?.kind === 'browser' ? 720 : 420);
-// Docks while the conversation keeps 560 px beside it.
-const docked = computed(() => !phoneLayout.value && rootWidth.value >= paneWidth.value + 560);
+const zone = ref<InstanceType<typeof PinnedZone> | null>(null);
+const panels = usePinnedPanels({
+  sessionId: () => row.value?.session?.id ?? null,
+  enabled: () => !phoneLayout.value && Boolean(row.value?.session && projectId.value),
+  focusElement
+});
+const tiled = computed(() => panels.tiled.value);
+const peek = ref<Peek | null>(null);
+const peekLabel = computed(() => {
+  switch (peek.value?.kind) {
+    case 'browser': return 'Peek: browser';
+    case 'image': return 'Peek: image';
+    default: return 'Session context';
+  }
+});
+const sheetOpen = computed(() => Boolean(row.value?.session && projectId.value && peek.value && !panels.available.value));
+let observer: ResizeObserver | undefined;
+let stopWorkspaceRequests: (() => void) | undefined;
+function measure(): void {
+  panels.room.value = root.value?.clientWidth ?? 0;
+}
+async function openPeek(next: Peek): Promise<void> {
+  if (!panels.available.value) {
+    if (next.kind === 'browser' && next.url) panels.browserPeek.value = { ...panels.browserPeek.value, opened: undefined };
+    peek.value = next;
+    return;
+  }
+  peek.value = null;
+  if (next.kind === 'browser') {
+    const current = panels.browserPeek.value;
+    const shown = panels.pinned.value.includes('browser') && next.url === current.opened;
+    panels.browserPeek.value = { url: shown ? undefined : next.url, opened: current.opened, serverProcessId: next.serverProcessId ?? null };
+    panels.pin('browser');
+  } else if (next.kind === 'image') {
+    panels.imagePeek.value = { images: next.images, index: next.index };
+    panels.pin('image');
+  } else {
+    panels.pin('context');
+  }
+}
+function browserOpened(): void {
+  panels.browserPeek.value = { ...panels.browserPeek.value, opened: panels.browserPeek.value.url, url: undefined };
+}
+watch(() => panels.available.value, (available) => {
+  if (available && peek.value) void openPeek(peek.value);
+});
+function close(): void {
+  peek.value = null;
+}
+function focusElement(id: string): void {
+  if (id === 'chat') { focusEditor(); return; }
+  const tile = root.value?.querySelector<HTMLElement>(`[data-tile-id="${CSS.escape(id)}"]`);
+  (tile?.querySelector<HTMLElement>('canvas[tabindex]') ?? tile)?.focus({ preventScroll: true });
+}
+function focusEditor(): void {
+  if (!touchScreen()) root.value?.querySelector<HTMLElement>('[data-patterm-integrated-input]')?.focus();
+}
+function focusSheet(event: Event): void {
+  event.preventDefault();
+  (event.currentTarget as HTMLElement | null)?.focus();
+}
+function returnFocus(event: Event): void {
+  event.preventDefault();
+  focusEditor();
+}
 watch(() => row.value?.bot.id, () => { peek.value = null; });
+const shownServer = computed(() => {
+  if (peek.value) return peek.value.kind === 'browser' ? peek.value.serverProcessId ?? null : null;
+  return panels.available.value && panels.pinned.value.includes('browser') ? panels.browserPeek.value.serverProcessId ?? null : null;
+});
+watch(shownServer, (processId) => { if (pageActive.value) peekedProcessId.value = processId; });
+watch(tiled, (value) => { if (pageActive.value) workspaceTiled.value = value; });
+
+function registerWorkspaceRequests(): void {
+  stopWorkspaceRequests?.();
+  stopWorkspaceRequests = onWorkspaceRequest((request) => {
+    if (!pageActive.value || request.kind !== 'peek' || request.sessionId !== row.value?.session?.id) return false;
+    void openPeek(request.peek);
+    return true;
+  });
+}
+onMounted(() => {
+  pageActive.value = true;
+  showViewed();
+  observer = new ResizeObserver(measure);
+  if (root.value) observer.observe(root.value);
+  measure();
+  workspaceTiled.value = tiled.value;
+  peekedProcessId.value = shownServer.value;
+  registerWorkspaceRequests();
+});
+onActivated(() => {
+  pageActive.value = true;
+  showViewed();
+  measure();
+  registerWorkspaceRequests();
+  peekedProcessId.value = shownServer.value;
+  workspaceTiled.value = tiled.value;
+});
+onDeactivated(() => {
+  pageActive.value = false;
+  showViewed();
+  stopWorkspaceRequests?.();
+  stopWorkspaceRequests = undefined;
+  peekedProcessId.value = null;
+  workspaceTiled.value = false;
+});
+onBeforeUnmount(() => {
+  pageActive.value = false;
+  showViewed();
+  stopWorkspaceRequests?.();
+  stopWorkspaceRequests = undefined;
+  observer?.disconnect();
+  peekedProcessId.value = null;
+  workspaceTiled.value = false;
+});
 
 // A request for help in the bot's browser opens it, once per request, so
 // closing it sticks.
@@ -238,7 +362,9 @@ watch(() => browser.value?.help?.requestedAt, (requestedAt) => {
   const processId = row.value?.session?.processId;
   if (!requestedAt || !processId || shownHelp.has(`${processId}:${requestedAt}`)) return;
   shownHelp.add(`${processId}:${requestedAt}`);
-  if (peek.value?.kind !== 'browser') peek.value = { kind: 'browser' };
+  if (peek.value?.kind === 'browser') return;
+  if (panels.available.value && panels.pinned.value.includes('browser')) panels.locate('browser');
+  else void openPeek({ kind: 'browser' });
 }, { immediate: true });
 
 const purviewLabel = computed(() => {

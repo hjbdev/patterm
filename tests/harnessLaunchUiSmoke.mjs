@@ -200,7 +200,7 @@ test('new conversation launches pass profile, overrides, and worktree for both l
   const worktreeId = { value: null };
   const start = new Function('target', 'harness', 'draft', 'profile', 'model', 'reasoning', 'worktreeId', 'composer', 'handOffComposer', 'rememberNewConversationHarness', 'launchHarness', 'canStart', 'draftKey', 'takeAttachments', `${js};return start;`)(
     target, harness, draft, profile, model, reasoning, worktreeId, { value: null }, () => {}, () => {}, input => calls.push(input),
-    { value: true }, 'new-conversation', () => []
+    { value: true }, { value: 'new-conversation' }, () => []
   );
   // The composer sends the draft's text, with chips as tokens.
   const send = (text) => { draft.value.text = text; start({ text, references: [], attachments: [], messageId: 'm' }); };

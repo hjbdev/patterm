@@ -1,6 +1,6 @@
 import { computed, inject, onBeforeUnmount, provide, ref, watch, type ComputedRef, type InjectionKey, type Ref } from 'vue';
 import { matchesAgentTabSelection, type AgentTabFamily } from '../../lib/agentTabs';
-import { ownedProcessesForSessions, type LiveProcessRecord } from '../../lib/processTabs';
+import { activeProcesses, ownedProcessesForSessions, type LiveProcessRecord } from '../../lib/processTabs';
 import { activityLookup, type RowActivity } from '../../lib/rowActivity';
 import { createFolderInLayout, deleteFolderFromLayout, folderKey, placeInLayout, renameFolderInLayout, type StripTab, type TabFolder, type TabLayout } from '../../lib/tabStrip';
 import { tabSnoozed } from '../../lib/snooze';
@@ -35,6 +35,7 @@ export interface SidebarContext extends SidebarTreeView {
   // Whether the project is a repository, which the Personal project is not.
   repository: ComputedRef<boolean>;
   now: Ref<number>;
+  processes: ComputedRef<LiveProcessRecord[]>;
   ownedProcesses: (family: AgentTabFamily) => LiveProcessRecord[];
   familyTimers: (family: AgentTabFamily) => TimerRecord[];
   memberCount: (family: AgentTabFamily) => number;
@@ -151,12 +152,13 @@ export function provideSidebarContext(input: SidebarInput): SidebarContext {
     worktreeCount: computed(input.worktreeCount),
     repository: computed(input.repository),
     now,
+    processes: computed(() => activeProcesses(input.processes())),
     ownedProcesses,
     familyTimers,
-    memberCount: (family) => family.options.length - 1 + ownedProcesses(family).length,
+    memberCount: (family) => family.options.length - 1,
     sessionActive,
     processActive,
-    familyActive: (family) => family.options.some((option) => sessionActive(option.session)) || ownedProcesses(family).some(processActive),
+    familyActive: (family) => family.options.some((option) => sessionActive(option.session)),
     activity: (session) => activityFor.value(session),
     unreadUrgency,
     sessionAttention: (session) => sessionAttention(context, session),

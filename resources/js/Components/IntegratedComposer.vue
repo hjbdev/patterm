@@ -2,7 +2,7 @@
   <!-- An empty conversation centres the composer: the agent's logo above
        (the hero slot), a one-row card, and its pickers below. The first
        message slides it down into the full composer. -->
-  <form class="mx-auto w-full shrink-0" :class="hero ? 'my-auto max-w-[40rem] px-4 pb-[14vh] pt-4' : 'max-w-[var(--patterm-conversation-max-width,50rem)] p-4'" @submit.prevent="submit">
+  <form class="mx-auto w-full shrink-0" :class="hero ? 'max-w-[40rem] px-4 pb-4 pt-6 sm:my-auto sm:pb-[14vh] sm:pt-4' : 'max-w-[var(--patterm-conversation-max-width,50rem)] p-4'" @submit.prevent="submit">
     <div v-if="hero && $slots.hero" class="pb-3.5"><slot name="hero" /></div>
     <div
       ref="card"

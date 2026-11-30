@@ -1503,6 +1503,27 @@ export function groupTranscriptMessages(input: TranscriptMessage[]): TranscriptR
   return result;
 }
 
+/**
+ * Reports whether the loaded transcript window is too sparse or starts mid-turn
+ * with a collapsed tool/reasoning burst, so callers can load earlier pages
+ * without leaving the triggering prompt hidden behind "Load earlier messages".
+ */
+export function needsEarlierTranscriptRows(
+  messages: readonly TranscriptMessage[],
+  options?: { minVisibleRows?: number; minConversationMessages?: number }
+): boolean {
+  const grouped = groupTranscriptMessages([...messages]);
+  if (grouped.length === 0 || grouped[0]!.kind === 'tools') return true;
+  let conversationMessages = 0;
+  for (const row of grouped) {
+    if (row.kind !== 'message') continue;
+    if (row.message.role === 'user' || (row.message.role === 'assistant' && row.message.kind !== 'reasoning')) {
+      conversationMessages += 1;
+    }
+  }
+  return grouped.length < (options?.minVisibleRows ?? 4) || conversationMessages < (options?.minConversationMessages ?? 2);
+}
+
 // A call to Patterm's html_render. Claude shows mcp__patterm__html_render,
 // OpenCode patterm_<hash>_html_render, and Codex server "patterm" with tool
 // "html_render"; all reach the target "patterm: html_render" or similar.

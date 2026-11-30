@@ -1,6 +1,6 @@
 <template>
   <!-- Where a new conversation starts: the project, and on it a worktree. -->
-  <DropdownMenu>
+  <DropdownMenu v-if="showProject">
     <DropdownMenuTrigger as-child>
       <Button type="button" variant="ghost" size="sm" :class="PICKER" :aria-label="`Project: ${target?.project.name ?? 'Choose a project'}`">
         <ProjectLogo v-if="target" :project="target.project" :size="13" />
@@ -19,7 +19,7 @@
     </DropdownMenuContent>
   </DropdownMenu>
   <template v-if="worktrees.length">
-    <span aria-hidden="true" class="text-xs opacity-50">·</span>
+    <span v-if="showProject" aria-hidden="true" class="text-xs opacity-50">·</span>
     <DropdownMenu>
       <DropdownMenuTrigger as-child>
         <Button type="button" variant="ghost" size="sm" :class="PICKER" :aria-label="`Run in ${worktreeLabel}`">
@@ -55,7 +55,7 @@ import type { WorktreeRecord } from '../types';
 
 type LaunchTarget = ReturnType<typeof launchTargets>[number];
 
-const props = defineProps<{ targets: readonly LaunchTarget[]; targetProjectId: string; worktrees: readonly WorktreeRecord[]; worktreeId: string | null }>();
+const props = withDefaults(defineProps<{ targets: readonly LaunchTarget[]; targetProjectId: string; worktrees: readonly WorktreeRecord[]; worktreeId: string | null; showProject?: boolean }>(), { showProject: true });
 const emit = defineEmits<{ 'update:targetProjectId': [id: string]; 'update:worktreeId': [id: string | null]; closeAutoFocus: [event: Event] }>();
 
 const PICKER = 'h-8 max-w-56 gap-1.5 px-2 text-xs font-medium text-muted-foreground hover:text-foreground';

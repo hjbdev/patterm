@@ -4,42 +4,42 @@ import { ensureBundledFontStyles } from './FontLoading';
 export { resolveTerminalFontFamily, resolveUiFontFamily, TERMINAL_FONT_OPTIONS, UI_FONT_OPTIONS, type TerminalFontPreset, type UiFontPreset };
 
 export type DiffViewerLayout = 'drawer' | 'deck';
-export type NavigationLayout = 'tabs' | 'sidebar';
 export type ConversationWidth = 'narrow' | 'default' | 'wide' | 'full';
 export type ConversationBreakout = 'off' | 'wider' | 'full';
 
 export const CONVERSATION_FONT_SIZE_RANGE = { min: 12, max: 22, default: 14 } as const;
+export const MOBILE_TERMINAL_FONT_SIZE_DEFAULT = 12;
 
 export interface AppearanceSettings {
   uiFont: { preset: UiFontPreset; customFamily: string };
   terminalFont: { preset: TerminalFontPreset; customFamily: string };
   terminalFontSizePx: number;
+  mobileTerminalFontSizePx: number;
   terminalContainer: boolean;
   conversationFontSizePx: number;
+  mobileConversationFontSizePx: number;
   conversationWidth: ConversationWidth;
   conversationBreakout: ConversationBreakout;
   conversationToolNames: boolean;
   historyImportToasts: boolean;
   diffViewer: DiffViewerLayout;
-  navigation: NavigationLayout;
   personalProject: boolean;
-  recentProjects: boolean;
 }
 
 export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   uiFont: { preset: 'inter', customFamily: '' },
   terminalFont: { preset: 'jetbrains-nerd', customFamily: '' },
   terminalFontSizePx: 14,
+  mobileTerminalFontSizePx: MOBILE_TERMINAL_FONT_SIZE_DEFAULT,
   terminalContainer: true,
   conversationFontSizePx: CONVERSATION_FONT_SIZE_RANGE.default,
+  mobileConversationFontSizePx: CONVERSATION_FONT_SIZE_RANGE.default,
   conversationWidth: 'default',
   conversationBreakout: 'off',
   conversationToolNames: false,
   historyImportToasts: true,
   diffViewer: 'drawer',
-  navigation: 'tabs',
-  personalProject: false,
-  recentProjects: true
+  personalProject: false
 };
 
 export const CONVERSATION_WIDTH_OPTIONS: Array<{ value: ConversationWidth; label: string; description: string }> = [
@@ -79,11 +79,6 @@ export const DIFF_VIEWER_OPTIONS: Array<{ value: DiffViewerLayout; label: string
   { value: 'deck', label: 'Review deck', description: 'Work through files in order and mark each one viewed.' }
 ];
 
-export const NAVIGATION_OPTIONS: Array<{ value: NavigationLayout; label: string }> = [
-  { value: 'tabs', label: 'Tabs' },
-  { value: 'sidebar', label: 'Sidebar' }
-];
-
 export const APPEARANCE_SETTINGS_CHANGED_EVENT = 'patterm:appearance-settings-changed';
 
 export function normalizeAppearanceSettings(value: Partial<AppearanceSettings> | null | undefined): AppearanceSettings {
@@ -96,27 +91,35 @@ export function normalizeAppearanceSettings(value: Partial<AppearanceSettings> |
       preset: isTerminalFontPreset(value?.terminalFont?.preset) ? value.terminalFont.preset : DEFAULT_APPEARANCE_SETTINGS.terminalFont.preset,
       customFamily: typeof value?.terminalFont?.customFamily === 'string' ? value.terminalFont.customFamily : ''
     },
-    terminalFontSizePx: clampTerminalFontSize(value?.terminalFontSizePx),
+    terminalFontSizePx: clampTerminalFontSize(value?.terminalFontSizePx, DEFAULT_APPEARANCE_SETTINGS.terminalFontSizePx),
+    mobileTerminalFontSizePx: clampTerminalFontSize(value?.mobileTerminalFontSizePx, DEFAULT_APPEARANCE_SETTINGS.mobileTerminalFontSizePx),
     terminalContainer: typeof value?.terminalContainer === 'boolean' ? value.terminalContainer : DEFAULT_APPEARANCE_SETTINGS.terminalContainer,
-    conversationFontSizePx: clampConversationFontSize(value?.conversationFontSizePx),
+    conversationFontSizePx: clampConversationFontSize(value?.conversationFontSizePx, DEFAULT_APPEARANCE_SETTINGS.conversationFontSizePx),
+    mobileConversationFontSizePx: clampConversationFontSize(value?.mobileConversationFontSizePx, DEFAULT_APPEARANCE_SETTINGS.mobileConversationFontSizePx),
     conversationWidth: isConversationWidth(value?.conversationWidth) ? value.conversationWidth : DEFAULT_APPEARANCE_SETTINGS.conversationWidth,
     conversationBreakout: isConversationBreakout(value?.conversationBreakout) ? value.conversationBreakout : DEFAULT_APPEARANCE_SETTINGS.conversationBreakout,
     conversationToolNames: typeof value?.conversationToolNames === 'boolean' ? value.conversationToolNames : DEFAULT_APPEARANCE_SETTINGS.conversationToolNames,
     historyImportToasts: typeof value?.historyImportToasts === 'boolean' ? value.historyImportToasts : DEFAULT_APPEARANCE_SETTINGS.historyImportToasts,
     diffViewer: value?.diffViewer === 'deck' ? 'deck' : DEFAULT_APPEARANCE_SETTINGS.diffViewer,
-    navigation: value?.navigation === 'sidebar' ? 'sidebar' : DEFAULT_APPEARANCE_SETTINGS.navigation,
-    personalProject: typeof value?.personalProject === 'boolean' ? value.personalProject : DEFAULT_APPEARANCE_SETTINGS.personalProject,
-    recentProjects: typeof value?.recentProjects === 'boolean' ? value.recentProjects : DEFAULT_APPEARANCE_SETTINGS.recentProjects
+    personalProject: typeof value?.personalProject === 'boolean' ? value.personalProject : DEFAULT_APPEARANCE_SETTINGS.personalProject
   };
 }
 
-export function applyUiFont(settings: AppearanceSettings): void {
+export function effectiveConversationFontSizePx(settings: AppearanceSettings, mobile: boolean): number {
+  return mobile ? settings.mobileConversationFontSizePx : settings.conversationFontSizePx;
+}
+
+export function effectiveTerminalFontSizePx(settings: AppearanceSettings, mobile: boolean): number {
+  return mobile ? settings.mobileTerminalFontSizePx : settings.terminalFontSizePx;
+}
+
+export function applyUiFont(settings: AppearanceSettings, mobile = false): void {
   const fontFamily = resolveUiFontFamily(settings);
   void ensureBundledFontStyles(fontFamily);
   const style = document.documentElement.style;
   style.setProperty('--patterm-ui-font-family', fontFamily);
   style.setProperty('--patterm-terminal-max-width', settings.terminalContainer ? '960px' : 'none');
-  style.setProperty('--patterm-conversation-font-size', `${settings.conversationFontSizePx}px`);
+  style.setProperty('--patterm-conversation-font-size', `${effectiveConversationFontSizePx(settings, mobile)}px`);
   style.setProperty('--patterm-conversation-max-width', resolveConversationMaxWidth(settings.conversationWidth));
   style.setProperty('--patterm-conversation-breakout-max-width', resolveConversationBreakoutMaxWidth(settings.conversationWidth, settings.conversationBreakout));
   style.setProperty('--patterm-conversation-breakout-justify', settings.conversationBreakout !== 'off' && settings.conversationWidth !== 'full' ? 'center' : 'flex-start');
@@ -137,10 +140,9 @@ const UI_FONT_HINT_KEY = 'patterm.appearance.uiFont';
 export function rememberAppearanceSettings(settings: AppearanceSettings): AppearanceSettings {
   lastKnownSettings = settings;
   try {
-    localStorage.setItem(NAVIGATION_HINT_KEY, settings.navigation);
     localStorage.setItem(UI_FONT_HINT_KEY, resolveUiFontFamily(settings));
   } catch {
-    // The hint only saves a flash of the other layout or font at startup.
+    // The hint only saves a flash of the other font at startup.
   }
   return settings;
 }
@@ -151,19 +153,6 @@ export function uiFontFamilyHint(): string {
     return localStorage.getItem(UI_FONT_HINT_KEY) || resolveUiFontFamily(DEFAULT_APPEARANCE_SETTINGS);
   } catch {
     return resolveUiFontFamily(DEFAULT_APPEARANCE_SETTINGS);
-  }
-}
-
-const NAVIGATION_HINT_KEY = 'patterm.appearance.navigation';
-
-// The layout to paint before the saved settings arrive: the last one this
-// device saw, so starting up doesn't flash the other layout.
-export function navigationLayoutHint(): NavigationLayout {
-  if (lastKnownSettings) return lastKnownSettings.navigation;
-  try {
-    return localStorage.getItem(NAVIGATION_HINT_KEY) === 'sidebar' ? 'sidebar' : 'tabs';
-  } catch {
-    return 'tabs';
   }
 }
 
@@ -182,15 +171,15 @@ export function dispatchAppearanceSettingsChanged(settings: AppearanceSettings):
   window.dispatchEvent(new CustomEvent<AppearanceSettings>(APPEARANCE_SETTINGS_CHANGED_EVENT, { detail: settings }));
 }
 
-function clampTerminalFontSize(value: unknown): number {
+function clampTerminalFontSize(value: unknown, fallback: number): number {
   const size = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(size)) return DEFAULT_APPEARANCE_SETTINGS.terminalFontSizePx;
+  if (!Number.isFinite(size)) return fallback;
   return Math.max(10, Math.min(24, Math.round(size)));
 }
 
-function clampConversationFontSize(value: unknown): number {
+function clampConversationFontSize(value: unknown, fallback: number): number {
   const size = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(size)) return CONVERSATION_FONT_SIZE_RANGE.default;
+  if (!Number.isFinite(size)) return fallback;
   return Math.max(CONVERSATION_FONT_SIZE_RANGE.min, Math.min(CONVERSATION_FONT_SIZE_RANGE.max, Math.round(size)));
 }
 

@@ -2,9 +2,7 @@ import { computed, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useWorkbench } from './useWorkbench';
 import type { ProjectViewMode } from '../lib/workbenchNavigation';
-import { lastProjectLocation, resolveProjectReturnPath } from '../lib/projectLocations';
 import { allAgents } from '../lib/allAgents';
-import { phoneLayout } from '../lib/phoneLayout';
 
 export function useWorkbenchNavigation() {
   const route = useRoute();
@@ -34,12 +32,6 @@ export function useWorkbenchNavigation() {
   const activeWorkspacePage = computed(() => route.name === 'history' ? 'history' : 'workbench');
 
   function selectProject(projectId: string | null) {
-    // A phone opens a project at its list, which is the phone's home screen.
-    if (projectId && projectId !== activeProjectId.value && !phoneLayout.value) {
-      const project = projects.value.find((item) => item.project.id === projectId);
-      const returnPath = resolveProjectReturnPath(project, lastProjectLocation(projectId));
-      if (returnPath) return router.push(returnPath);
-    }
     return router.push(projectId ? { name: 'project', params: { projectId } } : { name: 'projects' });
   }
 

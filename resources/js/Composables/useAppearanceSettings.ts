@@ -8,6 +8,7 @@ import {
   type AppearanceSettings
 } from '../appearance/AppearanceSettings';
 import { ensureBundledFontStyles } from '../appearance/FontLoading';
+import { phoneLayout } from '../lib/phoneLayout';
 import { autosave } from './useSettingsAutosave';
 
 // One draft shared by every panel that edits appearance settings (Look & feel,
@@ -15,7 +16,9 @@ import { autosave } from './useSettingsAutosave';
 // whole object.
 const draft = reactive<AppearanceSettings>(normalizeAppearanceSettings(null));
 const terminalFontSizeText = ref(String(draft.terminalFontSizePx));
+const mobileTerminalFontSizeText = ref(String(draft.mobileTerminalFontSizePx));
 const fontSizeError = ref('');
+const mobileFontSizeError = ref('');
 const loadError = ref('');
 const uiPreviewFamily = computed(() => resolveUiFontFamily(draft));
 const terminalPreviewFamily = computed(() => resolveTerminalFontFamily(draft));
@@ -33,17 +36,18 @@ function assignDraft(settings: AppearanceSettings): void {
   draft.terminalFont.preset = settings.terminalFont.preset;
   draft.terminalFont.customFamily = settings.terminalFont.customFamily;
   draft.terminalFontSizePx = settings.terminalFontSizePx;
+  draft.mobileTerminalFontSizePx = settings.mobileTerminalFontSizePx;
   draft.terminalContainer = settings.terminalContainer;
   draft.conversationFontSizePx = settings.conversationFontSizePx;
+  draft.mobileConversationFontSizePx = settings.mobileConversationFontSizePx;
   draft.conversationWidth = settings.conversationWidth;
   draft.conversationBreakout = settings.conversationBreakout;
   draft.conversationToolNames = settings.conversationToolNames;
   draft.historyImportToasts = settings.historyImportToasts;
   draft.diffViewer = settings.diffViewer;
-  draft.navigation = settings.navigation;
   draft.personalProject = settings.personalProject;
-  draft.recentProjects = settings.recentProjects;
   terminalFontSizeText.value = String(settings.terminalFontSizePx);
+  mobileTerminalFontSizeText.value = String(settings.mobileTerminalFontSizePx);
 }
 
 async function load(): Promise<void> {
@@ -51,7 +55,7 @@ async function load(): Promise<void> {
   try {
     const settings = normalizeAppearanceSettings((await window.patterm.appearanceSettings()) as Partial<AppearanceSettings> | null);
     assignDraft(settings);
-    applyUiFont(settings);
+    applyUiFont(settings, phoneLayout.value);
   } catch (caught) {
     loadError.value = caught instanceof Error ? caught.message : String(caught);
   }
@@ -59,17 +63,27 @@ async function load(): Promise<void> {
 
 async function save(key: string): Promise<void> {
   const terminalFontSizePx = Number(terminalFontSizeText.value);
+  const mobileTerminalFontSizePx = Number(mobileTerminalFontSizeText.value);
+  let valid = true;
   if (!Number.isFinite(terminalFontSizePx) || terminalFontSizePx < 10 || terminalFontSizePx > 24) {
     fontSizeError.value = 'Use a size from 10 to 24.';
-    return;
+    valid = false;
+  } else {
+    fontSizeError.value = '';
   }
-  fontSizeError.value = '';
+  if (!Number.isFinite(mobileTerminalFontSizePx) || mobileTerminalFontSizePx < 10 || mobileTerminalFontSizePx > 24) {
+    mobileFontSizeError.value = 'Use a size from 10 to 24.';
+    valid = false;
+  } else {
+    mobileFontSizeError.value = '';
+  }
+  if (!valid) return;
   const current = ++revision;
   await autosave(key, async () => {
-    const response = await window.patterm.appearanceSettingsUpdate(normalizeAppearanceSettings({ ...draft, terminalFontSizePx }));
+    const response = await window.patterm.appearanceSettingsUpdate(normalizeAppearanceSettings({ ...draft, terminalFontSizePx, mobileTerminalFontSizePx }));
     if (!response) throw new Error('Settings were not saved.');
     const saved = normalizeAppearanceSettings(response as Partial<AppearanceSettings>);
-    applyUiFont(saved);
+    applyUiFont(saved, phoneLayout.value);
     dispatchAppearanceSettingsChanged(saved);
     if (current === revision) assignDraft(saved);
   });
@@ -103,7 +117,9 @@ export function useAppearanceSettings() {
   return {
     draft,
     terminalFontSizeText,
+    mobileTerminalFontSizeText,
     fontSizeError,
+    mobileFontSizeError,
     loadError,
     uiPreviewFamily,
     terminalPreviewFamily,

@@ -1,13 +1,13 @@
 <template>
-  <!-- The collapsed sidebar: one button per tab. Hovering one shows what it's doing. -->
+  <!-- The collapsed sidebar: bots, waiting filter, and one button per agent/folder. -->
   <div class="flex h-full min-h-0 w-12 flex-col items-center">
-    <div class="flex shrink-0 flex-col items-center gap-0.5 py-0.5">
+    <div class="flex shrink-0 flex-col items-center gap-1 py-0.5">
       <Tooltip>
         <TooltipTrigger as-child>
           <Button
             variant="ghost"
             size="icon"
-            :class="cn('h-7 w-7 rounded-tab text-muted-foreground', launchPointed && 'launch-pulse')"
+            :class="cn('h-8 w-8 rounded-tab text-muted-foreground', launchPointed && 'launch-pulse')"
             aria-label="New conversation"
             @click="openNewConversation"
           >
@@ -16,8 +16,55 @@
         </TooltipTrigger>
         <TooltipContent side="right" class="bg-popover text-popover-foreground">New conversation<kbd v-if="showNewChatShortcut" class="ml-1 rounded border border-border/70 px-1 text-[10px]">Ctrl N</kbd></TooltipContent>
       </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger as-child>
+          <button
+            type="button"
+            class="relative flex h-8 w-8 items-center justify-center rounded-tab transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            :class="onlyWaiting ? 'bg-amber-400/15 text-amber-300' : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground'"
+            :aria-pressed="onlyWaiting"
+            aria-label="Needs you"
+            @click="onlyWaiting = !onlyWaiting"
+          >
+            <BellRing class="h-4 w-4" aria-hidden="true" />
+            <span
+              v-if="waitingCount > 0"
+              class="absolute -bottom-0.5 right-0 rounded-sm bg-[#080808] px-0.5 text-[9px] font-medium leading-3 tabular-nums text-amber-400"
+            >{{ waitingCount }}</span>
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="right" class="bg-popover text-popover-foreground">
+          Needs you<span v-if="waitingCount > 0" class="ml-1.5 tabular-nums text-amber-400">{{ waitingCount }}</span>
+        </TooltipContent>
+      </Tooltip>
     </div>
+
     <div ref="list" class="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto overflow-x-hidden py-1 [scrollbar-width:none]">
+      <template v-if="shownBots.length">
+        <Tooltip v-for="botRow in shownBots" :key="botRow.bot.id">
+          <TooltipTrigger as-child>
+            <button
+              type="button"
+              class="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-tab transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              :class="activeBotId === botRow.bot.id && 'bg-primary/10'"
+              :aria-label="botRow.bot.name"
+              :aria-current="activeBotId === botRow.bot.id ? 'page' : undefined"
+              @click="openBot(botRow.bot.id)"
+            >
+              <BotAvatar :avatar="botRow.bot.avatar" :size="20" :activity="botRow.activity" />
+              <UnreadDot v-if="botUnread(botRow)" class="absolute right-0.5 top-0.5" :urgency="botUnread(botRow)" />
+              <span v-if="botRow.waitingHelper" class="absolute bottom-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true" />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="right" class="bg-popover text-popover-foreground">
+            <p class="font-medium">{{ botRow.bot.name }}</p>
+            <p class="text-xs text-muted-foreground">{{ botLine(botRow) }}</p>
+          </TooltipContent>
+        </Tooltip>
+        <div class="my-1 w-5 shrink-0 border-t border-white/10" />
+      </template>
+
       <HarnessLaunchTabs v-for="projectId in sidebar.shownProjectIds.value" :key="projectId" :project-id="projectId" vertical compact />
       <template v-for="(item, index) in items" :key="item.key">
         <!-- A rule sets each folder, and an open folder's tabs, apart. -->
@@ -75,7 +122,7 @@
           <span v-if="dropLine?.key === tab.key" class="pointer-events-none absolute inset-x-1 h-0.5 rounded-full bg-primary/70" :class="dropLine.edge === 'before' ? '-top-[3px]' : '-bottom-[3px]'" aria-hidden="true" />
           <Popover :open="openKey === tab.key && !draggingKey" @update:open="hover.update(tab.key, $event)">
             <PopoverAnchor as="template" :reference="anchor(tab.key)" />
-            <SidebarItemMenu :session="tab.kind === 'agent' ? tab.family.root.session : undefined" :process="tab.kind === 'process' ? tab.process : undefined" :tab="tab">
+            <SidebarItemMenu :session="tab.kind === 'agent' ? tab.family.root.session : undefined" :tab="tab">
               <button
                 type="button"
                 :data-patterm-tab-id="tab.key"
@@ -85,7 +132,7 @@
                 @click="select(tab)"
               >
                 <TabWash :activity="activityOf(tab)" />
-                <RowStatus :activity="activityOf(tab)" :count="tab.kind === 'agent' ? sidebar.memberCount(tab.family) : 0" :count-label="tab.kind === 'agent' ? memberLabel(tab.family.options.length - 1, sidebar.ownedProcesses(tab.family).length) : undefined" />
+                <RowStatus :activity="activityOf(tab)" :count="tab.kind === 'agent' ? sidebar.memberCount(tab.family) : 0" :count-label="tab.kind === 'agent' ? memberLabel(tab.family.options.length - 1, 0) : undefined" />
                 <UnreadDot class="absolute right-1 top-1" :urgency="tabUnread(tab)" />
                 <span v-if="tab.kind === 'agent' && sidebar.memberCount(tab.family) && !countInRing(activityOf(tab))" :class="cn('absolute -bottom-0.5 right-0 rounded-sm bg-[#080808] px-0.5 text-[9px] font-medium leading-3 tabular-nums', subagentCountClass(activityOf(tab)))">
                   {{ sidebar.memberCount(tab.family) }}
@@ -121,7 +168,6 @@
                 @close="closeSession"
                 @menu="hover.holdForMenu(tab.key, $event)"
               />
-              <p v-else class="max-w-80 truncate px-2 py-1 text-[13px] font-medium">{{ tab.process.name }}</p>
             </PopoverContent>
           </Popover>
         </div>
@@ -129,7 +175,23 @@
       </template>
     </div>
     <div class="flex shrink-0 flex-col items-center gap-1 border-t border-white/5 pb-1 pt-2">
-      <SidebarNavLinks />
+      <LibraryMenu v-if="!sidebar.allAgents.value" rail />
+      <Tooltip>
+        <TooltipTrigger as-child>
+          <button
+            type="button"
+            class="relative flex h-8 w-8 items-center justify-center rounded-tab text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            :class="terminalDrawer.open && 'bg-primary/10 text-foreground'"
+            aria-label="Toggle terminals drawer"
+            :aria-pressed="terminalDrawer.open"
+            @click="toggleTerminals"
+          >
+            <TerminalSquare class="h-4 w-4" aria-hidden="true" />
+            <span v-if="sidebar.processes.value.length" class="absolute -bottom-0.5 right-0 rounded-sm bg-[#080808] px-0.5 text-[9px] font-medium leading-3 tabular-nums text-muted-foreground">{{ sidebar.processes.value.length }}</span>
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="right" class="bg-popover text-popover-foreground">Terminals <kbd class="ml-1 rounded border border-border/70 px-1 text-[10px]">Ctrl `</kbd></TooltipContent>
+      </Tooltip>
       <Tooltip>
         <TooltipTrigger as-child>
           <button type="button" data-sidebar-drawer-toggle aria-label="Expand sidebar" class="mt-1 flex h-8 w-8 items-center justify-center rounded-tab text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring" @click="emit('expand')">
@@ -144,24 +206,33 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { useRouter } from 'vue-router';
-import { Folder, FolderOpen, FolderPlus, FolderX, PanelLeftOpen, Pencil, Plus } from 'lucide-vue-next';
+import { useRoute, useRouter } from 'vue-router';
+import { toast } from 'vue-sonner';
+import { BellRing, Folder, FolderOpen, FolderPlus, FolderX, PanelLeftOpen, Pencil, Plus, TerminalSquare } from 'lucide-vue-next';
 import { agentLabel } from '../../lib/agentTabs';
+import { focusArrivalInput } from '../../lib/arrivalFocus';
+import { listedProjects } from '../../lib/allAgents';
+import { botHomeProjectId, botLine, botShownIn, type BotRow } from '../../lib/bots';
 import { hostLabel } from '../../lib/hosts';
 import { launchPointed } from '../../lib/launchPointer';
 import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
-import { countInRing, describeActivity, memberLabel, processActivity, subagentCountClass, type RowActivity } from '../../lib/rowActivity';
+import { countInRing, describeActivity, memberLabel, subagentCountClass, type RowActivity } from '../../lib/rowActivity';
 import { folderKey, layoutEntries, type StripTab, type TabFolder } from '../../lib/tabStrip';
 import { emptyFolderOwner, groupEntriesByProject } from '../../lib/allAgents';
 import { tabSnoozed } from '../../lib/snooze';
+import { useBots } from '../../Composables/useBots';
 import { useSidebarExpansion } from '../../Composables/useSidebarExpansion';
+import { closeTerminalDrawer, openTerminalDrawer, spawnDrawerShell, terminalDrawer } from '../../Composables/useTerminalDrawer';
+import { useWorkbench } from '../../Composables/useWorkbench';
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from '../ui/context-menu';
 import { dropSidebarRow } from './sidebarDrop';
 import type { ProcessRecord, ProjectSummary, SessionRecord } from '../../types';
 import { unreadUrgency, type NotificationUrgency } from '../../Composables/useNotifications';
 import AgentFamilyMenu from '../AgentFamilyMenu.vue';
+import BotAvatar from '../BotAvatar.vue';
 import HarnessLaunchTabs from '../HarnessLaunchTabs.vue';
+import LibraryMenu from './LibraryMenu.vue';
 import RowStatus from '../RowStatus.vue';
 import TabWash from '../TabWash.vue';
 import UnreadDot from '../UnreadDot.vue';
@@ -169,7 +240,6 @@ import ProjectLogo from '../ProjectLogo.vue';
 import { Popover, PopoverAnchor, PopoverContent } from '../ui/popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import SidebarItemMenu from './SidebarItemMenu.vue';
-import SidebarNavLinks from './SidebarNavLinks.vue';
 import { closeSession, copyId, openNewFolder, openRename, openRenameFolder, openTimer } from './sidebarActions';
 import { useSidebar } from './sidebarContext';
 import { useHoverPopover } from '../../Composables/useHoverPopover';
@@ -177,19 +247,56 @@ import { useSidebarReorder } from '../../Composables/useSidebarReorder';
 import { useSidebarMention } from './sidebarMention';
 
 const emit = defineEmits<{ expand: [] }>();
+const route = useRoute();
 const router = useRouter();
 const sidebar = useSidebar();
+const { projects, refresh } = useWorkbench();
+const { rows: botRows } = useBots();
+const onlyWaiting = ref(false);
+const waitingCount = computed(() => sidebar.tabs.value.filter((tab) => !tabSnoozed(tab) && tab.kind === 'agent' && Boolean(sidebar.familyAttention(tab.family))).length);
+
+const activeBotId = computed(() => route.name === 'bot' ? String(route.params.botId) : null);
+const shownBots = computed(() => {
+  if (sidebar.allAgents.value) return botRows.value;
+  const projectId = sidebar.projectId.value;
+  return projectId ? botRows.value.filter((row) => botShownIn(row.bot, projectId)) : [];
+});
+function botUnread(row: BotRow): NotificationUrgency | null {
+  return activeBotId.value === row.bot.id ? null : unreadUrgency(row.session?.processId);
+}
+function openBot(botId: string): void {
+  const projectIds = listedProjects(projects.value).map((project) => project.project.id);
+  const projectId = sidebar.projectId.value || botHomeProjectId(botRows.value.find((row) => row.bot.id === botId)?.bot, projectIds);
+  void router.push(projectId ? { name: 'bot', params: { projectId, botId } } : { name: 'botLink', params: { botId } });
+}
+
 const showNewChatShortcut = window.patterm.runtime !== 'browser' || Boolean(window.matchMedia?.('(display-mode: standalone)').matches);
 function openNewConversation(): void {
-  if (sidebar.projectId.value) void router.push({ name: 'newConversation', params: { projectId: sidebar.projectId.value } });
+  const projectId = sidebar.projectId.value;
+  if (!projectId) return;
+  if ((route.name === 'project' || route.name === 'newConversation') && route.params.projectId === projectId) {
+    focusArrivalInput();
+    return;
+  }
+  void router.push({ name: 'project', params: { projectId } });
 }
-const tabs = computed(() => sidebar.tabs.value);
+function toggleTerminals(): void {
+  if (terminalDrawer.open) {
+    closeTerminalDrawer();
+    return;
+  }
+  if (sidebar.processes.value.length > 0 || !sidebar.projectId.value) {
+    openTerminalDrawer();
+    return;
+  }
+  void spawnDrawerShell(sidebar.projectId.value, refresh).catch((caught) => {
+    toast.error(caught instanceof Error ? caught.message : 'Could not open terminal');
+  });
+}
+
+const tabs = computed(() => sidebar.tabs.value.filter((tab) => tab.kind === 'agent' && (!onlyWaiting.value || Boolean(sidebar.familyAttention(tab.family)))));
 const expansion = useSidebarExpansion(() => sidebar.expansionScope.value);
 
-// The tabs as the top bar has them, with folders: each open folder's tabs
-// after it. Snoozed tabs wait at the end, out of their folders. Showing all
-// agents, each item knows its project: grouped, its group's; otherwise a
-// loose tab's own.
 type RailItem =
   | { kind: 'tab'; key: string; tab: StripTab; member: string | null; project: ProjectSummary | null }
   | { kind: 'folder'; key: string; folder: TabFolder; tabs: StripTab[]; open: boolean; project: ProjectSummary | null };
@@ -209,7 +316,7 @@ const items = computed<RailItem[]>(() => {
         ...(open ? entry.tabs.map((tab) => ({ kind: 'tab' as const, key: tab.key, tab, member: entry.folder.id, project })) : [])
       ];
     })),
-    ...tabs.value.filter(tabSnoozed).map((tab) => ({ kind: 'tab' as const, key: tab.key, tab, member: null, project: null }))
+    ...(onlyWaiting.value ? [] : tabs.value.filter(tabSnoozed).map((tab) => ({ kind: 'tab' as const, key: tab.key, tab, member: null, project: null })))
   ];
 });
 const inFolder = (item: RailItem | undefined) => Boolean(item && (item.kind === 'folder' || item.member));
@@ -218,7 +325,6 @@ function ruleBefore(index: number): boolean {
   return Boolean(item && previous && (item.kind === 'folder' || (inFolder(previous) && !inFolder(item))));
 }
 
-// The rail has no rows for subagents, so a highlighted subagent's family glows.
 const list = ref<HTMLElement>();
 const mention = useSidebarMention(
   () => tabs.value,
@@ -226,8 +332,6 @@ const mention = useSidebarMention(
   ({ tabKey }) => list.value?.querySelector<HTMLElement>(`[data-patterm-tab-id="${CSS.escape(tabKey)}"]`)
 );
 
-// The hovered tab's popover, or the family of a highlighted subagent, which
-// has no icon of its own here. Narrow layouts hide the rail, so nothing opens there.
 const hover = useHoverPopover(() => Boolean(draggingKey.value));
 const openKey = computed(() => {
   const current = mention.value;
@@ -241,7 +345,6 @@ function projectStarts(index: number): boolean {
   if (!item?.project || (item.kind === 'tab' && item.member)) return false;
   return items.value[index - 1]?.project?.id !== item.project.id;
 }
-// A folded folder's most urgent unread.
 function folderUnread(tabs: readonly StripTab[]): NotificationUrgency | null {
   const urgencies = tabs.map(tabUnread);
   return urgencies.includes('high') ? 'high' : urgencies.find(Boolean) ?? null;
@@ -250,13 +353,13 @@ function tabLabel(tab: StripTab): string {
   return tab.kind === 'agent' ? hostLabel(agentLabel(tab.family.root.session), tab.family.root.session.host) : hostLabel(tab.process.name, tab.process.host);
 }
 function activityOf(tab: StripTab): RowActivity {
-  return tab.kind === 'agent' ? sidebar.activity(tab.family.root.session) : processActivity(tab.process);
+  return sidebar.activity((tab as Extract<StripTab, { kind: 'agent' }>).family.root.session);
 }
 function tabActive(tab: StripTab): boolean {
-  return tab.kind === 'agent' ? sidebar.familyActive(tab.family) : sidebar.processActive(tab.process);
+  return tab.kind === 'agent' && sidebar.familyActive(tab.family);
 }
 function tabUnread(tab: StripTab): NotificationUrgency | null {
-  if (tab.kind === 'process') return unreadUrgency(tab.process.id);
+  if (tab.kind !== 'agent') return null;
   const ids = [...tab.family.options.map((option) => option.session.processId), ...sidebar.ownedProcesses(tab.family).map((process) => process.id)];
   const urgencies = ids.map((id) => unreadUrgency(id));
   return urgencies.includes('high') ? 'high' : urgencies.find(Boolean) ?? null;
@@ -274,14 +377,11 @@ function selectProcess(process: ProcessRecord): void {
 }
 function select(tab: StripTab): void {
   if (tab.kind === 'agent') sidebar.selectSession(tab.family.rootId, tab.family.root.session);
-  else sidebar.selectProcess(tab.process);
 }
 
-// Snoozed tabs keep their places.
 const { setElement, element, draggingKey, dropLine, dropInto, onPointerDown, consumeClick } = useSidebarReorder(
   () => items.value.flatMap((item) => item.kind === 'tab' && tabSnoozed(item.tab) ? [] : [{
     key: item.key,
-    // Grouped by project, rows move within their project, as in the list.
     group: item.kind === 'tab' && item.member ? folderKey(item.member) : grouped.value && item.project ? `project:${item.project.id}` : 'open',
     folder: item.kind === 'folder',
     sortable: true
