@@ -187,7 +187,9 @@ export class IntegratedAgentService {
     if (!extra.length) return conversation;
     const raw = conversation.permissions;
     const existing = Array.isArray(raw) ? raw : Array.isArray((raw as { data?: unknown[] } | undefined)?.data) ? (raw as { data: unknown[] }).data : [];
-    const status = conversation.status === 'working' || conversation.status === 'idle' ? 'waiting_permission' : conversation.status;
+    // `permission` is the activity state the sidebar, notifications and turn
+    // state read as waiting on the user.
+    const status = conversation.status === 'working' || conversation.status === 'thinking' || conversation.status === 'idle' ? 'permission' : conversation.status;
     return { ...conversation, status, permissions: { data: [...existing, ...extra] } } as AgentConversationSnapshot;
   }
 
@@ -1655,7 +1657,10 @@ export class IntegratedAgentService {
       } else if (event.kind === 'status') {
         if (event.status && event.status !== 'unknown') {
           this.activitySequence.set(key, this.sequence(key) + 1);
-          this.markActivity(key, event.status);
+          // The harness still reports the code-mode call as working while
+          // Patterm's own approval for it waits on the user.
+          const gated = this.mcpPermissions?.pendingFor(key).length && event.status === 'working';
+          this.markActivity(key, gated ? 'permission' : event.status);
         }
         // A held prompt waits for a turn that takes no input. That turn can
         // end while background agents keep the status unchanged, so every

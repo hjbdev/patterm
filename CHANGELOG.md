@@ -371,6 +371,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An agent waiting on a code-mode MCP tool approval now shows as needing you
+  and raises the permission notification, like a native approval prompt.
 - A pinned chip's pin icon now unpins its panel, so the agent's browser and
   other chips that jump to their tile can be unpinned from the header too.
 - A pinned panel's full-screen button (`Alt+F`) now opens it over the whole
