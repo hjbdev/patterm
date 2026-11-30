@@ -400,6 +400,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTML figures rendered via `patterm.html_render` inside code-mode `execute`
+  (Antigravity, Claude, and Codex) now render inline and in expanded tool rows.
+  Validated figure payloads are stored content-addressed in SQLite and linked
+  from `execute` outputs by `{ id, sha256 }` instead of echoing HTML back to
+  the model, supporting batched renders, templates, local media, and truncated
+  history outputs.
 - A pinned chip's pin icon now unpins its panel, so the agent's browser and
   other chips that jump to their tile can be unpinned from the header too.
 - A pinned panel's full-screen button (`Alt+F`) now opens it over the whole

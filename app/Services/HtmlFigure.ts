@@ -377,11 +377,60 @@ export function replaceFigureVideos(page: string, placeholders: ReadonlyMap<stri
 
 /* ---------- transcript rows ---------- */
 
-export { figureAnswers, figureAnswerText, figureId, figureToken, figureToolInput, isFigureTool, isSavedFigure } from './TranscriptProjection';
+export { executeFigures, figureAnswers, figureAnswerText, figureId, figureIdFromToken, figureToken, figureToolInput, isCodeModeExecuteTool, isFigureTool, isSavedFigure, type CodeModeFigureRef } from './TranscriptProjection';
 
 export type FigurePage =
   | { id?: string | undefined; title: string; html: string; height?: number | undefined }
   | { id?: string | undefined; title: string; template: string; data: unknown; height?: number | undefined };
+
+export interface StoredFigureData {
+  page: FigurePage;
+  template?: { name: string; version: number } | undefined;
+  images?: Record<string, string> | undefined;
+  videos?: Record<string, string> | undefined;
+}
+
+const STORED_SHA256 = /^[0-9a-f]{64}$/;
+const STORED_TEMPLATE_NAME = new RegExp(`^${FIGURE_TEMPLATE_NAME}$`);
+
+// Validates a stored rendered figure payload (from SQLite or figure_get).
+export function storedFigureData(value: unknown): StoredFigureData | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const page = figurePage(record.page);
+  if (!page) return null;
+  const template = (() => {
+    const raw = record.template;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const item = raw as Record<string, unknown>;
+    if (typeof item.name !== 'string' || !STORED_TEMPLATE_NAME.test(item.name)) return undefined;
+    if (typeof item.version !== 'number' || !Number.isInteger(item.version) || item.version < 1) return undefined;
+    return { name: item.name, version: item.version };
+  })();
+  const media = (raw: unknown): Record<string, string> | undefined => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const entries = Object.entries(raw).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && STORED_SHA256.test(entry[1]));
+    return entries.length ? Object.fromEntries(entries) : undefined;
+  };
+  const images = media(record.images);
+  const videos = media(record.videos);
+  return {
+    page,
+    ...(template ? { template } : {}),
+    ...(images ? { images } : {}),
+    ...(videos ? { videos } : {})
+  };
+}
+
+// The stored copy hash an html_render reply recorded, so truncated direct calls
+// in imported history can still fall back to figure_get.
+export function figureSha256(tool: TranscriptTool): string | null {
+  for (const candidate of [tool.result, tool.output, tool.state]) {
+    const found = findInReply(candidate, 'sha256', 0, (value) => typeof value === 'string' && STORED_SHA256.test(value) ? value : null);
+    if (found) return found;
+  }
+  return null;
+}
 
 // The page a saved figure's call sent, or null for anything unreadable.
 export function figurePage(input: unknown): FigurePage | null {

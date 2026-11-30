@@ -1,6 +1,7 @@
 import { Host, HostFailure, Runtime } from 'psychoscript';
 import type { ChangeTopic } from './ChangeTopics';
 import type { McpCallContext, McpToolAnnotations, McpToolDescriptor, McpToolRegistry } from '../MCP/ToolRegistry';
+import { figureIdFromToken, HTML_RENDER_TOOL, type CodeModeFigureRef } from './HtmlFigure';
 import type { ExternalMcpImage, ExternalMcpTool, McpHubService } from './McpHubService';
 import { McpToolPermissionError, PATTERM_SERVER_KEY, type McpPermissionGate } from './McpPermissionGate';
 import type { McpServer, McpServerRegistry, McpToolPolicy } from './McpServerRegistry';
@@ -43,6 +44,7 @@ export interface CodeModeCallTrace {
 
 export interface CodeModeExecuteResult {
   ok: boolean;
+  figures?: CodeModeFigureRef[] | undefined;
   value?: unknown;
   logs?: string[] | undefined;
   warnings?: string[] | undefined;
@@ -235,6 +237,7 @@ export class McpCodeModeService {
     const servers = this.serversFor(context);
     const pattermTools = new Map(this.pattermTools(context).map((tool) => [tool.name, tool]));
     const calls: CodeModeCallTrace[] = [];
+    const figures: CodeModeFigureRef[] = [];
     const images: ExternalMcpImage[] = [];
 
     const controller = new AbortController();
@@ -284,7 +287,8 @@ export class McpCodeModeService {
               const topics = this.toolRegistry.changedTopics(toolName);
               if (topics.length) this.notifyChanged?.(topics);
               calls.push({ server: PATTERM_SERVER_KEY, tool: toolName, ok: true, ms: Math.round(performance.now() - started) });
-              return extractMcpImages(result, images);
+              const cleaned = toolName === HTML_RENDER_TOOL ? extractRenderedFigure(result, figures) : result;
+              return extractMcpImages(cleaned, images);
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error);
               calls.push({ server: PATTERM_SERVER_KEY, tool: toolName, ok: false, ms: Math.round(performance.now() - started), error: message });
@@ -369,6 +373,7 @@ export class McpCodeModeService {
         const warnings = outcome.warnings?.length ? outcome.warnings.map((warning) => warning.message) : undefined;
         return {
           ok: true,
+          ...(figures.length ? { figures } : {}),
           value: outcome.value,
           ...(logs ? { logs } : {}),
           ...(warnings ? { warnings } : {}),
@@ -378,6 +383,7 @@ export class McpCodeModeService {
       }
       return {
         ok: false,
+        ...(figures.length ? { figures } : {}),
         error: {
           kind: outcome.error.kind,
           message: outcome.error.message,
@@ -393,6 +399,7 @@ export class McpCodeModeService {
         const message = reason instanceof Error ? reason.message : String(reason || 'Code execution cancelled.');
         return {
           ok: false,
+          ...(figures.length ? { figures } : {}),
           error: { kind: 'TimeoutOrCancelled', message },
           calls,
           ...(images.length ? { mcp_images: images } : {})
@@ -400,6 +407,7 @@ export class McpCodeModeService {
       }
       return {
         ok: false,
+        ...(figures.length ? { figures } : {}),
         error: { kind: 'ExecutionFailure', message: error instanceof Error ? error.message : String(error) },
         calls,
         ...(images.length ? { mcp_images: images } : {})
@@ -516,6 +524,22 @@ function normalizeToolArgs(rawArgs: readonly unknown[], label: string): Record<s
     throw Host.fail('InvalidArguments', `${label} expects a single arguments object, e.g. ${label}({ ... })`);
   }
   return rawArgs[0] as Record<string, unknown>;
+}
+
+const FIGURE_SHA256 = /^[0-9a-f]{64}$/;
+
+function extractRenderedFigure(result: unknown, sink: CodeModeFigureRef[]): unknown {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  if (typeof record.sha256 !== 'string' || !FIGURE_SHA256.test(record.sha256)) return result;
+  const id = typeof record.ref === 'string' ? figureIdFromToken(record.ref) : null;
+  if (id) {
+    const existing = sink.findIndex((entry) => entry.id === id);
+    if (existing >= 0) sink.splice(existing, 1);
+    sink.push({ id, sha256: record.sha256 });
+  }
+  const { sha256: _sha256, ...rest } = record;
+  return rest;
 }
 
 function extractMcpImages(result: unknown, sink: ExternalMcpImage[]): unknown {

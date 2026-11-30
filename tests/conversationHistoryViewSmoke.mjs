@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import ts from 'typescript';
 import { computed, nextTick, ref, shallowRef, watch as vueWatch, isRef } from 'vue';
 import { groupTranscriptMessages } from '../dist/tests/resources/js/lib/integratedConversation.js';
+import { CONVERSATION_HOST, hostOfProcessId } from '../dist/tests/resources/js/lib/agentMentions.js';
 import { archiveTranscript, isReasoningMessage, toolCallKey } from '../dist/tests/resources/js/lib/historyTranscript.js';
 
 const page = fs.readFileSync(new URL('../resources/js/Components/ConversationHistoryView.vue', import.meta.url), 'utf8');
@@ -16,8 +17,8 @@ const { outputText } = ts.transpileModule(executable, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
 });
 const setup = new Function(
-  'computed', 'nextTick', 'ref', 'shallowRef', 'watch', 'onBeforeUnmount', 'defineProps', 'defineEmits',
-  'useVirtualizer', 'window', 'archiveTranscript', 'isReasoningMessage', 'toolCallKey', 'toast', 'topicCall', 'topicChanged', 'useTopicRefresh', 'topicGeneration', 'trimQueries',
+  'computed', 'nextTick', 'provide', 'ref', 'shallowRef', 'watch', 'onBeforeUnmount', 'defineProps', 'defineEmits',
+  'useVirtualizer', 'window', 'archiveTranscript', 'isReasoningMessage', 'toolCallKey', 'toast', 'CONVERSATION_HOST', 'hostOfProcessId', 'topicCall', 'topicChanged', 'useTopicRefresh', 'topicGeneration', 'trimQueries',
   `${outputText}\nreturn { conversations, messages, selectedId, messageTranscriptRef, selectConversation, loadOlderMessages, positioningInitialMessages, transcriptMessages, focusedMessageId, scrollToMessage, showReasoning, canResume, resumeTitle, resumeSelected, loadNextConversations, refreshConversations };`
 );
 
@@ -27,8 +28,9 @@ function mount(watchPagination = false, props = {}, realWatch = false) {
   const generation = { value: 0 };
   const emitted = [];
   const toasts = [];
+  const provided = new Map();
   const history = setup(
-    computed, nextTick, ref, shallowRef,
+    computed, nextTick, (key, value) => provided.set(key, value), ref, shallowRef,
     (source, callback, options) => {
       if (realWatch) vueWatch(source, callback, options);
       else if (watchPagination && (isRef(source) || Array.isArray(source))) vueWatch(source, callback);
@@ -37,6 +39,7 @@ function mount(watchPagination = false, props = {}, realWatch = false) {
     () => ref({ getVirtualItems: () => [], getTotalSize: () => 1000, scrollToIndex: () => {}, scrollToOffset: () => {} }),
     { patterm: { call: (name, args) => new Promise((resolve) => pending.push({ name, args, resolve })) } },
     archiveTranscript, isReasoningMessage, toolCallKey, { error: (title, options) => toasts.push([title, options?.description]) },
+    CONVERSATION_HOST, hostOfProcessId,
     // Cached reads go straight to the server here.
     (_topic, name, args) => new Promise((resolve) => pending.push({ name, args, resolve })), () => {}, () => {}, () => generation.value, () => {}
   );
@@ -46,7 +49,7 @@ function mount(watchPagination = false, props = {}, realWatch = false) {
     scrollToMessage: (id) => { scrolling.message = id; }
   };
   history.conversations.value = ['a', 'b'].map((id) => ({ id, messageCount: 200 }));
-  return { history, pending, scrolling, emitted, toasts, generation };
+  return { history, pending, scrolling, emitted, toasts, generation, provided };
 }
 
 function record(id, extra = {}) {
@@ -208,4 +211,15 @@ test('Resume starts the selected conversation and opens its agent', async () => 
   await resumed;
   assert.deepEqual(emitted, [['launched', 'session_new']]);
   assert.deepEqual(toasts, []);
+});
+
+test('ConversationHistoryView provides CONVERSATION_HOST for paired-host transcripts', () => {
+  const { history, provided } = mount();
+  const host = provided.get(CONVERSATION_HOST);
+  assert.ok(isRef(host));
+  assert.equal(host.value, null);
+  history.selectedId.value = 'conv-local';
+  assert.equal(host.value, null);
+  history.selectedId.value = 'workstation:conv-remote';
+  assert.equal(host.value, 'workstation');
 });

@@ -98,6 +98,7 @@ import { IntegratedAgentService } from './Services/IntegratedAgentService';
 import type { IntegratedConversationEvent } from './Services/IntegratedConversation';
 import type { PagePreviewer } from './Actions/PreviewHtmlFigureAction';
 import { FigureTemplateService } from './Services/FigureTemplateService';
+import { RenderedFigureStore } from './Services/RenderedFigureStore';
 import { FigureVideoStore } from './Services/FigureVideoStore';
 import { TranscriptImageStore } from './Services/TranscriptImageStore';
 import { WorktreeFileService } from './Services/WorktreeFileService';
@@ -954,6 +955,7 @@ async function createApplicationResources(
     transcriptImages,
     figureVideos,
     figureTemplates: new FigureTemplateService(database),
+    renderedFigures: new RenderedFigureStore(database),
     ...(options.pagePreviewer ? { pagePreviewer: options.pagePreviewer } : {}),
     settings,
     harnessPresets,
