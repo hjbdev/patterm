@@ -524,7 +524,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   calls after a prompt ends, such as while it watches CI in the background.
   Other background tool requests, tools Patterm has already marked as failed,
   and requests made while stopping still ask.
-- Routine completion digests can stay quiet in The Guy’s native Claude Code
+- Routine completion digests can stay quiet in the assistant’s native Claude Code
   conversation. The digest remains visible, as do alerts and direct replies.
 
 - Antigravity keeps Stop pending when a running tool is briefly reported as
