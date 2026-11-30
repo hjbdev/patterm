@@ -5,7 +5,19 @@
 
 import { createHash } from 'node:crypto';
 import type { TranscriptImageRef } from './TranscriptImageStore';
-import type { IntegratedDeliveryStatus } from './TranscriptProjection';
+import type {
+  IntegratedBoardOutput,
+  IntegratedDeliveryStatus,
+  IntegratedWorkflowOutput
+} from './TranscriptProjection';
+export type {
+  IntegratedBoardMember,
+  IntegratedBoardMessage,
+  IntegratedBoardOutput,
+  IntegratedWorkflowAgent,
+  IntegratedWorkflowOutput,
+  IntegratedWorkflowPhase
+} from './TranscriptProjection';
 
 export type IntegratedNoticeLevel = 'info' | 'warning' | 'error';
 
@@ -83,12 +95,15 @@ export interface IntegratedTask {
 // subagent returns its newest rows as `messages`, in the same shapes as the
 // provider's snapshot, with a `cursor` for the page before them; reading with
 // that cursor returns the older page. A shell returns the end of its output as
-// `text`. `version` lets a poll skip unchanged output.
+// `text`. Structured `workflow` and `board` payloads back multi-agent runs and
+// swarm message boards. `version` lets a poll skip unchanged output.
 export type IntegratedTaskOutput =
   | { format: 'missing'; version: null }
   | { format: 'unchanged'; version: string }
   | { format: 'messages'; version: string; messages: IntegratedConversationMessage[]; cursor: string | null }
-  | { format: 'text'; version: string; text: string; truncated: boolean };
+  | { format: 'text'; version: string; text: string; truncated: boolean }
+  | { format: 'workflow'; version: string; workflow: IntegratedWorkflowOutput }
+  | { format: 'board'; version: string; board: IntegratedBoardOutput };
 
 export function messagesTaskOutput(messages: IntegratedConversationMessage[], cursor: string | null, since?: string | null): IntegratedTaskOutput {
   const version = outputVersion([messages, cursor]);
@@ -100,12 +115,22 @@ export function textTaskOutput(text: string, truncated: boolean, since?: string 
   return since === version ? { format: 'unchanged', version } : { format: 'text', version, text, truncated };
 }
 
+export function workflowTaskOutput(workflow: IntegratedWorkflowOutput, since?: string | null): IntegratedTaskOutput {
+  const version = outputVersion(workflow);
+  return since === version ? { format: 'unchanged', version } : { format: 'workflow', version, workflow };
+}
+
+export function boardTaskOutput(board: IntegratedBoardOutput, since?: string | null): IntegratedTaskOutput {
+  const version = outputVersion(board);
+  return since === version ? { format: 'unchanged', version } : { format: 'board', version, board };
+}
+
 function outputVersion(value: unknown): string {
   return createHash('sha1').update(JSON.stringify(value)).digest('hex');
 }
 
 // The queue shape and stream status are shared with the renderer's projection.
-export { HELD_QUEUE_EVENT_ID, type IntegratedDeliveryStatus, type IntegratedQueuedMessage } from './TranscriptProjection';
+export { HELD_QUEUE_EVENT_ID, MCP_PERMISSION_EVENT_ID, type IntegratedDeliveryStatus, type IntegratedQueuedMessage } from './TranscriptProjection';
 
 export interface IntegratedConversationEvent {
   processId: string;

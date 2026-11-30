@@ -2,8 +2,10 @@
   <TooltipProvider :delay-duration="300">
     <CommandPalette v-model:open="paletteOpen"
       :context="commandContext"
+      :on-launch="launchHarness"
       @navigate="navigateCommandResult"
       @workspace-search="searchQuery = $event; searchOpen = true"
+      @new-conversation="openNewConversation"
       @settings="openSettings"
       @usage="openUsage"
       @routines="openRoutines"
@@ -21,65 +23,23 @@
     <RouterView v-if="showStandalonePage" />
 
     <div v-else data-workbench class="flex h-dvh min-h-0 flex-col overflow-hidden bg-[#080808] text-foreground">
-      <!-- Tabs mode and mobile home show the top bar; desktop sidebar mode
-           replaces it with the far-left project dock so the workspace gets full height. -->
+      <!-- Mobile project home shows the top bar with project switcher, search, and notifications. -->
       <WorkbenchTopBar
-        v-if="mobile ? route.name === 'project' : !sidebarMode"
+        v-if="mobile && route.name === 'project'"
         :projects="projects"
         :active-project-id="activeProjectId"
         :sidecar-status="sidecarStatus"
         :sidecar-available="sidecarAvailable"
-        :show-recent-projects="showRecentProjects"
         :all-agents="showingAll"
         :all-agents-count="countedAgentSessions.length"
         @select-project="pickProject"
         @select-all-agents="allAgents.active = true"
         @command-palette="paletteOpen = true"
-        @settings="openSettings"
-          @usage="openUsage"
-          @routines="openRoutines"
-      >
-        <template v-if="activeProject" #terminal-tabs>
-          <div v-if="sidebarMode || mobile" class="flex-1" />
-          <!-- The vertical padding leaves room for a tab's mention glow, which the scroller would clip. -->
-          <div v-else class="-my-2 hidden min-w-0 flex-1 items-center gap-1 overflow-x-auto py-2 [scrollbar-width:none] sm:flex" @wheel="scrollTabStrip">
-            <TabStrip
-              v-if="currentStripTabs.length || snoozedProjectsShown.length"
-              class="shrink-0"
-              :tabs="shownStripTabs"
-              :snoozed-projects="snoozedProjectsShown"
-              :grouped-by-project="groupedByProject"
-              :sessions="activeAgentModeSessions"
-              :processes="scopeProcesses"
-              :timers="scopeTimers"
-              :project-of="showingAll ? projectOf : undefined"
-              :active-terminal-id="activeWorkspacePage === 'workbench' && projectViewMode === 'agents' ? activeTerminalId : null"
-              :active-session-id="activeWorkspacePage === 'workbench' && projectViewMode === 'agents' ? selectedAgent?.id : null"
-              :selected-by-root="selectedAgentByRoot"
-              @update:selected-by-root="selectedAgentByRoot = $event"
-              @select="selectAgentSession"
-              @select-process="selectAgentProcess"
-            />
-            <HarnessLaunchTabs v-for="projectId in shownProjectIds" :key="projectId" :project-id="projectId" />
-            <!-- A pixel in from the strip's edge, which would clip the +'s focus ring. -->
-            <div class="flex shrink-0 items-center pl-px">
-              <AllAgentsOptions v-if="showingAll" />
-              <!-- The open new conversation shows as a tab of its own. -->
-              <Button v-if="route.name === 'newConversation'" variant="ghost" size="sm" class="h-7 w-56 shrink-0 justify-start gap-2 rounded-tab bg-primary/10 text-[13px]" aria-current="page">
-                <SquarePen class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span class="truncate">New conversation</span>
-              </Button>
-              <Button variant="ghost" size="icon" :class="cn('h-7 w-7 rounded-tab text-muted-foreground', launchPointed && 'launch-pulse')" title="New conversation" aria-label="New conversation" @click="openNewConversation">
-                <Plus class="h-4 w-4" />
-              </Button>
-            </div>
-          </div>
-        </template>
-      </WorkbenchTopBar>
+      />
 
       <div class="flex min-h-0 flex-1">
       <SidebarProjectDock
-        v-if="sidebarMode && !mobile"
+        v-if="!mobile"
         :projects="projects"
         :active-project-id="activeProjectId"
         :all-agents="showingAll"
@@ -92,19 +52,24 @@
         @usage="openUsage"
         @routines="openRoutines"
       />
-      <WorkbenchSidebar v-if="sidebarMode && !mobile" />
+      <WorkbenchSidebar v-if="!mobile" />
 
       <main
         id="workbench-main"
-        class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-background"
-        :class="sidebarMode && !mobile
-          ? 'my-2 mr-2 border border-white/[0.06]'
-          : ['mx-1.5 mb-1.5 border-t border-white/5', mobile && route.name !== 'project' && 'mt-1.5']"
+        class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl"
+        :class="[
+          !mobile
+            ? 'my-2 mr-2 border border-white/[0.06]'
+            : ['mx-1.5 mb-1.5 border-t border-white/5', route.name !== 'project' && 'mt-1.5'],
+          workspaceTiled ? 'border-transparent' : 'bg-background'
+        ]"
       >
         <div v-if="!loaded" class="p-5 text-sm text-muted-foreground">Loading project…</div>
-        <div v-else-if="!activeProject" class="p-5 text-sm text-muted-foreground">Project not found. Select another project from the toolbar.</div>
+        <!-- A bot isn't part of the project beside it, so it stays mounted, and
+             a voice call stays up, while it moves off one that stops listing. -->
+        <div v-else-if="!activeProject && route.name !== 'bot'" class="p-5 text-sm text-muted-foreground">Project not found. Select another project from the toolbar.</div>
         <template v-else>
-          <PhonePageHeader v-if="mobile && phonePage" :project-id="activeProject.project.id" :title="phonePage.title" :up="phonePage.up" />
+          <PhonePageHeader v-if="mobile && phonePage && activeProject" :project-id="activeProject.project.id" :title="phonePage.title" :up="phonePage.up" />
           <div class="relative min-h-0 flex-1">
             <RouterView v-slot="{ Component }">
               <KeepAlive :include="['TerminalPage', 'BotPage', 'ProjectPage']" :max="4">
@@ -112,16 +77,21 @@
               </KeepAlive>
             </RouterView>
           </div>
+          <TerminalDrawer
+            v-if="!mobile && terminalDrawer.open && route.name !== 'process'"
+            :processes="drawerProcesses"
+            :sessions="activeAgentModeSessions"
+            :active-project-id="activeProjectId"
+            :owner-project-id="ownerProjectId"
+          />
         </template>
-        <!-- Tabs mode has no sidebar to dock Get started in. -->
-        <GetStarted v-if="loaded && !sidebarMode && !mobile" placement="floating" class="absolute bottom-3 left-3 z-40 w-[300px] max-w-[calc(100%-1.5rem)] shadow-lg shadow-black/40" />
         <div
           v-if="navigationMode"
           role="status"
           class="pointer-events-none absolute bottom-4 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-lg border border-primary/40 bg-popover/95 px-3 py-1.5 text-xs text-muted-foreground shadow-lg"
         >
           <span class="font-medium text-foreground">Navigate</span>
-          <span class="flex items-center gap-1"><kbd class="rounded border border-border/70 px-1 text-[10px]">A</kbd><kbd class="rounded border border-border/70 px-1 text-[10px]">D</kbd> tabs</span>
+          <span class="flex items-center gap-1"><kbd class="rounded border border-border/70 px-1 text-[10px]">A</kbd><kbd class="rounded border border-border/70 px-1 text-[10px]">D</kbd> agents</span>
           <span class="flex items-center gap-1"><kbd class="rounded border border-border/70 px-1 text-[10px]">W</kbd><kbd class="rounded border border-border/70 px-1 text-[10px]">S</kbd> subagents</span>
           <span class="flex items-center gap-1"><kbd class="rounded border border-border/70 px-1 text-[10px]">1–9</kbd> jump</span>
           <span class="flex items-center gap-1"><kbd class="rounded border border-border/70 px-1 text-[10px]">Esc</kbd> done</span>
@@ -149,29 +119,26 @@ import { tabSnoozed } from '../lib/snooze';
 import { projectSnoozed } from '../lib/projectSnooze';
 import { showSnoozed } from '../Composables/useSnooze';
 import CommandPalette from '../Components/CommandPalette.vue';
-import { Plus, SquarePen } from 'lucide-vue-next';
-import { launchPointed } from '../lib/launchPointer';
-import { cn } from '../lib/utils';
-import { Button } from '../Components/ui/button';
-import HarnessLaunchTabs from '../Components/HarnessLaunchTabs.vue';
-import TabStrip from '../Components/TabStrip.vue';
+import TerminalDrawer from '../Components/TerminalDrawer.vue';
 import WorkbenchTopBar from '../Components/WorkbenchTopBar.vue';
 import PhonePageHeader from '../Components/Phone/PhonePageHeader.vue';
-import AllAgentsOptions from '../Components/AllAgentsOptions.vue';
 import WorkspaceSearchDialog from '../Components/WorkspaceSearchDialog.vue';
 import SidebarDialogs from '../Components/Sidebar/SidebarDialogs.vue';
 import SidebarProjectDock from '../Components/Sidebar/SidebarProjectDock.vue';
 import WorkbenchSidebar from '../Components/Sidebar/WorkbenchSidebar.vue';
-import GetStarted from '../Components/GetStarted.vue';
 import { phoneLayout } from '../lib/phoneLayout';
 import { provideSidebarContext } from '../Components/Sidebar/sidebarContext';
 import { TooltipProvider } from '../Components/ui/tooltip';
-import { APPEARANCE_SETTINGS_CHANGED_EVENT, applyUiFont, lastKnownAppearanceSettings, loadAppearanceSettings, navigationLayoutHint, normalizeAppearanceSettings, type AppearanceSettings, type NavigationLayout } from '../appearance/AppearanceSettings';
+import { APPEARANCE_SETTINGS_CHANGED_EVENT, applyUiFont, DEFAULT_APPEARANCE_SETTINGS, lastKnownAppearanceSettings, loadAppearanceSettings, normalizeAppearanceSettings, type AppearanceSettings } from '../appearance/AppearanceSettings';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { showBotAgents, useBots } from '../Composables/useBots';
-import { botLinkTarget } from '../lib/bots';
-import { useHarnessLaunchCleanup, useHarnessLaunchesFor } from '../Composables/useHarnessLaunch';
+import { botHomeProjectId, botLinkTarget } from '../lib/bots';
+import { useHarnessLaunch, useHarnessLaunchCleanup } from '../Composables/useHarnessLaunch';
+import { closeTerminalDrawer, openTerminalDrawer, terminalDrawer, toggleTerminalDrawer } from '../Composables/useTerminalDrawer';
 import { useWorkbenchNavigation } from '../Composables/useWorkbenchNavigation';
+import { focusArrivalInput } from '../lib/arrivalFocus';
+import { readRecentProjectIds, rememberRecentProject } from '../lib/recentProjects';
+import { sidebarLayout } from '../Components/Sidebar/sidebarLayout';
 import {
   agentOptionTargetByDelta,
   activeAgentSessions,
@@ -182,11 +149,12 @@ import {
 } from '../lib/agentTabs';
 import { openCommandPaletteKey } from '../lib/commandPalette';
 import { isNavigationModeToggle, navigationModeAction } from '../lib/navigationMode';
-import { activeProcesses, topLevelProcessesForSessions } from '../lib/processTabs';
+import { activeProcesses } from '../lib/processTabs';
 import { agentTabKey, buildStripTabs, EMPTY_TAB_LAYOUT, entryTabs, forgetClosedTabs, isFolderKey, layoutEntries, processTabKey, withLiveTabs, type StripTab, type TabLayout } from '../lib/tabStrip';
 import { useTabLayouts } from '../Composables/useTabLayouts';
 import { ALL_AGENTS_SCOPE, allAgents, allAgentsHiding, buildAllAgentsView, emptyFolderOwner, groupEntriesByProject, listedProjects, projectShown, tabsGroupedByProject } from '../lib/allAgents';
 import { useSidebarExpansion } from '../Composables/useSidebarExpansion';
+import { workspaceTiled } from '../Composables/usePinnedPanels';
 import type { ProcessRecord, ProjectSummary, SessionRecord } from '../types';
 import { startPrefetch } from '../lib/prefetch';
 
@@ -196,6 +164,17 @@ const { projects, botProjects, sidecarStatus, sidecarAvailable, loaded, refresh 
 const { hidden: botHidden, uncounted: botUncounted, all: allBots, loaded: botsLoaded } = useBots();
 const { router, route, activeProjectId, activeProject, selectedAgent, selectedProcess, activeTerminalId, projectViewMode,
   activeWorkspacePage, selectProject, pickProject, selectTerminal } = useWorkbenchNavigation();
+
+// Remember the active project so opening `/` restores its composer.
+watch(activeProjectId, (projectId) => {
+  if (projectId) rememberRecentProject(readRecentProjectIds(globalThis.localStorage), projectId, globalThis.localStorage);
+}, { immediate: true });
+
+// Navigating to a full-screen process closes the drawer so only one TerminalPane mounts.
+watch(() => route.name, (name) => {
+  if (name === 'process') closeTerminalDrawer();
+});
+
 // Links into a bot's own project, such as its notification, open the bot
 // beside one of your projects it shows in instead.
 watch([() => route.params.projectId, () => route.params.sessionId, botProjects, projects, botsLoaded], () => {
@@ -205,11 +184,22 @@ watch([() => route.params.projectId, () => route.params.sessionId, botProjects, 
   if (target === 'projects') void router.replace({ name: 'projects' });
   else if (target !== 'wait') void router.replace({ name: 'bot', params: { projectId: target.projectId, botId: target.botId } });
 });
+// Links to a bot that name no project, such as the assistant's notifications,
+// open it beside its home project once the bots and projects are known. So
+// does a bot whose project stops listing, as Personal does once you add one.
+watch([() => route.name, () => route.params.projectId, () => route.params.botId, projects, botsLoaded, loaded], () => {
+  if (!botsLoaded.value || !loaded.value) return;
+  const projectIds = listedProjects(projects.value).map((project) => project.project.id);
+  if (route.name !== 'botLink' && !(route.name === 'bot' && !projectIds.includes(String(route.params.projectId)))) return;
+  const botId = String(route.params.botId);
+  const projectId = botHomeProjectId(allBots.value.find((bot) => bot.id === botId), projectIds);
+  if (projectId) void router.replace({ name: 'bot', params: { projectId, botId } });
+}, { immediate: true });
 useHarnessLaunchCleanup();
+const { launchHarness } = useHarnessLaunch();
 // Reads ahead what the user is likely to open next, as the connection allows.
 startPrefetch(() => activeProjectId.value);
 const selectedAgentByRoot = ref<SelectedAgentByRoot>({});
-const pendingLaunches = useHarnessLaunchesFor(() => shownProjectIds.value);
 const navigationMode = ref(false);
 const tabLayouts = useTabLayouts();
 const paletteOpen = ref(false);
@@ -233,20 +223,35 @@ const phonePage = computed(() => {
   return { title, up };
 });
 
+function newConversationProjectId(): string | null {
+  if (activeProjectId.value) return activeProjectId.value;
+  const listed = listedSummaries.value;
+  if (!listed.length) return null;
+  const recent = readRecentProjectIds(globalThis.localStorage).find((id) => listed.some((project) => project.id === id));
+  return recent ?? listed[0]?.id ?? null;
+}
+
 function openNewConversation(): void {
-  if (activeProjectId.value) void router.push({ name: 'newConversation', params: { projectId: activeProjectId.value } });
+  const projectId = newConversationProjectId();
+  if (!projectId) return;
+  sidebarLayout.drawerOpen = false;
+  if (mobile.value) {
+    if (route.name === 'newConversation' && route.params.projectId === projectId) {
+      focusArrivalInput();
+      return;
+    }
+    void router.push({ name: 'newConversation', params: { projectId } });
+    return;
+  }
+  if ((route.name === 'project' || route.name === 'newConversation') && route.params.projectId === projectId) {
+    focusArrivalInput();
+    return;
+  }
+  void router.push({ name: 'project', params: { projectId } });
 }
 
 function openSettings(): void {
   void router.push({ name: 'settings' });
-}
-
-// The tab strip hides its scrollbar, so map vertical mouse wheels to horizontal scroll.
-function scrollTabStrip(event: WheelEvent): void {
-  const strip = event.currentTarget as HTMLElement;
-  if (event.deltaX !== 0 || event.deltaY === 0 || strip.scrollWidth <= strip.clientWidth) return;
-  strip.scrollLeft += event.deltaY;
-  event.preventDefault();
 }
 
 function openUsage(): void {
@@ -257,16 +262,21 @@ function openRoutines(): void {
   void router.push({ name: 'routines' });
 }
 
+const currentAppearance = ref<AppearanceSettings>(lastKnownAppearanceSettings() ?? DEFAULT_APPEARANCE_SETTINGS);
+
 onMounted(async () => {
   window.addEventListener('keydown', handleAgentTabShortcut, true);
   window.addEventListener('pointerdown', exitNavigationMode, true);
   window.addEventListener('blur', exitNavigationMode);
   // Shared with the terminal pane, which needs the same settings before its first paint.
   const settings = await loadAppearanceSettings();
-  applyUiFont(settings);
-  navigation.value = settings.navigation;
-  showRecentProjects.value = settings.recentProjects;
+  currentAppearance.value = settings;
+  applyUiFont(settings, mobile.value);
   window.addEventListener(APPEARANCE_SETTINGS_CHANGED_EVENT, handleAppearanceSettingsChanged);
+});
+
+watch(mobile, (isMobile) => {
+  applyUiFont(currentAppearance.value, isMobile);
 });
 
 onBeforeUnmount(() => {
@@ -278,13 +288,42 @@ onBeforeUnmount(() => {
 
 function handleAppearanceSettingsChanged(event: Event): void {
   const settings = normalizeAppearanceSettings((event as CustomEvent<AppearanceSettings>).detail);
-  applyUiFont(settings);
-  navigation.value = settings.navigation;
-  showRecentProjects.value = settings.recentProjects;
+  currentAppearance.value = settings;
+  applyUiFont(settings, mobile.value);
 }
 
 function handleAgentTabShortcut(event: KeyboardEvent): void {
   if (event.isComposing) return;
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === 'Backquote') {
+    if (event.repeat || mobile.value || showStandalonePage.value || !activeProject.value) return;
+    if (document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (route.name === 'process') {
+      const projectId = typeof route.params.projectId === 'string' ? route.params.projectId : activeProjectId.value;
+      const processId = typeof route.params.processId === 'string' ? route.params.processId : undefined;
+      if (projectId) {
+        if (showingAll.value && !shownProjectIds.value.includes(projectId)) allAgents.active = false;
+        void router.push({ name: 'project', params: { projectId } }).then(() => openTerminalDrawer(processId));
+      }
+      return;
+    }
+    toggleTerminalDrawer();
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'n') {
+    if (event.repeat) return;
+    if (!paletteOpen.value && !searchOpen.value && document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')) return;
+    const projectId = newConversationProjectId();
+    if (!projectId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    paletteOpen.value = false;
+    searchOpen.value = false;
+    navigationMode.value = false;
+    openNewConversation();
+    return;
+  }
   if (!navigationMode.value && (!isNavigationModeToggle(event) || isEditableShortcutTarget(event.target))) return;
 
   const action = navigationModeAction(event, navigationMode.value);
@@ -304,21 +343,15 @@ function handleAgentTabShortcut(event: KeyboardEvent): void {
   event.stopPropagation();
 }
 
-// Top-bar tabs in visual order, each folder's in its place.
+// Sidebar agent rows in visual order, each folder's in its place.
 function selectNavigationTab(index: number | null, delta: number): void {
-  const tabs = shownStripTabs.value.map((tab) => tab.kind === 'agent'
-    ? {
+  const tabs = shownStripTabs.value.flatMap((tab) => tab.kind === 'agent'
+    ? [{
         id: tab.key,
-        selected: tab.family.options.some((option) => matchesAgentTabSelection(option.session, activeTerminalId.value, selectedAgent.value?.id ?? null))
-          || activeProjectProcesses.value.some((process) => activeTerminalId.value && process.ptyProcessId === activeTerminalId.value && tab.family.options.some((option) => option.session.processId === process.parentProcessId)),
+        selected: tab.family.options.some((option) => matchesAgentTabSelection(option.session, activeTerminalId.value, selectedAgent.value?.id ?? null)),
         select: () => selectAgentTabTarget({ rootId: tab.family.rootId, session: tab.family.active })
-      }
-    : { id: tab.key, selected: Boolean(activeTerminalId.value && tab.process.ptyProcessId === activeTerminalId.value), select: () => selectAgentProcess(tab.process) });
-  tabs.push(...pendingLaunches.value.map((launch) => ({
-    id: launch.id,
-    selected: route.name === 'launch' && route.params.launchId === launch.id,
-    select: () => { void router.push({ name: 'launch', params: { projectId: launch.input.projectId, launchId: launch.id } }); }
-  })));
+      }]
+    : []);
   if (!tabs.length) return;
   const current = tabs.findIndex((tab) => tab.selected);
   const target = tabs[index ?? (current + delta + tabs.length) % tabs.length];
@@ -373,21 +406,18 @@ const currentTabLayout = computed(() => tabLayoutScope.value ? tabLayouts.layout
 const showingAll = computed(() => allAgents.active && Boolean(activeProject.value));
 const allAgentsHidden = computed(() => allAgentsHiding(allAgents, projects.value));
 const allAgentsView = computed(() => buildAllAgentsView(projects.value, allAgentsHidden.value.hidden));
-const scopeProcesses = computed(() => (showingAll.value ? allAgentsView.value.processes : activeProject.value?.processes ?? [])
+const rawScopeProcesses = computed(() => showingAll.value ? allAgentsView.value.processes : activeProject.value?.processes ?? []);
+const scopeProcesses = computed(() => rawScopeProcesses.value
   .filter((process) => !botHidden.value.processes.has(process.id)));
 const scopeTimers = computed(() => showingAll.value ? allAgentsView.value.timers : activeProject.value?.timers ?? []);
 const listedSummaries = computed(() => listedProjects(projects.value).map((item) => item.project));
-// Snoozed projects All agents folds to a heading, unless you switched them off.
-const snoozedProjectsShown = computed(() => showingAll.value
-  ? listedSummaries.value.filter((project) => projectSnoozed(project) && projectShown(allAgents, project.id))
-  : []);
 // The projects whose agents and starting launches show.
 const shownProjectIds = computed(() => showingAll.value
   ? listedSummaries.value.filter((project) => projectShown(allAgentsHidden.value, project.id)).map((project) => project.id)
   : activeProjectId.value ? [activeProjectId.value] : []);
 // Tabs of the projects switched off, whose places All agents keeps.
 const hiddenTabKeys = computed(() => new Set(listedProjects(projects.value).filter((item) => !projectShown(allAgentsHidden.value, item.project.id))
-  .flatMap((item) => [...item.projectSessions.map((session) => agentTabKey(session.id)), ...item.processes.map((process) => processTabKey(process.id))])));
+  .flatMap((item) => item.projectSessions.map((session) => agentTabKey(session.id)))));
 function projectOf(id: string): ProjectSummary | null {
   return allAgentsView.value.owners.get(id) ?? null;
 }
@@ -402,19 +432,23 @@ const activeAgentModeSessions = computed<SessionRecord[]>(() => activeAgentSessi
 // The agents All agents counts: helpers count even while hidden.
 const countedAgentSessions = computed<SessionRecord[]>(() => activeAgentSessions((showingAll.value ? allAgentsView.value.sessions : activeProject.value?.projectSessions ?? [])
   .filter((session) => !botUncounted.value.sessions.has(session.id))));
-const activeProjectProcesses = computed<ProcessRecord[]>(() => activeProcesses(scopeProcesses.value));
-const topLevelProcesses = computed(() => topLevelProcessesForSessions(activeAgentModeSessions.value, activeProjectProcesses.value));
+const activeProjectProcesses = computed(() => activeProcesses(scopeProcesses.value));
+// Keep an explicitly opened running shell in the current project scope
+// visible in the drawer even if its owning bot helper is hidden.
+const drawerProcesses = computed(() => {
+  const list = activeProjectProcesses.value;
+  const pinnedId = terminalDrawer.activeProcessId;
+  if (!pinnedId || list.some((process) => process.id === pinnedId)) return list;
+  const pinned = activeProcesses(rawScopeProcesses.value).find((process) => process.id === pinnedId);
+  return pinned ? [pinned, ...list] : list;
+});
 const currentStripTabs = computed(() => buildStripTabs(
   buildAgentTabFamilies(activeAgentModeSessions.value, selectedAgentByRoot.value),
-  topLevelProcesses.value,
+  [],
   currentTabLayout.value
 ));
-// Grouped by project, the top bar's tabs keep each project's together; the
-// sidebar groups its own list.
 const allAgentsOptions = useSidebarExpansion(() => ALL_AGENTS_SCOPE);
 const groupedByProject = computed(() => showingAll.value && allAgentsOptions.view.value.groupByProject);
-// Folders hold their tabs in place. Snoozed tabs wait at the end, or stay out
-// of sight unless you show them.
 const shownStripTabs = computed(() => {
   const asleep = currentStripTabs.value.filter(tabSnoozed);
   const listed = showSnoozed.value ? currentStripTabs.value : currentStripTabs.value.filter((tab) => !tabSnoozed(tab));
@@ -437,20 +471,16 @@ const everyStripTabs = computed(() => {
   const view = everyAgentsView.value;
   if (!view) return currentStripTabs.value;
   const sessions = activeAgentSessions(view.sessions.filter((session) => !botHidden.value.sessions.has(session.id)));
-  const processes = view.processes.filter((process) => !botHidden.value.processes.has(process.id));
-  return buildStripTabs(buildAgentTabFamilies(sessions, selectedAgentByRoot.value), topLevelProcessesForSessions(sessions, activeProcesses(processes)), currentTabLayout.value);
+  return buildStripTabs(buildAgentTabFamilies(sessions, selectedAgentByRoot.value), [], currentTabLayout.value);
 });
 
-// Agents show as tabs or in the sidebar, as chosen in Settings → Appearance.
-const navigation = ref<NavigationLayout>(navigationLayoutHint());
-const showRecentProjects = ref(lastKnownAppearanceSettings()?.recentProjects ?? false);
-const sidebarMode = computed(() => navigation.value === 'sidebar' && Boolean(activeProject.value) && !showStandalonePage.value);
+const sidebarShown = computed(() => !mobile.value && Boolean(activeProject.value) && !showStandalonePage.value);
 const agentPage = computed(() => activeWorkspacePage.value === 'workbench' && projectViewMode.value === 'agents');
 provideSidebarContext({
   projectId: () => activeProjectId.value ?? '',
   projectName: () => activeProject.value?.project.name ?? 'Projects',
   projectHost: () => activeProject.value?.project.host,
-  shown: () => sidebarMode.value,
+  shown: () => sidebarShown.value,
   tabs: () => shownStripTabs.value,
   processes: () => scopeProcesses.value,
   timers: () => scopeTimers.value,
@@ -488,10 +518,43 @@ function selectAgentSession(session: SessionRecord): void {
   void router.push({ name: 'agent', params: { projectId, sessionId: session.id } });
 }
 
+async function openDesktopProcess(projectId: string, processId: string): Promise<void> {
+  if (route.name === 'process') {
+    if (showingAll.value && !shownProjectIds.value.includes(projectId)) allAgents.active = false;
+    await router.push({ name: 'process', params: { projectId, processId } });
+    return;
+  }
+  const outsideScope = showingAll.value ? !shownProjectIds.value.includes(projectId) : activeProjectId.value !== projectId;
+  if (outsideScope) {
+    if (showingAll.value) allAgents.active = false;
+    if (activeProjectId.value !== projectId) await router.push({ name: 'project', params: { projectId } });
+  }
+  if (activeProjectProcesses.value.some((process) => process.id === processId)) {
+    openTerminalDrawer(processId);
+  } else {
+    await router.push({ name: 'process', params: { projectId, processId } });
+  }
+}
+
 function selectAgentProcess(process: ProcessRecord): void {
+  if (process.status !== 'running') return;
   const projectId = ownerProjectId(process.id);
-  if (!projectId || !process.ptyProcessId || process.status !== 'running') return;
-  selectTerminal(projectId, process.ptyProcessId);
+  if (!projectId) return;
+  if (!mobile.value) {
+    void openDesktopProcess(projectId, process.id);
+    return;
+  }
+  if (process.ptyProcessId) void selectTerminal(projectId, process.ptyProcessId);
+}
+
+async function openDesktopTerminal(projectId: string, terminalId: string): Promise<void> {
+  let project = projects.value.find((item) => item.project.id === projectId);
+  if (!project?.processes.some((item) => item.ptyProcessId === terminalId && item.status === 'running')) {
+    await refresh();
+    project = projects.value.find((item) => item.project.id === projectId);
+  }
+  const process = project?.processes.find((item) => item.ptyProcessId === terminalId && item.status === 'running');
+  if (process) await openDesktopProcess(projectId, process.id);
 }
 
 interface SearchResultTarget {
@@ -511,7 +574,8 @@ function navigateSearchResult(target: SearchResultTarget): void {
       conversation: target.conversation_id ?? undefined, message: target.conversation_message_id ?? undefined
     } });
   } else if (target.terminal_process_id) {
-    void selectTerminal(projectId, target.terminal_process_id);
+    if (!mobile.value) void openDesktopTerminal(projectId, target.terminal_process_id);
+    else void selectTerminal(projectId, target.terminal_process_id);
   } else if (target.tab === 'worktrees' || target.tab === 'todos' || target.tab === 'scratchpads' || target.tab === 'media') {
     void router.push({ name: target.tab, params: { projectId, ...((target.tab === 'todos' || target.tab === 'scratchpads') && target.record_id ? { recordId: target.record_id } : {}) } });
   } else {
@@ -534,10 +598,13 @@ function navigateCommandResult(target: CommandNavigateTarget): void {
     return;
   }
   if (target.projectId && target.processId) {
+    if (!mobile.value) {
+      void openDesktopProcess(target.projectId, target.processId);
+      return;
+    }
     void router.push({ name: 'process', params: { projectId: target.projectId, processId: target.processId } });
     return;
   }
   navigateSearchResult({ project_id: target.projectId ?? null, tab: target.tab ?? null, terminal_process_id: target.terminalProcessId ?? null, ...(target.recordId ? { record_id: target.recordId } : {}) });
 }
-
 </script>

@@ -122,7 +122,6 @@ import { ArrowUpRight, Check, ChevronDown, Loader2, X } from 'lucide-vue-next';
 import { useOnboarding, type OnboardingHarness, type OnboardingStatus } from '../Composables/useOnboarding';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { useWorkbenchNavigation } from '../Composables/useWorkbenchNavigation';
-import { navigationLayoutHint } from '../appearance/AppearanceSettings';
 import { pointAtLaunch } from '../lib/launchPointer';
 import { phoneLayout } from '../lib/phoneLayout';
 import { cn } from '../lib/utils';
@@ -134,10 +133,9 @@ import { Button } from './ui/button';
 // already true, so steps tick by themselves. Where it shows decides how it
 // points at the + that starts an agent:
 //   docked: above the sidebar's footer, with + next to the project name;
-//   floating: over the workspace in tabs mode, with + after the tabs;
 //   phone: at the top of a phone's list, with + at the bottom;
 //   page: on the Projects page, which has no + of its own.
-type GetStartedPlacement = 'docked' | 'floating' | 'phone' | 'page';
+type GetStartedPlacement = 'docked' | 'phone' | 'page';
 const props = defineProps<{ placement: GetStartedPlacement }>();
 
 const CARD = 'shrink-0 overflow-hidden rounded-xl border border-white/[0.08] bg-[hsl(0_0%_7%)]';
@@ -148,13 +146,11 @@ const { pickProject } = useWorkbenchNavigation();
 const { status, finished, collapsed, recheck, dismiss } = useOnboarding();
 const LAUNCH_HINT: Record<GetStartedPlacement, string> = {
   docked: 'next to the project name',
-  floating: 'at the top',
   phone: 'at the bottom of the screen',
   page: ''
 };
 const REOPEN_HINT: Record<GetStartedPlacement, string> = {
-  docked: 'Reopen it from the settings menu.',
-  floating: 'Reopen it from the ⋯ menu.',
+  docked: 'Reopen it from the dock.',
   phone: 'Reopen it from Library.',
   page: ''
 };
@@ -162,7 +158,7 @@ const REOPEN_HINT: Record<GetStartedPlacement, string> = {
 function reopenHint(): string {
   if (props.placement !== 'page') return REOPEN_HINT[props.placement];
   if (phoneLayout.value) return REOPEN_HINT.phone;
-  return navigationLayoutHint() === 'sidebar' ? 'Reopen it from the settings menu in a project.' : 'Reopen it from the ⋯ menu in a project.';
+  return 'Reopen it from the dock in a project.';
 }
 const hide = () => dismiss(reopenHint());
 

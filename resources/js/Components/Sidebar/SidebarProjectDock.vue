@@ -122,38 +122,72 @@
 
       <NotificationTray side="right" align="end" trigger-class="h-9 w-9 rounded-xl hover:bg-white/[0.06] hover:text-foreground" />
 
-      <DropdownMenu>
-        <DropdownMenuTrigger as-child>
+      <Tooltip v-if="onboarding.status.value?.dismissed">
+        <TooltipTrigger as-child>
           <button
             type="button"
-            class="relative flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-white/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring data-[state=open]:bg-white/[0.08] data-[state=open]:text-foreground"
+            class="flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-white/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            aria-label="Reopen Get started"
+            @click="void onboarding.restore()"
+          >
+            <ListChecks class="h-[18px] w-[18px]" aria-hidden="true" />
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="right" class="bg-popover text-popover-foreground">Get started</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger as-child>
+          <button
+            type="button"
+            class="flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-white/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            aria-label="Scheduled"
+            @click="emit('routines')"
+          >
+            <CalendarClock class="h-[18px] w-[18px]" aria-hidden="true" />
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="right" class="bg-popover text-popover-foreground">Scheduled</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger as-child>
+          <button
+            type="button"
+            class="flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-white/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            aria-label="Usage"
+            @click="emit('usage')"
+          >
+            <Gauge class="h-[18px] w-[18px]" aria-hidden="true" />
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="right" class="bg-popover text-popover-foreground">Usage</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger as-child>
+          <button
+            type="button"
+            class="relative flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-white/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             :aria-label="menuLabel"
-            :title="menuLabel"
+            @click="emit('settings')"
           >
             <Settings class="h-[18px] w-[18px]" aria-hidden="true" />
             <span v-if="updateAvailable" class="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
           </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent side="right" align="end" class="w-56">
-          <DropdownMenuItem class="text-[14px]" @select="emit('routines')"><CalendarClock class="mr-2 h-4 w-4 text-muted-foreground" />Scheduled</DropdownMenuItem>
-          <DropdownMenuItem class="text-[14px]" @select="emit('usage')"><Gauge class="mr-2 h-4 w-4 text-muted-foreground" />Usage</DropdownMenuItem>
-          <GetStartedMenuItem />
-          <DropdownMenuSeparator />
-          <DropdownMenuItem class="text-[14px]" @select="emit('settings')">
-            <Settings class="mr-2 h-4 w-4 text-muted-foreground" /><span class="flex-1">Settings</span>
-            <span v-if="updateAvailable" class="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+        </TooltipTrigger>
+        <TooltipContent side="right" class="bg-popover text-popover-foreground">{{ menuLabel }}</TooltipContent>
+      </Tooltip>
     </div>
   </nav>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { AlertTriangle, CalendarClock, Gauge, Layers, LayoutGrid, Plus, Search, Settings } from 'lucide-vue-next';
+import { AlertTriangle, CalendarClock, Gauge, Layers, LayoutGrid, ListChecks, Plus, Search, Settings } from 'lucide-vue-next';
 import { useBots } from '../../Composables/useBots';
 import { projectUnread } from '../../Composables/useNotifications';
+import { useOnboarding } from '../../Composables/useOnboarding';
 import { useWorkbench } from '../../Composables/useWorkbench';
 import { allAgents as allAgentsState, listedProjects, openAgentCount, projectShown } from '../../lib/allAgents';
 import { prefetchProject, Tier } from '../../lib/prefetch';
@@ -162,12 +196,10 @@ import { projectSnoozed, snoozedProjectsLast } from '../../lib/projectSnooze';
 import { useUpdates } from '../../lib/updates';
 import type { ProjectWorkbench } from '../../types';
 import HostBadge from '../HostBadge.vue';
-import GetStartedMenuItem from '../GetStartedMenuItem.vue';
 import NewProjectDialog from '../NewProjectDialog.vue';
 import NotificationTray from '../NotificationTray.vue';
 import ProjectStatusLogo from '../ProjectStatusLogo.vue';
 import UnreadDot from '../UnreadDot.vue';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 
 const props = defineProps<{
@@ -189,6 +221,7 @@ const emit = defineEmits<{
 
 const { refresh } = useWorkbench();
 const { uncounted: botHidden } = useBots();
+const onboarding = useOnboarding();
 const dockProjects = computed(() => snoozedProjectsLast(listedProjects(props.projects), (item) => item.project));
 const projectAgentStates = computed(() => new Map(projectOverviews(props.projects, botHidden.value.sessions).map((overview) => [overview.project.id, overview.agents.map((agent) => agent.state)])));
 const NO_AGENTS: AgentState[] = [];
@@ -200,7 +233,7 @@ const totalAgentCount = computed(() => listedProjects(props.projects).filter((pr
 
 const updates = useUpdates();
 const updateAvailable = computed(() => updates.value?.status === 'available');
-const menuLabel = computed(() => updateAvailable.value ? `Settings: Patterm ${updates.value?.latest?.version} is available` : 'Settings & more');
+const menuLabel = computed(() => updateAvailable.value ? `Settings (${updates.value?.latest?.version} available)` : 'Settings');
 
 async function selectCreatedProject(projectId: string): Promise<void> {
   await refresh();

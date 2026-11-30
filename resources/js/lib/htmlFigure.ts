@@ -4,7 +4,7 @@
 
 import { ref, type ComputedRef, type InjectionKey } from 'vue';
 import { APPEARANCE_SETTINGS_CHANGED_EVENT, DEFAULT_APPEARANCE_SETTINGS, lastKnownAppearanceSettings, loadAppearanceSettings } from '../appearance/AppearanceSettings';
-import { FIGURE_FRAME_PATH, FIGURE_FRAME_SCHEME } from '../../../app/Services/HtmlFigure';
+import { FIGURE_FRAME_PATH, FIGURE_FRAME_SCHEME, storedFigureData, type StoredFigureData } from '../../../app/Services/HtmlFigure';
 import type { FontSettings } from '../../../app/Services/FontFamilies';
 import type { TranscriptMessage } from '../../../app/Services/TranscriptProjection';
 import { transcriptImageData } from './transcriptImages';
@@ -20,8 +20,14 @@ export interface FigureAnswerChannel {
 }
 export const figureAnswerKey: InjectionKey<FigureAnswerChannel> = Symbol('figureAnswer');
 export const figureAnsweredKey: InjectionKey<ComputedRef<Map<string, string>>> = Symbol('figureAnswered');
-// Pages a transcript can place inline, by id.
-export const figuresKey: InjectionKey<ComputedRef<Map<string, TranscriptMessage>>> = Symbol('figures');
+// Pages a transcript can place inline, by id: either a direct html_render
+// tool message or a content-addressed figure stored by code-mode execute.
+export interface TranscriptFigureEntry {
+  key: string;
+  message?: TranscriptMessage | undefined;
+  sha256?: string | undefined;
+}
+export const figuresKey: InjectionKey<ComputedRef<Map<string, TranscriptFigureEntry>>> = Symbol('figures');
 
 // The browser server serves the frame itself; the desktop app answers its
 // own scheme, since a file:// page cannot give a child frame its own policy.
@@ -137,11 +143,11 @@ export async function figureFontCss(): Promise<string> {
 // A saved template version's page. Versions never change, so each is read
 // once; one this host does not have stays missing until asked for again.
 const templatePages = new Map<string, Promise<string>>();
-export function figureTemplatePage(name: string, version: number): Promise<string> {
-  const key = `${name}@${version}`;
+export function figureTemplatePage(name: string, version: number, host?: string | null): Promise<string> {
+  const key = `${host ?? ''}:${name}@${version}`;
   let page = templatePages.get(key);
   if (!page) {
-    page = (window.patterm.call('figure_template_page', { name, version }) as Promise<{ html?: unknown }>).then((result) => {
+    page = (window.patterm.call('figure_template_page', { name, version }, host ?? undefined) as Promise<{ html?: unknown }>).then((result) => {
       if (typeof result?.html !== 'string') throw new Error('This template is not saved here');
       return result.html;
     });
@@ -149,4 +155,31 @@ export function figureTemplatePage(name: string, version: number): Promise<strin
     templatePages.set(key, page);
   }
   return page;
+}
+
+const STORED_FIGURE_CACHE_LIMIT = 128;
+const storedFigures = new Map<string, Promise<StoredFigureData>>();
+
+// A content-addressed rendered figure stored by Patterm. Immutable by hash, so
+// recently shown figures stay cached up to a bounded LRU cap.
+export function figureStoredPage(sha256: string, host?: string | null): Promise<StoredFigureData> {
+  const key = `${host ?? ''}:${sha256}`;
+  const cached = storedFigures.get(key);
+  if (cached) {
+    storedFigures.delete(key);
+    storedFigures.set(key, cached);
+    return cached;
+  }
+  const loading = (window.patterm.call('figure_get', { sha256 }, host ?? undefined) as Promise<unknown>).then((result) => {
+    const figure = storedFigureData(result);
+    if (!figure) throw new Error('This page is not saved on this host');
+    return figure;
+  });
+  storedFigures.set(key, loading);
+  loading.catch(() => { if (storedFigures.get(key) === loading) storedFigures.delete(key); });
+  for (const oldest of storedFigures.keys()) {
+    if (storedFigures.size <= STORED_FIGURE_CACHE_LIMIT) break;
+    storedFigures.delete(oldest);
+  }
+  return loading;
 }

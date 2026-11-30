@@ -16,22 +16,22 @@ const UsagePage = () => import('./Pages/UsagePage.vue');
 const RoutinesPage = () => import('./Pages/RoutinesPage.vue');
 const RoutineLogPage = () => import('./Pages/RoutineLogPage.vue');
 const BotPage = () => import('./Pages/BotPage.vue');
-const StandaloneBotPage = () => import('./Pages/StandaloneBotPage.vue');
 import { rememberProjectLocation } from './lib/projectLocations';
 
 export function createWorkbenchRouter(history: RouterHistory) {
   const router = createRouter({
     history,
     routes: [
-      { path: '/', redirect: '/projects' },
-      { path: '/index.html', redirect: '/projects' },
+      { path: '/', name: 'home', component: ProjectsPage },
+      { path: '/index.html', redirect: { name: 'home' } },
       { path: '/settings', name: 'settings', component: SettingsPage },
       { path: '/usage', name: 'usage', component: UsagePage },
       { path: '/routines', name: 'routines', component: RoutinesPage },
       { path: '/routines/log', name: 'routineLog', component: RoutineLogPage },
       { path: '/projects', name: 'projects', component: ProjectsPage },
-      // With no projects to open beside, a bot opens on its own.
-      { path: '/bots/:botId', name: 'standaloneBot', component: StandaloneBotPage },
+      // A link to a bot that names no project, such as its notification. The
+      // workbench moves it beside the bot's home project once that's known.
+      { path: '/bots/:botId', name: 'botLink', component: ProjectsPage },
       { path: '/projects/:projectId', name: 'project', component: ProjectPage },
       { path: '/projects/:projectId/launches/:launchId', name: 'launch', component: HarnessLaunchPage },
       // A blank conversation: pick the agent CLI and write its first message.

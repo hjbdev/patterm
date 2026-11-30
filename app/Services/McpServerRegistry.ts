@@ -2,10 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { DatabaseService } from './DatabaseService';
 
-// Global MCP servers that Patterm passes to every harness at launch. Names
-// stay the user's own so tool names and permission rules keep matching.
+// Global MCP servers that Patterm manages across every harness. Harnesses
+// without native code mode (claude, codex, agy) receive code-mode servers
+// through Patterm's hub and only direct servers natively; OpenCode has native
+// code mode and receives all enabled servers directly.
 export const MCP_HARNESSES = ['claude', 'codex', 'opencode', 'agy'] as const;
 export type McpHarness = typeof MCP_HARNESSES[number];
+export const CODEMODE_HARNESSES = new Set<string>(['claude', 'codex', 'agy']);
+export const MCP_DELIVERY_MODES = ['codemode', 'direct'] as const;
+export type McpDeliveryMode = typeof MCP_DELIVERY_MODES[number];
+export const MCP_TOOL_POLICIES = ['allow', 'ask', 'deny'] as const;
+export type McpToolPolicy = typeof MCP_TOOL_POLICIES[number];
 
 const name = z.string().trim().regex(/^[A-Za-z0-9_-]{1,64}$/, 'Use 1–64 letters, digits, hyphens, or underscores')
   .refine((value) => value.toLowerCase() !== 'patterm', 'The name patterm is reserved for Patterm\'s own server');
@@ -24,7 +31,8 @@ const common = {
   id: z.string().min(1).max(200).optional(),
   name,
   harnesses: z.array(z.enum(MCP_HARNESSES)).max(MCP_HARNESSES.length).default([...MCP_HARNESSES]),
-  enabled: z.boolean().default(true)
+  enabled: z.boolean().default(true),
+  delivery: z.enum(MCP_DELIVERY_MODES).default('codemode')
 };
 
 export const mcpServerInput = z.discriminatedUnion('transport', [
@@ -53,6 +61,7 @@ interface McpServerBase {
   name: string;
   harnesses: McpHarness[];
   enabled: boolean;
+  delivery: McpDeliveryMode;
   created_at: string;
   updated_at: string;
 }
@@ -76,6 +85,13 @@ export interface McpHttpServer extends McpServerBase {
 
 export type McpServer = McpStdioServer | McpHttpServer;
 
+export interface McpToolPermissionRule {
+  server_key: string;
+  tool_name: string;
+  policy: McpToolPolicy;
+  updated_at: string;
+}
+
 // What a launch needs: local servers run as configured; remote servers take
 // their headers from Patterm (a helper or a bridge) when they have any.
 export type McpLaunchServer =
@@ -86,7 +102,12 @@ interface Row {
   id: string; name: string; transport: 'stdio' | 'http'; command: string | null; args: string; env: string;
   url: string | null; headers: string; auth: 'none' | 'oauth'; oauth_client_id: string | null;
   oauth_client_secret: string | null; oauth_scopes: string | null; harnesses: string; enabled: number;
+  delivery?: string | null;
   created_at: string; updated_at: string;
+}
+
+export function harnessUsesCodeMode(harness: string): boolean {
+  return CODEMODE_HARNESSES.has(harness);
 }
 
 export class McpServerRegistry {
@@ -120,12 +141,12 @@ export class McpServerRegistry {
     const values = [
       input.name, input.transport, stdio?.command ?? null, JSON.stringify(stdio?.args ?? []), JSON.stringify(stdio?.env ?? {}),
       http?.url ?? null, JSON.stringify(http?.headers ?? {}), http?.auth ?? 'none', http?.oauth_client_id ?? null,
-      http?.oauth_client_secret ?? null, http?.oauth_scopes ?? null, JSON.stringify(unique(input.harnesses)), input.enabled ? 1 : 0
+      http?.oauth_client_secret ?? null, http?.oauth_scopes ?? null, JSON.stringify([...MCP_HARNESSES]), input.enabled ? 1 : 0, input.delivery
     ];
     this.database.connection.transaction(() => {
       if (existing) {
         this.database.connection.prepare(`update mcp_servers set name = ?, transport = ?, command = ?, args = ?, env = ?, url = ?, headers = ?,
-          auth = ?, oauth_client_id = ?, oauth_client_secret = ?, oauth_scopes = ?, harnesses = ?, enabled = ?, updated_at = ? where id = ?`)
+          auth = ?, oauth_client_id = ?, oauth_client_secret = ?, oauth_scopes = ?, harnesses = ?, enabled = ?, delivery = ?, updated_at = ? where id = ?`)
           .run(...values, now, id);
         // A different endpoint or client needs a new sign-in.
         if (existing.transport !== input.transport || (existing.transport === 'http' && http
@@ -134,7 +155,7 @@ export class McpServerRegistry {
         }
       } else {
         this.database.connection.prepare(`insert into mcp_servers (name, transport, command, args, env, url, headers, auth, oauth_client_id,
-          oauth_client_secret, oauth_scopes, harnesses, enabled, id, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          oauth_client_secret, oauth_scopes, harnesses, enabled, delivery, id, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
           .run(...values, id, now, now);
       }
     })();
@@ -142,24 +163,66 @@ export class McpServerRegistry {
   }
 
   delete(id: string): { deleted: boolean } {
-    const result = this.database.connection.prepare('delete from mcp_servers where id = ?').run(id);
-    return { deleted: Number(result.changes) > 0 };
+    let changes = 0;
+    this.database.connection.transaction(() => {
+      this.database.connection.prepare('delete from mcp_tool_permissions where server_key = ?').run(id);
+      const result = this.database.connection.prepare('delete from mcp_servers where id = ?').run(id);
+      changes = Number(result.changes);
+    })();
+    return { deleted: changes > 0 };
   }
 
-  // Enabled servers for one harness, in the shape launch plans use.
+  // Enabled servers passed directly to a harness at launch. Harnesses that use
+  // Patterm code mode receive only servers marked `direct` natively.
   forHarness(harness: string): McpLaunchServer[] {
+    const codeMode = harnessUsesCodeMode(harness);
     return this.list()
-      .filter((server) => server.enabled && (server.harnesses as string[]).includes(harness))
-      .map((server) => server.transport === 'stdio'
-        ? { id: server.id, name: server.name, transport: 'stdio', command: server.command, args: server.args, env: server.env }
-        : { id: server.id, name: server.name, transport: 'http', url: server.url, managedHeaders: server.auth === 'oauth' || Object.keys(server.headers).length > 0 });
+      .filter((server) => server.enabled && (!codeMode || server.delivery === 'direct'))
+      .map(toLaunchServer);
+  }
+
+  // Enabled servers exposed inside Patterm's code-mode hub.
+  forHarnessCodeMode(_harness?: string | null): McpServer[] {
+    return this.list().filter((server) => server.enabled && server.delivery === 'codemode');
+  }
+
+  listToolPermissions(serverKey?: string): McpToolPermissionRule[] {
+    const rows = serverKey
+      ? this.database.connection.prepare('select server_key, tool_name, policy, updated_at from mcp_tool_permissions where server_key = ? order by tool_name collate nocase').all(serverKey)
+      : this.database.connection.prepare('select server_key, tool_name, policy, updated_at from mcp_tool_permissions order by server_key, tool_name collate nocase').all();
+    return rows as unknown as McpToolPermissionRule[];
+  }
+
+  getToolPermission(serverKey: string, toolName: string): McpToolPolicy | null {
+    const row = this.database.connection.prepare('select policy from mcp_tool_permissions where server_key = ? and tool_name = ?')
+      .get(serverKey, toolName) as { policy: McpToolPolicy } | undefined;
+    return row?.policy ?? null;
+  }
+
+  setToolPermission(serverKey: string, toolName: string, policy: McpToolPolicy | null): void {
+    if (policy === null) {
+      this.database.connection.prepare('delete from mcp_tool_permissions where server_key = ? and tool_name = ?').run(serverKey, toolName);
+      return;
+    }
+    const now = this.now().toISOString();
+    this.database.connection.prepare(`insert into mcp_tool_permissions (server_key, tool_name, policy, updated_at)
+      values (?, ?, ?, ?)
+      on conflict(server_key, tool_name) do update set policy = excluded.policy, updated_at = excluded.updated_at`)
+      .run(serverKey, toolName, policy, now);
   }
 }
 
+function toLaunchServer(server: McpServer): McpLaunchServer {
+  return server.transport === 'stdio'
+    ? { id: server.id, name: server.name, transport: 'stdio', command: server.command, args: server.args, env: server.env }
+    : { id: server.id, name: server.name, transport: 'http', url: server.url, managedHeaders: server.auth === 'oauth' || Object.keys(server.headers).length > 0 };
+}
+
 function toServer(row: Row): McpServer {
+  const delivery: McpDeliveryMode = row.delivery === 'direct' ? 'direct' : 'codemode';
   const base = {
-    id: row.id, name: row.name, harnesses: parseJson(row.harnesses, [] as McpHarness[]).filter((value) => (MCP_HARNESSES as readonly string[]).includes(value)),
-    enabled: row.enabled === 1, created_at: row.created_at, updated_at: row.updated_at
+    id: row.id, name: row.name, harnesses: [...MCP_HARNESSES],
+    enabled: row.enabled === 1, delivery, created_at: row.created_at, updated_at: row.updated_at
   };
   if (row.transport === 'stdio') {
     return { ...base, transport: 'stdio', command: row.command ?? '', args: parseJson(row.args, [] as string[]), env: parseJson(row.env, {} as Record<string, string>) };
@@ -172,8 +235,4 @@ function toServer(row: Row): McpServer {
 
 function parseJson<T>(value: string, fallback: T): T {
   try { return JSON.parse(value) as T; } catch { return fallback; }
-}
-
-function unique<T>(values: T[]): T[] {
-  return [...new Set(values)];
 }

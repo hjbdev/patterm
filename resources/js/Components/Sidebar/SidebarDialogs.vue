@@ -18,7 +18,7 @@
     <DialogContent class="sm:max-w-sm">
       <DialogHeader>
         <DialogTitle>{{ sidebarDialogs.folderId ? 'Rename folder' : 'New folder' }}</DialogTitle>
-        <DialogDescription>Folders keep agents together in the sidebar and the top bar.</DialogDescription>
+        <DialogDescription>Folders keep agents together in the sidebar.</DialogDescription>
       </DialogHeader>
       <form class="flex flex-col gap-3" @submit.prevent="submitFolder">
         <Input v-model="sidebarDialogs.folderName" aria-label="Folder name" placeholder="Folder name" maxlength="60" />

@@ -2,7 +2,31 @@ import { computed, onScopeDispose, readonly, ref, shallowRef, watch } from 'vue'
 import { topicChanged, topicRead, useTopicRefresh } from './serverQuery';
 
 export type McpHarness = 'claude' | 'codex' | 'opencode' | 'agy';
-export const MCP_HARNESSES: readonly McpHarness[] = ['claude', 'codex', 'opencode', 'agy'];
+export type McpDeliveryMode = 'codemode' | 'direct';
+export type McpToolPolicy = 'allow' | 'ask' | 'deny';
+
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+export interface McpToolPermissionEntry {
+  name: string;
+  description: string;
+  annotations?: McpToolAnnotations;
+  default_policy: 'allow' | 'ask';
+  override: McpToolPolicy | null;
+  effective_policy: McpToolPolicy;
+}
+
+export interface McpToolPermissionsView {
+  server_key: string;
+  server_name: string;
+  tools: McpToolPermissionEntry[];
+  error: string | null;
+}
 
 export interface McpSignInPending { authorization_url: string; redirect_uri: string; loopback: boolean }
 export interface McpSignInState { signed_in: boolean; expires_at: string | null; pending: McpSignInPending | null }
@@ -10,8 +34,10 @@ export interface McpSignInState { signed_in: boolean; expires_at: string | null;
 interface McpServerCommon {
   id: string;
   name: string;
-  harnesses: McpHarness[];
+  harnesses?: McpHarness[];
   enabled: boolean;
+  delivery: McpDeliveryMode;
+  override_count: number;
   created_at: string;
   updated_at: string;
   sign_in: McpSignInState | null;
@@ -55,8 +81,8 @@ export interface McpServerDraft {
   command: string;
   args: string;
   env: KeyValueRow[];
-  harnesses: McpHarness[];
   enabled: boolean;
+  delivery: McpDeliveryMode;
 }
 
 export function errorMessage(caught: unknown): string {
@@ -70,6 +96,7 @@ function call<T>(tool: string, args: Record<string, unknown> = {}, host?: string
 // One list is shared by every view of this host. Other clients catch up
 // through the change that saving and sign-in announce.
 const servers = shallowRef<McpServerView[]>([]);
+const pattermOverrideCount = ref(0);
 const redirect = ref<McpRedirectMode>('loopback');
 const loaded = ref(false);
 const listError = ref('');
@@ -82,11 +109,12 @@ export function loadMcpServers(): Promise<void> {
   const read = ++listReads;
   // A pending sign-in expires on the server without an announcement, so a
   // list that shows one is read again each time.
-  return topicRead('mcp-servers', ['mcp_servers_list'], () => call<{ servers: McpServerView[]; redirect: McpRedirectMode }>('mcp_servers_list'),
+  return topicRead('mcp-servers', ['mcp_servers_list'], () => call<{ servers: McpServerView[]; patterm_override_count?: number; redirect: McpRedirectMode }>('mcp_servers_list'),
     (list) => list.servers.some((server) => server.sign_in?.pending))
     .then((value) => {
       if (read !== listReads) return;
       servers.value = value.servers;
+      pattermOverrideCount.value = value.patterm_override_count ?? 0;
       redirect.value = value.redirect;
       listError.value = '';
     })
@@ -106,6 +134,7 @@ export function useMcpServers(host?: string | null) {
     void loadMcpServers();
     return {
       servers: computed(() => servers.value),
+      pattermOverrideCount: readonly(pattermOverrideCount),
       redirect: readonly(redirect),
       loaded: readonly(loaded),
       error: readonly(listError),
@@ -118,10 +147,16 @@ export function useMcpServers(host?: string | null) {
       startSignIn: (id: string, via: 'auto' | 'loopback' = 'auto') => startMcpSignIn(id, via),
       completeSignIn: (url: string) => completeMcpSignIn(url),
       cancelSignIn: (id: string) => cancelMcpSignIn(id),
-      signOut: (id: string) => signOutMcpServer(id)
+      signOut: (id: string) => signOutMcpServer(id),
+      listToolPermissions: (serverKey: string, refresh = false) => call<McpToolPermissionsView>('mcp_tool_permissions_list', { server_key: serverKey, refresh }),
+      setToolPermission: async (serverKey: string, toolName: string, policy: McpToolPolicy | null): Promise<void> => {
+        await call('mcp_tool_permissions_set', { server_key: serverKey, tool_name: toolName, policy });
+        await reloadMcpServers();
+      }
     };
   }
   const remoteServers = shallowRef<McpServerView[]>([]);
+  const remotePattermOverrideCount = ref(0);
   const remoteRedirect = ref<McpRedirectMode>('loopback');
   const remoteLoaded = ref(false);
   const remoteError = ref('');
@@ -141,10 +176,11 @@ export function useMcpServers(host?: string | null) {
     if (disposed) return Promise.resolve();
     const read = ++remoteReads;
     pendingReads++;
-    return call<{ servers: McpServerView[]; redirect: McpRedirectMode }>('mcp_servers_list', {}, host)
+    return call<{ servers: McpServerView[]; patterm_override_count?: number; redirect: McpRedirectMode }>('mcp_servers_list', {}, host)
       .then((value) => {
         if (disposed || read !== remoteReads) return;
         remoteServers.value = value.servers;
+        remotePattermOverrideCount.value = value.patterm_override_count ?? 0;
         remoteRedirect.value = value.redirect;
         remoteError.value = '';
       })
@@ -171,6 +207,7 @@ export function useMcpServers(host?: string | null) {
 
   return {
     servers: computed(() => remoteServers.value),
+    pattermOverrideCount: readonly(remotePattermOverrideCount),
     redirect: readonly(remoteRedirect),
     loaded: readonly(remoteLoaded),
     error: readonly(remoteError),
@@ -221,6 +258,11 @@ export function useMcpServers(host?: string | null) {
     },
     signOut: async (id: string): Promise<void> => {
       await call('mcp_servers_signout', { id }, host);
+      await loadRemote();
+    },
+    listToolPermissions: (serverKey: string, refresh = false) => call<McpToolPermissionsView>('mcp_tool_permissions_list', { server_key: serverKey, refresh }, host),
+    setToolPermission: async (serverKey: string, toolName: string, policy: McpToolPolicy | null): Promise<void> => {
+      await call('mcp_tool_permissions_set', { server_key: serverKey, tool_name: toolName, policy }, host);
       await loadRemote();
     }
   };
@@ -303,8 +345,8 @@ export function newMcpServerDraft(): McpServerDraft {
     command: '',
     args: '',
     env: [],
-    harnesses: [...MCP_HARNESSES],
-    enabled: true
+    enabled: true,
+    delivery: 'codemode'
   };
 }
 
@@ -322,7 +364,7 @@ function recordFromRows(rows: KeyValueRow[]): Record<string, string> {
 }
 
 export function draftFromServer(server: McpServerView): McpServerDraft {
-  const draft = { ...newMcpServerDraft(), id: server.id, name: server.name, transport: server.transport, harnesses: [...server.harnesses], enabled: server.enabled };
+  const draft = { ...newMcpServerDraft(), id: server.id, name: server.name, transport: server.transport, enabled: server.enabled, delivery: server.delivery ?? 'codemode' };
   if (server.transport === 'http') {
     return {
       ...draft,
@@ -344,8 +386,8 @@ export function payloadFromDraft(draft: McpServerDraft): Record<string, unknown>
   const common = {
     ...(draft.id ? { id: draft.id } : {}),
     name: draft.name.trim(),
-    harnesses: [...draft.harnesses],
-    enabled: draft.enabled
+    enabled: draft.enabled,
+    delivery: draft.delivery
   };
   if (draft.transport === 'http') {
     return {

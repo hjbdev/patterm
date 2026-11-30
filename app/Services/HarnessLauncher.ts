@@ -23,7 +23,7 @@ import type { IntegratedAgentService, IntegratedLaunchInput, IntegratedLaunchRes
 import { resolveSessionRuntimeState, serializeRuntimeState } from '../Agents/SessionRuntimeState';
 import { SettingsService } from './SettingsService';
 import type { OpenCodeMcpSource } from './OpenCodeServerService';
-import type { McpServerRegistry } from './McpServerRegistry';
+import { harnessUsesCodeMode, type McpServerRegistry } from './McpServerRegistry';
 import type { LaunchingMcpIdentities } from '../MCP/McpHelperAccess';
 import type { AssistantMemoryService } from './AssistantMemoryService';
 
@@ -200,6 +200,7 @@ export class HarnessLauncher {
           ? (this.deps.botContext?.(row.bot_id!) ?? '').trim()
           : contextService.build(row.project_id, {
             figures: this.deps.settings?.figuresEnabled() !== false,
+            codeMode: harnessUsesCodeMode(row.harness),
             memory: (limit) => this.deps.assistantMemory?.snapshot(limit, { role: 'agent', projectId: row.project_id }) ?? ''
           }).trim();
     const cwd = storedPath(row.cwd ?? process.cwd());
@@ -327,6 +328,7 @@ export class HarnessLauncher {
           ? (this.deps.botContext?.(input.bot_id!) ?? '').trim()
           : contextService.build(input.project_id, {
             figures: this.deps.settings?.figuresEnabled() !== false,
+            codeMode: harnessUsesCodeMode(harness),
             memory: (limit) => this.deps.assistantMemory?.snapshot(limit, { role: 'agent', projectId: input.project_id }) ?? ''
           }).trim();
     timing.mark('context.built', { context_chars: agentContext.length });

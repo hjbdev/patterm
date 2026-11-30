@@ -35,7 +35,7 @@ import { WorkbenchSeeder } from './fixtures/WorkbenchSeeder';
 import { removeTree } from './fixtures/TempTree';
 // The /resume picker searches whole conversations: one ranked row each,
 // prefix matching as the user types, scoped to the project and provider.
-function verifyConversationSearch(): void {
+async function verifyConversationSearch(): Promise<void> {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-history-search-'));
   const appDatabase = new DatabaseService(directory);
   const historyDatabase = new HistoryDatabaseService(directory);
@@ -83,7 +83,7 @@ function verifyConversationSearch(): void {
     const [directHit] = read.searchConversations(markerQuery).conversations;
     assert.equal(directHit?.providerConversationId, 'search_needle');
     assert.deepEqual(read.search(markerQuery).results.map((result) => result.messageId), [directHit.match.messageId]);
-    assert.deepEqual(new SearchService(appDatabase, historyDatabase, quietReplies).search({ ...markerQuery, kinds: ['conversation_message'] })
+    assert.deepEqual((await new SearchService(appDatabase, historyDatabase, quietReplies).search({ ...markerQuery, kinds: ['conversation_message'] }))
       .results.map((result) => result.owner_id), [directHit.match.messageId]);
 
     const needle = read.searchConversations({ query: 'sapphire-history-need', project_id: 'search_project' }).conversations;
@@ -296,7 +296,7 @@ async function main(): Promise<void> {
   verifySecretRedaction();
   verifyDefaultSourcesAlwaysOn();
   verifyScopedScanLinking();
-  verifyConversationSearch();
+  await verifyConversationSearch();
   verifyNativeThreadIdentity();
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-history-'));
   verifyChunkedJsonlReader(tempDir);
@@ -380,7 +380,7 @@ async function main(): Promise<void> {
     assert.equal(tail.has_more, everything.length > 2);
     assert.deepEqual(read.tail(claudeConversationId, 1, tail.messages[0]!.seq).messages.map((message) => message.id), everything.slice(-3, -2), 'tail pages back from a sequence number');
 
-    const searchResults = search.search({ query: 'sapphire-history-needle', limit: 10 });
+    const searchResults = await search.search({ query: 'sapphire-history-needle', limit: 10 });
     assert.ok(searchResults.results.some((row) => row.kind === 'conversation_message'), 'conversation messages are searchable');
     assert.ok(searchResults.results[0]?.target.conversation_id, 'search target includes conversation id');
 
@@ -443,7 +443,7 @@ async function main(): Promise<void> {
     );
     assert.equal(workerImport.ok, true, `history import worker can run a queued import against app db: ${workerImport.error ?? 'unknown error'}`);
     assert.ok(workerProgress.length > 0, 'history import worker reports queue progress');
-    assert.ok(search.search({ query: 'worker-import-history-needle', limit: 10 }).results.some((row) => row.kind === 'conversation_message'), 'history import worker writes searchable messages');
+    assert.ok((await search.search({ query: 'worker-import-history-needle', limit: 10 })).results.some((row) => row.kind === 'conversation_message'), 'history import worker writes searchable messages');
 
     await runChunkedImportIntegrity(tempDir, database, imports, search, project.id);
     await runHistoryFtsAppend(tempDir);
@@ -1009,15 +1009,15 @@ async function runChunkedImportIntegrity(appDataPath: string, database: Database
   const first = await imports.importWithParser({ provider: 'codex', path: sourceDir, trigger: 'manual', project_id: projectId }, firstParser);
   assert.equal(first.messagesImported, 1_200, 'chunked async import stores all staged messages');
   assert.equal(chunkedMessageCount(database), 1_200, 'chunked async import commits all messages');
-  assert.ok(search.search({ query: 'chunked-history-needle-1199', limit: 10 }).results.some((row) => row.kind === 'conversation_message'), 'chunked async import indexes staged messages');
+  assert.ok((await search.search({ query: 'chunked-history-needle-1199', limit: 10 })).results.some((row) => row.kind === 'conversation_message'), 'chunked async import indexes staged messages');
 
   fs.appendFileSync(sourceFile, '{}\n');
   const secondParser: HistoryFileParser = async ({ filePath }) => chunkedParsedFile(filePath, 650, '2026-07-01T02:00:00.000Z');
   const second = await imports.importWithParser({ provider: 'codex', path: sourceDir, trigger: 'manual', project_id: projectId }, secondParser);
   assert.equal(second.messagesImported, 650, 'changed chunked async import rewrites the conversation');
   assert.equal(chunkedMessageCount(database), 650, 'chunked async reimport removes stale messages');
-  assert.equal(search.search({ query: 'chunked-history-needle-1199', limit: 10 }).results.some((row) => row.kind === 'conversation_message'), false, 'chunked async reimport removes stale FTS rows');
-  assert.ok(search.search({ query: 'chunked-history-needle-649', limit: 10 }).results.some((row) => row.kind === 'conversation_message'), 'chunked async reimport indexes replacement messages');
+  assert.equal((await search.search({ query: 'chunked-history-needle-1199', limit: 10 })).results.some((row) => row.kind === 'conversation_message'), false, 'chunked async reimport removes stale FTS rows');
+  assert.ok((await search.search({ query: 'chunked-history-needle-649', limit: 10 })).results.some((row) => row.kind === 'conversation_message'), 'chunked async reimport indexes replacement messages');
 
   fs.appendFileSync(sourceFile, '{}\n');
   const repeatedParser: HistoryFileParser = async ({ filePath }) => {
@@ -1028,7 +1028,7 @@ async function runChunkedImportIntegrity(appDataPath: string, database: Database
   const repeated = await imports.importWithParser({ provider: 'codex', path: sourceDir, trigger: 'manual', project_id: projectId }, repeatedParser);
   assert.equal(repeated.errorCount, 0, 'a repeated provider message id does not fail the conversation');
   assert.equal(chunkedMessageCount(database), 700, 'a repeated provider message id keeps the first copy');
-  assert.equal(search.search({ query: 'repeated-id-needle', limit: 10 }).results.some((row) => row.kind === 'conversation_message'), false, 'the repeated copy is not stored');
+  assert.equal((await search.search({ query: 'repeated-id-needle', limit: 10 })).results.some((row) => row.kind === 'conversation_message'), false, 'the repeated copy is not stored');
   const file = database.connection.prepare(`select status, warning from conversation_import_files where provider = 'codex' and path = ?`).get(sourceFile) as { status: string; warning: string | null };
   assert.equal(file.status, 'imported_with_warnings', 'a repeated provider message id is recorded as a warning');
   assert.match(file.warning ?? '', /skipped 1 repeated codex message/);

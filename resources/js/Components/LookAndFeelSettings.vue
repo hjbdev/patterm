@@ -1,17 +1,9 @@
 <template>
-  <SettingsPanel title="Look & feel" description="Navigation, the interface font and diff review. Changes apply as soon as you make them.">
+  <SettingsPanel title="Look & feel" description="Workspace projects, the interface font and diff review. Changes apply as soon as you make them.">
     <p v-if="loadError" role="alert" class="text-xs text-destructive">{{ loadError }}</p>
-    <SettingsSection title="Navigation" description="Where a project’s agents and processes are listed." keywords="tabs sidebar tree" scope="appearance.navigation">
-      <!-- One description for both choices, so switching never changes the row's height; the preview shows the difference. -->
-      <SettingsRow label="Layout" description="Tabs along the top bar, or a tree beside the workspace." html-for="navigation-layout" save-key="appearance.navigation.layout">
-        <SettingsChoice id="navigation-layout" :model-value="draft.navigation" :options="NAVIGATION_OPTIONS" aria-label="Agent navigation" segmented @update:model-value="(value) => { draft.navigation = value; void save('appearance.navigation.layout'); }" />
-      </SettingsRow>
-      <NavigationPreview :layout="draft.navigation" />
-      <SettingsRow label="Personal project" description="List a project for agents outside any repository. Turned off, it still shows while something runs there." html-for="personal-project" save-key="appearance.navigation.personal" toggle>
+    <SettingsSection title="Projects" description="Which project lists show in the sidebar." keywords="sidebar personal" scope="appearance.navigation">
+      <SettingsRow label="Personal project" description="List a project for agents outside any repository. Turned off, it still shows while something runs there or you have no other projects." html-for="personal-project" save-key="appearance.navigation.personal" toggle>
         <Switch id="personal-project" :model-value="draft.personalProject" @update:model-value="(value) => { draft.personalProject = value; void save('appearance.navigation.personal'); }" />
-      </SettingsRow>
-      <SettingsRow label="Recent projects" description="Show the last few projects you visited beside the project switcher." html-for="recent-projects" save-key="appearance.navigation.recent" toggle>
-        <Switch id="recent-projects" :model-value="draft.recentProjects" @update:model-value="(value) => { draft.recentProjects = value; void save('appearance.navigation.recent'); }" />
       </SettingsRow>
     </SettingsSection>
 
@@ -38,11 +30,10 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount } from 'vue';
-import { DIFF_VIEWER_OPTIONS, NAVIGATION_OPTIONS, UI_FONT_OPTIONS } from '../appearance/AppearanceSettings';
+import { DIFF_VIEWER_OPTIONS, UI_FONT_OPTIONS } from '../appearance/AppearanceSettings';
 import { useAppearanceSettings } from '../Composables/useAppearanceSettings';
 import { Input } from './ui/input';
 import { Switch } from './ui/switch';
-import NavigationPreview from './settings/NavigationPreview.vue';
 import SettingsChoice from './settings/SettingsChoice.vue';
 import SettingsPanel from './settings/SettingsPanel.vue';
 import SettingsRow from './settings/SettingsRow.vue';

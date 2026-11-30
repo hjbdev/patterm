@@ -1,7 +1,10 @@
 import type { DatabaseService } from './DatabaseService';
 import type { HistoryDatabaseService } from './HistoryDatabaseService';
 import { RATE_LIMIT_READING_RETENTION_MS } from './AgentHistory/AgentHistoryTypes';
-import { apiCost, modelPrice } from './ModelPrices';
+import { apiCost, modelPrice, modelPricesVersion } from './ModelPrices';
+import { QuotaAttributionService, type QuotaWindowHistory } from './QuotaAttribution';
+import { usagePlanSettingsInput, type UsagePlanSettings } from './UsagePlanSettings';
+import { planValues, type UsagePlanValue } from './UsagePlanValue';
 
 export interface UsageTokens {
   inputTokens: number;
@@ -29,6 +32,8 @@ export interface UsageLimit {
   projectedPercent: number | null;
   // When the window runs out at that pace, if before it resets.
   exhaustsAt: string | null;
+  // The window's readings over time and the threads that used it.
+  history: QuotaWindowHistory | null;
 }
 
 export interface UsageReading {
@@ -56,10 +61,14 @@ export interface UsageSummary {
   models: Array<UsageTokens & { provider: string; model: string | null }>;
   projects: Array<UsageTokens & { projectId: string | null; name: string | null }>;
   limits: UsageLimit[];
+  // What each subscription's quota is worth at API prices.
+  plans: UsagePlanValue[];
   skills: UsageSkill[];
 }
 
 const STALE_LIMIT_MS = 7 * 24 * 60 * 60_000;
+// Claude's extra-usage allowance, which is not a plan limit.
+const HIDDEN_LIMITS = new Set(['claude\u0000seven_day_overage_included']);
 
 // One row per local day, model, and project; every view sums these.
 interface UsageGroup {
@@ -121,8 +130,18 @@ export class UsageService {
   private cache: UsageCache | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
+  private readonly attribution: QuotaAttributionService;
+  // Each window's history changes only with new readings or usage rows.
+  private readonly windowHistories = new Map<string, { signature: string; computedAt: number; value: QuotaWindowHistory | null }>();
 
-  constructor(private readonly database: DatabaseService, private readonly history: HistoryDatabaseService | null) {}
+  constructor(
+    private readonly database: DatabaseService,
+    private readonly history: HistoryDatabaseService | null,
+    botNames?: () => Map<string, string>,
+    private readonly planSettings: () => UsagePlanSettings = () => usagePlanSettingsInput.parse({})
+  ) {
+    this.attribution = new QuotaAttributionService(database, botNames);
+  }
 
   // Every snapshot repeats the session's latest windows, including an idle
   // session's old ones. Each window carries when the provider reported it,
@@ -134,7 +153,11 @@ export class UsageService {
       on conflict(harness, label) do update set used_percent = excluded.used_percent, resets_at = excluded.resets_at, observed_at = excluded.observed_at
       where excluded.observed_at > harness_rate_limits.observed_at
     `);
-    const reading = this.database.connection.prepare(`insert or ignore into harness_rate_limit_readings (harness, label, used_percent, observed_at) values (?, ?, ?, ?)`);
+    // Only a change from the reading before it is stored.
+    const reading = this.database.connection.prepare(`
+      insert or ignore into harness_rate_limit_readings (harness, label, used_percent, observed_at)
+      select ?1, ?2, ?3, ?4 where (select used_percent from harness_rate_limit_readings where harness = ?1 and label = ?2 and observed_at <= ?4 order by observed_at desc limit 1) is not ?3
+    `);
     for (const limit of limits) {
       if (!limit || typeof limit !== 'object') continue;
       const { label, usedPercent, resetsAt, observedAt } = limit as Record<string, unknown>;
@@ -147,33 +170,39 @@ export class UsageService {
       if (this.written.get(key) === observed) continue;
       upsert.run(harness, label, usedPercent, resets, observed);
       this.written.set(key, observed);
-      // Sessions report independently and out of order, so every observation
-      // is kept: a late one can still be the evidence for an earlier plateau.
+      // Sessions report independently and out of order, so a late observation
+      // is still kept when it differs from the one before it.
       reading.run(harness, label, usedPercent, observed);
       this.database.connection.prepare(`delete from harness_rate_limit_readings where observed_at < ?`).run(new Date(Date.now() - RATE_LIMIT_READING_RETENTION_MS).toISOString());
     }
   }
 
-  // Reads every figure fresh. Can take seconds on a large history.
-  summary(days: number, now = new Date()): UsageSummary {
+  // Reads every figure fresh. Can take seconds on a large history. With
+  // detail, quota windows carry their full history for the dashboard's charts.
+  summary(days: number, now = new Date(), detail = false): UsageSummary {
     const range = usageRange(days, now);
     const db = this.historyConnection();
-    return this.build(range, db, db ? this.historyGroups(db, range.since) : [], now);
+    return this.build(range, db, db ? this.historyGroups(db, range.since) : [], now, detail);
   }
 
   // The dashboard's read. Transcript usage comes from one cached set of daily
   // groups covering the longest range, which every shorter range filters by
   // day. A stale set is returned at once and replaced in the background;
   // quota windows, skills and summary usage are cheap and always read fresh.
-  cachedSummary(days: number, now = new Date()): UsageSummary {
+  cachedSummary(days: number, now = new Date(), detail = false): UsageSummary {
     const range = usageRange(days, now);
     const db = this.historyConnection();
-    if (!db || days > CACHED_DAYS) return this.summary(days, now);
+    if (!db || days > CACHED_DAYS) return this.summary(days, now, detail);
     const longest = usageRange(CACHED_DAYS, now).since;
     if (!this.cache) this.cache = this.collect(db, longest, now);
     else if (this.isStale(db, longest, now)) this.scheduleRefresh();
     const first = range.dayKeys[0]!;
-    return this.build(range, db, this.cache.groups.filter((group) => group.day >= first), now);
+    return this.build(range, db, this.cache.groups.filter((group) => group.day >= first), now, detail);
+  }
+
+  // Every quota window with its history and threads, for background checks.
+  currentLimits(now = new Date()): UsageLimit[] {
+    return this.limits(this.historyConnection(), now, false);
   }
 
   // Fills the cache ahead of the first visit to the dashboard.
@@ -225,7 +254,7 @@ export class UsageService {
     this.refreshTimer.unref?.();
   }
 
-  private build(range: UsageRange, db: HistoryConnection | null, rows: UsageGroup[], now: Date): UsageSummary {
+  private build(range: UsageRange, db: HistoryConnection | null, rows: UsageGroup[], now: Date, detail: boolean): UsageSummary {
     const { since, days, dayKeys } = range;
     const summaryRows = this.database.connection.prepare(`
       select date(occurred_at, 'localtime') as day, provider, model, project_id as projectId,
@@ -249,7 +278,8 @@ export class UsageService {
       .sort((a, b) => processed(b) - processed(a));
     const names = this.projectNames(projectRows.map((row) => row.projectId).filter((id): id is string => Boolean(id)));
     const projects = projectRows.map((row) => ({ ...row, name: row.projectId ? names.get(row.projectId) ?? null : null }));
-    return { since, days, dayKeys, historyAvailable: Boolean(db), totals, autoSummaries, daily, models, projects, limits: this.limits(db, now), skills: db ? this.skills(db, since) : [] };
+    const limits = this.limits(db, now, detail);
+    return { since, days, dayKeys, historyAvailable: Boolean(db), totals, autoSummaries, daily, models, projects, limits, plans: planValues(limits, this.planSettings()), skills: db ? this.skills(db, since) : [] };
   }
 
   private historyGroups(db: HistoryConnection, since: string): UsageGroup[] {
@@ -293,13 +323,14 @@ export class UsageService {
     `).all(since) as unknown as UsageGroup[];
   }
 
-  private limits(history: HistoryConnection | null, now: Date): UsageLimit[] {
+  private limits(history: HistoryConnection | null, now: Date, detail: boolean): UsageLimit[] {
     type Observation = Pick<UsageLimit, 'harness' | 'label' | 'usedPercent' | 'resetsAt' | 'observedAt'>;
     const live = this.database.connection.prepare(`select harness, label, used_percent as usedPercent, resets_at as resetsAt, observed_at as observedAt from harness_rate_limits`).all() as unknown as Observation[];
     const recorded = history
       ? history.prepare(`select provider as harness, label, used_percent as usedPercent, resets_at as resetsAt, observed_at as observedAt from provider_rate_limits`).all() as unknown as Observation[]
       : [];
     const readings = this.readings(history, now);
+    const marker = history ? this.marker(history) : 0;
     const newest = new Map<string, Observation>();
     for (const limit of [...live, ...recorded]) {
       const key = `${limit.harness}\u0000${limit.label}`;
@@ -309,12 +340,25 @@ export class UsageService {
     return [...newest.values()]
       .map((limit) => {
         const expired = Boolean(limit.resetsAt && Date.parse(limit.resetsAt) <= now.getTime());
-        const pace = expired ? null : usagePace(limit, readings.get(`${limit.harness}\u0000${limit.label}`) ?? [], now);
-        return { ...limit, expired, projectedPercent: pace?.projectedPercent ?? null, exhaustsAt: pace?.exhaustsAt ?? null };
+        const windowReadings = readings.get(`${limit.harness}\u0000${limit.label}`) ?? [];
+        const pace = expired ? null : usagePace(limit, windowReadings, now);
+        const windowHistory = this.windowHistory(history, { ...limit, expired }, windowReadings, marker, now, detail);
+        return { ...limit, expired, projectedPercent: pace?.projectedPercent ?? null, exhaustsAt: pace?.exhaustsAt ?? null, history: windowHistory };
       })
       // A quota not seen for a week, such as one for a retired model, is dropped once it has reset.
       .filter((limit) => !limit.expired || now.getTime() - Date.parse(limit.observedAt) < STALE_LIMIT_MS)
+      .filter((limit) => !HIDDEN_LIMITS.has(`${limit.harness}\u0000${limit.label}`))
       .sort((a, b) => a.harness.localeCompare(b.harness) || windowOrder(a.label) - windowOrder(b.label) || a.label.localeCompare(b.label));
+  }
+
+  private windowHistory(history: HistoryConnection | null, limit: Omit<UsageLimit, 'projectedPercent' | 'exhaustsAt' | 'history'>, readings: UsageReading[], marker: number, now: Date, detail: boolean): QuotaWindowHistory | null {
+    const key = `${limit.harness}\u0000${limit.label}\u0000${detail}`;
+    const signature = [marker, modelPricesVersion(), limit.resetsAt, limit.expired, limit.observedAt, readings.length, readings.reduce((latest, reading) => reading.observedAt > latest ? reading.observedAt : latest, '')].join('\u0000');
+    const cached = this.windowHistories.get(key);
+    if (cached?.signature === signature && now.getTime() - cached.computedAt < MAX_CACHE_AGE_MS) return cached.value;
+    const value = this.attribution.history(history, limit, [...readings, limit], windowMinutes(limit.label), now, detail);
+    this.windowHistories.set(key, { signature, computedAt: now.getTime(), value });
+    return value;
   }
 
   // Recent changes in each window's usage, from live sessions and transcripts.

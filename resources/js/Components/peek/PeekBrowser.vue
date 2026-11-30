@@ -18,11 +18,12 @@
         </DropdownMenuContent>
       </DropdownMenu>
       <Button v-if="pageUrl" as="a" variant="ghost" size="icon" :class="ACTION" :href="pageUrl" target="_blank" rel="noopener noreferrer" aria-label="Open in your browser" title="Open in your browser"><ExternalLink class="h-3.5 w-3.5" /></Button>
-      <Button variant="ghost" size="icon" :class="ACTION" aria-label="Close peek" @click="emit('close')"><X class="h-4 w-4" /></Button>
+      <Button v-if="!embedded" variant="ghost" size="icon" :class="ACTION" aria-label="Close peek" @click="emit('close')"><X class="h-4 w-4" /></Button>
     </header>
     <div v-if="state?.help" role="status" class="mx-3 mb-2 flex items-center gap-3 rounded-md bg-white/[0.06] py-1.5 pl-3 pr-1.5 text-[12.5px]">
       <span class="min-w-0 flex-1"><span class="text-muted-foreground">Needs you: </span>{{ state.help.reason }}</span>
-      <Button size="sm" class="h-7 shrink-0 px-3 text-xs" :disabled="finishing" @click="finish">Done</Button>
+      <Button variant="ghost" size="sm" class="h-7 shrink-0 px-3 text-xs text-muted-foreground hover:text-foreground" :disabled="finishing" @click="finish('browser_help_decline')">Decline</Button>
+      <Button size="sm" class="h-7 shrink-0 px-3 text-xs" :disabled="finishing" @click="finish('browser_help_done')">Done</Button>
     </div>
     <div class="relative flex min-h-0 flex-1 items-start justify-center overflow-hidden">
       <canvas
@@ -42,11 +43,14 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ChevronDown, ExternalLink, X } from 'lucide-vue-next';
 import { Button } from '../ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../ui/dropdown-menu';
-import { browserControl, keyEvents, modifierBits, nextFrame, useBrowserState } from '../../lib/browser';
+import { browserControl, frameBytes, keyEvents, modifierBits, nextFrame, useBrowserState } from '../../lib/browser';
 
-// `url` opens in the browser when the peek opens, such as a server's page.
-const props = defineProps<{ processId: string; url?: string | undefined }>();
-const emit = defineEmits<{ close: [] }>();
+// `url` opens in the browser when the peek opens, such as a server's page,
+// and `opened` says it has, so a pinned tile shown again later can leave the
+// browser where it is. `embedded` leaves closing to what holds it, such as a
+// pinned tile.
+const props = defineProps<{ processId: string; url?: string | undefined; embedded?: boolean | undefined }>();
+const emit = defineEmits<{ close: []; opened: [] }>();
 const ACTION = 'h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground';
 
 const state = useBrowserState(() => props.processId);
@@ -103,9 +107,9 @@ function go(): void {
 function selectTab(targetId: string): void {
   void send('browser_select_tab', { target_id: targetId });
 }
-async function finish(): Promise<void> {
+async function finish(tool: 'browser_help_done' | 'browser_help_decline'): Promise<void> {
   finishing.value = true;
-  try { await send('browser_help_done'); } finally { finishing.value = false; }
+  try { await send(tool); } finally { finishing.value = false; }
 }
 
 // Frames arrive one at a time: each request waits for the next frame, so a
@@ -137,12 +141,12 @@ async function stream(): Promise<void> {
   }
 }
 async function draw(data: string): Promise<void> {
-  const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
-  const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+  const bitmap = await createImageBitmap(new Blob([frameBytes(data)], { type: 'image/jpeg' }));
   const target = canvas.value;
   if (target) {
     if (target.width !== bitmap.width || target.height !== bitmap.height) { target.width = bitmap.width; target.height = bitmap.height; }
-    target.getContext('2d')?.drawImage(bitmap, 0, 0);
+    // The canvas takes the decoded frame as it is, without copying it.
+    target.getContext('bitmaprenderer')?.transferFromImageBitmap(bitmap);
   }
   bitmap.close();
 }
@@ -228,10 +232,15 @@ function paste(event: ClipboardEvent): void {
 }
 
 watch(() => props.processId, () => { epoch++; void stream(); });
-watch(() => props.url, (url) => { if (url) void send('browser_navigate', { url }); });
+function open(url: string | undefined): void {
+  if (!url) return;
+  void send('browser_navigate', { url });
+  emit('opened');
+}
+watch(() => props.url, open);
 onMounted(() => {
   void stream();
-  if (props.url) void send('browser_navigate', { url: props.url });
+  open(props.url);
 });
 onBeforeUnmount(() => {
   generation++;

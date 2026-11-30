@@ -7,10 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-11-25
+## [0.6.0] - 2026-11-30
 
 ### Added
 
+- Conversation history in the sidebar: on a project's history page the agent
+  list becomes its past conversations under day headings, styled like agent
+  rows, with search, a harness filter, and Resume on hover. Subagent threads
+  nest under their parent, families with more than six subagents show five
+  and a "Show more" row, and Codex Guardian approval reviews fold into one
+  row under the thread they judged. A new `history_families` browser tool
+  returns root conversations with their descendants.
+- `history_search` takes `include_duplicates` and `include_approval_reviews`,
+  and names the family each hit belongs to. The history list leaves out
+  OpenCode's duplicate claude-agent transcripts, and leaves approval reviews
+  out of search unless the filter menu includes them.
+- Plan value on the Usage page: enter each subscription's monthly price in
+  Settings › Usage, and each card shows what 1% of a week and a full week buy
+  at API prices, the month's worth against the price as a multiple, and what
+  the last window left unused. Prices default to unset, and the dollar rate is
+  set by hand.
+- Runaway-thread alerts: Patterm notifies you once per thread and weekly window
+  when a thread uses about 5% of the window in an hour, or is still going after
+  6 hours with 5% used. They can be turned off in Settings › Usage.
+- Usage page quota history: each subscription has a card with a tile per
+  window, a chart of the window's readings with the previous window faded
+  behind it and the current pace dashed to the reset, and a "What used this
+  window" list ranking the threads that used it, with routines, bots and the
+  assistant marked. Each rise is shared across the usage
+  since the rise before it, weighted by API price, so the figures are estimates.
+  `usage_summary` returns the same attribution to the assistant and workspace
+  routines, which can now call it.
+- Composer-first desktop home, collapsible desktop **TerminalDrawer** (`Ctrl+\``)
+  with quick-launch New terminal action, and mobile **Terminals** bottom sheet
+  in `PhoneHome` for managing PTYs and dev servers outside the agent sidebar.
+- Independent mobile typography settings (`mobileConversationFontSizePx` and
+  `mobileTerminalFontSizePx`) so phone conversation and terminal scaling stay
+  decoupled from desktop font settings.
+- Prompt-boundary transcript snapping (`AcpIntegratedHost`,
+  `IntegratedAgentService`) and turn-aware auto-backfill (`needsEarlierTranscriptRows`
+  in `IntegratedConversation`) so collapsed tool bursts never strand their
+  triggering user prompt behind `Load earlier messages`.
+- Pinned-panel tiling support (`usePinnedPanels`, `PinnedZone`, `PinnedPanel`)
+  on `BotPage`, matching agent conversation panes.
+- Native ACP `elicitation/create` support for Antigravity, exposing
+  `ask_question` and MCP forms in the shared composer dock and pairing
+  `<key>_other` fields so custom answers submit without duplicate fields.
+- Unified rendering for Antigravity `update_steps` step checklists (including
+  `skipped` and `failed` states) and standalone `handoff` plan rows
+  (`enter_plan_mode`, `exit_plan_mode`, `EnterPlanMode`, `ExitPlanMode`) with
+  scrollable Markdown plans outside collapsed tool groups.
+- Structured workflow inspection in the background task drawer for both Claude
+  dynamic `Workflow` runs (`phases`, `workflow_progress`, logs, outputs, and
+  persisted `workflows/<runId>.json` agent transcripts) and Antigravity
+  `run_workflow` runs (`tasks/task-<step>.log`, `steps/<step>/output.txt`, and
+  child conversations), plus text output recovery for Antigravity `tool:` tasks
+  and `row.model` preservation in Antigravity history imports.
+- Antigravity `/swarm` message board tracking and inspector showing live member
+  status (`working`, `waiting`, `stopped`, `killed`), chronological board
+  messages, idle-hibernation-safe completion status, and breadcrumb drill-down
+  into individual worker and workflow-agent transcripts.
+- Central MCP code mode powered by Psychoscript for harnesses without native
+  code mode (Antigravity, Codex, and Claude). Core Patterm orchestration tools
+  stay declared directly alongside `help` and `execute`, while peripheral
+  Patterm tools and external MCP servers run inside a confined JavaScript
+  sandbox through Patterm's pooled MCP client hub (`patterm.<tool>` and
+  `<server>.<tool>`), eliminating Antigravity's shared catalogue cutoff and
+  retiring the legacy `call` gateway tool.
+- Per-tool code-mode permissions using MCP tool annotations and saved overrides
+  in Settings → MCP servers. External MCP servers auto-allow `readOnlyHint`
+  tools and ask for writes or unannotated tools; Patterm's own peripheral tools
+  auto-allow non-destructive calls and ask on destructive ones. Approvals
+  surface in the conversation permission dock (`Allow once`, `Always allow`,
+  `Deny`) and can be managed per tool alongside an optional Direct delivery
+  mode for `cwd`-dependent local servers.
+- Structured displays for Patterm's first-party MCP tools in agent conversations.
+  Memory writes, searches, and reads show readable notes with importance,
+  resolved project scope, author, date, replacements, evidence, and pressure
+  warnings instead of escaped JSON. Messaging, sub-agent spawning, todos,
+  scratchpads, links, decisions, timers, routines, worktrees, diffs, secrets,
+  browser, and process tools show human-readable titles, inline previews,
+  structured details, and a Raw toggle to inspect the underlying JSON.
+- Decline an agent's request for help in its browser. The "Needs you" banner
+  has a Decline button beside Done: it clears the request and its notification,
+  and tells the agent not to ask again for the same thing.
 - A Get started checklist for new installs: install an agent, sign in to it,
   add a project folder and start an agent. Each step ticks itself. Install
   links go to each agent's official page, and sign-in is checked with the
@@ -23,13 +103,157 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filter every settings page at once. Matching settings keep their controls,
   so you can change them straight from the results.
 - New conversation page. The top bar's "+" opens a centred composer: pick the
-  agent CLI by hovering its logo, choose the model, thinking level, project and
-  worktree, and write the first message. Sending starts the agent with that
+  agent CLI from the row of logos, choose the profile, model, thinking level,
+  project and worktree, and write the first message. A CLI's built-in profile
+  is listed as Default Profile. Sending starts the agent with that
   message and the composer slides down into place. Its paperclip button attaches
-  files to the first message, as do dropping and pasting them.
+  files to the first message, as do dropping and pasting them. It is the same
+  composer as an agent's, so `@` mentions the project's agents, bots and
+  processes, and presets and agent CLIs for the new agent to spawn. While the
+  agent starts, its view is laid out as the agent's conversation will be, so
+  nothing jumps when the agent opens.
+- Bots on Discord. Turn on Discord in a bot's settings, paste your Discord
+  application's bot token and your Discord user ID, and the bot answers your
+  @mentions and DMs. It reacts 👀 when it gets a message, replies briefly (300
+  characters, 350 at most) and pings you there when work you started from
+  Discord finishes. It ignores everyone else, and only replies through its
+  `discord_reply` tool, so the rest of its conversation stays in Patterm. The
+  token is kept in a file only you can read and is never shown again. Once
+  connected, the bot's settings have a button that adds it to a server. Tag it
+  in a reply and it sees the message you replied to, quoted as someone else's
+  text. For other people's messages, turn on Message Content Intent for your
+  Discord application.
+- Pinned panels beside an agent's conversation, tiled like a window manager.
+  Pin a chip's list (todos, scratchpads, links, servers, subagents and more)
+  from its popover, or drag the chip beside the conversation. Each pin is its
+  own card: drag a header or tab to move it, drop it on another card's centre
+  to make tabs, and drag the gaps to resize. A dragged panel floats free and
+  the rest hold still until it drops. While panels are pinned,
+  `Alt+H/J/K/L` or `Alt+arrows` move focus, `Alt+Shift` moves the
+  panel, `Alt+-`/`Alt+=` grow and shrink it across, `Alt+Shift+-`/`Alt+Shift+=`
+  grow and shrink it up and down, `Alt+F` shows it full screen, `Alt+G` groups, `Alt+[`/`Alt+]` cycle tabs
+  and `Alt+Q` unpins. `Alt`+drag moves a panel from anywhere on it. Each
+  agent keeps its own layout.
+- `Ctrl+N` (`Cmd+N` on macOS) opens the New conversation composer from anywhere
+  in the workbench and focuses its input.
+- Command palette responsiveness and transitions:
+  - Fixed the top-anchored opening and closing transition on the Command palette
+    and Resume conversation dialog so they glide cleanly in place instead of
+    dropping from the centred dialog's `-48%` slide offset.
+  - Built workbench commands synchronously from live client state and resolved
+    navigation commands directly in the renderer, eliminating backend round
+    trips when opening the palette or switching agents, processes, and projects.
+  - Closed the palette immediately on confirmed actions, routed agent launches
+    through the optimistic launch tab flow, and surfaced a delayed progress
+    toast (plus error toasts) only when a background command takes noticeable
+    time.
+
+- Conversation display settings under Settings › Conversations: a 12–22 px font size
+  slider with live preview (scaling prose, headings, code blocks, and user
+  messages proportionally), conversation column width presets (Narrow, Default,
+  Wide, Full), and a Wide tables & media breakout setting (Off, Wider, Full)
+  that lets HTML figures, Markdown tables, and images extend symmetrically past
+  narrower prose columns.
+
+- Routine launches now include a bounded summary of up to two prior finished
+  runs from the same project scope for continuity, and routines can deliver
+  reports directly to a specific project bot (`delivery: "bot"` with
+  `delivery_bot_id`) in addition to the global assistant, enforcing the target
+  bot's purview at configuration and report time.
+
+- Bots that start a fresh CLI session after a failed resume or harness switch
+  now receive a bounded conversation handoff from imported history (`history.db`)
+  along with any running adopted helpers, instead of starting blank. Explicit
+  `/new` conversations still start clean.
+
+- Unreported Integrated agent turn completions now include a bounded 280-character
+  plain-text preview of the agent's final reply in user notifications and bot
+  updates instead of bare `"Finished its turn"`, child agents that exit cleanly
+  without reporting notify their parent (both live and across restarts), and
+  running agent entries in `list_processes`, `get_process_status`,
+  `get_project_status`, and `assistant_overview` now include liveness fields
+  (`activity`, `waiting_for`, `turn_started_at`, `updated_at`).
+
+- Bots can see what agents in their projects are waiting on:
+  `get_conversation_output` lists pending permissions and questions, and
+  notification digests point to them. A new Agent requests switch in
+  Settings › Bots, off by default, lets a bot answer requests that wait for
+  you with `agent_request_reply`, including those from agents it didn't start.
+  It has a parent's limits: reject, answer questions, or approve one-time
+  reads of ordinary workspace or skill files. You're still notified, and each
+  answer is recorded in Patterm's timeline.
+- Integrated subagent permissions and questions go to their parent first.
+  Parents can answer native questions, approve Antigravity workspace file reads
+  once, deny a permission, or pass a request up the chain. If no parent can
+  handle it, the user gets a notification linked to the original subagent.
+
+- Antigravity (`agy`) native subagents (`invoke_subagent`) now surface in the
+  transcript as rich task rows with role, type, model, and live inline nested
+  steps, appear in the Background Tasks shelf with live status updates, and
+  open in the full task transcript drawer. Antigravity's `run_command`,
+  `read_file` line ranges, `mcp_<server>_<tool>` / `call_mcp_tool` calls, and
+  Patterm `html_render` figures also project cleanly, and
+  `AntigravityHistoryAdapter` preserves reasoning blocks and pairs parallel tool
+  results.
+- Antigravity CLI (`agy`) in Integrated mode through its native ACP server:
+  streamed replies and tools, permissions, cancellation, session loading,
+  model and thinking controls, presets, bots and routines. Sign in with
+  `agy acp --login` first. MCP servers are supplied per launch, without changing
+  agy's configuration.
+- Antigravity's native JSONL transcripts import automatically. Patterm imports
+  user requests, model replies, tool steps and token counts; generated system
+  metadata is excluded.
+- Append-only MCP decision logging (`store_decision` and `list_decisions`)
+  scoped to sessions and projects, with concrete evidence validation,
+  supersession links, chronological listing, and `host_read` support across
+  paired hosts.
 
 ### Changed
 
+- The history page shows one conversation beside the sidebar's history list
+  instead of its own list and transcript columns, with its header lined up
+  with the sidebar's.
+- API prices on the Usage page come from LiteLLM's public price list, fetched
+  daily and kept for offline starts, instead of a table built into Patterm. New
+  models are priced as soon as LiteLLM lists them. Until the first fetch,
+  costs show as unknown.
+- Codex auto-review checks count as free, since they no longer use ChatGPT plan
+  limits. Speed tiers and Antigravity effort levels are priced as their model.
+- Quota readings are kept for 35 days instead of 8, and only changes are stored.
+- Antigravity quota refreshes every 10 minutes while an Antigravity agent is
+  running, and hourly otherwise, instead of only when you open the Usage page.
+- The Usage page no longer lists Claude's `seven_day_overage_included` allowance.
+- Opening `/` on desktop or switching projects now lands directly on that
+  project's empty New conversation composer (with per-project draft scoping and
+  no project picker when a project is selected), instead of jumping to the most
+  recent or first live tab. Closing an agent or dismissing a launch returns to
+  that project's composer.
+- Decoupled PTY processes and dev servers from the sidebar agent tree into the
+  TerminalDrawer / mobile Terminals sheet, keeping inline `:port`/process
+  pills on agent rows and explicit log links in session context.
+- Scrolled bots together with agents in sidebar and mobile `PhoneHome` lists
+  (with a scrollable `All` / `Needs you` triage bar on phones) instead of
+  pinning bots permanently above the viewport.
+- Consolidated app-level navigation (`Scheduled`, `Usage`, `Settings`,
+  `Get started`) into the sidebar dock while keeping `Library` project-scoped.
+- Enabled MCP servers in Settings › MCP servers now apply to every harness
+  automatically (including servers added before Antigravity support), and the
+  per-harness server toggles have been removed.
+- A failed tool call stays in its group instead of splitting the run of calls
+  around it. The group's header counts the failures, such as "Used 22 Bash ·
+  1 failed", and the call shows in red once the group is opened.
+- The Personal project lists while you have no other projects, even with it
+  turned off in Settings › Appearance, so bots always open beside a project.
+- Each bot's settings are now a page of their own in Settings › Bots, laid
+  out like the rest of Settings and saved as you change them, instead of one
+  long dialog. Adding a bot asks for its name and harness, then opens its page.
+  Changes that apply only after a restart offer one at the top of the page.
+- The agent's browser, images and session context open as pinned panels when
+  the window has room, instead of in the docked side peek, and as a sheet when
+  it doesn't.
+- The agent's browser decodes its streamed frames natively and hands them to
+  the canvas without copying, more than halving its main-thread cost per frame,
+  so the app stays smooth while the page moves.
 - Every local agent can now end a turn quietly, not just bots and the
   assistant. The tool is renamed from `bot_stay_quiet` to `stay_quiet`.
 - Paired-host experience and unified New conversation launch:
@@ -70,12 +294,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - Write-only session secrets now work for paired-host agents and bots:
       secret requests pop open on Desktop/browser and values are sent directly
       into the remote host's own vault without ever returning to clients.
-- Antigravity agents get Patterm's tools through a gateway. Antigravity
-  drops the largest MCP tools once all servers' declarations pass its size
-  budget, which Patterm's catalogue nearly filled on its own. Its sessions now
-  declare the most used Patterm tools in full, plus `help` to list and explain
-  the rest and `call` to run them, so no tool goes missing and none loses its
-  usage notes. `help` without a tool name lists every tool you can call.
 - Tool calls in a conversation are quieter and open into a richer view. Each
   call is one line: its name, target and, on hover, how long it took, with its
   result (a line range, `+6 −1`, `exit 1`) on the right. Opening a call slides
@@ -172,88 +390,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bumped the paired-host peer protocol version to 2 and removed `interfaceMode`
   and `ptyProcessId` from agent session snapshots.
 
-### Removed
-
-- Removed remaining transitional TUI reaping and `interface_mode` query filters
-  from runtime reconciliation, restart handling, and backend services.
-
-- Retired TUI/PTY agent launching, the `rawpty` harness, the Terminal/Integrated
-  interface mode toggle and `agents.interface.v1` setting, the OpenCode TUI
-  theme sync, the TUI `xdg-open` / `--open` URL opener and native OAuth callback
-  replay, the legacy TUI summary fallback, and TUI agent notification channels
-  (`agent_terminal`, `agent_bells`).
-- Retired the Agent Canvas view, its `Ctrl+Shift+Space` shortcut, and its
-  sidebar rail and Library menu entries. Opening a project on desktop now goes
-  straight to its first tab or empty state in both sidebar and tab-bar modes.
-
-### Added
-
-- Conversation display settings under Settings › Appearance: a 12–22 px font size
-  slider with live preview (scaling prose, headings, code blocks, and user
-  messages proportionally), conversation column width presets (Narrow, Default,
-  Wide, Full), and a Wide tables & media breakout setting (Off, Wider, Full)
-  that lets HTML figures, Markdown tables, and images extend symmetrically past
-  narrower prose columns.
-
-- Bots and the assistant can call `bot_stay_quiet` to handle unsolicited wakeups
-  (digests, helper reports, agent messages, timer callbacks, routine reports)
-  silently without raising a `turn_finished` notification across any harness.
-
-- Routine launches now include a bounded summary of up to two prior finished
-  runs from the same project scope for continuity, and routines can deliver
-  reports directly to a specific project bot (`delivery: "bot"` with
-  `delivery_bot_id`) in addition to the global assistant, enforcing the target
-  bot's purview at configuration and report time.
-
-- Bots that start a fresh CLI session after a failed resume or harness switch
-  now receive a bounded conversation handoff from imported history (`history.db`)
-  along with any running adopted helpers, instead of starting blank. Explicit
-  `/new` conversations still start clean.
-
-- Unreported Integrated agent turn completions now include a bounded 280-character
-  plain-text preview of the agent's final reply in user notifications and bot
-  updates instead of bare `"Finished its turn"`, child agents that exit cleanly
-  without reporting notify their parent (both live and across restarts), and
-  running agent entries in `list_processes`, `get_process_status`,
-  `get_project_status`, and `assistant_overview` now include liveness fields
-  (`activity`, `waiting_for`, `turn_started_at`, `updated_at`).
-
-- Bots can see what agents in their projects are waiting on:
-  `get_conversation_output` lists pending permissions and questions, and
-  notification digests point to them. A new Agent requests switch in
-  Settings › Bots, off by default, lets a bot answer requests that wait for
-  you with `agent_request_reply`, including those from agents it didn't start.
-  It has a parent's limits: reject, answer questions, or approve one-time
-  reads of ordinary workspace or skill files. You're still notified, and each
-  answer is recorded in Patterm's timeline.
-- Integrated subagent permissions and questions go to their parent first.
-  Parents can answer native questions, approve Antigravity workspace file reads
-  once, deny a permission, or pass a request up the chain. If no parent can
-  handle it, the user gets a notification linked to the original subagent.
-
-- Antigravity (`agy`) native subagents (`invoke_subagent`) now surface in the
-  transcript as rich task rows with role, type, model, and live inline nested
-  steps, appear in the Background Tasks shelf with live status updates, and
-  open in the full task transcript drawer. Antigravity's `run_command`,
-  `read_file` line ranges, `mcp_<server>_<tool>` / `call_mcp_tool` calls, and
-  Patterm `html_render` figures also project cleanly, and
-  `AntigravityHistoryAdapter` preserves reasoning blocks and pairs parallel tool
-  results.
-- Antigravity CLI (`agy`) in Integrated mode through its native ACP server:
-  streamed replies and tools, permissions, cancellation, session loading,
-  model and thinking controls, presets, bots and routines. Sign in with
-  `agy acp --login` first. MCP servers are supplied per launch, without changing
-  agy's configuration. Native terminal mode is not supported yet.
-- Antigravity's native JSONL transcripts can be enabled in history settings.
-  Patterm imports user requests, model replies, tool steps and token counts;
-  generated system metadata is excluded.
-- Append-only MCP decision logging (`store_decision` and `list_decisions`)
-  scoped to sessions and projects, with concrete evidence validation,
-  supersession links, chronological listing, and `host_read` support across
-  paired hosts.
-
-### Changed
-
 - **Readable UI typography, desktop project dock, and unified projects list**: Stepped up the workbench chrome type scale (`14px` / `34px` sidebar rows with aligned tree connectors, `13px` subtitles, `12px–12.5px` badges/section headings, `304px` default sidebar width). Desktop sidebar mode now replaces the top bar with a far-left project dock (`All agents` + live project status logos + Search, Notifications, and Settings) paired with a spacious agent list featuring a one-click `Needs you` filter and compact bot rows. The All Projects page now uses clean `PhoneHome`-style touch rows (`ProjectStatusLogo`, calm status summaries, hover desktop actions) and a mobile bottom thumb bar (`All agents`, `Settings`, and circular `+`).
 - Updated bot and assistant system guidance (`AgentContextService`) to encourage
   proactive follow-through on stalled, cleanly exited, or unreported helpers
@@ -272,8 +408,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   including writes, in that mode. Its MCP picker can switch back to asking.
   Default and Plan keep native approval rules; shell and file approval are not bypassed.
 
+### Removed
+
+- Retired the legacy horizontal Tabs navigation layout (`TabStrip`,
+  `ProcessTab`, `NavigationPreview`, `Recent projects` topbar toggle, and
+  sidebar-vs-tabs appearance switcher), committing to the single unified
+  sidebar workbench model.
+- The standalone bot page. `/bots/<bot>` links, such as notifications, now
+  open the bot beside its home project.
+- Removed remaining transitional TUI reaping and `interface_mode` query filters
+  from runtime reconciliation, restart handling, and backend services.
+
+- Retired TUI/PTY agent launching, the `rawpty` harness, the Terminal/Integrated
+  interface mode toggle and `agents.interface.v1` setting, the OpenCode TUI
+  theme sync, the TUI `xdg-open` / `--open` URL opener and native OAuth callback
+  replay, the legacy TUI summary fallback, and TUI agent notification channels
+  (`agent_terminal`, `agent_bells`).
+- Retired the Agent Canvas view, its `Ctrl+Shift+Space` shortcut, and its
+  sidebar rail and Library menu entries.
+
 ### Fixed
 
+- Antigravity history is imported again so older responses record their model.
+- An agent waiting on a code-mode MCP tool approval now shows as needing you
+  and raises the permission notification, like a native approval prompt.
+- Searching conversation history no longer freezes Patterm. Command palette
+  actions such as Close agent used to hang on a "Closing…" toast while the
+  palette searched as you typed. History searches now run in a separate worker
+  process (`HistorySearchWorkerService`), so the rest of the app keeps
+  responding. They also rank matches before filtering them, which makes
+  searches for common words up to six times faster on a large history. The
+  palette runs one search at a time instead of one per pause in typing.
+- HTML figures rendered via `patterm.html_render` inside code-mode `execute`
+  (Antigravity, Claude, and Codex) now render inline and in expanded tool rows.
+  Validated figure payloads are stored content-addressed in SQLite and linked
+  from `execute` outputs by `{ id, sha256 }` instead of echoing HTML back to
+  the model, supporting batched renders, templates, local media, and truncated
+  history outputs.
+- A pinned chip's pin icon now unpins its panel, so the agent's browser and
+  other chips that jump to their tile can be unpinned from the header too.
+- A pinned panel's full-screen button (`Alt+F`) now opens it over the whole
+  page, like a dialog, instead of only filling the pinned area. `Esc` or a
+  click outside restores it.
+- Opening one of the assistant's notifications opens it beside your projects,
+  like other bots, instead of the old standalone assistant page.
+- An agent on a paired host can reach an agent or process that another host's
+  composer mentioned, such as `workstation:process_7` sent to Workstation.
+  It used to read its own name as a peer's and fail.
 - A Claude or Codex agent started on a busy machine no longer fails at once
   with "host is no longer running". Patterm now waits until the new host
   accepts connections, not just until its socket file appears.
@@ -300,9 +481,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed Codex MCP tool call shows its error instead of `""`, and a
   successful one shows its result text rather than the raw `{ "content": … }`
   wrapper.
-- `bot_stay_quiet` now says plainly that it only ends the bot's own turn and
-  never hides other agents' notifications or permission prompts. Codex's
-  automatic reviewer had been rejecting it as suppressing notifications.
 - The usage page opens straight away instead of after several seconds. Its
   token figures come from a cache that is filled after startup and refreshed
   in the background, the usage query no longer rebuilds part of itself for
@@ -371,12 +549,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back, as with Codex and OpenCode. File edits are kept as changed hunks with
   context rather than whole-file copies, which shrank one 460-edit session
   from 29 MB to 7 MB, and the diff view shows only the lines that changed.
-- Antigravity agents can call every Patterm tool, including
-  `spawn_agent` and `html_render`. agy 1.5.9 declares MCP tools only up to a
-  size budget and silently drops the largest, so Antigravity now gets tool
-  descriptions without usage notes (`help` still has them). Every harness gets
-  slimmer tool schemas, without `$schema` or empty lists, and shorter routine
-  field descriptions.
 - Usage shows Antigravity's remaining five-hour and weekly quotas for each model
   group, with reset times, fetched through the native CLI without a model call.
 - Antigravity's local file references render as readable labels with the full

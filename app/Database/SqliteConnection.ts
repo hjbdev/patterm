@@ -15,6 +15,7 @@ export interface SqliteStatement {
   run(...params: unknown[]): SqliteRunResult;
   get(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
+  iterate(...params: unknown[]): IterableIterator<unknown>;
 }
 
 export interface SqliteConnection {
@@ -120,6 +121,11 @@ class PattermSqliteStatement implements SqliteStatement {
 
   all(...params: unknown[]): unknown[] {
     return this.native.all(...params).map((row) => plainRow(row));
+  }
+
+  // Rows one at a time. Leaving the loop early resets the statement.
+  *iterate(...params: unknown[]): IterableIterator<unknown> {
+    for (const row of this.native.iterate(...params)) yield plainRow(row);
   }
 }
 

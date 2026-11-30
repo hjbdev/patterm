@@ -1,6 +1,7 @@
 import type { z } from 'zod';
 import type { SqliteConnection } from '../../Database/SqliteConnection';
-import { AgentHistoryReadService, conversationHistorySearchInput, conversationSearchInput, type ConversationSessionState } from '../AgentHistory/AgentHistoryReadService';
+import { AgentHistoryReadService, conversationHistorySearchInput, conversationSearchInput, duplicatesOpenCode, threadRole, type ConversationSessionState } from '../AgentHistory/AgentHistoryReadService';
+import { inProcessHistorySearch, type HistoryKeywordSearch } from '../AgentHistory/HistoryKeywordSearch';
 import { blobToVector, EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_KEY } from './EmbeddingModel';
 import type { SemanticPassageHit } from './EmbeddingWorkerProtocol';
 import { messagePassages } from './HistoryPassages';
@@ -44,11 +45,16 @@ export class HybridHistorySearchService {
   private cache: CachedMatrix | null = null;
   private evictTimer: ReturnType<typeof setTimeout> | null = null;
 
+  private readonly keyword: Pick<HistoryKeywordSearch, 'messages' | 'conversations'>;
+
   constructor(
     private readonly read: AgentHistoryReadService,
     private readonly history: { connection: SqliteConnection; ensureAvailable?: () => boolean } | null,
-    private readonly semantic: QueryEmbedding | null
-  ) {}
+    private readonly semantic: QueryEmbedding | null,
+    keyword?: Pick<HistoryKeywordSearch, 'messages' | 'conversations'>
+  ) {
+    this.keyword = keyword ?? inProcessHistorySearch(read);
+  }
 
   dispose(): void {
     if (this.evictTimer) {
@@ -66,26 +72,32 @@ export class HybridHistorySearchService {
     // Keyword rows are read after the wait so they reflect the same moment
     // as the live checks below; a conversation can move while a query embeds.
     const hits = await this.semanticPassages(input.query, scope, PASSAGE_CANDIDATES);
-    const keyword = this.read.searchConversations({ ...input, limit: Math.max(input.limit, CANDIDATES) }, sessions).conversations;
+    const keyword = (await this.keyword.conversations({ ...input, limit: Math.max(input.limit, CANDIDATES) }, sessions)).conversations;
     if (!hits) return { conversations: keyword.slice(0, input.limit), semantic: false };
     const best = new Map<string, PassageHit>();
     for (const hit of hits) if (!best.has(hit.conversationId)) best.set(hit.conversationId, hit);
-    const semanticIds = [...best.keys()].slice(0, CANDIDATES);
-    const fused = fuse([keyword.map((row) => row.id), semanticIds]).slice(0, input.limit);
     const byKeyword = new Map(keyword.map((row) => [row.id, row]));
-    const missing = fused.filter((id) => !byKeyword.has(id));
-    const rows = new Map(this.read.conversationsByIds(missing).map((row) => [row.id, row]));
-    const texts = this.read.messageTexts(missing.map((id) => best.get(id)!.messageId));
+    const candidates = [...best.keys()].slice(0, CANDIDATES);
+    const rows = new Map(this.read.conversationsByIds(candidates.filter((id) => !byKeyword.has(id))).map((row) => [row.id, row]));
     const hiddenSet = new Set(hidden ?? []);
+    // The cached matrix can trail a project move; the live row decides. Rows
+    // are checked before fusing, so one left out doesn't shorten the page.
+    const semanticIds = candidates.filter((id) => {
+      if (byKeyword.has(id)) return true;
+      const row = rows.get(id);
+      return Boolean(row) && row!.projectId === input.project_id && (!input.provider || row!.provider === input.provider) && !hiddenSet.has(row!.sessionId ?? '')
+        && (input.include_duplicates || !duplicatesOpenCode(row!)) && (input.include_approval_reviews || !threadRole(row!));
+    });
+    const fused = fuse([keyword.map((row) => row.id), semanticIds]).slice(0, input.limit);
+    const missing = fused.filter((id) => !byKeyword.has(id));
+    const texts = this.read.messageTexts(missing.map((id) => best.get(id)!.messageId));
     return {
       semantic: true,
       conversations: fused.flatMap((id) => {
         const found = byKeyword.get(id);
         if (found) return [found];
-        const row = rows.get(id);
+        const row = rows.get(id)!;
         const hit = best.get(id)!;
-        // The cached matrix can trail a project move; the live row decides.
-        if (!row || row.projectId !== input.project_id || (input.provider && row.provider !== input.provider) || hiddenSet.has(row.sessionId ?? '')) return [];
         const text = texts.get(hit.messageId);
         return [{ ...row, match: { messageId: text ? hit.messageId : null, preview: text ? passagePreview(text.text, hit.chunk) : null, semantic: true } }];
       })
@@ -97,7 +109,7 @@ export class HybridHistorySearchService {
     const input = conversationHistorySearchInput.parse(raw);
     const scope: Scope = { projectId: input.project_id, provider: input.provider };
     const hits = await this.semanticPassages(input.query, scope, PASSAGE_CANDIDATES);
-    const keyword = this.read.search({ ...input, limit: Math.max(input.limit, CANDIDATES) });
+    const keyword = await this.keyword.messages({ ...input, limit: Math.max(input.limit, CANDIDATES) });
     if (!hits) return { query: input.query, semantic: false, results: keyword.results.slice(0, input.limit).map((row) => ({ ...row, match: 'keyword' })) };
     const best = new Map<string, PassageHit>();
     for (const hit of hits) if (!best.has(hit.messageId)) best.set(hit.messageId, hit);

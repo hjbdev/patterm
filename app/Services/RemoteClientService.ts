@@ -25,7 +25,7 @@ const ID_KEYS = new Set([
   'sha256',
   // Project context records, assignees and attachment targets, timers, and
   // imported conversations.
-  'todo_id', 'scratchpad_id', 'reference_id', 'target_id', 'assignee_id', 'blocker_id', 'timer_id', 'conversation_id',
+  'todo_id', 'scratchpad_id', 'reference_id', 'target_id', 'assignee_id', 'blocker_id', 'timer_id', 'conversation_id', 'parentConversationId',
   // A paired host's bot, which its UI starts and reads, and write-only session secrets.
   'bot_id', 'secret_id'
 ]);
@@ -40,7 +40,9 @@ const PROJECT_LIST_KEYS = new Set(['projectIds']);
 const ID_LIST_KEYS = new Set(['assignments', 'watched']);
 // Imported conversations have plain UUIDs, so the `id` of a record listed
 // under these keys is a conversation's.
-const CONVERSATION_KEYS = new Set(['conversation', 'conversations']);
+// `descendants` are a history family's subagent threads, and `root` the
+// family a search hit belongs to.
+const CONVERSATION_KEYS = new Set(['conversation', 'conversations', 'descendants', 'root']);
 // The owner as an assignee, the same on every host.
 const OWNER_ALIAS = 'user';
 

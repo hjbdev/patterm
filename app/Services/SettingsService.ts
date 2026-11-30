@@ -2,9 +2,11 @@ import { z } from 'zod';
 import type { DatabaseService } from './DatabaseService';
 import { autoSummarySettingsInput, type AutoSummarySettings } from './AutoSummarySettings';
 import { notificationSettingsInput, type NotificationSettings } from './NotificationSettings';
+import { usagePlanSettingsInput, type UsagePlanSettings } from './UsagePlanSettings';
 import { ASSISTANT_BOT_ID, defaultAssistantBot, namesProfile, parseBotSettings, readBotSettings, type BotSettings, type LegacyAssistantSettings } from '../Bots/BotSettings';
 import { emptyHarnessPresetSettings, harnessPresetSettingsInput, presetHarnessInput, seededHarnessPresetSettings, type HarnessPresetSettings } from '../Harness/HarnessPresets';
 import { emptyHarnessModelCatalog, harnessModelCatalogInput, type HarnessModelCatalog } from '../Harness/ModelCatalog';
+import { modelPriceCatalogInput, type ModelPriceCatalog } from './ModelPriceService';
 import { BOT_VOICE_ACKNOWLEDGEMENTS, BOT_VOICE_PROFILES } from './AssistantVoiceProfile';
 import { BOT_VOICES } from '../Bots/BotIdentity';
 import { DEFAULT_STATUS_LABELS, statusLabelSettingsInput, type StatusLabelSettings } from './StatusLabels';
@@ -37,8 +39,10 @@ export const appearanceSettingsInput = z.object({
     customFamily: fontFamilyInput.default('')
   }).default({ preset: 'jetbrains-nerd', customFamily: '' }),
   terminalFontSizePx: z.coerce.number().finite().min(10).max(24).transform(Math.round).default(14),
+  mobileTerminalFontSizePx: z.coerce.number().finite().min(10).max(24).transform(Math.round).default(12),
   terminalContainer: z.boolean().default(true),
   conversationFontSizePx: z.coerce.number().finite().min(12).max(22).transform(Math.round).default(14),
+  mobileConversationFontSizePx: z.coerce.number().finite().min(12).max(22).transform(Math.round).default(14),
   conversationWidth: conversationWidthPreset.default('default'),
   conversationBreakout: conversationBreakoutPreset.default('off'),
   // Whether a collapsed tool group names its skills and MCP tools, as in
@@ -47,14 +51,9 @@ export const appearanceSettingsInput = z.object({
   historyImportToasts: z.boolean().default(true),
   // How the worktree diff viewer lays out a review: a file tree or a review deck.
   diffViewer: z.enum(['drawer', 'deck']).default('drawer'),
-  // Where a project's agents and processes are listed: tabs along the top bar,
-  // or a sidebar beside the workspace.
-  navigation: z.enum(['tabs', 'sidebar']).default('tabs'),
   // Whether the Personal project is listed. It is opt-in. Hidden, it still
   // lists while an agent or process runs there.
-  personalProject: z.boolean().default(false),
-  // Whether the top bar shows the last few visited projects beside the switcher.
-  recentProjects: z.boolean().default(true)
+  personalProject: z.boolean().default(false)
 });
 
 export type AppearanceSettings = z.infer<typeof appearanceSettingsInput>;
@@ -77,6 +76,7 @@ const APPEARANCE_SETTINGS_KEY = 'ui.appearance.v1';
 const WORKSPACE_LAYOUT_KEY = 'ui.workspace.layout.v1';
 const AGENT_FIGURES_KEY = 'agents.figures.v1';
 const NOTIFICATION_SETTINGS_KEY = 'notifications.v1';
+const USAGE_PLAN_SETTINGS_KEY = 'usage_plans.v1';
 
 // The assistant's settings from before it became a bot. They seed its bot
 // entry the first time bots are read; nothing writes them any more.
@@ -132,6 +132,7 @@ const ASSISTANT_SETTINGS_KEY = 'assistant.settings.v1';
 const HARNESS_PRESETS_KEY = 'harness.presets.v1';
 const BOT_SETTINGS_KEY = 'bots.v1';
 const HARNESS_MODEL_CATALOG_KEY = 'harness.models.v1';
+const MODEL_PRICES_KEY = 'model_prices.v1';
 const STATUS_LABELS_KEY = 'status_labels.v1';
 const TAB_LAYOUTS_KEY = 'ui.tab_layouts.v1';
 
@@ -139,16 +140,16 @@ export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   uiFont: { preset: 'inter', customFamily: '' },
   terminalFont: { preset: 'jetbrains-nerd', customFamily: '' },
   terminalFontSizePx: 14,
+  mobileTerminalFontSizePx: 12,
   terminalContainer: true,
   conversationFontSizePx: 14,
+  mobileConversationFontSizePx: 14,
   conversationWidth: 'default',
   conversationBreakout: 'off',
   conversationToolNames: false,
   historyImportToasts: true,
   diffViewer: 'drawer',
-  navigation: 'tabs',
-  personalProject: false,
-  recentProjects: true
+  personalProject: false
 };
 
 export const DEFAULT_WORKSPACE_LAYOUT: WorkspaceLayout = {
@@ -179,6 +180,18 @@ export class SettingsService {
   updateNotificationSettings(raw: unknown): NotificationSettings {
     const settings = notificationSettingsInput.parse(raw);
     this.write(NOTIFICATION_SETTINGS_KEY, JSON.stringify(settings));
+    return settings;
+  }
+
+  usagePlanSettings(): UsagePlanSettings {
+    const row = this.database.connection.prepare('select value from settings where key = ?').get(USAGE_PLAN_SETTINGS_KEY) as { value: string } | undefined;
+    try { return usagePlanSettingsInput.parse(row ? JSON.parse(row.value) : {}); }
+    catch { return usagePlanSettingsInput.parse({}); }
+  }
+
+  updateUsagePlanSettings(raw: unknown): UsagePlanSettings {
+    const settings = usagePlanSettingsInput.parse(raw);
+    this.write(USAGE_PLAN_SETTINGS_KEY, JSON.stringify(settings));
     return settings;
   }
 
@@ -321,6 +334,7 @@ export class SettingsService {
       ['figures', this.figuresEnabled(), true],
       ['auto_summaries', this.autoSummarySettings(), autoSummarySettingsInput.parse({})],
       ['notifications', this.notificationSettings(), notificationSettingsInput.parse({})],
+      ['usage_plans', this.usagePlanSettings(), usagePlanSettingsInput.parse({})],
       ['idle_compaction', this.idleCompactionSettings(), DEFAULT_IDLE_COMPACTION_SETTINGS],
       ['updates', this.updateSettings(), updateSettingsInput.parse({})],
       ['semantic_search', this.semanticSearchSettings(), semanticSearchSettingsInput.parse({})]
@@ -416,6 +430,19 @@ export class SettingsService {
   updateHarnessModelCatalog(raw: unknown): HarnessModelCatalog {
     const catalog = harnessModelCatalogInput.parse(raw);
     this.write(HARNESS_MODEL_CATALOG_KEY, JSON.stringify(catalog));
+    return catalog;
+  }
+
+  // The last API price list fetched; an unreadable one reads as none.
+  modelPriceCatalog(): ModelPriceCatalog {
+    const row = this.database.connection.prepare('select value from settings where key = ?').get(MODEL_PRICES_KEY) as { value: string } | undefined;
+    try { return modelPriceCatalogInput.parse(row ? JSON.parse(row.value) : {}); }
+    catch { return modelPriceCatalogInput.parse({}); }
+  }
+
+  updateModelPriceCatalog(raw: unknown): ModelPriceCatalog {
+    const catalog = modelPriceCatalogInput.parse(raw);
+    this.write(MODEL_PRICES_KEY, JSON.stringify(catalog));
     return catalog;
   }
 

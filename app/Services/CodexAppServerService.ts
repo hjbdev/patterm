@@ -48,7 +48,7 @@ import {
 import type { TranscriptImageStore } from './TranscriptImageStore';
 import { GoalLog, goalCommand, snapshotWithGoal, type IntegratedGoal, type IntegratedGoalAction } from './IntegratedGoal';
 import type { RealtimeVoiceOptions } from './AssistantVoiceProfile';
-import { CODEX_MCP_PROXY_ENV, codexMcpOverrides as globalCodexMcpOverrides } from '../Harness/McpDelivery';
+import { CODEX_MCP_PROXY_ENV, codexMcpOverrides as globalCodexMcpOverrides, readCodexNativeMcpConfig } from '../Harness/McpDelivery';
 import type { HarnessModel } from '../Harness/ModelCatalog';
 import { ipcPath } from '../Platform/Ipc';
 
@@ -233,7 +233,8 @@ export class CodexAppServerService implements AgentAdapter {
     // there. Its own control socket still survives a Patterm restart.
     const appServerSocketPath = process.platform === 'win32' ? null : path.join(directory, `${key}-app.sock`);
     const logPath = path.join(directory, `${key}.log`);
-    const overrides = [...globalCodexMcpOverrides(input.mcpServers ?? [], input.mcp), ...codexMcpOverrides(input.mcp)];
+    const nativeMcp = readCodexNativeMcpConfig(this.env, input.cwd);
+    const overrides = [...globalCodexMcpOverrides(input.mcpServers ?? [], input.mcp, nativeMcp), ...codexMcpOverrides(input.mcp)];
     const args = [
       '-c', 'approval_policy="on-request"',
       '-c', 'approvals_reviewer="auto_review"',
@@ -2036,10 +2037,12 @@ export class CodexRpcClient {
 }
 
 function codexMcpOverrides(mcp: AgentLaunchInput['mcp']): string[] {
+  const env = { ...mcp.env, PATTERM_MCP_CODEMODE: '1' };
   return [
     `mcp_servers.patterm.command=${JSON.stringify(mcp.command)}`,
     `mcp_servers.patterm.args=[${mcp.args.map((value) => JSON.stringify(value)).join(',')}]`,
-    ...Object.entries(mcp.env).map(([key, value]) => `mcp_servers.patterm.env.${key}=${JSON.stringify(value)}`)
+    'mcp_servers.patterm.tool_timeout_sec=600',
+    ...Object.entries(env).map(([key, value]) => `mcp_servers.patterm.env.${key}=${JSON.stringify(value)}`)
   ];
 }
 

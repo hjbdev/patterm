@@ -110,6 +110,7 @@ function createHarness({ processId = 'process_a', exited = false, restartable = 
     markSubmissionUncertain: composer.markSubmissionUncertain,
     clearSubmission: composer.clearSubmission,
     isAmbiguousTransportError: composer.isAmbiguousTransportError,
+    needsEarlierTranscriptRows: helpers.needsEarlierTranscriptRows,
     beginOutgoingMessage: composer.beginOutgoingMessage,
     outgoingFor: composer.outgoingFor,
     outgoingTranscript: composer.outgoingTranscript,

@@ -13,6 +13,8 @@ import { HarnessSignInService } from './Services/HarnessSignInService';
 import { StatusLabelActions } from './Actions/StatusLabelActions';
 import { registerBotTools } from './MCP/registerBotTools';
 import { BotService } from './Services/BotService';
+import { DiscordService } from './Services/Discord/DiscordService';
+import { DiscordTokenStore } from './Services/Discord/DiscordTokenStore';
 import { AgentAdapterRegistry } from './Agents/AgentAdapterRegistry';
 import { serializeAgentCapabilities } from './Agents/AgentProtocol';
 import type { AgentHistoryProvider } from './Services/AgentHistory/AgentHistoryTypes';
@@ -51,6 +53,7 @@ import { SecretRunner } from './Services/Secrets/SecretRunner';
 import { SecretRedactor } from './Services/AgentHistory/SecretRedactor';
 import { ChromeInstaller } from './Services/Browser/ChromeInstaller';
 import { HybridHistorySearchService } from './Services/SemanticSearch/HybridHistorySearchService';
+import { HistorySearchWorkerService } from './Services/AgentHistory/HistorySearchWorkerService';
 import { SemanticSearchService } from './Services/SemanticSearch/SemanticSearchService';
 import { acquireApplicationLock } from './Runtime/ApplicationLock';
 import { launchNodeHistoryWorker } from './Runtime/NodeHistoryWorker';
@@ -65,6 +68,7 @@ import { SnoozeActions } from './Actions/SnoozeActions';
 import { ProjectSnoozeActions } from './Actions/ProjectSnoozeActions';
 import { GetUsageSummaryAction } from './Actions/UsageActions';
 import { UsageService } from './Services/UsageService';
+import { UsageAlertService } from './Services/UsageAlertService';
 import { AntigravityQuotaService } from './Services/AntigravityQuotaService';
 import { harnessProviders } from './Harness/providers';
 import { AgentHistoryImportService } from './Services/AgentHistory/AgentHistoryImportService';
@@ -83,6 +87,7 @@ import { GitService } from './Services/GitService';
 import { HarnessDiscoveryService } from './Services/HarnessDiscoveryService';
 import { HarnessLauncher } from './Services/HarnessLauncher';
 import { HarnessModelCatalogService } from './Services/HarnessModelCatalogService';
+import { ModelPriceService } from './Services/ModelPriceService';
 import { HarnessPresetService } from './Services/HarnessPresetService';
 import { OpenCodeServerService } from './Services/OpenCodeServerService';
 import { CodexAppServerService } from './Services/CodexAppServerService';
@@ -96,6 +101,7 @@ import { IntegratedAgentService } from './Services/IntegratedAgentService';
 import type { IntegratedConversationEvent } from './Services/IntegratedConversation';
 import type { PagePreviewer } from './Actions/PreviewHtmlFigureAction';
 import { FigureTemplateService } from './Services/FigureTemplateService';
+import { RenderedFigureStore } from './Services/RenderedFigureStore';
 import { FigureVideoStore } from './Services/FigureVideoStore';
 import { TranscriptImageStore } from './Services/TranscriptImageStore';
 import { WorktreeFileService } from './Services/WorktreeFileService';
@@ -128,6 +134,9 @@ import { sendAgentInput } from './Services/AgentInputService';
 import { BotInbox } from './Services/BotInbox';
 import { ensurePersonalProject } from './Services/PersonalProject';
 import { McpServerRegistry } from './Services/McpServerRegistry';
+import { McpHubService } from './Services/McpHubService';
+import { McpPermissionGate } from './Services/McpPermissionGate';
+import { McpCodeModeService } from './Services/McpCodeModeService';
 import { codexMcpStartupNotice } from './Harness/McpDelivery';
 import { McpOAuthService } from './Services/McpOAuthService';
 import { McpServerImportService } from './Services/McpServerImportService';
@@ -317,6 +326,8 @@ async function createApplicationResources(
   debugLog.write('startup', 'terminal.ready', { elapsed_ms: Date.now() - terminalStartedAt, available: terminal.isAvailable() });
 
   const settings = new SettingsService(database);
+  const modelPrices = new ModelPriceService({ settings, debugLog });
+  defer(() => modelPrices.dispose());
   const assistantMemory = new AssistantMemoryService(database, settings);
   const harnessPresets = new HarnessPresetService(settings);
   // Terminal hosts outlive the app on installed Linux services and on Windows
@@ -413,7 +424,16 @@ async function createApplicationResources(
   const historyDatabase = new HistoryDatabaseService(options.appDataPath, { mode: 'read', busyTimeoutMs: 250 });
   defer(() => historyDatabase.dispose());
   historyDatabase.initialize({ migrate: false });
-  const searchService = new SearchService(database, historyDatabase, quietReplies);
+  const historyReadService = new AgentHistoryReadService(historyDatabase, quietReplies);
+  const historyKeywordSearch = new HistorySearchWorkerService({
+    appDataPath: options.appDataPath,
+    quietReplies,
+    fallback: historyReadService,
+    launchWorker: options.runtime === 'node' ? launchNodeHistoryWorker : undefined,
+    debugLog
+  });
+  defer(() => historyKeywordSearch.dispose());
+  const searchService = new SearchService(database, historyDatabase, quietReplies, historyKeywordSearch);
   const searchIndexStartedAt = Date.now();
   const searchIndexRebuilt = searchService.ensureIndex();
   debugLog.write('startup', 'search-index.ready', { elapsed_ms: Date.now() - searchIndexStartedAt, rebuilt: searchIndexRebuilt });
@@ -547,7 +567,6 @@ async function createApplicationResources(
   if (options.historyHomeDir) historySourceService.enableDefaultSources(options.historyHomeDir);
   else historySourceService.enableDefaultSources(undefined, resolvedEnv);
   const historyImportService = new AgentHistoryImportService(database, historyDiscovery, timeline, undefined, database, historySourceService);
-  const historyReadService = new AgentHistoryReadService(historyDatabase, quietReplies);
   integrated.setHistoryReadService(historyReadService);
   const socketPath = path.join(options.appDataPath, 'mcp.sock');
   const autoSummaries = new AutoSummaryService(database, settings, terminal, new AutoSummaryRunner(database, resolvedEnv, openCodeServer), notifyWorkbenchChanged, Date.now, historyDatabase);
@@ -587,8 +606,9 @@ async function createApplicationResources(
     installer: new ChromeInstaller(path.join(browserDirectory, 'chrome'), () => notifyChanged(['browser'])),
     onChanged: () => notifyChanged(['browser']),
     raiseHelp: (processId, reason) => raiseNotification({ processId, source: 'mcp', kind: 'attention', urgency: 'high', title: 'Needs you in its browser', body: reason, dedupeKey: 'browser-help' }),
-    resolveHelp: (processId) => { notificationService.resolve({ process_id: processId, kinds: ['attention'] }); },
-    messageAgent: (processId, text) => sendAgentInput(database, terminal, { process_id: processId, kind: 'text', text, submit: true }, integrated),
+    resolveHelp: (processId) => { notificationService.resolve({ process_id: processId, dedupe_key: 'browser-help' }); },
+    // Answering the browser request leaves the agent's other requests open.
+    messageAgent: (processId, text) => sendAgentInput(database, terminal, { process_id: processId, kind: 'text', text, submit: true, preserve_attention: true }, integrated),
     isLive: (sessionId) => Boolean(database.connection.prepare('select 1 from sessions where id = ? and exited_at is null').get(sessionId)),
     env: resolvedEnv
   });
@@ -643,7 +663,7 @@ async function createApplicationResources(
     }, 1_000);
   };
   defer(() => { if (reaping) clearTimeout(reaping); reapSessions = null; });
-  const historySearch = new HybridHistorySearchService(historyReadService, historyDatabase, semanticSearchService);
+  const historySearch = new HybridHistorySearchService(historyReadService, historyDatabase, semanticSearchService, historyKeywordSearch);
   const historyWatcher = new AgentHistoryWatcherService({
     enabledWatchSources: () => historySourceService.enabledWatchSources(),
     import: (input) => historyImportQueue.import(input)
@@ -674,15 +694,39 @@ async function createApplicationResources(
     log: (event, data) => debugLog.write('mcp-servers', event, data)
   });
   defer(() => mcpOAuth.dispose());
+  const mcpHub = new McpHubService(mcpServerRegistry, mcpOAuth, {
+    env: resolvedEnv,
+    onCatalogChanged: () => mcpSocketServer?.notifyCatalogChanged(),
+    log: (event, data) => debugLog.write('mcp-hub', event, data)
+  });
+  defer(() => mcpHub.dispose());
+  const mcpPermissionGate = new McpPermissionGate(mcpServerRegistry, {
+    onChanged: (processId) => integrated.notifyMcpPermissionsChanged(processId),
+    onRuleSaved: () => notifyChanged(['mcp-servers'])
+  });
+  defer(() => mcpPermissionGate.dispose());
+  integrated.setMcpPermissions(mcpPermissionGate);
+  let mcpRegistry: McpToolRegistry | null = null;
+  let mcpCodeMode: McpCodeModeService | null = null;
   // Only Patterm's own servers: the user manages native Codex servers in Codex.
   defer(codexAppServer.onMcpStartupFailure((processId, failure) => {
-    const server = mcpServerRegistry.forHarness('codex').find((entry) => entry.name === failure.server);
+    const codexServers = mcpServerRegistry.forHarness('codex');
+    const server = codexServers.find((entry) => entry.name === failure.server)
+      ?? codexServers.find((entry) =>
+        failure.server === `patterm_${entry.name}`
+        || (failure.server.startsWith(`patterm_${entry.name}_`) && /^\d+$/.test(failure.server.slice(`patterm_${entry.name}_`.length)))
+      );
     if (server) raiseNotification({ processId, source: 'runtime', kind: 'failure', ...codexMcpStartupNotice(server, failure.error), dedupeKey: `mcp-startup:${server.name}` });
   }));
   const mcpServers = new McpServerActions(mcpServerRegistry, mcpOAuth, new McpServerImportService(mcpServerRegistry, { env: resolvedEnv }), {
     redirectsToOrigin: Boolean(options.publicOrigin),
     env: resolvedEnv,
-    onChanged: () => notifyChanged(['mcp-servers'])
+    hub: mcpHub,
+    pattermTools: () => mcpRegistry?.publicTools() ?? [],
+    onChanged: () => {
+      notifyChanged(['mcp-servers']);
+      mcpSocketServer?.notifyCatalogChanged();
+    }
   });
   const launchingIdentities = new LaunchingMcpIdentities();
   const mcpServerHandlers = mcpServers.socketHandlers(new McpHelperAccess(database, (token) => openCodeServer.isBridgeToken(token), launchingIdentities));
@@ -762,6 +806,11 @@ async function createApplicationResources(
   defer(() => botRelay.dispose());
   botRelay.start();
   events.on('notifications:changed', (change: NotificationChange) => botRelay.handleNotification(change));
+  // Bots with Discord on answer mentions and DMs there. Connections open
+  // once the MCP socket is up, so a message can start a bot that's down.
+  const discord = new DiscordService(database, settings, new DiscordTokenStore(options.appDataPath), bots, integrated,
+    { log: (event, data) => debugLog.write('discord', event, data) });
+  defer(() => discord.dispose());
   const processLauncher = new ProcessLauncher({
     fence: launchFence,
     database,
@@ -893,8 +942,11 @@ async function createApplicationResources(
   });
   defer(() => routines.dispose());
 
-  const usage = new UsageService(database, historyDatabase);
+  const usage = new UsageService(database, historyDatabase, () => new Map(settings.bots().bots.map((bot) => [bot.id, bot.name])), () => settings.usagePlanSettings());
   defer(() => usage.dispose());
+  const usageAlerts = new UsageAlertService({ database, usage, settings: () => settings.usagePlanSettings(), raise: (input) => notificationService.raise(input) });
+  usageAlerts.start();
+  defer(() => usageAlerts.dispose());
   // Summing transcript usage takes seconds on a large history; do it once
   // after startup settles, so the usage page opens straight away.
   const warmUsage = setTimeout(() => {
@@ -903,6 +955,7 @@ async function createApplicationResources(
   warmUsage.unref?.();
   defer(() => clearTimeout(warmUsage));
   const antigravityQuotas = new AntigravityQuotaService({ database, usage, env: resolvedEnv, debugLog });
+  antigravityQuotas.startPolling();
   defer(() => antigravityQuotas.dispose());
   integrated.setUsage(usage);
   const mcp = createMcpRegistry({
@@ -919,6 +972,7 @@ async function createApplicationResources(
     transcriptImages,
     figureVideos,
     figureTemplates: new FigureTemplateService(database),
+    renderedFigures: new RenderedFigureStore(database),
     ...(options.pagePreviewer ? { pagePreviewer: options.pagePreviewer } : {}),
     settings,
     harnessPresets,
@@ -945,8 +999,29 @@ async function createApplicationResources(
     routines,
     assistantMemory,
     launchingIdentities,
-    crossHost
+    crossHost,
+    discord,
+    codeMode: () => mcpCodeMode
   });
+  mcpRegistry = mcp;
+  mcpCodeMode = new McpCodeModeService(
+    mcp,
+    mcpServerRegistry,
+    mcpHub,
+    mcpPermissionGate,
+    (context) => {
+      const identity = context.identity;
+      if (!identity) return { harness: null, processId: null };
+      const launchingHarness = launchingIdentities.harness(identity);
+      const row = database.connection.prepare('select harness, process_id from sessions where mcp_identity = ? and exited_at is null')
+        .get(identity) as { harness: string | null; process_id: string | null } | undefined;
+      return {
+        harness: row?.harness ?? launchingHarness ?? null,
+        processId: row?.process_id ?? null
+      };
+    },
+    notifyChanged
+  );
   registerAutoSummaryControl(mcp, autoSummaryActions);
   registerSemanticSearchTools(mcp, semanticSearchActions);
   registerTabLayoutTools(mcp, new TabLayoutActions(database, settings));
@@ -972,7 +1047,7 @@ async function createApplicationResources(
     }),
     update: new UpdateOnboardingAction(settings)
   });
-  registerBotTools(mcp, bots, botRelay, settings, (event, data) => debugLog.write('bots', event, data), () => remote.remoteBots());
+  registerBotTools(mcp, bots, botRelay, settings, (event, data) => debugLog.write('bots', event, data), () => remote.remoteBots(), () => discord.reconcile());
   const releaseInstall = detectReleaseInstall(options.appRoot);
   const updateMode = options.runtime === 'node' ? 'server' : 'desktop';
   const updates = new UpdateService({
@@ -1059,6 +1134,7 @@ async function createApplicationResources(
   // resumed. Their launches need the MCP socket. Started before timers
   // activate, so it holds the bots' timers until their new sessions adopt them.
   void bots.ensureAll();
+  discord.reconcile();
   timers.activate();
   routines.activate();
   projectSnoozes.activate();
@@ -1073,6 +1149,7 @@ async function createApplicationResources(
       debugLog,
       harnessDiscovery,
       modelCatalog,
+      modelPrices,
       historyImportQueue,
       historyWatcher,
       timeline,
@@ -1230,12 +1307,15 @@ async function runBackgroundStartup(input: {
   debugLog: DebugLogService;
   harnessDiscovery: HarnessDiscoveryService;
   modelCatalog: HarnessModelCatalogService;
+  modelPrices: ModelPriceService;
   historyImportQueue: AgentHistoryImportQueueService;
   historyWatcher: AgentHistoryWatcherService;
   timeline: TimelineService;
   notifyChanged: () => void;
 }): Promise<void> {
   queueHistoryStartupImport(input);
+  // API prices for the Usage page, from a public list, refreshed daily.
+  input.modelPrices.start();
 
   const discoveryStartedAt = Date.now();
   try {

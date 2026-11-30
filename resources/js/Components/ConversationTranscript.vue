@@ -106,6 +106,7 @@
                     <template v-if="item.groupSummary?.count">
                       <span class="shrink-0 text-muted-foreground"><ShimmerText v-if="item.groupRunning" text="Using" /><template v-else>Used</template></span>
                       <span class="min-w-0 truncate font-[440] text-foreground" :title="item.groupSummary.label"><template v-for="(tool, index) in item.groupSummary.tools" :key="tool.title">{{ index ? ', ' : '' }}<template v-if="tool.count > 1"><OdometerNumber :value="tool.count" />{{ ' ' }}</template>{{ tool.base }}<span v-if="tool.names" class="transcript-tool-names">{{ ' ' }}{{ tool.names }}</span></template></span>
+                      <span v-if="item.groupSummary.failed" class="shrink-0 text-destructive">· <OdometerNumber :value="item.groupSummary.failed" /> failed</span>
                     </template>
                     <template v-else>
                       <span class="shrink-0 font-[440] text-foreground"><ShimmerText v-if="item.groupRunning" text="Thinking" /><template v-else>Thought</template></span>
@@ -189,7 +190,7 @@ import {
 } from './ui/message-scroller';
 import ConversationToolRow from './ConversationToolRow.vue';
 import ToolCollapse from './ToolCollapse.vue';
-import { figureAnsweredKey, figuresKey } from '../lib/htmlFigure';
+import { figureAnsweredKey, figuresKey, type TranscriptFigureEntry } from '../lib/htmlFigure';
 import ConversationThoughtRow from './ConversationThoughtRow.vue';
 import ConversationMessageFooter from './ConversationMessageFooter.vue';
 import ShimmerText from './ShimmerText.vue';
@@ -204,6 +205,7 @@ import { touchScreen } from '../lib/touch';
 import {
   groupTranscriptMessages,
   isSavedFigure,
+  executeFigures,
   figureId,
   figureAnswers,
   normaliseTranscriptAttachments,
@@ -225,11 +227,16 @@ const emit = defineEmits<{ 'load-older': []; 'retry-message': [messageId: string
 
 // Pages by id, drawn where a reply places [patterm_figure:<id>].
 const figures = computed(() => {
-  const byId = new Map<string, TranscriptMessage>();
+  const byId = new Map<string, TranscriptFigureEntry>();
   for (const message of props.messages) {
-    if (message.kind === 'tool' && isSavedFigure(message.tool)) {
+    if (message.kind !== 'tool') continue;
+    if (isSavedFigure(message.tool)) {
       const id = figureId(message.tool);
-      if (id) byId.set(id, message);
+      if (id) byId.set(id, { key: message.id, message });
+      continue;
+    }
+    for (const figure of executeFigures(message.tool)) {
+      byId.set(figure.id, { key: `${message.id}:${figure.id}:${figure.sha256}`, sha256: figure.sha256 });
     }
   }
   return byId;

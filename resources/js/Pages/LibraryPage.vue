@@ -1,13 +1,15 @@
 <template>
-  <!-- A phone's Library: everything its list leaves out, the project's pages
-       and then the app's. One flat list, so nothing needs a heading. A desktop
-       opens the same rows as the sidebar's Library menu. -->
+  <!-- A phone's Library: the project's pages first, then Patterm's app-wide
+       destinations under a calm divider. A desktop opens the project's rows
+       in the sidebar's Library menu. -->
   <div class="h-full min-h-0 overflow-y-auto">
     <nav aria-label="Library" class="mx-auto w-full max-w-xl px-2 pb-[calc(1.5rem+env(safe-area-inset-bottom))] pt-px sm:px-6 sm:pt-6">
       <h1 v-if="!phoneLayout" class="mb-2 px-3 text-[14.5px] font-medium">Library</h1>
+      <p v-else class="px-3 pb-1 pt-2 text-[11.5px] font-medium uppercase tracking-wider text-muted-foreground/70">Project</p>
       <LibraryRows />
-      <!-- On a desktop these sit behind the bar's ⋯. -->
       <template v-if="phoneLayout">
+        <div class="mx-3 my-2 border-t border-white/[0.06]" />
+        <p class="px-3 pb-1 pt-1 text-[11.5px] font-medium uppercase tracking-wider text-muted-foreground/70">Patterm</p>
         <RouterLink :to="{ name: 'routines' }" :class="ROW">
           <CalendarClock :class="ICON" />
           <span class="min-w-0 flex-1 truncate">Scheduled</span>
@@ -28,7 +30,6 @@
           <ListChecks :class="ICON" />
           <span class="min-w-0 flex-1 truncate">Get started</span>
         </button>
-        <SidebarViewOptions label="List options" :trigger-class="cn(ROW, 'justify-start [&>svg]:ml-auto')" />
       </template>
     </nav>
   </div>
@@ -39,9 +40,7 @@ import { computed, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { CalendarClock, Gauge, ListChecks, Settings } from 'lucide-vue-next';
 import { useOnboarding } from '../Composables/useOnboarding';
-import { cn } from '@/lib/utils';
 import LibraryRows from '../Components/LibraryRows.vue';
-import SidebarViewOptions from '../Components/Sidebar/SidebarViewOptions.vue';
 import { phoneLayout } from '../lib/phoneLayout';
 import { listRoutines, type RoutineRecord } from '../lib/routines';
 import { useUpdates } from '../lib/updates';

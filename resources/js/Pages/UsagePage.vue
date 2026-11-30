@@ -21,34 +21,12 @@
           </div>
 
           <template v-else>
-            <section aria-label="Remaining quota">
-              <p class="mb-2 text-xs text-muted-foreground">Remaining</p>
+            <section aria-label="Remaining quota" class="space-y-3">
+              <p class="text-xs text-muted-foreground">Remaining</p>
               <p v-if="!summary.limits.length" class="text-xs text-muted-foreground">
-                No quota windows seen yet. Claude reports them during Integrated sessions; Codex records them in its transcripts. Antigravity refreshes them from its native CLI when you open this page.
+                No quota windows seen yet. Claude reports them during Integrated sessions; Codex records them in its transcripts. Antigravity reports them from its native CLI, which Patterm asks regularly.
               </p>
-              <ul v-else class="-mx-2">
-                <li v-for="limit in summary.limits" :key="`${limit.harness}:${limit.label}`" class="rounded-md px-2 py-2 hover:bg-white/[0.03]" data-component="usage-limit">
-                  <div class="flex items-baseline gap-2 text-sm">
-                    <span class="font-medium">{{ harnessLabel(limit.harness) }}</span>
-                    <span class="text-muted-foreground">{{ limit.label }}</span>
-                    <span class="ml-auto tabular-nums" :class="limit.expired ? 'text-muted-foreground' : toneClass(limit.usedPercent)">
-                      {{ limit.expired ? 'Reset' : `${remaining(limit)}% left` }}
-                    </span>
-                  </div>
-                  <div class="mt-1.5 h-1 overflow-hidden rounded-full bg-white/[0.06]">
-                    <div v-if="!limit.expired" class="h-full rounded-full" :class="barClass(limit.usedPercent)" :style="{ width: `${Math.min(100, Math.max(0, limit.usedPercent))}%` }" />
-                  </div>
-                  <div class="mt-1 flex flex-wrap items-baseline gap-x-3 text-[11px] text-muted-foreground/80">
-                    <!-- Each part wraps whole, breaking only between parts. -->
-                    <p class="min-w-0">
-                      <span v-if="limit.expired" class="whitespace-nowrap">Window reset since last seen</span>
-                      <span v-else-if="limit.resetsAt" class="whitespace-nowrap">Resets in {{ untilLabel(limit.resetsAt, now) }}</span>
-                      <template v-if="pace(limit)"> · <span class="whitespace-nowrap">{{ pace(limit) }}</span></template>
-                    </p>
-                    <span class="ml-auto whitespace-nowrap">Seen {{ relativeTime(limit.observedAt, now) }}</span>
-                  </div>
-                </li>
-              </ul>
+              <QuotaCard v-for="group in quotaGroups(summary.limits)" :key="group.harness" :group="group" :plan="summary.plans?.find((plan) => plan.harness === group.harness) ?? null" :now="now" :link="threadLink" />
             </section>
 
             <section aria-label="Token usage">
@@ -161,17 +139,18 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { useRoute } from 'vue-router';
+import { RouterLink, useRoute, type RouteLocationRaw } from 'vue-router';
 import { ArrowLeft } from 'lucide-vue-next';
 import SettingsChoice from '../Components/settings/SettingsChoice.vue';
 import { Button } from '../Components/ui/button';
+import QuotaCard from '../Components/QuotaCard.vue';
 import UsageDailyChart from '../Components/UsageDailyChart.vue';
 import { useWorkbenchNavigation } from '../Composables/useWorkbenchNavigation';
 import { relativeTime } from '../lib/format';
 import { readHosts, type PeerHost } from '../lib/hosts';
 import { compactTokens } from '../lib/integratedUsage';
 import { useTopicRefresh } from '../lib/serverQuery';
-import { formatUsd, harnessLabel, processedTokens, untilLabel, useUsage, type UsageLimit, type UsageMetric, type UsageRange, type UsageSkill, type UsageTokens } from '../lib/usage';
+import { formatUsd, harnessLabel, processedTokens, quotaGroups, useUsage, type QuotaThread, type UsageMetric, type UsageRange, type UsageSkill, type UsageTokens } from '../lib/usage';
 
 const RANGES: Array<{ days: UsageRange; label: string }> = [
   { days: 1, label: 'Today' },
@@ -264,24 +243,10 @@ const visibleSkills = computed(() => {
 });
 const largestSkill = computed(() => Math.max(1, ...(summary.value?.skills ?? []).map(skillUses)));
 
-function remaining(limit: UsageLimit): number {
-  return Math.max(0, Math.round(100 - limit.usedPercent));
-}
-function pace(limit: UsageLimit): string {
-  if (limit.exhaustsAt) return Date.parse(limit.exhaustsAt) > now.value ? `On pace to run out in ${untilLabel(limit.exhaustsAt, now.value)}` : '';
-  if (limit.projectedPercent === null) return '';
-  return `On pace for ${Math.max(0, Math.round(100 - limit.projectedPercent))}% left at reset`;
-}
-// Calm until the quota runs low.
-function toneClass(usedPercent: number): string {
-  if (usedPercent >= 90) return 'text-destructive';
-  if (usedPercent >= 75) return 'text-warning';
-  return 'text-foreground/80';
-}
-function barClass(usedPercent: number): string {
-  if (usedPercent >= 90) return 'bg-destructive';
-  if (usedPercent >= 75) return 'bg-warning';
-  return 'bg-foreground/50';
+// Conversations open in this host's history, so another host's have no link.
+function threadLink(thread: QuotaThread): RouteLocationRaw | null {
+  if (selectedHost.value || !thread.projectId) return null;
+  return { name: 'history', params: { projectId: thread.projectId }, query: { conversation: thread.conversationId } };
 }
 
 function goBack(): void {

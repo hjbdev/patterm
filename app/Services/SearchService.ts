@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import type { DatabaseService } from './DatabaseService';
 import type { AgentHistoryDb } from './AgentHistory/AgentHistoryDb';
-import { HistoryMessageVisibility } from './AgentHistory/HistoryMessageVisibility';
+import { AgentHistoryReadService } from './AgentHistory/AgentHistoryReadService';
+import { inProcessHistorySearch, type HistoryKeywordSearch } from './AgentHistory/HistoryKeywordSearch';
 
 const SEARCH_INDEX_CHUNK_SIZE = 500;
 const APP_SEARCH_INDEX_VERSION_KEY = 'search.app_artifacts_fts.version';
@@ -59,10 +60,15 @@ interface ArtifactRow {
 
 export class SearchService {
   private ftsRowsLookupAvailable: boolean | null = null;
-  private readonly visibility: HistoryMessageVisibility;
+  private readonly historySearch: Pick<HistoryKeywordSearch, 'artifacts'> | null;
 
-  constructor(private readonly database: DatabaseService, private readonly historyDatabase: AgentHistoryDb | null = null, quietReplies?: string) {
-    this.visibility = new HistoryMessageVisibility(quietReplies);
+  constructor(
+    private readonly database: DatabaseService,
+    private readonly historyDatabase: AgentHistoryDb | null = null,
+    quietReplies?: string,
+    historySearch?: Pick<HistoryKeywordSearch, 'artifacts'>
+  ) {
+    this.historySearch = historySearch ?? (historyDatabase ? inProcessHistorySearch(new AgentHistoryReadService(historyDatabase, quietReplies)) : null);
   }
 
   private hasFtsRowsLookup(): boolean {
@@ -135,7 +141,7 @@ export class SearchService {
     }
   }
 
-  search(input: SearchInput): SearchResponse {
+  async search(input: SearchInput): Promise<SearchResponse> {
     const query = buildFtsQuery(input.query);
     if (!query) {
       return { query: input.query, results: [], groups: {} };
@@ -172,11 +178,7 @@ export class SearchService {
       `
       )
       .all(params) as SearchRow[];
-    const historyRows = this.historyDatabase
-      ? this.historyDatabaseAvailable()
-        ? this.searchHistory(input, query)
-        : []
-      : [];
+    const historyRows = await this.searchHistory(input);
 
     const results = [...rows, ...historyRows]
       .sort((a, b) => a.score - b.score)
@@ -487,38 +489,17 @@ export class SearchService {
     }
   }
 
-  private searchHistory(input: SearchInput, query: string): SearchRow[] {
-    if (!this.historyDatabase) return [];
-    const filters = ['conversation_history_fts match @query'];
-    const params: Record<string, unknown> = { query, limit: input.limit };
-    if (input.project_id) {
-      filters.push('project_id = @project_id');
-      params.project_id = input.project_id;
-    }
-    if (input.kinds?.length) {
-      const historyKinds = input.kinds.filter((kind) => kind === 'conversation' || kind === 'conversation_message');
-      if (historyKinds.length === 0) return [];
-      filters.push(`kind in (${historyKinds.map((_, index) => `@history_kind_${index}`).join(', ')})`);
-      historyKinds.forEach((kind, index) => {
-        params[`history_kind_${index}`] = kind;
-      });
-    }
+  // History rows join the app's own. Search still answers from the app's
+  // records when history search fails.
+  private async searchHistory(input: SearchInput): Promise<SearchRow[]> {
+    if (!this.historySearch) return [];
     try {
-      filters.push(this.visibility.searchPredicate(this.historyDatabase.connection));
-      return this.historyDatabase.connection.prepare(`
-        select
-          kind,
-          owner_id,
-          conversation_id,
-          project_id,
-          coalesce(title, '') as title,
-          snippet(conversation_history_fts, 5, '[', ']', '...', 24) as preview,
-          bm25(conversation_history_fts) as score
-        from conversation_history_fts
-        where ${filters.join(' and ')}
-        order by score asc
-        limit @limit
-      `).all(params) as SearchRow[];
+      return await this.historySearch.artifacts({
+        query: input.query,
+        limit: input.limit,
+        ...(input.project_id ? { project_id: input.project_id } : {}),
+        ...(input.kinds ? { kinds: input.kinds } : {})
+      });
     } catch {
       return [];
     }

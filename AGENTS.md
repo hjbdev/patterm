@@ -114,10 +114,12 @@ help
 session_context
 ```
 
-Antigravity is the one exception: it drops MCP tools past a shared size
-budget, so its sessions declare a core set and reach the rest through `help`
-(which lists them) and `call`. Both shims, `mcp/shim.ts` and the native
-`patterm_mcp.rs`, implement it and must stay in step.
+Harnesses without native code mode (Antigravity, Codex, and Claude) declare
+Patterm's core orchestration tools directly plus `help` and `execute`, running
+peripheral Patterm tools and code-mode external MCP servers inside a confined
+Psychoscript sandbox with per-tool permissions. OpenCode keeps its native code
+mode. Both shims, `mcp/shim.ts` and the native `patterm_mcp.rs`, implement the
+core tool filter and must stay in step.
 
 Every tool name is snake_case, so it reads the same in every harness. Never
 register a tool with dots in its name. Call namespaced tools directly, such as:

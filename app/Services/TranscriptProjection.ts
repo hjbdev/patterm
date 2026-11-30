@@ -8,7 +8,7 @@ import type { AgentCapabilitiesDto } from '../Agents/AgentCapabilitiesDto';
 import { normaliseGoal, type IntegratedGoal, type IntegratedGoalSupport } from './IntegratedGoal';
 export * from './IntegratedGoal';
 
-export type TranscriptToolFamily = 'shell' | 'read' | 'list' | 'glob' | 'grep' | 'edit' | 'write' | 'patch' | 'web' | 'task' | 'todo' | 'skill' | 'mcp' | 'generic';
+export type TranscriptToolFamily = 'shell' | 'read' | 'list' | 'glob' | 'grep' | 'edit' | 'write' | 'patch' | 'web' | 'task' | 'todo' | 'handoff' | 'skill' | 'mcp' | 'generic';
 export type TranscriptToolStatus = 'running' | 'completed' | 'failed' | 'pending';
 
 export interface TranscriptToolFile {
@@ -54,10 +54,12 @@ export interface TranscriptTool {
   patch?: string;
   changes?: { additions: number; deletions: number };
   files?: TranscriptToolFile[];
+  // Plan text presented on a plan-mode handoff card.
+  plan?: string;
   // Images the tool returned, such as a read screenshot.
   images?: TranscriptImage[];
   // A todo or plan tool's list, in order.
-  checklist?: Array<{ text: string; status: 'pending' | 'in_progress' | 'completed' }>;
+  checklist?: Array<{ text: string; status: 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed' }>;
 }
 
 export interface TranscriptMessage {
@@ -106,6 +108,68 @@ export interface TranscriptAttachment {
   sha256?: string;
   mime?: string;
   image: boolean;
+}
+
+export interface IntegratedWorkflowPhase {
+  index: number;
+  title: string;
+  status?: 'pending' | 'running' | 'completed' | 'failed';
+}
+
+export interface IntegratedWorkflowAgent {
+  id: string;
+  label: string;
+  phaseIndex?: number;
+  phaseTitle?: string;
+  model?: string;
+  state: 'pending' | 'running' | 'completed' | 'failed';
+  durationMs?: number;
+  tokens?: number;
+  toolCalls?: number;
+  prompt?: string;
+  result?: string;
+  taskId?: string;
+  inspectable?: boolean;
+}
+
+export interface IntegratedWorkflowOutput {
+  title?: string;
+  status: 'running' | 'completed' | 'failed' | 'stopped';
+  phases: IntegratedWorkflowPhase[];
+  agents: IntegratedWorkflowAgent[];
+  logs?: string[];
+  result?: string;
+  durationMs?: number;
+  totalTokens?: number;
+  totalToolCalls?: number;
+  summary?: string;
+}
+
+export interface IntegratedBoardMember {
+  name: string;
+  role?: string;
+  model?: string;
+  status: 'working' | 'waiting' | 'stopped' | 'killed';
+  taskId?: string;
+  inspectable?: boolean;
+  waitSince?: number;
+  workspaceMode?: string;
+}
+
+export interface IntegratedBoardMessage {
+  seq: number;
+  agent: string;
+  time?: string;
+  kind?: string;
+  text: string;
+}
+
+export interface IntegratedBoardOutput {
+  title?: string;
+  swarmId?: string;
+  backend?: string;
+  members: IntegratedBoardMember[];
+  messages: IntegratedBoardMessage[];
 }
 
 export interface IntegratedPermission {
@@ -238,6 +302,7 @@ export interface IntegratedQueuedMessage {
 // the native revision order, so clients re-read the snapshot without
 // advancing their revision.
 export const HELD_QUEUE_EVENT_ID = 'patterm_held_queue';
+export const MCP_PERMISSION_EVENT_ID = 'patterm_mcp_permission';
 
 export interface ConversationProjection {
   messages: TranscriptMessage[];
@@ -958,8 +1023,9 @@ const TOOL_FAMILY_BY_NAME: Record<string, TranscriptToolFamily> = {
   write: 'write', writefile: 'write', createfile: 'write', create: 'write', save: 'write',
   patch: 'patch', applypatch: 'patch', filechange: 'patch', diff: 'patch',
   webfetch: 'web', websearch: 'web', searchweb: 'web', fetch: 'web', browse: 'web', readwebpage: 'web',
-  task: 'task', agent: 'task', subagent: 'task', invokesubagent: 'task', runworkflow: 'task', delegate: 'task', subagentactivity: 'task',
-  todowrite: 'todo', todoread: 'todo', todo: 'todo', updateplan: 'todo', taskcreate: 'todo', taskupdate: 'todo', tasklist: 'todo', taskget: 'todo',
+  task: 'task', agent: 'task', subagent: 'task', invokesubagent: 'task', runworkflow: 'task', workflow: 'task', swarm: 'task', delegate: 'task', subagentactivity: 'task',
+  todowrite: 'todo', todoread: 'todo', todo: 'todo', updateplan: 'todo', updatesteps: 'todo', taskcreate: 'todo', taskupdate: 'todo', tasklist: 'todo', taskget: 'todo',
+  enterplanmode: 'handoff', exitplanmode: 'handoff',
   skill: 'skill', useskill: 'skill',
   mcptoolcall: 'mcp', dynamictoolcall: 'mcp', callmcptool: 'mcp'
 };
@@ -967,7 +1033,7 @@ const TOOL_FAMILY_BY_NAME: Record<string, TranscriptToolFamily> = {
 const TOOL_TITLES: Record<TranscriptToolFamily, string> = {
   shell: 'Bash', read: 'Read', list: 'List', glob: 'Glob', grep: 'Search',
   edit: 'Edit', write: 'Write', patch: 'File changes', web: 'Fetch',
-  task: 'Task', todo: 'Todos', skill: 'Skill', mcp: 'MCP', generic: 'Tool'
+  task: 'Task', todo: 'Todos', handoff: 'Handoff', skill: 'Skill', mcp: 'MCP', generic: 'Tool'
 };
 
 export function buildTranscriptTool(name: string, detail: { input?: unknown; state?: unknown; result?: unknown; images?: unknown; row?: Record<string, unknown> }, output: string): TranscriptTool {
@@ -978,11 +1044,12 @@ export function buildTranscriptTool(name: string, detail: { input?: unknown; sta
   const family = toolFamily(name, input, row);
   const status = toolStatus(state, output);
   const changeSet = toolChangeSet(family, input, state, detail.result);
-  const target = toolTarget(family, name, input, row, detail.result);
+  const handoff = family === 'handoff' ? toolHandoff(name, input, row, detail.result) : null;
+  const target = handoff?.target ?? toolTarget(family, name, input, row, detail.result);
   const args = toolArgs(family, input);
   const command = family === 'shell' ? firstString(input.command, input.cmd, input.CommandLine, row.command) : undefined;
   const error = toolError(state, row, output);
-  const title = family === 'generic' && name ? name : TOOL_TITLES[family];
+  const title = handoff?.title ?? (family === 'generic' && name ? name : TOOL_TITLES[family]);
   const checklist = family === 'todo' ? toolChecklist(input) : [];
   // Projected rows name their images; native rows (OpenCode) keep them as
   // stored file parts of the tool result.
@@ -1000,6 +1067,7 @@ export function buildTranscriptTool(name: string, detail: { input?: unknown; sta
     ...(command ? { command } : {}),
     ...(output ? { output } : {}),
     ...(error ? { error } : {}),
+    ...(handoff?.plan ? { plan: handoff.plan } : {}),
     ...(images.length ? { images } : {}),
     ...(checklist.length ? { checklist, target: checklistSummary(checklist) } : {}),
     ...(changeSet ? { patch: changeSet.patch, changes: { additions: changeSet.additions, deletions: changeSet.deletions }, ...(changeSet.files.length ? { files: changeSet.files } : {}) } : {})
@@ -1026,23 +1094,50 @@ function imageHash(value: unknown): string | undefined {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) ? value : undefined;
 }
 
-// Claude's TodoWrite (todos: content/status/activeForm) and Codex update_plan
-// (plan: step/status) share one checklist shape.
+// Claude's TodoWrite (todos: content/status/activeForm), Codex update_plan
+// (plan: step/status), and Antigravity update_steps (steps: title/status) share one checklist shape.
 function toolChecklist(input: Record<string, unknown>): NonNullable<TranscriptTool['checklist']> {
-  const items = Array.isArray(input.todos) ? input.todos : Array.isArray(input.plan) ? input.plan : [];
+  const items = Array.isArray(input.todos) ? input.todos : Array.isArray(input.plan) ? input.plan : Array.isArray(input.steps) ? input.steps : [];
   return items.map(record).flatMap((item) => {
-    const text = firstString(item.content, item.step, item.subject, item.text);
+    const text = firstString(item.content, item.step, item.subject, item.title, item.text);
     if (!text) return [];
     const raw = String(item.status ?? '').replace(/[^a-z]/gi, '').toLowerCase();
-    const status = raw === 'completed' || raw === 'done' ? 'completed' as const : raw === 'inprogress' ? 'in_progress' as const : 'pending' as const;
+    const status = raw === 'completed' || raw === 'done' ? 'completed' as const
+      : raw === 'inprogress' ? 'in_progress' as const
+        : raw === 'skipped' ? 'skipped' as const
+          : raw === 'failed' || raw === 'error' ? 'failed' as const
+            : 'pending' as const;
     return [{ text: status === 'in_progress' ? firstString(item.activeForm) ?? text : text, status }];
   });
 }
 
 function checklistSummary(checklist: NonNullable<TranscriptTool['checklist']>): string {
   const done = checklist.filter((item) => item.status === 'completed').length;
+  const failed = checklist.filter((item) => item.status === 'failed').length;
   const current = checklist.find((item) => item.status === 'in_progress');
-  return `${done}/${checklist.length} done${current ? ` · ${current.text}` : ''}`;
+  const detail = failed ? ` · ${failed} failed` : current ? ` · ${current.text}` : '';
+  return `${done}/${checklist.length} done${detail}`;
+}
+
+function firstHandoffLine(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const line = value.split(/\r?\n/).map((part) => part.replace(/^#+\s*/, '').trim()).find(Boolean);
+  if (!line) return undefined;
+  return line.length > 120 ? `${line.slice(0, 117)}…` : line;
+}
+
+function toolHandoff(name: string, input: Record<string, unknown>, row: Record<string, unknown>, result?: unknown): { title: string; target?: string; plan?: string } {
+  const key = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const entering = key === 'enterplanmode';
+  const title = entering ? 'Enter plan mode' : 'Exit plan mode';
+  const plan = !entering ? firstString(input.plan, record(result).plan, row.plan) : undefined;
+  const reason = firstString(input.reason, input.summary, input.message, row.reason);
+  const target = firstHandoffLine(reason ?? plan) ?? firstString(input.planFilePath, input.filePath);
+  return {
+    title,
+    ...(target ? { target } : {}),
+    ...(plan ? { plan } : {})
+  };
 }
 
 function toolFamily(name: string, input: Record<string, unknown>, row: Record<string, unknown>): TranscriptToolFamily {
@@ -1073,6 +1168,8 @@ const CLAUDE_MCP = /^mcp__(.+?)__(.+)$/;
 const AGY_PATTERM_MCP = /^mcp_(patterm)_(.+)$/;
 const AGY_GENERIC_MCP = /^mcp_(.+)$/;
 const OPENCODE_BRIDGE = /^patterm_[0-9a-f]{12}_(.+)$/;
+const PATTERM_PREFIXED = /^(patterm[\w-]*)[:.]\s*(.+)$/i;
+const PATTERM_SERVER = /^patterm[\w-]*$/i;
 
 function mcpNameParts(name: string): { server?: string | undefined; tool?: string | undefined } {
   const claude = CLAUDE_MCP.exec(name);
@@ -1082,7 +1179,57 @@ function mcpNameParts(name: string): { server?: string | undefined; tool?: strin
   const agy = AGY_GENERIC_MCP.exec(name);
   if (agy) return { tool: agy[1] };
   const bridge = OPENCODE_BRIDGE.exec(name);
-  return bridge ? { server: 'patterm', tool: bridge[1] } : {};
+  if (bridge) return { server: 'patterm', tool: bridge[1] };
+  const prefixed = PATTERM_PREFIXED.exec(name);
+  return prefixed ? { server: prefixed[1], tool: prefixed[2] } : {};
+}
+
+function parseJsonArgs(value: unknown): Record<string, unknown> {
+  if (typeof value === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return record(parsed);
+    } catch {
+      return {};
+    }
+  }
+  return record(value);
+}
+
+function stripToolSummary(value: Record<string, unknown>): Record<string, unknown> {
+  if (!('toolSummary' in value)) return value;
+  const { toolSummary: _summary, ...rest } = value;
+  return rest;
+}
+
+export interface UnwrappedMcpCall {
+  server?: string | undefined;
+  tool?: string | undefined;
+  args: Record<string, unknown>;
+  patterm: boolean;
+}
+
+// Normalises MCP tool calls across Claude, Codex, OpenCode, Antigravity
+// (direct and lazy call_mcp_tool), and Patterm's Antigravity gateway (`call`).
+export function unwrapMcpCall(name: string, rawInput: unknown, row: Record<string, unknown> = {}): UnwrappedMcpCall {
+  const input = record(rawInput);
+  const parts = mcpNameParts(name);
+  const server = firstString(row.server, parts.server, input.server, input.ServerName);
+  let tool = firstString(row.tool, parts.tool, input.tool, input.ToolName, input.name);
+  const wrapped = !parts.tool && !row.tool && (typeof input.server === 'string' || typeof input.ServerName === 'string');
+  let args = wrapped
+    ? parseJsonArgs(input.arguments ?? input.Arguments ?? input.args ?? input.input)
+    : rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
+      ? stripToolSummary(input)
+      : parseJsonArgs(rawInput);
+  args = stripToolSummary(args);
+  const patterm = Boolean(server && PATTERM_SERVER.test(server));
+  // Antigravity's Patterm gateway calls `call({ tool, arguments })`.
+  if (patterm && tool === 'call' && typeof args.tool === 'string' && args.tool) {
+    tool = args.tool;
+    args = stripToolSummary(parseJsonArgs(args.arguments ?? args.args));
+  }
+  return { server, tool, args, patterm };
 }
 
 function toolTarget(family: TranscriptToolFamily, name: string, input: Record<string, unknown>, row: Record<string, unknown>, result?: unknown): string | undefined {
@@ -1093,13 +1240,11 @@ function toolTarget(family: TranscriptToolFamily, name: string, input: Record<st
   }
   if (family === 'glob' || family === 'grep') return firstString(input.pattern, input.query, input.glob, input.regex);
   if (family === 'web') return firstString(input.url, input.query);
-  if (family === 'task') return firstString(input.description, input.Role, input.role, input.Description, input.prompt, input.Prompt, input.task);
+  if (family === 'task') return firstString(input.description, input.Role, input.role, input.Description, input.prompt, input.Prompt, input.task, input.title, input.Title, input.workflowName, input.brief, input.name, input.action);
   if (family === 'skill') return firstString(input.skill, input.name, input.id);
   if (family === 'mcp') {
-    const parts = mcpNameParts(name);
-    const server = firstString(input.server, input.ServerName, row.server, parts.server);
-    const tool = firstString(input.tool, input.ToolName, row.tool, parts.tool, input.name);
-    return [server, tool].filter(Boolean).join(': ') || undefined;
+    const call = unwrapMcpCall(name, input, row);
+    return [call.server, call.tool].filter(Boolean).join(': ') || undefined;
   }
   return firstString(input.path, input.Path, input.name, input.query, input.command, input.CommandLine, input.description, input.Description, input.Role, input.target, input.reason, input.task_id)
     ?? firstString(record(Array.isArray(input.questions) ? input.questions[0] : undefined).question);
@@ -1321,8 +1466,9 @@ export function nestSubagentMessages(messages: TranscriptMessage[]): TranscriptM
 }
 
 // Tool calls and the thinking between them collapse into one compact row,
-// even a single call. Order is kept, failures and subagents break the group
-// and stay visible, and a lone thought stays a normal row. The group id
+// even a single call. Order is kept, failed calls stay in the group (its
+// header counts them), subagents break the group so their nested transcript
+// stays visible, and a lone thought stays a normal row. The group id
 // follows its first member so live appends keep the row, its expansion, and
 // its counters stable.
 export function groupTranscriptMessages(input: TranscriptMessage[]): TranscriptRow[] {
@@ -1344,10 +1490,8 @@ export function groupTranscriptMessages(input: TranscriptMessage[]): TranscriptR
     if (message.role === 'assistant' && message.kind !== 'tool' && !message.text.trim()) continue;
     const tool = message.tool;
     if (message.kind === 'tool' && isQuietMemoryRead(tool)) continue;
-    // A subagent row keeps its own row so its nested transcript stays visible.
-    // An html_render call is a step like any other, rejected or not: its page
-    // appears only where the reply places it.
-    if (message.kind === 'reasoning' || (message.kind === 'tool' && tool && (tool.status !== 'failed' || isFigureTool(tool)) && !message.children?.length)) {
+    // A subagent or plan handoff keeps its own row instead of merging into a tool group.
+    if (message.kind === 'reasoning' || (message.kind === 'tool' && tool && !message.children?.length && tool.family !== 'handoff')) {
       group.push(message);
       continue;
     }
@@ -1357,6 +1501,27 @@ export function groupTranscriptMessages(input: TranscriptMessage[]): TranscriptR
   }
   flush();
   return result;
+}
+
+/**
+ * Reports whether the loaded transcript window is too sparse or starts mid-turn
+ * with a collapsed tool/reasoning burst, so callers can load earlier pages
+ * without leaving the triggering prompt hidden behind "Load earlier messages".
+ */
+export function needsEarlierTranscriptRows(
+  messages: readonly TranscriptMessage[],
+  options?: { minVisibleRows?: number; minConversationMessages?: number }
+): boolean {
+  const grouped = groupTranscriptMessages([...messages]);
+  if (grouped.length === 0 || grouped[0]!.kind === 'tools') return true;
+  let conversationMessages = 0;
+  for (const row of grouped) {
+    if (row.kind !== 'message') continue;
+    if (row.message.role === 'user' || (row.message.role === 'assistant' && row.message.kind !== 'reasoning')) {
+      conversationMessages += 1;
+    }
+  }
+  return grouped.length < (options?.minVisibleRows ?? 4) || conversationMessages < (options?.minConversationMessages ?? 2);
 }
 
 // A call to Patterm's html_render. Claude shows mcp__patterm__html_render,
@@ -1375,7 +1540,8 @@ export function isQuietMemoryRead(tool: TranscriptTool | undefined): boolean {
 }
 
 // The page an agent sent. Codex nests MCP arguments (sometimes as JSON text),
-// Antigravity wraps lazy calls in call_mcp_tool { ServerName, Arguments }, and
+// Antigravity wraps lazy calls in call_mcp_tool { ServerName, Arguments },
+// Patterm's Antigravity gateway wraps calls in call { tool, arguments }, and
 // Antigravity injects a harness-only toolSummary field on every MCP call.
 export function figureToolInput(tool: TranscriptTool): unknown {
   const input = tool.input && typeof tool.input === 'object' ? tool.input as Record<string, unknown> : null;
@@ -1384,6 +1550,15 @@ export function figureToolInput(tool: TranscriptTool): unknown {
   else if (input && typeof input.ServerName === 'string' && 'Arguments' in input) args = input.Arguments;
   if (typeof args === 'string') {
     try { args = JSON.parse(args); } catch { return null; }
+  }
+  if (args && typeof args === 'object' && !Array.isArray(args)) {
+    const recordArgs = args as Record<string, unknown>;
+    if (typeof recordArgs.tool === 'string' && /^html[._]render$/i.test(recordArgs.tool) && 'arguments' in recordArgs) {
+      args = recordArgs.arguments;
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args); } catch { return null; }
+      }
+    }
   }
   if (args && typeof args === 'object' && !Array.isArray(args) && 'toolSummary' in args) {
     const { toolSummary: _summary, ...rest } = args as Record<string, unknown>;
@@ -1394,12 +1569,180 @@ export function figureToolInput(tool: TranscriptTool): unknown {
 
 // Figure and answer ids: letters, digits, _ and -.
 export const FIGURE_ID = '[A-Za-z0-9_][A-Za-z0-9_-]{0,47}';
+const FIGURE_ID_EXACT = new RegExp(`^${FIGURE_ID}$`);
 const FIGURE_TOKEN = new RegExp(`\\[patterm_figure:(${FIGURE_ID})\\]`);
+const FIGURE_SHA256 = /^[0-9a-f]{64}$/;
 const ANSWER = new RegExp(`^Answer to (${FIGURE_ID}):`);
 
 // Agents place a rendered page in their reply with this token.
 export function figureToken(id: string): string {
   return `[patterm_figure:${id}]`;
+}
+
+export function figureIdFromToken(token: string): string | null {
+  return FIGURE_TOKEN.exec(token)?.[1] ?? null;
+}
+
+export interface CodeModeFigureRef {
+  id: string;
+  sha256: string;
+}
+
+// A call to Patterm's code-mode execute tool.
+export function isCodeModeExecuteTool(tool: TranscriptTool | undefined): boolean {
+  return Boolean(tool && tool.family === 'mcp' && /^patterm[\w-]*:\s*execute$/i.test(tool.target ?? ''));
+}
+
+// Figures rendered via patterm.html_render inside a code-mode execute call,
+// in call order. Only completed or already-populated results are cached so
+// in-place updates during a running tool call are never missed.
+const executeFiguresCache = new WeakMap<TranscriptTool, CodeModeFigureRef[]>();
+export function executeFigures(tool: TranscriptTool | undefined): CodeModeFigureRef[] {
+  if (!tool || tool.status === 'failed' || !isCodeModeExecuteTool(tool)) return [];
+  const cached = executeFiguresCache.get(tool);
+  if (cached) return cached;
+  let found: CodeModeFigureRef[] = [];
+  for (const candidate of [tool.result, tool.output, tool.state]) {
+    if (candidate === undefined || candidate === null) continue;
+    found = extractExecuteFigures(candidate, 0);
+    if (found.length) break;
+  }
+  if (found.length || tool.status === 'completed') executeFiguresCache.set(tool, found);
+  return found;
+}
+
+function parseFigureRefs(entries: unknown[]): CodeModeFigureRef[] {
+  const result: CodeModeFigureRef[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const item = entry as Record<string, unknown>;
+    if (typeof item.id === 'string' && FIGURE_ID_EXACT.test(item.id) && typeof item.sha256 === 'string' && FIGURE_SHA256.test(item.sha256)) {
+      result.push({ id: item.id, sha256: item.sha256 });
+    }
+  }
+  return result;
+}
+
+function extractExecuteFigures(value: unknown, depth: number): CodeModeFigureRef[] {
+  if (depth > 8 || value === null || value === undefined) return [];
+  if (typeof value === 'string') {
+    if (!value.includes('figures')) return [];
+    try {
+      return extractExecuteFigures(JSON.parse(value), depth + 1);
+    } catch {
+      const truncated = extractTopLevelJsonArray(value, 'figures');
+      return truncated ? parseFigureRefs(truncated) : [];
+    }
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractExecuteFigures(item, depth + 1);
+      if (found.length) return found;
+    }
+    return [];
+  }
+  if (typeof value !== 'object') return [];
+  const rec = value as Record<string, unknown>;
+  if (typeof rec.ok === 'boolean') {
+    return Array.isArray(rec.figures) ? parseFigureRefs(rec.figures) : [];
+  }
+  for (const nested of ['structuredContent', 'content', 'text', 'result', 'output']) {
+    const found = extractExecuteFigures(rec[nested], depth + 1);
+    if (found.length) return found;
+  }
+  return [];
+}
+
+// Extracts a top-level array property from a possibly truncated JSON object
+// without descending into nested objects such as a script's return `value`.
+function extractTopLevelJsonArray(text: string, key: string): unknown[] | null {
+  const start = text.indexOf('{');
+  if (start < 0) return null;
+  let index = start + 1;
+  let depth = 1;
+  let inString = false;
+  let escaped = false;
+  let expectKey = true;
+
+  const skipWhitespace = () => {
+    while (index < text.length && /\s/.test(text[index]!)) index++;
+  };
+
+  while (index < text.length && depth > 0) {
+    if (depth === 1 && expectKey && !inString) {
+      skipWhitespace();
+      if (text[index] === '}') return null;
+      if (text[index] === ',') { index++; continue; }
+      if (text[index] !== '"') return null;
+      const keyStart = index;
+      index++;
+      let keyEscaped = false;
+      while (index < text.length) {
+        const ch = text[index]!;
+        if (keyEscaped) keyEscaped = false;
+        else if (ch === '\\') keyEscaped = true;
+        else if (ch === '"') { index++; break; }
+        index++;
+      }
+      const rawKey = text.slice(keyStart, index);
+      skipWhitespace();
+      if (text[index] !== ':') return null;
+      index++;
+      skipWhitespace();
+      let parsedKey: unknown;
+      try { parsedKey = JSON.parse(rawKey); } catch { return null; }
+      if (parsedKey === key) {
+        if (text[index] !== '[') return null;
+        const arrayStart = index;
+        let arrayDepth = 0;
+        let arrString = false;
+        let arrEscaped = false;
+        while (index < text.length) {
+          const ch = text[index]!;
+          if (arrString) {
+            if (arrEscaped) arrEscaped = false;
+            else if (ch === '\\') arrEscaped = true;
+            else if (ch === '"') arrString = false;
+          } else if (ch === '"') {
+            arrString = true;
+          } else if (ch === '[') {
+            arrayDepth++;
+          } else if (ch === ']') {
+            arrayDepth--;
+            if (arrayDepth === 0) {
+              try {
+                const parsed: unknown = JSON.parse(text.slice(arrayStart, index + 1));
+                return Array.isArray(parsed) ? parsed : null;
+              } catch {
+                return null;
+              }
+            }
+          }
+          index++;
+        }
+        return null;
+      }
+      expectKey = false;
+      continue;
+    }
+
+    const ch = text[index]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === '{' || ch === '[') {
+      depth++;
+    } else if (ch === '}' || ch === ']') {
+      depth--;
+    } else if (depth === 1 && ch === ',') {
+      expectKey = true;
+    }
+    index++;
+  }
+  return null;
 }
 
 // An html_render call that went through; rejected ones never draw.
@@ -1454,12 +1797,15 @@ export function transcriptMessageKey(message: TranscriptMessage): string {
 // group are not counted. Skills and MCP calls share a title, so the summary
 // names which ones ran: "7 Bash, 2 Skill (simplify, run), MCP (notify_user)".
 // Each tool's names are also returned apart, so the transcript can hide them.
-export function transcriptToolGroupSummary(messages: TranscriptMessage[]): { count: number; tools: Array<{ title: string; base: string; names: string; count: number }>; label: string } {
+// Failed calls count towards their tool and are also counted on their own.
+export function transcriptToolGroupSummary(messages: TranscriptMessage[]): { count: number; failed: number; tools: Array<{ title: string; base: string; names: string; count: number }>; label: string } {
   const tools = new Map<string, { count: number; names: Set<string> }>();
   let count = 0;
+  let failed = 0;
   for (const message of messages) {
     if (!message.tool) continue;
     count += 1;
+    if (message.tool.status === 'failed') failed += 1;
     const entry = tools.get(message.tool.title) ?? { count: 0, names: new Set<string>() };
     tools.set(message.tool.title, entry);
     entry.count += 1;
@@ -1470,7 +1816,7 @@ export function transcriptToolGroupSummary(messages: TranscriptMessage[]): { cou
     const names = entry.names.size ? `(${[...entry.names].join(', ')})` : '';
     return { title: names ? `${title} ${names}` : title, base: title, names, count: entry.count };
   });
-  return { count, tools: named, label: named.map((tool) => tool.count > 1 ? `${tool.count} ${tool.title}` : tool.title).join(', ') };
+  return { count, failed, tools: named, label: named.map((tool) => tool.count > 1 ? `${tool.count} ${tool.title}` : tool.title).join(', ') };
 }
 
 function groupName(tool: TranscriptTool): string | undefined {

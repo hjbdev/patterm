@@ -11,8 +11,10 @@ import {
   formOptionValue,
   formQuestionState,
   groupTranscriptMessages,
+  needsEarlierTranscriptRows,
   transcriptMessageOrigin,
   transcriptRowIndexForMessage,
+  transcriptToolGroupSummary,
   isSessionUnavailableError,
   normaliseConversation,
   normaliseForms,
@@ -30,6 +32,7 @@ import {
 import { taskInlineDetail } from '../resources/js/lib/integratedTasks';
 import { contextPercent } from '../resources/js/lib/integratedUsage';
 import { conversationFailure } from '../resources/js/lib/conversationFailure';
+import { elicitationContent, elicitationForm } from '../app/Services/McpElicitation';
 
 assert.equal(conversationFailure('Failed to authenticate. API Error: 403 Attention Required! | Cloudflare').title, 'Cloudflare blocked the provider request');
 assert.match(conversationFailure('OpenCode server version mismatch: CLI 2.2.7, server 2.2.6').detail, /Wait for other OpenCode turns/);
@@ -312,8 +315,8 @@ assert.match(multiGitFile.patch ?? '', /diff --git a\/a\.ts/);
 assert.match(multiGitFile.patch ?? '', /diff --git a\/b\.ts/, 'git-format patches keep their filenames when combined');
 assert.deepEqual(multiGitFile.changes, { additions: 2, deletions: 2 });
 
-// Consecutive tool calls collapse without reordering; failures stay visible
-// as their own rows.
+// Consecutive tool calls collapse without reordering; failures stay in the
+// group, which counts them.
 const grouped = groupTranscriptMessages([
   { id: 'u1', role: 'user', kind: 'text', text: 'go' },
   { id: 'r1', role: 'assistant', kind: 'tool', text: 'a', tool: { name: 'read', family: 'read', status: 'completed', title: 'Read', target: '/a' } },
@@ -321,12 +324,12 @@ const grouped = groupTranscriptMessages([
   { id: 'r3', role: 'assistant', kind: 'tool', text: 'failed', tool: { name: 'read', family: 'read', status: 'failed', title: 'Read', target: '/b' } },
   { id: 'a1', role: 'assistant', kind: 'text', text: 'done' }
 ]);
-assert.deepEqual(grouped.map((row) => row.kind), ['message', 'tools', 'message', 'message']);
+assert.deepEqual(grouped.map((row) => row.kind), ['message', 'tools', 'message']);
 const exploration = grouped[1]!;
 assert.equal(exploration.kind, 'tools');
-assert.deepEqual(exploration.kind === 'tools' ? exploration.messages.map((message) => message.id) : [], ['r1', 'r2'], 'order is kept and the failure is not swallowed');
-assert.deepEqual(exploration.kind === 'tools' ? exploration.targets : [], ['/a', 'needle']);
-assert.equal(grouped[2]!.kind === 'message' ? grouped[2]!.message.id : '', 'r3', 'the failed call stays its own row');
+assert.deepEqual(exploration.kind === 'tools' ? exploration.messages.map((message) => message.id) : [], ['r1', 'r2', 'r3'], 'order is kept and the failed call stays in the group');
+assert.deepEqual(exploration.kind === 'tools' ? exploration.targets : [], ['/a', 'needle', '/b']);
+assert.equal(exploration.kind === 'tools' ? transcriptToolGroupSummary(exploration.messages).failed : 0, 1, 'the group counts its failed call');
 
 // Attachment descriptors become safe chips; no data payloads or server paths
 // are turned into previews.
@@ -498,6 +501,120 @@ assert.equal(normaliseUsage({ lastModelActivityAt: 'yesterday' }), null);
   const lazyMcp = buildTranscriptTool('call_mcp_tool', { input: { ServerName: 'patterm', ToolName: 'todo_list' }, state: { status: 'completed' } }, '');
   assert.equal(lazyMcp.family, 'mcp');
   assert.equal(lazyMcp.target, 'patterm: todo_list');
+  const gatewayMcp = buildTranscriptTool('call_mcp_tool', { input: { ServerName: 'patterm', ToolName: 'call', Arguments: { tool: 'assistant_memory_write', arguments: { mode: 'note', lines: [] } } }, state: { status: 'completed' } }, '');
+  assert.equal(gatewayMcp.target, 'patterm: assistant_memory_write');
+  const helpMcp = buildTranscriptTool('mcp__patterm__help', { input: { tool: 'todo_list' }, state: { status: 'completed' } }, '');
+  assert.equal(helpMcp.target, 'patterm: help');
+}
+
+// Antigravity update_steps checklists, plan handoff rows, and paired _other form fields.
+{
+  const [stepsRow] = normaliseMessages([{
+    id: 'steps_1',
+    role: 'assistant',
+    kind: 'tool',
+    text: '',
+    tool: {
+      name: 'update_steps',
+      input: {
+        steps: [
+          { title: 'Inspect files', status: 'done' },
+          { title: 'Apply patch', status: 'in_progress' },
+          { title: 'Skip cleanup', status: 'skipped' },
+          { title: 'Run verifier', status: 'failed' },
+          { title: 'Open PR', status: 'pending' }
+        ]
+      },
+      state: { status: 'completed' }
+    }
+  }]);
+  assert.equal(stepsRow?.tool?.family, 'todo');
+  assert.deepEqual(stepsRow?.tool?.checklist, [
+    { text: 'Inspect files', status: 'completed' },
+    { text: 'Apply patch', status: 'in_progress' },
+    { text: 'Skip cleanup', status: 'skipped' },
+    { text: 'Run verifier', status: 'failed' },
+    { text: 'Open PR', status: 'pending' }
+  ]);
+  assert.equal(stepsRow?.tool?.target, '1/5 done · 1 failed');
+
+  const [enterRow, exitRow, afterRow, afterRow2] = normaliseMessages([
+    { id: 'h1', role: 'assistant', kind: 'tool', text: '', tool: { name: 'enter_plan_mode', input: { reason: 'Confirm architecture' }, state: { status: 'completed' } } },
+    { id: 'h2', role: 'assistant', kind: 'tool', text: '', tool: { name: 'ExitPlanMode', input: { plan: '# Rollout\n1. Ship behind flag' }, state: { status: 'completed' } } },
+    { id: 'r1', role: 'assistant', kind: 'tool', text: '', tool: { name: 'Read', input: { file_path: 'a.ts' }, state: { status: 'completed' } } },
+    { id: 'r2', role: 'assistant', kind: 'tool', text: '', tool: { name: 'Read', input: { file_path: 'b.ts' }, state: { status: 'completed' } } }
+  ]);
+  assert.equal(enterRow?.tool?.family, 'handoff');
+  assert.equal(enterRow?.tool?.title, 'Enter plan mode');
+  assert.equal(enterRow?.tool?.target, 'Confirm architecture');
+  assert.equal(exitRow?.tool?.family, 'handoff');
+  assert.equal(exitRow?.tool?.title, 'Exit plan mode');
+  assert.equal(exitRow?.tool?.target, 'Rollout');
+  assert.equal(exitRow?.tool?.plan, '# Rollout\n1. Ship behind flag');
+
+  const grouped = groupTranscriptMessages([afterRow!, afterRow2!, exitRow!, enterRow!]);
+  assert.equal(grouped.length, 3, 'plan handoff rows break out of collapsed tool groups');
+  assert.equal(grouped[0]?.kind, 'tools');
+  assert.equal(grouped[1]?.kind, 'message');
+  assert.equal(grouped[2]?.kind, 'message');
+
+  const form = elicitationForm({
+    id: 'f1',
+    message: 'Questions',
+    pairOtherFields: true,
+    schema: {
+      type: 'object',
+      properties: {
+        q1: { type: 'string', title: 'Color', oneOf: [{ const: '1', title: 'Red' }, { const: '2', title: 'Blue' }] },
+        q1_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: Color' },
+        q2: { type: 'array', title: 'Fruits', items: { anyOf: [{ const: '1', title: 'Apple' }, { const: '2', title: 'Banana' }] } },
+        q2_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: Fruits' }
+      }
+    }
+  });
+  assert.deepEqual(form.fields.map((field) => [field.key, field.custom, field.customKey]), [
+    ['q1', true, 'q1_other'],
+    ['q2', true, 'q2_other']
+  ]);
+  assert.deepEqual(elicitationContent(form, { q1: '1', q2: ['1', 'Mango'] }), { q1: '1', q2: ['1'], q2_other: 'Mango' });
+  assert.deepEqual(elicitationContent(form, { q1: 'Purple' }), { q1_other: 'Purple' });
+  assert.deepEqual(elicitationContent(form, { q1_other: 'Green' }), { q1_other: 'Green' });
+
+  // Standard MCP / Claude / Codex forms never collapse `<key>_other` into `customKey`.
+  const standardForm = elicitationForm({
+    id: 'f2',
+    message: 'Choose a category',
+    schema: {
+      type: 'object',
+      required: ['category'],
+      properties: {
+        category: { type: 'string', enum: ['billing', 'other'] },
+        category_other: { type: 'string', title: 'Other' }
+      }
+    }
+  });
+  assert.deepEqual(standardForm.fields.map((field) => [field.key, field.required, field.custom, field.customKey]), [
+    ['category', true, false, undefined],
+    ['category_other', false, false, undefined]
+  ]);
+  assert.deepEqual(elicitationContent(standardForm, { category: 'other', category_other: 'Integrations' }), { category: 'other', category_other: 'Integrations' });
+
+  // Collapsed tool bursts without their triggering prompt keep auto-loading earlier rows.
+  const orphanToolsOnly = normaliseMessages([
+    { id: 't1', role: 'assistant', kind: 'tool', text: '', tool: { name: 'Bash', input: { command: 'ls' }, state: { status: 'completed' } } },
+    { id: 't2', role: 'assistant', kind: 'tool', text: '', tool: { name: 'Read', input: { file_path: 'a.ts' }, state: { status: 'completed' } } }
+  ]);
+  assert.equal(needsEarlierTranscriptRows(orphanToolsOnly), true, 'collapsed tool burst at top requests earlier rows');
+  const fullWindow = normaliseMessages([
+    { id: 'u1', role: 'user', kind: 'text', text: 'First prompt' },
+    { id: 'a1', role: 'assistant', kind: 'text', text: 'First answer' },
+    { id: 't3', role: 'assistant', kind: 'tool', text: '', tool: { name: 'Read', input: { file_path: 'b.ts' }, state: { status: 'completed' } } },
+    { id: 'u2', role: 'user', kind: 'text', text: 'Second prompt' },
+    { id: 'a2', role: 'assistant', kind: 'text', text: 'Second answer' },
+    { id: 'u3', role: 'user', kind: 'text', text: 'Third prompt' },
+    { id: 'a3', role: 'assistant', kind: 'text', text: 'Third answer' }
+  ]);
+  assert.equal(needsEarlierTranscriptRows(fullWindow), false, 'window beginning with user turn and >=6 rows does not auto-load');
 }
 
 console.log('integrated conversation smoke passed');

@@ -296,6 +296,19 @@ process.stdin.on('data', (chunk) => {
       frame({type:'control_cancel_request',request_id:'late'});
       continue;
     }
+    if (event.type === 'user' && process.env.WORKFLOW_RUN) {
+      frame({type:'assistant',user_message_uuid:event.uuid,message:{id:'msg_wf_call',content:[{type:'tool_use',id:'toolu_wf_run',name:'Workflow',input:{description:'Review diff'}}]}});
+      frame({type:'system',subtype:'task_started',task_id:'wf_task_1',run_id:'session-task-run-not-artifact',tool_use_id:'toolu_wf_run',description:'Review diff',task_type:'local_workflow',workflow_name:'code-review'});
+      frame({type:'user',message:{role:'user',content:[{type:'tool_result',tool_use_id:'toolu_wf_run',content:[{type:'text',text:'Workflow launched'}]}]},tool_use_result:{status:'async_launched',taskId:'wf_task_1',taskType:'local_workflow',workflowName:'code-review',runId:'wf_run_1',transcriptDir:process.env.WORKFLOW_RUN}});
+      frame({type:'system',subtype:'task_progress',task_id:'wf_task_1',run_id:'session-task-run-not-artifact',tool_use_id:'toolu_wf_run',summary:'Inspecting diff',workflow_progress:[{type:'workflow_phase',index:1,title:'Inspect'},{type:'workflow_agent',index:1,label:'reviewer',phaseIndex:1,phaseTitle:'Inspect',agentId:'wfagent1',model:'claude-haiku-5-5',state:'start'}]});
+      const finishTimer = setInterval(() => {
+        if (!require('node:fs').existsSync(process.env.WORKFLOW_DONE_FILE)) return;
+        clearInterval(finishTimer);
+        frame({type:'system',subtype:'task_notification',task_id:'wf_task_1',run_id:'session-task-run-not-artifact',tool_use_id:'toolu_wf_run',status:'completed',summary:'Finished review',usage:{total_tokens:420,tool_uses:2,duration_ms:120},workflow_progress:[{type:'workflow_phase',index:1,title:'Inspect'},{type:'workflow_agent',index:1,label:'reviewer',phaseIndex:1,phaseTitle:'Inspect',agentId:'wfagent1',model:'claude-haiku-5-5',state:'done',tokens:420,toolCalls:2,durationMs:120,resultPreview:'Clean'}]});
+        frame({type:'result',is_error:false,subtype:'success'});
+      }, 20);
+      continue;
+    }
     if (event.type === 'user' && process.env.SUBAGENTS) {
       // The main agent and a subagent stream at the same time; each keeps its
       // own blocks, and the subagent's rows carry the Task tool id.
@@ -1357,6 +1370,55 @@ process.stdin.on('data', (chunk) => {
       'an unstoppable live host surfaces the failure'
     );
     assert.equal((database.connection.prepare(`select status from processes where id = 'process_test'`).get() as { status: string }).status, 'running', 'an unstoppable live host is not marked closed');
+
+    // Dynamic workflow progress streams structured workflow output live and
+    // preserves tool_use_result.runId for agent transcript drill-down.
+    const wfTranscriptDir = path.join(directory, 'wf-transcripts');
+    const wfDoneFile = path.join(directory, 'wf.done');
+    fs.mkdirSync(wfTranscriptDir, { recursive: true });
+    fs.writeFileSync(path.join(wfTranscriptDir, 'agent-wfagent1.jsonl'), [
+      { type: 'user', isSidechain: true, agentId: 'wfagent1', message: { role: 'user', content: 'Inspect diff' } },
+      { type: 'assistant', isSidechain: true, agentId: 'wfagent1', message: { role: 'assistant', content: [{ type: 'text', text: 'Clean' }] } }
+    ].map((row) => JSON.stringify(row)).join('\n'));
+    const wfService = new ClaudeStreamService(database, runtimeDirectory, process.execPath, { ...process.env, STREAM_FRAMES: '', WORKFLOW_RUN: wfTranscriptDir, WORKFLOW_DONE_FILE: wfDoneFile }, undefined, hosts);
+    const wfPrepared = await wfService.prepare({
+      executable, cwd: directory, name: 'Claude workflow', context: 'Project context',
+      mcp: { command: process.execPath, args: ['shim.js'], env: { PATTERM_MCP_SOCKET: '/tmp/mcp.sock', PATTERM_MCP_IDENTITY: 'identity_wf' } },
+      resumeId: null
+    });
+    database.connection.prepare(`insert into processes (id,project_id,kind,name,status,cwd,argv,created_at,updated_at) values ('process_wf','project_test','agent','Claude workflow','running',?,?,?,?)`)
+      .run(directory, JSON.stringify(wfPrepared.argv), now, now);
+    database.connection.prepare(`insert into sessions (id,project_id,process_id,harness,interface_mode,mcp_identity,resume_id,runtime_state,started_at,session_role,resume_status,created_by_actor) values ('session_wf','project_test','process_wf','claude','integrated','identity_wf',?,?,?, 'orchestrator','found','user')`)
+      .run(wfPrepared.resumeId, serializeRuntimeState(wfPrepared.runtimeState), now);
+    await wfService.prompt('process_wf', { text: 'run workflow', references: [], attachments: [] });
+    await waitForConversation(wfService, 'process_wf', /wf_task_1/);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const liveWf = await wfService.taskOutput('process_wf', 'wf_task_1');
+    assert.equal(liveWf.format, 'workflow');
+    if (liveWf.format === 'workflow') {
+      assert.equal(liveWf.workflow.title, 'code-review');
+      assert.equal(liveWf.workflow.status, 'running');
+      assert.equal(liveWf.workflow.phases[0]?.title, 'Inspect');
+      assert.equal(liveWf.workflow.agents[0]?.state, 'running');
+      assert.equal(liveWf.workflow.agents[0]?.taskId, 'wf-agent:wf_run_1:wfagent1');
+      assert.equal(liveWf.workflow.agents[0]?.inspectable, true);
+    }
+    const wfDrill = await wfService.taskOutput('process_wf', 'wf-agent:wf_run_1:wfagent1');
+    assert.equal(wfDrill.format, 'messages');
+    if (wfDrill.format === 'messages') {
+      assert.deepEqual(wfDrill.messages.map((message) => message.text), ['Inspect diff', 'Clean']);
+    }
+    fs.writeFileSync(wfDoneFile, '');
+    await waitForConversation(wfService, 'process_wf', /Finished review/);
+    const finishedWf = await wfService.taskOutput('process_wf', 'wf_task_1');
+    assert.equal(finishedWf.format, 'workflow');
+    if (finishedWf.format === 'workflow') {
+      assert.equal(finishedWf.workflow.status, 'completed');
+      assert.equal(finishedWf.workflow.agents[0]?.state, 'completed');
+      assert.equal(finishedWf.workflow.agents[0]?.result, 'Clean');
+      assert.equal(finishedWf.workflow.totalTokens, 420);
+    }
+    await wfService.stop('process_wf');
 
     // A host from an older generation has no `controls` method; the composer
     // still reads its settings from the full conversation reply.

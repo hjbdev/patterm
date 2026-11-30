@@ -14,6 +14,7 @@ export interface ElicitationFormField {
   required: boolean;
   options: Array<{ value: string; label: string }>;
   custom: boolean;
+  customKey?: string;
   format?: string;
   minimum?: number;
   maximum?: number;
@@ -42,6 +43,9 @@ export interface ElicitationRequest {
   mode?: string | undefined;
   schema?: unknown;
   url?: string | undefined;
+  // Antigravity ask_question pairs optional `<key>_other` string properties
+  // alongside choice fields. Keep this off for standard MCP/Claude/Codex forms.
+  pairOtherFields?: boolean | undefined;
 }
 
 // Unsupported property shapes are dropped. A form whose every property was
@@ -62,11 +66,40 @@ export function elicitationForm(request: ElicitationRequest): ElicitationForm {
   const schema = record(request.schema);
   const required = new Set(Array.isArray(schema.required) ? schema.required.filter((key): key is string => typeof key === 'string') : []);
   const properties = record(schema.properties);
+  const { otherKeys, pairs } = request.pairOtherFields === true
+    ? pairedOtherFields(properties, required)
+    : { otherKeys: new Set<string>(), pairs: new Map<string, string>() };
   const fields = Object.entries(properties).flatMap(([key, value]) => {
+    if (otherKeys.has(key)) return [];
     const field = elicitationField(key, record(value), required.has(key));
-    return field ? [field] : [];
+    if (!field) return [];
+    const customKey = pairs.get(key);
+    return [customKey ? { ...field, custom: true, customKey } : field];
   });
   return { id: request.id, title: request.message || 'Input requested', ...(detail ? { detail } : {}), declinable: true, fields };
+}
+
+function pairedOtherFields(properties: JsonRecord, required: Set<string>): { otherKeys: Set<string>; pairs: Map<string, string> } {
+  const otherKeys = new Set<string>();
+  const pairs = new Map<string, string>();
+  for (const [key, value] of Object.entries(properties)) {
+    const candidate = `${key}_other`;
+    if (required.has(key) || !Object.hasOwn(properties, candidate) || required.has(candidate)) continue;
+    const field = elicitationField(key, record(value), required.has(key));
+    if (!field || (field.type !== 'string' && field.type !== 'multiselect') || !field.options.length) continue;
+    if (!isPairedOtherProperty(record(properties[candidate]))) continue;
+    otherKeys.add(candidate);
+    pairs.set(key, candidate);
+  }
+  return { otherKeys, pairs };
+}
+
+function isPairedOtherProperty(property: JsonRecord): boolean {
+  if (property.type !== undefined && property.type !== 'string') return false;
+  if (Array.isArray(property.enum) || Array.isArray(property.oneOf) || Array.isArray(property.anyOf)) return false;
+  const title = typeof property.title === 'string' ? property.title.trim() : '';
+  const description = typeof property.description === 'string' ? property.description.trim() : '';
+  return /^other$/i.test(title) || /^optional free-form answer/i.test(description);
 }
 
 function elicitationField(key: string, property: JsonRecord, required: boolean): ElicitationFormField | null {
@@ -136,10 +169,39 @@ export function elicitationContent(form: ElicitationForm, answer: JsonRecord): J
     if (field.type === 'external') continue;
     const value = answer[field.key];
     if (value === undefined) {
+      if (field.customKey && typeof answer[field.customKey] === 'string') {
+        const directCustom = answer[field.customKey]!.toString().trim();
+        if (directCustom) {
+          content[field.customKey] = directCustom;
+          continue;
+        }
+      }
       if (field.required) throw new Error(`Answer "${field.title ?? field.key}" before submitting`);
       continue;
     }
     if (field.type === 'integer' && !Number.isInteger(value)) throw new Error(`"${field.title ?? field.key}" must be a whole number`);
+    if (field.customKey) {
+      const optionValues = new Set(field.options.map((option) => option.value));
+      if (field.type === 'multiselect') {
+        const selected = Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.length > 0) : [];
+        const listed = selected.filter((item) => optionValues.has(item));
+        const custom = selected.filter((item) => !optionValues.has(item));
+        if (listed.length) content[field.key] = listed;
+        if (custom.length) content[field.customKey] = custom.join(', ');
+        if (field.required && !listed.length && !custom.length) throw new Error(`Answer "${field.title ?? field.key}" before submitting`);
+        continue;
+      }
+      if (field.type === 'string') {
+        const text = typeof value === 'string' ? value.trim() : '';
+        if (!text) {
+          if (field.required) throw new Error(`Answer "${field.title ?? field.key}" before submitting`);
+          continue;
+        }
+        if (optionValues.has(value as string)) content[field.key] = value;
+        else content[field.customKey] = text;
+        continue;
+      }
+    }
     content[field.key] = value;
   }
   // URL elicitations carry no content on accept.

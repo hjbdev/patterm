@@ -34,7 +34,7 @@ import { AgentHistoryImportService, historyConfigureInput, historyImportInput } 
 import type { AgentHistoryImportQueueService } from '../Services/AgentHistory/AgentHistoryImportQueueService';
 import { ConversationMediaService, mediaGetInput, mediaListInput } from '../Services/AgentHistory/ConversationMediaService';
 import type { HybridHistorySearchService } from '../Services/SemanticSearch/HybridHistorySearchService';
-import { AgentHistoryReadService, type ConversationSessionState, conversationHistorySearchInput, conversationSearchInput, historyGetInput, historyListInput } from '../Services/AgentHistory/AgentHistoryReadService';
+import { AgentHistoryReadService, type ConversationParentLink, type ConversationSessionState, conversationHistorySearchInput, conversationSearchInput, historyFamiliesInput, threadRole, historyGetInput, historyListInput } from '../Services/AgentHistory/AgentHistoryReadService';
 import type { AgentHistorySourceService } from '../Services/AgentHistory/AgentHistorySourceService';
 import type { AgentHistoryWatcherService } from '../Services/AgentHistory/AgentHistoryWatcherService';
 import { resolvePtyProcessId, withResolvedPtyProcessId } from '../Services/ProcessIdentity';
@@ -54,6 +54,7 @@ import type { AutoSummaryService } from '../Services/AutoSummaryService';
 import { MAX_FIGURE_VIDEO_BYTES, type FigureVideoStore } from '../Services/FigureVideoStore';
 import type { TranscriptImageStore } from '../Services/TranscriptImageStore';
 import type { FigureTemplateService } from '../Services/FigureTemplateService';
+import type { RenderedFigureStore } from '../Services/RenderedFigureStore';
 import { McpToolRegistry, type McpCallContext } from './ToolRegistry';
 import { RenderHtmlFigureAction } from '../Actions/RenderHtmlFigureAction';
 import { PreviewHtmlFigureAction, type PagePreviewer } from '../Actions/PreviewHtmlFigureAction';
@@ -67,11 +68,15 @@ import type { BotService } from '../Services/BotService';
 import type { BotRelay } from '../Services/BotRelay';
 import { ASSISTANT_BOT_ID } from '../Bots/BotIdentity';
 import type { BotInbox } from '../Services/BotInbox';
+import type { DiscordService } from '../Services/Discord/DiscordService';
+import { registerDiscordTools } from './registerDiscordTools';
 import { queuedDetail, SendMessageAction } from '../Actions/SendMessageAction';
 import { REMOTE_READ_TOOLS, type CrossHostService } from '../Services/CrossHostService';
 import { isUserProjectKind } from '../Services/PersonalProject';
 import { processStatusSetInput, statusSetInput, type StatusLabelActions } from '../Actions/StatusLabelActions';
 import { STATUS_LABEL_COLORS, createStatusLabelInput, type StatusLabel } from '../Services/StatusLabels';
+import { DEFAULT_EXECUTE_TIMEOUT_SECONDS, MAX_EXECUTE_TIMEOUT_SECONDS, type McpCodeModeService } from '../Services/McpCodeModeService';
+import { harnessUsesCodeMode } from '../Services/McpServerRegistry';
 
 const CONVERSATION_OUTPUT_HINT = 'Use get_conversation_output for the latest answer, turn state, last report, and older messages.';
 
@@ -105,9 +110,11 @@ interface RegistryServices {
   figureVideos?: Pick<FigureVideoStore, 'fromFile'>;
   // Saved html_render templates, shared by the workspace.
   figureTemplates?: FigureTemplateService;
+  // Content-addressed copies of validated html_render payloads.
+  renderedFigures?: RenderedFigureStore;
   // Draws pages off screen for html_preview; only the desktop app has one.
   pagePreviewer?: PagePreviewer;
-  settings?: Pick<SettingsService, 'figuresEnabled' | 'updateFiguresEnabled' | 'updateHarnessPresets'>;
+  settings?: Pick<SettingsService, 'figuresEnabled' | 'updateFiguresEnabled' | 'updateHarnessPresets' | 'usagePlanSettings' | 'updateUsagePlanSettings'>;
   harnessPresets?: HarnessPresetService;
   modelCatalog?: HarnessModelCatalogService;
   // Hidden Integrated tools are called only by the UI, so their prompts count
@@ -137,9 +144,13 @@ interface RegistryServices {
   bots?: Pick<BotService, 'allows'> & Partial<Pick<BotService, 'handlesRequests'>>;
   assistantInbox?: Pick<BotInbox, 'hold'>;
   assistantMemory?: AssistantMemoryService;
-  launchingIdentities?: Pick<LaunchingMcpIdentities, 'role'>;
+  launchingIdentities?: Pick<LaunchingMcpIdentities, 'role' | 'harness'>;
   routines?: RoutineService;
   crossHost?: CrossHostService;
+  // Bots' Discord connections, for discord_reply and Settings › Bots.
+  discord?: Pick<DiscordService, 'reply' | 'status' | 'list' | 'setToken' | 'enabledFor' | 'anyEnabled'>;
+  // Code-mode sandbox for peripheral Patterm tools and external MCP servers.
+  codeMode?: () => McpCodeModeService | null;
 }
 
 const processRestartInput = z.object({ process_id: z.string().min(1) });
@@ -306,9 +317,14 @@ const timerReportInput = timerIdleInput;
 
 const projectIdInput = z.object({ project_id: z.string().min(1) });
 const helpInput = z.object({
-  tool: z.string().min(1).optional().describe('A tool name, for its full description, usage notes and schema. Omit to list tools.'),
-  query: z.string().trim().max(200).optional().describe('Words that listed tools must all match, in their name or description.')
+  tool: z.string().min(1).optional().describe('A tool name (or "server.tool") for its full description, signature, schema, and permission policy. Omit to list tools.'),
+  server: z.string().trim().min(1).max(100).optional().describe('List tools on one namespace, such as "patterm" or an external MCP server name.'),
+  query: z.string().trim().max(200).optional().describe('Words that listed tools must all match across server, name, and description.')
 });
+const executeInput = z.object({
+  code: z.string().min(1).max(200_000).describe('Plain JavaScript (ES2024 strict mode, top-level await and return; no TypeScript syntax). Call tools as async methods on their namespace, e.g. return await patterm.todo_list({}).'),
+  timeout_seconds: z.number().int().min(1).max(MAX_EXECUTE_TIMEOUT_SECONDS).default(DEFAULT_EXECUTE_TIMEOUT_SECONDS).optional().describe(`Execution time limit in seconds (default ${DEFAULT_EXECUTE_TIMEOUT_SECONDS}, max ${MAX_EXECUTE_TIMEOUT_SECONDS}). Pauses while waiting for user approval.`)
+}).strict();
 
 const terminalProcessInput = z.object({
   process_id: z.string().min(1),
@@ -362,7 +378,6 @@ const conversationHistoryToolInput = conversationHistorySearchInput.omit({ proje
 export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
   const registry = new McpToolRegistry();
   registerProjectContextTools(registry, services.actions.projectContext);
-  if (services.usage) registerUsageTools(registry, services.usage);
   const caller = (context: McpCallContext) => {
     if (context.remote) return remoteCaller(services.database, context.remote);
     const row = resolveCaller(services.database, context.identity ?? null);
@@ -379,6 +394,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     const session = services.database.connection.prepare('select session_role from sessions where mcp_identity = ? and exited_at is null').get(context.identity) as { session_role: string } | undefined;
     return session?.session_role ?? services.launchingIdentities?.role(context.identity) ?? null;
   };
+  if (services.usage) registerUsageTools(registry, services.usage, (context) => ['assistant', 'routine'].includes(sessionRole(context) ?? '') ? null : 'Only the assistant and workspace routines can read usage, which covers every project.', services.settings);
   const visibleToAssistant = (context: McpCallContext) => sessionRole(context) === 'assistant';
   // Shared memory: every local agent session reads and adds to one store.
   // Paired hosts and Patterm's own UI have no memory access.
@@ -494,7 +510,9 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     }
     return projectFor(context, explicit);
   };
-  const processFor = (context: McpCallContext, processId: string) => scopedProcessId(services.database, caller(context), processId);
+  // An ID qualified with this host's own name, as a peer's composer writes it, is local.
+  const localProcessId = (processId: string) => services.crossHost?.localProcessId(processId) ?? processId;
+  const processFor = (context: McpCallContext, processId: string) => scopedProcessId(services.database, caller(context), localProcessId(processId));
   const worktreeFor = (context: McpCallContext, worktreeId: string) => scopedWorktreeId(services.database, caller(context), worktreeId);
   // The authenticated agent session behind a call, or null for owner and UI
   // calls. The assistant works in other projects, so nothing links to it there.
@@ -894,6 +912,29 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     const input = assistantFocusItemsInput.parse(args ?? {});
     return focusOwner(context, 'assistant_focus').focusItems({ digestId: input.digest_id, limit: input.limit, offset: input.offset });
   });
+  if (services.discord) {
+    const discord = services.discord;
+    registerDiscordTools(registry, discord, {
+      botId: (context) => {
+        const current = caller(context);
+        return isAssistant(current) ? current?.bot_id ?? ASSISTANT_BOT_ID : isBot(current) ? current?.bot_id ?? null : null;
+      },
+      enabled: (botId) => discord.enabledFor(botId),
+      listed: (context) => {
+        // OpenCode's shared bridge lists tools without an identity.
+        if (!context.identity) return discord.anyEnabled();
+        const session = services.database.connection.prepare('select session_role, bot_id from sessions where mcp_identity = ? and exited_at is null').get(context.identity) as { session_role: string; bot_id: string | null } | undefined;
+        if (session) {
+          if (session.session_role === 'assistant') return discord.enabledFor(session.bot_id ?? ASSISTANT_BOT_ID);
+          return session.session_role === 'bot' && Boolean(session.bot_id) && discord.enabledFor(session.bot_id!);
+        }
+        // A bot still launching isn't registered yet: list the tool if any
+        // bot has Discord on, and let the call check which bot it is.
+        const role = services.launchingIdentities?.role(context.identity) ?? null;
+        return (role === 'assistant' || role === 'bot') && discord.anyEnabled();
+      }
+    });
+  }
   const stayQuietInput = z.object({
     reason: z.string().trim().min(1).max(200).optional()
   }).strict();
@@ -1241,7 +1282,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
       const result = await services.crossHost!.send(sender, remote, input.message);
       return { ok: result.status === 'delivered', ...result };
     }
-    return sendMessage.execute(sender, input.target_process_id, input.message, (processId) => scopedProcessId(services.database, sender, processId));
+    return sendMessage.execute(sender, localProcessId(input.target_process_id), input.message, (processId) => scopedProcessId(services.database, sender, processId));
   });
   registry.register({
     name: 'report_to_parent',
@@ -1452,7 +1493,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
       () => ({ versions: templates.history() })
     );
   };
-  const renderFigure = new RenderHtmlFigureAction(services.transcriptImages, services.figureVideos, services.figureTemplates);
+  const renderFigure = new RenderHtmlFigureAction(services.transcriptImages, services.figureVideos, services.figureTemplates, services.renderedFigures);
   const figureUnavailable = (tool: string) => (): string | null => {
     return services.settings?.figuresEnabled() === false ? `${tool} is turned off in Patterm settings. Answer in text instead.` : null;
   };
@@ -1486,6 +1527,25 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     return renderFigure.execute(args, { cwd: current?.cwd ?? null, project_path: current?.project_path ?? null });
   });
   if (services.figureTemplates) registerFigureTemplateTools(services.figureTemplates, figureUnavailable);
+  if (services.renderedFigures) {
+    const figures = services.renderedFigures;
+    registry.register(
+      {
+        name: 'figure_get',
+        namespace: 'cli.ui',
+        description: 'Read a stored rendered figure by hash, to draw a figure.',
+        hidden: true,
+        changes: [],
+        inputSchema: { type: 'object', required: ['sha256'] }
+      },
+      (args) => {
+        const { sha256 } = z.object({ sha256: z.string().regex(/^[0-9a-f]{64}$/) }).parse(args);
+        const figure = figures.get(sha256);
+        if (!figure) throw new Error('This page is not saved on this host');
+        return figure;
+      }
+    );
+  }
   // Only the desktop app can draw a page off screen, so the server never lists it.
   if (services.pagePreviewer) {
     const previewFigure = new PreviewHtmlFigureAction(services.pagePreviewer, services.transcriptImages, services.figureVideos);
@@ -1766,16 +1826,38 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     (_args, context) => whoami(services.database, context.identity ?? null, Boolean(asRecord(_args).include_tools), registry)
   );
 
+  const callerHarness = (context: McpCallContext): string | null => {
+    if (!context.identity) return null;
+    const launching = services.launchingIdentities?.harness?.(context.identity);
+    if (launching) return launching;
+    const row = services.database.connection.prepare('select harness from sessions where mcp_identity = ? and exited_at is null').get(context.identity) as { harness?: string } | undefined;
+    return row?.harness ?? null;
+  };
+
+  const DIRECT_HELP_DESCRIPTION = 'Return one tool\'s schema and usage notes, or list the Patterm tools you can call.';
+  const CODEMODE_HELP_DESCRIPTION = 'Inspect or search tools across Patterm and configured external MCP servers. Returns signatures, descriptions, schemas, and permission policies.';
   registry.register(
     {
       name: 'help',
       namespace: 'meta',
-      description: 'Return one tool\'s schema and usage notes, or list the tools you can call.',
+      description: DIRECT_HELP_DESCRIPTION,
+      describe: (context) => {
+        const harness = callerHarness(context);
+        return services.codeMode?.() && harness && harnessUsesCodeMode(harness)
+          ? CODEMODE_HELP_DESCRIPTION
+          : DIRECT_HELP_DESCRIPTION;
+      },
       inputSchema: { type: 'object' },
-      usageNotes: ['Use when a tool needs detailed guidance, such as revision guards or lease renewal. Without tool, it lists each tool with the first sentence of its description; query narrows the list.']
+      usageNotes: ['Pass tool for one tool\'s full schema, or query to narrow the list. In code-mode harnesses, pass server or "server.tool" to inspect external MCP servers.']
     },
     (args, context) => {
       const input = helpInput.parse(args);
+      const codeMode = services.codeMode?.();
+      const harness = callerHarness(context);
+      if (codeMode && (!harness || harnessUsesCodeMode(harness))) return codeMode.help(input, context);
+      if (input.server && input.server.toLowerCase() !== 'patterm') {
+        throw new Error('Direct help only inspects Patterm tools; external MCP servers are managed natively in this harness.');
+      }
       if (input.tool) return registry.helpPublic(input.tool);
       const words = (input.query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
       const tools = registry.publicTools(context)
@@ -1784,6 +1866,40 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
       return { tools };
     }
   );
+
+  const EXECUTE_BASE_DESCRIPTION = 'Run plain JavaScript in Patterm\'s confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures.';
+  if (services.codeMode) {
+    registry.register(
+      {
+        name: 'execute',
+        namespace: 'meta',
+        changes: [],
+        description: EXECUTE_BASE_DESCRIPTION,
+        describe: (context) => {
+          const codeMode = services.codeMode?.();
+          if (!codeMode) return EXECUTE_BASE_DESCRIPTION;
+          const namespaces = codeMode.namespaceListFor(context);
+          return `${EXECUTE_BASE_DESCRIPTION} Available namespaces: ${namespaces.join(', ')}.`;
+        },
+        unavailable: (context) => {
+          if (!services.codeMode?.()) return 'Code mode is unavailable.';
+          // OpenCode runs its own native code mode and fetches its shared catalog
+          // without an agent identity.
+          if (!context.identity) return 'Code mode requires a Patterm agent identity.';
+          const harness = callerHarness(context);
+          if (harness && !harnessUsesCodeMode(harness)) return 'This harness uses its built-in code mode.';
+          return null;
+        },
+        inputSchema: { type: 'object', required: ['code'] }
+      },
+      (args, context) => {
+        const codeMode = services.codeMode?.();
+        if (!codeMode) throw new Error('Code mode is unavailable.');
+        const input = executeInput.parse(args);
+        return codeMode.execute(input, context, context.signal);
+      }
+    );
+  }
 
   const searchConversationHistory = (args: unknown, context: McpCallContext) => {
     const current = caller(context);
@@ -1902,6 +2018,23 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
 
   registry.register(
     {
+      name: 'history_families',
+      namespace: 'history',
+      hidden: true,
+      description: 'List a project\'s imported conversations as families: root conversations, newest first, each with its subagent threads.',
+      inputSchema: { type: 'object', required: ['project_id'] },
+      changes: []
+    },
+    (args, context) => {
+      const input = historyFamiliesInput.omit({ project_id: true }).extend({ project_id: z.string().min(1).optional() }).parse(args);
+      const projectId = projectFor(context, input.project_id);
+      if (!projectId) throw new Error('no project is available');
+      return requireHistoryRead(services).families({ ...input, project_id: projectId }, conversationParentLinks(services.database, projectId));
+    }
+  );
+
+  registry.register(
+    {
       name: 'history_search',
       namespace: 'history',
       hidden: true,
@@ -1909,13 +2042,17 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
       inputSchema: { type: 'object', required: ['query'] },
       changes: []
     },
-    (args, context) => {
+    async (args, context) => {
       const input = conversationSearchInput.omit({ project_id: true }).extend({ project_id: z.string().min(1).optional() }).parse(args);
       const projectId = projectFor(context, input.project_id);
       if (!projectId) throw new Error('no project is available');
       const sessions = input.resumable ? conversationSessionStates(services.database, projectId) : [];
       const search = { ...input, project_id: projectId };
-      return services.historySearch ? services.historySearch.searchConversations(search, sessions) : requireHistoryRead(services).searchConversations(search, sessions);
+      const found = await (services.historySearch ? services.historySearch.searchConversations(search, sessions) : requireHistoryRead(services).searchConversations(search, sessions));
+      // A hit in a subagent's thread names the family it belongs to, and
+      // says when it is a Guardian approval review.
+      const roots = requireHistoryRead(services).familyRoots(projectId, found.conversations.map((conversation) => conversation.id), conversationParentLinks(services.database, projectId));
+      return { ...found, conversations: found.conversations.map((conversation) => ({ ...conversation, root: roots.get(conversation.id) ?? null, threadRole: threadRole(conversation) })) };
     }
   );
 
@@ -2618,6 +2755,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     timer_resume: timerIdInput,
     whoami: z.object({ include_tools: z.boolean().optional() }),
     'help': helpInput,
+    ...(services.codeMode ? { 'execute': executeInput } : {}),
     search_conversation_history: conversationHistoryToolInput,
     'search': searchArtifactsInput,
     'history_list': historyListInput,
@@ -2657,6 +2795,19 @@ function asRecord(args: unknown): Record<string, unknown> {
 }
 
 // Roles and close times of a project's sessions, for the /resume picker.
+// Each Patterm child agent with the agent that started it, by native
+// conversation: session → process → parent process → that process's session.
+function conversationParentLinks(database: DatabaseService, projectId: string): ConversationParentLink[] {
+  return database.connection.prepare(`
+    select child.harness as provider, child.resume_id as resumeId, parent.harness as parentProvider, parent.resume_id as parentResumeId
+    from sessions child
+    join processes on processes.id = child.process_id
+    join sessions parent on parent.process_id = processes.parent_process_id
+    where child.project_id = ? and child.harness is not null and child.resume_id is not null
+      and parent.harness is not null and parent.resume_id is not null
+  `).all(projectId) as unknown as ConversationParentLink[];
+}
+
 function conversationSessionStates(database: DatabaseService, projectId: string | null | undefined): ConversationSessionState[] {
   if (!projectId) return [];
   return database.connection

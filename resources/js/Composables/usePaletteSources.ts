@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, reactive, ref, watch, type Ref } from 'vue';
 import { useWorkbench } from './useWorkbench';
 import { launchableHarnesses } from '../lib/harnesses';
-import { harnessPresets, topicCall } from '../lib/serverQuery';
+import { harnessPresets, latestQueryData, topicCall } from '../lib/serverQuery';
 import {
   conversationRows,
   paletteTimers,
@@ -28,7 +28,7 @@ interface PresetSettings {
 // conversations, timers, and workspace search results.
 export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<string | null>; query: Ref<string>; searchEnabled: Ref<boolean> }) {
   const { projects, harnesses } = useWorkbench();
-  const presetSettings = ref<PresetSettings>({ presets: [], defaultPresetIdByHarness: {} });
+  const presetSettings = ref<PresetSettings>(latestQueryData<PresetSettings>(['harness_presets']) ?? { presets: [], defaultPresetIdByHarness: {} });
   const launch = reactive<LaunchChoice>({ harness: '', presetId: null, worktreeId: null, prompt: '' });
   const launchHarnesses = computed(() => launchableHarnesses(harnesses.value));
   const launchPresets = computed(() => presetsFor(launch.harness));
@@ -40,6 +40,8 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
   let clock: ReturnType<typeof setInterval> | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let searchToken = 0;
+  let searchRunning = false;
+  let queuedSearch: string | null = null;
   let conversationToken = 0;
 
   const timers = computed(() => options.open.value ? paletteTimers(projects.value) : []);
@@ -69,6 +71,8 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
   });
   watch([options.query, options.searchEnabled, options.open], () => {
     if (searchTimer) clearTimeout(searchTimer);
+    // Newer text replaces any queued search once its own pause ends.
+    queuedSearch = null;
     const text = options.query.value.trim();
     if (!options.open.value || !options.searchEnabled.value || text.length < 2) {
       ++searchToken;
@@ -82,6 +86,7 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
   onBeforeUnmount(() => {
     stopClock();
     if (searchTimer) clearTimeout(searchTimer);
+    queuedSearch = null;
   });
 
   function stopClock(): void {
@@ -145,24 +150,37 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
       conversations.value = [];
       return;
     }
+    const cached = latestQueryData<{ conversations?: ConversationRecord[] }>(['history_list', { project_id: projectId, limit: RECENT_CONVERSATIONS }]);
+    if (cached?.conversations) conversations.value = cached.conversations;
     try {
       const result = await topicCall<{ conversations?: ConversationRecord[] }>('history', 'history_list', { project_id: projectId, limit: RECENT_CONVERSATIONS });
       if (token === conversationToken) conversations.value = result.conversations ?? [];
     } catch {
       // The palette still works without recent conversations.
-      if (token === conversationToken) conversations.value = [];
+      if (token === conversationToken && !cached?.conversations) conversations.value = [];
     }
   }
 
+  // One search at a time: text typed meanwhile is searched next, so a burst of
+  // typing cannot queue a search per pause on the server.
   async function search(text: string): Promise<void> {
+    if (searchRunning) {
+      queuedSearch = text;
+      return;
+    }
+    searchRunning = true;
     const token = ++searchToken;
     try {
       const result = await window.patterm.call('search', { query: text, limit: SEARCH_LIMIT }) as { results?: WorkspaceSearchResult[] };
-      if (token === searchToken) searchResults.value = result.results ?? [];
+      if (token === searchToken && queuedSearch === null) searchResults.value = result.results ?? [];
     } catch {
-      if (token === searchToken) searchResults.value = [];
+      if (token === searchToken && queuedSearch === null) searchResults.value = [];
     } finally {
-      if (token === searchToken) searching.value = false;
+      searchRunning = false;
+      const next = queuedSearch;
+      queuedSearch = null;
+      if (next !== null) void search(next);
+      else if (token === searchToken) searching.value = false;
     }
   }
 
@@ -172,7 +190,7 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
   const liveSessionIds = computed(() => options.open.value ? new Set(projects.value.flatMap((project) => project.projectSessions.filter((session) => !session.exitedAt).map((session) => session.id))) : new Set<string>());
   const searchCommands = computed(() => options.open.value ? searchRows(searchResults.value.filter((result) => !(result.kind === 'session' && liveSessionIds.value.has(result.owner_id)))) : []);
 
-  return { launch, launchHarnesses, launchPresets, launchWorktrees, chooseHarness, rememberHarness, presetsFor, conversationCommands, timers, timerCommands, searchCommands, searching, now };
+  return { launch, launchHarnesses, launchPresets, launchWorktrees, presetSettings, chooseHarness, rememberHarness, presetsFor, conversationCommands, timers, timerCommands, searchCommands, searching, now };
 }
 
 export type PaletteSources = ReturnType<typeof usePaletteSources>;
