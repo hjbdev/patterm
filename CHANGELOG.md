@@ -400,6 +400,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An agent waiting on a code-mode MCP tool approval now shows as needing you
+  and raises the permission notification, like a native approval prompt.
 - HTML figures rendered via `patterm.html_render` inside code-mode `execute`
   (Antigravity, Claude, and Codex) now render inline and in expanded tool rows.
   Validated figure payloads are stored content-addressed in SQLite and linked

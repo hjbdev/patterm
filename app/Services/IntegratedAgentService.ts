@@ -172,6 +172,12 @@ export class IntegratedAgentService {
   notifyMcpPermissionsChanged(processId: string): void {
     const key = this.ledgerKey(processId);
     const event: IntegratedConversationEvent = { processId: key, revision: -1, kind: 'pending', id: MCP_PERMISSION_EVENT_ID };
+    // An answered approval resumes the call, as a native one does. Leaving
+    // `permission` now means the next approval in the same run is a new
+    // prompt with its own notice, not a continuation of the last.
+    try {
+      if (!this.mcpPermissions?.pendingFor(key).length && this.activity(key) === 'permission') this.markActivitySince(key, 'working', this.sequence(key));
+    } catch { /* activity is best effort */ }
     const subscription = this.conversationSubscriptions.get(key) ?? this.conversationSubscriptions.get(processId);
     if (subscription?.listeners.size) {
       for (const listener of subscription.listeners) {
@@ -187,7 +193,9 @@ export class IntegratedAgentService {
     if (!extra.length) return conversation;
     const raw = conversation.permissions;
     const existing = Array.isArray(raw) ? raw : Array.isArray((raw as { data?: unknown[] } | undefined)?.data) ? (raw as { data: unknown[] }).data : [];
-    const status = conversation.status === 'working' || conversation.status === 'idle' ? 'waiting_permission' : conversation.status;
+    // `permission` is the activity state the sidebar, notifications and turn
+    // state read as waiting on the user.
+    const status = conversation.status === 'working' || conversation.status === 'thinking' || conversation.status === 'idle' ? 'permission' : conversation.status;
     return { ...conversation, status, permissions: { data: [...existing, ...extra] } } as AgentConversationSnapshot;
   }
 
@@ -1672,7 +1680,11 @@ export class IntegratedAgentService {
       } else if (event.kind === 'status') {
         if (event.status && event.status !== 'unknown') {
           this.activitySequence.set(key, this.sequence(key) + 1);
-          this.markActivity(key, event.status);
+          // The harness still reports the code-mode call as working, or idle
+          // once a quiet window passes, while Patterm's own approval for it
+          // waits on the user. The turn cannot end until the call returns.
+          const gated = this.mcpPermissions?.pendingFor(key).length && (event.status === 'working' || event.status === 'idle');
+          this.markActivity(key, gated ? 'permission' : event.status);
         }
         // A held prompt waits for a turn that takes no input. That turn can
         // end while background agents keep the status unchanged, so every
