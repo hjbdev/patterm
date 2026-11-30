@@ -90,8 +90,8 @@ try {
 
   // Settings changed from their defaults are listed by path only.
   assert.deepEqual(settings.changedSettings(), []);
-  settings.updateAppearanceSettings({ ...settings.appearanceSettings(), navigation: 'sidebar', terminalFont: { preset: 'custom', customFamily: 'Secret Font' } });
-  assert.deepEqual(settings.changedSettings(), ['appearance.terminalFont.preset', 'appearance.terminalFont.customFamily', 'appearance.navigation']);
+  settings.updateAppearanceSettings({ ...settings.appearanceSettings(), mobileConversationFontSizePx: 16, terminalFont: { preset: 'custom', customFamily: 'Secret Font' } });
+  assert.deepEqual(settings.changedSettings(), ['appearance.terminalFont.preset', 'appearance.terminalFont.customFamily', 'appearance.mobileConversationFontSizePx']);
 
   // The registry reports every call by name and caller, including failures.
   const registry = new McpToolRegistry();

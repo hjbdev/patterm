@@ -37,8 +37,10 @@ export const appearanceSettingsInput = z.object({
     customFamily: fontFamilyInput.default('')
   }).default({ preset: 'jetbrains-nerd', customFamily: '' }),
   terminalFontSizePx: z.coerce.number().finite().min(10).max(24).transform(Math.round).default(14),
+  mobileTerminalFontSizePx: z.coerce.number().finite().min(10).max(24).transform(Math.round).default(12),
   terminalContainer: z.boolean().default(true),
   conversationFontSizePx: z.coerce.number().finite().min(12).max(22).transform(Math.round).default(14),
+  mobileConversationFontSizePx: z.coerce.number().finite().min(12).max(22).transform(Math.round).default(14),
   conversationWidth: conversationWidthPreset.default('default'),
   conversationBreakout: conversationBreakoutPreset.default('off'),
   // Whether a collapsed tool group names its skills and MCP tools, as in
@@ -47,14 +49,9 @@ export const appearanceSettingsInput = z.object({
   historyImportToasts: z.boolean().default(true),
   // How the worktree diff viewer lays out a review: a file tree or a review deck.
   diffViewer: z.enum(['drawer', 'deck']).default('drawer'),
-  // Where a project's agents and processes are listed: tabs along the top bar,
-  // or a sidebar beside the workspace.
-  navigation: z.enum(['tabs', 'sidebar']).default('tabs'),
   // Whether the Personal project is listed. It is opt-in. Hidden, it still
   // lists while an agent or process runs there.
-  personalProject: z.boolean().default(false),
-  // Whether the top bar shows the last few visited projects beside the switcher.
-  recentProjects: z.boolean().default(true)
+  personalProject: z.boolean().default(false)
 });
 
 export type AppearanceSettings = z.infer<typeof appearanceSettingsInput>;
@@ -139,16 +136,16 @@ export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   uiFont: { preset: 'inter', customFamily: '' },
   terminalFont: { preset: 'jetbrains-nerd', customFamily: '' },
   terminalFontSizePx: 14,
+  mobileTerminalFontSizePx: 12,
   terminalContainer: true,
   conversationFontSizePx: 14,
+  mobileConversationFontSizePx: 14,
   conversationWidth: 'default',
   conversationBreakout: 'off',
   conversationToolNames: false,
   historyImportToasts: true,
   diffViewer: 'drawer',
-  navigation: 'tabs',
-  personalProject: false,
-  recentProjects: true
+  personalProject: false
 };
 
 export const DEFAULT_WORKSPACE_LAYOUT: WorkspaceLayout = {

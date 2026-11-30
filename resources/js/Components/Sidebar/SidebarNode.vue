@@ -1,5 +1,5 @@
 <template>
-  <!-- A subagent and, when open, everything it started: subagents first, then processes. -->
+  <!-- A subagent and, when open, its own subagents. -->
   <div>
     <SidebarMemberRow
       :session="node.session"
@@ -17,7 +17,6 @@
       <div v-if="count && open" :class="depth < MAX_INDENT_DEPTH ? 'sidebar-tree' : ''">
         <TransitionGroup :css="false" @enter="expandIn" @leave="collapseOut">
           <SidebarNode v-for="child in node.children" :key="child.session.id" :node="child" :root-id="rootId" :parent-key="rowKey" :parent-host="node.session.host" :depth="depth + 1" :owned="owned" />
-          <SidebarMemberRow v-for="process in processes" :key="process.id" :process="process" :root-id="rootId" :parent-key="rowKey" :parent-host="node.session.host" />
         </TransitionGroup>
       </div>
     </Transition>
@@ -46,15 +45,13 @@ const props = defineProps<{
 const sidebar = useSidebar();
 const nodes = useSidebarNodes();
 const rowKey = computed(() => `session:${props.node.session.id}`);
-const processes = computed(() => props.owned.get(props.node.session.processId ?? '') ?? []);
 const below = computed(() => descendants(props.node, props.owned));
-const count = computed(() => below.value.sessions.length + below.value.processes.length);
+const count = computed(() => below.value.sessions.length);
 const countLabel = computed(() => {
   const agents = below.value.sessions.length;
-  const processCount = below.value.processes.length;
-  return [agents && `${agents} ${agents === 1 ? 'subagent' : 'subagents'}`, processCount && `${processCount} ${processCount === 1 ? 'process' : 'processes'}`].filter(Boolean).join(', ');
+  return agents ? `${agents} ${agents === 1 ? 'subagent' : 'subagents'}` : '';
 });
 const open = computed(() => nodes.isOpen(props.node.session.id));
 // A folded agent holding the selection is highlighted, so you can see where you are.
-const holdsSelection = computed(() => below.value.sessions.some((child) => sidebar.sessionActive(child.session)) || below.value.processes.some(sidebar.processActive));
+const holdsSelection = computed(() => below.value.sessions.some((child) => sidebar.sessionActive(child.session)));
 </script>

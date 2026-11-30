@@ -11,6 +11,7 @@ import {
   formOptionValue,
   formQuestionState,
   groupTranscriptMessages,
+  needsEarlierTranscriptRows,
   transcriptMessageOrigin,
   transcriptRowIndexForMessage,
   transcriptToolGroupSummary,
@@ -597,6 +598,23 @@ assert.equal(normaliseUsage({ lastModelActivityAt: 'yesterday' }), null);
     ['category_other', false, false, undefined]
   ]);
   assert.deepEqual(elicitationContent(standardForm, { category: 'other', category_other: 'Integrations' }), { category: 'other', category_other: 'Integrations' });
+
+  // Collapsed tool bursts without their triggering prompt keep auto-loading earlier rows.
+  const orphanToolsOnly = normaliseMessages([
+    { id: 't1', role: 'assistant', kind: 'tool', text: '', tool: { name: 'Bash', input: { command: 'ls' }, state: { status: 'completed' } } },
+    { id: 't2', role: 'assistant', kind: 'tool', text: '', tool: { name: 'Read', input: { file_path: 'a.ts' }, state: { status: 'completed' } } }
+  ]);
+  assert.equal(needsEarlierTranscriptRows(orphanToolsOnly), true, 'collapsed tool burst at top requests earlier rows');
+  const fullWindow = normaliseMessages([
+    { id: 'u1', role: 'user', kind: 'text', text: 'First prompt' },
+    { id: 'a1', role: 'assistant', kind: 'text', text: 'First answer' },
+    { id: 't3', role: 'assistant', kind: 'tool', text: '', tool: { name: 'Read', input: { file_path: 'b.ts' }, state: { status: 'completed' } } },
+    { id: 'u2', role: 'user', kind: 'text', text: 'Second prompt' },
+    { id: 'a2', role: 'assistant', kind: 'text', text: 'Second answer' },
+    { id: 'u3', role: 'user', kind: 'text', text: 'Third prompt' },
+    { id: 'a3', role: 'assistant', kind: 'text', text: 'Third answer' }
+  ]);
+  assert.equal(needsEarlierTranscriptRows(fullWindow), false, 'window beginning with user turn and >=6 rows does not auto-load');
 }
 
 console.log('integrated conversation smoke passed');
