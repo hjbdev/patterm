@@ -79,7 +79,7 @@
           </div>
           <TerminalDrawer
             v-if="!mobile && terminalDrawer.open && route.name !== 'process'"
-            :processes="activeProjectProcesses"
+            :processes="drawerProcesses"
             :sessions="activeAgentModeSessions"
             :active-project-id="activeProjectId"
             :owner-project-id="ownerProjectId"
@@ -406,7 +406,8 @@ const currentTabLayout = computed(() => tabLayoutScope.value ? tabLayouts.layout
 const showingAll = computed(() => allAgents.active && Boolean(activeProject.value));
 const allAgentsHidden = computed(() => allAgentsHiding(allAgents, projects.value));
 const allAgentsView = computed(() => buildAllAgentsView(projects.value, allAgentsHidden.value.hidden));
-const scopeProcesses = computed(() => (showingAll.value ? allAgentsView.value.processes : activeProject.value?.processes ?? [])
+const rawScopeProcesses = computed(() => showingAll.value ? allAgentsView.value.processes : activeProject.value?.processes ?? []);
+const scopeProcesses = computed(() => rawScopeProcesses.value
   .filter((process) => !botHidden.value.processes.has(process.id)));
 const scopeTimers = computed(() => showingAll.value ? allAgentsView.value.timers : activeProject.value?.timers ?? []);
 const listedSummaries = computed(() => listedProjects(projects.value).map((item) => item.project));
@@ -432,6 +433,15 @@ const activeAgentModeSessions = computed<SessionRecord[]>(() => activeAgentSessi
 const countedAgentSessions = computed<SessionRecord[]>(() => activeAgentSessions((showingAll.value ? allAgentsView.value.sessions : activeProject.value?.projectSessions ?? [])
   .filter((session) => !botUncounted.value.sessions.has(session.id))));
 const activeProjectProcesses = computed(() => activeProcesses(scopeProcesses.value));
+// Keep an explicitly opened running shell in the current project scope
+// visible in the drawer even if its owning bot helper is hidden.
+const drawerProcesses = computed(() => {
+  const list = activeProjectProcesses.value;
+  const pinnedId = terminalDrawer.activeProcessId;
+  if (!pinnedId || list.some((process) => process.id === pinnedId)) return list;
+  const pinned = activeProcesses(rawScopeProcesses.value).find((process) => process.id === pinnedId);
+  return pinned ? [pinned, ...list] : list;
+});
 const currentStripTabs = computed(() => buildStripTabs(
   buildAgentTabFamilies(activeAgentModeSessions.value, selectedAgentByRoot.value),
   [],

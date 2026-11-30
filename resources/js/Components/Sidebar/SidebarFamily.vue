@@ -103,7 +103,6 @@ import MemberCount from '../MemberCount.vue';
 import { cn } from '@/lib/utils';
 import { agentLabel, familyOwnerLabel } from '../../lib/agentTabs';
 import { countInRing, subagentCountClass } from '../../lib/rowActivity';
-import { phoneLayout } from '../../lib/phoneLayout';
 import { processPort } from '../../lib/servers';
 import RowStatus from '../RowStatus.vue';
 import TabWash from '../TabWash.vue';
@@ -113,7 +112,6 @@ import { closeSession } from './sidebarActions';
 import SidebarItemMenu from './SidebarItemMenu.vue';
 import SidebarNode from './SidebarNode.vue';
 import { useSidebar, type AgentTab } from './sidebarContext';
-import { openTerminalDrawer } from '../../Composables/useTerminalDrawer';
 import { familyTimerSummary, familyUrgency } from '../../lib/sidebarTree';
 import { collapseOut, expandIn } from '../../lib/sidebarMotion';
 import { mentionPreview } from '../../lib/integratedComposer';
@@ -167,8 +165,7 @@ const ownedProcessLabel = computed(() => ownedList.value.length === 1
 function openOwnedProcess(): void {
   const first = ownedList.value[0];
   if (!first) return;
-  if (phoneLayout.value) sidebar.selectProcess(first);
-  else openTerminalDrawer(first.id);
+  sidebar.selectProcess(first);
 }
 
 const timer = computed(() => {
