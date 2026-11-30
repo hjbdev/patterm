@@ -1,6 +1,6 @@
 import type { DatabaseService } from './DatabaseService';
 import type { HistoryDatabaseService } from './HistoryDatabaseService';
-import { apiCost, isFreeModel, modelPrice, type PricedTokens } from './ModelPrices';
+import { apiCost, isFreeModel, modelPrice, type ModelPrice, type PricedTokens } from './ModelPrices';
 
 type HistoryConnection = HistoryDatabaseService['connection'];
 
@@ -87,7 +87,6 @@ interface UsageBucket {
   cacheWriteTokens: number;
   cacheWrite1hTokens: number;
   outputTokens: number;
-  responses: number;
 }
 
 interface WeightedUsage {
@@ -243,17 +242,10 @@ interface Allocation {
 }
 
 // The weight a response's tokens carry: their API price, or a typical
-// price shape for models without one. Free models carry none.
-function usageWeight(bucket: PricedTokens & { model: string | null }): number {
-  if (isFreeModel(bucket.model)) return 0;
-  const price = modelPrice(bucket.model);
-  if (price) return apiCost(price, bucket);
-  return (bucket.inputTokens + 0.1 * bucket.cacheReadTokens + 1.25 * bucket.cacheWriteTokens + 8 * bucket.outputTokens) / 1_000_000;
-}
-
-function bucketCost(bucket: PricedTokens & { model: string | null }): number {
-  const price = modelPrice(bucket.model);
-  return price ? apiCost(price, bucket) : 0;
+// price shape for models without one.
+function usageWeight(tokens: PricedTokens, price: ModelPrice | null): number {
+  if (price) return apiCost(price, tokens);
+  return (tokens.inputTokens + 0.1 * tokens.cacheReadTokens + 1.25 * tokens.cacheWriteTokens + 8 * tokens.outputTokens) / 1_000_000;
 }
 
 export class QuotaAttributionService {
@@ -286,13 +278,13 @@ export class QuotaAttributionService {
   }
 
   private buckets(db: HistoryConnection, pool: Pool, from: number, to: number): UsageBucket[] {
+    // One row per response: every caller sums them, so grouping only costs time.
     return (db.prepare(`
       select conversation_id as conversationId, provider, model, occurred_at as occurredAt,
-        sum(input_tokens) as inputTokens, sum(cache_read_tokens) as cacheReadTokens, sum(cache_write_tokens) as cacheWriteTokens,
-        sum(cache_write_1h_tokens) as cacheWrite1hTokens, sum(output_tokens) as outputTokens, count(*) as responses
+        input_tokens as inputTokens, cache_read_tokens as cacheReadTokens, cache_write_tokens as cacheWriteTokens,
+        cache_write_1h_tokens as cacheWrite1hTokens, output_tokens as outputTokens
       from conversation_usage
       where occurred_at >= ? and occurred_at <= ? and provider in (${pool.providers.map(() => '?').join(', ')})
-      group by conversation_id, provider, model, occurred_at
     `).all(new Date(from).toISOString(), new Date(to).toISOString(), ...pool.providers) as unknown as UsageBucket[]).filter((bucket) => pool.counts(bucket.provider, bucket.model));
   }
 
@@ -305,8 +297,9 @@ export class QuotaAttributionService {
     for (const bucket of this.buckets(db, pool, points[0]!.at, end)) {
       if (isFreeModel(bucket.model)) continue;
       const at = Date.parse(bucket.occurredAt);
-      if (at <= lastRise) valueUsd += bucketCost(bucket);
-      weighted.push({ at, root: bucket.conversationId, weight: usageWeight(bucket), priced: Boolean(modelPrice(bucket.model)) });
+      const price = modelPrice(bucket.model);
+      if (at <= lastRise && price) valueUsd += apiCost(price, bucket);
+      weighted.push({ at, root: bucket.conversationId, weight: usageWeight(bucket, price), priced: Boolean(price) });
     }
     return { valueUsd, pricedPoints: allocate(points, weighted).pricedPoints };
   }
@@ -327,16 +320,17 @@ export class QuotaAttributionService {
       const stat = stats.get(root) ?? stats.set(root, { costUsd: 0, responses: 0, freeResponses: 0, first: Number.POSITIVE_INFINITY, last: Number.NEGATIVE_INFINITY }).get(root)!;
       // Free checks use no quota, so they don't count as the thread running.
       if (isFreeModel(bucket.model)) {
-        stat.freeResponses += bucket.responses;
+        stat.freeResponses++;
         continue;
       }
       stat.first = Math.min(stat.first, at);
       stat.last = Math.max(stat.last, at);
-      const cost = bucketCost(bucket);
+      const price = modelPrice(bucket.model);
+      const cost = price ? apiCost(price, bucket) : 0;
       stat.costUsd += cost;
-      stat.responses += bucket.responses;
+      stat.responses++;
       if (at <= lastRise) valueUsd += cost;
-      weighted.push({ at, root, weight: usageWeight(bucket), priced: Boolean(modelPrice(bucket.model)) });
+      weighted.push({ at, root, weight: usageWeight(bucket, price), priced: Boolean(price) });
     }
     const hourAgo = now.getTime() - 60 * 60_000;
     const { totals, steps, recent, pricedPoints } = allocate(points, weighted, hourAgo);
