@@ -76,8 +76,9 @@ async function loadMore(): Promise<void> {
 async function refresh(): Promise<void> {
   if (!state.projectId) return;
   const read = ++generation;
-  // A page still being read is superseded, so it can no longer clear this.
-  state.loading = false;
+  // The refresh supersedes a page still being read and stands in for it
+  // until its own page lands, so no page is read alongside it.
+  state.loading = true;
   try {
     const page = await topicCall<HistoryFamiliesPage>('history', 'history_families', {
       project_id: state.projectId,
@@ -92,6 +93,8 @@ async function refresh(): Promise<void> {
     state.hasMore = page.hasMore;
   } catch {
     // The next import or scroll tries again; keep what is shown.
+  } finally {
+    if (read === generation) state.loading = false;
   }
 }
 
