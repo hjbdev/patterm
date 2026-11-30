@@ -23,6 +23,10 @@ import { McpHttpProxyService } from '../app/Services/McpHttpProxyService';
 import { McpHubService } from '../app/Services/McpHubService';
 import { McpPermissionGate, PATTERM_SERVER_KEY } from '../app/Services/McpPermissionGate';
 import { McpCodeModeService } from '../app/Services/McpCodeModeService';
+import { RenderHtmlFigureAction } from '../app/Actions/RenderHtmlFigureAction';
+import { RenderedFigureStore } from '../app/Services/RenderedFigureStore';
+import { HTML_RENDER_TOOL } from '../app/Services/HtmlFigure';
+import { BROWSER_TOOLS } from '../app/Http/BrowserTools';
 
 import { removeTree } from './fixtures/TempTree';
 // A minimal authorization server and MCP server: discovery, dynamic client
@@ -566,6 +570,41 @@ async function main(): Promise<void> {
     const secondMutate = await codeMode.execute({ code: 'return await linear_acme.mutate_item({ id: "LIN-3" })' }, { identity: 'mcp_agy' });
     assert.equal(secondMutate.ok, true);
     assert.equal(gate.pendingFor('proc_agy').length, 0);
+
+    // patterm.html_render inside execute captures validated figures by { id, sha256 }
+    // on the execute result, strips sha256 from script values, deduplicates same-id
+    // replacements, and keeps figures rendered before a later script error.
+    const figureStore = new RenderedFigureStore(database);
+    assert.ok(BROWSER_TOOLS.has('figure_get'), 'UI can fetch stored rendered figures');
+    const renderFigure = new RenderHtmlFigureAction(undefined, undefined, undefined, figureStore);
+    pattermReg.register(
+      { name: HTML_RENDER_TOOL, namespace: 'cli.ui', description: 'Render HTML figure.', inputSchema: { type: 'object' } },
+      (raw) => renderFigure.execute(raw, { cwd: null, project_path: null })
+    );
+    const figRun = await codeMode.execute({
+      code: `
+        const first = await patterm.html_render({ id: 'card-a', title: 'Draft', html: '<p>v1</p>' });
+        const second = await patterm.html_render({ id: 'card-a', title: 'Final', html: '<p>v2</p>' });
+        const third = await patterm.html_render({ id: 'card-b', title: 'Second', html: '<p>b</p>' });
+        return { first, second, third };
+      `
+    }, { identity: 'mcp_agy' });
+    assert.equal(figRun.ok, true);
+    assert.equal(figRun.figures?.length, 2, 'reused id replaces earlier entry while distinct ids stay');
+    assert.deepEqual(figRun.figures?.map((f) => f.id), ['card-a', 'card-b']);
+    assert.equal(Object.keys(figRun).indexOf('figures') < Object.keys(figRun).indexOf('value'), true, 'figures appears before value so truncation preserves it');
+    assert.equal((figRun.value as { first: { sha256?: string } }).first.sha256, undefined, 'internal sha256 is stripped from script value');
+    assert.deepEqual(figureStore.get(figRun.figures![0]!.sha256)?.page, { id: 'card-a', title: 'Final', html: '<p>v2</p>' });
+    assert.deepEqual(figureStore.get(figRun.figures![1]!.sha256)?.page, { id: 'card-b', title: 'Second', html: '<p>b</p>' });
+
+    const partialFigRun = await codeMode.execute({
+      code: `
+        await patterm.html_render({ id: 'kept', title: 'Kept', html: '<p>saved</p>' });
+        await patterm.html_render({ id: 'bad', title: 'Missing html' });
+      `
+    }, { identity: 'mcp_agy' });
+    assert.equal(partialFigRun.ok, false);
+    assert.deepEqual(partialFigRun.figures?.map((f) => f.id), ['kept'], 'validated figure before failure is preserved; rejected render is not');
 
     // Deny rule blocks immediately.
     registry.setToolPermission(remote.id, 'mutate_item', 'deny');

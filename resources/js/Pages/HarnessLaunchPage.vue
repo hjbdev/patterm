@@ -83,8 +83,9 @@ import ShimmerText from '../Components/ShimmerText.vue';
 import MentionPart from '../Components/MentionPart.vue';
 import { CHIP } from '../Components/session-context/rowAction';
 import { Bubble, BubbleContent } from '../Components/ui/bubble';
+import { allAgents } from '../lib/allAgents';
 import { flipComposer, handOffRunningComposer, takeComposerHandoff } from '../lib/composerFlip';
-import { NEW_CONVERSATION_DRAFT, newConversationRoute } from '../lib/newConversation';
+import { newConversationDraftKey, newConversationRoute } from '../lib/newConversation';
 import { draftFor, restoreAttachments } from '../lib/integratedComposer';
 import { Button } from '../Components/ui/button';
 import { splitProcessMentions } from '../lib/agentMentions';
@@ -110,15 +111,16 @@ function dismiss(): void {
   harnessLaunches.dismiss(current.id);
   // Put the message back, chips and all, ahead of anything written since.
   const restored = current.input.initialDraft ?? (current.input.initialPrompt ? { text: current.input.initialPrompt, chips: [] } : null);
-  const draft = draftFor(NEW_CONVERSATION_DRAFT);
+  const key = current.input.initialDraftKey ?? newConversationDraftKey(allAgents.active ? null : current.input.projectId);
+  const draft = draftFor(key);
   if (restored) {
     const written = draft.text.trim();
     // Chips first: the composer redraws when the text changes.
     draft.chips = [...restored.chips, ...(written ? draft.chips : [])];
     draft.text = written ? `${restored.text}\n\n${draft.text}` : restored.text;
   }
-  if (current.input.initialAttachments?.length) restoreAttachments(NEW_CONVERSATION_DRAFT, current.input.initialAttachments, newConversationRoute(current.input.host));
-  void router.replace({ name: 'project', params: { projectId: current.input.projectId } });
+  if (current.input.initialAttachments?.length) restoreAttachments(key, current.input.initialAttachments, newConversationRoute(current.input.host));
+  void router.replace({ name: phoneLayout.value ? 'newConversation' : 'project', params: { projectId: current.input.projectId } });
 }
 
 const card = ref<HTMLElement>();

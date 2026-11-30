@@ -93,7 +93,7 @@
 
 <script setup lang="ts">
 import HistoryImportQueuePopover from './HistoryImportQueuePopover.vue';
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, provide, ref, shallowRef, watch } from 'vue';
 import { useVirtualizer } from '@tanstack/vue-virtual';
 import type { ConversationMessageRecord, ConversationRecord } from '../types';
 import AgentIcon from './AgentIcon.vue';
@@ -104,6 +104,7 @@ import { relativeTime } from '../lib/format';
 import { toast } from 'vue-sonner';
 import { isOpenCodeVersionMismatch } from '../../../app/Services/OpenCodeServiceErrors';
 import { toastLaunchError } from '../lib/launchErrors';
+import { CONVERSATION_HOST, hostOfProcessId } from '../lib/agentMentions';
 import { topicCall, topicChanged, trimQueries, useTopicRefresh } from '../lib/serverQuery';
 import { ScrollArea } from './ui/scroll-area';
 
@@ -138,6 +139,7 @@ const error = ref('');
 const conversations = shallowRef<ConversationRecord[]>([]);
 const providerFilter = ref<HistoryProvider | 'all'>('all');
 const selectedId = ref<string | null>(null);
+provide(CONVERSATION_HOST, computed(() => hostOfProcessId(selectedId.value)));
 const messages = shallowRef<ConversationMessageRecord[]>([]);
 const messageWindowOffset = ref(0);
 const loadingOlderMessages = ref(false);

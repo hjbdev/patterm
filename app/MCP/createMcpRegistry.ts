@@ -54,6 +54,7 @@ import type { AutoSummaryService } from '../Services/AutoSummaryService';
 import { MAX_FIGURE_VIDEO_BYTES, type FigureVideoStore } from '../Services/FigureVideoStore';
 import type { TranscriptImageStore } from '../Services/TranscriptImageStore';
 import type { FigureTemplateService } from '../Services/FigureTemplateService';
+import type { RenderedFigureStore } from '../Services/RenderedFigureStore';
 import { McpToolRegistry, type McpCallContext } from './ToolRegistry';
 import { RenderHtmlFigureAction } from '../Actions/RenderHtmlFigureAction';
 import { PreviewHtmlFigureAction, type PagePreviewer } from '../Actions/PreviewHtmlFigureAction';
@@ -109,6 +110,8 @@ interface RegistryServices {
   figureVideos?: Pick<FigureVideoStore, 'fromFile'>;
   // Saved html_render templates, shared by the workspace.
   figureTemplates?: FigureTemplateService;
+  // Content-addressed copies of validated html_render payloads.
+  renderedFigures?: RenderedFigureStore;
   // Draws pages off screen for html_preview; only the desktop app has one.
   pagePreviewer?: PagePreviewer;
   settings?: Pick<SettingsService, 'figuresEnabled' | 'updateFiguresEnabled' | 'updateHarnessPresets'>;
@@ -1490,7 +1493,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
       () => ({ versions: templates.history() })
     );
   };
-  const renderFigure = new RenderHtmlFigureAction(services.transcriptImages, services.figureVideos, services.figureTemplates);
+  const renderFigure = new RenderHtmlFigureAction(services.transcriptImages, services.figureVideos, services.figureTemplates, services.renderedFigures);
   const figureUnavailable = (tool: string) => (): string | null => {
     return services.settings?.figuresEnabled() === false ? `${tool} is turned off in Patterm settings. Answer in text instead.` : null;
   };
@@ -1524,6 +1527,25 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     return renderFigure.execute(args, { cwd: current?.cwd ?? null, project_path: current?.project_path ?? null });
   });
   if (services.figureTemplates) registerFigureTemplateTools(services.figureTemplates, figureUnavailable);
+  if (services.renderedFigures) {
+    const figures = services.renderedFigures;
+    registry.register(
+      {
+        name: 'figure_get',
+        namespace: 'cli.ui',
+        description: 'Read a stored rendered figure by hash, to draw a figure.',
+        hidden: true,
+        changes: [],
+        inputSchema: { type: 'object', required: ['sha256'] }
+      },
+      (args) => {
+        const { sha256 } = z.object({ sha256: z.string().regex(/^[0-9a-f]{64}$/) }).parse(args);
+        const figure = figures.get(sha256);
+        if (!figure) throw new Error('This page is not saved on this host');
+        return figure;
+      }
+    );
+  }
   // Only the desktop app can draw a page off screen, so the server never lists it.
   if (services.pagePreviewer) {
     const previewFigure = new PreviewHtmlFigureAction(services.pagePreviewer, services.transcriptImages, services.figureVideos);

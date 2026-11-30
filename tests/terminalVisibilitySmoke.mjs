@@ -30,6 +30,8 @@ function mount({ controlling = true, mouse = false, subscribeReply = () => undef
   let frameId = 0;
   const bindings = {
     ...module.exports, computed, ref, watch() {}, onMounted() {}, onBeforeUnmount() {}, touchScreen: () => false,
+    phoneLayout: ref(false),
+    effectiveTerminalFontSizePx: (settings, mobile) => (mobile ? settings?.mobileTerminalFontSizePx : settings?.terminalFontSizePx) ?? 14,
     defineProps: () => ({}), defineEmits: () => (...args) => emitted.push(args), defineExpose() {}, DEFAULT_APPEARANCE_SETTINGS: {},
     window: { open: (...args) => requests.push(['open', ...args]), patterm: { runtime: 'browser',
       terminalSubscribe: async args => { requests.push(['subscribe', args]); return subscribeReply(args); },

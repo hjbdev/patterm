@@ -492,6 +492,25 @@ export class IntegratedAgentService {
     return { ...transcript, queue: [...(Array.isArray(native) ? native : []), ...held] };
   }
 
+  private readArchivePage(
+    provider: string,
+    resumeId: string,
+    projectId: string,
+    before: string,
+    end: number
+  ) {
+    let offset = Math.max(0, end - ARCHIVE_PAGE_SIZE);
+    let page = this.history!.archive(provider, resumeId, projectId, before, offset, end - offset);
+    if (offset > 0 && page.messages.length > 0 && page.messages[0]!.role !== 'user') {
+      const userIndex = page.messages.findIndex((message) => message.role === 'user');
+      if (userIndex > 0) {
+        offset += userIndex;
+        page = { count: page.count, messages: page.messages.slice(userIndex) };
+      }
+    }
+    return { offset, messages: page.messages };
+  }
+
   // Ended agents have no host to read. Imported native history remains
   // available without restarting anything, using the same bounded archive pages.
   private savedConversation(processId: string): AgentConversationSnapshot {
@@ -501,12 +520,11 @@ export class IntegratedAgentService {
     const snapshot: AgentConversationSnapshot = { provider: archive.provider, resume_id: archive.resumeId, messages: [] };
     if (!this.history) return snapshot;
     const count = this.history.archive(archive.provider, archive.resumeId, archive.projectId, before, 0, 0).count;
-    const offset = Math.max(0, count - ARCHIVE_PAGE_SIZE);
-    const page = this.history.archive(archive.provider, archive.resumeId, archive.projectId, before, offset, ARCHIVE_PAGE_SIZE);
+    const page = this.readArchivePage(archive.provider, archive.resumeId, archive.projectId, before, count);
     return {
       ...snapshot, archived_messages: page.messages,
-      history_truncated: offset > 0,
-      history_cursor: offset > 0 ? { next: archiveCursor(before, offset) } : null
+      history_truncated: page.offset > 0,
+      history_cursor: page.offset > 0 ? { next: archiveCursor(before, page.offset) } : null
     };
   }
 
@@ -517,9 +535,8 @@ export class IntegratedAgentService {
       const archive = this.archiveSession(processId, null);
       if (!archive || !this.history) throw new Error('Imported history is unavailable for this agent');
       const { before, end } = parseArchiveCursor(cursor);
-      const offset = Math.max(0, end - ARCHIVE_PAGE_SIZE);
-      const page = this.history.archive(archive.provider, archive.resumeId, archive.projectId, before, offset, end - offset);
-      return { messages: [], archived_messages: page.messages, cursor: offset > 0 ? archiveCursor(before, offset) : null };
+      const page = this.readArchivePage(archive.provider, archive.resumeId, archive.projectId, before, end);
+      return { messages: [], archived_messages: page.messages, cursor: page.offset > 0 ? archiveCursor(before, page.offset) : null };
     }
     const provider = this.forProcess(processId);
     if (!provider.olderMessages) throw new Error('This native agent cannot load older messages');

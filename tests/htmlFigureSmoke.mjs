@@ -18,7 +18,9 @@ await build({
       export * from './app/Services/HtmlFigure';
       export { RenderHtmlFigureAction } from './app/Actions/RenderHtmlFigureAction';
       export { FigureTemplateService } from './app/Services/FigureTemplateService';
+      export { RenderedFigureStore } from './app/Services/RenderedFigureStore';
       export { default as figureTemplatesMigration } from './database/migrations/2026_11_10_000066_add_figure_templates';
+      export { default as renderedFiguresMigration } from './database/migrations/2026_11_30_000073_add_rendered_figures';
       export { FigureVideoStore, MAX_FIGURE_VIDEO_BYTES, sniffVideo } from './app/Services/FigureVideoStore';
       export { PreviewHtmlFigureAction } from './app/Actions/PreviewHtmlFigureAction';
       export { McpToolRegistry } from './app/MCP/ToolRegistry';
@@ -543,4 +545,75 @@ test('a template\'s data comes before the page, so lookalikes in it never matter
   assert.ok(!head.includes('</script><script>alert'), 'a closing tag in the data is escaped');
   assert.match(head, /data: \{"verdict":"RED","text":"\\u003c\/script>/, 'patterm.data carries the data');
   assert.match(ui.prepareFigureHtml('<p>x</p>'), /data: null\n/, 'raw pages have no data');
+});
+
+test('rendered figures are stored content-addressed and extracted from code-mode execute across harnesses', async () => {
+  const connection = new DatabaseSync(':memory:');
+  const schema = { sql: (text) => connection.exec(text) };
+  ui.figureTemplatesMigration.up(schema);
+  ui.renderedFiguresMigration.up(schema);
+  const templates = new ui.FigureTemplateService({ connection });
+  const store = new ui.RenderedFigureStore({ connection });
+  templates.publish({ name: 'status-cards/started', html: CARD, schema: CARD_SCHEMA, example: { verdict: 'GREEN' } }, agent);
+  const action = new ui.RenderHtmlFigureAction(undefined, undefined, templates, store);
+
+  const htmlResult = await action.execute({ id: 'chart-1', title: 'Chart', html: '<p>ok</p>', height: 320 }, { cwd: null, project_path: null });
+  const tplResult = await action.execute({ id: 'started-1', title: 'Started', template: 'status-cards/started', data: { verdict: 'GREEN' } }, { cwd: null, project_path: null });
+  assert.match(htmlResult.sha256, /^[0-9a-f]{64}$/);
+  assert.match(tplResult.sha256, /^[0-9a-f]{64}$/);
+  assert.equal((await action.execute({ id: 'chart-1', title: 'Chart', html: '<p>ok</p>', height: 320 }, { cwd: null, project_path: null })).sha256, htmlResult.sha256, 'identical payloads deduplicate');
+  assert.deepEqual(store.get(htmlResult.sha256), { page: { id: 'chart-1', title: 'Chart', html: '<p>ok</p>', height: 320 } });
+  assert.deepEqual(store.get(tplResult.sha256), { page: { id: 'started-1', title: 'Started', template: 'status-cards/started', data: { verdict: 'GREEN' } }, template: { name: 'status-cards/started', version: 1 } });
+  assert.equal(store.get('not-a-hash'), null);
+  assert.equal(store.get('f'.repeat(64)), null);
+
+  const payload = {
+    ok: true,
+    figures: [
+      { id: 'chart-1', sha256: htmlResult.sha256 },
+      { id: 'started-1', sha256: tplResult.sha256 }
+    ],
+    value: { figures: [{ id: 'spoofed', sha256: 'a'.repeat(64) }] },
+    calls: [{ server: 'patterm', tool: 'html_render', ok: true, ms: 2 }]
+  };
+  const payloadJson = JSON.stringify(payload, null, 2);
+  const baseExecute = { family: 'mcp', status: 'completed', title: 'MCP', input: { code: 'return 1' } };
+  const agy = { ...baseExecute, name: 'mcp_patterm_execute', target: 'patterm: execute', state: { status: 'completed', output: { content: [{ type: 'text', text: payloadJson }] } } };
+  const claudeExec = { ...baseExecute, name: 'mcp__patterm__execute', target: 'patterm: execute', output: payloadJson };
+  const codexExec = { ...baseExecute, name: 'patterm', target: 'patterm: execute', result: { content: [{ type: 'text', text: payloadJson }], structuredContent: null } };
+  const openCodeExec = { ...baseExecute, name: 'patterm_ab12_execute', target: 'patterm_ab12: execute', output: payloadJson };
+  const otherExec = { ...baseExecute, name: 'mcp__other__execute', target: 'other: execute', output: payloadJson };
+  const failedExec = { ...claudeExec, status: 'failed' };
+
+  for (const row of [agy, claudeExec, codexExec, openCodeExec]) {
+    assert.deepEqual(ui.executeFigures(row), payload.figures);
+  }
+  assert.deepEqual(ui.executeFigures(otherExec), []);
+  assert.deepEqual(ui.executeFigures(failedExec), []);
+
+  // Script-returned value.figures must never spoof rendered figures.
+  const spoofOnly = { ...claudeExec, output: JSON.stringify({ ok: true, value: { figures: [{ id: 'spoofed', sha256: 'a'.repeat(64) }] }, calls: [] }) };
+  assert.deepEqual(ui.executeFigures(spoofOnly), []);
+
+  // Truncated JSON outputs still recover top-level figures (in both JS and
+  // Rust BTreeMap key order) without reading nested value.figures.
+  const hugeJsOrder = JSON.stringify({ ok: true, figures: payload.figures, value: { big: 'x'.repeat(20_000) }, calls: [] }).slice(0, 16_384);
+  assert.deepEqual(ui.executeFigures({ ...claudeExec, output: hugeJsOrder }), payload.figures);
+  const hugeRustOrder = JSON.stringify({ calls: [{ server: 'patterm', tool: 'html_render', ok: true, ms: 1 }], figures: payload.figures, ok: true, value: { big: 'x'.repeat(20_000) } }).slice(0, 16_384);
+  assert.deepEqual(ui.executeFigures({ ...claudeExec, output: hugeRustOrder }), payload.figures);
+  const truncatedSpoof = JSON.stringify({ ok: true, value: { figures: [{ id: 'spoofed', sha256: 'a'.repeat(64) }], big: 'x'.repeat(20_000) }, calls: [] }).slice(0, 16_384);
+  assert.deepEqual(ui.executeFigures({ ...claudeExec, output: truncatedSpoof }), []);
+
+  // Direct html_render calls also record sha256 so truncated history rows can fall back.
+  assert.equal(ui.figureSha256({ ...claude, output: JSON.stringify(htmlResult) }), htmlResult.sha256);
+
+  // Codex mixed text+image execute replies (e.g. batching html_preview and
+  // html_render) wrap the JSON text one level down with escaped quotes.
+  const codexText = { type: 'text', text: JSON.stringify({ ok: true, figures: payload.figures, calls: [] }) };
+  const codexImage = { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aKioAAAAASUVORK5CYII=' };
+  for (const content of [[codexText], [codexText, codexImage]]) {
+    const projected = ui.projectCodexItem({ type: 'mcpToolCall', id: 'call_exec', server: 'patterm', tool: 'execute', status: 'completed', result: { content, structuredContent: null } });
+    const [row] = ui.normaliseMessages([projected]);
+    assert.deepEqual(ui.executeFigures(row.tool), payload.figures);
+  }
 });

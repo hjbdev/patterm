@@ -54,6 +54,7 @@ import LoadingBar from './LoadingBar.vue';
 import {
   APPEARANCE_SETTINGS_CHANGED_EVENT,
   DEFAULT_APPEARANCE_SETTINGS,
+  effectiveTerminalFontSizePx,
   lastKnownAppearanceSettings,
   loadAppearanceSettings,
   normalizeAppearanceSettings,
@@ -62,6 +63,7 @@ import {
   type AppearanceSettings
 } from '../appearance/AppearanceSettings';
 import { loadFontFamily } from '../appearance/FontLoading';
+import { phoneLayout } from '../lib/phoneLayout';
 import { nextTerminalFontSize, terminalFontSizeShortcutDirection } from '../terminal/TerminalFontSize';
 import {
   shouldSubscribeTerminalFrames,
@@ -253,7 +255,7 @@ onMounted(async () => {
   // The pane can unmount while settings load.
   if (!canvas.value) return;
   renderer = new TerminalRenderer(canvas.value, {
-    fontSize: appearanceSettings.terminalFontSizePx,
+    fontSize: effectiveTerminalFontSizePx(appearanceSettings, phoneLayout.value),
     fontFamily: resolveTerminalFontFamily(appearanceSettings)
   });
   if (inputSink.value) {
@@ -524,12 +526,16 @@ function handleTerminalFontSizeShortcut(event: KeyboardEvent): boolean {
   if (!direction) return false;
 
   event.preventDefault();
-  const nextFontSize = nextTerminalFontSize(appearanceSettings.terminalFontSizePx, direction);
-  if (nextFontSize === appearanceSettings.terminalFontSizePx) {
+  const mobile = phoneLayout.value;
+  const currentFontSize = effectiveTerminalFontSizePx(appearanceSettings, mobile);
+  const nextFontSize = nextTerminalFontSize(currentFontSize, direction);
+  if (nextFontSize === currentFontSize) {
     return true;
   }
 
-  appearanceSettings = { ...appearanceSettings, terminalFontSizePx: nextFontSize };
+  appearanceSettings = mobile
+    ? { ...appearanceSettings, mobileTerminalFontSizePx: nextFontSize }
+    : { ...appearanceSettings, terminalFontSizePx: nextFontSize };
   rememberAppearanceSettings(appearanceSettings);
   void window.patterm.appearanceSettingsUpdate(appearanceSettings);
   void applyTerminalAppearanceSettings(appearanceSettings);
@@ -540,7 +546,8 @@ function handleTerminalFontSizeShortcut(event: KeyboardEvent): boolean {
 async function refreshAppearanceSettings(): Promise<void> {
   const next = await loadAppearanceSettings();
   if (!renderer) return;
-  const changed = next.terminalFontSizePx !== appearanceSettings.terminalFontSizePx
+  const mobile = phoneLayout.value;
+  const changed = effectiveTerminalFontSizePx(next, mobile) !== effectiveTerminalFontSizePx(appearanceSettings, mobile)
     || resolveTerminalFontFamily(next) !== resolveTerminalFontFamily(appearanceSettings);
   appearanceSettings = next;
   if (changed) void applyTerminalAppearanceSettings(next);
@@ -552,12 +559,16 @@ function handleAppearanceSettingsChanged(event: Event): void {
   void applyTerminalAppearanceSettings(next);
 }
 
+watch(phoneLayout, () => {
+  if (renderer) void applyTerminalAppearanceSettings(appearanceSettings);
+});
+
 async function applyTerminalAppearanceSettings(settings: AppearanceSettings): Promise<void> {
   const revision = ++fontChangeRevision;
   await loadFontFamily(resolveTerminalFontFamily(settings));
   if (revision !== fontChangeRevision) return;
   if (!renderer) return;
-  renderer.setFontSettings({ fontSize: settings.terminalFontSizePx, fontFamily: resolveTerminalFontFamily(settings) });
+  renderer.setFontSettings({ fontSize: effectiveTerminalFontSizePx(settings, phoneLayout.value), fontFamily: resolveTerminalFontFamily(settings) });
   invalidateCanvasRect();
   clearLocalSelection();
   const resized = renderer.resizeSurface(false);

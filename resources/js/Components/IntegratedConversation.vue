@@ -334,6 +334,7 @@ import {
   MCP_PERMISSION_EVENT_ID,
   isSessionUnavailableError,
   mergeTranscriptWindows,
+  needsEarlierTranscriptRows,
   replaceLiveWindow,
   normaliseConversation,
   normaliseMessages,
@@ -486,7 +487,8 @@ const composerControls = computed<IntegratedControls>(() => ended.value
     ] : [] }
   : controls.value);
 const transcriptRef = ref<InstanceType<typeof ConversationTranscript> | null>(null);
-const INITIAL_HISTORY_MESSAGES = 30;
+const MAX_INITIAL_AUTO_LOADS = 6;
+let initialAutoLoads = 0;
 const resumeOpen = ref(false);
 const resumeQuery = ref('');
 let startingNew = false;
@@ -747,6 +749,7 @@ function resetState(): void {
   transcriptLoaded.value = false;
   historyError.value = '';
   historyLoaded = false;
+  initialAutoLoads = 0;
   streamRevision = -1;
   bufferedStreamEvents = [];
   cancelPendingAppends();
@@ -872,9 +875,10 @@ async function applySnapshot(load: () => Promise<Record<string, unknown>>, reque
       goal.value = projection.goal;
     }
     refreshError.value = '';
-    // A resumed conversation opens with little or nothing live, so show its
-    // earlier turns without waiting for a scroll.
-    if (!historyLoaded && historyCursor.value && messages.value.length < INITIAL_HISTORY_MESSAGES) void loadOlder();
+    // A resumed conversation opens with little or nothing live, and collapsed
+    // tool bursts can age out their triggering prompt, so backfill until a
+    // full turn is visible.
+    if (!historyLoaded) maybeAutoLoadOlder();
   } catch (cause) {
     // A read that fails after the agent ended only saw its host go away.
     if (token !== generation || stopped || (ended.value && !readOnly) || request < appliedSequence) return;
@@ -893,12 +897,20 @@ async function applySnapshot(load: () => Promise<Record<string, unknown>>, reque
   }
 }
 
+function maybeAutoLoadOlder(): void {
+  if (stopped || loadingOlder.value || !historyCursor.value || initialAutoLoads >= MAX_INITIAL_AUTO_LOADS) return;
+  if (!needsEarlierTranscriptRows(transcriptMessages.value)) return;
+  initialAutoLoads += 1;
+  void loadOlder();
+}
+
 async function loadOlder(): Promise<void> {
   const cursor = historyCursor.value;
   if (!cursor || loadingOlder.value || stopped) return;
   const token = generation;
   loadingOlder.value = true;
   historyError.value = '';
+  let loadedPage = false;
   try {
     const page = await window.patterm.call('integrated_history', { process_id: props.processId, cursor }) as Record<string, unknown>;
     if (token !== generation || stopped || historyCursor.value !== cursor) return;
@@ -913,12 +925,16 @@ async function loadOlder(): Promise<void> {
       messages.value = mergeTranscriptWindows(normaliseMessages(page.messages), messages.value);
     }
     historyLoaded = true;
+    loadedPage = true;
     historyCursor.value = typeof page.cursor === 'string' ? page.cursor : null;
     historyTruncated.value = historyCursor.value !== null;
   } catch (cause) {
     if (token === generation && !stopped) historyError.value = cause instanceof Error ? cause.message : String(cause);
   } finally {
-    if (token === generation) loadingOlder.value = false;
+    if (token === generation) {
+      loadingOlder.value = false;
+      if (loadedPage) maybeAutoLoadOlder();
+    }
   }
 }
 

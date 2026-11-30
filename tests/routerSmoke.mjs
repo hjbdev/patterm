@@ -12,7 +12,7 @@ test('saved IDs drive navigation, delayed snapshots, history queries, and Back/F
   const output = path.resolve('dist/tests/router-fixture.cjs');
   await build({
     stdin: { contents: `export { createWorkbenchRouter } from './resources/js/router';
-      export { useTerminalPageNavigation as useWorkbenchNavigation, useProjectFirstTab } from './resources/js/Composables/useTerminalPageNavigation';
+      export { useTerminalPageNavigation as useWorkbenchNavigation } from './resources/js/Composables/useTerminalPageNavigation';
       export { useWorkbench } from './resources/js/Composables/useWorkbench';`, resolveDir: process.cwd() },
     outfile: output, bundle: true, platform: 'node', format: 'cjs', external: ['vue', 'vue-router'],
     // Page rendering is checked in the browser; this fixture exercises real routing and selection.
@@ -35,8 +35,7 @@ test('saved IDs drive navigation, delayed snapshots, history queries, and Back/F
     createElement: () => ({}), createText: () => ({}), setText() {}, setElementText() {}, patchProp() {}
   });
   let navigation;
-  // The project page's own redirect stands in for ProjectPage, which is stubbed.
-  const app = renderer.createApp({ setup() { navigation = fixture.useWorkbenchNavigation(); fixture.useProjectFirstTab(ref(false)); return () => null; } });
+  const app = renderer.createApp({ setup() { navigation = fixture.useWorkbenchNavigation(); return () => null; } });
   app.use(router).mount({});
   try {
     assert.equal(navigation.activeProjectId.value, 'p1');
@@ -103,19 +102,18 @@ test('saved IDs drive navigation, delayed snapshots, history queries, and Back/F
     workbench.projects.value[0].projectSessions = beforeLaunch.projectSessions;
     workbench.projects.value[0].processes = beforeLaunch.processes;
     bumpProjects();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(router.currentRoute.value.fullPath, '/projects/p1', 'exiting a running terminal returns to the project composer');
     await router.push('/projects/p1/agents/s1');
-    workbench.projects.value[0].projectSessions[0].exitedAt = '2026-09-08';
+    workbench.projects.value[0].projectSessions[0].processStatus = 'closed';
     bumpProjects();
     await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(router.currentRoute.value.fullPath, '/projects/p1/processes/p2', 'agent exit selects another live tab');
-    workbench.projects.value[0].processes[0].status = 'exited';
-    bumpProjects();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(router.currentRoute.value.fullPath, '/projects/p1', 'last tab exit returns to the empty project page');
+    assert.equal(router.currentRoute.value.fullPath, '/projects/p1', 'explicitly closing an agent returns to the project composer even with live terminals');
     workbench.projects.value[0].projectSessions.push({ id: 'integrated', processId: 'process-integrated' });
     bumpProjects();
     await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(router.currentRoute.value.fullPath, '/projects/p1/agents/integrated', 'an agent launched from the empty project page opens');
+    assert.equal(router.currentRoute.value.fullPath, '/projects/p1', 'a newly started background session does not hijack the project composer');
+    await router.push('/projects/p1/agents/integrated');
     assert.equal(navigation.activeTerminalId.value, null, 'an Integrated agent has no PTY terminal ID');
     workbench.projects.value[0].projectSessions.at(-1).exitedAt = '2026-09-22';
     workbench.projects.value[0].projectSessions.at(-1).processStatus = 'failed';

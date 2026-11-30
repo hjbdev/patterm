@@ -22,8 +22,8 @@ export function createWorkbenchRouter(history: RouterHistory) {
   const router = createRouter({
     history,
     routes: [
-      { path: '/', redirect: '/projects' },
-      { path: '/index.html', redirect: '/projects' },
+      { path: '/', name: 'home', component: ProjectsPage },
+      { path: '/index.html', redirect: { name: 'home' } },
       { path: '/settings', name: 'settings', component: SettingsPage },
       { path: '/usage', name: 'usage', component: UsagePage },
       { path: '/routines', name: 'routines', component: RoutinesPage },

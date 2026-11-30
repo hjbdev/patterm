@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { appearanceSettingsInput } from '../app/Services/SettingsService';
 import { readRecentProjectIds, rememberRecentProject, shownRecentProjects } from '../resources/js/lib/recentProjects';
-import { applyUiFont, CONVERSATION_BREAKOUT_OPTIONS, CONVERSATION_WIDTH_OPTIONS, normalizeAppearanceSettings, UI_FONT_OPTIONS, TERMINAL_FONT_OPTIONS, resolveTerminalFontFamily } from '../resources/js/appearance/AppearanceSettings';
+import { applyUiFont, CONVERSATION_BREAKOUT_OPTIONS, CONVERSATION_WIDTH_OPTIONS, effectiveConversationFontSizePx, effectiveTerminalFontSizePx, normalizeAppearanceSettings, UI_FONT_OPTIONS, TERMINAL_FONT_OPTIONS, resolveTerminalFontFamily } from '../resources/js/appearance/AppearanceSettings';
 
 for (const [key, options] of [['uiFont', UI_FONT_OPTIONS], ['terminalFont', TERMINAL_FONT_OPTIONS]] as const) {
   for (const option of options) {
@@ -26,13 +26,23 @@ assert.equal(appearanceSettingsInput.parse({}).diffViewer, 'drawer', 'the file t
 assert.equal(normalizeAppearanceSettings(JSON.parse(JSON.stringify(appearanceSettingsInput.parse({ diffViewer: 'deck' })))).diffViewer, 'deck');
 assert.equal(normalizeAppearanceSettings({ diffViewer: 'dock' as never }).diffViewer, 'drawer', 'unknown layouts fall back to the file tree');
 assert.throws(() => appearanceSettingsInput.parse({ diffViewer: 'dock' }), 'the service rejects unknown layouts');
-assert.equal(appearanceSettingsInput.parse({}).navigation, 'tabs', 'tabs are the default navigation');
-assert.equal(normalizeAppearanceSettings(JSON.parse(JSON.stringify(appearanceSettingsInput.parse({ navigation: 'sidebar' })))).navigation, 'sidebar');
-assert.equal(normalizeAppearanceSettings({ navigation: 'drawer' as never }).navigation, 'tabs', 'unknown navigation falls back to tabs');
-assert.throws(() => appearanceSettingsInput.parse({ navigation: 'drawer' }), 'the service rejects unknown navigation');
-assert.equal(appearanceSettingsInput.parse({}).recentProjects, true, 'recent projects show by default');
-assert.equal(normalizeAppearanceSettings(JSON.parse(JSON.stringify(appearanceSettingsInput.parse({ recentProjects: false })))).recentProjects, false);
+assert.equal(appearanceSettingsInput.parse({}).terminalFontSizePx, 14, 'terminal font size defaults to 14 px');
+assert.equal(appearanceSettingsInput.parse({}).mobileTerminalFontSizePx, 12, 'mobile terminal font size defaults to 12 px');
+assert.equal(normalizeAppearanceSettings({ mobileTerminalFontSizePx: 6 }).mobileTerminalFontSizePx, 10, 'mobile terminal font size clamps at min');
+assert.equal(normalizeAppearanceSettings({ mobileTerminalFontSizePx: 40 }).mobileTerminalFontSizePx, 24, 'mobile terminal font size clamps at max');
+assert.throws(() => appearanceSettingsInput.parse({ mobileTerminalFontSizePx: 9 }), 'service rejects mobile terminal font size under 10');
+assert.throws(() => appearanceSettingsInput.parse({ mobileTerminalFontSizePx: 25 }), 'service rejects mobile terminal font size over 24');
 assert.equal(appearanceSettingsInput.parse({}).conversationFontSizePx, 14, 'conversation font size defaults to 14 px');
+assert.equal(appearanceSettingsInput.parse({}).mobileConversationFontSizePx, 14, 'mobile conversation font size defaults to 14 px');
+assert.equal(normalizeAppearanceSettings({ mobileConversationFontSizePx: 8 }).mobileConversationFontSizePx, 12, 'mobile conversation font size clamps at min');
+assert.equal(normalizeAppearanceSettings({ mobileConversationFontSizePx: 30 }).mobileConversationFontSizePx, 22, 'mobile conversation font size clamps at max');
+assert.throws(() => appearanceSettingsInput.parse({ mobileConversationFontSizePx: 11 }), 'service rejects mobile conversation font size under 12');
+assert.throws(() => appearanceSettingsInput.parse({ mobileConversationFontSizePx: 23 }), 'service rejects mobile conversation font size over 22');
+const splitSizes = normalizeAppearanceSettings({ terminalFontSizePx: 16, mobileTerminalFontSizePx: 11, conversationFontSizePx: 18, mobileConversationFontSizePx: 13 });
+assert.equal(effectiveTerminalFontSizePx(splitSizes, false), 16);
+assert.equal(effectiveTerminalFontSizePx(splitSizes, true), 11);
+assert.equal(effectiveConversationFontSizePx(splitSizes, false), 18);
+assert.equal(effectiveConversationFontSizePx(splitSizes, true), 13);
 assert.equal(appearanceSettingsInput.parse({}).conversationWidth, 'default', 'conversation width defaults to default');
 assert.equal(appearanceSettingsInput.parse({}).conversationBreakout, 'off', 'conversation breakout defaults to off');
 assert.equal(normalizeAppearanceSettings({ conversationFontSizePx: 8 }).conversationFontSizePx, 12, 'conversation font size clamps at min');
@@ -76,11 +86,13 @@ try {
     applyUiFont(restored);
     assert.equal(properties.get('--patterm-terminal-max-width'), enabled ? '960px' : 'none');
   }
-  applyUiFont(normalizeAppearanceSettings({ conversationFontSizePx: 18, conversationWidth: 'narrow', conversationBreakout: 'wider' }));
+  applyUiFont(normalizeAppearanceSettings({ conversationFontSizePx: 18, mobileConversationFontSizePx: 15, conversationWidth: 'narrow', conversationBreakout: 'wider' }));
   assert.equal(properties.get('--patterm-conversation-font-size'), '18px');
   assert.equal(properties.get('--patterm-conversation-max-width'), '42.5rem');
   assert.equal(properties.get('--patterm-conversation-breakout-max-width'), '62.5rem');
   assert.equal(properties.get('--patterm-conversation-breakout-justify'), 'center');
+  applyUiFont(normalizeAppearanceSettings({ conversationFontSizePx: 18, mobileConversationFontSizePx: 15 }), true);
+  assert.equal(properties.get('--patterm-conversation-font-size'), '15px');
   applyUiFont(normalizeAppearanceSettings({ conversationWidth: 'default', conversationBreakout: 'full' }));
   assert.equal(properties.get('--patterm-conversation-max-width'), '50rem');
   assert.equal(properties.get('--patterm-conversation-breakout-max-width'), '100cqi');

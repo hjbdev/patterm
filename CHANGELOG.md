@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Composer-first desktop home, collapsible desktop **TerminalDrawer** (`Ctrl+\``)
+  with quick-launch New terminal action, and mobile **Terminals** bottom sheet
+  in `PhoneHome` for managing PTYs and dev servers outside the agent sidebar.
+- Independent mobile typography settings (`mobileConversationFontSizePx` and
+  `mobileTerminalFontSizePx`) so phone conversation and terminal scaling stay
+  decoupled from desktop font settings.
+- Prompt-boundary transcript snapping (`AcpIntegratedHost`,
+  `IntegratedAgentService`) and turn-aware auto-backfill (`needsEarlierTranscriptRows`
+  in `IntegratedConversation`) so collapsed tool bursts never strand their
+  triggering user prompt behind `Load earlier messages`.
+- Pinned-panel tiling support (`usePinnedPanels`, `PinnedZone`, `PinnedPanel`)
+  on `BotPage`, matching agent conversation panes.
 - Native ACP `elicitation/create` support for Antigravity, exposing
   `ask_question` and MCP forms in the shared composer dock and pairing
   `<key>_other` fields so custom answers submit without duplicate fields.
@@ -111,6 +123,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Opening `/` on desktop or switching projects now lands directly on that
+  project's empty New conversation composer (with per-project draft scoping and
+  no project picker when a project is selected), instead of jumping to the most
+  recent or first live tab. Closing an agent or dismissing a launch returns to
+  that project's composer.
+- Decoupled PTY processes and dev servers from the sidebar agent tree into the
+  TerminalDrawer / mobile Terminals sheet, keeping inline `:port`/process
+  pills on agent rows and explicit log links in session context.
+- Scrolled bots together with agents in sidebar and mobile `PhoneHome` lists
+  (with a scrollable `All` / `Needs you` triage bar on phones) instead of
+  pinning bots permanently above the viewport.
+- Consolidated app-level navigation (`Scheduled`, `Usage`, `Settings`,
+  `Get started`) into the sidebar dock while keeping `Library` project-scoped.
 - Enabled MCP servers in Settings › MCP servers now apply to every harness
   automatically (including servers added before Antigravity support), and the
   per-harness server toggles have been removed.
@@ -273,6 +298,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- Retired the legacy horizontal Tabs navigation layout (`TabStrip`,
+  `ProcessTab`, `NavigationPreview`, `Recent projects` topbar toggle, and
+  sidebar-vs-tabs appearance switcher), committing to the single unified
+  sidebar workbench model.
 - The standalone bot page. `/bots/<bot>` links, such as notifications, now
   open the bot beside its home project.
 - Removed remaining transitional TUI reaping and `interface_mode` query filters
@@ -373,6 +402,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An agent waiting on a code-mode MCP tool approval now shows as needing you
   and raises the permission notification, like a native approval prompt.
+- HTML figures rendered via `patterm.html_render` inside code-mode `execute`
+  (Antigravity, Claude, and Codex) now render inline and in expanded tool rows.
+  Validated figure payloads are stored content-addressed in SQLite and linked
+  from `execute` outputs by `{ id, sha256 }` instead of echoing HTML back to
+  the model, supporting batched renders, templates, local media, and truncated
+  history outputs.
 - A pinned chip's pin icon now unpins its panel, so the agent's browser and
   other chips that jump to their tile can be unpinned from the header too.
 - A pinned panel's full-screen button (`Alt+F`) now opens it over the whole

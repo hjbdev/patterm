@@ -42,10 +42,23 @@
           </span>
         </button>
       </SidebarItemMenu>
-      <!-- Over the first line: the member toggle, then the unread dot, which hover swaps for a close button. -->
+      <!-- Over the first line: owned server pill, member toggle, then the unread dot, which hover swaps for a close button. -->
       <div class="absolute right-1.5 flex h-5 items-center gap-0.5 transition-[top] duration-200 motion-reduce:transition-none" :class="twoLines ? 'top-2' : 'top-[7px]'">
         <!-- Without a second line, the timer joins the first. -->
         <span v-if="timer && !twoLines" class="mr-0.5 flex items-center gap-1 text-[12px] tabular-nums text-muted-foreground" :title="timer.title"><TimerIcon class="h-3.5 w-3.5" />{{ timer.remaining }}</span>
+        <button
+          v-if="ownedList.length"
+          type="button"
+          tabindex="-1"
+          class="flex h-5 items-center gap-0.5 rounded px-1 text-[11px] tabular-nums text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground"
+          :aria-label="ownedProcessLabel"
+          :title="ownedProcessLabel"
+          @pointerdown.stop
+          @click.stop="openOwnedProcess"
+        >
+          <TerminalSquare class="h-3 w-3 shrink-0" aria-hidden="true" />
+          <span>{{ serverBadge }}</span>
+        </button>
         <button
           v-if="foldable"
           type="button"
@@ -65,13 +78,12 @@
         </span>
       </div>
     </div>
-    <!-- The tree below the root, at any depth: each agent's subagents, then
-         its processes. Members grow and shrink into place. -->
+    <!-- The tree below the root, at any depth: each agent's subagents.
+         Members grow and shrink into place. -->
     <Transition :css="false" @enter="expandIn" @leave="collapseOut">
       <div v-if="expanded && foldable" class="sidebar-tree">
         <TransitionGroup :css="false" @enter="expandIn" @leave="collapseOut">
           <SidebarNode v-for="child in tab.family.root.children" :key="child.session.id" :node="child" :root-id="tab.family.rootId" :parent-key="tab.key" :parent-host="root.host" :depth="1" :owned="owned" />
-          <SidebarMemberRow v-for="process in rootProcesses" :key="process.id" :process="process" :root-id="tab.family.rootId" :parent-key="tab.key" :parent-host="root.host" />
         </TransitionGroup>
       </div>
     </Transition>
@@ -86,18 +98,18 @@ import { ownerBotOf } from '../../Composables/useBots';
 import ProjectLogo from '../ProjectLogo.vue';
 import type { ProjectSummary } from '../../types';
 import { computed } from 'vue';
-import { Timer as TimerIcon } from 'lucide-vue-next';
+import { TerminalSquare, Timer as TimerIcon } from 'lucide-vue-next';
 import MemberCount from '../MemberCount.vue';
 import { cn } from '@/lib/utils';
 import { agentLabel, familyOwnerLabel } from '../../lib/agentTabs';
 import { countInRing, subagentCountClass } from '../../lib/rowActivity';
+import { processPort } from '../../lib/servers';
 import RowStatus from '../RowStatus.vue';
 import TabWash from '../TabWash.vue';
 import UnreadDot from '../UnreadDot.vue';
 import CloseRowButton from '../CloseRowButton.vue';
 import { closeSession } from './sidebarActions';
 import SidebarItemMenu from './SidebarItemMenu.vue';
-import SidebarMemberRow from './SidebarMemberRow.vue';
 import SidebarNode from './SidebarNode.vue';
 import { useSidebar, type AgentTab } from './sidebarContext';
 import { familyTimerSummary, familyUrgency } from '../../lib/sidebarTree';
@@ -105,8 +117,7 @@ import { collapseOut, expandIn } from '../../lib/sidebarMotion';
 import { mentionPreview } from '../../lib/integratedComposer';
 import { processesByOwner } from '../../lib/sidebarTree';
 
-// An agent family: the root agent's row, with its subagents and processes
-// below when expanded.
+// An agent family: the root agent's row, with its subagents below when expanded.
 const props = withDefaults(defineProps<{
   tab: AgentTab;
   expanded: boolean;
@@ -116,8 +127,8 @@ const props = withDefaults(defineProps<{
   project?: ProjectSummary | null;
   // The host the surrounding project or heading already names.
   parentHost?: string | undefined;
-  // Off, the row keeps its member count but its subagents and processes
-  // don't list below it; the agent's header lists them instead.
+  // Off, the row keeps its member count but its subagents don't list below
+  // it; the agent's header lists them instead.
   membersShown?: boolean;
 }>(), { subtitle: null, waiting: false, project: null, parentHost: undefined, membersShown: true });
 // `expand` asks to open or close the family after the agent was clicked:
@@ -133,13 +144,29 @@ const ownerBot = computed(() => ownerBotOf(root.value));
 const active = computed(() => sidebar.sessionActive(root.value) || (!props.expanded && sidebar.familyActive(props.tab.family)));
 const memberCount = computed(() => sidebar.memberCount(props.tab.family));
 const foldable = computed(() => props.membersShown && memberCount.value > 0);
-const owned = computed(() => processesByOwner(sidebar.ownedProcesses(props.tab.family)));
-const rootProcesses = computed(() => owned.value.get(root.value.processId ?? '') ?? []);
+const ownedList = computed(() => sidebar.ownedProcesses(props.tab.family));
+const owned = computed(() => processesByOwner(ownedList.value));
 const memberLabel = computed(() => {
   const agents = props.tab.family.options.length - 1;
-  const processes = sidebar.ownedProcesses(props.tab.family).length;
-  return [agents && `${agents} ${agents === 1 ? 'subagent' : 'subagents'}`, processes && `${processes} ${processes === 1 ? 'process' : 'processes'}`].filter(Boolean).join(', ');
+  return agents ? `${agents} ${agents === 1 ? 'subagent' : 'subagents'}` : '';
 });
+const serverBadge = computed(() => {
+  if (!ownedList.value.length) return '';
+  if (ownedList.value.length === 1) {
+    const port = processPort(ownedList.value[0]!);
+    return port ? `:${port}` : '1';
+  }
+  return String(ownedList.value.length);
+});
+const ownedProcessLabel = computed(() => ownedList.value.length === 1
+  ? `Open ${ownedList.value[0]!.name} terminal`
+  : `${ownedList.value.length} running processes`);
+
+function openOwnedProcess(): void {
+  const first = ownedList.value[0];
+  if (!first) return;
+  sidebar.selectProcess(first);
+}
 
 const timer = computed(() => {
   const timers = sidebar.familyTimers(props.tab.family);
@@ -148,12 +175,12 @@ const timer = computed(() => {
 });
 function ownerName(processId: string | null): string | null {
   return familyOwnerLabel(props.tab.family, processId)
-    ?? sidebar.ownedProcesses(props.tab.family).find((process) => process.id === processId)?.name
+    ?? ownedList.value.find((process) => process.id === processId)?.name
     ?? null;
 }
 const twoLines = computed(() => Boolean(props.subtitle));
 // The first line keeps clear of the controls laid over it.
-const reserve = computed(() => 22 + (foldable.value ? 34 : 0) + (timer.value && !twoLines.value ? 20 + 7 * timer.value.remaining.length : 0));
+const reserve = computed(() => 22 + (foldable.value ? 34 : 0) + (ownedList.value.length ? 40 : 0) + (timer.value && !twoLines.value ? 20 + 7 * timer.value.remaining.length : 0));
 
 function select(): void {
   const wasSelected = sidebar.sessionActive(root.value);

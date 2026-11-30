@@ -64,10 +64,11 @@
           </template>
         </div>
         <p v-if="message.redactionCount" class="text-muted-foreground">{{ message.redactionCount }} redacted</p>
-        <p v-if="!children.length && !hasBlock && !tool.checklist?.length && !drawn" class="text-muted-foreground">No input or output captured.</p>
+        <p v-if="!children.length && !hasBlock && !tool.checklist?.length && !drawn && !codeFigures.length" class="text-muted-foreground">No input or output captured.</p>
 
         <!-- A rendered page shows here, in case the reply never placed it. -->
         <HtmlFigureCard v-if="drawn" :message="message" />
+        <HtmlFigureCard v-for="fig in codeFigures" :key="`${fig.id}:${fig.sha256}`" :sha256="fig.sha256" />
 
         <div v-if="hasBlock" class="tool-block">
           <div v-if="displayCommand" class="tool-section tool-section-command">
@@ -155,8 +156,8 @@ import { ArrowRightLeft, Check, Circle, Copy, Loader2, Minus, X } from 'lucide-v
 import Markdown from './Markdown.vue';
 import TranscriptImage from './TranscriptImage.vue';
 import ToolCollapse from './ToolCollapse.vue';
-import { figureToolInput, isSavedFigure, subagentSummary, toggleTranscriptRow, transcriptRowOpen, type TranscriptMessage } from '../lib/integratedConversation';
-import { figurePage } from '../../../app/Services/HtmlFigure';
+import { executeFigures, figureToolInput, isSavedFigure, subagentSummary, toggleTranscriptRow, transcriptRowOpen, type TranscriptMessage } from '../lib/integratedConversation';
+import { figurePage, figureSha256 } from '../../../app/Services/HtmlFigure';
 import { toolProcessCall } from '../lib/assistantFocus';
 import { buildPattermToolView, type PattermTone } from '../lib/pattermToolDisplay';
 import { filesPatch, formatToolDuration, isUnifiedPatch, outputTail, parseGrepOutput, parseNumberedOutput, shellExitCode, toolDurationMs, withoutExitCode } from '../lib/toolDetail';
@@ -190,7 +191,8 @@ const showRaw = ref(false);
 const fullOutput = ref(false);
 const children = computed(() => props.message.children ?? []);
 const drawn = computed(() => isSavedFigure(tool.value));
-const drawnPage = computed(() => drawn.value && Boolean(figurePage(figureToolInput(tool.value))));
+const codeFigures = computed(() => executeFigures(tool.value));
+const drawnPage = computed(() => drawn.value && Boolean(figurePage(figureToolInput(tool.value)) || figureSha256(tool.value)));
 const pattermView = computed(() => buildPattermToolView(tool.value));
 // A non-zero exit code, when the harness reports one, counts as a failure.
 const exitCode = computed(() => {

@@ -1503,6 +1503,27 @@ export function groupTranscriptMessages(input: TranscriptMessage[]): TranscriptR
   return result;
 }
 
+/**
+ * Reports whether the loaded transcript window is too sparse or starts mid-turn
+ * with a collapsed tool/reasoning burst, so callers can load earlier pages
+ * without leaving the triggering prompt hidden behind "Load earlier messages".
+ */
+export function needsEarlierTranscriptRows(
+  messages: readonly TranscriptMessage[],
+  options?: { minVisibleRows?: number; minConversationMessages?: number }
+): boolean {
+  const grouped = groupTranscriptMessages([...messages]);
+  if (grouped.length === 0 || grouped[0]!.kind === 'tools') return true;
+  let conversationMessages = 0;
+  for (const row of grouped) {
+    if (row.kind !== 'message') continue;
+    if (row.message.role === 'user' || (row.message.role === 'assistant' && row.message.kind !== 'reasoning')) {
+      conversationMessages += 1;
+    }
+  }
+  return grouped.length < (options?.minVisibleRows ?? 4) || conversationMessages < (options?.minConversationMessages ?? 2);
+}
+
 // A call to Patterm's html_render. Claude shows mcp__patterm__html_render,
 // OpenCode patterm_<hash>_html_render, and Codex server "patterm" with tool
 // "html_render"; all reach the target "patterm: html_render" or similar.
@@ -1548,12 +1569,180 @@ export function figureToolInput(tool: TranscriptTool): unknown {
 
 // Figure and answer ids: letters, digits, _ and -.
 export const FIGURE_ID = '[A-Za-z0-9_][A-Za-z0-9_-]{0,47}';
+const FIGURE_ID_EXACT = new RegExp(`^${FIGURE_ID}$`);
 const FIGURE_TOKEN = new RegExp(`\\[patterm_figure:(${FIGURE_ID})\\]`);
+const FIGURE_SHA256 = /^[0-9a-f]{64}$/;
 const ANSWER = new RegExp(`^Answer to (${FIGURE_ID}):`);
 
 // Agents place a rendered page in their reply with this token.
 export function figureToken(id: string): string {
   return `[patterm_figure:${id}]`;
+}
+
+export function figureIdFromToken(token: string): string | null {
+  return FIGURE_TOKEN.exec(token)?.[1] ?? null;
+}
+
+export interface CodeModeFigureRef {
+  id: string;
+  sha256: string;
+}
+
+// A call to Patterm's code-mode execute tool.
+export function isCodeModeExecuteTool(tool: TranscriptTool | undefined): boolean {
+  return Boolean(tool && tool.family === 'mcp' && /^patterm[\w-]*:\s*execute$/i.test(tool.target ?? ''));
+}
+
+// Figures rendered via patterm.html_render inside a code-mode execute call,
+// in call order. Only completed or already-populated results are cached so
+// in-place updates during a running tool call are never missed.
+const executeFiguresCache = new WeakMap<TranscriptTool, CodeModeFigureRef[]>();
+export function executeFigures(tool: TranscriptTool | undefined): CodeModeFigureRef[] {
+  if (!tool || tool.status === 'failed' || !isCodeModeExecuteTool(tool)) return [];
+  const cached = executeFiguresCache.get(tool);
+  if (cached) return cached;
+  let found: CodeModeFigureRef[] = [];
+  for (const candidate of [tool.result, tool.output, tool.state]) {
+    if (candidate === undefined || candidate === null) continue;
+    found = extractExecuteFigures(candidate, 0);
+    if (found.length) break;
+  }
+  if (found.length || tool.status === 'completed') executeFiguresCache.set(tool, found);
+  return found;
+}
+
+function parseFigureRefs(entries: unknown[]): CodeModeFigureRef[] {
+  const result: CodeModeFigureRef[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const item = entry as Record<string, unknown>;
+    if (typeof item.id === 'string' && FIGURE_ID_EXACT.test(item.id) && typeof item.sha256 === 'string' && FIGURE_SHA256.test(item.sha256)) {
+      result.push({ id: item.id, sha256: item.sha256 });
+    }
+  }
+  return result;
+}
+
+function extractExecuteFigures(value: unknown, depth: number): CodeModeFigureRef[] {
+  if (depth > 8 || value === null || value === undefined) return [];
+  if (typeof value === 'string') {
+    if (!value.includes('figures')) return [];
+    try {
+      return extractExecuteFigures(JSON.parse(value), depth + 1);
+    } catch {
+      const truncated = extractTopLevelJsonArray(value, 'figures');
+      return truncated ? parseFigureRefs(truncated) : [];
+    }
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractExecuteFigures(item, depth + 1);
+      if (found.length) return found;
+    }
+    return [];
+  }
+  if (typeof value !== 'object') return [];
+  const rec = value as Record<string, unknown>;
+  if (typeof rec.ok === 'boolean') {
+    return Array.isArray(rec.figures) ? parseFigureRefs(rec.figures) : [];
+  }
+  for (const nested of ['structuredContent', 'content', 'text', 'result', 'output']) {
+    const found = extractExecuteFigures(rec[nested], depth + 1);
+    if (found.length) return found;
+  }
+  return [];
+}
+
+// Extracts a top-level array property from a possibly truncated JSON object
+// without descending into nested objects such as a script's return `value`.
+function extractTopLevelJsonArray(text: string, key: string): unknown[] | null {
+  const start = text.indexOf('{');
+  if (start < 0) return null;
+  let index = start + 1;
+  let depth = 1;
+  let inString = false;
+  let escaped = false;
+  let expectKey = true;
+
+  const skipWhitespace = () => {
+    while (index < text.length && /\s/.test(text[index]!)) index++;
+  };
+
+  while (index < text.length && depth > 0) {
+    if (depth === 1 && expectKey && !inString) {
+      skipWhitespace();
+      if (text[index] === '}') return null;
+      if (text[index] === ',') { index++; continue; }
+      if (text[index] !== '"') return null;
+      const keyStart = index;
+      index++;
+      let keyEscaped = false;
+      while (index < text.length) {
+        const ch = text[index]!;
+        if (keyEscaped) keyEscaped = false;
+        else if (ch === '\\') keyEscaped = true;
+        else if (ch === '"') { index++; break; }
+        index++;
+      }
+      const rawKey = text.slice(keyStart, index);
+      skipWhitespace();
+      if (text[index] !== ':') return null;
+      index++;
+      skipWhitespace();
+      let parsedKey: unknown;
+      try { parsedKey = JSON.parse(rawKey); } catch { return null; }
+      if (parsedKey === key) {
+        if (text[index] !== '[') return null;
+        const arrayStart = index;
+        let arrayDepth = 0;
+        let arrString = false;
+        let arrEscaped = false;
+        while (index < text.length) {
+          const ch = text[index]!;
+          if (arrString) {
+            if (arrEscaped) arrEscaped = false;
+            else if (ch === '\\') arrEscaped = true;
+            else if (ch === '"') arrString = false;
+          } else if (ch === '"') {
+            arrString = true;
+          } else if (ch === '[') {
+            arrayDepth++;
+          } else if (ch === ']') {
+            arrayDepth--;
+            if (arrayDepth === 0) {
+              try {
+                const parsed: unknown = JSON.parse(text.slice(arrayStart, index + 1));
+                return Array.isArray(parsed) ? parsed : null;
+              } catch {
+                return null;
+              }
+            }
+          }
+          index++;
+        }
+        return null;
+      }
+      expectKey = false;
+      continue;
+    }
+
+    const ch = text[index]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === '{' || ch === '[') {
+      depth++;
+    } else if (ch === '}' || ch === ']') {
+      depth--;
+    } else if (depth === 1 && ch === ',') {
+      expectKey = true;
+    }
+    index++;
+  }
+  return null;
 }
 
 // An html_render call that went through; rejected ones never draw.
