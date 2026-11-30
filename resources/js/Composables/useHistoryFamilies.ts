@@ -76,6 +76,8 @@ async function loadMore(): Promise<void> {
 async function refresh(): Promise<void> {
   if (!state.projectId) return;
   const read = ++generation;
+  // A page still being read is superseded, so it can no longer clear this.
+  state.loading = false;
   try {
     const page = await topicCall<HistoryFamiliesPage>('history', 'history_families', {
       project_id: state.projectId,

@@ -260,7 +260,7 @@ function toggleTerminals(): void {
 }
 
 const props = withDefaults(defineProps<{ placement?: 'docked' | 'drawer' | 'phone' }>(), { placement: 'docked' });
-const historyPanel = computed(() => props.placement !== 'phone' && sidebar.page.value === 'history' && !sidebar.allAgents.value && Boolean(sidebar.projectId.value));
+const historyPanel = computed(() => props.placement !== 'phone' && sidebar.page.value === 'history' && Boolean(sidebar.projectId.value));
 
 const pendingLaunches = useHarnessLaunchesFor(() => sidebar.shownProjectIds.value);
 const expansion = useSidebarExpansion(() => sidebar.expansionScope.value);
