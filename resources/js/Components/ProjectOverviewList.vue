@@ -98,7 +98,7 @@ const emit = defineEmits<{
 const router = useRouter();
 function openNewConversation(projectId: string): void {
   allAgents.active = false;
-  void router.push({ name: 'newConversation', params: { projectId } });
+  void router.push({ name: props.mobile ? 'newConversation' : 'project', params: { projectId } });
 }
 
 // The dialog reads the live project so it reflects a logo change made elsewhere.

@@ -38,8 +38,9 @@
         <!-- The transcript fades in under the header rather than meeting it at a hard edge. -->
         <div v-if="integratedAgent && selectedAgent" class="pointer-events-none absolute inset-x-0 top-0 z-10 h-8 bg-gradient-to-b from-background to-transparent" aria-hidden="true" />
         <IntegratedConversation v-if="pageActive && integratedAgent" :process-id="integratedAgent.processId" :project-id="activeProject?.project.id ?? null" :project-path="activeProject?.project.path ?? null" :exited="integratedAgent.exited" :restartable="selectedAgent?.sessionRole === 'orchestrator' && selectedAgent?.processStatus !== 'closed'" :mention-agents="mentionAgents" :mention-bots="mentionBots" :mention-processes="mentionProcesses" :mention-launchers="mentionLaunchers" :close-request="selectedAgent?.closeRequest" :snooze="selectedAgent?.snooze" :close-subagents="closeSubagents" :harness="selectedAgent?.harness ?? null" :first-prompt-pending="selectedAgent ? harnessLaunches.promptedSessions.has(selectedAgent.id) : false" class="h-full" @launched="selectLaunchedAgent" />
-        <!-- Hidden rather than unmounted so switching back skips renderer setup. A null ID detaches the PTY. -->
-        <TerminalPane v-show="!integratedAgent" ref="terminalPane" title="Terminal" :process-id="!pageActive || integratedAgent ? null : activeTerminalId" :capture-enabled="!!activeProject" @capture-selection="capture" />
+        <!-- Only mount the terminal canvas for raw terminal routes so an agent
+             conversation never competes with the TerminalDrawer canvas. -->
+        <TerminalPane v-if="!integratedAgent" ref="terminalPane" title="Terminal" :process-id="!pageActive ? null : activeTerminalId" :capture-enabled="!!activeProject" @capture-selection="capture" />
         </div>
         <TerminalKeyRow v-if="keyboardOpen && activeTerminalId && !integratedAgent" :ctrl-held="terminalPane?.ctrlHeld ?? false" @key="terminalPane?.pressKey($event)" />
       </div>

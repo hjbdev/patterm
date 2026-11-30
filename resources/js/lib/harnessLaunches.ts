@@ -16,9 +16,10 @@ export interface HarnessLaunchInput {
   initialPrompt?: string;
   // Uploaded files sent with the first message.
   initialAttachments?: Array<{ path: string; name: string; mime: string }>;
-  // The composer draft the first message came from, with its mention chips,
-  // which dismissing a failed launch puts back. Never sent to the backend.
+  // The composer draft and storage key the first message came from, with its
+  // mention chips, which dismissing a failed launch puts back. Never sent to the backend.
   initialDraft?: { text: string; chips: ComposerChip[] };
+  initialDraftKey?: string;
 }
 
 export interface HarnessLaunch {

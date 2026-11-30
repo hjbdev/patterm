@@ -29,7 +29,7 @@
           <span class="min-w-0 truncate">{{ server.label }}</span>
           <span v-if="server.port" class="shrink-0 font-mono text-xs text-muted-foreground">:{{ server.port }}</span>
         </button>
-        <button v-if="server.process && server.url" type="button" :class="ROW_ACTION" :aria-label="`Show ${server.label}'s terminal`" title="Show terminal" @click="openProcess(server.process)"><SquareTerminal class="h-3.5 w-3.5" /></button>
+        <button v-if="server.process" type="button" :class="ROW_ACTION" :aria-label="`Open ${server.label} terminal logs`" title="Terminal logs" @click="openProcess(server.process)"><SquareTerminal class="h-3.5 w-3.5" /></button>
         <a v-if="server.url" :href="server.url" target="_blank" rel="noopener noreferrer" :class="ROW_ACTION" :aria-label="`Open ${server.label} in the browser`" title="Open in browser"><ExternalLink class="h-3.5 w-3.5" /></a>
       </div>
       <p v-if="!servers.length" :class="EMPTY">No servers are running.</p>
@@ -116,7 +116,7 @@ const emit = defineEmits<{ peek: [peek: Peek]; openWorktree: [worktree: SessionW
 
 const ROW = 'flex min-h-8 w-full min-w-0 flex-1 items-center gap-2.5 rounded-md px-2 py-1 text-left text-[13px] outline-none transition-colors hover:bg-muted/40 focus-visible:ring-1 focus-visible:ring-ring max-sm:min-h-11 max-sm:text-sm';
 const ADD_ROW = `${ROW} text-muted-foreground hover:text-foreground`;
-const ROW_ACTION = 'flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/row:opacity-100 [@media(hover:none)]:opacity-100';
+const ROW_ACTION = 'flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground/80 transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
 const SEPARATOR = 'mx-2 my-1 h-px bg-white/[0.07]';
 const EMPTY = 'px-2 py-1.5 text-[13px] text-muted-foreground';
 

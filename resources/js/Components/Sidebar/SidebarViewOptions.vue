@@ -12,7 +12,7 @@
     </DropdownMenuTrigger>
     <DropdownMenuContent :align="label ? 'start' : 'end'" class="w-64">
       <DropdownMenuCheckboxItem v-model="expansion.view.value.members" class="gap-2 text-[14px]" @select.prevent>
-        <ListTree class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Show subagents and servers
+        <ListTree class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Show subagents
       </DropdownMenuCheckboxItem>
       <DropdownMenuCheckboxItem :model-value="groupingByStatus" class="gap-2 text-[14px]" @update:model-value="setGrouping('status', Boolean($event))" @select.prevent>
         <CircleDot class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Group by status

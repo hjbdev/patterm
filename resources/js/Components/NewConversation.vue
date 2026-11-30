@@ -28,15 +28,15 @@
         <HarnessFan :harness="harness" :harnesses="installed" @select="chooseHarness" />
       </template>
       <template #meta>
-        <span v-if="controls.selectors.length" aria-hidden="true" class="text-xs opacity-50">·</span>
-        <LaunchTargetPickers v-model:target-project-id="targetProjectId" v-model:worktree-id="worktreeId" :targets="targets" :worktrees="worktrees" @close-auto-focus="refocus" />
+        <span v-if="controls.selectors.length && (showProjectPicker || worktrees.length)" aria-hidden="true" class="text-xs opacity-50">·</span>
+        <LaunchTargetPickers v-model:target-project-id="targetProjectId" v-model:worktree-id="worktreeId" :targets="targets" :worktrees="worktrees" :show-project="showProjectPicker" @close-auto-focus="refocus" />
       </template>
     </IntegratedComposer>
     <!-- With no agent CLI on the chosen machine, the project picker stays so you can pick another. -->
     <div v-else class="my-auto w-full max-w-[40rem] px-4 pb-[14vh] pt-4">
       <p class="text-center text-sm text-muted-foreground">{{ emptyText }}</p>
-      <div class="flex flex-wrap items-center justify-center gap-0.5 pt-3.5 text-muted-foreground">
-        <LaunchTargetPickers v-model:target-project-id="targetProjectId" v-model:worktree-id="worktreeId" :targets="targets" :worktrees="worktrees" />
+      <div v-if="showProjectPicker || worktrees.length" class="flex flex-wrap items-center justify-center gap-0.5 pt-3.5 text-muted-foreground">
+        <LaunchTargetPickers v-model:target-project-id="targetProjectId" v-model:worktree-id="worktreeId" :targets="targets" :worktrees="worktrees" :show-project="showProjectPicker" />
       </div>
     </div>
   </div>
@@ -56,7 +56,7 @@ import { allAgents, allAgentsHiding, launchTargets } from '../lib/allAgents';
 import { handOffComposer } from '../lib/composerFlip';
 import { draftFor, rerouteAttachments, takeAttachments, type ComposerSendPayload } from '../lib/integratedComposer';
 import { launchableHarnesses } from '../lib/harnesses';
-import { NEW_CONVERSATION_DRAFT, lastNewConversationHarness, newConversationRoute, rememberNewConversationHarness } from '../lib/newConversation';
+import { lastNewConversationHarness, newConversationDraftKey, newConversationRoute, rememberNewConversationHarness } from '../lib/newConversation';
 import { emptyModelCatalog, modelsFor, type ModelCatalog, type ProfileHarness } from '../lib/profileFields';
 import { profileName, type ProfileSettings } from '../lib/profiles';
 import { harnessModels, harnessPresets } from '../lib/serverQuery';
@@ -76,9 +76,13 @@ const composer = ref<InstanceType<typeof IntegratedComposer> | null>(null);
 
 // Where the agent can start: this project and its paired hosts, or every
 // shown project when choosing among them.
-const targets = computed(() => props.chooseProject
-  ? launchTargets(projects.value, allAgentsHiding(allAgents, projects.value))
-  : launchTargets(projects.value, { active: false, hidden: [] }));
+const targets = computed(() => {
+  const all = launchTargets(projects.value, props.chooseProject ? allAgentsHiding(allAgents, projects.value) : { active: false, hidden: [] });
+  if (props.chooseProject) return all;
+  const own = all.filter((option) => option.projectId === props.projectId);
+  return own.length ? own : all;
+});
+const showProjectPicker = computed(() => Boolean(props.chooseProject || targets.value.length > 1));
 const targetProjectId = ref(props.projectId);
 watch([targets, () => props.projectId], ([, projectId], previous) => {
   if (previous && previous[1] !== projectId) targetProjectId.value = projectId;
@@ -87,13 +91,13 @@ watch([targets, () => props.projectId], ([, projectId], previous) => {
 }, { immediate: true });
 const target = computed(() => targets.value.find((option) => option.targetProjectId === targetProjectId.value) ?? null);
 
-// The message waits in one composer draft whichever project is chosen. When
-// the agent would start on another machine, as after choosing a paired
-// host's project, returning to the page, or a host going offline, its
+// The message waits in a project-scoped composer draft (or shared in All
+// agents). When the agent would start on another machine, as after choosing
+// a paired host's project, returning to the page, or a host going offline, its
 // attachments upload again there.
-const draftKey = NEW_CONVERSATION_DRAFT;
+const draftKey = computed(() => newConversationDraftKey(props.chooseProject ? null : props.projectId));
 const route = computed(() => newConversationRoute(target.value?.host));
-watch(route, (next) => rerouteAttachments(draftKey, next), { immediate: true });
+watch([draftKey, route], ([key, next]) => rerouteAttachments(key, next), { immediate: true });
 
 // Another host lists its own CLIs, profiles, and model catalog.
 const hostHarnesses = ref<Record<string, HarnessInstallationRecord[]>>({});
@@ -248,7 +252,7 @@ const worktrees = computed<WorktreeRecord[]>(() => target.value
 const worktreeId = ref<string | null>(null);
 watch(targetProjectId, () => { worktreeId.value = null; });
 
-const draft = computed(() => draftFor(draftKey));
+const draft = computed(() => draftFor(draftKey.value));
 const blocked = computed(() => {
   if (!target.value) return 'Choose a project';
   if (!draft.value.text.trim() && draft.value.attachments.length) return 'Write a first message to send with the files';
@@ -266,7 +270,7 @@ function start(payload: ComposerSendPayload): void {
   const card = composer.value?.card;
   if (card) handOffComposer(card);
   rememberNewConversationHarness(cli);
-  const files = takeAttachments(draftKey);
+  const files = takeAttachments(draftKey.value);
   // Dismissing a failed launch puts the message back with its chips.
   const initialDraft = { text: draft.value.text, chips: [...draft.value.chips] };
   Object.assign(draft.value, { text: '', chips: [], references: [], lastAttempt: undefined });
@@ -276,6 +280,7 @@ function start(payload: ComposerSendPayload): void {
     targetProjectId: chosen.targetProjectId,
     initialPrompt: prompt,
     initialDraft,
+    initialDraftKey: draftKey.value,
     ...(files.length ? { initialAttachments: files } : {}),
     ...(chosen.host ? { host: chosen.host } : {}),
     // The preset still applies under an override, keeping its Codex speed.

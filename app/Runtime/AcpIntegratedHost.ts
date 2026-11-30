@@ -969,6 +969,14 @@ function pageStart(end: number, floor = Math.max(0, end - PAGE_MESSAGES)): numbe
   return start;
 }
 
+function snapStartToUserBoundary(start: number, end: number): number {
+  if (start <= 0 || messages[start]?.role === 'user') return start;
+  for (let candidate = start + 1; candidate < end; candidate++) {
+    if (messages[candidate]?.role === 'user') return candidate;
+  }
+  return start;
+}
+
 function pageCursor(start: number): string | null {
   return start > 0 ? `${hostId}:${start + droppedMessages}` : null;
 }
@@ -978,7 +986,7 @@ function olderPage(cursor: unknown): Row {
   const globalEnd = match ? Number(match[2]) : Number.NaN;
   const end = globalEnd - droppedMessages;
   if (!match || match[1] !== hostId || !Number.isSafeInteger(globalEnd) || end < 1 || end > messages.length) throw new Error('This history cursor is no longer valid; reopen the conversation');
-  const start = pageStart(end);
+  const start = snapStartToUserBoundary(pageStart(end), end);
   const page = messages.slice(start, end);
   return { messages: { data: [...page, ...childrenFor(page)] }, cursor: pageCursor(start) };
 }
@@ -996,6 +1004,7 @@ function snapshot(): Row {
       if (floor < start) splicedBeforeWindow = liveWindowFloorId;
     }
   }
+  if (!splicedBeforeWindow) start = snapStartToUserBoundary(start, messages.length);
   const cursor = pageCursor(start);
   const page = messages.slice(start);
   return {
