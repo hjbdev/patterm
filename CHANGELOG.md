@@ -131,10 +131,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- API prices on the Usage page come from LiteLLM's public price list, fetched
+  daily and kept for offline starts, instead of a table built into Patterm. New
+  models are priced as soon as LiteLLM lists them. Until the first fetch,
+  costs show as unknown.
 - Codex auto-review checks count as free, since they no longer use ChatGPT plan
-  limits. Added API prices for GPT-6.1 Terra, GPT-6.2 Sol and Astra, Claude Fable
-  5.2, Claude Haiku 5.5 and Gemini 4 models, and priced speed tiers and
-  Antigravity effort levels as their model.
+  limits. Speed tiers and Antigravity effort levels are priced as their model.
 - Quota readings are kept for 35 days instead of 8, and only changes are stored.
 - The Usage page no longer lists Claude's `seven_day_overage_included` allowance.
 - Opening `/` on desktop or switching projects now lands directly on that
@@ -414,7 +416,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Claude Sonnet 5.5 cache reads are priced at $0.10 per million tokens, not $0.20.
 - Antigravity history is imported again so older responses record their model.
 - An agent waiting on a code-mode MCP tool approval now shows as needing you
   and raises the permission notification, like a native approval prompt.

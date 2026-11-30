@@ -1,7 +1,7 @@
 import type { DatabaseService } from './DatabaseService';
 import type { HistoryDatabaseService } from './HistoryDatabaseService';
 import { RATE_LIMIT_READING_RETENTION_MS } from './AgentHistory/AgentHistoryTypes';
-import { apiCost, modelPrice } from './ModelPrices';
+import { apiCost, modelPrice, modelPricesVersion } from './ModelPrices';
 import { QuotaAttributionService, type QuotaWindowHistory } from './QuotaAttribution';
 
 export interface UsageTokens {
@@ -338,7 +338,7 @@ export class UsageService {
 
   private windowHistory(history: HistoryConnection | null, limit: Omit<UsageLimit, 'projectedPercent' | 'exhaustsAt' | 'history'>, readings: UsageReading[], marker: number, now: Date, detail: boolean): QuotaWindowHistory | null {
     const key = `${limit.harness}\u0000${limit.label}\u0000${detail}`;
-    const signature = [marker, limit.resetsAt, limit.expired, limit.observedAt, readings.length, readings.reduce((latest, reading) => reading.observedAt > latest ? reading.observedAt : latest, '')].join('\u0000');
+    const signature = [marker, modelPricesVersion(), limit.resetsAt, limit.expired, limit.observedAt, readings.length, readings.reduce((latest, reading) => reading.observedAt > latest ? reading.observedAt : latest, '')].join('\u0000');
     const cached = this.windowHistories.get(key);
     if (cached?.signature === signature && now.getTime() - cached.computedAt < MAX_CACHE_AGE_MS) return cached.value;
     const value = this.attribution.history(history, limit, [...readings, limit], windowMinutes(limit.label), now, detail);

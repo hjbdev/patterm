@@ -5,6 +5,7 @@ import { notificationSettingsInput, type NotificationSettings } from './Notifica
 import { ASSISTANT_BOT_ID, defaultAssistantBot, namesProfile, parseBotSettings, readBotSettings, type BotSettings, type LegacyAssistantSettings } from '../Bots/BotSettings';
 import { emptyHarnessPresetSettings, harnessPresetSettingsInput, presetHarnessInput, seededHarnessPresetSettings, type HarnessPresetSettings } from '../Harness/HarnessPresets';
 import { emptyHarnessModelCatalog, harnessModelCatalogInput, type HarnessModelCatalog } from '../Harness/ModelCatalog';
+import { modelPriceCatalogInput, type ModelPriceCatalog } from './ModelPriceService';
 import { BOT_VOICE_ACKNOWLEDGEMENTS, BOT_VOICE_PROFILES } from './AssistantVoiceProfile';
 import { BOT_VOICES } from '../Bots/BotIdentity';
 import { DEFAULT_STATUS_LABELS, statusLabelSettingsInput, type StatusLabelSettings } from './StatusLabels';
@@ -129,6 +130,7 @@ const ASSISTANT_SETTINGS_KEY = 'assistant.settings.v1';
 const HARNESS_PRESETS_KEY = 'harness.presets.v1';
 const BOT_SETTINGS_KEY = 'bots.v1';
 const HARNESS_MODEL_CATALOG_KEY = 'harness.models.v1';
+const MODEL_PRICES_KEY = 'model_prices.v1';
 const STATUS_LABELS_KEY = 'status_labels.v1';
 const TAB_LAYOUTS_KEY = 'ui.tab_layouts.v1';
 
@@ -413,6 +415,19 @@ export class SettingsService {
   updateHarnessModelCatalog(raw: unknown): HarnessModelCatalog {
     const catalog = harnessModelCatalogInput.parse(raw);
     this.write(HARNESS_MODEL_CATALOG_KEY, JSON.stringify(catalog));
+    return catalog;
+  }
+
+  // The last API price list fetched; an unreadable one reads as none.
+  modelPriceCatalog(): ModelPriceCatalog {
+    const row = this.database.connection.prepare('select value from settings where key = ?').get(MODEL_PRICES_KEY) as { value: string } | undefined;
+    try { return modelPriceCatalogInput.parse(row ? JSON.parse(row.value) : {}); }
+    catch { return modelPriceCatalogInput.parse({}); }
+  }
+
+  updateModelPriceCatalog(raw: unknown): ModelPriceCatalog {
+    const catalog = modelPriceCatalogInput.parse(raw);
+    this.write(MODEL_PRICES_KEY, JSON.stringify(catalog));
     return catalog;
   }
 
