@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Conversation history in the sidebar: on a project's history page the agent
+  list becomes its past conversations under day headings, styled like agent
+  rows, with search, a harness filter, and Resume on hover. Subagent threads
+  nest under their parent, families with more than six subagents show five
+  and a "Show more" row, and Codex Guardian approval reviews fold into one
+  row under the thread they judged. A new `history_families` browser tool
+  returns root conversations with their descendants.
+- `history_search` takes `include_duplicates` and `include_approval_reviews`,
+  and names the family each hit belongs to. The history list leaves out
+  OpenCode's duplicate claude-agent transcripts, and leaves approval reviews
+  out of search unless the filter menu includes them.
 - Plan value on the Usage page: enter each subscription's monthly price in
   Settings › Usage, and each card shows what 1% of a week and a full week buy
   at API prices, the month's worth against the price as a multiple, and what
@@ -139,6 +150,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The history page shows one conversation beside the sidebar's history list
+  instead of its own list and transcript columns, with its header lined up
+  with the sidebar's.
 - API prices on the Usage page come from LiteLLM's public price list, fetched
   daily and kept for offline starts, instead of a table built into Patterm. New
   models are priced as soon as LiteLLM lists them. Until the first fetch,
