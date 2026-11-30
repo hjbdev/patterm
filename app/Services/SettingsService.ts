@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { DatabaseService } from './DatabaseService';
 import { autoSummarySettingsInput, type AutoSummarySettings } from './AutoSummarySettings';
 import { notificationSettingsInput, type NotificationSettings } from './NotificationSettings';
+import { usagePlanSettingsInput, type UsagePlanSettings } from './UsagePlanSettings';
 import { ASSISTANT_BOT_ID, defaultAssistantBot, namesProfile, parseBotSettings, readBotSettings, type BotSettings, type LegacyAssistantSettings } from '../Bots/BotSettings';
 import { emptyHarnessPresetSettings, harnessPresetSettingsInput, presetHarnessInput, seededHarnessPresetSettings, type HarnessPresetSettings } from '../Harness/HarnessPresets';
 import { emptyHarnessModelCatalog, harnessModelCatalogInput, type HarnessModelCatalog } from '../Harness/ModelCatalog';
@@ -75,6 +76,7 @@ const APPEARANCE_SETTINGS_KEY = 'ui.appearance.v1';
 const WORKSPACE_LAYOUT_KEY = 'ui.workspace.layout.v1';
 const AGENT_FIGURES_KEY = 'agents.figures.v1';
 const NOTIFICATION_SETTINGS_KEY = 'notifications.v1';
+const USAGE_PLAN_SETTINGS_KEY = 'usage_plans.v1';
 
 // The assistant's settings from before it became a bot. They seed its bot
 // entry the first time bots are read; nothing writes them any more.
@@ -178,6 +180,18 @@ export class SettingsService {
   updateNotificationSettings(raw: unknown): NotificationSettings {
     const settings = notificationSettingsInput.parse(raw);
     this.write(NOTIFICATION_SETTINGS_KEY, JSON.stringify(settings));
+    return settings;
+  }
+
+  usagePlanSettings(): UsagePlanSettings {
+    const row = this.database.connection.prepare('select value from settings where key = ?').get(USAGE_PLAN_SETTINGS_KEY) as { value: string } | undefined;
+    try { return usagePlanSettingsInput.parse(row ? JSON.parse(row.value) : {}); }
+    catch { return usagePlanSettingsInput.parse({}); }
+  }
+
+  updateUsagePlanSettings(raw: unknown): UsagePlanSettings {
+    const settings = usagePlanSettingsInput.parse(raw);
+    this.write(USAGE_PLAN_SETTINGS_KEY, JSON.stringify(settings));
     return settings;
   }
 
@@ -320,6 +334,7 @@ export class SettingsService {
       ['figures', this.figuresEnabled(), true],
       ['auto_summaries', this.autoSummarySettings(), autoSummarySettingsInput.parse({})],
       ['notifications', this.notificationSettings(), notificationSettingsInput.parse({})],
+      ['usage_plans', this.usagePlanSettings(), usagePlanSettingsInput.parse({})],
       ['idle_compaction', this.idleCompactionSettings(), DEFAULT_IDLE_COMPACTION_SETTINGS],
       ['updates', this.updateSettings(), updateSettingsInput.parse({})],
       ['semantic_search', this.semanticSearchSettings(), semanticSearchSettingsInput.parse({})]

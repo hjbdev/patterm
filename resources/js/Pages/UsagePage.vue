@@ -24,9 +24,9 @@
             <section aria-label="Remaining quota" class="space-y-3">
               <p class="text-xs text-muted-foreground">Remaining</p>
               <p v-if="!summary.limits.length" class="text-xs text-muted-foreground">
-                No quota windows seen yet. Claude reports them during Integrated sessions; Codex records them in its transcripts. Antigravity refreshes them from its native CLI when you open this page.
+                No quota windows seen yet. Claude reports them during Integrated sessions; Codex records them in its transcripts. Antigravity reports them from its native CLI, which Patterm asks regularly.
               </p>
-              <QuotaCard v-for="group in quotaGroups(summary.limits)" :key="group.harness" :group="group" :now="now" :link="threadLink" />
+              <QuotaCard v-for="group in quotaGroups(summary.limits)" :key="group.harness" :group="group" :plan="summary.plans?.find((plan) => plan.harness === group.harness) ?? null" :now="now" :link="threadLink" />
             </section>
 
             <section aria-label="Token usage">

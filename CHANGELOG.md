@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Plan value on the Usage page: enter each subscription's monthly price in
+  Settings › Usage, and each card shows what 1% of a week and a full week buy
+  at API prices, the month's worth against the price as a multiple, and what
+  the last window left unused. Prices default to unset, and the dollar rate is
+  set by hand.
+- Runaway-thread alerts: Patterm notifies you once per thread and weekly window
+  when a thread uses about 5% of the window in an hour, or is still going after
+  6 hours with 5% used. They can be turned off in Settings › Usage.
 - Usage page quota history: each subscription has a card with a tile per
   window, a chart of the window's readings with the previous window faded
   behind it and the current pace dashed to the reset, and a "What used this
@@ -138,6 +146,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Codex auto-review checks count as free, since they no longer use ChatGPT plan
   limits. Speed tiers and Antigravity effort levels are priced as their model.
 - Quota readings are kept for 35 days instead of 8, and only changes are stored.
+- Antigravity quota refreshes every 10 minutes while an Antigravity agent is
+  running, and hourly otherwise, instead of only when you open the Usage page.
 - The Usage page no longer lists Claude's `seven_day_overage_included` allowance.
 - Opening `/` on desktop or switching projects now lands directly on that
   project's empty New conversation composer (with per-project draft scoping and

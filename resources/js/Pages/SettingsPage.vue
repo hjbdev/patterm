@@ -74,7 +74,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Component } from 'vue';
-import { Activity, ArrowLeft, Bell, Bot, ChartColumn, Cpu, History, Info, KeyRound, MessageSquare, Palette, Plug, Search, Server, Shrink, Sparkles, SquareTerminal, Tag, X } from 'lucide-vue-next';
+import { Activity, ArrowLeft, Bell, Bot, ChartColumn, Cpu, Gauge, History, Info, KeyRound, MessageSquare, Palette, Plug, Search, Server, Shrink, Sparkles, SquareTerminal, Tag, X } from 'lucide-vue-next';
 import { Button } from '../Components/ui/button';
 import { Input } from '../Components/ui/input';
 import AboutSettings from '../Components/AboutSettings.vue';
@@ -86,6 +86,7 @@ import HarnessPresetSettings from '../Components/HarnessPresetSettings.vue';
 import HistorySettings from '../Components/HistorySettings.vue';
 import HostSettings from '../Components/HostSettings.vue';
 import IdleCompactionSettings from '../Components/IdleCompactionSettings.vue';
+import UsagePlanSettings from '../Components/UsagePlanSettings.vue';
 import LookAndFeelSettings from '../Components/LookAndFeelSettings.vue';
 import McpServerSettings from '../Components/McpServerSettings.vue';
 import NotificationSettings from '../Components/NotificationSettings.vue';
@@ -127,7 +128,8 @@ const GROUPS: Array<{ label: string; items: SettingsItem[] }> = [
   ] },
   { label: 'Activity', items: [
     { value: 'notifications', label: 'Notifications', icon: Bell, component: NotificationSettings, keywords: 'alerts push' },
-    { value: 'history', label: 'Conversation history', icon: History, component: HistorySettings, keywords: 'import resume' }
+    { value: 'history', label: 'Conversation history', icon: History, component: HistorySettings, keywords: 'import resume' },
+    { value: 'usage', label: 'Usage', icon: Gauge, component: UsagePlanSettings, keywords: 'quota plans subscription price currency exchange rate runaway alerts' }
   ] },
   { label: 'Connections', items: [
     { value: 'mcp', label: 'MCP servers', icon: Plug, component: McpServerSettings, keywords: 'tools integrations add server import' },
