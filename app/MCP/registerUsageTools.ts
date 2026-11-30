@@ -17,14 +17,10 @@ export function registerUsageTools(registry: McpToolRegistry, summary: GetUsageS
         'unseenPercent is usage with nothing in Patterm history behind it, such as a provider\'s own apps. Codex auto-review checks are free and appear as freeResponses.',
         'Claude windows have sparse readings, so their figures are coarser. OpenCode GPT models are assumed to use the ChatGPT account. Fast tiers use quota faster than their API price suggests.'
       ],
-      inputSchema: {
-        type: 'object',
-        properties: {
-          days: { type: 'integer', enum: [1, 7, 30, 90] },
-          detail: { type: 'boolean', description: 'Include each window\'s readings, previous window and cumulative thread shares for charts. Defaults to false.' }
-        }
-      }
+      inputSchema: { type: 'object', properties: { days: { type: 'integer', enum: [1, 7, 30, 90] } } }
     },
-    (args) => summary.execute(args)
+    // Agents get the attribution without chart series; pages, here or on a
+    // paired host, call without an agent identity.
+    (args, context) => summary.execute(args, !context.identity)
   );
 }

@@ -53,8 +53,9 @@ const PRICES: Record<string, ModelPrice> = {
   'gpt-5-codex': openai(1.25, 10, 0.125),
   'gpt-5': openai(1.25, 10, 0.125),
   'gemini-4-neon': gemini(3, 15, 0.15),
-  'gemini-4-argon': gemini(2, 10, 0.1),
-  'gemini-4-carbon': gemini(2, 10, 0.1),
+  // Google's list prices from 1 December 2026, after an introductory half price.
+  'gemini-4-argon': gemini(4, 20, 0.2),
+  'gemini-4-carbon': gemini(4, 20, 0.2),
   'gemini-4-hydrogen': gemini(1.5, 7.5, 0.075),
   // Codex's automatic approval reviews have not counted towards ChatGPT plan
   // limits since 6 October 2026, and have no API price.

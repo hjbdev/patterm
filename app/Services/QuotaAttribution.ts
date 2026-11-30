@@ -68,7 +68,7 @@ interface UsageBucket {
   conversationId: string;
   provider: string;
   model: string | null;
-  minute: string;
+  occurredAt: string;
   inputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
@@ -100,8 +100,11 @@ const TOP_THREADS = 6;
 const RESET_DROP = 2.5;
 const RESET_SETTLE_MS = 60 * 60_000;
 // A rise whose interval holds less than this share of the usage a point
-// normally takes borrows usage from the intervals around it.
+// normally takes, such as one seconds after the rise before it, is shared
+// across the usage just before and after it instead.
 const MIN_INTERVAL_SHARE = 0.1;
+const BORROW_BEFORE_MS = 15 * 60_000;
+const BORROW_AFTER_MS = 2 * 60_000;
 const UNSEEN = '\u0000unseen';
 
 // Where each window's usage comes from. Quotas are account-wide, so these
@@ -166,8 +169,9 @@ export function previousWindowStart(readings: Reading[], start: number, length: 
 
 // Shares each rise across the usage since the rise before it, weighted by
 // API price, so the shares add up to the observed figure. A rise with too
-// little usage behind it, such as one seconds after another, borrows the
-// usage around it rather than splitting noise.
+// little usage behind it, such as one seconds after another, is shared across
+// the usage around the rise itself rather than splitting noise. With no usage
+// near it, the rise is unseen: usage outside Patterm's history.
 export function allocate(points: Reading[], usage: WeightedUsage[]): { totals: Map<string, number>; steps: Array<Map<string, number>> } {
   const intervals: Array<{ delta: number; bucket: Map<string, number>; weight: number }> = [];
   let index = 0;
@@ -195,15 +199,19 @@ export function allocate(points: Reading[], usage: WeightedUsage[]): { totals: M
     const shares = new Map<string, number>();
     steps.push(shares);
     if (!interval.delta) return;
-    const needed = interval.delta * perPoint * MIN_INTERVAL_SHARE;
-    const merged = new Map(interval.bucket);
+    let merged = interval.bucket;
     let weight = interval.weight;
-    for (let back = position - 1, ahead = position + 1; weight < needed && (back >= 0 || ahead < intervals.length);) {
-      const other = back >= 0 ? intervals[back--]! : intervals[ahead++]!;
-      for (const [root, value] of other.bucket) merged.set(root, (merged.get(root) ?? 0) + value);
-      weight += other.weight;
+    if (weight < interval.delta * perPoint * MIN_INTERVAL_SHARE) {
+      const at = points[position + 1]!.at;
+      merged = new Map();
+      weight = 0;
+      for (const row of sorted) {
+        if (row.at <= at - BORROW_BEFORE_MS || row.at > at + BORROW_AFTER_MS) continue;
+        merged.set(row.root, (merged.get(row.root) ?? 0) + row.weight);
+        weight += row.weight;
+      }
     }
-    if (!weight) merged.set(UNSEEN, 1);
+    if (!weight) merged = new Map([[UNSEEN, 1]]);
     const sum = weight || 1;
     for (const [root, value] of merged) {
       const share = interval.delta * value / sum;
@@ -254,12 +262,12 @@ export class QuotaAttributionService {
   private attribute(db: HistoryConnection, pool: Pool, points: Reading[], now: Date, detail: boolean): QuotaAttribution {
     const from = new Date(points[0]!.at).toISOString();
     const buckets = (db.prepare(`
-      select conversation_id as conversationId, provider, model, substr(occurred_at, 1, 16) as minute,
+      select conversation_id as conversationId, provider, model, occurred_at as occurredAt,
         sum(input_tokens) as inputTokens, sum(cache_read_tokens) as cacheReadTokens, sum(cache_write_tokens) as cacheWriteTokens,
         sum(cache_write_1h_tokens) as cacheWrite1hTokens, sum(output_tokens) as outputTokens, count(*) as responses
       from conversation_usage
       where occurred_at >= ? and occurred_at <= ? and provider in (${pool.providers.map(() => '?').join(', ')})
-      group by conversation_id, provider, model, minute
+      group by conversation_id, provider, model, occurred_at
     `).all(from, now.toISOString(), ...pool.providers) as unknown as UsageBucket[]).filter((bucket) => pool.counts(bucket.provider, bucket.model));
     const roots = this.roots(db, [...new Set(buckets.map((bucket) => bucket.conversationId))]);
     const weighted: WeightedUsage[] = [];
@@ -273,9 +281,9 @@ export class QuotaAttributionService {
       }
       stat.costUsd += bucketCost(bucket);
       stat.responses += bucket.responses;
-      // Rows are minute totals; the minute's end keeps them after the rise
-      // they could not have caused.
-      weighted.push({ at: Date.parse(`${bucket.minute}:59.999Z`), root, weight: usageWeight(bucket) });
+      // A response and the quota reading it brought share a timestamp, so
+      // usage at a rise's own time counts towards that rise.
+      weighted.push({ at: Date.parse(bucket.occurredAt), root, weight: usageWeight(bucket) });
     }
     const { totals, steps } = allocate(points, weighted);
     const unseenPercent = totals.get(UNSEEN) ?? 0;

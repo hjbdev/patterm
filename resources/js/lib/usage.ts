@@ -222,7 +222,7 @@ export function useUsage(days: Ref<UsageRange>, host?: Ref<string | null>) {
   async function refresh(): Promise<void> {
     const current = ++request;
     try {
-      const result = await window.patterm.call('usage_summary', { days: days.value, detail: true }, host?.value ?? undefined) as UsageSummary;
+      const result = await window.patterm.call('usage_summary', { days: days.value }, host?.value ?? undefined) as UsageSummary;
       if (current !== request) return;
       summary.value = result;
       error.value = '';
