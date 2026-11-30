@@ -429,6 +429,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Antigravity history is imported again so older responses record their model.
 - An agent waiting on a code-mode MCP tool approval now shows as needing you
   and raises the permission notification, like a native approval prompt.
+- Searching conversation history no longer freezes Patterm. Command palette
+  actions such as Close agent used to hang on a "Closing…" toast while the
+  palette searched as you typed. History searches now run in a separate worker
+  process (`HistorySearchWorkerService`), so the rest of the app keeps
+  responding. They also rank matches before filtering them, which makes
+  searches for common words up to six times faster on a large history. The
+  palette runs one search at a time instead of one per pause in typing.
 - HTML figures rendered via `patterm.html_render` inside code-mode `execute`
   (Antigravity, Claude, and Codex) now render inline and in expanded tool rows.
   Validated figure payloads are stored content-addressed in SQLite and linked

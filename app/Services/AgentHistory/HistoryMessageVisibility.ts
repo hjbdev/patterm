@@ -23,9 +23,11 @@ export class HistoryMessageVisibility {
       ) else 1 end)`;
   }
 
-  searchPredicate(connection: SqliteConnection): string {
-    if (!this.quietReplies) return '1';
-    return `not exists (select 1 from conversation_messages where id = conversation_history_fts.owner_id
-      and conversation_history_fts.kind = 'conversation_message' and not ${this.predicate(connection)})`;
+  // Tells search which matched messages to leave out. Get it before reading
+  // matches: SQLite cannot register its function while a statement runs.
+  hiddenMessages(connection: SqliteConnection): (messageId: string) => boolean {
+    if (!this.quietReplies) return () => false;
+    const hidden = connection.prepare(`select 1 from conversation_messages where id = ? and not ${this.predicate(connection)}`);
+    return (messageId) => hidden.get(messageId) !== undefined;
   }
 }

@@ -40,6 +40,8 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
   let clock: ReturnType<typeof setInterval> | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let searchToken = 0;
+  let searchRunning = false;
+  let queuedSearch: string | null = null;
   let conversationToken = 0;
 
   const timers = computed(() => options.open.value ? paletteTimers(projects.value) : []);
@@ -69,6 +71,8 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
   });
   watch([options.query, options.searchEnabled, options.open], () => {
     if (searchTimer) clearTimeout(searchTimer);
+    // Newer text replaces any queued search once its own pause ends.
+    queuedSearch = null;
     const text = options.query.value.trim();
     if (!options.open.value || !options.searchEnabled.value || text.length < 2) {
       ++searchToken;
@@ -82,6 +86,7 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
   onBeforeUnmount(() => {
     stopClock();
     if (searchTimer) clearTimeout(searchTimer);
+    queuedSearch = null;
   });
 
   function stopClock(): void {
@@ -156,15 +161,26 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
     }
   }
 
+  // One search at a time: text typed meanwhile is searched next, so a burst of
+  // typing cannot queue a search per pause on the server.
   async function search(text: string): Promise<void> {
+    if (searchRunning) {
+      queuedSearch = text;
+      return;
+    }
+    searchRunning = true;
     const token = ++searchToken;
     try {
       const result = await window.patterm.call('search', { query: text, limit: SEARCH_LIMIT }) as { results?: WorkspaceSearchResult[] };
-      if (token === searchToken) searchResults.value = result.results ?? [];
+      if (token === searchToken && queuedSearch === null) searchResults.value = result.results ?? [];
     } catch {
-      if (token === searchToken) searchResults.value = [];
+      if (token === searchToken && queuedSearch === null) searchResults.value = [];
     } finally {
-      if (token === searchToken) searching.value = false;
+      searchRunning = false;
+      const next = queuedSearch;
+      queuedSearch = null;
+      if (next !== null) void search(next);
+      else if (token === searchToken) searching.value = false;
     }
   }
 
