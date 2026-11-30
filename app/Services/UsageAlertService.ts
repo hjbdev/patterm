@@ -90,11 +90,12 @@ function runaway(thread: QuotaThread, now: number): 'burst' | 'long' | null {
 }
 
 function describe(limit: UsageLimit, thread: QuotaThread, reason: 'burst' | 'long', now: number): string {
-  const window = `${NAMES[limit.harness] ?? limit.harness} ${limit.label.replace(/ limit$/, '').toLowerCase()} window`;
+  // Such as "Codex weekly window" or "Antigravity Gemini Models · weekly window".
+  const window = `${NAMES[limit.harness] ?? limit.harness} ${limit.label.replace(/ limit$/, '').replace(/\bWeekly\b/, 'weekly')} window`;
   const hours = thread.firstUsedAt ? Math.round((now - Date.parse(thread.firstUsedAt)) / 3_600_000) : 0;
-  const since = hours >= 1 ? ` since it started ${hours} ${hours === 1 ? 'hour' : 'hours'} ago` : '';
+  const since = hours >= 1 ? `, and ${Math.round(thread.percent)}% since it started ${hours} ${hours === 1 ? 'hour' : 'hours'} ago` : '';
   const lead = reason === 'burst'
-    ? `It used about ${Math.round(thread.lastHourPercent)}% of the ${window} in the last hour, and ${Math.round(thread.percent)}%${since}.`
+    ? `It used about ${Math.round(thread.lastHourPercent)}% of the ${window} in the last hour${since}.`
     : `It is still running after ${hours} hours and has used about ${Math.round(thread.percent)}% of the ${window}.`;
   return `${lead} These figures are estimates. The Usage page shows what used each window.`;
 }

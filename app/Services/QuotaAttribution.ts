@@ -26,7 +26,7 @@ export interface QuotaThread {
   responses: number;
   // Codex automatic review checks, which do not count towards ChatGPT plan limits.
   freeResponses: number;
-  // Points shared to it by rises in the last hour.
+  // Points shared to its usage in the last hour.
   lastHourPercent: number;
   // Its first and latest usage in the window.
   firstUsedAt: string | null;
@@ -94,6 +94,8 @@ interface WeightedUsage {
   at: number;
   root: string;
   weight: number;
+  // Whether the model has an API price, rather than a typical price shape.
+  priced: boolean;
 }
 
 interface ConversationRow {
@@ -185,54 +187,59 @@ export function previousWindowStart(readings: Reading[], start: number, length: 
 // little usage behind it, such as one seconds after another, is shared across
 // the usage around the rise itself rather than splitting noise. With no usage
 // near it, the rise is unseen: usage outside Patterm's history.
-export function allocate(points: Reading[], usage: WeightedUsage[]): { totals: Map<string, number>; steps: Array<Map<string, number>> } {
-  const intervals: Array<{ delta: number; bucket: Map<string, number>; weight: number }> = [];
-  let index = 0;
+export function allocate(points: Reading[], usage: WeightedUsage[], since = Number.POSITIVE_INFINITY): Allocation {
   const sorted = [...usage].sort((a, b) => a.at - b.at);
+  const weightOf = (rows: WeightedUsage[]) => rows.reduce((sum, row) => sum + row.weight, 0);
+  const intervals: Array<{ delta: number; rows: WeightedUsage[] }> = [];
+  let index = 0;
   for (let step = 1; step < points.length; step++) {
-    const bucket = new Map<string, number>();
-    let weight = 0;
+    const rows: WeightedUsage[] = [];
     while (index < sorted.length && sorted[index]!.at <= points[step]!.at) {
       const row = sorted[index++]!;
-      if (row.at > points[step - 1]!.at) {
-        bucket.set(row.root, (bucket.get(row.root) ?? 0) + row.weight);
-        weight += row.weight;
-      }
+      if (row.at > points[step - 1]!.at) rows.push(row);
     }
     // After a reset the reading itself is the new baseline, not a rise.
-    const delta = Math.max(0, points[step]!.usedPercent - points[step - 1]!.usedPercent);
-    intervals.push({ delta, bucket, weight });
+    intervals.push({ delta: Math.max(0, points[step]!.usedPercent - points[step - 1]!.usedPercent), rows });
   }
   const totalDelta = intervals.reduce((sum, interval) => sum + interval.delta, 0);
-  const totalWeight = intervals.reduce((sum, interval) => sum + interval.weight, 0);
-  const perPoint = totalDelta ? totalWeight / totalDelta : 0;
-  const totals = new Map<string, number>();
-  const steps: Array<Map<string, number>> = [];
+  const perPoint = totalDelta ? intervals.reduce((sum, interval) => sum + weightOf(interval.rows), 0) / totalDelta : 0;
+  const add = (map: Map<string, number>, root: string, share: number) => map.set(root, (map.get(root) ?? 0) + share);
+  const result: Allocation = { totals: new Map(), steps: [], recent: new Map(), pricedPoints: 0 };
   intervals.forEach((interval, position) => {
     const shares = new Map<string, number>();
-    steps.push(shares);
+    result.steps.push(shares);
     if (!interval.delta) return;
-    let merged = interval.bucket;
-    let weight = interval.weight;
+    let rows = interval.rows;
+    let weight = weightOf(rows);
     if (weight < interval.delta * perPoint * MIN_INTERVAL_SHARE) {
       const at = points[position + 1]!.at;
-      merged = new Map();
-      weight = 0;
-      for (const row of sorted) {
-        if (row.at <= at - BORROW_BEFORE_MS || row.at > at + BORROW_AFTER_MS) continue;
-        merged.set(row.root, (merged.get(row.root) ?? 0) + row.weight);
-        weight += row.weight;
-      }
+      rows = sorted.filter((row) => row.at > at - BORROW_BEFORE_MS && row.at <= at + BORROW_AFTER_MS);
+      weight = weightOf(rows);
     }
-    if (!weight) merged = new Map([[UNSEEN, 1]]);
-    const sum = weight || 1;
-    for (const [root, value] of merged) {
-      const share = interval.delta * value / sum;
-      shares.set(root, share);
-      totals.set(root, (totals.get(root) ?? 0) + share);
+    if (!weight) {
+      add(shares, UNSEEN, interval.delta);
+      add(result.totals, UNSEEN, interval.delta);
+      return;
+    }
+    for (const row of rows) {
+      const share = interval.delta * row.weight / weight;
+      add(shares, row.root, share);
+      add(result.totals, row.root, share);
+      if (row.at >= since) add(result.recent, row.root, share);
+      if (row.priced) result.pricedPoints += share;
     }
   });
-  return { totals, steps };
+  return result;
+}
+
+interface Allocation {
+  totals: Map<string, number>;
+  steps: Array<Map<string, number>>;
+  // Shares of usage from `since` on, by when the usage happened rather than
+  // when a reading caught up with it.
+  recent: Map<string, number>;
+  // Points shared to usage whose model has an API price.
+  pricedPoints: number;
 }
 
 // The weight a response's tokens carry: their API price, or a typical
@@ -269,102 +276,87 @@ export class QuotaAttributionService {
     const attribution = db && pool ? this.attribute(db, pool, points, now, detail) : null;
     let valuePerPointUsd: number | null = null;
     if (db && pool && attribution) {
-      const before = previousPeak ? this.poolValue(db, pool, from, earlier.at(-1)!.at) : { valueUsd: 0, pricedShare: 0 };
-      const value = attribution.valueUsd + before.valueUsd;
-      const pointsWithUsage = attribution.valuePoints + (previousPeak ?? 0) * before.pricedShare;
+      const before = earlier.length > 1 ? this.value(db, pool, earlier, start) : null;
+      const value = attribution.valueUsd + (before?.valueUsd ?? 0);
+      const pricedPoints = attribution.valuePoints + (before?.pricedPoints ?? 0);
       // A few points say little about what the next ones are worth.
-      if (pointsWithUsage >= 5 && value > 0) valuePerPointUsd = value / pointsWithUsage;
+      if (pricedPoints >= 5 && value > 0) valuePerPointUsd = value / pricedPoints;
     }
     return { start: new Date(start).toISOString(), lengthMinutes, points: iso(points), previous, previousPeak, attribution, valuePerPointUsd };
   }
 
-  // What a span of the pool's usage would cost at API prices, and the share
-  // of its weight that has a price.
-  private poolValue(db: HistoryConnection, pool: Pool, from: number, to: number): { valueUsd: number; pricedShare: number } {
-    const rows = db.prepare(`
-      select provider, model, sum(input_tokens) as inputTokens, sum(cache_read_tokens) as cacheReadTokens, sum(cache_write_tokens) as cacheWriteTokens,
-        sum(cache_write_1h_tokens) as cacheWrite1hTokens, sum(output_tokens) as outputTokens
-      from conversation_usage
-      where occurred_at > ? and occurred_at <= ? and provider in (${pool.providers.map(() => '?').join(', ')})
-      group by provider, model
-    `).all(new Date(from).toISOString(), new Date(to).toISOString(), ...pool.providers) as unknown as Array<PricedTokens & { provider: string; model: string | null }>;
-    let valueUsd = 0;
-    let priced = 0;
-    let total = 0;
-    for (const row of rows.filter((item) => pool.counts(item.provider, item.model) && !isFreeModel(item.model))) {
-      const weight = usageWeight(row);
-      total += weight;
-      if (modelPrice(row.model)) {
-        valueUsd += bucketCost(row);
-        priced += weight;
-      }
-    }
-    return { valueUsd, pricedShare: total ? priced / total : 0 };
-  }
-
-  private attribute(db: HistoryConnection, pool: Pool, points: Reading[], now: Date, detail: boolean): QuotaAttribution {
-    const from = new Date(points[0]!.at).toISOString();
-    const buckets = (db.prepare(`
+  private buckets(db: HistoryConnection, pool: Pool, from: number, to: number): UsageBucket[] {
+    return (db.prepare(`
       select conversation_id as conversationId, provider, model, occurred_at as occurredAt,
         sum(input_tokens) as inputTokens, sum(cache_read_tokens) as cacheReadTokens, sum(cache_write_tokens) as cacheWriteTokens,
         sum(cache_write_1h_tokens) as cacheWrite1hTokens, sum(output_tokens) as outputTokens, count(*) as responses
       from conversation_usage
       where occurred_at >= ? and occurred_at <= ? and provider in (${pool.providers.map(() => '?').join(', ')})
       group by conversation_id, provider, model, occurred_at
-    `).all(from, now.toISOString(), ...pool.providers) as unknown as UsageBucket[]).filter((bucket) => pool.counts(bucket.provider, bucket.model));
+    `).all(new Date(from).toISOString(), new Date(to).toISOString(), ...pool.providers) as unknown as UsageBucket[]).filter((bucket) => pool.counts(bucket.provider, bucket.model));
+  }
+
+  // What an earlier window's usage cost at API prices, and the points priced
+  // usage accounts for. Which thread used it doesn't matter here.
+  private value(db: HistoryConnection, pool: Pool, points: Reading[], end: number): { valueUsd: number; pricedPoints: number } {
+    const lastRise = points.at(-1)!.at;
+    let valueUsd = 0;
+    const weighted: WeightedUsage[] = [];
+    for (const bucket of this.buckets(db, pool, points[0]!.at, end)) {
+      if (isFreeModel(bucket.model)) continue;
+      const at = Date.parse(bucket.occurredAt);
+      if (at <= lastRise) valueUsd += bucketCost(bucket);
+      weighted.push({ at, root: bucket.conversationId, weight: usageWeight(bucket), priced: Boolean(modelPrice(bucket.model)) });
+    }
+    return { valueUsd, pricedPoints: allocate(points, weighted).pricedPoints };
+  }
+
+  private attribute(db: HistoryConnection, pool: Pool, points: Reading[], now: Date, detail: boolean): QuotaAttribution {
+    const buckets = this.buckets(db, pool, points[0]!.at, now.getTime());
     const roots = this.roots(db, [...new Set(buckets.map((bucket) => bucket.conversationId))]);
     const weighted: WeightedUsage[] = [];
     type Stat = Pick<QuotaThread, 'costUsd' | 'responses' | 'freeResponses'> & { first: number; last: number };
     const stats = new Map<string, Stat>();
     const lastRise = points.at(-1)!.at;
     let valueUsd = 0;
-    let pricedWeight = 0;
-    let valueWeight = 0;
     for (const bucket of buckets) {
       const root = roots.get(bucket.conversationId)?.id ?? bucket.conversationId;
       // A response and the quota reading it brought share a timestamp, so
       // usage at a rise's own time counts towards that rise.
       const at = Date.parse(bucket.occurredAt);
-      const stat = stats.get(root) ?? stats.set(root, { costUsd: 0, responses: 0, freeResponses: 0, first: at, last: at }).get(root)!;
-      stat.first = Math.min(stat.first, at);
-      stat.last = Math.max(stat.last, at);
+      const stat = stats.get(root) ?? stats.set(root, { costUsd: 0, responses: 0, freeResponses: 0, first: Number.POSITIVE_INFINITY, last: Number.NEGATIVE_INFINITY }).get(root)!;
+      // Free checks use no quota, so they don't count as the thread running.
       if (isFreeModel(bucket.model)) {
         stat.freeResponses += bucket.responses;
         continue;
       }
+      stat.first = Math.min(stat.first, at);
+      stat.last = Math.max(stat.last, at);
       const cost = bucketCost(bucket);
       stat.costUsd += cost;
       stat.responses += bucket.responses;
-      const weight = usageWeight(bucket);
-      if (at <= lastRise) {
-        valueUsd += cost;
-        valueWeight += weight;
-        if (modelPrice(bucket.model)) pricedWeight += weight;
-      }
-      weighted.push({ at, root, weight });
+      if (at <= lastRise) valueUsd += cost;
+      weighted.push({ at, root, weight: usageWeight(bucket), priced: Boolean(modelPrice(bucket.model)) });
     }
-    const { totals, steps } = allocate(points, weighted);
     const hourAgo = now.getTime() - 60 * 60_000;
-    const lastHour = new Map<string, number>();
-    steps.forEach((shares, index) => {
-      if (points[index + 1]!.at < hourAgo) return;
-      for (const [root, share] of shares) lastHour.set(root, (lastHour.get(root) ?? 0) + share);
-    });
+    const { totals, steps, recent, pricedPoints } = allocate(points, weighted, hourAgo);
     const unseenPercent = totals.get(UNSEEN) ?? 0;
     totals.delete(UNSEEN);
     const ranked = [...totals.entries()].sort((a, b) => b[1] - a[1]);
-    const top = ranked.slice(0, TOP_THREADS).filter(([, percent]) => percent >= 0.05);
+    // The biggest threads, plus any that used quota in the last hour, which
+    // is what a runaway alert looks for.
+    const top = ranked.filter(([id, percent], position) => percent >= 0.05 && (position < TOP_THREADS || stats.get(id)!.last >= hourAgo));
     const topIds = new Set(top.map(([id]) => id));
     const rest = ranked.filter(([id]) => !topIds.has(id));
     const labels = this.labels(db, top.map(([id]) => id), roots);
     const threads = top.map(([id, percent]) => {
       const { first, last, ...stat } = stats.get(id) ?? { costUsd: 0, responses: 0, freeResponses: 0, first: NaN, last: NaN };
       const iso = (at: number) => Number.isFinite(at) ? new Date(at).toISOString() : null;
-      return { ...labels.get(id)!, percent, ...stat, lastHourPercent: lastHour.get(id) ?? 0, firstUsedAt: iso(first), lastUsedAt: iso(last) };
+      return { ...labels.get(id)!, percent, ...stat, lastHourPercent: recent.get(id) ?? 0, firstUsedAt: iso(first), lastUsedAt: iso(last) };
     });
     const attributedPercent = [...totals.values()].reduce((sum, value) => sum + value, 0) + unseenPercent;
     const result: QuotaAttribution = {
-      pool: pool.name, threads, attributedPercent, unseenPercent, valueUsd, valuePoints: (attributedPercent - unseenPercent) * (valueWeight ? pricedWeight / valueWeight : 0),
+      pool: pool.name, threads, attributedPercent, unseenPercent, valueUsd, valuePoints: pricedPoints,
       otherPercent: rest.reduce((sum, [, percent]) => sum + percent, 0), otherThreads: rest.length
     };
     if (detail) {
