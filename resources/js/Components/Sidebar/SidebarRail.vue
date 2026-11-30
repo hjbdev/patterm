@@ -219,7 +219,7 @@ import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
 import { countInRing, describeActivity, memberLabel, subagentCountClass, type RowActivity } from '../../lib/rowActivity';
 import { folderKey, layoutEntries, type StripTab, type TabFolder } from '../../lib/tabStrip';
-import { emptyFolderOwner, groupEntriesByProject } from '../../lib/allAgents';
+import { allAgents, emptyFolderOwner, groupEntriesByProject } from '../../lib/allAgents';
 import { tabSnoozed } from '../../lib/snooze';
 import { useBots } from '../../Composables/useBots';
 import { useSidebarExpansion } from '../../Composables/useSidebarExpansion';
@@ -281,6 +281,15 @@ function openNewConversation(): void {
   void router.push({ name: 'project', params: { projectId } });
 }
 function toggleTerminals(): void {
+  if (route.name === 'process') {
+    const projectId = typeof route.params.projectId === 'string' ? route.params.projectId : sidebar.projectId.value;
+    const processId = typeof route.params.processId === 'string' ? route.params.processId : undefined;
+    if (projectId) {
+      if (sidebar.allAgents.value && !sidebar.shownProjectIds.value.includes(projectId)) allAgents.active = false;
+      void router.push({ name: 'project', params: { projectId } }).then(() => openTerminalDrawer(processId));
+      return;
+    }
+  }
   if (terminalDrawer.open) {
     closeTerminalDrawer();
     return;

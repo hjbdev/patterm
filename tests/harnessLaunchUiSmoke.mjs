@@ -225,6 +225,7 @@ test('new conversation launches pass profile, overrides, and worktree for both l
     targetProjectId: 'p1',
     initialPrompt: 'Review PR 126',
     initialDraft: { text: '  Review PR 126  ', chips: [] },
+    initialDraftKey: 'new-conversation',
     preset: 'smarty'
   });
   assert.deepEqual(calls[1], {
@@ -233,6 +234,7 @@ test('new conversation launches pass profile, overrides, and worktree for both l
     targetProjectId: 'remote:p9',
     initialPrompt: 'Ship it',
     initialDraft: { text: 'Ship it', chips: [] },
+    initialDraftKey: 'new-conversation',
     host: 'remote',
     preset: 'preset_remote',
     model: 'claude-opus',

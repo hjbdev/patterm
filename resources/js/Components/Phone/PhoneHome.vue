@@ -36,12 +36,19 @@
     </SidebarList>
 
     <Sheet v-model:open="terminalsOpen">
-      <SheetContent side="bottom" class="flex max-h-[80dvh] flex-col gap-0 p-0 pb-[env(safe-area-inset-bottom)]">
+      <SheetContent side="bottom" hide-close class="flex max-h-[80dvh] flex-col gap-0 p-0 pb-[env(safe-area-inset-bottom)]">
         <SheetHeader class="flex flex-row items-center justify-between border-b border-border/50 px-4 py-3 text-left">
           <SheetTitle class="text-base">Terminals</SheetTitle>
-          <Button size="sm" variant="outline" class="h-8 gap-1.5 text-xs" :disabled="spawning" @click="spawnTerminal">
-            <Plus class="h-3.5 w-3.5" />New terminal
-          </Button>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <Button size="sm" variant="outline" class="h-8 gap-1.5 text-xs" :disabled="spawning" @click="spawnTerminal">
+              <Plus class="h-3.5 w-3.5" />New terminal
+            </Button>
+            <SheetClose as-child>
+              <Button variant="ghost" size="icon" class="h-8 w-8 shrink-0 text-muted-foreground" aria-label="Close terminals">
+                <X class="h-4 w-4" />
+              </Button>
+            </SheetClose>
+          </div>
         </SheetHeader>
         <div class="min-h-0 flex-1 overflow-y-auto p-2">
           <p v-if="!sidebar.processes.value.length" class="px-3 py-6 text-center text-sm text-muted-foreground">No terminals running.</p>
@@ -67,9 +74,9 @@
 import { computed, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { toast } from 'vue-sonner';
-import { Library, Plus, TerminalSquare } from 'lucide-vue-next';
+import { Library, Plus, TerminalSquare, X } from 'lucide-vue-next';
 import { Button } from '../ui/button';
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from '../ui/sheet';
+import { Sheet, SheetClose, SheetContent, SheetHeader, SheetTitle } from '../ui/sheet';
 import HostBadge from '../HostBadge.vue';
 import RowStatus from '../RowStatus.vue';
 import SidebarList from '../Sidebar/SidebarList.vue';

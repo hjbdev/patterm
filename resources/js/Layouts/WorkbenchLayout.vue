@@ -299,6 +299,15 @@ function handleAgentTabShortcut(event: KeyboardEvent): void {
     if (document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')) return;
     event.preventDefault();
     event.stopPropagation();
+    if (route.name === 'process') {
+      const projectId = typeof route.params.projectId === 'string' ? route.params.projectId : activeProjectId.value;
+      const processId = typeof route.params.processId === 'string' ? route.params.processId : undefined;
+      if (projectId) {
+        if (showingAll.value && !shownProjectIds.value.includes(projectId)) allAgents.active = false;
+        void router.push({ name: 'project', params: { projectId } }).then(() => openTerminalDrawer(processId));
+      }
+      return;
+    }
     toggleTerminalDrawer();
     return;
   }
@@ -499,27 +508,43 @@ function selectAgentSession(session: SessionRecord): void {
   void router.push({ name: 'agent', params: { projectId, sessionId: session.id } });
 }
 
-function selectAgentProcess(process: ProcessRecord): void {
-  if (!mobile.value) {
-    if (process.status === 'running') openTerminalDrawer(process.id);
+async function openDesktopProcess(projectId: string, processId: string): Promise<void> {
+  if (route.name === 'process') {
+    if (showingAll.value && !shownProjectIds.value.includes(projectId)) allAgents.active = false;
+    await router.push({ name: 'process', params: { projectId, processId } });
     return;
   }
+  const outsideScope = showingAll.value ? !shownProjectIds.value.includes(projectId) : activeProjectId.value !== projectId;
+  if (outsideScope) {
+    if (showingAll.value) allAgents.active = false;
+    if (activeProjectId.value !== projectId) await router.push({ name: 'project', params: { projectId } });
+  }
+  if (activeProjectProcesses.value.some((process) => process.id === processId)) {
+    openTerminalDrawer(processId);
+  } else {
+    await router.push({ name: 'process', params: { projectId, processId } });
+  }
+}
+
+function selectAgentProcess(process: ProcessRecord): void {
+  if (process.status !== 'running') return;
   const projectId = ownerProjectId(process.id);
-  if (!projectId || !process.ptyProcessId || process.status !== 'running') return;
-  void selectTerminal(projectId, process.ptyProcessId);
+  if (!projectId) return;
+  if (!mobile.value) {
+    void openDesktopProcess(projectId, process.id);
+    return;
+  }
+  if (process.ptyProcessId) void selectTerminal(projectId, process.ptyProcessId);
 }
 
 async function openDesktopTerminal(projectId: string, terminalId: string): Promise<void> {
-  if (!showingAll.value && activeProjectId.value !== projectId) {
-    await router.push({ name: 'project', params: { projectId } });
-  }
   let project = projects.value.find((item) => item.project.id === projectId);
   if (!project?.processes.some((item) => item.ptyProcessId === terminalId && item.status === 'running')) {
     await refresh();
     project = projects.value.find((item) => item.project.id === projectId);
   }
   const process = project?.processes.find((item) => item.ptyProcessId === terminalId && item.status === 'running');
-  if (process) openTerminalDrawer(process.id);
+  if (process) await openDesktopProcess(projectId, process.id);
 }
 
 interface SearchResultTarget {
@@ -564,11 +589,7 @@ function navigateCommandResult(target: CommandNavigateTarget): void {
   }
   if (target.projectId && target.processId) {
     if (!mobile.value) {
-      if (!showingAll.value && activeProjectId.value !== target.projectId) {
-        void router.push({ name: 'project', params: { projectId: target.projectId } }).then(() => openTerminalDrawer(target.processId));
-      } else {
-        openTerminalDrawer(target.processId);
-      }
+      void openDesktopProcess(target.projectId, target.processId);
       return;
     }
     void router.push({ name: 'process', params: { projectId: target.projectId, processId: target.processId } });

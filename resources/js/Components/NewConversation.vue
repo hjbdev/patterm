@@ -280,6 +280,7 @@ function start(payload: ComposerSendPayload): void {
     targetProjectId: chosen.targetProjectId,
     initialPrompt: prompt,
     initialDraft,
+    initialDraftKey: draftKey.value,
     ...(files.length ? { initialAttachments: files } : {}),
     ...(chosen.host ? { host: chosen.host } : {}),
     // The preset still applies under an override, keeping its Codex speed.

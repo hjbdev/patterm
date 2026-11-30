@@ -233,6 +233,15 @@ function openNewConversation(projectId = sidebar.projectId.value, leaveAllAgents
 }
 
 function toggleTerminals(): void {
+  if (route.name === 'process') {
+    const projectId = typeof route.params.projectId === 'string' ? route.params.projectId : sidebar.projectId.value;
+    const processId = typeof route.params.processId === 'string' ? route.params.processId : undefined;
+    if (projectId) {
+      if (sidebar.allAgents.value && !sidebar.shownProjectIds.value.includes(projectId)) allAgentsState.active = false;
+      void router.push({ name: 'project', params: { projectId } }).then(() => openTerminalDrawer(processId));
+      return;
+    }
+  }
   if (terminalDrawer.open) {
     closeTerminalDrawer();
     return;

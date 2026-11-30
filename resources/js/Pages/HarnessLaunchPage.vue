@@ -83,7 +83,6 @@ import ShimmerText from '../Components/ShimmerText.vue';
 import MentionPart from '../Components/MentionPart.vue';
 import { CHIP } from '../Components/session-context/rowAction';
 import { Bubble, BubbleContent } from '../Components/ui/bubble';
-import { allAgents } from '../lib/allAgents';
 import { flipComposer, handOffRunningComposer, takeComposerHandoff } from '../lib/composerFlip';
 import { newConversationDraftKey, newConversationRoute } from '../lib/newConversation';
 import { draftFor, restoreAttachments } from '../lib/integratedComposer';
@@ -111,7 +110,7 @@ function dismiss(): void {
   harnessLaunches.dismiss(current.id);
   // Put the message back, chips and all, ahead of anything written since.
   const restored = current.input.initialDraft ?? (current.input.initialPrompt ? { text: current.input.initialPrompt, chips: [] } : null);
-  const key = newConversationDraftKey(allAgents.active ? null : current.input.projectId);
+  const key = current.input.initialDraftKey ?? newConversationDraftKey(current.input.projectId);
   const draft = draftFor(key);
   if (restored) {
     const written = draft.text.trim();
