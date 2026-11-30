@@ -190,7 +190,7 @@ import {
 } from './ui/message-scroller';
 import ConversationToolRow from './ConversationToolRow.vue';
 import ToolCollapse from './ToolCollapse.vue';
-import { figureAnsweredKey, figuresKey } from '../lib/htmlFigure';
+import { figureAnsweredKey, figuresKey, type TranscriptFigureEntry } from '../lib/htmlFigure';
 import ConversationThoughtRow from './ConversationThoughtRow.vue';
 import ConversationMessageFooter from './ConversationMessageFooter.vue';
 import ShimmerText from './ShimmerText.vue';
@@ -205,6 +205,7 @@ import { touchScreen } from '../lib/touch';
 import {
   groupTranscriptMessages,
   isSavedFigure,
+  executeFigures,
   figureId,
   figureAnswers,
   normaliseTranscriptAttachments,
@@ -226,11 +227,16 @@ const emit = defineEmits<{ 'load-older': []; 'retry-message': [messageId: string
 
 // Pages by id, drawn where a reply places [patterm_figure:<id>].
 const figures = computed(() => {
-  const byId = new Map<string, TranscriptMessage>();
+  const byId = new Map<string, TranscriptFigureEntry>();
   for (const message of props.messages) {
-    if (message.kind === 'tool' && isSavedFigure(message.tool)) {
+    if (message.kind !== 'tool') continue;
+    if (isSavedFigure(message.tool)) {
       const id = figureId(message.tool);
-      if (id) byId.set(id, message);
+      if (id) byId.set(id, { key: message.id, message });
+      continue;
+    }
+    for (const figure of executeFigures(message.tool)) {
+      byId.set(figure.id, { key: `${message.id}:${figure.id}:${figure.sha256}`, sha256: figure.sha256 });
     }
   }
   return byId;

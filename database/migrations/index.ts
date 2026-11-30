@@ -73,6 +73,7 @@ import addAutoTitles from './2026_10_12_000047_add_auto_titles';
 import addAssistantBot from './2026_11_01_000060_add_assistant_bot';
 import addSessionRuntimeState from './2026_11_24_000071_add_session_runtime_state';
 import addMcpCodeMode from './2026_11_29_000072_add_mcp_code_mode';
+import addRenderedFigures from './2026_11_30_000073_add_rendered_figures';
 
 export const migrations: Migration[] = [
   createInitialSchema,
@@ -148,5 +149,6 @@ export const migrations: Migration[] = [
   addRoutineDeliveryBot,
   retireTuiAgents,
   addSessionRuntimeState,
-  addMcpCodeMode
+  addMcpCodeMode,
+  addRenderedFigures
 ];
