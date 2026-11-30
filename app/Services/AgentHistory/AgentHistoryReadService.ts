@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { historyMatchSnippet, rankedHistoryMatches } from './HistoryFtsMatches';
 import { HistoryMessageVisibility } from './HistoryMessageVisibility';
 import { HISTORY_IMPORT_STALE_MS } from './AgentHistoryTypes';
 import type { AgentHistoryDb } from './AgentHistoryDb';
@@ -36,6 +37,26 @@ export const conversationSearchInput = z.object({
   resumable: z.boolean().default(false),
   limit: z.number().int().positive().max(50).default(30)
 });
+
+export const historyArtifactSearchInput = z.object({
+  query: z.string().min(1),
+  project_id: z.string().min(1).optional(),
+  kinds: z.array(z.string().min(1)).optional(),
+  limit: z.number().int().positive().max(100).default(25)
+});
+
+export interface HistoryArtifactRow {
+  kind: string;
+  owner_id: string;
+  conversation_id: string | null;
+  project_id: string | null;
+  title: string;
+  preview: string;
+  score: number;
+}
+
+// Conversation search weights a title match four times one in the body.
+const CONVERSATION_SEARCH_WEIGHTS = [0, 0, 0, 0, 4, 1];
 
 // Snippet markers that cannot occur in indexed text, so the renderer can
 // highlight matches without parsing brackets out of real content.
@@ -148,30 +169,36 @@ export class AgentHistoryReadService {
     const terms = searchTerms(input.query);
     const query = buildFtsQuery(input.query, { prefix: true });
     if (!query) return { conversations: [] };
-    const params: Record<string, unknown> = { query, project_id: input.project_id, limit: input.limit };
+    const connection = this.database.connection;
+    const params: Record<string, unknown> = { project_id: input.project_id };
     const provider = input.provider ? 'and conversations.provider = @provider' : '';
     if (input.provider) params.provider = input.provider;
     const notHidden = input.resumable ? `and ${NOT_HIDDEN}` : '';
     if (input.resumable) params.hidden_sessions = resumeParams(sessions).hidden_sessions;
-    // FTS5 scoring cannot run inside an aggregate, so hits are materialized
-    // first; SQLite then takes the bare columns from each best-scoring row.
-    // Snippets are built afterwards for the winners only: computing one for
-    // every matching row made broad queries take seconds on real history.
-    const hits = this.database.connection.prepare(`
-      with hits as materialized (
-        select conversation_history_fts.conversation_id, conversation_history_fts.kind, conversation_history_fts.owner_id,
-          bm25(conversation_history_fts, 0, 0, 0, 0, 4, 1) as score
-        from conversation_history_fts
-        join conversations on conversations.id = conversation_history_fts.conversation_id
-        where conversation_history_fts match @query and conversations.project_id = @project_id ${provider} ${notHidden}
-          and exists (select 1 from conversation_messages where conversation_id = conversations.id)
-          and ${this.visibility.searchPredicate(this.database.connection)}
-      )
-      select conversation_id, min(score) as score, kind, owner_id from hits
-      group by conversation_id
-      order by score asc
-      limit @limit
-    `).all(params) as Array<{ conversation_id: string; score: number; kind: string; owner_id: string }>;
+    const inScope = connection.prepare(`
+      select 1 from conversations
+      where id = @id and project_id = @project_id ${provider} ${notHidden}
+        and exists (select 1 from conversation_messages where conversation_id = conversations.id)
+    `);
+    // A conversation ranks by its best visible match, the first one reached.
+    // Snippets are built afterwards for the winners only.
+    const hidden = this.visibility.hiddenMessages(connection);
+    const scoped = new Map<string, boolean>();
+    const found = new Set<string>();
+    const hits: Array<{ conversation_id: string; score: number; kind: string; owner_id: string }> = [];
+    for (const match of rankedHistoryMatches(connection, query, CONVERSATION_SEARCH_WEIGHTS)) {
+      const conversationId = match.conversation_id;
+      if (!conversationId || found.has(conversationId)) continue;
+      let ok = scoped.get(conversationId);
+      if (ok === undefined) {
+        ok = inScope.get({ ...params, id: conversationId }) !== undefined;
+        scoped.set(conversationId, ok);
+      }
+      if (!ok || (match.kind === 'conversation_message' && hidden(match.owner_id))) continue;
+      found.add(conversationId);
+      hits.push({ conversation_id: conversationId, score: match.score, kind: match.kind, owner_id: match.owner_id });
+      if (hits.length >= input.limit) break;
+    }
     if (!hits.length) return { conversations: [] };
     const rows = this.database.connection.prepare(`
       select conversations.*,
@@ -343,25 +370,59 @@ export class AgentHistoryReadService {
     if (!databaseAvailable(this.database)) return { query: input.query, results: [] };
     const query = buildFtsQuery(input.query);
     if (!query) return { query: input.query, results: [] };
-    const filters = ['conversation_history_fts match @query', 'conversations.project_id = @project_id',
-      this.visibility.searchPredicate(this.database.connection)];
-    const params: Record<string, unknown> = { query, project_id: input.project_id, limit: input.limit };
-    if (input.provider) {
-      filters.push('conversations.provider = @provider');
-      params.provider = input.provider;
+    const connection = this.database.connection;
+    const conversation = connection.prepare(`
+      select * from conversations where id = @id and project_id = @project_id ${input.provider ? 'and provider = @provider' : ''}
+    `);
+    const params: Record<string, unknown> = { project_id: input.project_id, ...(input.provider ? { provider: input.provider } : {}) };
+    const hidden = this.visibility.hiddenMessages(connection);
+    const conversations = new Map<string, ConversationRow | undefined>();
+    const rows: ConversationSearchRow[] = [];
+    for (const match of rankedHistoryMatches(connection, query)) {
+      const conversationId = match.conversation_id;
+      if (!conversationId) continue;
+      if (!conversations.has(conversationId)) conversations.set(conversationId, conversation.get({ ...params, id: conversationId }) as ConversationRow | undefined);
+      const row = conversations.get(conversationId);
+      if (!row || (match.kind === 'conversation_message' && hidden(match.owner_id))) continue;
+      rows.push({ ...row, kind: match.kind, owner_id: match.owner_id, conversation_id: row.id, preview: historyMatchSnippet(connection, query, match.rowid), score: match.score });
+      if (rows.length >= input.limit) break;
     }
-    const rows = this.database.connection.prepare(`
-      select conversation_history_fts.kind, conversation_history_fts.owner_id,
-        conversations.*, conversations.id as conversation_id,
-        snippet(conversation_history_fts, 5, '[', ']', '...', 24) as preview,
-        bm25(conversation_history_fts) as score
-      from conversation_history_fts
-      join conversations on conversations.id = conversation_history_fts.conversation_id
-      where ${filters.join(' and ')}
-      order by score asc
-      limit @limit
-    `).all(params) as ConversationSearchRow[];
     return { query: input.query, results: rows.map(mapConversationSearchResult) };
+  }
+
+  // History rows for workspace search, which merges them with the app's own
+  // records. A project scope here follows the indexed row.
+  searchArtifacts(raw: z.input<typeof historyArtifactSearchInput>): HistoryArtifactRow[] {
+    const input = historyArtifactSearchInput.parse(raw);
+    if (!this.database || !databaseAvailable(this.database)) return [];
+    const query = buildFtsQuery(input.query);
+    if (!query) return [];
+    const kinds = input.kinds?.length ? new Set<string>(input.kinds.filter((kind) => kind === 'conversation' || kind === 'conversation_message')) : null;
+    if (kinds && kinds.size === 0) return [];
+    const connection = this.database.connection;
+    const rows: HistoryArtifactRow[] = [];
+    try {
+      const hidden = this.visibility.hiddenMessages(connection);
+      for (const match of rankedHistoryMatches(connection, query)) {
+        if (input.project_id && match.project_id !== input.project_id) continue;
+        if (kinds && !kinds.has(match.kind)) continue;
+        if (match.kind === 'conversation_message' && hidden(match.owner_id)) continue;
+        rows.push({
+          kind: match.kind,
+          owner_id: match.owner_id,
+          conversation_id: match.conversation_id,
+          project_id: match.project_id,
+          title: match.title,
+          preview: historyMatchSnippet(connection, query, match.rowid),
+          score: match.score
+        });
+        if (rows.length >= input.limit) break;
+      }
+    } catch {
+      // A query FTS5 cannot parse finds nothing.
+      return [];
+    }
+    return rows;
   }
 
   importStatus(limit = 20, activeBatchIds: readonly string[] = []) {

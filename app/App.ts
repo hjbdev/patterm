@@ -53,6 +53,7 @@ import { SecretRunner } from './Services/Secrets/SecretRunner';
 import { SecretRedactor } from './Services/AgentHistory/SecretRedactor';
 import { ChromeInstaller } from './Services/Browser/ChromeInstaller';
 import { HybridHistorySearchService } from './Services/SemanticSearch/HybridHistorySearchService';
+import { HistorySearchWorkerService } from './Services/AgentHistory/HistorySearchWorkerService';
 import { SemanticSearchService } from './Services/SemanticSearch/SemanticSearchService';
 import { acquireApplicationLock } from './Runtime/ApplicationLock';
 import { launchNodeHistoryWorker } from './Runtime/NodeHistoryWorker';
@@ -423,7 +424,16 @@ async function createApplicationResources(
   const historyDatabase = new HistoryDatabaseService(options.appDataPath, { mode: 'read', busyTimeoutMs: 250 });
   defer(() => historyDatabase.dispose());
   historyDatabase.initialize({ migrate: false });
-  const searchService = new SearchService(database, historyDatabase, quietReplies);
+  const historyReadService = new AgentHistoryReadService(historyDatabase, quietReplies);
+  const historyKeywordSearch = new HistorySearchWorkerService({
+    appDataPath: options.appDataPath,
+    quietReplies,
+    fallback: historyReadService,
+    launchWorker: options.runtime === 'node' ? launchNodeHistoryWorker : undefined,
+    debugLog
+  });
+  defer(() => historyKeywordSearch.dispose());
+  const searchService = new SearchService(database, historyDatabase, quietReplies, historyKeywordSearch);
   const searchIndexStartedAt = Date.now();
   const searchIndexRebuilt = searchService.ensureIndex();
   debugLog.write('startup', 'search-index.ready', { elapsed_ms: Date.now() - searchIndexStartedAt, rebuilt: searchIndexRebuilt });
@@ -557,7 +567,6 @@ async function createApplicationResources(
   if (options.historyHomeDir) historySourceService.enableDefaultSources(options.historyHomeDir);
   else historySourceService.enableDefaultSources(undefined, resolvedEnv);
   const historyImportService = new AgentHistoryImportService(database, historyDiscovery, timeline, undefined, database, historySourceService);
-  const historyReadService = new AgentHistoryReadService(historyDatabase, quietReplies);
   integrated.setHistoryReadService(historyReadService);
   const socketPath = path.join(options.appDataPath, 'mcp.sock');
   const autoSummaries = new AutoSummaryService(database, settings, terminal, new AutoSummaryRunner(database, resolvedEnv, openCodeServer), notifyWorkbenchChanged, Date.now, historyDatabase);
@@ -654,7 +663,7 @@ async function createApplicationResources(
     }, 1_000);
   };
   defer(() => { if (reaping) clearTimeout(reaping); reapSessions = null; });
-  const historySearch = new HybridHistorySearchService(historyReadService, historyDatabase, semanticSearchService);
+  const historySearch = new HybridHistorySearchService(historyReadService, historyDatabase, semanticSearchService, historyKeywordSearch);
   const historyWatcher = new AgentHistoryWatcherService({
     enabledWatchSources: () => historySourceService.enabledWatchSources(),
     import: (input) => historyImportQueue.import(input)

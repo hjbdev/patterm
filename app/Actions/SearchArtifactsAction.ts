@@ -6,7 +6,7 @@ export type SearchArtifactsInput = SearchInput;
 export class SearchArtifactsAction {
   constructor(private readonly search: SearchService) {}
 
-  execute(input: SearchInput): SearchResponse {
+  execute(input: SearchInput): Promise<SearchResponse> {
     return this.search.search(searchInput.parse(input));
   }
 }

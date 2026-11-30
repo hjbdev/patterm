@@ -1,6 +1,7 @@
 import type { z } from 'zod';
 import type { SqliteConnection } from '../../Database/SqliteConnection';
 import { AgentHistoryReadService, conversationHistorySearchInput, conversationSearchInput, type ConversationSessionState } from '../AgentHistory/AgentHistoryReadService';
+import { inProcessHistorySearch, type HistoryKeywordSearch } from '../AgentHistory/HistoryKeywordSearch';
 import { blobToVector, EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_KEY } from './EmbeddingModel';
 import type { SemanticPassageHit } from './EmbeddingWorkerProtocol';
 import { messagePassages } from './HistoryPassages';
@@ -44,11 +45,16 @@ export class HybridHistorySearchService {
   private cache: CachedMatrix | null = null;
   private evictTimer: ReturnType<typeof setTimeout> | null = null;
 
+  private readonly keyword: Pick<HistoryKeywordSearch, 'messages' | 'conversations'>;
+
   constructor(
     private readonly read: AgentHistoryReadService,
     private readonly history: { connection: SqliteConnection; ensureAvailable?: () => boolean } | null,
-    private readonly semantic: QueryEmbedding | null
-  ) {}
+    private readonly semantic: QueryEmbedding | null,
+    keyword?: Pick<HistoryKeywordSearch, 'messages' | 'conversations'>
+  ) {
+    this.keyword = keyword ?? inProcessHistorySearch(read);
+  }
 
   dispose(): void {
     if (this.evictTimer) {
@@ -66,7 +72,7 @@ export class HybridHistorySearchService {
     // Keyword rows are read after the wait so they reflect the same moment
     // as the live checks below; a conversation can move while a query embeds.
     const hits = await this.semanticPassages(input.query, scope, PASSAGE_CANDIDATES);
-    const keyword = this.read.searchConversations({ ...input, limit: Math.max(input.limit, CANDIDATES) }, sessions).conversations;
+    const keyword = (await this.keyword.conversations({ ...input, limit: Math.max(input.limit, CANDIDATES) }, sessions)).conversations;
     if (!hits) return { conversations: keyword.slice(0, input.limit), semantic: false };
     const best = new Map<string, PassageHit>();
     for (const hit of hits) if (!best.has(hit.conversationId)) best.set(hit.conversationId, hit);
@@ -97,7 +103,7 @@ export class HybridHistorySearchService {
     const input = conversationHistorySearchInput.parse(raw);
     const scope: Scope = { projectId: input.project_id, provider: input.provider };
     const hits = await this.semanticPassages(input.query, scope, PASSAGE_CANDIDATES);
-    const keyword = this.read.search({ ...input, limit: Math.max(input.limit, CANDIDATES) });
+    const keyword = await this.keyword.messages({ ...input, limit: Math.max(input.limit, CANDIDATES) });
     if (!hits) return { query: input.query, semantic: false, results: keyword.results.slice(0, input.limit).map((row) => ({ ...row, match: 'keyword' })) };
     const best = new Map<string, PassageHit>();
     for (const hit of hits) if (!best.has(hit.messageId)) best.set(hit.messageId, hit);
