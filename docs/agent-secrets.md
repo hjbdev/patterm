@@ -19,10 +19,10 @@ on Windows), no stdin, a timeout (50 s by default, at most 600 s; some
 harnesses stop waiting for a tool after about a minute), and the last 64 KB of
 each output stream. Anything it leaves running in the background ends with it,
 and its commands end when its agent stops (on Windows, background processes
-outlive a command that has already exited). The command runs outside the harness's own sandbox, such
-as Codex's read-only or no-network modes. The harness still decides whether to
-ask before each call: the tools are marked as not read-only and destructive,
-and a run must name at least one secret.
+outlive a command that has already exited). The command runs outside the harness's
+own sandbox, such as Codex's read-only or no-network modes. The tools are marked
+as not read-only and destructive. For code-mode calls, Patterm asks by default;
+a saved per-tool permission can change that. A run must name at least one secret.
 
 Prefer the proxy for API keys. Only it stops an agent that misbehaves from
 sending the key somewhere else; the other uses keep it out of transcripts.

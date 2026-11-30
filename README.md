@@ -17,26 +17,29 @@ worktrees, diffs and history stay in one window. The native CLIs do the work.
 ## What you can do
 
 - **Work in conversations.** See native permission requests, plans and diffs,
-  and inline charts, tables and diagrams. Run shells and commands in terminals.
+  and inline charts, tables and diagrams. Run shells and commands in the
+  Terminals drawer (Ctrl+`), or the Terminals sheet on a phone.
 - **Let agents start helpers.** Agents start helpers, message them and wait for
-  their reports. Each one nests under the agent that started it.
+  their reports. Each one nests under the agent that started it. See supported
+  native workflow runs and swarms alongside the conversation.
 - **Know when you're needed.** Permission prompts, questions and finished work
   land in one list, and notifications can follow you to your phone.
 - **Review before anything lands.** Give a helper its own worktree, then read its
   changes file by file. Patterm never commits for you.
 - **Keep plans outside the chat.** Todos with blockers and owners, and Markdown
   scratchpads that agents read and write too.
-- **Find old conversations.** Search Claude Code, Codex, OpenCode and
-  Antigravity history, including sessions started outside Patterm.
+- **Find old conversations.** Browse and search Claude Code, Codex, OpenCode
+  and Antigravity history, including sessions started outside Patterm.
 - **Watch your limits.** See available Claude Code, Codex and Antigravity
-  limits and reset times.
+  limits, reset times and quota history. Compare subscription costs with
+  estimated API prices and get alerts for runaway threads.
 - **Work while you're away.** Routines start an agent on a schedule, and notify
-  you when it reports.
+  you when it reports. Bots can also answer mentions and DMs on Discord.
 - **Pair your machines.** Agents on your dev box and your desktop can message
   each other, and you see all of them in one window. Manage remote settings,
   notifications, routines and usage from the host switcher.
-- **Organise your workspace.** Group agent and process tabs in folders, search
-  settings, and use the Get started checklist on a new install.
+- **Organise your workspace.** Group agents in sidebar folders, pin context
+  panels beside a conversation, and search settings.
 - **Share secrets with care.** Agents can request credentials without putting
   their values in the conversation; see [agent secrets](docs/agent-secrets.md).
 
@@ -50,7 +53,8 @@ patterm
 ```
 
 Install and sign in to the agent CLIs you want to use separately. Add a project
-folder, then use **+** to open a new conversation. Choose a CLI, project and
+folder, then use **+** to open a new conversation (or Ctrl+N in the desktop
+app and installed browser app). Choose a CLI, project and
 model, attach files if needed, and send the first message. Releases bundle
 Node, Electron and the terminal engine; check for updates in Settings › About.
 
@@ -59,13 +63,22 @@ and run `agy acp --login` on the machine hosting Patterm, then choose
 **Antigravity** in a new conversation. Model choices come from `agy models`;
 you can configure profiles and MCP servers in Settings. Native history imports
 automatically. Hidden memory updates and automatic idle compaction are not
-supported for agy yet; native questions appear in the conversation rather than
-Patterm forms. Antigravity uses `help` and `call` to reach Patterm tools beyond
-its core catalogue, avoiding the CLI’s MCP declaration size limit.
+supported for agy yet. Native questions and supported MCP forms appear in the
+conversation.
+
+Antigravity, Codex and Claude receive core Patterm orchestration tools directly.
+They use `help` and `execute` to reach other Patterm tools and code-mode MCP
+servers in a confined JavaScript sandbox. Patterm checks permissions for each
+tool call. OpenCode uses its native code mode. Enabled MCP servers are
+available to every harness. Servers use Code mode by default, including ones
+added before 0.6.0. A local server that depends on the agent's working
+directory should use **Direct** under Settings › MCP servers › Delivery, so the
+CLI starts it itself at launch.
 
 New Antigravity sessions use **Auto** when the account and platform offer it.
-In Auto, Patterm approves MCP reads **and writes** on servers supplied to the
-session. Change **MCP in Auto** to **Ask for MCP tools** to review those requests;
+In Auto, Patterm approves native MCP requests, including writes, on servers
+supplied to the session. Code-mode calls also pass Patterm's per-tool permission
+checks. Change **MCP in Auto** to **Ask for MCP tools** to review native requests;
 Default and Plan modes leave MCP approval to agy's native rules. Shell, file and web
 requests still follow agy's native policy, and native deny rules still block.
 This is scoped client approval, not `--dangerously-skip-permissions`, and never
@@ -79,10 +92,12 @@ blobs are not used because agy 1.5.8 silently ignores them.
 Follow-up messages steer a running turn; they wait while a permission request
 is open.
 
-The Usage page reads Antigravity's model-group quotas and reset times through
-`agy --print /usage --output-format json`, at most once a minute while the page
-is open. This native command makes no model request and needs no active agent
-or history import. Failed refreshes keep the last figures and their Seen time.
+Patterm reads Antigravity's model-group quotas and reset times through
+`agy --print /usage --output-format json`, with the Usage page open or closed:
+every ten minutes while an Antigravity agent is running, about hourly otherwise,
+and at most once a minute while the Usage page is open. This native command
+makes no model request and needs no history import. Failed refreshes keep the
+last figures and their Seen time.
 
 To keep agents running on a machine that stays on, run Patterm as a background
 service and open it in any browser:
@@ -105,6 +120,25 @@ Agents can render HTML figures in replies with `html_render`; saved templates
 let them fill a versioned page with data. Manage figures and inspect template
 versions in Settings › Figures. Local agents can use `stay_quiet` to finish a
 turn without a turn-finished notification.
+
+### Rolling back an update
+
+`install.sh` unpacks each release into `~/.local/share/patterm/versions/<version>`
+and points `~/.local/share/patterm/current` at the one in use. It keeps the
+previous version, and if an update fails its health check it names the version
+to go back to. To roll back an update that migrated the databases:
+
+1. Use **Quit Patterm**. If Patterm won't start, stop it from a shell with
+   `systemctl --user stop patterm.service 'patterm-terminal@*.service' 'patterm-integrated-*'`.
+   Either way, check that
+   `systemctl --user list-units 'patterm.service' 'patterm-terminal@*' 'patterm-integrated-*'`
+   lists nothing still active.
+2. Restore the newest `backups/pre-migration-*` set in the data directory
+   (`~/.local/share/patterm-server` unless you chose another), following steps
+   2 and 3 of [the backup guide](docs/running-from-source.md#automatic-backups).
+3. Point `current` back at the previous version, for example
+   `ln -sfn versions/0.5.0 ~/.local/share/patterm/current`, then run
+   `systemctl --user start patterm.service`.
 
 ## What Patterm is not
 
