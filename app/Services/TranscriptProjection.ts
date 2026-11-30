@@ -1605,7 +1605,7 @@ function parseFigureRefs(entries: unknown[]): CodeModeFigureRef[] {
 function extractExecuteFigures(value: unknown, depth: number): CodeModeFigureRef[] {
   if (depth > 8 || value === null || value === undefined) return [];
   if (typeof value === 'string') {
-    if (!value.includes('"figures"')) return [];
+    if (!value.includes('figures')) return [];
     try {
       return extractExecuteFigures(JSON.parse(value), depth + 1);
     } catch {

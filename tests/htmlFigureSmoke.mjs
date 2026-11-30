@@ -606,4 +606,14 @@ test('rendered figures are stored content-addressed and extracted from code-mode
 
   // Direct html_render calls also record sha256 so truncated history rows can fall back.
   assert.equal(ui.figureSha256({ ...claude, output: JSON.stringify(htmlResult) }), htmlResult.sha256);
+
+  // Codex mixed text+image execute replies (e.g. batching html_preview and
+  // html_render) wrap the JSON text one level down with escaped quotes.
+  const codexText = { type: 'text', text: JSON.stringify({ ok: true, figures: payload.figures, calls: [] }) };
+  const codexImage = { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aKioAAAAASUVORK5CYII=' };
+  for (const content of [[codexText], [codexText, codexImage]]) {
+    const projected = ui.projectCodexItem({ type: 'mcpToolCall', id: 'call_exec', server: 'patterm', tool: 'execute', status: 'completed', result: { content, structuredContent: null } });
+    const [row] = ui.normaliseMessages([projected]);
+    assert.deepEqual(ui.executeFigures(row.tool), payload.figures);
+  }
 });
