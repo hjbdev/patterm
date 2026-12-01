@@ -426,8 +426,10 @@ async function main(): Promise<void> {
     // Browser Stop must reach the agent even while its send awaits acceptance.
     const held: { send?: () => void; stop?: () => void } = {};
     const calls: string[] = [];
+    let sends = 0;
     integrated.mcp.call = async (tool, args, context) => {
       if (tool === 'integrated_send') return new Promise((resolve) => {
+        sends++;
         held.send = () => resolve({ ok: true });
       });
       if (tool === 'integrated_interrupt') return new Promise((resolve) => {
@@ -450,6 +452,27 @@ async function main(): Promise<void> {
       held.stop!();
       await Promise.all([send, stop, configure]);
       assert.deepEqual(calls, ['stop', 'configure']);
+
+      // A message sent behind one awaiting acceptance does not hold Stop back,
+      // and it still waits for that Stop.
+      delete held.send;
+      delete held.stop;
+      sends = 0;
+      const awaiting = operation('integrated_send');
+      await until(() => Boolean(held.send), 'the first send to reach the provider');
+      const releaseFirst = held.send!;
+      const next = operation('integrated_send');
+      const stopBoth = operation('integrated_interrupt');
+      await until(() => Boolean(held.stop), 'Stop to overtake both sends');
+      releaseFirst();
+      await b.request('refresh', { process_id: secondId });
+      assert.equal(sends, 1, 'the next send waits for Stop');
+      held.stop!();
+      await until(() => sends === 2, 'the next send to follow Stop');
+      held.send!();
+      await Promise.all([awaiting, next, stopBoth]);
+      assert.deepEqual(calls, ['stop', 'configure', 'stop']);
+      calls.splice(2);
 
       delete held.send;
       const interrupted = operation('integrated_send');

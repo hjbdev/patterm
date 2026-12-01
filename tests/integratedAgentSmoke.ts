@@ -728,6 +728,7 @@ async function heldPrompts(database: DatabaseService): Promise<void> {
   let busy = true;
   let busyOnce = false;
   let failWith: Error | null = null;
+  let failOnce: Error | null = null;
   let gate: Promise<void> | null = null;
   let attempts = 0;
   let snapshot = 'working';
@@ -745,6 +746,7 @@ async function heldPrompts(database: DatabaseService): Promise<void> {
       }
       if (gate) await gate;
       if (failWith) throw failWith;
+      if (failOnce) { const error = failOnce; failOnce = null; throw error; }
       sent.push(input.text);
       return { turnId: `turn_${sent.length}` };
     },
@@ -919,6 +921,34 @@ async function heldPrompts(database: DatabaseService): Promise<void> {
     ordered.prompt('process_held', { text: 'Plain text', messageId: 'held-14' })
   ]);
   assert.deepEqual(sent.slice(-2), ['With reference', 'Plain text']);
+
+  // The owner's next message, sent while an earlier one awaits its receipt,
+  // is held at once instead of waiting on the open request, then sent once
+  // after it. After an uncertain send it goes out on its own; the uncertain
+  // one is never sent again.
+  for (const outcome of ['accepted', 'uncertain'] as const) {
+    let admit = () => {};
+    gate = new Promise((resolve) => { admit = resolve; });
+    const earlier = ordered.prompt('process_held', { text: `Awaiting receipt ${outcome}`, messageId: `held-${outcome}-1`, holdBehindSend: true });
+    await settle();
+    let waited: NodeJS.Timeout | undefined;
+    const next = await Promise.race([
+      ordered.prompt('process_held', { text: `Next ${outcome}`, messageId: `held-${outcome}-2`, holdBehindSend: true }),
+      new Promise((_resolve, reject) => { waited = setTimeout(() => reject(new Error('the next message waited for the earlier send')), 1_000); })
+    ]) as { delivery: string; reason: string };
+    clearTimeout(waited);
+    assert.deepEqual([next.delivery, next.reason], ['queued', 'send']);
+    assert.ok(database.connection.prepare(`select 1 from integrated_held_prompts where message_id = ?`).get(`held-${outcome}-2`), 'the next message is stored durably');
+    const delivered = sent as string[];
+    assert.ok(!delivered.includes(`Next ${outcome}`), 'it waits for the earlier send');
+    if (outcome === 'uncertain') failOnce = new UncertainDeliveryError('reply lost');
+    gate = null;
+    admit();
+    assert.equal(((await earlier) as { delivery?: string } | undefined)?.delivery, outcome === 'uncertain' ? 'uncertain' : undefined);
+    await settle();
+    assert.deepEqual(delivered.filter((text) => text.endsWith(outcome)), outcome === 'uncertain' ? [`Next ${outcome}`] : [`Awaiting receipt ${outcome}`, `Next ${outcome}`]);
+    assert.deepEqual((await ordered.conversation('process_held') as { queue?: unknown[] }).queue ?? [], []);
+  }
 
   // A held send that may have reached the agent stays visible as unconfirmed.
   // It is never sent again, and the transcript or a dismissal settles it.

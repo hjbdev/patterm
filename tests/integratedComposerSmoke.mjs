@@ -126,6 +126,13 @@ test('a working agent can be stopped while its send is awaiting a receipt', () =
     props.pending = false;
     assert.equal(pane.canSend.value, true);
     assert.equal(pane.stoppable.value, false);
+    // A message may follow one still awaiting its receipt.
+    props.sending = true;
+    props.queueable = true;
+    assert.equal(pane.canSend.value, true, 'a distinct draft can be sent behind it');
+    assert.equal(pane.stoppable.value, false, 'Send stays in place for the typed draft');
+    pane.getDraft().text = '';
+    assert.equal(pane.stoppable.value, true, 'an empty draft still offers Stop');
   } finally { scope.stop(); }
 });
 

@@ -106,6 +106,8 @@ function createHarness({ processId = 'process_a', exited = false, restartable = 
     clearTimeout: id => { timers.delete(id); },
     completeSend: composer.completeSend,
     submissionFor: composer.submissionFor,
+    submissionsFor: composer.submissionsFor,
+    blocksSend: composer.blocksSend,
     beginSubmission: composer.beginSubmission,
     markSubmissionUncertain: composer.markSubmissionUncertain,
     clearSubmission: composer.clearSubmission,
@@ -143,6 +145,7 @@ return {
     sending: submissionFor(props.processId)?.state === 'sending',
     pending: Boolean(submissionFor(props.processId)),
     uncertain: submissionFor(props.processId)?.state === 'uncertain',
+    blocking: blocksSend(props.processId),
     canReply: canReply.value
   }),
    refresh, loadOlder, historyCursor, loadingOlder, historyError, sendRequest, retryMessage, reconcileDelivery, replyQuestion, replyPermission, replyForm, takeControl, configure,
@@ -621,6 +624,59 @@ test('uncertain delivery survives switching and blocks an ordinary resend', asyn
   void harness.pane.sendRequest(composer.submissionFor('uncertain_A').payload, { force: true });
   await flush();
   assert.equal(harness.mutations.length, count + 1, 'the explicit Send again path is deliberate');
+  harness.scope.stop();
+});
+
+test('a distinct message can follow one awaiting its receipt, and one left uncertain', async () => {
+  composer.clearDrafts();
+  const harness = createHarness({ processId: 'follow_A' });
+  await resolveSubscriptions(harness);
+  for (const entry of pending(harness, 'integrated_controls')) entry.resolve({ selectors: [], commands: [{ name: 'compact', description: 'Compact' }] });
+  await flush();
+  await resolveGets(harness, emptyConversation());
+  const submit = async (text) => {
+    composer.draftFor('follow_A').text = text;
+    const prepared = composer.payloadFor('follow_A');
+    void harness.pane.sendRequest({ ...prepared.payload, hash: prepared.hash });
+    await flush();
+    return prepared.payload.messageId;
+  };
+  const sends = () => harness.mutations.filter(entry => entry.tool === 'integrated_send');
+  const first = await submit('first message');
+  assert.equal(harness.pane.state().sending, true);
+  assert.equal(harness.pane.state().blocking, false, 'a send awaiting its receipt does not block the next message');
+  const second = await submit('second message');
+  assert.deepEqual(sends().map(entry => entry.args.message_id), [first, second], 'each message goes once, in order, under its own id');
+  assert.equal(composer.draftFor('follow_A').text, '', 'the second draft is submitted, not left in the composer');
+
+  sends()[1].resolve({ delivery: 'queued', message_id: second, reason: 'send' });
+  await flush();
+  sends()[0].resolve({ delivery: 'uncertain', message_id: first, error: 'ACP prompt delivery is uncertain' });
+  await flush();
+  harness.requests.filter(entry => entry.tool === 'integrated_delivery' && !entry.settled).forEach(entry => entry.resolve({ state: 'unknown' }));
+  await flush();
+  assert.equal(composer.submissionFor('follow_A').payload.messageId, first, 'the uncertain banner stays with the first message');
+  assert.equal(harness.pane.state().blocking, false, 'an uncertain message does not block a distinct one');
+
+  const third = await submit('third message');
+  assert.deepEqual(sends().map(entry => entry.args.message_id), [first, second, third], 'nothing is resent');
+  composer.draftFor('follow_A').text = '/compact';
+  const command = composer.payloadFor('follow_A');
+  void harness.pane.sendRequest({ ...command.payload, hash: command.hash });
+  await flush();
+  assert.equal(harness.mutations.some(entry => entry.tool === 'integrated_command'), false, 'a command cannot overtake messages on their way');
+  assert.match(harness.pane.state().error, /earlier messages/);
+  assert.equal(sends().length, 3, 'nor is it sent as a message');
+  sends()[2].resolve({ delivery: 'accepted', message_id: third });
+  await flush();
+
+  void harness.pane.reconcileDelivery();
+  await flush();
+  const checks = harness.requests.filter(entry => entry.tool === 'integrated_delivery' && !entry.settled);
+  assert.deepEqual(checks.map(entry => entry.args.message_id), [first], 'Check delivery asks about the original id only');
+  checks[0].resolve({ state: 'accepted' });
+  await flush();
+  assert.equal(composer.submissionFor('follow_A'), undefined);
   harness.scope.stop();
 });
 

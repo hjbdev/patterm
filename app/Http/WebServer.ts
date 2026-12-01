@@ -496,6 +496,7 @@ export class WebServer {
     let queued = 0;
     let queuedBytes = 0;
     let ordered = 0;
+    let orderedSends = 0;
     let sendingTo: string | null = null;
     let interrupting: Promise<void> | null = null;
     socket.on('message', (data, binary) => {
@@ -568,9 +569,10 @@ export class WebServer {
           send(JSON.stringify({ id, error: errorMessage(error) }));
         }
       };
-      // Stop can overtake its in-flight Send, not a queued control change or
-      // another mutation. Presence updates do not change control or agent state.
-      if (!this.stopping && call?.tool === 'integrated_interrupt' && call.arguments.process_id === sendingTo && ordered === 1) {
+      // Stop can overtake its in-flight Send, and messages sent behind it, but
+      // not a queued control change or another mutation. A queued Send still
+      // waits for the Stop. Presence updates do not change control or agent state.
+      if (!this.stopping && call?.tool === 'integrated_interrupt' && call.arguments.process_id === sendingTo && ordered === orderedSends) {
         if (interrupting) {
           release();
           send(JSON.stringify({ id, error: 'Stop is already in progress' }));
@@ -588,8 +590,10 @@ export class WebServer {
         return;
       }
       const isOrdered = payload.channel !== 'patterm:presence:update';
+      const isSend = call?.tool === 'integrated_send';
       if (isOrdered) ordered++;
-      queue = queue.then(run).finally(() => { if (isOrdered) ordered--; release(); });
+      if (isSend) orderedSends++;
+      queue = queue.then(run).finally(() => { if (isOrdered) ordered--; if (isSend) orderedSends--; release(); });
       this.queues.set(socket, queue);
     });
     socket.on('error', () => socket.terminate());
