@@ -19,9 +19,11 @@ export interface SidebarView {
   // Subagents and servers listed under their agent. Off, the list is flatter,
   // and each agent's header still lists them.
   members: boolean;
+  // Working agent families stay out of the list until they finish or need you.
+  hideWorking: boolean;
 }
 
-const VIEW_DEFAULTS: SidebarView = { groupByStatus: false, sortByActivity: false, groupByProject: true, members: true };
+const VIEW_DEFAULTS: SidebarView = { groupByStatus: false, sortByActivity: false, groupByProject: true, members: true, hideWorking: false };
 const KEY_PREFIX = 'patterm.sidebar.expansion.';
 const VIEW_KEY = 'patterm.sidebar.view';
 

@@ -40,15 +40,7 @@ export function activityLookup(families: readonly AgentTabFamily[]): (session: S
 }
 
 export function processActivity(process: ProcessRecord): RowActivity {
-  return summarize(process.status === 'running' ? pulse(shownActivity(process)) : 'idle', NO_SUBAGENTS);
-}
-
-// An agent's own activity as rows show it. One that is idle while a background
-// task it started still runs, such as a shell it waits on, is busy and shows
-// as working; its turn has only ended.
-export function shownActivity(record: Pick<SessionRecord, 'activity' | 'backgroundTasks' | 'exitedAt'>): ActivityState {
-  const idle = record.activity === 'idle' || record.activity === 'unknown';
-  return idle && !record.exitedAt && (record.backgroundTasks ?? 0) > 0 ? 'working' : record.activity;
+  return summarize(process.status === 'running' ? pulse(process.activity) : 'idle', NO_SUBAGENTS);
 }
 
 // Whether the agent or anything below it is working. A row shows one spinner
@@ -109,7 +101,7 @@ const NO_SUBAGENTS: Readonly<Record<BusyPulse, number>> = { working: 0, permissi
 
 function sessionPulse(session: SessionRecord): Pulse {
   if (session.exitedAt) return 'dead';
-  return session.closeRequest ? 'closing' : pulse(shownActivity(session));
+  return session.closeRequest ? 'closing' : pulse(session.activity);
 }
 
 function pulse(activity: ActivityState): Pulse {

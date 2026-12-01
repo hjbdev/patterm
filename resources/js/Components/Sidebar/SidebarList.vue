@@ -67,7 +67,9 @@
       <GetStarted v-if="placement === 'phone'" placement="phone" class="mx-1.5 mb-2 mt-1" />
       <HarnessLaunchTabs v-for="projectId in sidebar.shownProjectIds.value" :key="projectId" :project-id="projectId" vertical />
       <p v-if="!entries.length && !pendingLaunches.length" class="px-2.5 py-2 text-[14px] text-muted-foreground">
-        {{ onlyWaiting ? 'Nothing needs you right now' : 'No agents running' }}
+        {{ onlyWaiting ? 'Nothing needs you right now'
+          : hiddenWorkingCount > 0 ? (hiddenWorkingCount === 1 ? '1 agent is working' : `${hiddenWorkingCount} agents are working`)
+            : 'No agents running' }}
       </p>
       <!-- One list, headings included, so a row that changes group keeps its
            element and slides there instead of leaving one group and entering another. -->
@@ -266,6 +268,10 @@ const pendingLaunches = useHarnessLaunchesFor(() => sidebar.shownProjectIds.valu
 const expansion = useSidebarExpansion(() => sidebar.expansionScope.value);
 const onlyWaiting = ref(false);
 const waitingCount = computed(() => sidebar.tabs.value.filter((tab) => !tabSnoozed(tab) && tab.kind === 'agent' && Boolean(sidebar.familyAttention(tab.family))).length);
+const isWorkingTab = (tab: AgentTab) => familyStatus(sidebar, tab.family, sidebar.activity(tab.family.root.session)) === 'working';
+const hiddenWorkingCount = computed(() => expansion.view.value.hideWorking
+  ? sidebar.tabs.value.filter((tab) => tab.kind === 'agent' && isWorkingTab(tab)).length
+  : 0);
 
 // Grouped by status, a family moves once its new status has lasted a moment,
 // so output blips don't bounce it between groups. Needing you moves at once.
@@ -292,15 +298,21 @@ type Item = StripTab | FolderItem;
 interface Group { id: string; label: string | null; items: Item[]; sortable: boolean; project?: ProjectSummary }
 const STATUS_RANK: Record<SidebarStatus, number> = { attention: 2, working: 1, idle: 0 };
 function entryStatus(entry: LayoutEntry): SidebarStatus {
-  const of = (tab: StripTab) => status(tab.key) ?? 'idle';
+  const of = (tab: StripTab): SidebarStatus => {
+    const value = status(tab.key) ?? 'idle';
+    return expansion.view.value.hideWorking && value === 'working' ? 'idle' : value;
+  };
   if (entry.kind === 'tab') return of(entry.tab);
   return entry.tabs.map(of).reduce<SidebarStatus>((worst, next) => STATUS_RANK[next] > STATUS_RANK[worst] ? next : worst, 'idle');
 }
 const groups = computed<Group[]>(() => {
-  const listed = sidebar.tabs.value.filter((tab) => !tabSnoozed(tab)
-    && tab.kind === 'agent'
-    && (!onlyWaiting.value || Boolean(sidebar.familyAttention(tab.family))));
-  const placed = layoutEntries(listed, sidebar.layout.value);
+  const hideWorking = expansion.view.value.hideWorking;
+  const openAgents = sidebar.tabs.value.filter((tab): tab is AgentTab => !tabSnoozed(tab) && tab.kind === 'agent');
+  const listed = openAgents.filter((tab) => (!onlyWaiting.value || Boolean(sidebar.familyAttention(tab.family)))
+    && (!hideWorking || !isWorkingTab(tab)));
+  const hiddenFolders = new Set(openAgents.filter((tab) => tab.folder && !listed.includes(tab)).map((tab) => tab.folder!));
+  const placed = layoutEntries(listed, sidebar.layout.value)
+    .filter((entry) => entry.kind !== 'folder' || entry.tabs.length > 0 || !hiddenFolders.has(entry.folder.id));
   const open = sorted.value ? sortEntriesByActivity(placed) : placed;
   const item = (entry: LayoutEntry): Item => entry.kind === 'tab' ? entry.tab : entry;
   const rest: Group[] = byProject.value
@@ -308,7 +320,7 @@ const groups = computed<Group[]>(() => {
     : expansion.view.value.groupByStatus
     ? SIDEBAR_STATUSES.map(({ id, label }) => ({ id, label, items: open.filter((entry) => entryStatus(entry) === id).map(item), sortable: !sorted.value }))
     : [{ id: 'open', label: null, items: open.map(item), sortable: !sorted.value }];
-  const snoozed = { id: 'snoozed', label: 'Snoozed', items: onlyWaiting.value ? [] : sidebar.tabs.value.filter((tab) => tab.kind === 'agent' && tabSnoozed(tab)), sortable: false };
+  const snoozed = { id: 'snoozed', label: 'Snoozed', items: onlyWaiting.value ? [] : sidebar.tabs.value.filter((tab) => tab.kind === 'agent' && tabSnoozed(tab) && (!hideWorking || !isWorkingTab(tab))), sortable: false };
   return [...rest, snoozed].filter((group) => group.items.length);
 });
 

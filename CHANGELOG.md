@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Sidebar view options now include **Hide working**, hiding actively working agent families from the sidebar and rail until they finish or need your attention.
+
+### Changed
+
+- Background processes (such as dev servers) no longer mark an idle agent or process as working in the sidebar, status icons, or project overview.
+
 ## [0.6.0] - 2026-12-01
 
 ### Added
