@@ -8,7 +8,7 @@
         <!-- Runs on under the composer's top padding when nothing sits
              between them, so text fades out at the card's edge. -->
         <div v-show="!blank" class="min-h-0 flex-1" :class="composerAdjoins && '-mb-4'">
-          <ConversationTranscript ref="transcriptRef" :messages="transcriptMessages" :truncated="historyTruncated" :history-unavailable="historyUnavailable" :has-older="Boolean(historyCursor)" :loading-older="loadingOlder" :history-error="historyError" :process-id="processId" :project-id="projectId" :live="streaming" :working="streamStatus === 'working' && !ended" :settling="loadingTranscript" :can-retry="canReply && !submission" :can-cancel="canReply" auto-load-older @load-older="loadOlder" @retry-message="retryMessage" @resend-message="resendMessage" @edit-message="editQueued" @cancel-message="cancelQueued" />
+          <ConversationTranscript ref="transcriptRef" :messages="transcriptMessages" :truncated="historyTruncated" :history-unavailable="historyUnavailable" :has-older="Boolean(historyCursor)" :loading-older="loadingOlder" :history-error="historyError" :process-id="processId" :project-id="projectId" :live="streaming" :working="streamStatus === 'working' && !ended" :settling="loadingTranscript" :can-retry="canReply && !blocking" :can-cancel="canReply" auto-load-older @load-older="loadOlder" @retry-message="retryMessage" @resend-message="resendMessage" @edit-message="editQueued" @cancel-message="cancelQueued" />
         </div>
       </div>
       <section v-if="recoveryError || ended || restartNeedsServer" class="mx-auto mb-3 w-full max-w-[var(--patterm-conversation-max-width,50rem)] shrink-0 px-4" aria-label="Agent recovery">
@@ -229,7 +229,8 @@
         :controls="composerControls"
         :controlling="controlling"
         :sending="sending"
-        :pending="ended ? restarting : !!submission || restarting"
+        :queueable="!ended && !blocking"
+        :pending="ended ? restarting : blocking || restarting"
         :ended="ended"
         :restartable="canRestart"
         :working="streamStatus === 'working' && !ended"
@@ -354,7 +355,7 @@ import {
   type IntegratedQuestionRequest,
   type TranscriptMessage
 } from '../lib/integratedConversation';
-import { completeSend, discardOutgoingMessage, restoreToDraft, beginSubmission, beginOutgoingMessage, outgoingFor, outgoingTranscript, reconcileOutgoingMessages, failOutgoingMessage, markSubmissionUncertain, clearSubmission, isAmbiguousTransportError, submissionFor, payloadHash, type ComposerSendPayload } from '../lib/integratedComposer';
+import { completeSend, discardOutgoingMessage, restoreToDraft, beginSubmission, beginOutgoingMessage, outgoingFor, outgoingTranscript, reconcileOutgoingMessages, failOutgoingMessage, markSubmissionUncertain, clearSubmission, isAmbiguousTransportError, submissionFor, submissionsFor, blocksSend, payloadHash, type ComposerSendPayload } from '../lib/integratedComposer';
 import { figureAnswerKey } from '../lib/htmlFigure';
 import { phoneLayout } from '../lib/phoneLayout';
 import { permissionAsk } from '../../../app/Services/IntegratedAsking';
@@ -450,7 +451,8 @@ const controlsError = ref('');
 const controlling = ref(window.patterm.runtime !== 'browser');
 const provider = ref<string | null>(null);
 const submission = computed(() => submissionFor(props.processId));
-const sending = computed(() => submission.value?.state === 'sending');
+const sending = computed(() => submissionsFor(props.processId).some((item) => item.state === 'sending'));
+const blocking = computed(() => blocksSend(props.processId));
 const uncertain = computed(() => submission.value?.state === 'uncertain' ? submission.value : null);
 const streamStatus = ref<'working' | 'idle' | 'error' | 'reconnecting' | ''>('');
 // The native reason for an error status, when the provider reports one.
@@ -958,18 +960,23 @@ async function poll(): Promise<void> {
 async function reconcileDelivery(): Promise<void> {
   const processId = props.processId;
   const token = generation;
-  const pending = submissionFor(processId);
-  if (!pending || pending.state !== 'uncertain' || reconciling) return;
+  if (reconciling) return;
   reconciling = true;
   try {
-    const result = await window.patterm.call('integrated_delivery', { process_id: processId, message_id: pending.payload.messageId }) as { state?: string };
-    if (token !== generation || props.processId !== processId) return;
-    if (result?.state === 'accepted') {
-      completeSend(processId, pending.payload, { preserveDraft: Boolean(pending.optimistic) });
-      await refresh();
+    let accepted = false;
+    for (const pending of submissionsFor(processId).filter((item) => item.state === 'uncertain')) {
+      try {
+        const result = await window.patterm.call('integrated_delivery', { process_id: processId, message_id: pending.payload.messageId }) as { state?: string };
+        if (token !== generation || props.processId !== processId) return;
+        if (result?.state === 'accepted') {
+          completeSend(processId, pending.payload, { preserveDraft: Boolean(pending.optimistic) });
+          accepted = true;
+        }
+      } catch {
+        // Keep the uncertain state; the next poll retries reconciliation.
+      }
     }
-  } catch {
-    // Keep the uncertain state; the next poll retries reconciliation.
+    if (accepted) await refresh();
   } finally {
     reconciling = false;
   }
@@ -985,7 +992,13 @@ async function sendRequest(request: ComposerSendPayload & { hash: string }, opti
   const mounted = () => token === generation && props.processId === processId;
   const local = pattermCommand(request);
   if (ended.value && (!canRestart.value || (local?.name !== 'restart' && local?.name !== 'resume'))) return;
-  if (!ended.value && submissionFor(processId) && !options.force) return;
+  // A message already on its way is not sent twice.
+  if (!ended.value && !options.force && (blocksSend(processId) || submissionsFor(processId).some((item) => item.payload.messageId === request.messageId))) return;
+  // A command must not overtake messages still on their way.
+  if (!ended.value && !options.force && nativeCommand(request) && submissionsFor(processId).length) {
+    if (mounted()) error.value = 'Wait for earlier messages to be delivered before running a command.';
+    return;
+  }
   if (local) {
     completeSend(processId, request);
     runPattermCommand(local.name, local.text);
@@ -995,6 +1008,8 @@ async function sendRequest(request: ComposerSendPayload & { hash: string }, opti
   // one; providers without native dedup would otherwise risk a second turn
   // under a supposedly-safe retry id.
   const outgoing = options.force ? { ...request, messageId: randomId() } : request;
+  // Sending again replaces the uncertain submission it was offered for.
+  if (options.force) clearSubmission(processId, request.messageId);
   error.value = '';
   // Sending returns to the live edge so the reply is followed.
   transcriptRef.value?.followEnd();
@@ -1019,7 +1034,7 @@ async function sendRequest(request: ComposerSendPayload & { hash: string }, opti
     if (optimistic?.row.delivery?.state === 'accepted') return;
     const delivery = result && typeof result === 'object' ? result as Record<string, unknown> : {};
     if (delivery.delivery === 'uncertain') {
-      markSubmissionUncertain(processId, typeof delivery.error === 'string' ? delivery.error : 'Delivery could not be confirmed.');
+      markSubmissionUncertain(processId, outgoing.messageId, typeof delivery.error === 'string' ? delivery.error : 'Delivery could not be confirmed.');
       if (mounted()) void reconcileDelivery();
       return;
     }
@@ -1033,11 +1048,11 @@ async function sendRequest(request: ComposerSendPayload & { hash: string }, opti
     // A lost transport reply may arrive after native acceptance, so keep it
     // uncertain instead of offering a blind retry.
     if (isAmbiguousTransportError(message)) {
-      markSubmissionUncertain(processId, message);
+      markSubmissionUncertain(processId, outgoing.messageId, message);
       if (mounted()) void reconcileDelivery();
     } else {
       if (command) {
-        clearSubmission(processId);
+        clearSubmission(processId, outgoing.messageId);
         if (mounted()) error.value = message;
       } else failOutgoingMessage(processId, outgoing.messageId, message);
     }
@@ -1060,7 +1075,7 @@ async function resendMessage(messageId: string): Promise<void> {
   const processId = props.processId;
   const token = generation;
   const item = queue.value.find((queued) => queued.id === messageId && queued.delivery === 'undelivered');
-  if (!item || !canReply.value || submissionFor(processId) || isResponding(`queue:${item.id}`)) return;
+  if (!item || !canReply.value || blocksSend(processId) || isResponding(`queue:${item.id}`)) return;
   if (!await updateQueued(item, 'cancel') || token !== generation || props.processId !== processId) return;
   void sendRequest({ text: item.text, references: [], attachments: [], messageId: randomId(), hash: payloadHash(item.text, [], []) });
 }

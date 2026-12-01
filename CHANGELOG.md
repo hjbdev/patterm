@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Background processes (such as dev servers) no longer mark an idle agent or process as working in the sidebar, status icons, or project overview.
+- You can send another message to an agent while an earlier one is still being delivered, or after its delivery is uncertain. Patterm queues it and sends it once, after the earlier message. Stop still reaches the agent straight away.
 
 ### Fixed
 

@@ -51,10 +51,11 @@ export interface ComposerDraft {
   chips: ComposerChip[];
   attachments: ComposerAttachment[];
   lastAttempt?: { hash: string; messageId: string } | undefined;
-  // In-flight or unresolved submission for this process. It is deliberately
-  // independent of which pane is mounted so switching views cannot clear a
-  // safety state or drop the identity of a submitted payload.
-  submission?: ComposerSubmission | undefined;
+  // In-flight or unresolved submissions for this process, oldest first, one
+  // per message id. They are deliberately independent of which pane is
+  // mounted so switching views cannot clear a safety state or drop the
+  // identity of a submitted payload.
+  submissions?: ComposerSubmission[] | undefined;
 }
 
 export interface ComposerSendPayload {
@@ -188,7 +189,7 @@ function releaseDraft(processId: string): void {
 
 export function pruneDraft(processId: string): void {
   const draft = drafts.get(processId);
-  if (!draft || draft.submission || outgoing.has(processId)) return;
+  if (!draft || draft.submissions?.length || outgoing.has(processId)) return;
   if (draft.text.trim() || draft.attachments.length || draft.chips.length) return;
   releaseDraft(processId);
 }
@@ -199,12 +200,12 @@ function trimDrafts(keepProcessId: string): void {
   // pending submissions. The new conversation page's draft always stays.
   for (const [id, draft] of drafts) {
     if (drafts.size <= MAX_DRAFTS) return;
-    if (id === keepProcessId || id === NEW_CONVERSATION_DRAFT || draft.submission || outgoing.has(id)) continue;
+    if (id === keepProcessId || id === NEW_CONVERSATION_DRAFT || draft.submissions?.length || outgoing.has(id)) continue;
     if (!draft.text.trim() && !draft.attachments.length && !draft.chips.length) releaseDraft(id);
   }
   for (const [id, draft] of drafts) {
     if (drafts.size <= MAX_DRAFTS) return;
-    if (id === keepProcessId || id === NEW_CONVERSATION_DRAFT || draft.submission || outgoing.has(id)) continue;
+    if (id === keepProcessId || id === NEW_CONVERSATION_DRAFT || draft.submissions?.length || outgoing.has(id)) continue;
     releaseDraft(id);
   }
 }
@@ -257,8 +258,7 @@ export function beginOutgoingMessage(processId: string, payload: ComposerSendPay
     entry = entries.at(-1)!;
   }
   entry.row.delivery = { state: 'sending', messageId: payload.messageId };
-  beginSubmission(processId, payload);
-  draftFor(processId).submission!.optimistic = true;
+  beginSubmission(processId, payload, true);
   return entry;
 }
 
@@ -363,7 +363,7 @@ export function restoreToDraft(processId: string, text: string): void {
 export function failOutgoingMessage(processId: string, messageId: string, error: string): void {
   const entry = outgoingFor(processId).find((item) => item.payload.messageId === messageId);
   if (entry) entry.row.delivery = { state: 'failed', messageId, error };
-  if (submissionFor(processId)?.payload.messageId === messageId) clearSubmission(processId);
+  clearSubmission(processId, messageId);
 }
 
 // The session whose row is highlighted in the @ menu. The tab strip and the
@@ -483,7 +483,7 @@ export function completeSend(processId: string, submitted: ComposerSendPayload &
   const draft = draftFor(processId);
   const entry = outgoingFor(processId).find((item) => item.payload.messageId === submitted.messageId);
   if (entry && entry.row.delivery?.state !== 'accepted') entry.row.delivery = { state: 'accepted', messageId: submitted.messageId };
-  if (draft.submission?.payload.messageId === submitted.messageId) draft.submission = undefined;
+  clearSubmission(processId, submitted.messageId);
   if (!options.preserveDraft) consumeDraft(processId, submitted);
 }
 
@@ -508,25 +508,41 @@ function consumeDraft(processId: string, submitted: ComposerSendPayload & { hash
   draft.lastAttempt = undefined;
 }
 
+export function submissionsFor(processId: string): ComposerSubmission[] {
+  return draftFor(processId).submissions ?? [];
+}
+
+// The submission the conversation shows: the oldest uncertain one, which needs
+// the user, otherwise the oldest still sending.
 export function submissionFor(processId: string): ComposerSubmission | undefined {
-  return draftFor(processId).submission;
+  const submissions = submissionsFor(processId);
+  return submissions.find((item) => item.state === 'uncertain') ?? submissions[0];
 }
 
-export function beginSubmission(processId: string, payload: ComposerSendPayload & { hash: string }): void {
+// Another distinct message may follow optimistic sends, even unresolved ones:
+// the backend holds it behind them. A command in flight keeps input out.
+export function blocksSend(processId: string): boolean {
+  return submissionsFor(processId).some((item) => !item.optimistic);
+}
+
+export function beginSubmission(processId: string, payload: ComposerSendPayload & { hash: string }, optimistic = false): void {
   const draft = draftFor(processId);
-  draft.submission = { state: 'sending', message: '', payload: { ...payload, references: [...payload.references], attachments: [...payload.attachments] }, hash: payload.hash };
+  const submission: ComposerSubmission = { state: 'sending', ...(optimistic ? { optimistic } : {}), message: '', payload: { ...payload, references: [...payload.references], attachments: [...payload.attachments] }, hash: payload.hash };
+  draft.submissions = [...submissionsFor(processId).filter((item) => item.payload.messageId !== payload.messageId), submission];
 }
 
-export function markSubmissionUncertain(processId: string, message: string): void {
+export function markSubmissionUncertain(processId: string, messageId: string, message: string): void {
   const draft = draftFor(processId);
-  if (!draft.submission) return;
-  draft.submission = { ...draft.submission, state: 'uncertain', message };
-  const entry = outgoingFor(processId).find((item) => item.payload.messageId === draft.submission!.payload.messageId);
-  if (entry) entry.row.delivery = { state: 'uncertain', messageId: entry.payload.messageId, error: message };
+  if (!submissionsFor(processId).some((item) => item.payload.messageId === messageId)) return;
+  draft.submissions = submissionsFor(processId).map((item) => item.payload.messageId === messageId ? { ...item, state: 'uncertain', message } : item);
+  const entry = outgoingFor(processId).find((item) => item.payload.messageId === messageId);
+  if (entry) entry.row.delivery = { state: 'uncertain', messageId, error: message };
 }
 
-export function clearSubmission(processId: string): void {
-  draftFor(processId).submission = undefined;
+export function clearSubmission(processId: string, messageId: string): void {
+  const draft = draftFor(processId);
+  const remaining = submissionsFor(processId).filter((item) => item.payload.messageId !== messageId);
+  draft.submissions = remaining.length ? remaining : undefined;
 }
 
 // Browser and desktop transports report a lost reply differently from an

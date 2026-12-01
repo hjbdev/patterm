@@ -728,6 +728,7 @@ async function heldPrompts(database: DatabaseService): Promise<void> {
   let busy = true;
   let busyOnce = false;
   let failWith: Error | null = null;
+  let failOnce: Error | null = null;
   let gate: Promise<void> | null = null;
   let attempts = 0;
   let snapshot = 'working';
@@ -745,6 +746,7 @@ async function heldPrompts(database: DatabaseService): Promise<void> {
       }
       if (gate) await gate;
       if (failWith) throw failWith;
+      if (failOnce) { const error = failOnce; failOnce = null; throw error; }
       sent.push(input.text);
       return { turnId: `turn_${sent.length}` };
     },
@@ -919,6 +921,32 @@ async function heldPrompts(database: DatabaseService): Promise<void> {
     ordered.prompt('process_held', { text: 'Plain text', messageId: 'held-14' })
   ]);
   assert.deepEqual(sent.slice(-2), ['With reference', 'Plain text']);
+
+  // A follow-up sent while an earlier message awaits its receipt goes out once,
+  // after it: behind it when that one turns out busy, and alone when it is
+  // left uncertain, which is never sent again.
+  for (const outcome of ['busy', 'uncertain'] as const) {
+    let admit = () => {};
+    gate = new Promise((resolve) => { admit = resolve; });
+    const earlier = ordered.prompt('process_held', { text: `Awaiting receipt ${outcome}`, messageId: `held-${outcome}-1` });
+    await settle();
+    const next = ordered.prompt('process_held', { text: `Next ${outcome}`, messageId: `held-${outcome}-2` });
+    await settle();
+    const delivered = sent as string[];
+    assert.ok(!delivered.includes(`Next ${outcome}`), 'it waits for the earlier send');
+    failOnce = outcome === 'busy' ? new TurnBusyError('ActiveTurnNotSteerable { turn_kind: Compact }', 'compact') : new UncertainDeliveryError('reply lost');
+    gate = null;
+    admit();
+    assert.equal(((await earlier) as { delivery?: string }).delivery, outcome === 'busy' ? 'queued' : 'uncertain');
+    if (outcome === 'busy') {
+      assert.equal(((await next) as { delivery?: string }).delivery, 'queued', 'it is held behind the busy one');
+      snapshot = 'idle';
+      await ordered.conversation('process_held');
+    } else await next;
+    await settle();
+    assert.deepEqual(delivered.filter((text) => text.endsWith(outcome)), outcome === 'busy' ? [`Awaiting receipt ${outcome}`, `Next ${outcome}`] : [`Next ${outcome}`]);
+    assert.deepEqual((await ordered.conversation('process_held') as { queue?: unknown[] }).queue ?? [], []);
+  }
 
   // A held send that may have reached the agent stays visible as unconfirmed.
   // It is never sent again, and the transcript or a dismissal settles it.

@@ -279,6 +279,8 @@ const props = defineProps<{
   controls: { selectors: Selector[]; commands: NativeCommand[]; goals?: IntegratedGoalSupport; capabilities?: AgentCapabilitiesDto };
   controlling: boolean;
   sending: boolean;
+  // Another message may follow the ones still sending; the backend holds it.
+  queueable?: boolean;
   pending: boolean;
   ended: boolean;
   restartable?: boolean;
@@ -402,17 +404,17 @@ function elsewhere(attachment: ComposerAttachment): boolean {
   return Boolean(props.uploadRoute) && (attachment.route ?? props.processId) !== props.uploadRoute;
 }
 const canSend = computed(() => goalMode.value ? props.controlling && !props.ended && !goalBusy.value && draft.value.text.trim().length > 0
-  : props.controlling && (!props.ended || recoveryCommand.value) && !props.sending && !props.pending && !props.blocked
+  : props.controlling && (!props.ended || recoveryCommand.value) && (!props.sending || Boolean(props.queueable)) && !props.pending && !props.blocked
   && (draft.value.text.trim().length > 0 || draft.value.attachments.length > 0)
   && !draft.value.attachments.some((attachment) => attachment.status !== 'ready' || elsewhere(attachment)));
 // While the agent works, Stop replaces Send if the draft is empty or delivery
 // already blocks another send.
 const stoppable = computed(() => !goalMode.value && Boolean(props.working) && props.controlling && !props.ended
-  && (props.sending || props.pending || (!draft.value.text.trim() && !draft.value.attachments.length)));
+  && ((props.sending && !props.queueable) || props.pending || (!draft.value.text.trim() && !draft.value.attachments.length)));
 const sendTitle = computed(() => {
   if (goalMode.value) return 'Set goal';
   if (props.pending) return 'Resolve the pending delivery before sending again';
-  if (props.sending) return 'Sending';
+  if (props.sending && !props.queueable) return 'Sending';
   if (props.blocked) return props.blocked;
   if (draft.value.attachments.some((attachment) => attachment.status === 'uploading')) return 'Wait for attachments to finish uploading';
   if (draft.value.attachments.some((attachment) => attachment.status === 'error' || elsewhere(attachment))) return 'Remove failed attachments first';
