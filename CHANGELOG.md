@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Antigravity prompts with a PNG attached no longer show a false **Delivery uncertain** warning when Antigravity records the image as JPEG.
+- Text messages sent to a working Antigravity agent no longer show a false **Delivery uncertain** warning while Antigravity finishes its current step.
 
 ## [0.6.0] - 2026-12-01
 
