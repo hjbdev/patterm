@@ -270,7 +270,7 @@ const onlyWaiting = ref(false);
 const waitingCount = computed(() => sidebar.tabs.value.filter((tab) => !tabSnoozed(tab) && tab.kind === 'agent' && Boolean(sidebar.familyAttention(tab.family))).length);
 const isWorkingTab = (tab: AgentTab) => familyStatus(sidebar, tab.family, sidebar.activity(tab.family.root.session)) === 'working';
 const hiddenWorkingCount = computed(() => expansion.view.value.hideWorking
-  ? sidebar.tabs.value.filter((tab) => !tabSnoozed(tab) && tab.kind === 'agent' && isWorkingTab(tab)).length
+  ? sidebar.tabs.value.filter((tab) => tab.kind === 'agent' && isWorkingTab(tab)).length
   : 0);
 
 // Grouped by status, a family moves once its new status has lasted a moment,
@@ -320,7 +320,7 @@ const groups = computed<Group[]>(() => {
     : expansion.view.value.groupByStatus
     ? SIDEBAR_STATUSES.map(({ id, label }) => ({ id, label, items: open.filter((entry) => entryStatus(entry) === id).map(item), sortable: !sorted.value }))
     : [{ id: 'open', label: null, items: open.map(item), sortable: !sorted.value }];
-  const snoozed = { id: 'snoozed', label: 'Snoozed', items: onlyWaiting.value ? [] : sidebar.tabs.value.filter((tab) => tab.kind === 'agent' && tabSnoozed(tab)), sortable: false };
+  const snoozed = { id: 'snoozed', label: 'Snoozed', items: onlyWaiting.value ? [] : sidebar.tabs.value.filter((tab) => tab.kind === 'agent' && tabSnoozed(tab) && (!hideWorking || !isWorkingTab(tab))), sortable: false };
   return [...rest, snoozed].filter((group) => group.items.length);
 });
 

@@ -307,7 +307,7 @@ function toggleTerminals(): void {
 const expansion = useSidebarExpansion(() => sidebar.expansionScope.value);
 const tabs = computed(() => sidebar.tabs.value.filter((tab) => tab.kind === 'agent'
   && (!onlyWaiting.value || Boolean(sidebar.familyAttention(tab.family)))
-  && (!expansion.view.value.hideWorking || tabSnoozed(tab) || familyStatus(sidebar, tab.family, sidebar.activity(tab.family.root.session)) !== 'working')));
+  && (!expansion.view.value.hideWorking || familyStatus(sidebar, tab.family, sidebar.activity(tab.family.root.session)) !== 'working')));
 
 type RailItem =
   | { kind: 'tab'; key: string; tab: StripTab; member: string | null; project: ProjectSummary | null }
