@@ -8,9 +8,13 @@ const POLL_MS = 250;
 // agy streams output without a live user_message_chunk. Its native transcript
 // records explicit input as soon as it receives it, before the model responds.
 // Inline images land in the record's media list, one entry each, in order.
+// During a turn, agy files the input in the session inbox at once and writes
+// the transcript row only after the current step, which can take minutes.
 export function watchAntigravityPrompt(sessionId: string, text: string, imageTypes: readonly string[], received: () => void): (() => void) | null {
   if (!/^[A-Za-z0-9_-]+$/.test(sessionId) || !text) return null;
-  const file = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl');
+  const logs = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated');
+  const file = path.join(logs, 'logs', 'transcript.jsonl');
+  const inbox = path.join(logs, 'messages');
   const open = () => fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   let offset = 0;
   let identity: fs.Stats | undefined;
@@ -30,6 +34,8 @@ export function watchAntigravityPrompt(sessionId: string, text: string, imageTyp
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
   }
+  // The inbox record carries no media list, so it can only confirm text.
+  const seen = imageTypes.length ? null : inboxNames(inbox);
 
   // agy timestamps the receipt to the second, not the millisecond. A newly
   // created file can contain replayed history, so its byte offset isn't enough.
@@ -39,6 +45,10 @@ export function watchAntigravityPrompt(sessionId: string, text: string, imageTyp
   // record can be a receipt. Background output and tool activity never count.
   const timer = setInterval(() => {
     const stop = () => clearInterval(timer);
+    if (seen) {
+      const verdict = inboxReceipt(inbox, seen, sessionId, text, sentSecond);
+      if (verdict !== null) { stop(); if (verdict) received(); return; }
+    }
     try {
       const fd = open();
       try {
@@ -79,6 +89,87 @@ export function watchAntigravityPrompt(sessionId: string, text: string, imageTyp
     }
   }, POLL_MS);
   return () => clearInterval(timer);
+}
+
+function inboxNames(inbox: string): Set<string> {
+  try { return new Set(fs.readdirSync(inbox)); } catch { return new Set(); }
+}
+
+// Returns null until a new user record appears in the inbox. The earliest one
+// is the receipt: true when its step is explicit user input with exactly this
+// text, false otherwise.
+function inboxReceipt(inbox: string, seen: Set<string>, sessionId: string, text: string, sentSecond: number): boolean | null {
+  let names: string[];
+  try { names = fs.readdirSync(inbox); } catch { return null; }
+  const records: Array<{ at: number; payload: unknown }> = [];
+  for (const name of names) {
+    if (seen.has(name) || !name.endsWith('.json')) continue;
+    let record;
+    try {
+      const stat = fs.statSync(path.join(inbox, name));
+      if (!stat.isFile() || stat.size > MAX_READ_BYTES) { seen.add(name); continue; }
+      record = JSON.parse(fs.readFileSync(path.join(inbox, name), 'utf8'));
+    } catch { continue; }
+    seen.add(name);
+    if (record?.sender !== 'user' || record.recipient !== sessionId) continue;
+    const at = typeof record.timestamp === 'string' ? Date.parse(record.timestamp) : NaN;
+    if (!Number.isFinite(at) || at < sentSecond) continue;
+    records.push({ at, payload: record.stepPayload });
+  }
+  if (!records.length) return null;
+  records.sort((a, b) => a.at - b.at);
+  return inboxText(records[0]!.payload) === text;
+}
+
+// The inbox step is a protobuf: field 1 is the step type (14, user input),
+// field 4 its source (3, explicit), and field 19 the user input, whose field 2
+// holds the text as typed.
+function inboxText(payload: unknown): string | null {
+  if (typeof payload !== 'string') return null;
+  const step = protoFields(Buffer.from(payload, 'base64'));
+  if (!step || step.get(1)?.[0] !== 14 || step.get(4)?.[0] !== 3) return null;
+  const input = step.get(19)?.[0];
+  const fields = Buffer.isBuffer(input) ? protoFields(input) : null;
+  const value = fields?.get(2)?.[0];
+  return Buffer.isBuffer(value) ? value.toString('utf8') : null;
+}
+
+function protoFields(bytes: Buffer): Map<number, Array<number | Buffer>> | null {
+  const fields = new Map<number, Array<number | Buffer>>();
+  let index = 0;
+  const varint = (): number | null => {
+    let value = 0;
+    for (let shift = 0; shift < 49 && index < bytes.length; shift += 7) {
+      const byte = bytes[index++]!;
+      value += (byte & 127) * 2 ** shift;
+      if (byte < 128) return value;
+    }
+    return null;
+  };
+  while (index < bytes.length) {
+    const key = varint();
+    if (key === null || key < 8) return null;
+    const field = Math.floor(key / 8);
+    const wire = key % 8;
+    let value: number | Buffer;
+    if (wire === 0) {
+      const read = varint();
+      if (read === null) return null;
+      value = read;
+    } else if (wire === 2) {
+      const length = varint();
+      if (length === null || index + length > bytes.length) return null;
+      value = bytes.subarray(index, index + length);
+      index += length;
+    } else if (wire === 1 || wire === 5) {
+      index += wire === 1 ? 8 : 4;
+      if (index > bytes.length) return null;
+      continue;
+    } else return null;
+    const list = fields.get(field);
+    if (list) list.push(value); else fields.set(field, [value]);
+  }
+  return fields;
 }
 
 function sameMedia(media: unknown, imageTypes: readonly string[]): boolean {

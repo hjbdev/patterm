@@ -609,6 +609,40 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     fs.writeFileSync(trace + '.no-echo-done', '');
     await waitFor(provider, (snapshot) => snapshot.status === 'idle');
 
+    // A steer reaches agy's inbox at once; its transcript row waits for the
+    // current step. The inbox step must hold exactly the steer's text.
+    const inbox = path.join(path.dirname(path.dirname(nativeLog)), 'messages');
+    fs.mkdirSync(inbox, { recursive: true });
+    const inboxRecord = (name: string, text: string) => {
+      const typed = Buffer.from(text);
+      const input = Buffer.concat([Buffer.from([0x12, typed.length]), typed]);
+      const step = Buffer.concat([Buffer.from([0x08, 14, 0x20, 3, 0x9a, 0x01, input.length]), input]);
+      fs.writeFileSync(path.join(inbox, name + '.json'), JSON.stringify({ id: name, recipient: prepared.resumeId, sender: 'user', priority: 'MESSAGE_PRIORITY_HIGH', timestamp: new Date().toISOString(), stepPayload: step.toString('base64') }));
+    };
+    const echoPrompts = () => frames().filter((frame) => frame.method === 'session/prompt' && frame.params.prompt[0].text === 'no-live-echo').length;
+    const sendText = async (messageId: string) => {
+      const before = echoPrompts();
+      const sent = provider.prompt('process', { text: 'no-live-echo', references: [], attachments: [], messageId });
+      void sent.catch(() => {});
+      await waitFor(provider, () => echoPrompts() === before + 1);
+      return { sent };
+    };
+    fs.rmSync(trace + '.no-echo-done', { force: true });
+    const steered = (await sendText('steered-turn-id')).sent;
+    fs.appendFileSync(nativeLog, inputRow(6) + '\n');
+    await steered;
+    const steer = (await sendText('steer-id')).sent;
+    inboxRecord('steer-receipt', 'no-live-echo');
+    await steer;
+    assert.equal(await provider.reconcile('process', 'steer-id'), 'accepted', 'an inbox step with the exact text confirms a steer before its transcript row');
+    const wrong = (await sendText('wrong-steer-id')).sent;
+    inboxRecord('wrong-steer-receipt', 'no-live-echo and more');
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    assert.equal(await provider.reconcile('process', 'wrong-steer-id'), 'unknown', 'an inbox step with other text does not confirm a steer');
+    fs.writeFileSync(trace + '.no-echo-done', '');
+    await wrong;
+    await waitFor(provider, (snapshot) => snapshot.status === 'idle');
+
     // Antigravity native subagents: discovered from ACP output or parent
     // transcript.jsonl, tailed for nested child rows, surfaced in snapshot
     // tasks, and readable through taskOutput with session ownership checks.
@@ -778,7 +812,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     fs.unlinkSync(trace + '.no-echo-done');
     const replayed = provider.prompt('process', { text: 'no-live-echo', references: [], attachments: [], messageId: 'replayed-log-id' });
     void replayed.catch(() => {});
-    await waitFor(provider, () => frames().filter((frame) => frame.method === 'session/prompt' && frame.params.prompt[0].text === 'no-live-echo').length === 5);
+    await waitFor(provider, () => frames().filter((frame) => frame.method === 'session/prompt' && frame.params.prompt[0].text === 'no-live-echo').length === 8);
     fs.writeFileSync(nativeLog, inputRow(1, '2024-01-01T00:00:00Z') + '\n');
     await assert.rejects(replayed, UncertainDeliveryError, 'a historical row in a newly created file does not confirm delivery');
     fs.writeFileSync(trace + '.no-echo-done', '');
