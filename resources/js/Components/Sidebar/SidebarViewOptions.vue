@@ -24,6 +24,9 @@
       <DropdownMenuCheckboxItem v-model="expansion.view.value.sortByActivity" class="gap-2 text-[14px]" @select.prevent>
         <ArrowDownWideNarrow class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Sort by recent activity
       </DropdownMenuCheckboxItem>
+      <DropdownMenuCheckboxItem v-model="expansion.view.value.hideWorking" class="gap-2 text-[14px]" @select.prevent>
+        <EyeOff class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Hide working
+      </DropdownMenuCheckboxItem>
       <!-- Shared with the tab strip, which toggles it from the command palette. -->
       <DropdownMenuCheckboxItem :model-value="showSnoozed" class="gap-2 text-[14px]" @update:model-value="setShowSnoozed(Boolean($event))" @select.prevent>
         <Moon class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Show snoozed
@@ -42,7 +45,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { ArrowDownWideNarrow, Bot, ChevronDown, CircleDot, Folders, ListTree, Moon, SlidersHorizontal } from 'lucide-vue-next';
+import { ArrowDownWideNarrow, Bot, ChevronDown, CircleDot, EyeOff, Folders, ListTree, Moon, SlidersHorizontal } from 'lucide-vue-next';
 import { setShowBotAgents, showBotAgents } from '../../Composables/useBots';
 import { useSidebarExpansion } from '../../Composables/useSidebarExpansion';
 import { setShowSnoozed, showSnoozed } from '../../Composables/useSnooze';

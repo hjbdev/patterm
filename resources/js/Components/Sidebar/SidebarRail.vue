@@ -218,6 +218,7 @@ import { launchPointed } from '../../lib/launchPointer';
 import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
 import { countInRing, describeActivity, memberLabel, subagentCountClass, type RowActivity } from '../../lib/rowActivity';
+import { familyStatus } from '../../lib/sidebarTree';
 import { folderKey, layoutEntries, type StripTab, type TabFolder } from '../../lib/tabStrip';
 import { allAgents, emptyFolderOwner, groupEntriesByProject } from '../../lib/allAgents';
 import { tabSnoozed } from '../../lib/snooze';
@@ -303,15 +304,22 @@ function toggleTerminals(): void {
   });
 }
 
-const tabs = computed(() => sidebar.tabs.value.filter((tab) => tab.kind === 'agent' && (!onlyWaiting.value || Boolean(sidebar.familyAttention(tab.family)))));
 const expansion = useSidebarExpansion(() => sidebar.expansionScope.value);
+const tabs = computed(() => sidebar.tabs.value.filter((tab) => tab.kind === 'agent'
+  && (!onlyWaiting.value || Boolean(sidebar.familyAttention(tab.family)))
+  && (!expansion.view.value.hideWorking || tabSnoozed(tab) || familyStatus(sidebar, tab.family, sidebar.activity(tab.family.root.session)) !== 'working')));
 
 type RailItem =
   | { kind: 'tab'; key: string; tab: StripTab; member: string | null; project: ProjectSummary | null }
   | { kind: 'folder'; key: string; folder: TabFolder; tabs: StripTab[]; open: boolean; project: ProjectSummary | null };
 const grouped = computed(() => sidebar.allAgents.value && expansion.view.value.groupByProject);
 const items = computed<RailItem[]>(() => {
-  const entries = layoutEntries(tabs.value.filter((tab) => !tabSnoozed(tab)), sidebar.layout.value);
+  const shown = tabs.value.filter((tab) => !tabSnoozed(tab));
+  const hiddenFolders = new Set(sidebar.tabs.value
+    .filter((tab) => !tabSnoozed(tab) && tab.kind === 'agent' && tab.folder && !shown.includes(tab))
+    .map((tab) => tab.folder!));
+  const entries = layoutEntries(shown, sidebar.layout.value)
+    .filter((entry) => entry.kind !== 'folder' || entry.tabs.length > 0 || !hiddenFolders.has(entry.folder.id));
   const groups = grouped.value
     ? groupEntriesByProject(entries, sidebar.projects.value, sidebar.projectOf, emptyFolderOwner(sidebar.layout.value, tabs.value, sidebar.projects.value, sidebar.projectOf))
     : [{ project: null, items: entries }];
