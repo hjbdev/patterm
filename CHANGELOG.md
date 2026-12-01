@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Background processes (such as dev servers) no longer mark an idle agent or process as working in the sidebar, status icons, or project overview.
 
+### Fixed
+
+- Antigravity prompts with a PNG attached no longer show a false **Delivery uncertain** warning when Antigravity records the image as JPEG.
+
 ## [0.6.0] - 2026-12-01
 
 ### Added

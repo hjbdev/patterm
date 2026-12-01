@@ -84,5 +84,11 @@ export function watchAntigravityPrompt(sessionId: string, text: string, imageTyp
 function sameMedia(media: unknown, imageTypes: readonly string[]): boolean {
   const entries = media === undefined || media === null ? [] : media;
   return Array.isArray(entries) && entries.length === imageTypes.length
-    && entries.every((entry, index) => entry?.mime_type === imageTypes[index]);
+    && entries.every((entry, index) => sameImageType(entry?.mime_type, imageTypes[index]));
+}
+
+// agy may transcode an inline PNG to JPEG before recording it, and sometimes
+// keeps the PNG. No other conversion has been seen.
+function sameImageType(recorded: unknown, sent: string | undefined): boolean {
+  return recorded === sent || (sent === 'image/png' && recorded === 'image/jpeg');
 }

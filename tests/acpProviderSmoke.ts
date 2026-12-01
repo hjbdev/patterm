@@ -574,7 +574,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     await waitFor(provider, (snapshot) => snapshot.status === 'idle');
 
     // Inline images are confirmed by the same receipt only when its media list
-    // has the same image types in the same order.
+    // has the same image types in the same order, allowing PNG recorded as JPEG.
     const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
     const imageAttachments = [{ name: 'shot.png', mime: 'image/png' }, { name: 'shot.jpg', mime: 'image/jpeg' }]
       .map((image) => ({ ...image, path: path.join(directory, image.name), size: 68, data: pixel }));
@@ -599,6 +599,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     fs.appendFileSync(nativeLog, imageReceipt(4, ['image/png', 'image/jpeg']));
     await matching;
     assert.equal(await provider.reconcile('process', 'logged-image-id'), 'accepted');
+    fs.writeFileSync(trace + '.no-echo-done', '');
+    await waitFor(provider, (snapshot) => snapshot.status === 'idle');
+    // agy can record an inline PNG as the JPEG it transcoded it to.
+    const transcoded = (await sendImages('transcoded-image-id')).sent;
+    fs.appendFileSync(nativeLog, imageReceipt(5, ['image/jpeg', 'image/jpeg']));
+    await transcoded;
+    assert.equal(await provider.reconcile('process', 'transcoded-image-id'), 'accepted', 'a PNG recorded as JPEG confirms delivery');
     fs.writeFileSync(trace + '.no-echo-done', '');
     await waitFor(provider, (snapshot) => snapshot.status === 'idle');
 
@@ -771,7 +778,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     fs.unlinkSync(trace + '.no-echo-done');
     const replayed = provider.prompt('process', { text: 'no-live-echo', references: [], attachments: [], messageId: 'replayed-log-id' });
     void replayed.catch(() => {});
-    await waitFor(provider, () => frames().filter((frame) => frame.method === 'session/prompt' && frame.params.prompt[0].text === 'no-live-echo').length === 4);
+    await waitFor(provider, () => frames().filter((frame) => frame.method === 'session/prompt' && frame.params.prompt[0].text === 'no-live-echo').length === 5);
     fs.writeFileSync(nativeLog, inputRow(1, '2024-01-01T00:00:00Z') + '\n');
     await assert.rejects(replayed, UncertainDeliveryError, 'a historical row in a newly created file does not confirm delivery');
     fs.writeFileSync(trace + '.no-echo-done', '');
