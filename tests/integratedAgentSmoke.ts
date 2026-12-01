@@ -922,31 +922,29 @@ async function heldPrompts(database: DatabaseService): Promise<void> {
   ]);
   assert.deepEqual(sent.slice(-2), ['With reference', 'Plain text']);
 
-  // The owner's next message, sent while an earlier one awaits its receipt,
-  // is held at once instead of waiting on the open request, then sent once
-  // after it. After an uncertain send it goes out on its own; the uncertain
-  // one is never sent again.
-  for (const outcome of ['accepted', 'uncertain'] as const) {
+  // A follow-up sent while an earlier message awaits its receipt goes out once,
+  // after it: behind it when that one turns out busy, and alone when it is
+  // left uncertain, which is never sent again.
+  for (const outcome of ['busy', 'uncertain'] as const) {
     let admit = () => {};
     gate = new Promise((resolve) => { admit = resolve; });
-    const earlier = ordered.prompt('process_held', { text: `Awaiting receipt ${outcome}`, messageId: `held-${outcome}-1`, holdBehindSend: true });
+    const earlier = ordered.prompt('process_held', { text: `Awaiting receipt ${outcome}`, messageId: `held-${outcome}-1` });
     await settle();
-    let waited: NodeJS.Timeout | undefined;
-    const next = await Promise.race([
-      ordered.prompt('process_held', { text: `Next ${outcome}`, messageId: `held-${outcome}-2`, holdBehindSend: true }),
-      new Promise((_resolve, reject) => { waited = setTimeout(() => reject(new Error('the next message waited for the earlier send')), 1_000); })
-    ]) as { delivery: string; reason: string };
-    clearTimeout(waited);
-    assert.deepEqual([next.delivery, next.reason], ['queued', 'send']);
-    assert.ok(database.connection.prepare(`select 1 from integrated_held_prompts where message_id = ?`).get(`held-${outcome}-2`), 'the next message is stored durably');
+    const next = ordered.prompt('process_held', { text: `Next ${outcome}`, messageId: `held-${outcome}-2` });
+    await settle();
     const delivered = sent as string[];
     assert.ok(!delivered.includes(`Next ${outcome}`), 'it waits for the earlier send');
-    if (outcome === 'uncertain') failOnce = new UncertainDeliveryError('reply lost');
+    failOnce = outcome === 'busy' ? new TurnBusyError('ActiveTurnNotSteerable { turn_kind: Compact }', 'compact') : new UncertainDeliveryError('reply lost');
     gate = null;
     admit();
-    assert.equal(((await earlier) as { delivery?: string } | undefined)?.delivery, outcome === 'uncertain' ? 'uncertain' : undefined);
+    assert.equal(((await earlier) as { delivery?: string }).delivery, outcome === 'busy' ? 'queued' : 'uncertain');
+    if (outcome === 'busy') {
+      assert.equal(((await next) as { delivery?: string }).delivery, 'queued', 'it is held behind the busy one');
+      snapshot = 'idle';
+      await ordered.conversation('process_held');
+    } else await next;
     await settle();
-    assert.deepEqual(delivered.filter((text) => text.endsWith(outcome)), outcome === 'uncertain' ? [`Next ${outcome}`] : [`Awaiting receipt ${outcome}`, `Next ${outcome}`]);
+    assert.deepEqual(delivered.filter((text) => text.endsWith(outcome)), outcome === 'busy' ? [`Awaiting receipt ${outcome}`, `Next ${outcome}`] : [`Next ${outcome}`]);
     assert.deepEqual((await ordered.conversation('process_held') as { queue?: unknown[] }).queue ?? [], []);
   }
 

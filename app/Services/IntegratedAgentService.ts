@@ -626,7 +626,6 @@ export class IntegratedAgentService {
       const resolved = this.inputs ? await this.inputs.resolve(processId, request) : { text: request.text, messageId: request.messageId, references: [], attachments: [] };
       if (routineDigest) resolved.routineDigest = routineDigest;
       if (request.preserveAttention) resolved.preserveAttention = true;
-      if (request.holdBehindSend) resolved.holdBehindSend = true;
       if (scope) {
         if (scope.sourceScope) resolved.sourceScope = scope.sourceScope;
         if (scope.routineFallback) resolved.routineFallback = scope.routineFallback;
@@ -747,14 +746,6 @@ export class IntegratedAgentService {
     const backlog = this.nextHeld(key) ?? this.dispatching.get(key);
     if (backlog && !this.waiting.get(key)) {
       const result = this.hold(key, resolved, identity, backlog.turn_kind);
-      this.flushHeld(key);
-      return Promise.resolve(result);
-    }
-    // The owner's next message waits in the held queue while an earlier one
-    // is still on its way, so it is stored at once, sent once after it, and
-    // Stop is not queued behind two sends.
-    if (resolved.holdBehindSend && identity && (this.waiting.get(key) || this.inflight.get(key)?.size)) {
-      const result = this.hold(key, resolved, identity, 'send');
       this.flushHeld(key);
       return Promise.resolve(result);
     }
@@ -1984,10 +1975,6 @@ interface HeldPromptRow {
 const HELD_SELECT = 'select seq, message_id, payload, payload_hash, turn_kind, error, state, created_at from integrated_held_prompts';
 
 function heldResult(messageId: string, turnKind: string): AgentPromptResult {
-  if (turnKind === 'send') {
-    return { delivery: 'queued', message_id: messageId, reason: turnKind,
-      detail: 'An earlier message is still on its way. Patterm queued this one and sends it next; do not resend it.' };
-  }
   const turn = turnKind === 'review' ? 'review' : turnKind === 'compact' ? 'compaction' : `${turnKind} turn`;
   return { delivery: 'queued', message_id: messageId, reason: turnKind,
     detail: `The agent is running a ${turn} and cannot take messages yet. Patterm queued this one and sends it when the ${turn} ends; do not resend it.` };

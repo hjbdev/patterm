@@ -23,9 +23,6 @@ export interface IntegratedPromptInput {
   // Set for non-parent agent messages/inputs so admitting a prompt does not
   // clear the target's open user attention notices.
   preserveAttention?: true | undefined;
-  // Set by the owner's composer. A message sent while an earlier one is still
-  // on its way is held rather than waiting on the open request.
-  holdBehindSend?: true | undefined;
 }
 
 export interface ResolvedIntegratedReference {
@@ -63,7 +60,6 @@ export interface ResolvedIntegratedPrompt {
   // Set by BotRelay when dispatching a Focus digest so admission re-filters
   // items against the bot's current purview even if held during compaction.
   focusDigestId?: string | undefined;
-  holdBehindSend?: true | undefined;
   // In-memory admission guard attached by IntegratedAgentService right before
   // invoking a provider (omitted by JSON.stringify when held), so providers
   // with async pre-admission waits (e.g. Codex thread/read) recheck right

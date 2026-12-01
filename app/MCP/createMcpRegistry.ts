@@ -659,7 +659,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
         text: input.text,
         ...(input.references ? { references: input.references } : {}),
         ...(input.attachments ? { attachments: input.attachments } : {}),
-        ...(input.message_id ? { messageId: input.message_id, holdBehindSend: true as const } : {})
+        ...(input.message_id ? { messageId: input.message_id } : {})
       });
     }
   );
