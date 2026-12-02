@@ -239,7 +239,8 @@ const toggleTerminals = useSidebarTerminals();
 // `bots: false` leaves bots to their own list; `title` names the list instead
 // of the project or All agents.
 const props = withDefaults(defineProps<{ placement?: 'docked' | 'drawer' | 'phone' | undefined; bots?: boolean | undefined; title?: string | undefined }>(), { placement: 'docked', bots: true, title: undefined });
-const historyPanel = computed(() => props.placement !== 'phone' && sidebar.page.value === 'history' && Boolean(sidebar.projectId.value));
+// History lists one project's conversations, so Threads keeps its own list.
+const historyPanel = computed(() => props.placement !== 'phone' && sidebar.page.value === 'history' && Boolean(sidebar.projectId.value) && !sidebar.allAgents.value);
 
 const pendingLaunches = useHarnessLaunchesFor(() => sidebar.shownProjectIds.value);
 const expansion = useSidebarExpansion(() => sidebar.expansionScope.value);

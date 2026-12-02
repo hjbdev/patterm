@@ -37,6 +37,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { projectActions } from '../Composables/useProjectActions';
 import { useWorkbench } from '../Composables/useWorkbench';
 import ProjectLogoDialog from './ProjectLogoDialog.vue';
@@ -46,6 +47,8 @@ import { Input } from './ui/input';
 import type { ProjectSummary } from '../types';
 
 const { projects } = useWorkbench();
+const route = useRoute();
+const router = useRouter();
 const name = ref('');
 const busy = ref(false);
 const error = ref('');
@@ -77,7 +80,10 @@ async function submitRename(): Promise<void> {
 async function submitRemove(): Promise<void> {
   const target = projectActions.remove;
   if (busy.value || !target) return;
-  if (await run(() => window.patterm.call('project_remove', { project_id: target.project.id }))) projectActions.remove = null;
+  if (!await run(() => window.patterm.call('project_remove', { project_id: target.project.id }))) return;
+  projectActions.remove = null;
+  // Removing the project you're in leaves nothing to show, so go to the list.
+  if (route.params.projectId === target.project.id) void router.push({ name: 'projects' });
 }
 
 async function run(call: () => Promise<unknown>): Promise<boolean> {
