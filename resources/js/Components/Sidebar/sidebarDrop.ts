@@ -4,7 +4,8 @@ import type { SidebarContext } from './sidebarContext';
 
 const folderId = (key: string) => key.slice('folder:'.length);
 
-const groupProject = (group: string | undefined) => group?.startsWith('project:') ? group.slice('project:'.length) : undefined;
+// `project:<id>`, or `project:<id>@<day>` grouped by day of activity too.
+const groupProject = (group: string | undefined) => group?.startsWith('project:') ? group.slice('project:'.length).split('@')[0] : undefined;
 
 // Alt+arrows and drags move folders too, within the group they show in:
 // grouped by project, a folder keeps that project.

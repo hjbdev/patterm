@@ -99,7 +99,7 @@
     padding-bottom: 0.75rem;
     font-size: 15.5px;
   }
-  [data-phone-list] [data-sidebar-row]:not([data-family]) {
+  [data-phone-list] [data-sidebar-row]:not([data-family], [data-day]) {
     height: 3rem;
     font-size: 15px;
   }
