@@ -82,6 +82,12 @@
             v-else-if="entry.kind === 'day'"
             type="button"
             data-sidebar-slide
+            data-sidebar-row
+            data-day
+            :data-row-key="entry.key"
+            :data-node="entry.key"
+            data-expandable="true"
+            :data-expanded="String(entry.open)"
             class="group/day flex h-8 w-full items-center gap-1.5 rounded-tab px-2 text-left text-[13.5px] font-semibold transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             :class="entry.first ? '' : 'mt-2'"
             :aria-expanded="entry.open"
@@ -301,14 +307,25 @@ const today = ref(startOfDay(Date.now()));
 const dayClock = setInterval(() => { today.value = startOfDay(Date.now()); }, 60_000);
 onBeforeUnmount(() => clearInterval(dayClock));
 // Days fold, remembered on this device. Today, yesterday, and the newest day
-// start open.
+// start open. Triage (Needs you) opens every day and folds only for the
+// moment, keeping your saved folds; a day holding an agent highlighted in a
+// composer's @ menu opens while it is highlighted.
+const triageFolds = ref<Record<string, boolean>>({});
+watch(onlyWaiting, () => { triageFolds.value = {}; });
 function dayOpen(id: string, newest: boolean): boolean {
+  if (mentionDay.value === id) return true;
+  if (onlyWaiting.value) return triageFolds.value[id] ?? true;
   return expansion.state.value.overrides[`day:${id}`] ?? (newest || id === 'today' || id === 'yesterday');
 }
 const FOLDED_DAY = 'opacity-30 group-hover/day:opacity-80 group-focus-visible/day:opacity-80';
 function setDayOpen(id: string, open: boolean): void {
-  expansion.setOpen(`day:${id}`, open);
+  if (onlyWaiting.value) triageFolds.value = { ...triageFolds.value, [id]: open };
+  else expansion.setOpen(`day:${id}`, open);
 }
+const mentionDay = computed(() => {
+  const key = mention.value?.tabKey;
+  return key ? groups.value.find((group) => group.day && group.items.some((item) => itemTabs(item).some((tab) => tab.key === key)))?.day?.id ?? null : null;
+});
 
 type FolderItem = Extract<LayoutEntry, { kind: 'folder' }>;
 type Item = StripTab | FolderItem;
@@ -466,7 +483,7 @@ function groupOf(key: string): string | undefined {
   const entry = entries.value.find((candidate) => candidate.key === key);
   return entry && (entry.kind === 'tab' || entry.kind === 'folder') ? entry.group : undefined;
 }
-const { onKeydown } = useSidebarKeys({ toggle: setExpanded, move: (key, beforeKey, afterKey) => moveSidebarRow(sidebar, key, beforeKey, afterKey, groupOf(key)) });
+const { onKeydown } = useSidebarKeys({ toggle: (node, open) => node.startsWith('day:') ? setDayOpen(node.slice('day:'.length), open) : setExpanded(node, open), move: (key, beforeKey, afterKey) => moveSidebarRow(sidebar, key, beforeKey, afterKey, groupOf(key)) });
 const { setElement, draggingKey, dropLine, dropInto, onPointerDown, consumeClick } = useSidebarReorder(
   () => entries.value.flatMap((entry) => entry.kind === 'tab' || entry.kind === 'folder'
     ? entry.group === 'snoozed' ? [] : [{ key: entry.key, group: entry.group, folder: entry.kind === 'folder', sortable: groupSortable(entry.group) }]

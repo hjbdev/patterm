@@ -27,12 +27,17 @@
             <span v-if="project && logoSlot" class="relative inline-flex h-3.5 w-3.5 shrink-0" :title="`${project.name}: ${describeActivity(activity)}`">
               <ProjectLogo :project="project" :size="14" />
               <span v-if="working" class="project-comet" aria-hidden="true"><StatusRing moving /></span>
-              <span class="sr-only">{{ project.name }}, {{ describeActivity(activity) }}</span>
+              <span class="sr-only">{{ project.name }}, {{ describeActivity(activity) }}<template v-if="memberLabel">, {{ memberLabel }}</template></span>
             </span>
             <RowStatus v-else :activity="activity" :count="memberCount" :count-label="memberLabel" />
           </span>
           <span class="min-w-0 flex-1">
             <span class="flex min-w-0 items-center gap-1.5 leading-5" :style="{ paddingRight: `${reserve}px` }">
+              <!-- While a mark holds the status column, the logo keeps the project beside the title. -->
+              <template v-if="project && !logoSlot">
+                <ProjectLogo :project="project" :size="15" :title="project.name" />
+                <span class="sr-only">{{ project.name }},</span>
+              </template>
               <span class="truncate" :class="sidebar.familyActive(tab.family) && 'font-medium'">{{ label }}</span>
               <BotOwnerPill v-if="ownerBot" :bot="ownerBot" />
               <StatusLabelPill v-if="root.statusLabel" :label="root.statusLabel" dot />
@@ -77,6 +82,8 @@
         >
           <MemberCount :count="memberCount" :open="expanded" :bare="!logoSlot && countInRing(activity)" />
         </button>
+        <!-- With subagents kept out of the list, the logo's row still counts them. -->
+        <span v-else-if="logoSlot && memberCount" :class="cn('flex h-5 items-center px-1 text-[10px] font-medium tabular-nums', subagentCountClass(activity))" :title="memberLabel" aria-hidden="true">{{ memberCount }}</span>
         <span class="relative flex h-5 w-5 items-center justify-center">
           <UnreadDot class="transition-opacity group-hover/row:opacity-0" :urgency="familyUrgency(sidebar, tab.family, expanded)" />
           <CloseRowButton class="pointer-events-none opacity-0 transition-opacity group-hover/row:pointer-events-auto group-hover/row:opacity-100 absolute inset-0" :label="label" @close="closeSession(root)" />
@@ -190,7 +197,7 @@ function ownerName(processId: string | null): string | null {
 }
 const twoLines = computed(() => Boolean(props.subtitle));
 // The first line keeps clear of the controls laid over it.
-const reserve = computed(() => 22 + (foldable.value ? 34 : 0) + (ownedList.value.length ? 40 : 0) + (timer.value && !twoLines.value ? 20 + 7 * timer.value.remaining.length : 0));
+const reserve = computed(() => 22 + (foldable.value ? 34 : logoSlot.value && memberCount.value ? 18 : 0) + (ownedList.value.length ? 40 : 0) + (timer.value && !twoLines.value ? 20 + 7 * timer.value.remaining.length : 0));
 
 function select(): void {
   const wasSelected = sidebar.sessionActive(root.value);

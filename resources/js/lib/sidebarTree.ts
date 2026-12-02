@@ -183,11 +183,11 @@ export function startOfDay(ms: number): number {
 
 // The group a last activity falls in, counted in local calendar days back
 // from `today` (its midnight); a month's name past 30 days. `rank` orders
-// them newest first. Rounding absorbs daylight-saving days.
+// them newest first. Rounding absorbs daylight-saving days. Nothing yet,
+// such as an empty folder, counts as today, so it stays in reach.
 export interface ActivityDay { id: string; label: string; rank: number }
 export function activityDay(at: string, today: number): ActivityDay {
-  if (!at) return { id: 'unknown', label: 'Older', rank: Infinity };
-  const days = Math.round((today - startOfDay(Date.parse(at))) / 86_400_000);
+  const days = at ? Math.round((today - startOfDay(Date.parse(at))) / 86_400_000) : 0;
   if (days <= 0) return { id: 'today', label: 'Today', rank: 0 };
   if (days === 1) return { id: 'yesterday', label: 'Yesterday', rank: 1 };
   if (days < 7) return { id: 'week', label: 'Previous 7 days', rank: 2 };

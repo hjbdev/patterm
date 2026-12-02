@@ -247,7 +247,7 @@ Object.defineProperty(globalThis, 'localStorage', {
   const lastDecember = day(local(2025, 11, 20));
   assert.ok(lastDecember.label.includes('2025'), 'another year is named');
   assert.ok(day(local(2026, 2, 30)).rank < day(local(2026, 2, 25)).rank && february.rank < lastDecember.rank, 'newer groups rank first');
-  assert.equal(day('').label, 'Older', 'no activity sorts last');
+  assert.equal(day('').id, 'today', 'nothing yet, such as an empty folder, stays in reach under today');
 }
 
 void (async () => {
