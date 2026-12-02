@@ -16,7 +16,7 @@ import { McpHelperAccess, MCP_HELPER_CUTOVER_KEY } from '../app/MCP/McpHelperAcc
 import { McpSocketServer } from '../app/MCP/McpSocketServer';
 import { McpToolRegistry } from '../app/MCP/ToolRegistry';
 import { DatabaseService } from '../app/Services/DatabaseService';
-import { McpOAuthService } from '../app/Services/McpOAuthService';
+import { DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL, McpOAuthService, resolveClientMetadataUrlFromEnv } from '../app/Services/McpOAuthService';
 import { McpServerImportService } from '../app/Services/McpServerImportService';
 import { McpServerRegistry } from '../app/Services/McpServerRegistry';
 import { McpHttpProxyService } from '../app/Services/McpHttpProxyService';
@@ -30,10 +30,18 @@ import { BROWSER_TOOLS } from '../app/Http/BrowserTools';
 
 import { removeTree } from './fixtures/TempTree';
 // A minimal authorization server and MCP server: discovery, dynamic client
-// registration, PKCE, rotating refresh tokens, and a tools/list endpoint that
-// requires the current access token.
-async function startFakeService() {
-  const state = { registrations: 0, refreshes: 0, access: 'at-1', refresh: 'rt-1', challenges: new Map<string, string>(), redirects: [] as string[], tokenGate: null as Promise<void> | null };
+// registration (and/or CIMD), PKCE, rotating refresh tokens, and a tools/list
+// endpoint that requires the current access token.
+async function startFakeService(options: {
+  cimd?: boolean;
+  dcr?: boolean;
+  rejectDcr?: boolean;
+  customPrmPath?: string;
+  challengeScope?: string;
+  expectedClientId?: string;
+} = {}) {
+  const { cimd = false, dcr = true, rejectDcr = false, customPrmPath, challengeScope, expectedClientId } = options;
+  const state = { registrations: 0, refreshes: 0, access: 'at-1', refresh: 'rt-1', challenges: new Map<string, string>(), redirects: [] as string[], tokenGate: null as Promise<void> | null, authorizeClientIds: [] as string[], tokenClientIds: [] as string[], scopes: [] as string[] };
   let base = '';
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url ?? '/', base);
@@ -42,21 +50,36 @@ async function startFakeService() {
       response.writeHead(status, { 'Content-Type': 'application/json', ...headers });
       response.end(JSON.stringify(value));
     };
-    if (url.pathname.startsWith('/.well-known/oauth-protected-resource')) return json(200, { resource: `${base}/mcp`, authorization_servers: [base] });
+    const prmMatch = customPrmPath
+      ? url.pathname === customPrmPath
+      : url.pathname.startsWith('/.well-known/oauth-protected-resource');
+    if (prmMatch) return json(200, { resource: `${base}/mcp`, authorization_servers: [base] });
     if (url.pathname === '/.well-known/oauth-authorization-server') {
       return json(200, {
-        issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`,
-        response_types_supported: ['code'], grant_types_supported: ['authorization_code', 'refresh_token'],
-        code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none']
+        issuer: base,
+        authorization_endpoint: `${base}/authorize`,
+        token_endpoint: `${base}/token`,
+        ...(dcr ? { registration_endpoint: `${base}/register` } : {}),
+        ...(cimd ? { client_id_metadata_document_supported: true } : {}),
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        code_challenge_methods_supported: ['S256'],
+        token_endpoint_auth_methods_supported: ['none']
       });
     }
     if (url.pathname === '/register' && request.method === 'POST') {
+      if (!dcr) return json(404, { error: 'not_found' });
       state.registrations += 1;
+      if (rejectDcr) return json(403, { error: 'access_denied', error_description: 'DCR disabled' });
       const metadata = JSON.parse(body) as { redirect_uris: string[] };
       state.redirects.push(...metadata.redirect_uris);
       return json(201, { ...metadata, client_id: `client-${state.registrations}` });
     }
     if (url.pathname === '/authorize') {
+      const clientId = url.searchParams.get('client_id') ?? '';
+      if (expectedClientId && clientId !== expectedClientId) return json(400, { error: 'invalid_client' });
+      state.authorizeClientIds.push(clientId);
+      if (url.searchParams.get('scope')) state.scopes.push(url.searchParams.get('scope')!);
       const code = `code-${state.challenges.size + 1}`;
       state.challenges.set(code, url.searchParams.get('code_challenge') ?? '');
       const redirect = new URL(url.searchParams.get('redirect_uri')!);
@@ -68,6 +91,9 @@ async function startFakeService() {
     }
     if (url.pathname === '/token' && request.method === 'POST') {
       const form = new URLSearchParams(body);
+      const clientId = form.get('client_id') ?? '';
+      if (expectedClientId && clientId !== expectedClientId) return json(400, { error: 'invalid_client' });
+      state.tokenClientIds.push(clientId);
       if (form.get('grant_type') === 'authorization_code') {
         const challenge = createHash('sha256').update(form.get('code_verifier') ?? '').digest('base64url');
         if (state.challenges.get(form.get('code') ?? '') !== challenge) return json(400, { error: 'invalid_grant' });
@@ -86,7 +112,9 @@ async function startFakeService() {
     }
     if (url.pathname === '/mcp') {
       if (request.headers.authorization !== `Bearer ${state.access}`) {
-        return json(401, { error: 'invalid_token' }, { 'WWW-Authenticate': `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"` });
+        const prmUrl = `${base}${customPrmPath ?? '/.well-known/oauth-protected-resource/mcp'}`;
+        const scopeParam = challengeScope ? `, scope="${challengeScope}"` : '';
+        return json(401, { error: 'invalid_token' }, { 'WWW-Authenticate': `Bearer resource_metadata="${prmUrl}"${scopeParam}` });
       }
       if (request.method !== 'POST') { response.writeHead(405).end(); return; }
       const message = JSON.parse(body) as { id?: number; method: string; params?: { protocolVersion?: string } };
@@ -317,6 +345,77 @@ async function main(): Promise<void> {
     assert.equal(oauth.status(remote.id).signed_in, false);
     registry.save({ id: remote.id, name: 'linear-acme', transport: 'http', url: `${service.base}/mcp` });
     await oauth.completeSignIn(await authorize((await oauth.startSignIn(remote.id)).authorization_url!));
+
+    // Client ID Metadata Documents (SEP-991): servers without dynamic client
+    // registration (e.g. Clerk/tldraw) sign in and refresh with Patterm's
+    // static client metadata URL, falling back to loopback on remote origins.
+    const cimdService = await startFakeService({ cimd: true, dcr: false, expectedClientId: DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL });
+    cleanups.push(() => cimdService.close());
+    const cimdServer = registry.save({ name: 'tldraw-cimd', transport: 'http', url: `${cimdService.base}/mcp` });
+    const cimdStart = await oauth.startSignIn(cimdServer.id);
+    assert.equal(cimdStart.loopback, true);
+    assert.equal(new URL(cimdStart.authorization_url!).searchParams.get('client_id'), DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL);
+    await oauth.completeSignIn(await authorize(cimdStart.authorization_url!));
+    assert.deepEqual(await oauth.headers(cimdServer.id), { Authorization: 'Bearer at-1' });
+    clock += 3600_000;
+    assert.deepEqual(await oauth.headers(cimdServer.id), { Authorization: 'Bearer at-2' }, 'CIMD tokens refresh with the client metadata URL');
+    assert.equal(cimdService.state.registrations, 0);
+    assert.ok(cimdService.state.tokenClientIds.every((id) => id === DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL));
+
+    // A Tailscale/remote origin falls back to loopback + CIMD when DCR is absent.
+    const cimdFallback = await originOAuth.startSignIn(cimdServer.id);
+    assert.equal(cimdFallback.loopback, true, 'CIMD-only server falls back to loopback on a remote origin');
+    assert.match(cimdFallback.redirect_uri, /^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+    assert.equal(new URL(cimdFallback.authorization_url!).searchParams.get('client_id'), DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL);
+    await originOAuth.completeSignIn(await authorize(cimdFallback.authorization_url!));
+
+    // A loopback browser-server origin uses /oauth/mcp/callback directly with CIMD.
+    const localOriginOAuth = new McpOAuthService(database, registry, { publicOrigin: 'http://127.0.0.1:8765', now: () => clock });
+    cleanups.push(() => localOriginOAuth.dispose());
+    const cimdLocalOrigin = await localOriginOAuth.startSignIn(cimdServer.id);
+    assert.equal(cimdLocalOrigin.redirect_uri, 'http://127.0.0.1:8765/oauth/mcp/callback');
+    assert.equal(cimdLocalOrigin.loopback, true);
+    assert.equal(new URL(cimdLocalOrigin.authorization_url!).searchParams.get('client_id'), DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL);
+    localOriginOAuth.cancelSignIn(cimdServer.id);
+
+    // When a server advertises both CIMD and DCR but rejects DCR on a remote origin,
+    // Patterm falls back to loopback + CIMD.
+    const rejectedDcrService = await startFakeService({ cimd: true, dcr: true, rejectDcr: true, expectedClientId: DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL });
+    cleanups.push(() => rejectedDcrService.close());
+    const rejectedDcrServer = registry.save({ name: 'cimd-dcr-rejected', transport: 'http', url: `${rejectedDcrService.base}/mcp` });
+    const rejectedFallback = await originOAuth.startSignIn(rejectedDcrServer.id);
+    assert.equal(rejectedDcrService.state.registrations, 1, 'tried DCR on remote origin first');
+    assert.equal(rejectedFallback.loopback, true, 'fell back to loopback + CIMD after DCR rejection');
+    assert.equal(new URL(rejectedFallback.authorization_url!).searchParams.get('client_id'), DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL);
+    originOAuth.cancelSignIn(rejectedDcrServer.id);
+
+    // Non-standard protected resource metadata advertised only via 401 WWW-Authenticate.
+    const challengeService = await startFakeService({ cimd: true, dcr: false, customPrmPath: '/custom/prm', challengeScope: 'mcp:read', expectedClientId: DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL });
+    cleanups.push(() => challengeService.close());
+    const challengeServer = registry.save({ name: 'challenge-cimd', transport: 'http', url: `${challengeService.base}/mcp` });
+    const challengeStart = await originOAuth.startSignIn(challengeServer.id);
+    assert.equal(challengeStart.loopback, true);
+    assert.equal(new URL(challengeStart.authorization_url!).searchParams.get('scope'), 'mcp:read');
+    await originOAuth.completeSignIn(await authorize(challengeStart.authorization_url!));
+
+    // A server supporting neither CIMD nor DCR gives an actionable Advanced Client ID message.
+    const manualOnlyService = await startFakeService({ cimd: false, dcr: false });
+    cleanups.push(() => manualOnlyService.close());
+    const manualOnlyServer = registry.save({ name: 'manual-only', transport: 'http', url: `${manualOnlyService.base}/mcp` });
+    await assert.rejects(oauth.startSignIn(manualOnlyServer.id), /Client ID under Advanced/);
+
+    // Environment override resolution for custom/disabled CIMD URLs.
+    let invalidCimdSeen = false;
+    assert.equal(resolveClientMetadataUrlFromEnv({}), undefined);
+    assert.equal(resolveClientMetadataUrlFromEnv({ PATTERM_MCP_OAUTH_CLIENT_METADATA_URL: 'off' }), null);
+    assert.equal(resolveClientMetadataUrlFromEnv({ PATTERM_MCP_OAUTH_CLIENT_METADATA_URL: 'https://client.example/oauth/client.json' }), 'https://client.example/oauth/client.json');
+    assert.equal(resolveClientMetadataUrlFromEnv({ PATTERM_MCP_OAUTH_CLIENT_METADATA_URL: 'http://insecure.example/client.json' }, () => { invalidCimdSeen = true; }), undefined);
+    assert.equal(invalidCimdSeen, true);
+
+    registry.delete(cimdServer.id);
+    registry.delete(rejectedDcrServer.id);
+    registry.delete(challengeServer.id);
+    registry.delete(manualOnlyServer.id);
 
     // Import from each harness's own configuration.
     const home = path.join(dir, 'home');

@@ -138,7 +138,7 @@ import { McpHubService } from './Services/McpHubService';
 import { McpPermissionGate } from './Services/McpPermissionGate';
 import { McpCodeModeService } from './Services/McpCodeModeService';
 import { codexMcpStartupNotice } from './Harness/McpDelivery';
-import { McpOAuthService } from './Services/McpOAuthService';
+import { McpOAuthService, resolveClientMetadataUrlFromEnv } from './Services/McpOAuthService';
 import { McpServerImportService } from './Services/McpServerImportService';
 import { McpServerActions } from './Actions/McpServerActions';
 import { registerMcpServerTools } from './MCP/registerMcpServerTools';
@@ -688,8 +688,12 @@ async function createApplicationResources(
   });
   defer(() => modelCatalog.dispose());
   const mcpServerRegistry = new McpServerRegistry(database);
+  const mcpOAuthClientMetadataUrl = resolveClientMetadataUrlFromEnv(resolvedEnv, (value, message) => {
+    debugLog.write('mcp-servers', 'oauth.invalid_client_metadata_url', { value, message });
+  });
   const mcpOAuth = new McpOAuthService(database, mcpServerRegistry, {
     publicOrigin: options.publicOrigin ?? null,
+    ...(mcpOAuthClientMetadataUrl !== undefined ? { clientMetadataUrl: mcpOAuthClientMetadataUrl } : {}),
     onChanged: () => notifyChanged(['mcp-servers']),
     log: (event, data) => debugLog.write('mcp-servers', event, data)
   });
