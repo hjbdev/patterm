@@ -207,7 +207,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { toast } from 'vue-sonner';
 import { BellRing, Folder, FolderOpen, FolderPlus, FolderX, PanelLeftOpen, Pencil, Plus, TerminalSquare } from 'lucide-vue-next';
 import { agentLabel } from '../../lib/agentTabs';
 import { focusArrivalInput } from '../../lib/arrivalFocus';
@@ -220,11 +219,12 @@ import { Button } from '../ui/button';
 import { countInRing, describeActivity, memberLabel, subagentCountClass, type RowActivity } from '../../lib/rowActivity';
 import { familyStatus } from '../../lib/sidebarTree';
 import { folderKey, layoutEntries, type StripTab, type TabFolder } from '../../lib/tabStrip';
-import { allAgents, emptyFolderOwner, groupEntriesByProject } from '../../lib/allAgents';
+import { emptyFolderOwner, groupEntriesByProject } from '../../lib/allAgents';
 import { tabSnoozed } from '../../lib/snooze';
 import { useBots } from '../../Composables/useBots';
 import { useSidebarExpansion } from '../../Composables/useSidebarExpansion';
-import { closeTerminalDrawer, openTerminalDrawer, spawnDrawerShell, terminalDrawer } from '../../Composables/useTerminalDrawer';
+import { terminalDrawer } from '../../Composables/useTerminalDrawer';
+import { useSidebarTerminals } from './sidebarTerminals';
 import { useWorkbench } from '../../Composables/useWorkbench';
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from '../ui/context-menu';
 import { dropSidebarRow } from './sidebarDrop';
@@ -251,7 +251,7 @@ const emit = defineEmits<{ expand: [] }>();
 const route = useRoute();
 const router = useRouter();
 const sidebar = useSidebar();
-const { projects, refresh } = useWorkbench();
+const { projects } = useWorkbench();
 const { rows: botRows } = useBots();
 const onlyWaiting = ref(false);
 const waitingCount = computed(() => sidebar.tabs.value.filter((tab) => !tabSnoozed(tab) && tab.kind === 'agent' && Boolean(sidebar.familyAttention(tab.family))).length);
@@ -281,28 +281,7 @@ function openNewConversation(): void {
   }
   void router.push({ name: 'project', params: { projectId } });
 }
-function toggleTerminals(): void {
-  if (route.name === 'process') {
-    const projectId = typeof route.params.projectId === 'string' ? route.params.projectId : sidebar.projectId.value;
-    const processId = typeof route.params.processId === 'string' ? route.params.processId : undefined;
-    if (projectId) {
-      if (sidebar.allAgents.value && !sidebar.shownProjectIds.value.includes(projectId)) allAgents.active = false;
-      void router.push({ name: 'project', params: { projectId } }).then(() => openTerminalDrawer(processId));
-      return;
-    }
-  }
-  if (terminalDrawer.open) {
-    closeTerminalDrawer();
-    return;
-  }
-  if (sidebar.processes.value.length > 0 || !sidebar.projectId.value) {
-    openTerminalDrawer();
-    return;
-  }
-  void spawnDrawerShell(sidebar.projectId.value, refresh).catch((caught) => {
-    toast.error(caught instanceof Error ? caught.message : 'Could not open terminal');
-  });
-}
+const toggleTerminals = useSidebarTerminals();
 
 const expansion = useSidebarExpansion(() => sidebar.expansionScope.value);
 const tabs = computed(() => sidebar.tabs.value.filter((tab) => tab.kind === 'agent'

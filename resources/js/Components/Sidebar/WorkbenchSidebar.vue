@@ -27,38 +27,31 @@
       >
         <span class="h-full w-px bg-transparent transition-colors group-hover/resize:bg-white/15 group-focus-visible/resize:bg-primary/60" :class="drag && 'bg-white/25'" aria-hidden="true" />
       </div>
-      <SidebarList placement="docked" class="min-h-0 flex-1" />
+      <SidebarPanel placement="docked" class="min-h-0 flex-1" />
     </aside>
     </Transition>
 
     <SidebarDrawer :open="sidebarLayout.drawerOpen && railed" :dockable="!narrow" :offset="54" :width="sidebarLayout.width" @close="sidebarLayout.drawerOpen = false" @dock="dock">
-      <SidebarList placement="drawer" />
+      <SidebarPanel placement="drawer" />
     </SidebarDrawer>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { useWindowSize } from '@vueuse/core';
-import { touchScreen } from '../../lib/touch';
 import { provideAgentDigests } from '../../Composables/useAgentDigests';
 import { useSelectedHarnessLaunch } from '../../Composables/useHarnessLaunch';
 import SidebarDrawer from './SidebarDrawer.vue';
 import SidebarRail from './SidebarRail.vue';
 import { useSidebar } from './sidebarContext';
-import { clampSidebarWidth, SIDEBAR_WIDTH, sidebarLayout } from './sidebarLayout';
-import SidebarList from './SidebarList.vue';
+import { clampSidebarWidth, SIDEBAR_WIDTH, sidebarLayout, useSidebarFit } from './sidebarLayout';
+import SidebarPanel from './SidebarPanel.vue';
 
 const sidebar = useSidebar();
 const selectedLaunch = useSelectedHarnessLaunch();
 // Read once for every list's agent cards.
 provideAgentDigests();
-const { width } = useWindowSize();
-// The sidebar narrows to keep 720 px of workspace, then rails once even its
-// minimum width doesn't fit. A tablet keeps its list beside a narrower
-// workspace instead.
-const fitWidth = computed(() => width.value - (touchScreen() ? 480 : 720));
-const narrow = computed(() => fitWidth.value < SIDEBAR_WIDTH.min);
+const { fitWidth, narrow } = useSidebarFit();
 // The stored width is the preference; the window may show less of it.
 const shownWidth = computed(() => Math.min(sidebarLayout.width, Math.max(SIDEBAR_WIDTH.min, fitWidth.value)));
 

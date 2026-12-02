@@ -4,8 +4,8 @@
        Their helpers list in their projects like any agent; one waiting on
        you shows here too. The global
        assistant leads them while it is on. -->
-  <div v-if="shownRows.length" class="mb-2 border-b border-white/[0.06] pb-2">
-    <div v-if="!compact" class="flex h-7 items-center gap-2 pl-2 pr-0.5 text-[12.5px] font-medium text-muted-foreground">
+  <div v-if="shownRows.length" :class="panel ? 'space-y-0.5' : 'mb-2 border-b border-white/[0.06] pb-2'">
+    <div v-if="!compact && !panel" class="flex h-7 items-center gap-2 pl-2 pr-0.5 text-[12.5px] font-medium text-muted-foreground">
       <span class="flex-1">Bots</span>
     </div>
     <div v-for="row in shownRows" :key="row.bot.id" class="group/bot relative">
@@ -66,7 +66,8 @@ import { Button } from './ui/button';
 // projectId: the project whose bots list, which they open beside. Without
 // one, as on the projects page, only global bots list. all: every bot, as in
 // All agents mode. compact: quiet single-line rows for the desktop sidebar.
-const props = defineProps<{ phone?: boolean; compact?: boolean; projectId?: string | null; all?: boolean }>();
+// panel: the whole of the sidebar's Bots list, without a heading or rule.
+const props = defineProps<{ phone?: boolean; compact?: boolean; projectId?: string | null; all?: boolean; panel?: boolean }>();
 const route = useRoute();
 const router = useRouter();
 const { rows } = useBots();

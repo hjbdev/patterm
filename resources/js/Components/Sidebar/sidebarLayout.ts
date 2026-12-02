@@ -1,4 +1,6 @@
-import { reactive, watch } from 'vue';
+import { computed, reactive, watch, type ComputedRef } from 'vue';
+import { useWindowSize } from '@vueuse/core';
+import { touchScreen } from '../../lib/touch';
 
 // How the sidebar sits on this device: collapsed to the rail or not, its
 // width, and the overlays it opens on narrow windows and phones.
@@ -26,3 +28,18 @@ export const sidebarLayout = reactive({
 
 watch(() => sidebarLayout.collapsed, (collapsed) => localStorage.setItem(COLLAPSED_KEY, collapsed ? '1' : '0'));
 watch(() => sidebarLayout.width, (width) => localStorage.setItem(WIDTH_KEY, String(width)));
+
+// Whether the window is too narrow to dock the sidebar: it narrows to keep
+// 720 px of workspace, then shows over the workspace once even its minimum
+// width doesn't fit. A tablet keeps its list beside a narrower workspace.
+export function useSidebarFit(): { fitWidth: ComputedRef<number>; narrow: ComputedRef<boolean> } {
+  const { width } = useWindowSize();
+  const fitWidth = computed(() => width.value - (touchScreen() ? 480 : 720));
+  return { fitWidth, narrow: computed(() => fitWidth.value < SIDEBAR_WIDTH.min) };
+}
+
+// Shows the sidebar: docked again, or over the workspace when it can't dock.
+export function showSidebar(narrow: boolean): void {
+  if (narrow) sidebarLayout.drawerOpen = true;
+  else sidebarLayout.collapsed = false;
+}

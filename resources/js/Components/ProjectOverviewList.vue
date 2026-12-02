@@ -2,9 +2,8 @@
   <section aria-label="Projects">
     <div v-if="overviews.length" class="flex h-7 items-center px-2.5 text-[12.5px] font-medium text-muted-foreground">Projects</div>
     <div class="space-y-0.5">
+      <ProjectContextMenu v-for="overview in overviews" :key="overview.project.id" :project="overview.project" :live-agents="overview.agents.length" @new-conversation="openNewConversation">
       <div
-        v-for="overview in overviews"
-        :key="overview.project.id"
         class="group relative flex items-center rounded-xl transition-colors hover:bg-white/[0.05]"
         :class="projectSnoozed(overview.project) && 'opacity-70'"
       >
@@ -55,12 +54,11 @@
           >
             <Plus class="h-4 w-4" />
           </Button>
-          <ProjectMenu :project="overview.project" :live-agents="overview.agents.length" @change-logo="logoProjectId = overview.project.id" />
+          <ProjectMenu :project="overview.project" :live-agents="overview.agents.length" />
         </div>
       </div>
+      </ProjectContextMenu>
     </div>
-
-    <ProjectLogoDialog v-if="logoProject" v-model:open="logoOpen" :project="logoProject" />
     <div v-if="loaded && !overviews.length" class="flex flex-col items-center gap-3 px-6 py-16 text-center">
       <FolderPlus class="h-8 w-8 text-muted-foreground" aria-hidden="true" />
       <div>
@@ -72,11 +70,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ChevronRight, FolderPlus, Plus } from 'lucide-vue-next';
 import HostBadge from './HostBadge.vue';
-import ProjectLogoDialog from './ProjectLogoDialog.vue';
+import ProjectContextMenu from './ProjectContextMenu.vue';
 import ProjectMenu from './ProjectMenu.vue';
 import ProjectStatusLogo from './ProjectStatusLogo.vue';
 import SnoozeIcon from './SnoozeIcon.vue';
@@ -87,7 +84,6 @@ import { allAgents } from '../lib/allAgents';
 import { relativeTime } from '../lib/format';
 import { displayPath, type ProjectOverview } from '../lib/projectOverview';
 import { projectSnoozed } from '../lib/projectSnooze';
-import type { ProjectSummary } from '../types';
 
 const props = defineProps<{ overviews: ProjectOverview[]; now: number; loaded: boolean; mobile?: boolean }>();
 
@@ -101,11 +97,4 @@ function openNewConversation(projectId: string): void {
   void router.push({ name: props.mobile ? 'newConversation' : 'project', params: { projectId } });
 }
 
-// The dialog reads the live project so it reflects a logo change made elsewhere.
-const logoProjectId = ref<string | null>(null);
-const logoProject = computed<ProjectSummary | null>(() => props.overviews.find((overview) => overview.project.id === logoProjectId.value)?.project ?? null);
-const logoOpen = computed({
-  get: () => logoProject.value !== null,
-  set: (open) => { if (!open) logoProjectId.value = null; }
-});
 </script>

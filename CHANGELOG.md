@@ -10,8 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Sidebar view options now include **Hide working**, hiding actively working agent families from the sidebar and rail until they finish or need your attention.
+- Right-clicking a project, in the sidebar, the project switcher or the Projects page, opens a menu to start a conversation, show or hide it in Threads, rename it, change its logo, snooze or wake it, copy its path, or remove it.
 
 ### Changed
+
+- On desktop, the far-left project dock is now a rail of three modes that the sidebar follows. **Threads** lists every shown project's agents (formerly All agents) and badges how many need you. **Bots** lists the bots with their latest line. **Projects** shows the project you're in: its name opens a searchable project switcher, then its pages (Worktrees, History, Todos, Scratchpads, Media) and its threads. Projects without logos are now named in the switcher rather than shown as bare letter icons. The chosen mode is remembered on each device.
 
 - Background processes (such as dev servers) no longer mark an idle agent or process as working in the sidebar, status icons, or project overview.
 
