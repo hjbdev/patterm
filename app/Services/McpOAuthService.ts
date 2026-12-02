@@ -3,6 +3,11 @@ import { randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import {
   auth,
+  extractWWWAuthenticateParams,
+  isHttpsUrl,
+  LATEST_PROTOCOL_VERSION,
+  RegistrationRejectedError,
+  validateClientMetadataUrl,
   type FetchLike,
   type OAuthClientMetadata,
   type OAuthClientProvider,
@@ -15,13 +20,18 @@ import type { McpHttpServer, McpServerRegistry } from './McpServerRegistry';
 
 // Patterm is the OAuth client for remote MCP servers, so each server is signed
 // in to once and every harness reuses the token. The SDK's auth() does
-// discovery, registration, PKCE, resource indicators, and refresh; this service
-// stores the results and owns the redirect.
+// discovery, CIMD/registration, PKCE, resource indicators, and refresh; this
+// service stores the results and owns the redirect.
 
 const SIGN_IN_TTL_MS = 10 * 60_000;
 // Refresh a little early so a token does not expire mid-request.
 const EXPIRY_MARGIN_MS = 60_000;
+const CHALLENGE_PROBE_TIMEOUT_MS = 5_000;
 export const MCP_OAUTH_CALLBACK_PATH = '/oauth/mcp/callback';
+// Public HTTPS URL hosting Patterm's static Client ID Metadata Document
+// (SEP-991). No auth traffic or tokens pass through this URL; authorization
+// servers fetch it to verify Patterm's name and loopback redirect URIs.
+export const DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL = 'https://patterm.com/oauth/client-metadata.json';
 
 export class McpSignInRequiredError extends Error {
   constructor(serverName: string) {
@@ -44,6 +54,7 @@ interface PendingSignIn {
   redirectUri: string;
   verifier: string;
   authorizationUrl: URL | null;
+  discoveryState: OAuthDiscoveryState | null;
   expiresAt: number;
   listener: http.Server | null;
 }
@@ -67,6 +78,9 @@ export interface McpSignInStart {
 export interface McpOAuthOptions {
   // Browser-server origin. Its callback route receives redirects directly.
   publicOrigin?: string | null;
+  // Public HTTPS URL hosting Patterm's OAuth Client ID Metadata Document.
+  // Defaults to DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL; pass null to disable.
+  clientMetadataUrl?: string | null;
   fetchFn?: FetchLike;
   now?: () => number;
   onChanged?: () => void;
@@ -77,6 +91,7 @@ export class McpOAuthService {
   private readonly pending = new Map<string, PendingSignIn>();
   private readonly refreshing = new Map<string, Promise<void>>();
   private readonly now: () => number;
+  private readonly clientMetadataUrl: string | null;
 
   constructor(
     private readonly database: DatabaseService,
@@ -84,6 +99,11 @@ export class McpOAuthService {
     private readonly options: McpOAuthOptions = {}
   ) {
     this.now = options.now ?? Date.now;
+    const configured = options.clientMetadataUrl === undefined
+      ? DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL
+      : (options.clientMetadataUrl?.trim() || null);
+    if (configured) validateClientMetadataUrl(configured);
+    this.clientMetadataUrl = configured;
   }
 
   status(serverId: string): McpSignInStatus {
@@ -107,6 +127,7 @@ export class McpOAuthService {
       redirectUri: useOrigin ? new URL(MCP_OAUTH_CALLBACK_PATH, this.options.publicOrigin!).href : '',
       verifier: '',
       authorizationUrl: null,
+      discoveryState: null,
       expiresAt: this.now() + SIGN_IN_TTL_MS,
       listener: null
     };
@@ -116,13 +137,44 @@ export class McpOAuthService {
       flow.redirectUri = listener.redirectUri;
     }
     this.pending.set(flow.state, flow);
+    const runAuth = (challenge: { resourceMetadataUrl?: URL; scope?: string } | null) => {
+      const scope = server.oauth_scopes ?? challenge?.scope;
+      return auth(
+        this.provider(server, flow.redirectUri, flow, { freshDiscovery: true }),
+        {
+          serverUrl: server.url,
+          forceReauthorization: true,
+          ...(challenge?.resourceMetadataUrl ? { resourceMetadataUrl: challenge.resourceMetadataUrl } : {}),
+          ...(scope ? { scope } : {}),
+          ...(this.options.fetchFn ? { fetchFn: this.options.fetchFn } : {})
+        }
+      );
+    };
     try {
-      const result = await auth(this.provider(server, flow.redirectUri, flow), {
-        serverUrl: server.url,
-        forceReauthorization: true,
-        ...(server.oauth_scopes ? { scope: server.oauth_scopes } : {}),
-        ...(this.options.fetchFn ? { fetchFn: this.options.fetchFn } : {})
-      });
+      const challenge = await this.probeWwwAuthenticate(server);
+      let result: 'AUTHORIZED' | 'REDIRECT';
+      try {
+        result = await runAuth(challenge);
+      } catch (error) {
+        if (
+          useOrigin
+          && !server.oauth_client_id
+          && !supportsCimdRedirect(flow.redirectUri)
+          && this.clientMetadataUrl
+          && isRegistrationUnsupportedOrRejected(error)
+          && flow.discoveryState?.authorizationServerMetadata?.client_id_metadata_document_supported === true
+        ) {
+          const listener = await this.listenLoopback(serverId);
+          flow.listener = listener.server;
+          flow.redirectUri = listener.redirectUri;
+          flow.authorizationUrl = null;
+          flow.verifier = '';
+          this.options.log?.('signin.cimd_loopback_fallback', { server_id: serverId });
+          result = await runAuth(challenge);
+        } else {
+          throw error;
+        }
+      }
       if (result === 'AUTHORIZED') {
         this.finish(flow);
         this.options.onChanged?.();
@@ -133,7 +185,7 @@ export class McpOAuthService {
       return { server_id: serverId, authorization_url: flow.authorizationUrl.href, redirect_uri: flow.redirectUri, loopback: isLoopback(flow.redirectUri), signed_in: false };
     } catch (error) {
       this.finish(flow);
-      throw error;
+      throw formatSignInError(server, error);
     }
   }
 
@@ -245,10 +297,19 @@ export class McpOAuthService {
     return server;
   }
 
-  private provider(server: McpHttpServer, redirectUri: string, flow: PendingSignIn | null): OAuthClientProvider {
+  private provider(
+    server: McpHttpServer,
+    redirectUri: string,
+    flow: PendingSignIn | null,
+    options: { freshDiscovery?: boolean } = {}
+  ): OAuthClientProvider {
     const store = this;
+    const clientMetadataUrl = this.clientMetadataUrl && supportsCimdRedirect(redirectUri)
+      ? this.clientMetadataUrl
+      : undefined;
     return {
       get redirectUrl() { return redirectUri; },
+      ...(clientMetadataUrl ? { clientMetadataUrl } : {}),
       get clientMetadata(): OAuthClientMetadata {
         return {
           client_name: 'Patterm',
@@ -272,7 +333,11 @@ export class McpOAuthService {
         // A registration is only valid for the redirect it was made with.
         const row = store.credentials(server.id);
         if (!row?.client_information || row.redirect_uri !== redirectUri) return undefined;
-        return JSON.parse(row.client_information) as StoredOAuthClientInformation;
+        const parsed = JSON.parse(row.client_information) as StoredOAuthClientInformation;
+        if (options.freshDiscovery && isHttpsUrl(parsed.client_id) && parsed.client_id !== clientMetadataUrl) {
+          return undefined;
+        }
+        return parsed;
       },
       saveClientInformation: (information: StoredOAuthClientInformation) => {
         store.writeCredentials(server.id, { client_information: JSON.stringify(information), redirect_uri: redirectUri });
@@ -297,16 +362,62 @@ export class McpOAuthService {
         if (scope === 'all') store.database.connection.prepare('delete from mcp_server_credentials where server_id = ?').run(server.id);
         else if (scope === 'client') store.writeCredentials(server.id, { client_information: null });
         else if (scope === 'tokens') store.writeCredentials(server.id, { tokens: null });
-        else if (scope === 'discovery') store.writeCredentials(server.id, { discovery_state: null });
+        else if (scope === 'discovery') {
+          if (flow) flow.discoveryState = null;
+          store.writeCredentials(server.id, { discovery_state: null });
+        }
       },
       saveDiscoveryState: (state: OAuthDiscoveryState) => {
+        if (flow) flow.discoveryState = state;
         store.writeCredentials(server.id, { discovery_state: JSON.stringify(state) });
       },
       discoveryState: () => {
+        if (options.freshDiscovery) return flow?.discoveryState ?? undefined;
+        if (flow?.discoveryState) return flow.discoveryState;
         const value = store.credentials(server.id)?.discovery_state;
         return value ? JSON.parse(value) as OAuthDiscoveryState : undefined;
       }
     };
+  }
+
+  private async probeWwwAuthenticate(server: McpHttpServer): Promise<{ resourceMetadataUrl?: URL; scope?: string } | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CHALLENGE_PROBE_TIMEOUT_MS);
+    timer.unref();
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+      for (const [key, value] of Object.entries(server.headers)) {
+        if (key.toLowerCase() !== 'authorization') headers[key] = value;
+      }
+      const response = await (this.options.fetchFn ?? fetch)(server.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: LATEST_PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: { name: 'Patterm', version: '0.1.0' }
+          }
+        }),
+        redirect: 'error',
+        signal: controller.signal
+      });
+      await response.body?.cancel().catch(() => undefined);
+      if (response.status !== 401) return null;
+      const params = extractWWWAuthenticateParams(response);
+      if (!params.resourceMetadataUrl && !params.scope) return null;
+      return {
+        ...(params.resourceMetadataUrl ? { resourceMetadataUrl: params.resourceMetadataUrl } : {}),
+        ...(params.scope ? { scope: params.scope } : {})
+      };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private readTokens(serverId: string): StoredTokens | undefined {
@@ -383,9 +494,51 @@ function listen(server: http.Server, port: number): Promise<number> {
   });
 }
 
+export function resolveClientMetadataUrlFromEnv(
+  env: NodeJS.ProcessEnv,
+  onInvalid?: (value: string, message: string) => void
+): string | null | undefined {
+  const raw = env.PATTERM_MCP_OAUTH_CLIENT_METADATA_URL?.trim();
+  if (!raw) return undefined;
+  if (raw.toLowerCase() === 'none' || raw.toLowerCase() === 'off') return null;
+  try {
+    validateClientMetadataUrl(raw);
+    return raw;
+  } catch (error) {
+    onInvalid?.(raw, error instanceof Error ? error.message : String(error));
+    return undefined;
+  }
+}
+
 export function isLoopback(value: string): boolean {
   const url = safeUrl(value);
   return Boolean(url && url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname));
+}
+
+// Redirect URIs declared in Patterm's static Client ID Metadata Document
+// (RFC 8252 §7.3 allows any port on loopback).
+function supportsCimdRedirect(value: string): boolean {
+  const url = safeUrl(value);
+  if (!url || url.protocol !== 'http:') return false;
+  if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost') return false;
+  return url.pathname === '/callback' || url.pathname === MCP_OAUTH_CALLBACK_PATH;
+}
+
+function isNoDynamicRegistrationError(error: unknown): boolean {
+  return error instanceof Error && /does not support dynamic client registration/i.test(error.message);
+}
+
+function isRegistrationUnsupportedOrRejected(error: unknown): boolean {
+  return error instanceof RegistrationRejectedError || isNoDynamicRegistrationError(error);
+}
+
+function formatSignInError(server: McpHttpServer, error: unknown): unknown {
+  if (isNoDynamicRegistrationError(error)) {
+    return new Error(
+      `${server.name} does not allow automatic sign-in registration. Edit the server and enter a Client ID under Advanced, or set Authentication to None and pass an Authorization header.`
+    );
+  }
+  return error;
 }
 
 function sameEndpoint(url: URL, redirectUri: string): boolean {
