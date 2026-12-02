@@ -98,7 +98,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, type Component } from 'vue';
+import { computed, watch, type Component } from 'vue';
+import { useRoute } from 'vue-router';
 import { AlertTriangle, Bot, CalendarClock, Folders, Gauge, ListChecks, MessagesSquare, Search, Settings } from 'lucide-vue-next';
 import { useBots } from '../../Composables/useBots';
 import { unreadUrgency } from '../../Composables/useNotifications';
@@ -181,6 +182,14 @@ function choose(mode: SidebarMode): void {
   setSidebarMode(mode);
   showSidebar(narrow.value);
 }
+
+// History lists one project's conversations, so going there from anywhere,
+// such as the command palette or a search result, opens it in Projects.
+// Choosing Threads while there still shows the threads.
+const route = useRoute();
+watch(() => route.name, (name) => {
+  if (name === 'history' && sidebarMode.mode === 'threads') setSidebarMode('projects');
+}, { immediate: true });
 
 const updates = useUpdates();
 const updateAvailable = computed(() => updates.value?.status === 'available');
