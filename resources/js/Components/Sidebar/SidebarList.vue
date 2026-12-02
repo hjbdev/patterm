@@ -393,13 +393,16 @@ function dayEntry(day: ActivityDay, first: boolean, open: boolean): Entry {
     projects: sameDay.flatMap((group) => group.project ? [group.project] : [])
   };
 }
+// The newest day holding agents, which starts open; an empty folder's day
+// doesn't count.
+const newestDay = computed(() => groups.value.find((group) => group.day && group.items.some((item) => itemTabs(item).length > 0))?.day?.id ?? null);
 const entries = computed<Entry[]>(() => groups.value.flatMap((group, groupIndex): Entry[] => {
   const previous = groups.value[groupIndex - 1];
   // A day's projects follow on evenly under one heading; each row carries
   // its project's logo instead of a heading of its own.
   if (group.day) {
     const starts = group.day.id !== previous?.day?.id;
-    const open = dayOpen(group.day.id, groups.value[0]?.day?.id === group.day.id);
+    const open = dayOpen(group.day.id, newestDay.value === group.day.id);
     return [
       ...(starts ? [dayEntry(group.day, groupIndex === 0, open)] : []),
       ...(open ? groupItems(group, starts ? false : 'mt-0.5') : [])
@@ -431,6 +434,13 @@ const rowProject = (tab: StripTab) => sidebar.allAgents.value ? sidebar.projectO
 const parentHost = computed(() => sidebar.allAgents.value ? undefined : sidebar.projectHost.value);
 
 const list = ref<HTMLElement | null>(null);
+// Folded days read the highlighted agent, and the slide watch below reads
+// the list as soon as it is set up, so the highlight comes first.
+const mention = useSidebarMention(
+  () => sidebar.tabs.value,
+  () => list.value,
+  ({ sessionId }) => list.value?.querySelector<HTMLElement>(`[data-family="${CSS.escape(sessionId)}"], [data-row-key="${CSS.escape(`session:${sessionId}`)}"]`)
+);
 watch(() => `${sorted.value}|${entries.value.flatMap((entry) => {
   if (entry.kind !== 'tab' && entry.kind !== 'folder') return [];
   return [`${entry.key}:${entry.group}`];
@@ -462,11 +472,6 @@ provide(sidebarNodesKey, {
   dimmed: (id: string) => Boolean(thread.value && !thread.value.has(id))
 });
 
-const mention = useSidebarMention(
-  () => sidebar.tabs.value,
-  () => list.value,
-  ({ sessionId }) => list.value?.querySelector<HTMLElement>(`[data-family="${CSS.escape(sessionId)}"], [data-row-key="${CSS.escape(`session:${sessionId}`)}"]`)
-);
 function revealed(sessionId: string): boolean {
   return Boolean(mention.value?.ancestors.has(sessionId));
 }
