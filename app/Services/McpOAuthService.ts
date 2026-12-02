@@ -5,6 +5,7 @@ import {
   auth,
   extractWWWAuthenticateParams,
   isHttpsUrl,
+  LATEST_PROTOCOL_VERSION,
   RegistrationRejectedError,
   validateClientMetadataUrl,
   type FetchLike,
@@ -391,7 +392,17 @@ export class McpOAuthService {
       const response = await (this.options.fetchFn ?? fetch)(server.url, {
         method: 'POST',
         headers,
-        body: '{}',
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: LATEST_PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: { name: 'Patterm', version: '0.1.0' }
+          }
+        }),
+        redirect: 'error',
         signal: controller.signal
       });
       await response.body?.cancel().catch(() => undefined);

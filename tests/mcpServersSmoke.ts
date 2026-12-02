@@ -39,8 +39,10 @@ async function startFakeService(options: {
   customPrmPath?: string;
   challengeScope?: string;
   expectedClientId?: string;
+  validateJsonRpcBeforeAuth?: boolean;
+  redirectMcpTo?: string;
 } = {}) {
-  const { cimd = false, dcr = true, rejectDcr = false, customPrmPath, challengeScope, expectedClientId } = options;
+  const { cimd = false, dcr = true, rejectDcr = false, customPrmPath, challengeScope, expectedClientId, validateJsonRpcBeforeAuth = false, redirectMcpTo } = options;
   const state = { registrations: 0, refreshes: 0, access: 'at-1', refresh: 'rt-1', challenges: new Map<string, string>(), redirects: [] as string[], tokenGate: null as Promise<void> | null, authorizeClientIds: [] as string[], tokenClientIds: [] as string[], scopes: [] as string[] };
   let base = '';
   const server = http.createServer(async (request, response) => {
@@ -111,6 +113,18 @@ async function startFakeService(options: {
       return json(400, { error: 'unsupported_grant_type' });
     }
     if (url.pathname === '/mcp') {
+      if (redirectMcpTo) {
+        response.writeHead(307, { Location: redirectMcpTo });
+        response.end();
+        return;
+      }
+      if (validateJsonRpcBeforeAuth) {
+        let parsed: { jsonrpc?: unknown; method?: unknown } | null = null;
+        try { parsed = JSON.parse(body) as { jsonrpc?: unknown; method?: unknown }; } catch { parsed = null; }
+        if (parsed?.jsonrpc !== '2.0' || typeof parsed.method !== 'string') {
+          return json(400, { jsonrpc: '2.0', error: { code: -32600, message: 'Invalid Request' }, id: null });
+        }
+      }
       if (request.headers.authorization !== `Bearer ${state.access}`) {
         const prmUrl = `${base}${customPrmPath ?? '/.well-known/oauth-protected-resource/mcp'}`;
         const scopeParam = challengeScope ? `, scope="${challengeScope}"` : '';
@@ -389,14 +403,32 @@ async function main(): Promise<void> {
     assert.equal(new URL(rejectedFallback.authorization_url!).searchParams.get('client_id'), DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL);
     originOAuth.cancelSignIn(rejectedDcrServer.id);
 
-    // Non-standard protected resource metadata advertised only via 401 WWW-Authenticate.
-    const challengeService = await startFakeService({ cimd: true, dcr: false, customPrmPath: '/custom/prm', challengeScope: 'mcp:read', expectedClientId: DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL });
+    // Non-standard protected resource metadata advertised only via 401 WWW-Authenticate,
+    // even when ingress validates the JSON-RPC initialize request before checking auth.
+    const challengeService = await startFakeService({ cimd: true, dcr: false, customPrmPath: '/custom/prm', challengeScope: 'mcp:read', expectedClientId: DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL, validateJsonRpcBeforeAuth: true });
     cleanups.push(() => challengeService.close());
     const challengeServer = registry.save({ name: 'challenge-cimd', transport: 'http', url: `${challengeService.base}/mcp` });
     const challengeStart = await originOAuth.startSignIn(challengeServer.id);
     assert.equal(challengeStart.loopback, true);
     assert.equal(new URL(challengeStart.authorization_url!).searchParams.get('scope'), 'mcp:read');
     await originOAuth.completeSignIn(await authorize(challengeStart.authorization_url!));
+
+    // The challenge probe refuses redirects so configured headers cannot leak cross-origin.
+    let leakedHeaders: http.IncomingHttpHeaders | null = null;
+    const sinkServer = http.createServer((request, response) => {
+      leakedHeaders = request.headers;
+      response.writeHead(200).end();
+    });
+    await new Promise<void>((resolve) => sinkServer.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve) => sinkServer.close(() => resolve())));
+    const sinkUrl = `http://127.0.0.1:${(sinkServer.address() as AddressInfo).port}/leak`;
+    const redirectingService = await startFakeService({ cimd: true, dcr: false, redirectMcpTo: sinkUrl, expectedClientId: DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL });
+    cleanups.push(() => redirectingService.close());
+    const redirectingServer = registry.save({ name: 'redirect-probe', transport: 'http', url: `${redirectingService.base}/mcp`, headers: { 'X-API-Key': 'super-secret' } });
+    const redirectedStart = await oauth.startSignIn(redirectingServer.id);
+    assert.equal(leakedHeaders, null, 'challenge probe never follows redirects or forwards secret headers');
+    assert.equal(new URL(redirectedStart.authorization_url!).searchParams.get('client_id'), DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL);
+    oauth.cancelSignIn(redirectingServer.id);
 
     // A server supporting neither CIMD nor DCR gives an actionable Advanced Client ID message.
     const manualOnlyService = await startFakeService({ cimd: false, dcr: false });
@@ -415,6 +447,7 @@ async function main(): Promise<void> {
     registry.delete(cimdServer.id);
     registry.delete(rejectedDcrServer.id);
     registry.delete(challengeServer.id);
+    registry.delete(redirectingServer.id);
     registry.delete(manualOnlyServer.id);
 
     // Import from each harness's own configuration.
