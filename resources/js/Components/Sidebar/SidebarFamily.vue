@@ -21,13 +21,18 @@
           @click="select"
         >
           <TabWash :activity="activity" />
-          <!-- One icon column: the harness icon, or the status while it matters. -->
+          <!-- One icon column: the status ring, or in All agents the project's
+               logo, which the working comet circles. `?`, `✕` and `✓` take its place. -->
           <span class="flex h-5 w-4 shrink-0 items-center justify-center">
-            <RowStatus :activity="activity" :count="memberCount" :count-label="memberLabel" />
+            <span v-if="project && logoSlot" class="relative inline-flex h-3.5 w-3.5 shrink-0" :title="`${project.name}: ${describeActivity(activity)}`">
+              <ProjectLogo :project="project" :size="14" />
+              <span v-if="working" class="project-comet" aria-hidden="true"><StatusRing moving /></span>
+              <span class="sr-only">{{ project.name }}, {{ describeActivity(activity) }}</span>
+            </span>
+            <RowStatus v-else :activity="activity" :count="memberCount" :count-label="memberLabel" />
           </span>
           <span class="min-w-0 flex-1">
             <span class="flex min-w-0 items-center gap-1.5 leading-5" :style="{ paddingRight: `${reserve}px` }">
-              <ProjectLogo v-if="project" :project="project" :size="15" :title="project.name" />
               <span class="truncate" :class="sidebar.familyActive(tab.family) && 'font-medium'">{{ label }}</span>
               <BotOwnerPill v-if="ownerBot" :bot="ownerBot" />
               <StatusLabelPill v-if="root.statusLabel" :label="root.statusLabel" dot />
@@ -70,7 +75,7 @@
           @pointerdown.stop
           @click.stop="emit('toggle')"
         >
-          <MemberCount :count="memberCount" :open="expanded" :bare="countInRing(activity)" />
+          <MemberCount :count="memberCount" :open="expanded" :bare="!logoSlot && countInRing(activity)" />
         </button>
         <span class="relative flex h-5 w-5 items-center justify-center">
           <UnreadDot class="transition-opacity group-hover/row:opacity-0" :urgency="familyUrgency(sidebar, tab.family, expanded)" />
@@ -102,7 +107,8 @@ import { TerminalSquare, Timer as TimerIcon } from 'lucide-vue-next';
 import MemberCount from '../MemberCount.vue';
 import { cn } from '@/lib/utils';
 import { agentLabel, familyOwnerLabel } from '../../lib/agentTabs';
-import { countInRing, subagentCountClass } from '../../lib/rowActivity';
+import { countInRing, describeActivity, isWorking, subagentCountClass } from '../../lib/rowActivity';
+import StatusRing from '../StatusRing.vue';
 import { processPort } from '../../lib/servers';
 import RowStatus from '../RowStatus.vue';
 import TabWash from '../TabWash.vue';
@@ -138,6 +144,10 @@ const emit = defineEmits<{ toggle: []; expand: [open: boolean] }>();
 const sidebar = useSidebar();
 const root = computed(() => props.tab.family.root.session);
 const activity = computed(() => sidebar.activity(root.value));
+const working = computed(() => isWorking(activity.value));
+// In All agents the project's logo holds the status column, unless a mark
+// (`?`, `✕`, `✓`) needs it; the subagent count then moves beside the chevron.
+const logoSlot = computed(() => Boolean(props.project) && countInRing(activity.value));
 const label = computed(() => agentLabel(root.value));
 const ownerBot = computed(() => ownerBotOf(root.value));
 // A closed family holding the selection is highlighted, so you can see where you are.
@@ -190,3 +200,17 @@ function select(): void {
   else if (wasSelected) emit('expand', false);
 }
 </script>
+
+<style scoped>
+/* The comet circles the logo a little wider than the usual 16px ring, so it
+   clears the logo's corners. */
+.project-comet {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transform: scale(1.375);
+}
+</style>

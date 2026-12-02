@@ -4,6 +4,7 @@ import { effectScope, nextTick, ref } from 'vue';
 import { buildAgentTabFamilies, type AgentTabFamily } from '../resources/js/lib/agentTabs';
 import { ownedProcessesForSessions, type LiveProcessRecord } from '../resources/js/lib/processTabs';
 import {
+  activityDay,
   descendants,
   familyAttention,
   familyTimerSummary,
@@ -16,6 +17,7 @@ import {
   selectedThread,
   sessionAttention,
   sortByActivity,
+  startOfDay,
   type SidebarTreeView,
   type SidebarUrgency
 } from '../resources/js/lib/sidebarTree';
@@ -226,6 +228,26 @@ Object.defineProperty(globalThis, 'localStorage', {
     session('old-host')
   ]), []);
   assert.deepEqual(sortByActivity(sortTabs).map((tab) => tab.key), ['agent:busy', 'agent:fresh', 'agent:quiet', 'agent:old-host']);
+}
+
+{
+  // All agents' day groups count local calendar days, then name months.
+  const local = (...parts: [number, number, number, number?]) => new Date(parts[0], parts[1], parts[2], parts[3] ?? 12).toISOString();
+  const today = startOfDay(Date.parse(local(2026, 2, 31, 15)));
+  const day = (at: string) => activityDay(at, today);
+  assert.equal(day(local(2026, 2, 31, 0)).id, 'today', 'just after midnight is today');
+  assert.equal(day(local(2026, 3, 1)).id, 'today', 'a clock running ahead stays today');
+  assert.equal(day(local(2026, 2, 30, 23)).id, 'yesterday', 'just before midnight is yesterday');
+  assert.equal(day(local(2026, 2, 25)).id, 'week', 'six days back, across a daylight-saving change, is the previous week');
+  assert.equal(day(local(2026, 2, 24)).id, 'month', 'seven days back is the previous 30 days');
+  assert.equal(day(local(2026, 2, 2)).id, 'month');
+  const february = day(local(2026, 1, 20));
+  assert.equal(february.id, '2026-2', 'a month further back is named');
+  assert.ok(!february.label.includes('2026'), 'this year needs no year');
+  const lastDecember = day(local(2025, 11, 20));
+  assert.ok(lastDecember.label.includes('2025'), 'another year is named');
+  assert.ok(day(local(2026, 2, 30)).rank < day(local(2026, 2, 25)).rank && february.rank < lastDecember.rank, 'newer groups rank first');
+  assert.equal(day('').label, 'Older', 'no activity sorts last');
 }
 
 void (async () => {

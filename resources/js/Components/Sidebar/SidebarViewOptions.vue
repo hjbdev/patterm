@@ -19,7 +19,7 @@
       </DropdownMenuCheckboxItem>
       <!-- One grouping at a time; with neither, All agents keeps the order you give it. -->
       <DropdownMenuCheckboxItem v-if="sidebar.allAgents.value" :model-value="expansion.view.value.groupByProject" class="gap-2 text-[14px]" @update:model-value="setGrouping('project', Boolean($event))" @select.prevent>
-        <Folders class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Group by project
+        <CalendarDays class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Group by day and project
       </DropdownMenuCheckboxItem>
       <DropdownMenuCheckboxItem v-model="expansion.view.value.sortByActivity" class="gap-2 text-[14px]" @select.prevent>
         <ArrowDownWideNarrow class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Sort by recent activity
@@ -45,7 +45,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { ArrowDownWideNarrow, Bot, ChevronDown, CircleDot, EyeOff, Folders, ListTree, Moon, SlidersHorizontal } from 'lucide-vue-next';
+import { ArrowDownWideNarrow, Bot, CalendarDays, ChevronDown, CircleDot, EyeOff, ListTree, Moon, SlidersHorizontal } from 'lucide-vue-next';
 import { setShowBotAgents, showBotAgents } from '../../Composables/useBots';
 import { useSidebarExpansion } from '../../Composables/useSidebarExpansion';
 import { setShowSnoozed, showSnoozed } from '../../Composables/useSnooze';

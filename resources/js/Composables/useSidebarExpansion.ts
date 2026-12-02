@@ -14,7 +14,8 @@ export interface SidebarView {
   groupByStatus: boolean;
   // Newest activity first within each group, instead of the order you give it.
   sortByActivity: boolean;
-  // Only while showing all agents. Off, the list keeps the order you give it.
+  // Only while showing all agents: the list groups by day of last activity,
+  // then project. Off, it keeps the order you give it.
   groupByProject: boolean;
   // Subagents and servers listed under their agent. Off, the list is flatter,
   // and each agent's header still lists them.

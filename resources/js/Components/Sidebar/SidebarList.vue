@@ -76,22 +76,26 @@
       <TransitionGroup tag="div" :css="false" @enter="expandIn" @leave="collapseOut">
         <template v-for="entry in entries" :key="entry.key">
           <div v-if="entry.kind === 'divider'" data-sidebar-slide class="mx-2 my-2 border-t border-white/[0.06]" />
-          <!-- Grouped by project, a calm heading names each project with its count and hover +. -->
-          <div v-else-if="entry.kind === 'rule'" data-sidebar-slide class="group/rule flex h-7 items-center gap-2 pl-2 pr-0.5 text-[12.5px] font-medium text-muted-foreground" :class="entry.first ? '' : 'mt-3'">
-            <span class="min-w-0 flex-1 truncate">{{ entry.label }}</span>
-            <HostBadge v-if="entry.project.host" :host="entry.project.host" />
-            <span class="text-[12px] tabular-nums opacity-60 group-hover/rule:hidden">{{ entry.count }}</span>
-            <Button
-              variant="ghost"
-              size="icon"
-              class="hidden h-6 w-6 rounded-tab text-muted-foreground group-hover/rule:inline-flex focus-visible:inline-flex [&_svg]:h-3.5 [&_svg]:w-3.5"
-              :title="`New conversation in ${entry.project.name}`"
-              :aria-label="`New conversation in ${entry.project.name}`"
-              @click="openNewConversation(entry.project.id, true)"
-            >
-              <Plus class="h-3.5 w-3.5" />
-            </Button>
-          </div>
+          <!-- Grouped by project, All agents first splits by day of last activity.
+               A day folds to its count, its projects' logos, and who needs you. -->
+          <button
+            v-else-if="entry.kind === 'day'"
+            type="button"
+            data-sidebar-slide
+            class="group/day flex h-8 w-full items-center gap-1.5 rounded-tab px-2 text-left text-[13.5px] font-semibold transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            :class="entry.first ? '' : 'mt-2'"
+            :aria-expanded="entry.open"
+            @click="setDayOpen(entry.day.id, !entry.open)"
+          >
+            <!-- A folded day steps back, all of it, until you point at it. -->
+            <ChevronRight class="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-[transform,opacity] duration-200" :class="[entry.open && 'rotate-90', !entry.open && FOLDED_DAY]" aria-hidden="true" />
+            <span class="flex-1 truncate text-foreground/90 transition-opacity" :class="!entry.open && FOLDED_DAY">{{ entry.day.label }}</span>
+            <span v-if="!entry.open && entry.waiting" class="text-[12px] font-normal tabular-nums text-amber-400 transition-opacity" :class="FOLDED_DAY">{{ entry.waiting }} need you</span>
+            <span v-if="!entry.open" class="flex items-center gap-0.5 transition-opacity" :class="FOLDED_DAY">
+              <ProjectLogo v-for="project in entry.projects.slice(0, 3)" :key="project.id" :project="project" :size="14" :title="project.name" />
+            </span>
+            <span class="text-[12px] font-normal tabular-nums text-muted-foreground transition-opacity" :class="!entry.open && FOLDED_DAY">{{ entry.count }}</span>
+          </button>
           <div v-else-if="entry.kind === 'heading'" data-sidebar-slide class="flex h-7 items-center gap-2 px-2 text-[12.5px] font-medium text-muted-foreground" :class="entry.first ? '' : 'mt-3'">
             <span class="flex-1">{{ entry.label }}</span>
             <span class="tabular-nums">{{ entry.count }}</span>
@@ -131,7 +135,7 @@
               :subtitle="subtitle(entry.tab)"
               :waiting="Boolean(familyWaitingOn(sidebar, entry.tab.family))"
               :project="rowProject(entry.tab)"
-              :parent-host="rowParentHost(entry.tab)"
+              :parent-host="parentHost"
               expand-on-select
               @toggle="setExpanded(entry.tab.family.rootId, !expanded(entry.tab))"
               @expand="(open) => setFamilyOpen(entry.tab, open)"
@@ -172,11 +176,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, provide, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { toast } from 'vue-sonner';
 import { useHarnessLaunchesFor } from '../../Composables/useHarnessLaunch';
-import { Plus, TerminalSquare } from 'lucide-vue-next';
+import { ChevronRight, Plus, TerminalSquare } from 'lucide-vue-next';
 import { isFolderKey, layoutEntries, type LayoutEntry, type StripTab, type TabFolder } from '../../lib/tabStrip';
 import { launchPointed } from '../../lib/launchPointer';
 import { focusArrivalInput } from '../../lib/arrivalFocus';
@@ -196,7 +200,8 @@ import SidebarViewOptions from './SidebarViewOptions.vue';
 import { useSidebar, type AgentTab } from './sidebarContext';
 import { closeTerminalDrawer, openTerminalDrawer, spawnDrawerShell, terminalDrawer } from '../../Composables/useTerminalDrawer';
 import { useWorkbench } from '../../Composables/useWorkbench';
-import { familyStatus, familyWaitingOn, selectedThread, sortByActivity, sortEntriesByActivity, SIDEBAR_STATUSES, type SidebarStatus } from '../../lib/sidebarTree';
+import { activityDay, entryActivityAt, familyStatus, familyWaitingOn, selectedThread, sortByActivity, sortEntriesByActivity, startOfDay, SIDEBAR_STATUSES, type ActivityDay, type SidebarStatus } from '../../lib/sidebarTree';
+import ProjectLogo from '../ProjectLogo.vue';
 import { collapseOut, expandIn, rowTops, slideFrom } from '../../lib/sidebarMotion';
 import { sidebarNodesKey } from './sidebarNodes';
 import { useSidebarMention } from './sidebarMention';
@@ -209,7 +214,6 @@ import { allAgents as allAgentsState, emptyFolderOwner, groupEntriesByProject, p
 import { tabSnoozed } from '../../lib/snooze';
 import { projectSnoozed } from '../../lib/projectSnooze';
 import SnoozedProjectHeader from '../SnoozedProjectHeader.vue';
-import HostBadge from '../HostBadge.vue';
 import HistorySidebarPanel from '../history/HistorySidebarPanel.vue';
 import type { ProjectSummary } from '../../types';
 
@@ -223,14 +227,13 @@ const { refresh } = useWorkbench();
 const newConversationTitle = window.patterm.runtime !== 'browser' || Boolean(window.matchMedia?.('(display-mode: standalone)').matches)
   ? 'New conversation (Ctrl+N)' : 'New conversation';
 
-function openNewConversation(projectId = sidebar.projectId.value, leaveAllAgents = false): void {
+function openNewConversation(projectId = sidebar.projectId.value): void {
   if (!projectId) return;
   sidebarLayout.drawerOpen = false;
   if (phoneLayout.value) {
     void router.push({ name: 'newConversation', params: { projectId } });
     return;
   }
-  if (leaveAllAgents) allAgentsState.active = false;
   if ((route.name === 'project' || route.name === 'newConversation') && route.params.projectId === projectId) {
     focusArrivalInput();
     return;
@@ -289,13 +292,27 @@ const snoozedProjects = computed(() => sidebar.allAgents.value
   ? sidebar.projects.value.filter((project) => projectSnoozed(project) && projectShown(allAgentsState, project.id))
   : []);
 
-// All agents groups by project unless you'd rather sort them yourself.
-const byProject = computed(() => sidebar.allAgents.value && expansion.view.value.groupByProject);
+// All agents groups by day of last activity, then project, unless you'd
+// rather sort them yourself.
+const byDay = computed(() => sidebar.allAgents.value && expansion.view.value.groupByProject);
 const sorted = computed(() => expansion.view.value.sortByActivity);
+// Checked each minute, so the days roll over at midnight and after sleep.
+const today = ref(startOfDay(Date.now()));
+const dayClock = setInterval(() => { today.value = startOfDay(Date.now()); }, 60_000);
+onBeforeUnmount(() => clearInterval(dayClock));
+// Days fold, remembered on this device. Today, yesterday, and the newest day
+// start open.
+function dayOpen(id: string, newest: boolean): boolean {
+  return expansion.state.value.overrides[`day:${id}`] ?? (newest || id === 'today' || id === 'yesterday');
+}
+const FOLDED_DAY = 'opacity-30 group-hover/day:opacity-80 group-focus-visible/day:opacity-80';
+function setDayOpen(id: string, open: boolean): void {
+  expansion.setOpen(`day:${id}`, open);
+}
 
 type FolderItem = Extract<LayoutEntry, { kind: 'folder' }>;
 type Item = StripTab | FolderItem;
-interface Group { id: string; label: string | null; items: Item[]; sortable: boolean; project?: ProjectSummary }
+interface Group { id: string; label: string | null; items: Item[]; sortable: boolean; project?: ProjectSummary; day?: ActivityDay }
 const STATUS_RANK: Record<SidebarStatus, number> = { attention: 2, working: 1, idle: 0 };
 function entryStatus(entry: LayoutEntry): SidebarStatus {
   const of = (tab: StripTab): SidebarStatus => {
@@ -315,19 +332,28 @@ const groups = computed<Group[]>(() => {
     .filter((entry) => entry.kind !== 'folder' || entry.tabs.length > 0 || !hiddenFolders.has(entry.folder.id));
   const open = sorted.value ? sortEntriesByActivity(placed) : placed;
   const item = (entry: LayoutEntry): Item => entry.kind === 'tab' ? entry.tab : entry;
-  const rest: Group[] = byProject.value
-    ? groupEntriesByProject(open, sidebar.projects.value, sidebar.projectOf, emptyFolderOwner(sidebar.layout.value, sidebar.tabs.value, sidebar.projects.value, sidebar.projectOf)).map(({ project, items }) => ({ id: `project:${project.id}`, label: project.name, project, items: items.map(item), sortable: !sorted.value }))
+  const rest: Group[] = byDay.value
+    ? groupsByDay(open).map(({ day, project, items }) => ({ id: `project:${project.id}@${day.id}`, label: null, project, day, items: items.map(item), sortable: !sorted.value }))
     : expansion.view.value.groupByStatus
     ? SIDEBAR_STATUSES.map(({ id, label }) => ({ id, label, items: open.filter((entry) => entryStatus(entry) === id).map(item), sortable: !sorted.value }))
     : [{ id: 'open', label: null, items: open.map(item), sortable: !sorted.value }];
   const snoozed = { id: 'snoozed', label: 'Snoozed', items: onlyWaiting.value ? [] : sidebar.tabs.value.filter((tab) => tab.kind === 'agent' && tabSnoozed(tab) && (!hideWorking || !isWorkingTab(tab))), sortable: false };
   return [...rest, snoozed].filter((group) => group.items.length);
 });
+// Newest day first; within each day, projects in their order, and each
+// project's rows in the order given.
+function groupsByDay(entries: LayoutEntry[]): Array<{ day: ActivityDay; project: ProjectSummary; items: LayoutEntry[] }> {
+  const owner = emptyFolderOwner(sidebar.layout.value, sidebar.tabs.value, sidebar.projects.value, sidebar.projectOf);
+  const dayOf = new Map(entries.map((entry) => [entry.key, activityDay(entryActivityAt(entry), today.value)]));
+  const days = [...new Map([...dayOf.values()].sort((a, b) => a.rank - b.rank).map((day) => [day.id, day])).values()];
+  return days.flatMap((day) => groupEntriesByProject(entries.filter((entry) => dayOf.get(entry.key)?.id === day.id), sidebar.projects.value, sidebar.projectOf, owner)
+    .map(({ project, items }) => ({ day, project, items })));
+}
 
 type Entry =
   | { kind: 'divider'; key: string }
+  | { kind: 'day'; key: string; day: ActivityDay; count: number; waiting: number; first: boolean; open: boolean; projects: ProjectSummary[] }
   | { kind: 'heading'; key: string; label: string; count: number; first: boolean }
-  | { kind: 'rule'; key: string; label: string; count: number; first: boolean; project: ProjectSummary }
   | { kind: 'folder'; key: string; folder: TabFolder; tabs: StripTab[]; open: boolean; group: string; gap: string | false }
   | { kind: 'tab'; key: string; tab: StripTab; group: string; gap: string | false; member: boolean; last: boolean };
 function folderMembers(item: FolderItem, open: boolean): StripTab[] {
@@ -335,12 +361,42 @@ function folderMembers(item: FolderItem, open: boolean): StripTab[] {
   return item.tabs.filter((tab) => tab.kind === 'agent'
     && (Boolean(sidebar.familyAttention(tab.family)) || sidebar.familyActive(tab.family)));
 }
-const entries = computed<Entry[]>(() => groups.value.flatMap((group, groupIndex): Entry[] => [
-  ...(group.project ? [{ kind: 'rule' as const, key: `heading:${group.id}`, label: group.project.name, count: group.items.length, first: groupIndex === 0, project: group.project }]
-    : group.label ? [{ kind: 'heading' as const, key: `heading:${group.id}`, label: group.label, count: group.items.length, first: groupIndex === 0 }]
+const itemTabs = (item: Item): StripTab[] => item.kind === 'folder' ? item.tabs : [item];
+function dayEntry(day: ActivityDay, first: boolean, open: boolean): Entry {
+  const sameDay = groups.value.filter((group) => group.day?.id === day.id);
+  const tabs = sameDay.flatMap((group) => group.items.flatMap(itemTabs));
+  return {
+    kind: 'day',
+    key: `day:${day.id}`,
+    day,
+    count: tabs.length,
+    waiting: tabs.filter((tab) => tab.kind === 'agent' && Boolean(sidebar.familyAttention(tab.family))).length,
+    first,
+    open,
+    projects: sameDay.flatMap((group) => group.project ? [group.project] : [])
+  };
+}
+const entries = computed<Entry[]>(() => groups.value.flatMap((group, groupIndex): Entry[] => {
+  const previous = groups.value[groupIndex - 1];
+  // A day's projects follow on evenly under one heading; each row carries
+  // its project's logo instead of a heading of its own.
+  if (group.day) {
+    const starts = group.day.id !== previous?.day?.id;
+    const open = dayOpen(group.day.id, groups.value[0]?.day?.id === group.day.id);
+    return [
+      ...(starts ? [dayEntry(group.day, groupIndex === 0, open)] : []),
+      ...(open ? groupItems(group, starts ? false : 'mt-0.5') : [])
+    ];
+  }
+  return [
+    ...(group.label ? [{ kind: 'heading' as const, key: `heading:${group.id}`, label: group.label, count: group.items.length, first: groupIndex === 0 }]
       : groupIndex > 0 ? [{ kind: 'divider' as const, key: `divider:${group.id}` }] : []),
-  ...group.items.flatMap((item, index): Entry[] => {
-    const gap = index > 0 && 'mt-0.5';
+    ...groupItems(group, false)
+  ];
+}));
+function groupItems(group: Group, firstGap: string | false): Entry[] {
+  return group.items.flatMap((item, index): Entry[] => {
+    const gap = index > 0 ? 'mt-0.5' : firstGap;
     if (item.kind === 'folder') {
       const open = expansion.isOpen(item.key);
       const members = folderMembers(item, open);
@@ -350,12 +406,12 @@ const entries = computed<Entry[]>(() => groups.value.flatMap((group, groupIndex)
       ];
     }
     return [{ kind: 'tab', key: item.key, tab: item, group: group.id, gap, member: false, last: false }];
-  })
-]));
-const rowProject = (tab: StripTab) => sidebar.allAgents.value && (!byProject.value || tab.folder) ? sidebar.projectOf(tab) : null;
-const rowParentHost = (tab: StripTab) => sidebar.allAgents.value
-  ? (byProject.value && !tab.folder ? sidebar.projectOf(tab)?.host : undefined)
-  : sidebar.projectHost.value;
+  });
+}
+// Rows from several projects mix in All agents, so each names its own.
+const rowProject = (tab: StripTab) => sidebar.allAgents.value ? sidebar.projectOf(tab) : null;
+// One project's host goes unsaid on its own rows; in All agents each row says it.
+const parentHost = computed(() => sidebar.allAgents.value ? undefined : sidebar.projectHost.value);
 
 const list = ref<HTMLElement | null>(null);
 watch(() => `${sorted.value}|${entries.value.flatMap((entry) => {

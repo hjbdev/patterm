@@ -175,11 +175,40 @@ export function familyActivityAt(node: AgentNode): string {
   }, node.session.activityAt ?? node.session.startedAt);
 }
 
+export function startOfDay(ms: number): number {
+  const day = new Date(ms);
+  day.setHours(0, 0, 0, 0);
+  return day.getTime();
+}
+
+// The group a last activity falls in, counted in local calendar days back
+// from `today` (its midnight); a month's name past 30 days. `rank` orders
+// them newest first. Rounding absorbs daylight-saving days.
+export interface ActivityDay { id: string; label: string; rank: number }
+export function activityDay(at: string, today: number): ActivityDay {
+  if (!at) return { id: 'unknown', label: 'Older', rank: Infinity };
+  const days = Math.round((today - startOfDay(Date.parse(at))) / 86_400_000);
+  if (days <= 0) return { id: 'today', label: 'Today', rank: 0 };
+  if (days === 1) return { id: 'yesterday', label: 'Yesterday', rank: 1 };
+  if (days < 7) return { id: 'week', label: 'Previous 7 days', rank: 2 };
+  if (days < 30) return { id: 'month', label: 'Previous 30 days', rank: 3 };
+  const when = new Date(at);
+  const now = new Date(today);
+  const monthsAgo = (now.getFullYear() - when.getFullYear()) * 12 + now.getMonth() - when.getMonth();
+  const label = when.toLocaleDateString(undefined, when.getFullYear() === now.getFullYear() ? { month: 'long' } : { month: 'long', year: 'numeric' });
+  return { id: `${when.getFullYear()}-${when.getMonth() + 1}`, label, rank: 4 + monthsAgo };
+}
+
+// When a row or folder last changed state, a folder by its newest tab.
+export function entryActivityAt(entry: LayoutEntry): string {
+  const of = (tab: StripTab) => tab.kind === 'agent' ? familyActivityAt(tab.family.root) : '';
+  return entry.kind === 'tab' ? of(entry.tab) : entry.tabs.map(of).reduce((a, b) => b > a ? b : a, '');
+}
+
 // Rows and folders with the most recent activity first, a folder by its
 // newest tab's; others keep their place after them, in the order given.
 export function sortEntriesByActivity<T extends LayoutEntry>(entries: readonly T[]): T[] {
-  const of = (tab: StripTab) => tab.kind === 'agent' ? familyActivityAt(tab.family.root) : '';
-  const at = new Map(entries.map((entry) => [entry.key, entry.kind === 'tab' ? of(entry.tab) : entry.tabs.map(of).reduce((a, b) => b > a ? b : a, '')]));
+  const at = new Map(entries.map((entry) => [entry.key, entryActivityAt(entry)]));
   return [...entries].sort((a, b) => (at.get(b.key) ?? '').localeCompare(at.get(a.key) ?? ''));
 }
 
