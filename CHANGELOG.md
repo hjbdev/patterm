@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Background processes (such as dev servers) no longer mark an idle agent or process as working in the sidebar, status icons, or project overview.
+- All agents now groups the sidebar by day of last activity (Today, Yesterday, Previous 7 days, Previous 30 days, then by month), with each day's agents kept together by project. Each row shows its project's logo in place of the status ring, circled by the working spinner while the agent works. Days fold, and a folded day shows its projects and how many agents need you. Today, Yesterday and the newest day start open. The view option is now **Group by day and project**, and replaces the per-project headings and their hover **+**.
 
 ### Fixed
 

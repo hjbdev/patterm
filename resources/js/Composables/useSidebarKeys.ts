@@ -48,7 +48,7 @@ export function useSidebarKeys(options: {
   // nearest `data-sidebar-group`) and keeps it focused.
   function moveRow(rows: HTMLElement[], current: HTMLElement, direction: -1 | 1): void {
     const key = current.dataset.rowKey;
-    if (!options.move || !key || current.dataset.parent) return;
+    if (!options.move || !key?.match(/^(agent|process|folder):/) || current.dataset.parent) return;
     const groupOf = (row: HTMLElement) => row.closest<HTMLElement>('[data-sidebar-group]')?.dataset.sidebarGroup;
     const group = groupOf(current);
     const topLevel = rows.filter((row) => !row.dataset.parent && groupOf(row) === group && row.dataset.rowKey?.match(/^(agent|process|folder):/));
