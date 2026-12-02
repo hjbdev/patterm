@@ -31,7 +31,7 @@ export const MCP_OAUTH_CALLBACK_PATH = '/oauth/mcp/callback';
 // Public HTTPS URL hosting Patterm's static Client ID Metadata Document
 // (SEP-991). No auth traffic or tokens pass through this URL; authorization
 // servers fetch it to verify Patterm's name and loopback redirect URIs.
-export const DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL = 'https://patterm.com/oauth/client.json';
+export const DEFAULT_MCP_OAUTH_CLIENT_METADATA_URL = 'https://patterm.com/oauth/client-metadata.json';
 
 export class McpSignInRequiredError extends Error {
   constructor(serverName: string) {
