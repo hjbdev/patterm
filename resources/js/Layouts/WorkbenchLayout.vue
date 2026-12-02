@@ -38,15 +38,11 @@
       />
 
       <div class="flex min-h-0 flex-1">
-      <SidebarProjectDock
+      <SidebarModeRail
         v-if="!mobile"
         :projects="projects"
-        :active-project-id="activeProjectId"
-        :all-agents="showingAll"
         :sidecar-status="sidecarStatus"
         :sidecar-available="sidecarAvailable"
-        @select-project="pickProject"
-        @select-all-agents="allAgents.active = true"
         @command-palette="paletteOpen = true"
         @settings="openSettings"
         @usage="openUsage"
@@ -106,6 +102,7 @@
     <ProjectSnoozeDialog />
     <!-- Row menus open these: the sidebar's, and the agent header's in any layout. -->
     <SidebarDialogs />
+    <ProjectActionDialogs />
   </TooltipProvider>
 </template>
 
@@ -124,7 +121,8 @@ import WorkbenchTopBar from '../Components/WorkbenchTopBar.vue';
 import PhonePageHeader from '../Components/Phone/PhonePageHeader.vue';
 import WorkspaceSearchDialog from '../Components/WorkspaceSearchDialog.vue';
 import SidebarDialogs from '../Components/Sidebar/SidebarDialogs.vue';
-import SidebarProjectDock from '../Components/Sidebar/SidebarProjectDock.vue';
+import SidebarModeRail from '../Components/Sidebar/SidebarModeRail.vue';
+import ProjectActionDialogs from '../Components/ProjectActionDialogs.vue';
 import WorkbenchSidebar from '../Components/Sidebar/WorkbenchSidebar.vue';
 import { phoneLayout } from '../lib/phoneLayout';
 import { provideSidebarContext } from '../Components/Sidebar/sidebarContext';

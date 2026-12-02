@@ -9,7 +9,7 @@
     <div v-if="placement !== 'phone'" class="flex h-11 shrink-0 items-center gap-1 px-1.5">
       <div class="min-w-0 flex-1">
         <SidebarViewOptions
-          :label="sidebar.allAgents.value ? 'All agents' : sidebar.projectName.value"
+          :label="title ?? (sidebar.allAgents.value ? 'All agents' : sidebar.projectName.value)"
           trigger-class="max-w-full h-8 px-2 text-[15px] font-semibold text-foreground hover:bg-white/[0.06]"
         />
       </div>
@@ -63,7 +63,7 @@
       </div>
 
       <!-- Bots come first and scroll naturally with the list. -->
-      <BotList :phone="placement === 'phone'" :compact="placement !== 'phone'" :project-id="sidebar.projectId.value" :all="sidebar.allAgents.value" class="pt-0.5" />
+      <BotList v-if="bots" :phone="placement === 'phone'" :compact="placement !== 'phone'" :project-id="sidebar.projectId.value" :all="sidebar.allAgents.value" class="pt-0.5" />
       <GetStarted v-if="placement === 'phone'" placement="phone" class="mx-1.5 mb-2 mt-1" />
       <HarnessLaunchTabs v-for="projectId in sidebar.shownProjectIds.value" :key="projectId" :project-id="projectId" vertical />
       <p v-if="!entries.length && !pendingLaunches.length" class="px-2.5 py-2 text-[14px] text-muted-foreground">
@@ -157,9 +157,8 @@
     <GetStarted v-if="placement !== 'phone'" placement="docked" class="mx-0.5 mb-2" />
     </template>
     <slot v-if="placement === 'phone'" name="footer" />
-    <!-- Project pages and the project terminal drawer live in the sidebar footer. -->
+    <!-- The project terminal drawer lives in the sidebar footer. -->
     <div v-else class="flex shrink-0 items-center gap-0.5 border-t border-white/[0.06] px-1 pt-2">
-      <LibraryMenu v-if="!sidebar.allAgents.value" />
       <button
         type="button"
         class="flex h-8 items-center gap-1.5 rounded-tab px-2 text-[13.5px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -184,7 +183,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { toast } from 'vue-sonner';
 import { useHarnessLaunchesFor } from '../../Composables/useHarnessLaunch';
 import { ChevronRight, Plus, TerminalSquare } from 'lucide-vue-next';
 import { isFolderKey, layoutEntries, type LayoutEntry, type StripTab, type TabFolder } from '../../lib/tabStrip';
@@ -194,18 +192,17 @@ import { phoneLayout } from '../../lib/phoneLayout';
 import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
 import { sidebarLayout } from './sidebarLayout';
+import { useSidebarTerminals } from './sidebarTerminals';
 import GetStarted from '../GetStarted.vue';
 import BotList from '../BotList.vue';
 import HarnessLaunchTabs from '../HarnessLaunchTabs.vue';
-import LibraryMenu from './LibraryMenu.vue';
 import SidebarAgentCard from './SidebarAgentCard.vue';
 import SidebarCollapseButton from './SidebarCollapseButton.vue';
 import SidebarFamily from './SidebarFamily.vue';
 import SidebarFolderRow from './SidebarFolderRow.vue';
 import SidebarViewOptions from './SidebarViewOptions.vue';
 import { useSidebar, type AgentTab } from './sidebarContext';
-import { closeTerminalDrawer, openTerminalDrawer, spawnDrawerShell, terminalDrawer } from '../../Composables/useTerminalDrawer';
-import { useWorkbench } from '../../Composables/useWorkbench';
+import { terminalDrawer } from '../../Composables/useTerminalDrawer';
 import { activityDay, entryActivityAt, familyStatus, familyWaitingOn, selectedThread, sortByActivity, sortEntriesByActivity, startOfDay, SIDEBAR_STATUSES, type ActivityDay, type SidebarStatus } from '../../lib/sidebarTree';
 import ProjectLogo from '../ProjectLogo.vue';
 import { collapseOut, expandIn, rowTops, slideFrom } from '../../lib/sidebarMotion';
@@ -229,7 +226,6 @@ import type { ProjectSummary } from '../../types';
 const route = useRoute();
 const router = useRouter();
 const sidebar = useSidebar();
-const { refresh } = useWorkbench();
 const newConversationTitle = window.patterm.runtime !== 'browser' || Boolean(window.matchMedia?.('(display-mode: standalone)').matches)
   ? 'New conversation (Ctrl+N)' : 'New conversation';
 
@@ -247,31 +243,13 @@ function openNewConversation(projectId = sidebar.projectId.value): void {
   void router.push({ name: 'project', params: { projectId } });
 }
 
-function toggleTerminals(): void {
-  if (route.name === 'process') {
-    const projectId = typeof route.params.projectId === 'string' ? route.params.projectId : sidebar.projectId.value;
-    const processId = typeof route.params.processId === 'string' ? route.params.processId : undefined;
-    if (projectId) {
-      if (sidebar.allAgents.value && !sidebar.shownProjectIds.value.includes(projectId)) allAgentsState.active = false;
-      void router.push({ name: 'project', params: { projectId } }).then(() => openTerminalDrawer(processId));
-      return;
-    }
-  }
-  if (terminalDrawer.open) {
-    closeTerminalDrawer();
-    return;
-  }
-  if (sidebar.processes.value.length > 0 || !sidebar.projectId.value) {
-    openTerminalDrawer();
-    return;
-  }
-  void spawnDrawerShell(sidebar.projectId.value, refresh).catch((caught) => {
-    toast.error(caught instanceof Error ? caught.message : 'Could not open terminal');
-  });
-}
+const toggleTerminals = useSidebarTerminals();
 
-const props = withDefaults(defineProps<{ placement?: 'docked' | 'drawer' | 'phone' }>(), { placement: 'docked' });
-const historyPanel = computed(() => props.placement !== 'phone' && sidebar.page.value === 'history' && Boolean(sidebar.projectId.value));
+// `bots: false` leaves bots to their own list; `title` names the list instead
+// of the project or All agents.
+const props = withDefaults(defineProps<{ placement?: 'docked' | 'drawer' | 'phone' | undefined; bots?: boolean | undefined; title?: string | undefined }>(), { placement: 'docked', bots: true, title: undefined });
+// History lists one project's conversations, so Threads keeps its own list.
+const historyPanel = computed(() => props.placement !== 'phone' && sidebar.page.value === 'history' && Boolean(sidebar.projectId.value) && !sidebar.allAgents.value);
 
 const pendingLaunches = useHarnessLaunchesFor(() => sidebar.shownProjectIds.value);
 const expansion = useSidebarExpansion(() => sidebar.expansionScope.value);
