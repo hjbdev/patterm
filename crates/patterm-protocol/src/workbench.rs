@@ -47,6 +47,7 @@ pub struct WorkbenchProject {
     pub project: Project,
     /// Counts writes to the project's context: todos, scratchpads, links
     /// and worktrees. Clients key cached context reads by it.
+    #[ts(type = "number")]
     pub context_revision: i64,
 }
 
@@ -58,7 +59,7 @@ pub struct WorkbenchSince {
     #[ts(optional)]
     pub epoch: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional, type = "number")]
     pub version: Option<u64>,
 }
 
@@ -70,11 +71,13 @@ pub struct WorkbenchSince {
 pub enum WorkbenchRead {
     Current {
         epoch: String,
+        #[ts(type = "number")]
         version: u64,
         current: bool,
     },
     Patches {
         epoch: String,
+        #[ts(type = "number")]
         version: u64,
         patches: Vec<WorkbenchPatch>,
     },
@@ -82,6 +85,7 @@ pub enum WorkbenchRead {
         #[serde(flatten)]
         snapshot: WorkbenchSnapshot,
         epoch: String,
+        #[ts(type = "number")]
         version: u64,
     },
 }
@@ -92,7 +96,9 @@ pub enum WorkbenchRead {
 #[ts(export, export_to = "workbench.ts")]
 pub struct WorkbenchPatch {
     pub epoch: String,
+    #[ts(type = "number")]
     pub from: u64,
+    #[ts(type = "number")]
     pub to: u64,
     pub changes: WorkbenchChanges,
 }

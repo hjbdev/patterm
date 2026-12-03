@@ -3,9 +3,11 @@
 // patterm-protocol` rewrites.
 import type { ApiError } from './generated/error';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
+import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
+import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
 import type { AppearanceSettings, WorkspaceLayout } from './generated/settings';
-import type { WorkbenchSnapshot } from './generated/workbench';
+import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
 
 export class ApiRequestError extends Error {
   constructor(message: string, readonly status: number) {
@@ -58,6 +60,33 @@ export const projectsApi = {
   }
 };
 
+const id = encodeURIComponent;
+
+// A query string from the fields that are set.
+function query(params: object): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null) search.set(key, String(value));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : '';
+}
+
+export const processesApi = {
+  create: (input: CreateProcess) => apiRequest<CreatedProcess>('POST', '/api/processes', input),
+  update: (processId: string, input: UpdateProcess) => apiRequest<UpdatedProcess>('PUT', `/api/processes/${id(processId)}`, input),
+  rename: (processId: string, input: RenameProcess) => apiRequest<RenameProcess>('PUT', `/api/processes/${id(processId)}/name`, input),
+  restart: (processId: string) => apiRequest<CreatedProcess>('POST', `/api/processes/${id(processId)}/restart`, {}),
+  stop: (processId: string) => apiRequest<StoppedProcess>('POST', `/api/processes/${id(processId)}/stop`, {}),
+  close: (processId: string) => apiRequest<ClosedProcesses>('POST', `/api/processes/${id(processId)}/close`, {})
+};
+
 export const workbenchApi = {
-  snapshot: () => apiRequest<WorkbenchSnapshot>('GET', '/api/workbench')
+  read: (since: WorkbenchSince = {}) => apiRequest<WorkbenchRead>('GET', `/api/workbench${query(since)}`),
+  record: (input: WorkbenchRecordQuery) => apiRequest<WorkbenchRecord>('GET', `/api/workbench/record${query(input)}`)
+};
+
+export const commandsApi = {
+  list: (context: CommandContext) => apiRequest<CommandList>('GET', `/api/commands${query(context)}`),
+  run: (input: RunCommand) => apiRequest<CommandResult>('POST', '/api/commands/run', input)
 };

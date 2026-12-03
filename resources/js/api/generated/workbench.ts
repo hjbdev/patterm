@@ -40,14 +40,14 @@ export type WorkbenchChanges = { projects?: ProjectsPatch, harnesses?: KeyedPatc
  * One workbench change. `epoch` names one server run; versions restart
  * with each.
  */
-export type WorkbenchPatch = { epoch: string, from: bigint, to: bigint, changes: WorkbenchChanges, };
+export type WorkbenchPatch = { epoch: string, from: number, to: number, changes: WorkbenchChanges, };
 
 export type WorkbenchProject = { 
 /**
  * Counts writes to the project's context: todos, scratchpads, links
  * and worktrees. Clients key cached context reads by it.
  */
-contextRevision: bigint, id: string, name: string, 
+contextRevision: number, id: string, name: string, 
 /**
  * The project's folder on the server.
  */
@@ -61,7 +61,7 @@ logo: string | null, kind: ProjectKind, };
  * What a client lacks: nothing, the patches it missed, or the whole
  * snapshot when the server restarted or no longer keeps those patches.
  */
-export type WorkbenchRead = { epoch: string, version: bigint, current: boolean, } | { epoch: string, version: bigint, patches: Array<WorkbenchPatch>, } | { epoch: string, version: bigint, projects: Array<ProjectWorkbench>, 
+export type WorkbenchRead = { epoch: string, version: number, current: boolean, } | { epoch: string, version: number, patches: Array<WorkbenchPatch>, } | { epoch: string, version: number, projects: Array<ProjectWorkbench>, 
 /**
  * Installed agent CLIs. Empty until M4.
  */
@@ -85,7 +85,7 @@ export type WorkbenchRecordQuery = { project_id: string, session_id?: string, pr
 /**
  * `GET /api/workbench`: the version a client holds, if any.
  */
-export type WorkbenchSince = { epoch?: string, version?: bigint, };
+export type WorkbenchSince = { epoch?: string, version?: number, };
 
 export type WorkbenchSnapshot = { projects: Array<ProjectWorkbench>, 
 /**

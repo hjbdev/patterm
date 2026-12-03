@@ -32,6 +32,7 @@
 </template>
 
 <script setup lang="ts">
+import { processesApi } from '../../api/client';
 import { ref } from 'vue';
 import SetTimerDialog from '../SetTimerDialog.vue';
 import { Button } from '../ui/button';
@@ -54,7 +55,7 @@ async function submit(): Promise<void> {
   busy.value = true;
   error.value = '';
   try {
-    await window.patterm.call('rename_process', { process_id: sidebarDialogs.renameTargetId, name });
+    await processesApi.rename(sidebarDialogs.renameTargetId, { name });
     sidebarDialogs.renameOpen = false;
   } catch (caught) {
     error.value = caught instanceof Error ? caught.message : String(caught);

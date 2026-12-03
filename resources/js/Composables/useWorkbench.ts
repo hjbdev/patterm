@@ -101,10 +101,6 @@ function start(): void {
   window.patterm?.onWorkbenchPatch?.((patch) => {
     applyPatch(patch as WorkbenchPatch);
   });
-  // The Rust server says the workbench changed instead of sending a patch.
-  window.patterm?.onDataChanged?.((topics) => {
-    if (topics.includes('workbench')) void refresh();
-  });
   let connection = window.patterm?.connectionState?.() ?? 'connected';
   window.patterm?.onConnectionChanged?.((state) => {
     const reconnected = state === 'connected' && connection !== 'connected';

@@ -71,6 +71,7 @@
 </template>
 
 <script setup lang="ts">
+import { processesApi } from '../../api/client';
 import { computed, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { toast } from 'vue-sonner';
@@ -121,10 +122,10 @@ async function spawnTerminal(): Promise<void> {
   if (!projectId || spawning.value) return;
   spawning.value = true;
   try {
-    const result = await window.patterm.call('process_create', { project_id: projectId }) as { process_id?: string } | null;
+    const { process_id: processId } = await processesApi.create({ project_id: projectId });
     await refresh();
     terminalsOpen.value = false;
-    if (result?.process_id) void router.push({ name: 'process', params: { projectId, processId: result.process_id } });
+    void router.push({ name: 'process', params: { projectId, processId } });
   } catch (caught) {
     toast.error(caught instanceof Error ? caught.message : 'Could not open terminal');
   } finally {

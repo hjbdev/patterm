@@ -1,5 +1,6 @@
 import { pickServerDirectory } from './lib/directoryPicker';
-import { ApiRequestError, errorMessage, settingsApi, workbenchApi } from './api/client';
+import { ApiRequestError, commandsApi, errorMessage, settingsApi, workbenchApi } from './api/client';
+import type { CommandContext, RunCommand } from './api/generated/palette';
 import type { AppearanceSettings } from './api/generated/settings';
 
 type ConnectionState = 'connecting' | 'connected' | 'disconnected';
@@ -289,19 +290,16 @@ function createBrowserApi(): Window['patterm'] {
       return response.blob();
     },
     // The sidebar layout belongs to this browser, so the server's copy is
-    // replaced. The server sends whole snapshots; sessions, processes,
-    // worktrees, timers and harnesses join them in M2 to M4.
-    workbench: async () => {
-      const snapshot = await api(workbenchApi.snapshot());
-      return {
-        ...snapshot,
-        projects: snapshot.projects.map((item) => ({ ...item, projectSessions: [], processes: [], worktrees: [], timers: [] })),
-        harnesses: [],
-        terminalAvailable: false,
-        sidebarState: localRead('sidebar') ?? snapshot.sidebarState
-      };
+    // replaced in snapshots and dropped from patches.
+    workbench: async (since) => {
+      const result = await api(workbenchApi.read(since)) as Record<string, unknown>;
+      if ('projects' in result) {
+        const sidebarState = localRead('sidebar');
+        return sidebarState ? { ...result, sidebarState } : result;
+      }
+      return Array.isArray(result.patches) ? { ...result, patches: result.patches.map(withoutSidebarState) } : result;
     },
-    workbenchRecord: (args) => rpc('patterm:workbench:record', args),
+    workbenchRecord: (args) => api(workbenchApi.record(args)),
     sidebarStateUpdate: (value) => localWrite('sidebar', value),
     timerSet: (args) => rpc('patterm:timers:set', args),
     appearanceSettings: () => api(settingsApi.appearance()),
@@ -315,9 +313,9 @@ function createBrowserApi(): Window['patterm'] {
     harnessModelsRefresh: () => rpc('patterm:harness:models:refresh'),
     workspaceLayout: async () => localRead('layout') ?? await api(settingsApi.layout()),
     workspaceLayoutUpdate: (value) => localWrite('layout', value),
-    commandsList: (context) => rpc('patterm:commands:list', context),
+    commandsList: (context) => api(commandsApi.list(context as CommandContext)),
     commandsRun: async (payload) => {
-      const result = await rpc('patterm:commands:run', payload) as { rendererAction?: string };
+      const result = await api(commandsApi.run(payload as RunCommand));
       if (result.rendererAction === 'quit') finishQuit();
       return result;
     },
