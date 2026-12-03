@@ -1,11 +1,16 @@
-//! `/api/projects`: list, create, rename and remove.
+//! `/api/projects`: list, create, rename, logos and remove; and
+//! `/api/directories`, for choosing a new project's folder.
 
 use laravel::container::Inject;
 use laravel::http::{Json, NoContent};
 use laravel::routing::{Params, Router};
-use patterm_protocol::projects::{CreatedProject, NewProject, Project, ProjectRename};
+use patterm_protocol::directories::{DirectoryListing, DirectoryQuery};
+use patterm_protocol::projects::{
+    CreatedProject, LogoCandidates, NewProject, Project, ProjectLogo, ProjectRename,
+};
 
-use super::ApiJson;
+use super::{ApiJson, ApiQuery};
+use crate::directories;
 use crate::projects::{self, LaunchFence};
 use crate::timeline::Actor;
 
@@ -13,7 +18,10 @@ pub fn routes(route: &mut Router) {
     route.get("/projects", index);
     route.post("/projects", store);
     route.put("/projects/{project}/name", rename);
+    route.get("/projects/{project}/logo-candidates", logo_candidates);
+    route.put("/projects/{project}/logo", set_logo);
     route.delete("/projects/{project}", destroy);
+    route.get("/directories", directories);
 }
 
 async fn index() -> laravel::Result<Json<Vec<Project>>> {
@@ -39,4 +47,25 @@ async fn destroy(
 ) -> laravel::Result<NoContent> {
     projects::remove(&fence, &project_id, &Actor::user()).await?;
     Ok(NoContent)
+}
+
+async fn logo_candidates(
+    Params(project_id): Params<String>,
+) -> laravel::Result<Json<LogoCandidates>> {
+    Ok(Json(projects::logo::candidates(&project_id).await?))
+}
+
+async fn set_logo(
+    Params(project_id): Params<String>,
+    ApiJson(input): ApiJson<ProjectLogo>,
+) -> laravel::Result<Json<Project>> {
+    Ok(Json(
+        projects::logo::set(&project_id, input.logo, &Actor::user()).await?,
+    ))
+}
+
+async fn directories(
+    ApiQuery(query): ApiQuery<DirectoryQuery>,
+) -> laravel::Result<Json<DirectoryListing>> {
+    Ok(Json(directories::list(query).await?))
 }

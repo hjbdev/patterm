@@ -86,3 +86,27 @@ impl<'de> Deserialize<'de> for ProjectName {
         Ok(Self(name))
     }
 }
+
+/// Sets a project's logo, or removes it with `null`.
+#[derive(Clone, Debug, Deserialize, TS)]
+#[ts(export, export_to = "projects.ts")]
+pub struct ProjectLogo {
+    /// A PNG, JPEG or WebP data URL of at most 64 KiB.
+    pub logo: Option<String>,
+}
+
+/// Image files in a project that look like its logo, best first.
+#[derive(Clone, Debug, Serialize, TS)]
+#[ts(export, export_to = "projects.ts")]
+pub struct LogoCandidates {
+    pub candidates: Vec<LogoCandidate>,
+}
+
+#[derive(Clone, Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "projects.ts")]
+pub struct LogoCandidate {
+    /// Relative to the project's folder.
+    pub path: String,
+    pub data_url: String,
+}

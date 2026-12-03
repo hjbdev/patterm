@@ -6,6 +6,17 @@ export type CreatedProject = { project: Project,
  */
 existed: boolean, createdDirectory: boolean, };
 
+export type LogoCandidate = { 
+/**
+ * Relative to the project's folder.
+ */
+path: string, dataUrl: string, };
+
+/**
+ * Image files in a project that look like its logo, best first.
+ */
+export type LogoCandidates = { candidates: Array<LogoCandidate>, };
+
 /**
  * Adds a folder as a project. Adding one that is already a project returns it.
  */
@@ -37,5 +48,14 @@ path: string,
 logo: string | null, kind: ProjectKind, };
 
 export type ProjectKind = "workspace" | "personal";
+
+/**
+ * Sets a project's logo, or removes it with `null`.
+ */
+export type ProjectLogo = { 
+/**
+ * A PNG, JPEG or WebP data URL of at most 64 KiB.
+ */
+logo: string | null, };
 
 export type ProjectRename = { name: string, };

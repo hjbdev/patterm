@@ -1,4 +1,5 @@
-use axum::extract::{FromRequest, Request};
+use axum::extract::{FromRequest, FromRequestParts, Query, Request};
+use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use serde::de::DeserializeOwned;
 
@@ -39,5 +40,23 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
         serde_json::from_slice(&bytes).map(Self).map_err(|error| {
             laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
         })
+    }
+}
+
+/// A query string read into a `patterm-protocol` type, refused with a 422
+/// `{ "message": ... }` when it doesn't fit, for the same reason as
+/// [`ApiJson`].
+#[derive(Debug)]
+pub struct ApiQuery<T>(pub T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for ApiQuery<T> {
+    type Rejection = laravel::Error;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Query::try_from_uri(&parts.uri)
+            .map(|Query(query)| Self(query))
+            .map_err(|rejection| {
+                laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, rejection.body_text())
+            })
     }
 }

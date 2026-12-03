@@ -87,7 +87,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `GetDiffFileAction.ts` | 17 | diff_file for one path | M3 | patterm-core | todo |  |
 | `HostActions.ts` | 169 | Paired host overview, rename, pair, unpair, peer pair request | M7 | patterm-core | todo | Peer protocol v3 per PLAN. |
 | `LinkWorktreeAction.ts` | 21 | Register existing worktree and link to agent | M3 | patterm-core | todo |  |
-| `ListDirectoriesAction.ts` | 104 | Server-side directory listing for project picker | M1 | patterm-core | todo | Windows drive listing waits for post-cutover Windows. |
+| `ListDirectoriesAction.ts` | 104 | Server-side directory listing for project picker | M1 | patterm-core | done | Windows drive listing waits for post-cutover Windows. `directories::list`, `GET /api/directories`; a relative path is taken from home (TS used the server's working directory). |
 | `ListWorktreesAction.ts` | 12 | List a project's worktrees | M3 | patterm-core | todo |  |
 | `McpServerActions.ts` | 294 | External MCP server CRUD, sign-in, tool permissions, test | M7 | patterm-mcp | todo | Uses the JS MCP client SDK; rmcp replaces it (M0.3). |
 | `NewAgentSessionAction.ts` | 97 | Launch a fresh agent session, optionally replacing one | M4 | patterm-core | todo |  |
@@ -97,7 +97,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `PreviewHtmlFigureAction.ts` | 54 | html_preview: render agent page off screen for screenshot | M7 | patterm-core | todo | Today Electron offscreen; PLAN moves it to headless Chrome over CDP. |
 | `ProjectContextAction.ts` | 137 | Todos, scratchpads, references, decisions, session_context operations | M5 | patterm-core | todo | PLAN MISMATCH: session_context is listed as an M3 core tool, but its operation lives here with the M5 context tools; M3 needs that slice early. |
 | `ProjectLinkActions.ts` | 104 | Link projects across paired hosts | M7 | patterm-core | todo |  |
-| `ProjectLogoAction.ts` | 153 | Project logo candidates and set/clear logo | M1 | patterm-core | todo |  |
+| `ProjectLogoAction.ts` | 153 | Project logo candidates and set/clear logo | M1 | patterm-core | done | `projects::logo`, `GET /api/projects/{id}/logo-candidates`, `PUT /api/projects/{id}/logo`. |
 | `ProjectSnoozeActions.ts` | 116 | Snooze and wake whole projects with reminders | M5 | patterm-core | todo |  |
 | `QuitApplicationAction.ts` | 41 | Quit: stop timers, terminals, agents and all hosts | M2 | patterm-core | todo |  |
 | `ReconcileRuntimeAction.ts` | 63 | Reconcile DB process/session rows with live host inventory | M2 | patterm-core | todo |  |

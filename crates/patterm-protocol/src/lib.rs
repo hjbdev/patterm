@@ -4,6 +4,7 @@
 
 mod bounded;
 pub mod changes;
+pub mod directories;
 pub mod error;
 pub mod projects;
 pub mod session;

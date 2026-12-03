@@ -2,9 +2,10 @@
 //! remove.
 
 mod fence;
+pub mod logo;
 
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
 use laravel::db;
@@ -17,6 +18,7 @@ pub use fence::{Closed, Entry, LaunchFence};
 
 use crate::database::{APP, APP_READ};
 use crate::events::DataChanged;
+use crate::paths::{self, utf8};
 use crate::timeline::{Actor, TimelineEvent};
 
 pub const PERSONAL_PROJECT_ID: &str = "project_personal";
@@ -295,34 +297,16 @@ async fn changed() -> laravel::Result<()> {
     .await
 }
 
-/// An absolute path, with `~/` expanded and `.` and `..` resolved by name
-/// (not through symlinks), as Node's `path.resolve` does.
+/// An absolute path, with `~/` expanded and `.` and `..` resolved.
 fn resolve(requested: &str) -> laravel::Result<PathBuf> {
-    let expanded = match requested.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            let home =
-                std::env::home_dir().ok_or_else(|| refused("no home directory".to_owned()))?;
-            home.join(rest.trim_start_matches('/'))
-        }
-        _ => PathBuf::from(requested),
-    };
+    let expanded = paths::expand_home(requested, &paths::home()?);
     // A relative path would resolve against the server's working directory.
     if !expanded.is_absolute() {
         return Err(refused(format!(
             "path must be absolute or start with ~/: {requested}"
         )));
     }
-    let mut resolved = PathBuf::new();
-    for component in expanded.components() {
-        match component {
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::CurDir => {}
-            other => resolved.push(other),
-        }
-    }
-    Ok(resolved)
+    Ok(paths::normalise(&expanded))
 }
 
 /// Creates the folder when it's missing. Its parent must exist, so a
@@ -354,11 +338,6 @@ async fn is_internal_folder(folder: &Path) -> laravel::Result<bool> {
     Ok(internal
         .iter()
         .any(|path| std::fs::canonicalize(path).is_ok_and(|real| real == target)))
-}
-
-fn utf8(path: &Path) -> laravel::Result<&str> {
-    path.to_str()
-        .ok_or_else(|| refused(format!("path is not UTF-8: {}", path.display())))
 }
 
 fn unknown(project_id: &str) -> laravel::Error {
