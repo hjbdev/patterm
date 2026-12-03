@@ -16,7 +16,7 @@ use crate::link::OPENCODE_BACKING_REASON;
 use crate::read::{
     Conversation, Provider, Reader, SessionState, conversation_columns, hidden_messages, not_hidden,
 };
-use crate::{HEADER_DOCS, Result};
+use crate::{Error, HEADER_DOCS, Result};
 
 /// A title match weighs four times one in the body.
 const CONVERSATION_WEIGHTS: &str = "0, 0, 0, 0, 4, 1";
@@ -403,8 +403,10 @@ impl Reader {
         let mut snapshot = self.search_snapshot().await?;
         let ranked: Vec<Ranked> = match sql.build_query_as().fetch_all(&mut *snapshot).await {
             Ok(ranked) => ranked,
-            Err(sqlx::Error::Database(_)) => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
+            Err(error) => match Error::from(error) {
+                Error::Database(sqlx::Error::Database(_)) => return Ok(Vec::new()),
+                error => return Err(error),
+            },
         };
         let mut hits = Vec::with_capacity(ranked.len());
         for Ranked { rowid, score } in ranked {
