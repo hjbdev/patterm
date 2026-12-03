@@ -138,8 +138,9 @@ impl Workbench {
         if state.current.is_some() && !state.dirty {
             return Ok(());
         }
-        state.dirty = false;
+        // Stays dirty if the build fails, so the next read tries again.
         let snapshot = self.build().await?;
+        state.dirty = false;
         let json = serde_json::to_value(&snapshot)?;
         let changes = state
             .current

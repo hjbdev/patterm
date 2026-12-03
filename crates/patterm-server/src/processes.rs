@@ -209,6 +209,7 @@ pub async fn update(
     process_id: &str,
     input: UpdateProcess,
 ) -> laravel::Result<UpdatedProcess> {
+    let name = valid_name(&input.name)?;
     let row = command_row(process_id).await?;
     let argv = match input.command.as_deref() {
         Some(command) => shell_argv(Some(command.trim()).filter(|command| !command.is_empty())),
@@ -230,7 +231,7 @@ pub async fn update(
         if let Some(old) = &row.pty_process_id {
             terminals.stop(old).await.map_err(HostError::into_http)?;
         }
-        pty = Some(spawn(terminals, &input.name, &argv, cwd.as_deref()).await?);
+        pty = Some(spawn(terminals, name, &argv, cwd.as_deref()).await?);
     }
     let updated = db::transaction(async |_| {
         db::connection(APP)?
@@ -242,7 +243,7 @@ pub async fn update(
                updated_at = ?
              where id = ?",
         )
-        .bind(&input.name)
+        .bind(name)
         .bind(cwd.as_deref())
         .bind(serde_json::to_string(&argv)?)
         .bind(input.auto_restart)
@@ -265,7 +266,7 @@ pub async fn update(
             process_id: Some(&row.id),
             actor: &system(),
             metadata: json!({
-                "name": input.name,
+                "name": name,
                 "auto_restart": input.auto_restart,
                 "restarted": restart,
             }),
@@ -460,13 +461,7 @@ pub async fn stop_project(terminals: &Terminals, project_id: &str) -> laravel::R
 }
 
 pub async fn rename(process_id: &str, name: &str) -> laravel::Result<()> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 500 {
-        return Err(laravel::abort_with(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "A name needs 1 to 500 characters",
-        ));
-    }
+    let name = valid_name(name)?;
     let renamed = db::connection(APP)?
         .query("update processes set name = ?, updated_at = ? where id = ?")
         .bind(name)
@@ -728,6 +723,18 @@ pub async fn record_id_high_water() -> laravel::Result<()> {
 }
 
 /// The user's shell, run with `-lc command`, or on its own for a terminal.
+/// A process name, trimmed: 1 to 500 characters.
+fn valid_name(name: &str) -> laravel::Result<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 500 {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "A name needs 1 to 500 characters",
+        ));
+    }
+    Ok(name)
+}
+
 fn shell_argv(command: Option<&str>) -> Vec<String> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
     match command {
