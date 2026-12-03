@@ -12,7 +12,7 @@ export type PasswordState = { password_set: boolean, };
  * Whether this browser must sign in first. The server also puts it in
  * `index.html`'s `patterm-session` meta tag.
  */
-export type ServerSession = { password_set: boolean, signed_in: boolean, 
+export type ServerSession = { password_set: boolean, signed_in: boolean,
 /**
  * Whether the server answers as a Tailscale address.
  */
