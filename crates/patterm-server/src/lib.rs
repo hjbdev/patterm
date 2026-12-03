@@ -10,6 +10,7 @@ pub mod events;
 pub mod hosts;
 pub mod http;
 pub mod lifecycle;
+pub mod mcp;
 pub mod palette;
 pub mod paths;
 pub mod peer;
@@ -79,6 +80,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);
             app.instance(Sockets::new(operations));
+            app.instance(mcp::Tools::build(mcp::register));
         })
         .with_events(|events, _| {
             events.listen(http::send_data_changes);

@@ -8,6 +8,7 @@ mod bounded;
 pub mod changes;
 pub mod directories;
 pub mod error;
+pub mod mcp;
 pub mod palette;
 pub mod processes;
 pub mod projects;

@@ -1,0 +1,30 @@
+//! The tools agents call over MCP.
+//!
+//! Each agent's `patterm-mcp` helper connects to a local Unix socket and
+//! presents its session's identity. The registry lists the tools that
+//! caller may use and runs its calls; harnesses without their own code mode
+//! reach the rest through `help` and `execute`.
+
+pub mod callers;
+pub mod registry;
+pub mod schema;
+pub mod tools;
+
+use std::sync::Arc;
+
+pub use callers::Caller;
+pub use registry::{Effect, Registry, Tools, refused};
+
+/// One agent's call to a tool.
+#[derive(Clone)]
+pub struct Call {
+    /// The agent session making it.
+    pub caller: Arc<Caller>,
+    /// Every tool, for tools that call or describe others.
+    pub tools: Tools,
+}
+
+/// Registers every area's tools. Each milestone adds its own here.
+pub fn register(registry: &mut Registry) {
+    tools::meta::register(registry);
+}

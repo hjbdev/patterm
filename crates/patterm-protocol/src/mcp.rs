@@ -1,0 +1,35 @@
+//! What Patterm's MCP helper and server agree on.
+
+/// The tools a harness without its own code mode (Antigravity, Codex,
+/// Claude) declares directly, beside `help` and `execute`, which reach the
+/// rest. The TypeScript helper, `mcp/shim.ts`, keeps its own copy in step.
+pub const CORE_TOOLS: &[&str] = &[
+    "help",
+    "execute",
+    "whoami",
+    "get_project_status",
+    "session_context",
+    "list_processes",
+    "spawn_agent",
+    "spawn_process",
+    "send_message",
+    "report_to_parent",
+    "notify_user",
+    "request_close",
+    "close_process",
+    "get_conversation_output",
+    "get_process_output",
+    "timer_fire_when_reported_any",
+    "timer_fire_when_reported_all",
+    "status_set",
+    "reference_attach",
+    "worktree_create",
+    "assistant_memory_search",
+    "stay_quiet",
+    "parent_request_reply",
+    "agent_request_reply",
+    "discord_reply",
+    "assistant_overview",
+    "assistant_memory_read",
+    "assistant_memory_write",
+];

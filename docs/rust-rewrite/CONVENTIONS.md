@@ -297,6 +297,63 @@ ts-rs was chosen over specta: ts-rs 12 is stable, MIT, follows serde's
 attributes, and exports from a test with no build step; specta 2 has
 been a release candidate for a long time and needs an export binary.
 
+## Adding an MCP tool
+
+Agent-facing tools live in `patterm-server/src/mcp/`. Each area registers its
+tools in a `register(registry: &mut Registry)` function under `mcp/tools/`,
+called from `mcp::register`.
+
+```rust
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListThings {
+    /// Shown to agents as the field's description.
+    #[schemars(length(min = 1, max = 200))]
+    project_id: Option<String>,
+    #[serde(default = "fifty")]
+    #[schemars(range(min = 1, max = 100))]
+    limit: u32,
+}
+
+registry
+    .tool("thing_list", "things", "List things in the caller's project.")
+    .usage(&["Notes shown in help, and inline for `cli.*` namespaces."])
+    .reads()
+    .handle(async |call: Call, args: ListThings| {
+        let project = call.caller.project_for(args.project_id.as_deref()).await?;
+        things::list(project, args.limit).await
+    });
+```
+
+1. Keep the TypeScript name, namespace, description, usage notes and
+   argument names: agents and saved permission policies use them. Names
+   are snake_case; registering a name twice or one that isn't panics at
+   startup.
+2. The argument type is the input schema. Its JSON Schema (draft 7,
+   inlined, no `$schema` or titles) is what agents see, and every call is
+   checked against it before serde reads it, so `#[schemars(length(..))]`,
+   `range(..)` and `regex(..)` are enforced. Doc comments on fields become
+   descriptions. `Option` fields are optional and refuse `null`; mark one
+   that takes `null` with `#[schemars(extend("x-nullable" = true))]`. Use
+   `#[serde(deny_unknown_fields)]` unless the TypeScript schema was open.
+3. Say what the tool does: `.reads()` for no change, the default for a
+   write, `.destructive()` for one that loses work or stops something. That
+   sets its MCP annotations, its code-mode permission default (destructive
+   tools ask) and the topics a successful call makes stale (none for reads,
+   `workbench` and `context` for writes; override with `.changes(..)`).
+4. `.hidden()` marks an owner tool that agents can neither list nor call.
+   `.unavailable(fn)` takes a tool out of one caller's catalogue, with the
+   reason a call gets.
+5. Scope every project, process or record an agent names through
+   `call.caller` (`project_for`, `has_workspace_scope`, `is_bot`), never
+   by trusting a passed `project_id`. Errors the caller caused use
+   `mcp::refused`, which shows the message; any other error shows
+   "Server Error" and is reported.
+6. Add a case to the MCP goldens in `tests/contract.rs` and update the
+   tool's row in COVERAGE.md. `patterm_protocol::mcp::CORE_TOOLS` lists the
+   tools code-mode harnesses declare directly; add a core tool there and in
+   `mcp/shim.ts` together.
+
 ## Contract tests
 
 Only contract tests are approved (`WORKING.md`): golden JSON from the
