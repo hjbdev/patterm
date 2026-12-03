@@ -372,5 +372,249 @@
    "args": {}
   },
   "setup": "update mcp_tool_permissions set policy = 'allow'; update sessions set process_id = 'process_10' where id = 'session_orch'; update sessions set exited_at = '2026-12-01T02:00:00.000Z' where id = 'session_child'"
+ },
+ {
+  "name": "worktree_list orchestrator",
+  "setup": "insert into worktrees (id, project_id, repo_path, worktree_path, branch, created_by, created_at) values ('worktree_alpha', 'project_alpha', '/srv/alpha', '/srv/alpha', 'main', 'user', '2026-12-01T02:00:00.000Z'), ('worktree_alpha2', 'project_alpha', '/srv/alpha', '/srv/alpha/.worktrees/two', 'patterm/two', 'user', '2026-12-01T02:00:01.000Z'), ('worktree_beta', 'project_beta', '/srv/beta', '/srv/beta', null, 'user', '2026-12-01T02:00:02.000Z')",
+  "request": {
+   "tool": "worktree_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "worktree_list another project",
+  "request": {
+   "tool": "worktree_list",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_beta"
+   }
+  }
+ },
+ {
+  "name": "worktree_attach orchestrator",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha2"
+   }
+  }
+ },
+ {
+  "name": "worktree_attach again",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha2"
+   }
+  }
+ },
+ {
+  "name": "worktree_attach another project's worktree",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_beta"
+   }
+  }
+ },
+ {
+  "name": "worktree_attach another project's session",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha",
+    "session_id": "session_beta"
+   }
+  }
+ },
+ {
+  "name": "diff_current another project's worktree",
+  "request": {
+   "tool": "diff_current",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_beta"
+   }
+  }
+ },
+ {
+  "name": "diff_file in a linked worktree that is gone",
+  "request": {
+   "tool": "diff_file",
+   "identity": "identity-orch",
+   "args": {
+    "path": "README.md"
+   }
+  }
+ },
+ {
+  "name": "worktree_detach orchestrator",
+  "request": {
+   "tool": "worktree_detach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha2"
+   }
+  }
+ },
+ {
+  "name": "worktree_detach own worktree",
+  "setup": "update sessions set worktree_id = 'worktree_alpha' where id = 'session_orch'",
+  "request": {
+   "tool": "worktree_detach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha"
+   }
+  }
+ },
+ {
+  "name": "worktree_abandon another project's worktree",
+  "request": {
+   "tool": "worktree_abandon",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_beta"
+   }
+  }
+ },
+ {
+  "name": "timer_list empty",
+  "request": {
+   "tool": "timer_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "timer_cancel unknown timer",
+  "request": {
+   "tool": "timer_cancel",
+   "identity": "identity-orch",
+   "args": {
+    "timer_id": "timer_missing"
+   }
+  }
+ },
+ {
+  "name": "timer_fire_when_idle_any another project's process",
+  "request": {
+   "tool": "timer_fire_when_idle_any",
+   "identity": "identity-orch",
+   "args": {
+    "watched": [
+     "process_13"
+    ],
+    "body": "wake"
+   }
+  }
+ },
+ {
+  "name": "timer_fire_when_reported_all bad input",
+  "request": {
+   "tool": "timer_fire_when_reported_all",
+   "identity": "identity-orch",
+   "args": {
+    "watched": [],
+    "body": "wake"
+   }
+  }
+ },
+ {
+  "name": "wait_for_pattern another project's process",
+  "request": {
+   "tool": "wait_for_pattern",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_13",
+    "pattern": "ready"
+   }
+  }
+ },
+ {
+  "name": "list_processes orchestrator",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "list_processes commands",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "kind": "command",
+    "status": "all"
+   }
+  }
+ },
+ {
+  "name": "list_processes limit",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "get_process_status agent",
+  "request": {
+   "tool": "get_process_status",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_10"
+   }
+  }
+ },
+ {
+  "name": "get_process_ports agent",
+  "request": {
+   "tool": "get_process_ports",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_10"
+   }
+  }
+ },
+ {
+  "name": "stop_process another project's process",
+  "request": {
+   "tool": "stop_process",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_13"
+   }
+  }
+ },
+ {
+  "name": "rename_process command",
+  "request": {
+   "tool": "rename_process",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_12",
+    "name": "shell two"
+   }
+  }
+ },
+ {
+  "name": "list_processes after rename",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "kind": "command"
+   }
+  }
  }
 ]

@@ -17438,5 +17438,405 @@
   "reply": {
    "error": "Unknown or inactive agent identity"
   }
+ },
+ {
+  "name": "worktree_list orchestrator",
+  "setup": "insert into worktrees (id, project_id, repo_path, worktree_path, branch, created_by, created_at) values ('worktree_alpha', 'project_alpha', '/srv/alpha', '/srv/alpha', 'main', 'user', '2026-12-01T02:00:00.000Z'), ('worktree_alpha2', 'project_alpha', '/srv/alpha', '/srv/alpha/.worktrees/two', 'patterm/two', 'user', '2026-12-01T02:00:01.000Z'), ('worktree_beta', 'project_beta', '/srv/beta', '/srv/beta', null, 'user', '2026-12-01T02:00:02.000Z')",
+  "request": {
+   "tool": "worktree_list",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "worktrees": [
+     {
+      "id": "worktree_alpha",
+      "repoPath": "/srv/alpha",
+      "worktreePath": "/srv/alpha",
+      "branch": "main"
+     },
+     {
+      "id": "worktree_alpha2",
+      "repoPath": "/srv/alpha",
+      "worktreePath": "/srv/alpha/.worktrees/two",
+      "branch": "patterm/two"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "worktree_list another project",
+  "request": {
+   "tool": "worktree_list",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_beta"
+   }
+  },
+  "reply": {
+   "error": "project is outside the current caller scope"
+  }
+ },
+ {
+  "name": "worktree_attach orchestrator",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha2"
+   }
+  },
+  "reply": {
+   "result": {
+    "attached": true
+   }
+  }
+ },
+ {
+  "name": "worktree_attach again",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha2"
+   }
+  },
+  "reply": {
+   "result": {
+    "attached": true
+   }
+  }
+ },
+ {
+  "name": "worktree_attach another project's worktree",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_beta"
+   }
+  },
+  "reply": {
+   "error": "worktrees record not found in this project"
+  }
+ },
+ {
+  "name": "worktree_attach another project's session",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha",
+    "session_id": "session_beta"
+   }
+  },
+  "reply": {
+   "error": "sessions record not found in this project"
+  }
+ },
+ {
+  "name": "diff_current another project's worktree",
+  "request": {
+   "tool": "diff_current",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_beta"
+   }
+  },
+  "reply": {
+   "error": "worktree is outside the current caller scope"
+  }
+ },
+ {
+  "name": "diff_file in a linked worktree that is gone",
+  "request": {
+   "tool": "diff_file",
+   "identity": "identity-orch",
+   "args": {
+    "path": "README.md"
+   }
+  },
+  "reply": {
+   "error": "worktree path does not exist: /srv/alpha/.worktrees/two"
+  }
+ },
+ {
+  "name": "worktree_detach orchestrator",
+  "request": {
+   "tool": "worktree_detach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha2"
+   }
+  },
+  "reply": {
+   "result": {
+    "attached": false
+   }
+  }
+ },
+ {
+  "name": "worktree_detach own worktree",
+  "setup": "update sessions set worktree_id = 'worktree_alpha' where id = 'session_orch'",
+  "request": {
+   "tool": "worktree_detach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha"
+   }
+  },
+  "reply": {
+   "error": "This worktree is the session's own working directory and cannot be detached"
+  }
+ },
+ {
+  "name": "worktree_abandon another project's worktree",
+  "request": {
+   "tool": "worktree_abandon",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_beta"
+   }
+  },
+  "reply": {
+   "error": "worktree is outside the current caller scope"
+  }
+ },
+ {
+  "name": "timer_list empty",
+  "request": {
+   "tool": "timer_list",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": []
+  }
+ },
+ {
+  "name": "timer_cancel unknown timer",
+  "request": {
+   "tool": "timer_cancel",
+   "identity": "identity-orch",
+   "args": {
+    "timer_id": "timer_missing"
+   }
+  },
+  "reply": {
+   "result": "ok"
+  }
+ },
+ {
+  "name": "timer_fire_when_idle_any another project's process",
+  "request": {
+   "tool": "timer_fire_when_idle_any",
+   "identity": "identity-orch",
+   "args": {
+    "watched": [
+     "process_13"
+    ],
+    "body": "wake"
+   }
+  },
+  "reply": {
+   "error": "process is outside the current caller scope"
+  }
+ },
+ {
+  "name": "timer_fire_when_reported_all bad input",
+  "request": {
+   "tool": "timer_fire_when_reported_all",
+   "identity": "identity-orch",
+   "args": {
+    "watched": [],
+    "body": "wake"
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"type\": \"array\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"watched must name at least one process; use timer_set for an elapsed-time reminder\",\n    \"path\": [\n      \"watched\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "wait_for_pattern another project's process",
+  "request": {
+   "tool": "wait_for_pattern",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_13",
+    "pattern": "ready"
+   }
+  },
+  "reply": {
+   "error": "process is outside the current caller scope"
+  }
+ },
+ {
+  "name": "list_processes orchestrator",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "current_process_id": "process_10",
+    "processes": [
+     {
+      "process_id": "process_10",
+      "name": "Orchestrator",
+      "kind": "agent",
+      "status": "running",
+      "is_current": true,
+      "activity": "idle",
+      "updated_at": "2026-12-01T01:00:00.000Z"
+     },
+     {
+      "process_id": "process_12",
+      "name": "shell",
+      "kind": "command",
+      "status": "running"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "list_processes commands",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "kind": "command",
+    "status": "all"
+   }
+  },
+  "reply": {
+   "result": {
+    "current_process_id": "process_10",
+    "processes": [
+     {
+      "process_id": "process_12",
+      "name": "shell",
+      "kind": "command",
+      "status": "running"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "list_processes limit",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 1
+   }
+  },
+  "reply": {
+   "result": {
+    "current_process_id": "process_10",
+    "processes": [
+     {
+      "process_id": "process_10",
+      "name": "Orchestrator",
+      "kind": "agent",
+      "status": "running",
+      "is_current": true,
+      "activity": "idle",
+      "updated_at": "2026-12-01T01:00:00.000Z"
+     }
+    ],
+    "omitted": 1
+   }
+  }
+ },
+ {
+  "name": "get_process_status agent",
+  "request": {
+   "tool": "get_process_status",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_10"
+   }
+  },
+  "reply": {
+   "result": {
+    "process_id": "process_10",
+    "name": "Orchestrator",
+    "kind": "agent",
+    "status": "running",
+    "activity": "idle",
+    "updated_at": "2026-12-01T01:00:00.000Z"
+   }
+  }
+ },
+ {
+  "name": "get_process_ports agent",
+  "request": {
+   "tool": "get_process_ports",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_10"
+   }
+  },
+  "reply": {
+   "result": {
+    "ports": [],
+    "unsupported": "Integrated conversations do not expose a terminal viewport"
+   }
+  }
+ },
+ {
+  "name": "stop_process another project's process",
+  "request": {
+   "tool": "stop_process",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_13"
+   }
+  },
+  "reply": {
+   "error": "process is outside the current caller scope"
+  }
+ },
+ {
+  "name": "rename_process command",
+  "request": {
+   "tool": "rename_process",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_12",
+    "name": "shell two"
+   }
+  },
+  "reply": {
+   "result": "ok"
+  }
+ },
+ {
+  "name": "list_processes after rename",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "kind": "command"
+   }
+  },
+  "reply": {
+   "result": {
+    "current_process_id": "process_10",
+    "processes": [
+     {
+      "process_id": "process_12",
+      "name": "shell two",
+      "kind": "command",
+      "status": "running"
+     }
+    ]
+   }
+  }
  }
 ]
