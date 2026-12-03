@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use std::collections::HashMap;
 
@@ -213,6 +214,7 @@ async fn semantic_search_matches_the_typescript_services() {
         let semantic = SemanticQuery {
             index: &index,
             vector: &query_vectors[input["query"].as_str().unwrap()],
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
         };
         let actual = match case["method"].as_str().unwrap() {
             "passages" => {

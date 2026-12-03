@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use sqlx::{FromRow, QueryBuilder, Sqlite};
+use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
 
+use super::embedder::blocking;
 use super::model::{DIMENSIONS, MODEL_KEY, from_blob};
 use super::passages::message_passages;
 use crate::read::{Conversation, Provider, Reader, SessionState};
@@ -56,14 +57,18 @@ pub struct PassageScope {
 #[derive(Default)]
 pub struct PassageIndex {
     cache: Arc<Mutex<Option<Cached>>>,
+    /// One matrix builds at a time; a search waiting on it can give up
+    /// without stopping it, so the next search finds it cached.
+    build: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// A query's vector, from [`super::Embedder::query_vector`], and the index to
-/// search with it.
+/// A query's vector, from [`super::Embedder::query_vector`], the index to
+/// search with it, and the deadline both share.
 #[derive(Clone, Copy)]
 pub struct SemanticQuery<'a> {
     pub index: &'a PassageIndex,
     pub vector: &'a [f32],
+    pub deadline: tokio::time::Instant,
 }
 
 struct Cached {
@@ -101,50 +106,15 @@ impl PassageIndex {
         limit: usize,
         min_score: f64,
     ) -> Result<Vec<PassageHit>> {
-        let matrix = self.matrix(reader, scope).await?;
-        let hidden: HashSet<&str> = scope.hidden_sessions.iter().map(String::as_str).collect();
-        let mut hits = Vec::new();
-        for (row, quantized) in matrix
-            .vectors
-            .as_chunks::<DIMENSIONS>()
-            .0
-            .iter()
-            .enumerate()
-        {
-            if matrix.session_ids[row]
-                .as_deref()
-                .is_some_and(|session| hidden.contains(session))
-            {
-                continue;
-            }
-            let dot = vector
-                .iter()
-                .zip(quantized)
-                .fold(0.0, |dot, (a, b)| dot + f64::from(*a) * f64::from(*b));
-            let score = dot * f64::from(matrix.scales[row]);
-            if score >= min_score {
-                hits.push(PassageHit {
-                    conversation_id: matrix.conversation_ids[row].clone(),
-                    message_id: matrix.message_ids[row].clone(),
-                    chunk: matrix.chunks[row],
-                    score,
-                });
-            }
-        }
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-        hits.truncate(limit);
-        Ok(hits)
-    }
-
-    fn cache(&self) -> MutexGuard<'_, Option<Cached>> {
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let matrix = self.matrix(&reader.pool, scope).await?;
+        let vector = vector.to_vec();
+        let hidden: HashSet<String> = scope.hidden_sessions.iter().cloned().collect();
+        Ok(blocking(move || matrix.nearest(&vector, &hidden, limit, min_score)).await)
     }
 
     /// The scope's matrix, reused while the scope's passages and
     /// conversations are unchanged.
-    async fn matrix(&self, reader: &Reader, scope: &PassageScope) -> Result<Arc<Matrix>> {
+    async fn matrix(&self, pool: &SqlitePool, scope: &PassageScope) -> Result<Arc<Matrix>> {
         let key = (scope.project_id.clone(), scope.provider);
         let revision: (i64, Option<i64>, Option<String>, i64, Option<String>) = sqlx::query_as(
             "select (select count(*) from history_embedding_passages), (select max(id) from history_embedding_passages),
@@ -153,42 +123,70 @@ impl PassageIndex {
               (select max(imported_at) from conversations where project_id = ?1)",
         )
         .bind(&scope.project_id)
-        .fetch_one(&reader.pool)
+        .fetch_one(pool)
         .await?;
         let revision = format!("{revision:?}");
-        if let Some(cached) = self.cache().as_mut()
-            && cached.matrix.key == key
-            && cached.matrix.revision == revision
-        {
-            cached.used = Instant::now();
-            return Ok(cached.matrix.clone());
+        if let Some(matrix) = cached(&self.cache, &key, &revision) {
+            return Ok(matrix);
         }
-        let mut sql = QueryBuilder::<Sqlite>::new(
-            "select p.conversation_id, c.session_id, p.message_id, p.chunk, v.vector
-            from history_embedding_passages p
-            join history_embedding_vectors v on v.model_key = p.model_key and v.content_hash = p.content_hash
-            join conversations c on c.id = p.conversation_id
-            where p.model_key = ",
-        );
-        sql.push_bind(MODEL_KEY)
-            .push(" and c.project_id = ")
-            .push_bind(&scope.project_id);
-        if let Some(provider) = scope.provider {
-            sql.push(" and c.provider = ").push_bind(provider.as_str());
-        }
-        let rows: Vec<PassageRow> = sql.build_query_as().fetch_all(&reader.pool).await?;
-        let matrix = Arc::new(Matrix::quantize(key, revision, rows));
-        if matrix.scales.len() <= MAX_CACHED_PASSAGES {
-            *self.cache() = Some(Cached {
-                matrix: matrix.clone(),
-                used: Instant::now(),
-            });
-            evict_when_idle(Arc::downgrade(&self.cache), Arc::downgrade(&matrix));
-        } else {
-            *self.cache() = None;
-        }
-        Ok(matrix)
+        let build = self.build.clone().lock_owned();
+        let cache = self.cache.clone();
+        let pool = pool.clone();
+        let provider = scope.provider;
+        tokio::spawn(async move {
+            let _build = build.await;
+            if let Some(matrix) = cached(&cache, &key, &revision) {
+                return Ok(matrix);
+            }
+            let mut sql = QueryBuilder::<Sqlite>::new(
+                "select p.conversation_id, c.session_id, p.message_id, p.chunk, v.vector
+                from history_embedding_passages p
+                join history_embedding_vectors v on v.model_key = p.model_key and v.content_hash = p.content_hash
+                join conversations c on c.id = p.conversation_id
+                where p.model_key = ",
+            );
+            sql.push_bind(MODEL_KEY)
+                .push(" and c.project_id = ")
+                .push_bind(&key.0);
+            if let Some(provider) = provider {
+                sql.push(" and c.provider = ").push_bind(provider.as_str());
+            }
+            let rows: Vec<PassageRow> = sql.build_query_as().fetch_all(&pool).await?;
+            let matrix = Arc::new(blocking(move || Matrix::quantize(key, revision, rows)).await);
+            if matrix.scales.len() <= MAX_CACHED_PASSAGES {
+                *lock_cache(&cache) = Some(Cached {
+                    matrix: matrix.clone(),
+                    used: Instant::now(),
+                });
+                evict_when_idle(Arc::downgrade(&cache), Arc::downgrade(&matrix));
+            } else {
+                *lock_cache(&cache) = None;
+            }
+            Ok(matrix)
+        })
+        .await
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
     }
+}
+
+fn lock_cache(cache: &Mutex<Option<Cached>>) -> MutexGuard<'_, Option<Cached>> {
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn cached(
+    cache: &Mutex<Option<Cached>>,
+    key: &(String, Option<Provider>),
+    revision: &str,
+) -> Option<Arc<Matrix>> {
+    let mut cache = lock_cache(cache);
+    let cached = cache.as_mut()?;
+    if cached.matrix.key != *key || cached.matrix.revision != revision {
+        return None;
+    }
+    cached.used = Instant::now();
+    Some(cached.matrix.clone())
 }
 
 /// Drops the cached matrix once it has gone unused for [`MATRIX_IDLE`].
@@ -219,6 +217,41 @@ fn evict_when_idle(cache: Weak<Mutex<Option<Cached>>>, matrix: Weak<Matrix>) {
 }
 
 impl Matrix {
+    /// Rows scoring at least `min_score` against `vector`, best first.
+    fn nearest(
+        &self,
+        vector: &[f32],
+        hidden: &HashSet<String>,
+        limit: usize,
+        min_score: f64,
+    ) -> Vec<PassageHit> {
+        let mut hits = Vec::new();
+        for (row, quantized) in self.vectors.as_chunks::<DIMENSIONS>().0.iter().enumerate() {
+            if self.session_ids[row]
+                .as_deref()
+                .is_some_and(|session| hidden.contains(session))
+            {
+                continue;
+            }
+            let dot = vector
+                .iter()
+                .zip(quantized)
+                .fold(0.0, |dot, (a, b)| dot + f64::from(*a) * f64::from(*b));
+            let score = dot * f64::from(self.scales[row]);
+            if score >= min_score {
+                hits.push(PassageHit {
+                    conversation_id: self.conversation_ids[row].clone(),
+                    message_id: self.message_ids[row].clone(),
+                    chunk: self.chunks[row],
+                    score,
+                });
+            }
+        }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        hits.truncate(limit);
+        hits
+    }
+
     /// Each vector scaled so its largest component is ±127, with `Math.round`.
     fn quantize(key: (String, Option<Provider>), revision: String, rows: Vec<PassageRow>) -> Self {
         let mut matrix = Self {
@@ -529,18 +562,24 @@ impl Reader {
         scope: &PassageScope,
     ) -> Option<Vec<PassageHit>> {
         let semantic = semantic?;
-        let hits = semantic
-            .index
-            .nearest(
-                self,
-                semantic.vector,
-                scope,
-                PASSAGE_CANDIDATES,
-                MIN_SIMILARITY,
-            )
-            .await;
-        hits.inspect_err(|error| tracing::debug!(%error, "semantic search failed"))
-            .ok()
+        let search = semantic.index.nearest(
+            self,
+            semantic.vector,
+            scope,
+            PASSAGE_CANDIDATES,
+            MIN_SIMILARITY,
+        );
+        match tokio::time::timeout_at(semantic.deadline, search).await {
+            Ok(Ok(hits)) => Some(hits),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "semantic search failed");
+                None
+            }
+            Err(_) => {
+                tracing::debug!("semantic search timed out");
+                None
+            }
+        }
     }
 }
 

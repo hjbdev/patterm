@@ -8,7 +8,7 @@ mod model;
 mod passages;
 mod search;
 
-pub use embedder::Embedder;
+pub use embedder::{Embedder, SEMANTIC_TIMEOUT};
 pub use index::{EmbeddingCounts, IndexStep};
 pub use model::{MODEL_FILE, MODEL_KEY, MODEL_SHA256, model_path};
 pub use search::{
