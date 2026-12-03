@@ -1,15 +1,12 @@
 //! Diffs workbench snapshots, as JSON, into the keyed patches clients apply
 //! (`resources/js/lib/workbenchPatch.ts`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use patterm_protocol::workbench::{
     KeyedPatch, Placed, ProjectPatch, ProjectsPatch, WorkbenchChanges,
 };
 use serde_json::Value;
-
-/// The lists inside each project, by their wire names.
-const PROJECT_LISTS: [&str; 4] = ["projectSessions", "processes", "worktrees", "timers"];
 
 /// What turns `previous` into `next`, or none when they show the same.
 pub fn diff(previous: &Value, next: &Value) -> Option<WorkbenchChanges> {
@@ -75,21 +72,21 @@ fn diff_projects(previous: &[Value], next: &[Value]) -> Option<ProjectsPatch> {
 }
 
 fn diff_project(previous: &Value, next: &Value) -> Option<ProjectPatch> {
-    let lists: BTreeMap<String, KeyedPatch> = PROJECT_LISTS
-        .into_iter()
-        .filter_map(|name| {
-            Some((
-                name.to_owned(),
-                diff_keyed(list(previous, name), list(next, name), id)?,
-            ))
-        })
-        .collect();
-    let project = (previous["project"] != next["project"]).then(|| next["project"].clone());
-    (project.is_some() || !lists.is_empty()).then(|| ProjectPatch {
+    let lists = |name| diff_keyed(list(previous, name), list(next, name), id);
+    let patch = ProjectPatch {
         id: id(&next["project"]),
-        project,
-        lists,
-    })
+        project: (previous["project"] != next["project"]).then(|| next["project"].clone()),
+        project_sessions: lists("projectSessions"),
+        processes: lists("processes"),
+        worktrees: lists("worktrees"),
+        timers: lists("timers"),
+    };
+    let changed = patch.project.is_some()
+        || patch.project_sessions.is_some()
+        || patch.processes.is_some()
+        || patch.worktrees.is_some()
+        || patch.timers.is_some();
+    changed.then_some(patch)
 }
 
 /// Compares two lists keyed by `key`.

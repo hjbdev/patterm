@@ -44,6 +44,24 @@ pub struct TerminalSubscribed {
     pub resized: bool,
 }
 
+/// `patterm:terminal:resize`.
+#[derive(Clone, Debug, Deserialize, TS)]
+#[ts(export, export_to = "terminals.ts")]
+pub struct TerminalResize {
+    pub process_id: String,
+    #[serde(flatten)]
+    pub size: TerminalSize,
+}
+
+/// `patterm:terminal:configure`: how often the terminal sends frames.
+#[derive(Clone, Debug, Deserialize, TS)]
+#[ts(export, export_to = "terminals.ts")]
+pub struct TerminalConfigure {
+    pub process_id: String,
+    /// Up to 1000.
+    pub target_frame_interval_ms: f64,
+}
+
 /// Any other `patterm:terminal:<op>`. The parameters pass to the terminal
 /// host as sent; it validates them.
 #[derive(Clone, Debug, Deserialize, TS)]

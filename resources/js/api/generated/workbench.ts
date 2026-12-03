@@ -14,10 +14,10 @@ export type KeyedPatch = { remove?: Array<string>, upsert?: Array<Placed>, order
 export type Placed = { item: unknown, after: string | null, };
 
 /**
- * A changed project: its summary when that changed, and a patch per list
- * that changed, keyed by list name (`processes`, `projectSessions`, ...).
+ * A changed project: its summary when that changed, and a patch for each
+ * list that changed.
  */
-export type ProjectPatch = { id: string, project?: unknown, };
+export type ProjectPatch = { id: string, project?: unknown, projectSessions?: KeyedPatch, processes?: KeyedPatch, worktrees?: KeyedPatch, timers?: KeyedPatch, };
 
 /**
  * A project and what clients show inside it. `projectSessions` (M4),

@@ -7,6 +7,7 @@ use patterm_protocol::palette::{
     CommandTarget, Navigate, RendererAction, RunCommand,
 };
 use patterm_protocol::processes::{CreateProcess, Process, ProcessStatus};
+use patterm_protocol::projects::NewProject;
 use patterm_protocol::workbench::{ProjectWorkbench, WorkbenchSnapshot};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
@@ -16,6 +17,7 @@ use crate::hosts::Supervisor;
 use crate::lifecycle::Lifecycle;
 use crate::socket::Sockets;
 use crate::terminals::Terminals;
+use crate::timeline::Actor;
 use crate::workbench::Workbench;
 use crate::{processes, quit};
 
@@ -113,6 +115,27 @@ pub async fn run(
         }
         quit::quit(terminals, supervisor, lifecycle, sockets).await?;
         return Ok(renderer(RendererAction::Quit));
+    }
+    if id == "project:create" {
+        let path =
+            text(&request.input, "path").ok_or_else(|| refused("Project path is required"))?;
+        let created = crate::projects::create(
+            NewProject {
+                path,
+                name: String::new(),
+                create_directory: false,
+            },
+            &Actor::user(),
+        )
+        .await?;
+        return Ok(CommandResult {
+            navigate: Some(Navigate {
+                project_id: created.project.id,
+                ..Navigate::default()
+            }),
+            refresh: true,
+            ..CommandResult::default()
+        });
     }
     if let Some(rest) = id.strip_prefix("process:") {
         return run_process_command(terminals, rest, &request.input, confirmed).await;

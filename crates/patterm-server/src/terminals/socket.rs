@@ -1,10 +1,14 @@
 //! `patterm:terminal:*` on the `/api/events` socket. Writes to a terminal
-//! (input, size, selection, scrolling, mouse) are for the client that
-//! controls it; reads are for any subscriber.
+//! (input, size, focus, selection, scrolling, mouse) are for the client that
+//! controls it; reads and Stop, which any of the owner's clients may do over
+//! HTTP too, are for any subscriber.
 
 use laravel::container::Inject;
 use patterm_protocol::processes::StoppedProcess;
-use patterm_protocol::terminals::{TerminalRequest, TerminalSubscribe, TerminalSubscribed};
+use patterm_protocol::terminals::{
+    TerminalConfigure, TerminalRequest, TerminalResize, TerminalSize, TerminalSubscribe,
+    TerminalSubscribed,
+};
 use serde_json::{Value, json};
 
 use super::Terminals;
@@ -15,13 +19,8 @@ use crate::socket::{Access, Caller, Lane, Operations, Sockets};
 const MAX_DIMENSION: u16 = 1000;
 
 /// Requests passed to the host's `terminal.process.<method>`.
-const PASSED: [(&str, &str, Access); 13] = [
+const PASSED: [(&str, &str, Access); 11] = [
     ("patterm:terminal:input", "input", Access::Controller),
-    (
-        "patterm:terminal:configure",
-        "configure",
-        Access::Controller,
-    ),
     ("patterm:terminal:select", "select", Access::Controller),
     ("patterm:terminal:scroll", "scroll", Access::Controller),
     ("patterm:terminal:wheel", "wheel", Access::Controller),
@@ -35,8 +34,7 @@ const PASSED: [(&str, &str, Access); 13] = [
         "selection_text",
         Access::Any,
     ),
-    ("patterm:terminal:focus", "focus", Access::Any),
-    ("patterm:terminal:resize", "resize", Access::Controller),
+    ("patterm:terminal:focus", "focus", Access::Controller),
 ];
 
 pub fn register(operations: &mut Operations) {
@@ -66,6 +64,38 @@ pub fn register(operations: &mut Operations) {
             processes::stop(&terminals, &request.process_id).await
         },
     );
+    operations.add(
+        "patterm:terminal:resize",
+        Lane::Ordered,
+        Access::Controller,
+        async |_caller: Caller, request: TerminalResize| {
+            let terminals = laravel::resolve::<Terminals>().await?;
+            resize(&terminals, &request.process_id, &request.size).await
+        },
+    );
+    operations.add(
+        "patterm:terminal:configure",
+        Lane::Ordered,
+        Access::Controller,
+        async |_caller: Caller, request: TerminalConfigure| {
+            let interval = request.target_frame_interval_ms;
+            if !(interval > 0.0 && interval <= 1000.0) {
+                return Err(laravel::abort_with(
+                    laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    "The frame interval must be over 0 and at most 1000 ms",
+                ));
+            }
+            let terminals = laravel::resolve::<Terminals>().await?;
+            terminals
+                .request(
+                    "terminal.process.configure",
+                    &request.process_id,
+                    json!({ "target_frame_interval_ms": interval }),
+                )
+                .await
+                .map_err(super::HostError::into_http)
+        },
+    );
     for (channel, method, access) in PASSED {
         operations.add(
             channel,
@@ -78,13 +108,7 @@ pub fn register(operations: &mut Operations) {
 
 async fn pass(method: &'static str, request: TerminalRequest) -> laravel::Result<Value> {
     let terminals = laravel::resolve::<Terminals>().await?;
-    let mut params = Value::Object(request.params);
-    if method == "resize" {
-        let requested = params["resize_seq"]
-            .as_u64()
-            .and_then(|seq| u32::try_from(seq).ok());
-        params["resize_seq"] = json!(terminals.next_resize_seq(&request.process_id, requested));
-    }
+    let params = Value::Object(request.params);
     terminals
         .request(
             &format!("terminal.process.{method}"),
@@ -118,29 +142,7 @@ async fn subscribe(
     let sized = request.size.filter(|_| controlling);
     let subscribed = async {
         if let Some(size) = &sized {
-            if [size.cols, size.rows]
-                .into_iter()
-                .chain(size.cell_width)
-                .chain(size.cell_height)
-                .any(|dimension| dimension == 0 || dimension > MAX_DIMENSION)
-            {
-                return Err(laravel::abort_with(
-                    laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
-                    "Terminal dimensions must be between 1 and 1000",
-                ));
-            }
-            let mut params = json!({ "cols": size.cols, "rows": size.rows });
-            if let Some(width) = size.cell_width {
-                params["cell_width"] = json!(width);
-            }
-            if let Some(height) = size.cell_height {
-                params["cell_height"] = json!(height);
-            }
-            params["resize_seq"] = json!(terminals.next_resize_seq(&process_id, size.resize_seq));
-            terminals
-                .request("terminal.process.resize", &process_id, params)
-                .await
-                .map_err(super::HostError::into_http)?;
+            resize(&terminals, &process_id, size).await?;
         }
         // The host refuses an unknown terminal, which also checks the ID.
         sync(&terminals, &caller.sockets, &process_id).await
@@ -156,6 +158,37 @@ async fn subscribe(
         controlling,
         resized: sized.is_some(),
     })
+}
+
+/// Sizes a terminal, within 1 to 1000 cells and pixels.
+async fn resize(
+    terminals: &Terminals,
+    process_id: &str,
+    size: &TerminalSize,
+) -> laravel::Result<Value> {
+    if [size.cols, size.rows]
+        .into_iter()
+        .chain(size.cell_width)
+        .chain(size.cell_height)
+        .any(|dimension| dimension == 0 || dimension > MAX_DIMENSION)
+    {
+        return Err(laravel::abort_with(
+            laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "Terminal dimensions must be between 1 and 1000",
+        ));
+    }
+    let mut params = json!({ "cols": size.cols, "rows": size.rows });
+    if let Some(width) = size.cell_width {
+        params["cell_width"] = json!(width);
+    }
+    if let Some(height) = size.cell_height {
+        params["cell_height"] = json!(height);
+    }
+    params["resize_seq"] = json!(terminals.next_resize_seq(process_id, size.resize_seq));
+    terminals
+        .request("terminal.process.resize", process_id, params)
+        .await
+        .map_err(super::HostError::into_http)
 }
 
 /// The host streams a terminal's damage while any client subscribes to it.

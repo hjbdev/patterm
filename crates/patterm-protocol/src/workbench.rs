@@ -139,18 +139,28 @@ pub struct ProjectsPatch {
     pub order: Option<Vec<String>>,
 }
 
-/// A changed project: its summary when that changed, and a patch per list
-/// that changed, keyed by list name (`processes`, `projectSessions`, ...).
-#[derive(Clone, Debug, Serialize, TS)]
+/// A changed project: its summary when that changed, and a patch for each
+/// list that changed.
+#[derive(Clone, Debug, Default, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "workbench.ts")]
 pub struct ProjectPatch {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "unknown")]
     pub project: Option<Value>,
-    #[serde(flatten)]
-    #[ts(skip)]
-    pub lists: std::collections::BTreeMap<String, KeyedPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_sessions: Option<KeyedPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub processes: Option<KeyedPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub worktrees: Option<KeyedPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timers: Option<KeyedPatch>,
 }
 
 /// Changes to one list keyed by `id`. `upsert` holds new and changed items

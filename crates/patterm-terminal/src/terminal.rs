@@ -584,8 +584,11 @@ impl TerminalManager {
             .get("target_frame_interval_ms")
             .and_then(Value::as_f64)
             .unwrap_or(DEFAULT_FRAME_INTERVAL.as_secs_f64() * 1_000.0);
-        let interval = Duration::from_secs_f64((interval_ms / 1_000.0).max(0.001))
-            .clamp(MIN_FRAME_INTERVAL, MAX_FRAME_INTERVAL);
+        // Clamped before the conversion, which panics on huge values.
+        let interval = Duration::from_secs_f64((interval_ms / 1_000.0).clamp(
+            MIN_FRAME_INTERVAL.as_secs_f64(),
+            MAX_FRAME_INTERVAL.as_secs_f64(),
+        ));
         let session = self.session(process_id)?;
         session.frame_interval = interval;
 
