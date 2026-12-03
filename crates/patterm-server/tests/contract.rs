@@ -1099,3 +1099,191 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
     }
     mcp.stop();
 }
+
+fn git(dir: &str, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?}");
+}
+
+#[tokio::test]
+async fn worktrees_diffs_timers_and_uploads_round_trip() {
+    let server = server(None).await;
+    let app = &server.app;
+    let folders = tempfile::tempdir().expect("folders");
+    let repo = folders.path().join("repo");
+    let repo = repo.to_str().expect("UTF-8").to_owned();
+    std::fs::create_dir(&repo).expect("repo");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(format!("{repo}/a.txt"), "one\n").expect("a.txt");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+
+    let get = |path: String| app.get(path).header("host", HOST);
+    let send = |method: &str, path: String, body: serde_json::Value| {
+        let request = match method {
+            "POST" => app.post(path),
+            _ => app.delete(path),
+        };
+        request
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(body)
+    };
+    let project: serde_json::Value = send("POST", "/api/projects".into(), json!({ "path": repo }))
+        .await
+        .assert_ok()
+        .json();
+    let project = project["project"]["id"].as_str().expect("id").to_owned();
+
+    // A new worktree gets a branch and directory from its name.
+    let created: serde_json::Value = send(
+        "POST",
+        format!("/api/projects/{project}/worktrees"),
+        json!({ "name": "Feature One" }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let worktree = created["worktree"]["id"].as_str().expect("id").to_owned();
+    let path = format!("{repo}/.worktrees/feature-one");
+    assert_eq!(
+        created,
+        json!({ "worktree": {
+            "id": worktree, "repoPath": repo, "worktreePath": path, "branch": "patterm/feature-one"
+        } })
+    );
+    send(
+        "POST",
+        format!("/api/projects/{project}/worktrees"),
+        json!({ "name": "Feature One" }),
+    )
+    .await
+    .assert_status(422)
+    .assert_exact_json(json!({ "message": format!("worktree path already exists: {path}") }));
+
+    // Its changes since it split from main, and one file's contents.
+    std::fs::write(format!("{path}/b.txt"), "two\n").expect("b.txt");
+    let diff: serde_json::Value = get(format!("/api/worktrees/{worktree}/diff"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(diff["scope"], "branch");
+    assert_eq!(diff["files"][0]["path"], "b.txt");
+    assert_eq!(diff["files"][0]["status"], "added");
+    assert_eq!(diff["files"][0]["untracked"], true);
+    let file: serde_json::Value = get(format!("/api/worktrees/{worktree}/diff/file?path=b.txt"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(file["oldContents"], serde_json::Value::Null);
+    assert_eq!(file["newContents"], "two\n");
+    get(format!("/api/worktrees/{worktree}/diff/file?path=../a.txt"))
+        .await
+        .assert_status(422);
+
+    // Linking the main checkout registers it; linking it again returns it.
+    let linked: serde_json::Value = send(
+        "POST",
+        format!("/api/projects/{project}/worktrees/link"),
+        json!({ "worktree_path": repo }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    assert_eq!(linked["worktree"]["branch"], "main");
+    send(
+        "POST",
+        format!("/api/projects/{project}/worktrees/link"),
+        json!({ "worktree_path": format!("{repo}/") }),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path(
+        "worktree.id",
+        linked["worktree"]["id"].as_str().expect("id"),
+    );
+    let listed: serde_json::Value = get(format!("/api/projects/{project}/worktrees"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(listed["worktrees"].as_array().map(Vec::len), Some(2));
+
+    // Abandoning forgets the registration; the directory and branch stay.
+    send("DELETE", format!("/api/worktrees/{worktree}"), json!({}))
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "worktree_id": worktree, "abandoned": true, "deleted": false }));
+    assert!(std::path::Path::new(&format!("{path}/b.txt")).exists());
+    git(
+        &repo,
+        &["rev-parse", "--verify", "-q", "patterm/feature-one"],
+    );
+    get(format!("/api/worktrees/{worktree}/diff"))
+        .await
+        .assert_status(404);
+
+    // Timers: a reminder with the default message.
+    send(
+        "POST",
+        "/api/timers".into(),
+        json!({ "seconds": -1, "owner_process_id": "process_1" }),
+    )
+    .await
+    .assert_status(422)
+    .assert_exact_json(json!({ "message": "seconds must be zero or more" }));
+    let timer: serde_json::Value = send(
+        "POST",
+        "/api/timers".into(),
+        json!({ "seconds": 60, "owner_process_id": "process_1", "label": " later " }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    assert_eq!(timer["kind"], "delay");
+    assert_eq!(timer["status"], "pending");
+    assert_eq!(timer["label"], "later");
+    assert_eq!(
+        timer["body"],
+        "[system] Your timer has completed. Please resume from the current state and inspect what changed next."
+    );
+    assert_eq!(
+        timer["firesAtUnixMs"].as_i64().expect("deadline")
+            - timer["createdAtUnixMs"].as_i64().expect("created"),
+        60_000
+    );
+
+    // Uploads keep their bytes under a safe name.
+    let uploaded: serde_json::Value = app
+        .post("/api/upload?name=..%2Fmy%20notes.txt")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .body("hello\n")
+        .await
+        .assert_ok()
+        .json();
+    let stored = uploaded["path"].as_str().expect("path");
+    let uploads = server._data.path().join("uploads");
+    assert!(
+        stored.starts_with(uploads.to_str().expect("UTF-8")),
+        "{stored}"
+    );
+    assert!(stored.ends_with("-my_notes.txt"), "{stored}");
+    assert_eq!(std::fs::read_to_string(stored).expect("upload"), "hello\n");
+    app.post("/api/upload?name=big")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .body(vec![0_u8; 10 * 1024 * 1024 + 1])
+        .await
+        .assert_status(413);
+}
