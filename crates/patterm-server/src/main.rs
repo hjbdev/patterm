@@ -135,12 +135,12 @@ async fn serve() -> anyhow::Result<u8> {
         .scope(async || projects::ensure_personal_project(&config.data_dir).await)
         .await
         .map_err(failed("the Personal project could not be set up"))?;
-    let rebuilt = application
-        .scope(async || search::ensure_index().await)
+    let pruned = application
+        .scope(async || patterm_server::notifications::prune().await)
         .await
-        .map_err(failed("the search index could not be built"))?;
-    if rebuilt {
-        tracing::info!("rebuilt the app search index");
+        .map_err(failed("old notifications could not be pruned"))?;
+    if pruned > 0 {
+        tracing::info!(notifications = pruned, "pruned old notifications");
     }
     // Tool listings read the figures switch without the database.
     application

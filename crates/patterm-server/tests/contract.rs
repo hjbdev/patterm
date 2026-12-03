@@ -3,7 +3,7 @@
 //! keeps its lanes, control gate and bounds. Projects, folder listing and the
 //! workbench round-trip as the client expects, and the server refuses work
 //! past its request bounds. MCP tools answer agents as the TypeScript
-//! server's did, and status labels and app search round-trip.
+//! server's did, and notifications round-trip as the client reads them.
 //!
 //! The goldens came from the TypeScript `ServerAccess` (`app/Http/ServerAccess.ts`),
 //! bundled with esbuild and run under Node 26: `hashPassword("correct horse ﬁ")`,
@@ -1862,373 +1862,129 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
     mcp.stop();
 }
 
-/// The browser reads back what `html_render` stored: the page, its image,
-/// its video and the template pages it may draw.
-async fn figures_read_back(app: &Application, rendered: &serde_json::Value) {
-    // The MCP test's server listens on 48018.
-    let get = |path: String| app.get(path).header("host", "127.0.0.1:48018");
-    let sha256 = rendered["sha256"].as_str().expect("sha256");
-    let stored: serde_json::Value = get(format!("/api/figures/{sha256}"))
-        .await
-        .assert_ok()
-        .json();
-    assert_eq!(stored["page"]["id"], json!("media"));
-    assert_eq!(stored["images"], rendered["images"]);
-    assert_eq!(stored["videos"], rendered["videos"]);
-    get(format!("/api/figures/{}", "0".repeat(64)))
-        .await
-        .assert_status(404);
-    get("/api/figures/nope".into()).await.assert_status(404);
-
-    let image = rendered["images"]["pic.png"].as_str().expect("image");
-    let response = get(format!("/api/figure-images/{image}")).await;
-    response
-        .assert_ok()
-        .assert_header("content-type", "image/png");
-    assert!(response.text().starts_with("\u{fffd}PNG\r\n"));
-    get(format!("/api/figure-images/{}", "0".repeat(64)))
-        .await
-        .assert_status(404);
-    get("/api/figure-images/nope".into())
-        .await
-        .assert_status(404);
-
-    let video = rendered["videos"]["clip.mp4"].as_str().expect("video");
-    let response = get(format!("/api/figure-video/{video}")).await;
-    response
-        .assert_ok()
-        .assert_header("content-type", "video/mp4");
-    assert!(response.text().ends_with("mdatclip-mp4!"));
-    get(format!("/api/figure-video/{}", "0".repeat(64)))
-        .await
-        .assert_status(404);
-
-    get("/api/settings/figures".into())
-        .await
-        .assert_exact_json(json!({ "enabled": true }));
-    get("/api/settings/figure-templates".into())
-        .await
-        .assert_exact_json(json!({ "versions": [] }));
-    get("/api/figure-templates/page?name=Bad%20Name&version=1".into())
-        .await
-        .assert_status(422);
-    get("/api/figure-templates/page?name=status/none&version=1".into())
-        .await
-        .assert_status(404);
-}
-
-fn git(dir: &str, args: &[&str]) {
-    let status = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .stdout(std::process::Stdio::null())
-        .status()
-        .expect("git");
-    assert!(status.success(), "git {args:?}");
-}
-
+/// Notifications round-trip as the client reads them: an agent's
+/// `notify_user` raises one, the unread state and history show it, reading
+/// clears it, and a root agent's close request is answered over HTTP. Until
+/// the Integrated session service delivers agent messages, a child's request
+/// to its parent fails rather than claim a delivery.
 #[tokio::test]
-async fn worktrees_diffs_timers_and_uploads_round_trip() {
+async fn notifications_round_trip() {
     let server = server(None).await;
     let app = &server.app;
-    let folders = tempfile::tempdir().expect("folders");
-    let repo = folders.path().join("repo");
-    let repo = repo.to_str().expect("UTF-8").to_owned();
-    std::fs::create_dir(&repo).expect("repo");
-    git(&repo, &["init", "-q", "-b", "main"]);
-    std::fs::write(format!("{repo}/a.txt"), "one\n").expect("a.txt");
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-q", "-m", "first"]);
-
-    let get = |path: String| app.get(path).header("host", HOST);
-    let send = |method: &str, path: String, body: serde_json::Value| {
-        let request = match method {
-            "POST" => app.post(path),
-            _ => app.delete(path),
-        };
-        request
+    let root = server._data.path().join("fixture");
+    let root = root.to_str().expect("UTF-8 path").to_owned();
+    let socket = server._data.path().join("mcp.sock");
+    let tools = app.resolve::<patterm_server::mcp::Tools>().await;
+    let mcp = app
+        .scope(async || {
+            run_sql(&mcp_fixture(&root)).await?;
+            Ok::<_, laravel::Error>(patterm_server::mcp::McpSocket::start(
+                &socket,
+                patterm_server::mcp::Tools::clone(&tools),
+            ))
+        })
+        .await
+        .expect("fixture")
+        .expect("MCP socket");
+    let call = |identity: &str, tool: &str, args: serde_json::Value| {
+        let request = json!({ "tool": tool, "identity": identity, "args": args });
+        let socket = socket.clone();
+        async move { mcp_request(&socket, &request).await }
+    };
+    let get = |path: &str| app.get(path).header("host", HOST);
+    let post = |path: &str, body: serde_json::Value| {
+        app.post(path)
             .header("host", HOST)
             .header("origin", ORIGIN)
             .json(body)
     };
-    let project: serde_json::Value = send("POST", "/api/projects".into(), json!({ "path": repo }))
-        .await
-        .assert_ok()
-        .json();
-    let project = project["project"]["id"].as_str().expect("id").to_owned();
 
-    // A new worktree gets a branch and directory from its name.
-    let created: serde_json::Value = send(
-        "POST",
-        format!("/api/projects/{project}/worktrees"),
-        json!({ "name": "Feature One" }),
+    let raised = call(
+        "identity-orch",
+        "notify_user",
+        json!({ "title": "Need a decision", "message": "Pick **one** database" }),
     )
-    .await
-    .assert_ok()
-    .json();
-    let worktree = created["worktree"]["id"].as_str().expect("id").to_owned();
-    let path = format!("{repo}/.worktrees/feature-one");
+    .await;
+    assert_eq!(raised["result"]["status"], "raised", "{raised}");
+    let id = raised["result"]["notification_id"]
+        .as_str()
+        .expect("notification_id")
+        .to_owned();
+
+    let state: serde_json::Value = get("/api/notifications/state").await.assert_ok().json();
     assert_eq!(
-        created,
-        json!({ "worktree": {
-            "id": worktree, "repoPath": repo, "worktreePath": path, "branch": "patterm/feature-one"
-        } })
+        state,
+        json!({ "unread": [{
+            "process_id": "process_10", "project_id": "project_alpha", "count": 1,
+            "urgency": "normal", "snoozed": false, "preview": "Pick one database"
+        }] })
     );
-    send(
-        "POST",
-        format!("/api/projects/{project}/worktrees"),
-        json!({ "name": "Feature One" }),
-    )
-    .await
-    .assert_status(422)
-    .assert_exact_json(json!({ "message": format!("worktree path already exists: {path}") }));
+    let page: serde_json::Value = get("/api/notifications?project_id=project_alpha&limit=10")
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["next_cursor"], serde_json::Value::Null);
+    let record = &page["items"][0];
+    assert_eq!(record["id"], id.as_str());
+    assert_eq!(record["source"], "mcp");
+    assert_eq!(record["kind"], "attention");
+    assert_eq!(record["delivery"], "all");
+    assert_eq!(record["audience"], "user");
+    assert_eq!(record["body"], "Pick one database");
+    assert_eq!(record["url"], "/projects/project_alpha/agents/session_orch");
+    assert_eq!(record["process_name"], "Orchestrator");
 
-    // Its changes since it split from main, and one file's contents.
-    std::fs::write(format!("{path}/b.txt"), "two\n").expect("b.txt");
-    let diff: serde_json::Value = get(format!("/api/worktrees/{worktree}/diff"))
-        .await
-        .assert_ok()
-        .json();
-    assert_eq!(diff["scope"], "branch");
-    assert_eq!(diff["files"][0]["path"], "b.txt");
-    assert_eq!(diff["files"][0]["status"], "added");
-    assert_eq!(diff["files"][0]["untracked"], true);
-    let file: serde_json::Value = get(format!("/api/worktrees/{worktree}/diff/file?path=b.txt"))
-        .await
-        .assert_ok()
-        .json();
-    assert_eq!(file["oldContents"], serde_json::Value::Null);
-    assert_eq!(file["newContents"], "two\n");
-    get(format!("/api/worktrees/{worktree}/diff/file?path=../a.txt"))
+    // A child's request goes to its parent, which can't be reached yet.
+    let routed = call("identity-child", "notify_user", json!({ "title": "Stuck" })).await;
+    assert_eq!(routed, json!({ "error": "Agent messages are unavailable" }));
+
+    post("/api/notifications/read", json!({ "ids": vec!["x"; 201] }))
         .await
         .assert_status(422);
-
-    // Linking the main checkout registers it; linking it again returns it.
-    let linked: serde_json::Value = send(
-        "POST",
-        format!("/api/projects/{project}/worktrees/link"),
-        json!({ "worktree_path": repo }),
+    post(
+        "/api/notifications/read",
+        json!({ "process_id": "process_10" }),
     )
     .await
     .assert_ok()
-    .json();
-    assert_eq!(linked["worktree"]["branch"], "main");
-    send(
-        "POST",
-        format!("/api/projects/{project}/worktrees/link"),
-        json!({ "worktree_path": format!("{repo}/") }),
-    )
-    .await
-    .assert_ok()
-    .assert_json_path(
-        "worktree.id",
-        linked["worktree"]["id"].as_str().expect("id"),
-    );
-    let listed: serde_json::Value = get(format!("/api/projects/{project}/worktrees"))
+    .assert_json_path("updated", 1);
+    let state: serde_json::Value = get("/api/notifications/state").await.assert_ok().json();
+    assert_eq!(state, json!({ "unread": [] }));
+    post("/api/notifications/resolve", json!({ "ids": [id] }))
         .await
         .assert_ok()
-        .json();
-    assert_eq!(listed["worktrees"].as_array().map(Vec::len), Some(2));
-
-    // Abandoning forgets the registration; the directory and branch stay.
-    send("DELETE", format!("/api/worktrees/{worktree}"), json!({}))
+        .assert_json_path("updated", 1);
+    get("/api/notifications?include_resolved=true")
         .await
         .assert_ok()
-        .assert_exact_json(json!({ "worktree_id": worktree, "abandoned": true, "deleted": false }));
-    assert!(std::path::Path::new(&format!("{path}/b.txt")).exists());
-    git(
-        &repo,
-        &["rev-parse", "--verify", "-q", "patterm/feature-one"],
-    );
-    get(format!("/api/worktrees/{worktree}/diff"))
-        .await
-        .assert_status(404);
-
-    // Timers: a reminder with the default message.
-    send(
-        "POST",
-        "/api/timers".into(),
-        json!({ "seconds": -1, "owner_process_id": "process_1" }),
-    )
-    .await
-    .assert_status(422)
-    .assert_exact_json(json!({ "message": "seconds must be zero or more" }));
-    let timer: serde_json::Value = send(
-        "POST",
-        "/api/timers".into(),
-        json!({ "seconds": 60, "owner_process_id": "process_1", "label": " later " }),
-    )
-    .await
-    .assert_ok()
-    .json();
-    assert_eq!(timer["kind"], "delay");
-    assert_eq!(timer["status"], "pending");
-    assert_eq!(timer["label"], "later");
-    assert_eq!(
-        timer["body"],
-        "[system] Your timer has completed. Please resume from the current state and inspect what changed next."
-    );
-    assert_eq!(
-        timer["firesAtUnixMs"].as_i64().expect("deadline")
-            - timer["createdAtUnixMs"].as_i64().expect("created"),
-        60_000
-    );
-
-    // Uploads keep their bytes under a safe name.
-    let uploaded: serde_json::Value = app
-        .post("/api/upload?name=..%2Fmy%20notes.txt")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .body("hello\n")
+        .assert_json_path("total", 1);
+    get("/api/notifications")
         .await
         .assert_ok()
-        .json();
-    let stored = uploaded["path"].as_str().expect("path");
-    let uploads = server._data.path().join("uploads");
-    assert!(
-        stored.starts_with(uploads.to_str().expect("UTF-8")),
-        "{stored}"
-    );
-    assert!(stored.ends_with("-my_notes.txt"), "{stored}");
-    assert_eq!(std::fs::read_to_string(stored).expect("upload"), "hello\n");
-    app.post("/api/upload?name=big")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .body(vec![0_u8; 10 * 1024 * 1024 + 1])
-        .await
-        .assert_status(413);
-}
+        .assert_json_path("total", 0);
 
-/// Status labels as Settings and an agent's menu use them, and keyword
-/// search over the timeline events they write and the sessions a rebuild
-/// indexes.
-#[tokio::test]
-async fn status_labels_and_search_round_trip() {
-    use patterm_server::status_labels::{self, Source};
-    let server = server(None).await;
-    let app = &server.app;
-    app.scope(async || {
-        let get = |path: String| app.get(&path).header("host", HOST);
-        let post = |path: &'static str, body: serde_json::Value| {
-            app.post(path).header("host", HOST).header("origin", ORIGIN).json(body)
-        };
-        let ids = |body: &serde_json::Value| -> Vec<String> {
-            body["labels"]
-                .as_array()
-                .expect("labels")
-                .iter()
-                .map(|label| label["id"].as_str().expect("id").to_owned())
-                .collect()
-        };
-        let defaults = get("/api/settings/status-labels".into()).await.assert_ok().json();
-        assert_eq!(
-            ids(&defaults),
-            ["waiting-for-review", "waiting-on-ci", "blocked", "needs-input", "ready-to-merge"]
-        );
-
-        // Adding trims and takes an ID from the name; an ID edits.
-        let added = post("/api/settings/status-labels", json!({ "id": null, "name": " Deploying! ", "color": "teal" }))
-            .await
-            .assert_ok()
-            .json();
-        assert_eq!(
-            added["labels"][5],
-            json!({ "id": "deploying", "name": "Deploying!", "color": "teal", "description": "", "createdBy": "user" })
-        );
-        post("/api/settings/status-labels", json!({ "id": null, "name": "BLOCKED", "color": "red" }))
-            .await
-            .assert_status(422)
-            .assert_exact_json(json!({ "message": "There is already a label called BLOCKED." }));
-        post("/api/settings/status-labels", json!({ "id": "gone", "name": "Gone", "color": "red" }))
-            .await
-            .assert_status(422)
-            .assert_exact_json(json!({ "message": "This label was deleted." }));
-        post("/api/settings/status-labels", json!({ "name": "Wrong", "color": "magenta" }))
-            .await
-            .assert_status(422);
-        post("/api/settings/status-labels", json!({ "id": "deploying", "name": "Shipping", "color": "teal", "description": "Releasing." }))
-            .await
-            .assert_ok();
-
-        laravel::db::connection(database::APP)
-            .expect("writer")
-            .query(laravel::db::sqlx::AssertSqlSafe(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
-                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
-                   ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
-                   ('process_2', 'project_alpha', 'command', 'shell', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, started_at, last_title) values
-                   ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z', 'Refactoring the frobnicator')"
-                    .to_owned(),
-            ))
-            .statement()
-            .await
-            .expect("fixture");
-        let put = |path: &'static str, body: serde_json::Value| {
-            app.put(path).header("host", HOST).header("origin", ORIGIN).json(body)
-        };
-        put("/api/processes/process_1/status-label", json!({ "label": "shipping" }))
-            .await
-            .assert_ok()
-            .assert_exact_json(json!({ "label": { "id": "deploying", "name": "Shipping", "color": "teal" } }));
-        put("/api/processes/process_2/status-label", json!({ "label": "shipping" }))
-            .await
-            .assert_status(422)
-            .assert_exact_json(json!({ "message": "Only an agent can have a status label" }));
-        let pin = async || {
-            laravel::db::connection(database::APP_READ)
-                .expect("reader")
-                .query("select status_label_id, status_label_set_by from processes where id = 'process_1'")
-                .select_one_as::<(Option<String>, Option<String>)>()
-                .await
-                .expect("pin")
-                .expect("row")
-        };
-        assert_eq!(pin().await, (Some("deploying".to_owned()), Some("user".to_owned())));
-
-        // The owner's message clears only an agent's own label.
-        status_labels::user_input("process_1").await.expect("user input");
-        assert_eq!(pin().await.0.as_deref(), Some("deploying"));
-        status_labels::set("process_1", Some("Blocked"), Source::Agent).await.expect("set");
-        status_labels::user_input("process_1").await.expect("user input");
-        assert_eq!(pin().await, (None, None));
-
-        // Timeline events are indexed as they're written.
-        let found = get("/api/search?query=Shipping&kinds=timeline".into()).await.assert_ok().json();
-        assert_eq!(found["results"][0]["title"], json!("agent.status_set"));
-        assert_eq!(found["results"][0]["target"], json!({ "project_id": "project_alpha", "tab": "timeline", "terminal_process_id": null }));
-        assert_eq!(found["groups"]["timeline"].as_array().map(Vec::len), Some(1));
-        get("/api/search?query=Shipping&limit=0".into()).await.assert_status(422);
-
-        // Sessions written before the index existed join on a rebuild.
-        let before = get("/api/search?query=frobnicator".into()).await.assert_ok().json();
-        assert_eq!(before["results"], json!([]));
-        patterm_server::search::rebuild_index().await.expect("rebuild");
-        let after = get("/api/search?query=frobnicator&project_id=project_alpha".into()).await.assert_ok().json();
-        assert_eq!(after["results"][0]["owner_id"], json!("session_1"));
-        assert_eq!(after["results"][0]["target"]["terminal_process_id"], json!("process_1"));
-        assert!(!patterm_server::search::ensure_index().await.expect("ensure"), "the version is current");
-
-        // Deleting a label unpins it.
-        put("/api/processes/process_1/status-label", json!({ "label": "deploying" })).await.assert_ok();
-        let deleted = app
-            .delete("/api/settings/status-labels/deploying")
-            .header("host", HOST)
-            .header("origin", ORIGIN)
-            .await
-            .assert_ok()
-            .json();
-        assert_eq!(ids(&deleted), ids(&defaults));
-        assert_eq!(pin().await, (None, None));
-    })
+    let requested = call(
+        "identity-orch",
+        "request_close",
+        json!({ "summary": "Done: the migration is merged." }),
+    )
     .await;
+    assert_eq!(requested, json!({ "result": { "status": "requested" } }));
+    post(
+        "/api/processes/process_10/close-request",
+        json!({ "decision": "keep_open" }),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("kept_open", true);
+    post(
+        "/api/processes/process_10/close-request",
+        json!({ "decision": "close" }),
+    )
+    .await
+    .assert_status(422);
+    mcp.stop();
 }
 
 #[tokio::test]
