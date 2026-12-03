@@ -112,6 +112,20 @@ pub async fn for_workbench(project_id: &str, since: &str) -> laravel::Result<Vec
         .collect()
 }
 
+/// A shell or command in a project, whatever its status.
+pub async fn in_project(project_id: &str, process_id: &str) -> laravel::Result<Option<Process>> {
+    db::connection(APP_READ)?
+        .query(select_rows!(
+            "where project_id = ? and id = ? and kind != 'agent'"
+        ))
+        .bind(project_id)
+        .bind(process_id)
+        .select_one_as::<Row>()
+        .await?
+        .map(Row::into_process)
+        .transpose()
+}
+
 pub async fn create(
     terminals: &Terminals,
     input: CreateProcess,

@@ -80,8 +80,8 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(Sockets::new(operations));
         })
         .with_events(|events, _| {
-            events.listen(workbench::count_changes);
             events.listen(http::send_data_changes);
+            events.listen(workbench::invalidate_on_change);
         })
         .with_middleware(|middleware, _| {
             // The API takes JSON as sent: no trimming, no "" -> null.

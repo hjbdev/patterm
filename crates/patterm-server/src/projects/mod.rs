@@ -96,6 +96,15 @@ pub async fn list() -> laravel::Result<Vec<Project>> {
     Ok(rows.into_iter().map(Project::from).collect())
 }
 
+/// Each project's context revision, by ID.
+pub async fn context_revisions() -> laravel::Result<std::collections::HashMap<String, i64>> {
+    let rows: Vec<(String, i64)> = db::connection(APP_READ)?
+        .query("select id, context_revision from projects")
+        .select_as()
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// One of the owner's projects, or 404.
 pub async fn find(project_id: &str) -> laravel::Result<Project> {
     db::connection(APP_READ)?

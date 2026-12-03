@@ -8,6 +8,8 @@ use laravel::context::Context;
 use laravel::event::Event;
 use patterm_protocol::socket::ServerEvent;
 
+use patterm_protocol::changes::ChangeTopic;
+
 use crate::events::DataChanged;
 use crate::socket::{self, Sockets};
 
@@ -37,7 +39,14 @@ pub async fn connect(
 }
 
 pub async fn send_data_changes(event: Event<DataChanged>, sockets: Inject<Sockets>) {
-    sockets.broadcast(&ServerEvent::DataChanged {
-        topics: event.topics.clone(),
-    });
+    // Workbench changes reach clients as patches.
+    let topics: Vec<_> = event
+        .topics
+        .iter()
+        .copied()
+        .filter(|topic| *topic != ChangeTopic::Workbench)
+        .collect();
+    if !topics.is_empty() {
+        sockets.broadcast(&ServerEvent::DataChanged { topics });
+    }
 }

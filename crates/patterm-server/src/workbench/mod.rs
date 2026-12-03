@@ -1,0 +1,208 @@
+//! The workbench snapshot clients load, and the versioned patches that keep
+//! it current. Each rebuild compares against the last snapshot sent, so a
+//! change nobody announced still reaches clients with the next one.
+
+mod patch;
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use laravel::container::Inject;
+use laravel::event::Event;
+use laravel::time::{SignedDuration, Timestamp};
+use patterm_protocol::changes::ChangeTopic;
+use patterm_protocol::settings::SidebarState;
+use patterm_protocol::socket::ServerEvent;
+use patterm_protocol::workbench::{
+    ProjectWorkbench, WorkbenchPatch, WorkbenchProject, WorkbenchRead, WorkbenchRecord,
+    WorkbenchRecordQuery, WorkbenchSince, WorkbenchSnapshot,
+};
+use serde_json::Value;
+use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
+
+use crate::events::DataChanged;
+use crate::socket::Sockets;
+use crate::terminals::Terminals;
+use crate::{processes, projects};
+
+/// Changes within this window share one rebuild...
+const DEBOUNCE: Duration = Duration::from_millis(16);
+/// ...but a steady stream of them still publishes this often.
+const MAX_DELAY: Duration = Duration::from_millis(100);
+/// Patches kept for clients that reconnect or catch up.
+const HISTORY: usize = 64;
+/// Processes that ended longer ago than this leave the snapshot.
+const HISTORY_WINDOW: SignedDuration = SignedDuration::from_hours(24);
+
+pub struct Workbench {
+    epoch: String,
+    state: Mutex<State>,
+    invalidated: Notify,
+}
+
+#[derive(Default)]
+struct State {
+    /// The snapshot last sent, typed and as compared.
+    current: Option<(WorkbenchSnapshot, Value)>,
+    version: u64,
+    history: VecDeque<WorkbenchPatch>,
+    /// A change arrived that the current snapshot may not show.
+    dirty: bool,
+}
+
+impl Default for Workbench {
+    fn default() -> Self {
+        Self {
+            epoch: laravel::str::uuid().to_string(),
+            state: Mutex::default(),
+            invalidated: Notify::new(),
+        }
+    }
+}
+
+impl Workbench {
+    /// Rebuilds shortly after each change, publishing one patch per burst.
+    pub async fn run(workbench: Inject<Self>) {
+        loop {
+            workbench.invalidated.notified().await;
+            let first = Instant::now();
+            loop {
+                let wait =
+                    DEBOUNCE.min((first + MAX_DELAY).saturating_duration_since(Instant::now()));
+                tokio::select! {
+                    () = workbench.invalidated.notified() => {}
+                    () = tokio::time::sleep(wait) => break,
+                }
+            }
+            if let Err(error) = workbench.flush().await {
+                tracing::warn!(%error, "the workbench could not be rebuilt");
+            }
+        }
+    }
+
+    pub async fn invalidate(&self) {
+        self.state.lock().await.dirty = true;
+        self.invalidated.notify_one();
+    }
+
+    /// What a client holding `since` lacks. Pending changes publish first,
+    /// so this answer and the patches other clients get agree.
+    pub async fn read(&self, since: WorkbenchSince) -> laravel::Result<WorkbenchRead> {
+        self.flush().await?;
+        let state = self.state.lock().await;
+        let (epoch, version) = (self.epoch.clone(), state.version);
+        if since.epoch.as_deref() == Some(&self.epoch)
+            && let Some(held) = since.version
+        {
+            if held == version {
+                return Ok(WorkbenchRead::Current {
+                    epoch,
+                    version,
+                    current: true,
+                });
+            }
+            if let Some(first) = state.history.iter().position(|patch| patch.from == held) {
+                return Ok(WorkbenchRead::Patches {
+                    epoch,
+                    version,
+                    patches: state.history.range(first..).cloned().collect(),
+                });
+            }
+        }
+        let Some((snapshot, _)) = state.current.clone() else {
+            return Err(laravel::abort_with(
+                laravel::http::StatusCode::SERVICE_UNAVAILABLE,
+                "The workbench is not built yet",
+            ));
+        };
+        Ok(WorkbenchRead::Snapshot {
+            snapshot,
+            epoch,
+            version,
+        })
+    }
+
+    /// Rebuilds when a change is pending or nothing was built yet, and
+    /// sends any difference to every client.
+    async fn flush(&self) -> laravel::Result<()> {
+        let mut state = self.state.lock().await;
+        if state.current.is_some() && !state.dirty {
+            return Ok(());
+        }
+        state.dirty = false;
+        let snapshot = self.build().await?;
+        let json = serde_json::to_value(&snapshot)?;
+        let changes = state
+            .current
+            .as_ref()
+            .and_then(|(_, previous)| patch::diff(previous, &json));
+        state.current = Some((snapshot, json));
+        let Some(changes) = changes else {
+            return Ok(());
+        };
+        let patch = WorkbenchPatch {
+            epoch: self.epoch.clone(),
+            from: state.version,
+            to: state.version + 1,
+            changes,
+        };
+        state.version = patch.to;
+        if state.history.len() == HISTORY {
+            state.history.pop_front();
+        }
+        state.history.push_back(patch.clone());
+        laravel::resolve::<Sockets>()
+            .await?
+            .broadcast(&ServerEvent::WorkbenchPatch(Box::new(patch)));
+        Ok(())
+    }
+
+    async fn build(&self) -> laravel::Result<WorkbenchSnapshot> {
+        let since = crate::time::iso(Timestamp::now().saturating_sub(HISTORY_WINDOW)?);
+        let revisions = projects::context_revisions().await?;
+        let mut workbench = Vec::new();
+        for project in projects::list().await? {
+            workbench.push(ProjectWorkbench {
+                processes: processes::for_workbench(&project.id, &since).await?,
+                project: WorkbenchProject {
+                    context_revision: revisions.get(&project.id).copied().unwrap_or_default(),
+                    project,
+                },
+                project_sessions: Vec::new(),
+                worktrees: Vec::new(),
+                timers: Vec::new(),
+            });
+        }
+        Ok(WorkbenchSnapshot {
+            projects: workbench,
+            harnesses: Vec::new(),
+            sidebar_state: crate::settings::read::<SidebarState>().await?,
+            terminal_available: laravel::resolve::<Terminals>().await?.available(),
+        })
+    }
+}
+
+/// A process whether or not the snapshot still lists it.
+pub async fn record(query: WorkbenchRecordQuery) -> laravel::Result<WorkbenchRecord> {
+    let process = match &query.process_id {
+        Some(process_id) => processes::in_project(&query.project_id, process_id).await?,
+        None => None,
+    };
+    Ok(WorkbenchRecord {
+        session: None,
+        process,
+    })
+}
+
+/// Context writes bump a project's revision, which clients read from the
+/// workbench, so they rebuild it too.
+pub async fn invalidate_on_change(event: Event<DataChanged>, workbench: Inject<Workbench>) {
+    if event
+        .topics
+        .iter()
+        .any(|topic| matches!(topic, ChangeTopic::Workbench | ChangeTopic::Context))
+    {
+        workbench.invalidate().await;
+    }
+}

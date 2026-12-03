@@ -1,6 +1,5 @@
 //! `/api/projects`: list, create, rename, logos and remove; and
-//! `/api/directories`, for choosing a new project's folder; and the
-//! `/api/workbench` snapshot.
+//! `/api/directories`, for choosing a new project's folder.
 
 use laravel::container::Inject;
 use laravel::http::{Json, NoContent};
@@ -9,14 +8,12 @@ use patterm_protocol::directories::{DirectoryListing, DirectoryQuery};
 use patterm_protocol::projects::{
     CreatedProject, LogoCandidates, NewProject, Project, ProjectLogo, ProjectRename,
 };
-use patterm_protocol::workbench::WorkbenchSnapshot;
 
 use super::{ApiJson, ApiQuery};
 use crate::directories;
 use crate::projects::{self, LaunchFence};
 use crate::terminals::Terminals;
 use crate::timeline::Actor;
-use crate::workbench::Workbench;
 
 pub fn routes(route: &mut Router) {
     route.get("/projects", index);
@@ -26,7 +23,6 @@ pub fn routes(route: &mut Router) {
     route.put("/projects/{project}/logo", set_logo);
     route.delete("/projects/{project}", destroy);
     route.get("/directories", directories);
-    route.get("/workbench", workbench);
 }
 
 async fn index() -> laravel::Result<Json<Vec<Project>>> {
@@ -74,8 +70,4 @@ async fn directories(
     ApiQuery(query): ApiQuery<DirectoryQuery>,
 ) -> laravel::Result<Json<DirectoryListing>> {
     Ok(Json(directories::list(query).await?))
-}
-
-async fn workbench(workbench: Inject<Workbench>) -> laravel::Result<Json<WorkbenchSnapshot>> {
-    Ok(Json(workbench.snapshot().await?))
 }

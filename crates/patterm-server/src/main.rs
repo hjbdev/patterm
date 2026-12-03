@@ -21,6 +21,7 @@ use patterm_server::runtime_lock::RuntimeLock;
 use patterm_server::socket::Sockets;
 
 use patterm_server::terminals::{self, Terminals, frames};
+use patterm_server::workbench::Workbench;
 use patterm_server::{backup, configure, database, processes, projects};
 
 /// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
@@ -96,6 +97,10 @@ async fn serve() -> anyhow::Result<u8> {
     let sockets = application.resolve::<Sockets>().await;
     let terminals = application.resolve::<Terminals>().await;
     start_terminals(&application, &terminals, &sockets).await?;
+    let workbench = application.resolve::<Workbench>().await;
+    application
+        .scope(async || laravel::task::spawn(Workbench::run(workbench)))
+        .await;
 
     let router = application
         .clone()

@@ -11,6 +11,7 @@ mod processes;
 mod projects;
 mod session;
 mod settings;
+mod workbench;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -52,6 +53,7 @@ pub fn api_routes(route: &mut Router) {
         settings::routes(route);
         projects::routes(route);
         processes::routes(route);
+        workbench::routes(route);
     });
 }
 
