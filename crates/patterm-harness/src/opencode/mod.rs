@@ -19,8 +19,10 @@ mod controls;
 mod launch;
 mod mcp;
 mod prompt;
+mod requests;
 mod snapshot;
 mod stream;
+mod tasks;
 mod token;
 mod transport;
 
@@ -44,10 +46,11 @@ pub use prompt::{
     Admission, AdmitGuard, MemoryUpdate, Prompt, PromptFile, PromptOutcome, QueueAction,
     TrackedPrompt, TrackedState,
 };
+pub use requests::PendingRequest;
 pub use snapshot::{
-    OlderRows, OpenCodeSnapshot, OpenCodeTask, OpenCodeUsage, PendingRequest, QueueDelivery,
-    Queued, SubagentRows, TaskOutput, TaskStatus,
+    OlderRows, OpenCodeSnapshot, OpenCodeUsage, QueueDelivery, Queued, SubagentRows,
 };
+pub use tasks::{OpenCodeTask, TaskOutput, TaskStatus};
 pub use token::BridgeToken;
 
 use crate::{Event, lock};
@@ -283,6 +286,7 @@ pub struct OpenCodeSession {
     shared: Arc<Shared>,
     id: String,
     cli: Cli,
+    attachment: u64,
 }
 
 struct Shared {
@@ -326,9 +330,13 @@ struct State {
     directories: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
     cli_versions: HashMap<PathBuf, (launch::Stamp, Option<String>)>,
     stream: Stream,
+    // Numbers attachments and their subscriptions, so nothing left over
+    // from a replaced attachment matches its replacement.
+    generations: u64,
 }
 
 struct Session {
+    attachment: u64,
     spec: SessionSpec,
     out: Outbox,
     // The user's picks this run. The native session is authoritative: a
@@ -350,7 +358,6 @@ struct Session {
     goal_events: u64,
     // Stream-derived state lives as long as the subscription.
     watch: Option<Watch>,
-    watches: u64,
 }
 
 struct Outbox {
@@ -396,6 +403,7 @@ impl OpenCodeDaemon {
                 directories: HashMap::new(),
                 cli_versions: HashMap::new(),
                 stream: Stream::default(),
+                generations: 0,
             }),
             discovery: tokio::sync::Mutex::new(None),
             replacing: tokio::sync::Mutex::new(()),
@@ -407,7 +415,7 @@ impl OpenCodeDaemon {
     /// Attaches a launched session. Its events arrive on the returned channel
     /// once [`OpenCodeSession::subscribe`] has joined the daemon's stream;
     /// its only reader must keep draining it. One handle per native session:
-    /// a second replaces what the first held.
+    /// a second replaces what the first held and leaves the first inactive.
     pub fn session(
         &self,
         spec: SessionSpec,
@@ -416,6 +424,8 @@ impl OpenCodeDaemon {
         mpsc::UnboundedReceiver<Event<OpenCodeEvent>>,
     ) {
         let (events, receiver) = mpsc::unbounded_channel();
+        let mut state = lock(&self.shared.state);
+        state.generations += 1;
         let session = OpenCodeSession {
             shared: self.shared.clone(),
             id: spec.session_id.clone(),
@@ -423,10 +433,12 @@ impl OpenCodeDaemon {
                 executable: spec.executable.clone(),
                 cwd: spec.cwd.clone(),
             },
+            attachment: state.generations,
         };
-        lock(&self.shared.state).sessions.insert(
+        state.sessions.insert(
             spec.session_id.clone(),
             Session {
+                attachment: session.attachment,
                 spec,
                 out: Outbox {
                     events,
@@ -442,9 +454,9 @@ impl OpenCodeDaemon {
                 goal: None,
                 goal_events: 0,
                 watch: None,
-                watches: 0,
             },
         );
+        drop(state);
         (session, receiver)
     }
 }
@@ -454,12 +466,18 @@ impl OpenCodeSession {
         &self.id
     }
 
-    fn state<T>(&self, read: impl FnOnce(&mut Session) -> T) -> Result<T, OpenCodeError> {
-        lock(&self.shared.state)
+    // What Patterm holds for this handle, until it is dropped or a later
+    // attachment of the same native session replaces it.
+    fn held<'a>(&self, state: &'a mut State) -> Result<&'a mut Session, OpenCodeError> {
+        state
             .sessions
             .get_mut(&self.id)
-            .map(read)
+            .filter(|session| session.attachment == self.attachment)
             .ok_or_else(|| OpenCodeError::refused("OpenCode Integrated session is not active"))
+    }
+
+    fn state<T>(&self, read: impl FnOnce(&mut Session) -> T) -> Result<T, OpenCodeError> {
+        self.held(&mut lock(&self.shared.state)).map(read)
     }
 
     fn route(&self, rest: &str) -> String {
@@ -474,8 +492,10 @@ impl OpenCodeSession {
 impl Drop for OpenCodeSession {
     fn drop(&mut self) {
         let mut state = lock(&self.shared.state);
-        state.unwatch(&self.id);
-        state.sessions.remove(&self.id);
+        if self.held(&mut state).is_ok() {
+            state.unwatch(&self.id);
+            state.sessions.remove(&self.id);
+        }
     }
 }
 

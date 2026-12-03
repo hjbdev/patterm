@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 use super::activity::{self, Activity, Execution, Job, execution_event, is_request};
-use super::transport::{Cli, MAX_RESPONSE_BYTES};
+use super::transport::MAX_RESPONSE_BYTES;
 use super::{
     NativeEvent, OpenCodeError, OpenCodeEvent, OpenCodeSession, Shared, State, Subagent, Watch,
     goal, native_time, subagent_session,
@@ -52,10 +52,28 @@ impl OpenCodeSession {
     /// cannot be opened; a later drop is retried and reported as events.
     pub async fn subscribe(&self) -> Result<(), OpenCodeError> {
         self.shared.daemon().await?;
-        let generation = lock(&self.shared.state).watch(&self.id, &self.shared, &self.cli)?;
+        let generation = {
+            let mut state = lock(&self.shared.state);
+            state.generations += 1;
+            let generation = state.generations;
+            let (jobs, queue) = mpsc::unbounded_channel();
+            self.held(&mut state)?.watch = Some(Watch {
+                generation,
+                activity: Activity::default(),
+                jobs,
+            });
+            tokio::spawn(activity::work(
+                self.shared.clone(),
+                self.cli.clone(),
+                self.id.clone(),
+                generation,
+                queue,
+            ));
+            generation
+        };
         let joined = self.shared.join_stream().await;
         let mut state = lock(&self.shared.state);
-        let Some(session) = state.sessions.get_mut(&self.id) else {
+        let Ok(session) = self.held(&mut state) else {
             return joined;
         };
         if session.watch.as_ref().map(|watch| watch.generation) != Some(generation) {
@@ -75,7 +93,10 @@ impl OpenCodeSession {
 
     /// Leaves the event stream and drops what it derived for this session.
     pub fn unsubscribe(&self) {
-        lock(&self.shared.state).unwatch(&self.id);
+        let mut state = lock(&self.shared.state);
+        if self.held(&mut state).is_ok() {
+            state.unwatch(&self.id);
+        }
     }
 }
 
@@ -87,29 +108,6 @@ impl Stream {
 }
 
 impl State {
-    fn watch(&mut self, id: &str, shared: &Arc<Shared>, cli: &Cli) -> Result<u64, OpenCodeError> {
-        let session = self
-            .sessions
-            .get_mut(id)
-            .ok_or_else(|| OpenCodeError::refused("OpenCode Integrated session is not active"))?;
-        session.watches += 1;
-        let generation = session.watches;
-        let (jobs, queue) = mpsc::unbounded_channel();
-        tokio::spawn(activity::work(
-            shared.clone(),
-            cli.clone(),
-            id.to_owned(),
-            generation,
-            queue,
-        ));
-        session.watch = Some(Watch {
-            generation,
-            activity: Activity::default(),
-            jobs,
-        });
-        Ok(generation)
-    }
-
     pub(super) fn unwatch(&mut self, id: &str) {
         if let Some(session) = self.sessions.get_mut(id) {
             session.watch = None;
