@@ -16,6 +16,7 @@ use patterm_server::access::ServerAccess;
 use patterm_server::agents::Agents;
 use patterm_server::config::ServerConfig;
 use patterm_server::harness::Harnesses;
+use patterm_server::harnesses::models::ModelCatalog;
 use patterm_server::hosts::Supervisor;
 use patterm_server::lifecycle::Lifecycle;
 use patterm_server::mcp::external::service::External;
@@ -180,17 +181,14 @@ async fn serve() -> anyhow::Result<u8> {
         .reconnect(&supervisor)
         .await
         .context("reconnecting to the harness hosts failed")?;
-    let agents: std::sync::Arc<Agents> = application.resolve::<Agents>().await.into();
-    let frames = harnesses.take_frames();
+    let catalog = application.resolve::<ModelCatalog>().await;
     application
         .scope(async || {
-            if let Some(frames) = frames {
-                laravel::task::spawn(std::sync::Arc::clone(&agents).run(frames));
-            }
-            agents.reconcile(held).await
+            patterm_server::harnesses::start(catalog);
+            Ok::<_, laravel::Error>(())
         })
         .await
-        .map_err(failed("reconciling agents failed"))?;
+        .map_err(failed("harness discovery could not start"))?;
 
     let router = application
         .clone()

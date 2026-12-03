@@ -189,6 +189,100 @@ fn an_access_file_without_a_password_field_is_refused() {
     assert!(!access.allows(None));
 }
 
+/// Presets, models and transcript images as the client reads them. The
+/// shapes are the TypeScript server's (`HarnessPresets`, `ModelCatalog`,
+/// `integrated_image`), written from its schemas; the agent-facing replies
+/// are goldened in `goldens/mcp`.
+#[tokio::test]
+async fn harness_settings_round_trip() {
+    let server = server(None).await;
+    let app = &server.app;
+    let images = server._data.path().join("transcript-images");
+    app.scope(async || {
+        let events = laravel::event::fake();
+        let get = |path: String| app.get(&path).header("host", HOST);
+        let put = |body: serde_json::Value| {
+            app.put("/api/settings/harness-presets")
+                .header("host", HOST)
+                .header("origin", ORIGIN)
+                .json(body)
+        };
+        let seeded: Vec<_> = ["claude", "codex", "opencode", "agy"]
+            .iter()
+            .map(|harness| json!({ "id": format!("preset_default_{harness}"), "harness": harness, "name": "Default", "model": null, "reasoning": null, "serviceTier": null, "look": null }))
+            .collect();
+        get("/api/settings/harness-presets".into())
+            .await
+            .assert_ok()
+            .assert_exact_json(json!({
+                "presets": seeded,
+                "defaultPresetIdByHarness": { "claude": "preset_default_claude", "codex": "preset_default_codex", "opencode": "preset_default_opencode", "agy": "preset_default_agy" }
+            }));
+
+        for refused in [
+            json!({ "presets": [{ "id": "a", "harness": "claude", "name": "x", "reasoning": "high" }] }),
+            json!({ "presets": [{ "id": "a", "harness": "claude", "name": "x", "model": "m", "serviceTier": "priority" }] }),
+            json!({ "presets": [{ "id": "a", "harness": "codex", "name": "x" }, { "id": "b", "harness": "codex", "name": "X" }] }),
+            json!({ "presets": [{ "id": "a", "harness": "codex", "name": "   " }] }),
+            json!({ "presets": [], "defaultPresetIdByHarness": { "codex": "missing" } }),
+            json!({ "presets": [{ "id": "a", "harness": "rawpty", "name": "x" }] }),
+        ] {
+            put(refused).await.assert_status(422);
+        }
+
+        // Strings are trimmed, a look this version can't draw reads as none,
+        // and unknown fields are dropped.
+        let look = json!({ "color": "teal", "shape": "egg", "finish": "soft", "marking": "none", "eyes": "dots", "mouth": "smile", "cheeks": true, "hat": "none", "accent": "pink", "idle": "blink" });
+        let saved = json!({
+            "presets": [
+                { "id": "preset_fast", "harness": "codex", "name": "Fast", "model": "gpt-5.5", "reasoning": "high", "serviceTier": "priority", "look": look },
+                { "id": "preset_deep", "harness": "claude", "name": "Deep", "model": null, "reasoning": null, "serviceTier": null, "look": null }
+            ],
+            "defaultPresetIdByHarness": { "claude": null, "codex": "preset_fast", "opencode": null, "agy": null }
+        });
+        put(json!({
+            "presets": [
+                { "id": "preset_fast", "harness": "codex", "name": " Fast ", "model": "gpt-5.5", "reasoning": "high", "serviceTier": "priority", "look": look, "retired": 1 },
+                { "id": "preset_deep", "harness": "claude", "name": "Deep", "look": { "color": "chartreuse" } }
+            ],
+            "defaultPresetIdByHarness": { "codex": "preset_fast" }
+        }))
+        .await
+        .assert_ok()
+        .assert_exact_json(&saved);
+        get("/api/settings/harness-presets".into()).await.assert_exact_json(&saved);
+        events.assert_dispatched_times::<DataChanged>(1);
+
+        get("/api/harnesses/models".into())
+            .await
+            .assert_ok()
+            .assert_exact_json(json!({ "providers": { "claude": null, "codex": null, "opencode": null, "agy": null } }));
+        get("/api/harnesses".into()).await.assert_ok().assert_exact_json(json!({ "harnesses": [] }));
+
+        let png = PNG.split_once(',').expect("data URL").1;
+        let hash = "ab".repeat(32);
+        get(format!("/api/transcript-images/{hash}")).await.assert_status(404);
+        std::fs::create_dir_all(&images).expect("image directory");
+        std::fs::write(
+            images.join(format!("{hash}.png")),
+            base64::engine::general_purpose::STANDARD.decode(png).expect("PNG"),
+        )
+        .expect("stored image");
+        get(format!("/api/transcript-images/{hash}"))
+            .await
+            .assert_ok()
+            .assert_exact_json(json!({ "mime": "image/png", "data": png }));
+        // A file that isn't what its name says is never served.
+        let other = "cd".repeat(32);
+        std::fs::write(images.join(format!("{other}.png")), b"GIF89a....").expect("wrong type");
+        get(format!("/api/transcript-images/{other}")).await.assert_status(404);
+        get("/api/transcript-images/..%2Fapp.db".into()).await.assert_status(404);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("round trip");
+}
+
 #[tokio::test]
 async fn settings_round_trip() {
     let server = server(None).await;

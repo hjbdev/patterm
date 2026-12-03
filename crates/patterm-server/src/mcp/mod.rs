@@ -32,6 +32,7 @@ pub struct Call {
 
 /// Registers every area's tools. Each milestone adds its own here.
 pub fn register(registry: &mut Registry) {
+    tools::harness::register(registry);
     tools::meta::register(registry);
     tools::project::register(registry);
     tools::attention::register(registry);

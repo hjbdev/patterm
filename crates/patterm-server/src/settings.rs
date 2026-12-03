@@ -38,12 +38,7 @@ impl Setting for SidebarState {
 }
 
 pub async fn read<S: Setting>() -> laravel::Result<S> {
-    let stored: Option<String> = db::connection(APP_READ)?
-        .query("select value from settings where key = ?")
-        .bind(S::KEY)
-        .scalar()
-        .await?;
-    Ok(stored.map_or_else(S::default, |json| {
+    Ok(read_raw(S::KEY).await?.map_or_else(S::default, |json| {
         serde_json::from_str(&json).unwrap_or_else(|error| {
             tracing::warn!(key = S::KEY, %error, "a stored setting no longer reads; using its defaults");
             S::default()
@@ -52,23 +47,38 @@ pub async fn read<S: Setting>() -> laravel::Result<S> {
 }
 
 pub async fn update<S: Setting>(setting: S) -> laravel::Result<S> {
-    let json = serde_json::to_string(&setting)?;
+    write_raw(S::KEY, &serde_json::to_string(&setting)?, S::CHANGES).await?;
+    Ok(setting)
+}
+
+/// The stored JSON text for `key`, for settings whose missing and
+/// unreadable values read differently.
+pub async fn read_raw(key: &str) -> laravel::Result<Option<String>> {
+    db::connection(APP_READ)?
+        .query("select value from settings where key = ?")
+        .bind(key)
+        .scalar()
+        .await
+}
+
+/// Replaces the value for `key`, then tells clients what it made stale.
+pub async fn write_raw(key: &str, json: &str, changes: &[ChangeTopic]) -> laravel::Result<()> {
     db::connection(APP)?
         .query(
             "insert into settings (key, value, updated_at) values (?, ?, ?)
              on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
         )
-        .bind(S::KEY)
+        .bind(key)
         .bind(json)
         .bind(crate::time::now_iso())
         .statement()
         .await?;
-    if !S::CHANGES.is_empty() {
+    if !changes.is_empty() {
         DataChanged {
-            topics: S::CHANGES.to_vec(),
+            topics: changes.to_vec(),
         }
         .dispatch()
         .await?;
     }
-    Ok(setting)
+    Ok(())
 }

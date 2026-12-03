@@ -14,6 +14,7 @@ pub mod events;
 pub mod figures;
 pub mod git;
 pub mod harness;
+pub mod harnesses;
 pub mod hosts;
 pub mod http;
 pub mod lifecycle;
@@ -31,15 +32,14 @@ pub mod search;
 pub mod secrets;
 pub mod session_worktrees;
 pub mod settings;
+pub mod shell_environment;
 pub mod socket;
 pub mod status_labels;
 pub mod tab_layouts;
 pub mod terminals;
 pub mod time;
 pub mod timeline;
-pub mod timers;
-pub mod updates;
-pub mod uploads;
+pub mod transcript_images;
 pub mod workbench;
 pub mod worktrees;
 
@@ -91,7 +91,8 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             // The Integrated session service replaces it (M4).
             app.instance(agent_messages::AgentMessages::default());
             app.instance(harness::Harnesses::default());
-            app.instance(agents::Agents::default());
+            app.instance(harnesses::models::ModelCatalog::default());
+            app.instance(harnesses::sign_in::SignInChecks::default());
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());

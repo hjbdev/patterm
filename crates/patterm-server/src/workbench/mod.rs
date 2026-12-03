@@ -214,7 +214,7 @@ impl Workbench {
         }
         Ok(WorkbenchSnapshot {
             projects: workbench,
-            harnesses: Vec::new(),
+            harnesses: crate::harnesses::list().await?,
             sidebar_state: crate::settings::read::<SidebarState>().await?,
             terminal_available: laravel::resolve::<Terminals>().await?.available(),
         })

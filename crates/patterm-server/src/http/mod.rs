@@ -10,7 +10,7 @@ mod context;
 mod events;
 mod figures;
 mod frontend;
-mod notifications;
+mod harnesses;
 mod palette;
 mod processes;
 mod projects;
@@ -71,7 +71,7 @@ pub fn api_routes(route: &mut Router) {
         processes::routes(route);
         workbench::routes(route);
         palette::routes(route);
-        notifications::routes(route);
+        harnesses::routes(route);
     });
 }
 

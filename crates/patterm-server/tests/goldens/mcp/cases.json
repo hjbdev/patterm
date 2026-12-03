@@ -365,6 +365,62 @@
   "setup": "update mcp_tool_permissions set policy = 'ask' where tool_name = 'whoami'; update sessions set process_id = null where id = 'session_orch'"
  },
  {
+  "name": "harness_list",
+  "setup": "delete from harness_installations; insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at) values ('harness_agy', 'agy', '', null, 'missing', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z'), ('harness_claude', 'claude', '/opt/bin/claude', '2.1.329', 'available', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z'), ('harness_codex', 'codex', '/opt/bin/codex', null, 'broken', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z'), ('harness_opencode', 'opencode', '/opt/bin/opencode', '1.4.0', 'available', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z'), ('harness_rawpty', 'rawpty', '/opt/bin/rawpty', null, 'available', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z');",
+  "request": {
+   "tool": "harness_list",
+   "identity": "identity-child",
+   "args": {
+    "project_id": "project_alpha"
+   }
+  }
+ },
+ {
+  "name": "harness_presets seeded",
+  "setup": "delete from settings where key = 'harness.presets.v1';",
+  "request": {
+   "tool": "harness_presets",
+   "identity": "identity-child",
+   "args": {}
+  }
+ },
+ {
+  "name": "harness_presets saved",
+  "setup": "insert into settings (key, value, updated_at) values ('harness.presets.v1', '{\"presets\": [{\"id\": \"preset_fast\", \"harness\": \"codex\", \"name\": \"Fast\", \"model\": \"gpt-5.5\", \"reasoning\": \"high\", \"serviceTier\": \"priority\", \"look\": {\"color\": \"teal\", \"shape\": \"egg\", \"finish\": \"soft\", \"marking\": \"none\", \"eyes\": \"dots\", \"mouth\": \"smile\", \"cheeks\": true, \"hat\": \"none\", \"accent\": \"pink\", \"idle\": \"blink\"}}, {\"id\": \"preset_plain\", \"harness\": \"codex\", \"name\": \"Plain\", \"model\": null, \"reasoning\": null, \"serviceTier\": null, \"look\": {\"color\": \"not-a-colour\"}}, {\"id\": \"preset_old\", \"harness\": \"rawpty\", \"name\": \"Old\", \"model\": null}, {\"id\": \"preset_deep\", \"harness\": \"claude\", \"name\": \"Deep\", \"model\": \"opus\", \"reasoning\": \"max\", \"serviceTier\": null, \"look\": null}], \"defaultPresetIdByHarness\": {\"codex\": \"preset_fast\", \"claude\": null, \"opencode\": null, \"agy\": null}}', '2026-12-01T00:00:00.000Z') on conflict(key) do update set value = excluded.value;",
+  "request": {
+   "tool": "harness_presets",
+   "identity": "identity-child",
+   "args": {}
+  }
+ },
+ {
+  "name": "harness_presets unreadable",
+  "setup": "insert into settings (key, value, updated_at) values ('harness.presets.v1', '{\"presets\": 3}', '2026-12-01T00:00:00.000Z') on conflict(key) do update set value = excluded.value;",
+  "request": {
+   "tool": "harness_presets",
+   "identity": "identity-child",
+   "args": {}
+  }
+ },
+ {
+  "name": "harness_models empty",
+  "setup": "delete from settings where key = 'harness.models.v1';",
+  "request": {
+   "tool": "harness_models",
+   "identity": "identity-child",
+   "args": {}
+  }
+ },
+ {
+  "name": "harness_models cached",
+  "setup": "insert into settings (key, value, updated_at) values ('harness.models.v1', '{\"providers\": {\"claude\": {\"harness\": \"claude\", \"source\": \"builtin\", \"refreshedAt\": \"2026-12-01T00:00:00.000Z\", \"error\": null, \"models\": [{\"id\": \"opus\", \"label\": \"Opus (latest)\", \"reasoning\": [\"low\", \"high\"], \"defaultReasoning\": null}]}, \"codex\": {\"harness\": \"codex\", \"source\": \"cli\", \"refreshedAt\": \"2026-12-01T00:00:00.000Z\", \"error\": \"codex model discovery failed.\", \"models\": [{\"id\": \"gpt-5.5\", \"label\": \"GPT-5.5\", \"reasoning\": [\"medium\"], \"defaultReasoning\": \"medium\", \"serviceTiers\": [{\"id\": \"priority\", \"label\": \"Fast\"}]}]}, \"opencode\": {\"harness\": \"opencode\", \"source\": \"api\", \"refreshedAt\": \"2026-12-01T00:00:00.000Z\", \"error\": null, \"models\": [{\"id\": \"opencode/big\", \"label\": \"Big\", \"reasoning\": [], \"defaultReasoning\": null, \"provider\": \"Zen\"}]}, \"agy\": null}}', '2026-12-01T00:00:00.000Z') on conflict(key) do update set value = excluded.value;",
+  "request": {
+   "tool": "harness_models",
+   "identity": "identity-child",
+   "args": {}
+  }
+ },
+ {
   "name": "whoami after exit",
   "request": {
    "tool": "whoami",

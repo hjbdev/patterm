@@ -4,7 +4,8 @@
 //
 // It builds the TypeScript server and helper into dist/mcp-goldens (inside
 // the checkout, so they find node_modules), starts the server on a scratch data directory and home, seeds the
-// synthetic projects, processes and sessions below, then sends each case in
+// synthetic projects, processes and sessions below, waits for start-up's
+// harness scan and model refresh, then sends each case in
 // crates/patterm-server/tests/goldens/mcp/cases.json to its MCP socket and
 // writes the cases with their replies to goldens.json beside it. Paths
 // under the scratch directory read `<root>`; call timings read 0.
@@ -78,6 +79,9 @@ const socketPath = path.join(data, 'mcp.sock');
 try {
   await waitFor(() => fs.existsSync(socketPath) && log.includes('Patterm listening'), 30_000);
   seed(path.join(data, 'app.db'));
+  // Start-up scans for harnesses and refreshes their models in the
+  // background; the harness cases replace both, so wait for them first.
+  await waitFor(() => startupDiscoveryDone(path.join(data, 'app.db')), 120_000);
   const cases = JSON.parse(fs.readFileSync(path.join(goldens, 'cases.json'), 'utf8'));
   const captured = [];
   for (const entry of cases) {
@@ -137,6 +141,17 @@ function seed(file) {
       ('session_child', 'project_alpha', 'process_11', 'claude', 'child', '2026-12-01T01:00:01.000Z', '${r('alpha')}', 'identity-child', 'Child', 'integrated'),
       ('session_beta', 'project_beta', 'process_13', 'opencode', 'orchestrator', '2026-12-01T01:00:03.000Z', '${r('beta')}', 'identity-beta', 'Beta agent', 'integrated');
   `);
+}
+
+function startupDiscoveryDone(file) {
+  const db = new DatabaseSync(file);
+  try {
+    const harnesses = db.prepare('select count(*) as count from harness_installations').get().count;
+    const models = db.prepare("select count(*) as count from settings where key = 'harness.models.v1'").get().count;
+    return harnesses >= 4 && models > 0;
+  } finally {
+    db.close();
+  }
 }
 
 function run(file, sql) {

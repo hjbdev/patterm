@@ -1,0 +1,181 @@
+//! Installed harnesses, their presets and models: `harness_list`,
+//! `harness_presets` and `harness_models` for agents, and the owner's
+//! hidden tools that scan, edit presets and refresh models.
+//! `harness_launch` and `opencode_service_restart` join with the session
+//! service.
+
+use patterm_protocol::harnesses::{
+    Discovery, HarnessList, HarnessModelCatalog, HarnessPresetSettings, TranscriptImage,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::config::ServerConfig;
+use crate::harnesses::models::{self, ModelCatalog};
+use crate::harnesses::presets::{self, CreatePreset, Description, RemovePreset, UpdatePreset};
+use crate::mcp::{Call, Registry, refused};
+use crate::transcript_images;
+
+pub fn register(registry: &mut Registry) {
+    registry
+        .tool(
+            "harness_list",
+            "harness",
+            "List discovered agent-harness installations (claude, codex, opencode, agy) with status and version.",
+        )
+        .reads()
+        .handle(async |_call: Call, _args: NoArgs| {
+            Ok(HarnessList {
+                harnesses: crate::harnesses::list().await?,
+            })
+        });
+
+    registry
+        .tool(
+            "harness_discover",
+            "harness",
+            "Re-scan PATH for installed harness CLIs and refresh the harness_installations table.",
+        )
+        .hidden()
+        // Discovery says when it changed the workbench.
+        .changes(&[])
+        .handle(
+            async |_call: Call, _args: NoArgs| -> laravel::Result<Discovery> {
+                let environment = crate::shell_environment::resolved().await;
+                crate::harnesses::discover(&environment).await
+            },
+        );
+
+    registry
+        .tool(
+            "harness_presets",
+            "harness",
+            "List configured model presets per harness (name, model, reasoning, Codex service tier, which one is the default). Use a preset name with spawn_agent.",
+        )
+        .reads()
+        .handle(async |_call: Call, _args: NoArgs| -> laravel::Result<Description> {
+            Ok(presets::describe(presets::read().await?))
+        });
+
+    registry
+        .tool(
+            "settings_harness_presets_get",
+            "settings",
+            "Read configured harness model presets for this host, including profile faces.",
+        )
+        .hidden()
+        .reads()
+        .handle(async |_call: Call, _args: NoArgs| presets::read().await);
+
+    // The preset changes say what they made stale themselves.
+    registry
+        .tool(
+            "settings_harness_presets_update",
+            "settings",
+            "Replace configured harness model presets for this host.",
+        )
+        .hidden()
+        .changes(&[])
+        .handle(async |_call: Call, args: Document| {
+            let settings: HarnessPresetSettings = serde_json::from_value(Value::Object(args.0))
+                .map_err(|error| {
+                    refused(format!(
+                        "invalid arguments for settings_harness_presets_update: {error}"
+                    ))
+                })?;
+            presets::replace(settings).await
+        });
+
+    registry
+        .tool(
+            "harness_preset_create",
+            "harness",
+            "Create a model preset for a harness. Names are unique per harness and case-insensitive. Omit model (or pass null) to keep the harness's own configured model.",
+        )
+        .hidden()
+        .changes(&[])
+        .handle(async |_call: Call, args: CreatePreset| {
+            Ok(presets::describe(presets::create(args).await?))
+        });
+
+    registry
+        .tool(
+            "harness_preset_update",
+            "harness",
+            "Update a preset by name or id. Set default=true to make it the harness default, false to clear that default.",
+        )
+        .hidden()
+        .changes(&[])
+        .handle(async |_call: Call, args: UpdatePreset| {
+            Ok(presets::describe(presets::update(args).await?))
+        });
+
+    registry
+        .tool(
+            "harness_preset_delete",
+            "harness",
+            "Delete a preset by name or id. If it was the harness default, the next preset becomes the default.",
+        )
+        .hidden()
+        .changes(&[])
+        .handle(async |_call: Call, args: RemovePreset| {
+            Ok(presets::describe(presets::remove(args).await?))
+        });
+
+    registry
+        .tool(
+            "harness_models",
+            "harness",
+            "List the cached model catalog per harness, including reasoning levels, Codex service tiers, and the last refresh error.",
+        )
+        .reads()
+        .handle(async |_call: Call, _args: NoArgs| models::read().await);
+
+    registry
+        .tool(
+            "harness_models_refresh",
+            "harness",
+            "Re-discover models from the installed harness CLIs and update the cache.",
+        )
+        .hidden()
+        .changes(&[])
+        .handle(
+            async |_call: Call, _args: NoArgs| -> laravel::Result<HarnessModelCatalog> {
+                laravel::resolve::<ModelCatalog>().await?.refresh().await
+            },
+        );
+
+    registry
+        .tool(
+            "integrated_image",
+            "integrated",
+            "Read one stored Integrated transcript image by its hash.",
+        )
+        .hidden()
+        .reads()
+        .handle(
+            async |_call: Call, args: ImageArgs| -> laravel::Result<TranscriptImage> {
+                let config = laravel::resolve::<ServerConfig>().await?;
+                let directory = transcript_images::directory(&config.data_dir);
+                transcript_images::read(&directory, &args.sha256)
+                    .await
+                    .ok_or_else(|| refused("This image is no longer stored"))
+            },
+        );
+}
+
+/// The TypeScript schemas were `{type: "object"}`, and callers such as the
+/// launch menu pass `project_id`, which these tools ignore.
+#[derive(Deserialize, JsonSchema)]
+struct NoArgs {}
+
+/// A whole preset document, checked as presets are read.
+#[derive(Deserialize, JsonSchema)]
+struct Document(Map<String, Value>);
+
+#[derive(Deserialize, JsonSchema)]
+struct ImageArgs {
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    sha256: String,
+}
