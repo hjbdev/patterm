@@ -9,7 +9,7 @@ use axum::extract::ws::{Message, Utf8Bytes, WebSocket};
 use laravel::context::Context;
 use patterm_protocol::socket::{SocketReply, SocketRequest};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use super::operations::{Access, Caller, Lane, Operation};
@@ -42,7 +42,7 @@ pub async fn serve(mut socket: WebSocket, sockets: Sockets, context: Context) {
     };
     let ended = connection.pump(&mut socket, &mut inbox).await;
     if let Some(frame) = ended.and_then(Shutdown::close_frame) {
-        let _ = socket.send(frame).await;
+        let _ = tokio::time::timeout(HEARTBEAT, socket.send(frame)).await;
     }
     drop(socket);
 
@@ -99,15 +99,18 @@ impl Connection {
                 }
                 Some(message) = inbox.messages.recv() => {
                     let size = message_size(&message);
-                    let sent = socket.send(message).await;
+                    let sent = send(socket, &mut inbox.shutdown, message).await;
                     inbox.queued_bytes.fetch_sub(size, Ordering::Relaxed);
-                    if sent.is_err() {
-                        return None;
+                    if let Err(ended) = sent {
+                        return ended;
                     }
                 }
                 _ = heartbeat.tick() => {
-                    if !answered || socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                    if !answered {
                         return Some(Shutdown::Terminate);
+                    }
+                    if let Err(ended) = send(socket, &mut inbox.shutdown, Message::Ping(Bytes::new())).await {
+                        return ended;
                     }
                     answered = false;
                 }
@@ -327,5 +330,40 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         (self.counter)(&self.load).fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Sends one message. A client that has stopped reading would hold the send
+/// until TCP gives up, and with it this client's reads, heartbeat and
+/// shutdown, so a send ends after a heartbeat, or at once when the client is
+/// being dropped. A graceful close lets the send finish first, so its close
+/// frame follows a whole message.
+async fn send(
+    socket: &mut WebSocket,
+    shutdown: &mut watch::Receiver<Option<Shutdown>>,
+    message: Message,
+) -> Result<(), Option<Shutdown>> {
+    let sending = tokio::time::timeout(HEARTBEAT, socket.send(message));
+    tokio::pin!(sending);
+    loop {
+        tokio::select! {
+            biased;
+            sent = &mut sending => {
+                return match sent {
+                    Ok(Ok(())) => match *shutdown.borrow() {
+                        // Seen here, so the pump won't hear of it again.
+                        Some(ended) => Err(Some(ended)),
+                        None => Ok(()),
+                    },
+                    Ok(Err(_)) => Err(None),
+                    Err(_) => Err(Some(Shutdown::Terminate)),
+                };
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() == Some(Shutdown::Terminate) {
+                    return Err(Some(Shutdown::Terminate));
+                }
+            }
+        }
     }
 }

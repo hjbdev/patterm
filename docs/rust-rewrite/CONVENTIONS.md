@@ -217,7 +217,8 @@ HTTP. Messages are `patterm_protocol::socket` types: requests
   (`Sockets::subscribe`); `take_control` moves it; leaving releases it.
   Subscribers hear `terminal-control` changes.
 - **Bounds.** A client may have 128 requests or 4 MiB pending, and 4 MiB or
-  1,024 messages queued to it; past either it's dropped and reconnects. A
+  1,024 messages queued to it; past either, or when one message takes over
+  15 s to send, it's dropped and reconnects. A
   reply over 2 MiB is refused. Requests still queued when a client leaves
   never run, because the client has already said they weren't sent.
 

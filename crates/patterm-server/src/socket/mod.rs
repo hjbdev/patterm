@@ -2,8 +2,9 @@
 //! that need ordering or control ownership.
 //!
 //! - **Outboxes.** Each client's messages wait in a bounded queue. A client
-//!   that falls 4 MiB behind is disconnected; it reconnects and reads what it
-//!   needs again, so nothing buffers without a bound.
+//!   that falls 4 MiB behind, or takes longer than a heartbeat to accept one
+//!   message, is disconnected; it reconnects and reads what it needs again,
+//!   so nothing buffers without a bound.
 //! - **Control.** One client at a time controls each process it subscribes
 //!   to. Every operation registered as [`Access::Controller`] is checked here,
 //!   in one place, before it runs.
