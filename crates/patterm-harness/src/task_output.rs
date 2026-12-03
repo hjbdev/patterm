@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use patterm_history::{ParsedMessage, Provider};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -321,4 +322,65 @@ fn tool_input(summary: Option<&str>, name: &str) -> Option<Value> {
         .unwrap_or_default();
     input.insert("patch".into(), json!(patch));
     Some(Value::Object(input))
+}
+
+/// The typed form of the same shapes, which Codex and OpenCode build.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "format", rename_all = "lowercase")]
+pub enum TaskOutput {
+    Missing {
+        version: Option<String>,
+    },
+    Unchanged {
+        version: String,
+    },
+    /// A subagent's newest rows, oldest first; `cursor` reads the page
+    /// before them.
+    Messages {
+        version: String,
+        messages: Vec<Message>,
+        cursor: Option<String>,
+    },
+    Text {
+        version: String,
+        text: String,
+        truncated: bool,
+    },
+}
+
+impl TaskOutput {
+    pub fn messages(messages: Vec<Message>, cursor: Option<String>, since: Option<&str>) -> Self {
+        let version = typed_version(&(&messages, &cursor));
+        if since == Some(version.as_str()) {
+            Self::Unchanged { version }
+        } else {
+            Self::Messages {
+                version,
+                messages,
+                cursor,
+            }
+        }
+    }
+
+    pub fn text(text: String, truncated: bool, since: Option<&str>) -> Self {
+        let version = typed_version(&(&text, truncated));
+        if since == Some(version.as_str()) {
+            Self::Unchanged { version }
+        } else {
+            Self::Text {
+                version,
+                text,
+                truncated,
+            }
+        }
+    }
+}
+
+fn typed_version(value: &impl Serialize) -> String {
+    let json = serde_json::to_vec(value).unwrap_or_default();
+    Sha256::digest(json)
+        .iter()
+        .take(20)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
