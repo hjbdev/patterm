@@ -62,8 +62,14 @@ pub struct NewMessage {
     pub created_at: String,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MessageWrite<'a> {
+    Replace(&'a [NewMessage]),
+    Append(&'a [NewMessage]),
+}
+
 /// Index rows a change affects, as a filter on `history_search_documents`.
-enum Documents<'a> {
+pub(crate) enum Documents<'a> {
     /// A conversation's header and messages.
     Conversation(&'a str),
     /// A conversation's messages.
@@ -107,11 +113,11 @@ impl Documents<'_> {
         Ok(())
     }
 
-    async fn unindex(&self, tx: &mut SqliteConnection) -> Result<()> {
+    pub(crate) async fn unindex(&self, tx: &mut SqliteConnection) -> Result<()> {
         self.change(tx, true).await
     }
 
-    async fn index(&self, tx: &mut SqliteConnection) -> Result<()> {
+    pub(crate) async fn index(&self, tx: &mut SqliteConnection) -> Result<()> {
         self.change(tx, false).await
     }
 }
@@ -140,7 +146,7 @@ impl Writer {
         })
     }
 
-    async fn begin(&self) -> Result<Transaction<'static, Sqlite>> {
+    pub(crate) async fn begin(&self) -> Result<Transaction<'static, Sqlite>> {
         Ok(self.pool.begin_with("begin immediate").await?)
     }
 
@@ -218,36 +224,6 @@ impl Writer {
         Ok(())
     }
 
-    /// Gives the conversation resumed as `provider_conversation_id` its
-    /// Patterm session's title. Returns its ID when the title changed.
-    pub async fn set_session_title(
-        &self,
-        provider: &str,
-        provider_conversation_id: &str,
-        title: Option<&str>,
-    ) -> Result<Option<String>> {
-        let mut tx = self.begin().await?;
-        let found: Option<String> = sqlx::query_scalar(
-            "select id from conversations where provider = ? and provider_conversation_id = ? and session_title is not ?",
-        )
-        .bind(provider)
-        .bind(provider_conversation_id)
-        .bind(title)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(id) = found else { return Ok(None) };
-        let documents = Documents::Conversation(&id);
-        documents.unindex(&mut tx).await?;
-        sqlx::query("update conversations set session_title = ? where id = ?")
-            .bind(title)
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-        documents.index(&mut tx).await?;
-        tx.commit().await?;
-        Ok(Some(id))
-    }
-
     /// Deletes a conversation and everything stored with it, leaving a
     /// tombstone so a later import does not bring it back.
     pub async fn delete_conversation(&self, id: &str) -> Result<bool> {
@@ -281,6 +257,152 @@ impl Writer {
             .await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// Writes a conversation's row and its messages in one transaction, so a
+    /// failed write cannot leave a fresh row over stale messages. `Append`
+    /// adds messages after the stored ones; `Replace` swaps them all.
+    pub(crate) async fn save_conversation(
+        &self,
+        conversation: &NewConversation,
+        messages: MessageWrite<'_>,
+    ) -> Result<()> {
+        let id = conversation.id.as_str();
+        let mut tx = self.begin().await?;
+        let existing: Option<(i64, Option<String>)> =
+            sqlx::query_as("select doc_id, title from conversations where id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        // Message documents carry their conversation's title.
+        let retitled = existing
+            .as_ref()
+            .is_some_and(|(_, title)| *title != conversation.title);
+        if let Some((doc, _)) = existing {
+            Documents::One(doc).unindex(&mut tx).await?;
+        }
+        let rows = match messages {
+            MessageWrite::Replace(rows) => {
+                if existing.is_some() {
+                    Documents::Messages(id).unindex(&mut tx).await?;
+                    sqlx::query("delete from conversation_messages where conversation_id = ?")
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                rows
+            }
+            MessageWrite::Append(rows) => {
+                if retitled {
+                    Documents::Messages(id).unindex(&mut tx).await?;
+                }
+                rows
+            }
+        };
+        let doc = write_conversation(&mut tx, conversation).await?;
+        let mut docs = Vec::with_capacity(rows.len());
+        for message in rows {
+            let encoded = self.encode(message)?;
+            docs.push(write_message(&mut tx, id, message, encoded).await?);
+        }
+        Documents::One(doc).index(&mut tx).await?;
+        match (messages, docs.first(), docs.last()) {
+            (MessageWrite::Replace(_), ..) => Documents::Messages(id).index(&mut tx).await?,
+            (MessageWrite::Append(_), ..) if retitled => {
+                Documents::Messages(id).index(&mut tx).await?
+            }
+            (MessageWrite::Append(_), Some(first), Some(last)) => {
+                Documents::Range(*first, *last).index(&mut tx).await?;
+            }
+            _ => {}
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Strips an OpenCode backing transcript to its usage: no messages,
+    /// media or session link, filed under the OpenCode conversation's project.
+    pub(crate) async fn clear_backing_transcript(
+        &self,
+        id: &str,
+        project_id: Option<&str>,
+        reason: &str,
+    ) -> Result<()> {
+        let mut tx = self.begin().await?;
+        let Some(doc): Option<i64> =
+            sqlx::query_scalar("select doc_id from conversations where id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(());
+        };
+        Documents::Conversation(id).unindex(&mut tx).await?;
+        for sql in [
+            "delete from conversation_messages where conversation_id = ?",
+            "delete from conversation_media where conversation_id = ?",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+        }
+        sqlx::query(
+            "update conversations set project_id = ?, session_id = null, process_id = null, worktree_id = null,
+              link_confidence = 1, link_reason = ? where id = ?",
+        )
+        .bind(project_id)
+        .bind(reason)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        Documents::One(doc).index(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Deletes a project's conversations, each leaving a tombstone, and its
+    /// import batches. Returns how many conversations went.
+    pub async fn delete_project_history(&self, project_id: &str) -> Result<u64> {
+        let ids: Vec<String> =
+            sqlx::query_scalar("select id from conversations where project_id = ?")
+                .bind(project_id)
+                .fetch_all(&self.pool)
+                .await?;
+        for id in &ids {
+            self.delete_conversation(id).await?;
+        }
+        sqlx::query("delete from conversation_import_batches where project_id = ?")
+            .bind(project_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(ids.len() as u64)
+    }
+
+    /// Forgets every imported conversation and import record, tombstones
+    /// and quota windows included, so the next import starts from nothing.
+    pub async fn reset_imports(&self) -> Result<u64> {
+        let mut tx = self.begin().await?;
+        let count: i64 = sqlx::query_scalar("select count(*) from conversations")
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query(
+            "insert into conversation_history_fts (conversation_history_fts) values ('delete-all')",
+        )
+        .execute(&mut *tx)
+        .await?;
+        for table in [
+            "conversations",
+            "conversation_deletions",
+            "conversation_import_watermarks",
+            "conversation_import_files",
+            "conversation_import_batches",
+            "provider_rate_limits",
+            "provider_rate_limit_readings",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("delete from {table}")))
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(count as u64)
     }
 
     /// Trains a dictionary on recent messages and writes new rows with it,
@@ -501,7 +623,7 @@ pub(crate) async fn write_message(
 pub(crate) fn search_metadata(metadata: &str) -> String {
     let mut parts = Vec::new();
     match serde_json::from_str::<Value>(metadata) {
-        Ok(value) => flatten(&crate::read::js_value(value), &mut parts),
+        Ok(value) => flatten(&crate::js::js_value(value), &mut parts),
         Err(_) => parts.push(metadata.to_owned()),
     }
     parts.retain(|part| !part.is_empty());
@@ -512,7 +634,9 @@ fn flatten(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::Null => {}
         Value::Bool(flag) => out.push(flag.to_string()),
-        Value::Number(number) => out.push(js_number(number.as_f64().unwrap_or(f64::NAN))),
+        Value::Number(number) => {
+            out.push(crate::js::js_number(number.as_f64().unwrap_or(f64::NAN)))
+        }
         Value::String(text) => out.push(text.clone()),
         Value::Array(items) => items.iter().for_each(|item| flatten(item, out)),
         Value::Object(object) => {
@@ -521,22 +645,5 @@ fn flatten(value: &Value, out: &mut Vec<String>) {
                 flatten(nested, out);
             }
         }
-    }
-}
-
-/// JavaScript's `String(number)`.
-fn js_number(number: f64) -> String {
-    if number == 0.0 {
-        return "0".to_owned();
-    }
-    if (1e-6..1e21).contains(&number.abs()) {
-        return number.to_string();
-    }
-    let exponential = format!("{number:e}");
-    match exponential.split_once('e') {
-        Some((mantissa, exponent)) if !exponent.starts_with('-') => {
-            format!("{mantissa}e+{exponent}")
-        }
-        _ => exponential,
     }
 }

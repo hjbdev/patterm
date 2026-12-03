@@ -1,0 +1,147 @@
+//! Copies each Patterm session's title onto the native conversation it
+//! resumes, so pickers and search show the session's name instead of the
+//! first prompt. Only an exact resume ID counts: conversations linked by
+//! directory, such as a harness's own review threads, keep their title.
+
+use std::collections::HashMap;
+
+use serde::Deserialize;
+
+use crate::write::Documents;
+use crate::{Result, Writer, js};
+
+/// A session row from app.db that resumes a native conversation.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionTitle {
+    pub harness: String,
+    pub resume_id: String,
+    pub interface_mode: String,
+    pub display_name: Option<String>,
+    pub auto_title: Option<String>,
+    pub last_title: Option<String>,
+}
+
+fn display_name(harness: &str) -> Option<&'static str> {
+    match harness {
+        "claude" => Some("Claude Code"),
+        "codex" => Some("Codex"),
+        "opencode" => Some("OpenCode"),
+        "agy" => Some("Antigravity"),
+        _ => None,
+    }
+}
+
+/// A chosen name, then a generated title, then the harness's own title.
+/// Codex and OpenCode terminals title themselves after the directory or the
+/// app, and every harness starts with its product name, so those say
+/// nothing about the conversation.
+fn candidates(session: &SessionTitle) -> Vec<String> {
+    let native = session.last_title.as_deref().map(|title| {
+        let spinner = title
+            .chars()
+            .next()
+            .filter(|ch| ('\u{2800}'..='\u{28ff}').contains(ch) || *ch == '\u{2733}');
+        js::trim(spinner.map_or(title, |ch| &title[ch.len_utf8()..]))
+    });
+    let useful = native.filter(|native| {
+        !native.is_empty()
+            && Some(*native) != display_name(&session.harness)
+            && !(session.interface_mode == "tui" && session.harness != "claude")
+    });
+    [
+        session.display_name.as_deref().map(js::trim),
+        session.auto_title.as_deref().map(js::trim),
+        useful,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|title| !title.is_empty())
+    .map(str::to_owned)
+    .collect()
+}
+
+impl Writer {
+    /// Retitles conversations from their sessions, given oldest first so a
+    /// conversation takes its newest session's title. Returns the
+    /// conversations whose title changed.
+    pub async fn sync_session_titles(&self, sessions: &[SessionTitle]) -> Result<Vec<String>> {
+        let mut titles: HashMap<(&str, &str), Vec<String>> = HashMap::new();
+        for session in sessions {
+            let candidates = candidates(session);
+            if !candidates.is_empty() {
+                titles.insert(
+                    (session.harness.as_str(), session.resume_id.as_str()),
+                    candidates,
+                );
+            }
+        }
+        if titles.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Resuming from the picker named the new session after the
+        // conversation's title, once its first prompt. A candidate that only
+        // repeats the native title says nothing new, so the next is used; with
+        // none left the native title shows again.
+        const TITLE: &str = "coalesce(nullif(?1, title), nullif(?2, title), nullif(?3, title))";
+        let mut changed = Vec::new();
+        let mut tx = self.begin().await?;
+        for ((provider, resume_id), candidates) in titles {
+            let candidate = |index: usize| candidates.get(index).map(String::as_str);
+            let sql = format!(
+                "select id from conversations where provider = ?4 and provider_conversation_id = ?5 and session_title is not {TITLE}"
+            );
+            let found: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(candidate(0))
+                .bind(candidate(1))
+                .bind(candidate(2))
+                .bind(provider)
+                .bind(resume_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some(id) = found else { continue };
+            let documents = Documents::Conversation(&id);
+            documents.unindex(&mut tx).await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "update conversations set session_title = {TITLE} where id = ?4"
+            )))
+            .bind(candidate(0))
+            .bind(candidate(1))
+            .bind(candidate(2))
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+            documents.index(&mut tx).await?;
+            changed.push(id);
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(harness: &str, mode: &str, last: &str) -> SessionTitle {
+        SessionTitle {
+            harness: harness.to_owned(),
+            interface_mode: mode.to_owned(),
+            last_title: Some(last.to_owned()),
+            ..SessionTitle::default()
+        }
+    }
+
+    #[test]
+    fn skips_titles_that_say_nothing() {
+        assert_eq!(
+            candidates(&session("claude", "tui", "\u{2733} Fix the build")),
+            ["Fix the build"]
+        );
+        assert!(candidates(&session("claude", "tui", "\u{2810} Claude Code")).is_empty());
+        assert!(candidates(&session("codex", "tui", "repo")).is_empty());
+        assert_eq!(
+            candidates(&session("codex", "integrated", "Plan")),
+            ["Plan"]
+        );
+    }
+}

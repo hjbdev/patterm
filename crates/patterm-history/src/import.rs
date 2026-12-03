@@ -122,8 +122,8 @@ async fn run(
     let history = History::open(
         target,
         Options {
-            quiet_replies: None,
             readers: 1,
+            ..Options::default()
         },
     )
     .await?;

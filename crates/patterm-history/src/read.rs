@@ -1,11 +1,15 @@
-//! Conversation reads: the shapes `history_list` and `history_get` return.
+//! Conversation reads, in the shapes the TypeScript read service returned.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool};
+use sqlx::pool::PoolConnection;
+use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqlitePool};
 
-use crate::Result;
+use crate::redact::Redactor;
+use crate::{Result, prose};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,33 +95,9 @@ pub struct Json(pub serde_json::Value);
 
 impl From<String> for Json {
     fn from(text: String) -> Self {
-        Self(serde_json::from_str(&text).map_or_else(|_| serde_json::json!({}), js_value))
-    }
-}
-
-/// A parsed value as JavaScript holds it: objects list array-index keys
-/// first, in numeric order, and `-0` reads back as `0`.
-pub(crate) fn js_value(value: serde_json::Value) -> serde_json::Value {
-    use serde_json::Value;
-    match value {
-        Value::Number(n) if n.as_f64() == Some(0.0) && n.is_f64() => Value::from(0),
-        Value::Array(items) => Value::Array(items.into_iter().map(js_value).collect()),
-        Value::Object(object) => {
-            let index = |key: &str| {
-                key.parse::<u32>()
-                    .ok()
-                    .filter(|n| *n != u32::MAX && n.to_string() == key)
-            };
-            let mut entries: Vec<_> = object.into_iter().collect();
-            entries.sort_by_key(|(key, _)| index(key).map_or((1, 0), |n| (0, n)));
-            Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key, js_value(value)))
-                    .collect(),
-            )
-        }
-        other => other,
+        Self(
+            serde_json::from_str(&text).map_or_else(|_| serde_json::json!({}), crate::js::js_value),
+        )
     }
 }
 
@@ -208,6 +188,112 @@ pub struct ConversationPage {
     pub offset: Option<i64>,
 }
 
+/// A running batch not heard from in this long is reported stale.
+const IMPORT_STALE_MS: f64 = 5.0 * 60_000.0;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageText {
+    pub conversation_id: String,
+    pub seq: i64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Tail {
+    pub conversation: Option<Conversation>,
+    pub messages: Vec<Message>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ArchiveQuery {
+    pub provider: String,
+    pub resume_id: String,
+    pub project_id: String,
+    pub before: String,
+    pub offset: i64,
+    pub limit: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Archive {
+    pub count: i64,
+    pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProseQuery {
+    pub imported_since: String,
+    pub first_since: String,
+    /// The last reviewed sequence number of each conversation.
+    pub marks: HashMap<String, i64>,
+    pub exclude_sessions: HashSet<String>,
+    pub limit: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProseMessage {
+    pub seq: i64,
+    pub speaker: &'static str,
+    pub text: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProseConversation {
+    pub id: String,
+    pub title: Option<String>,
+    pub project_id: Option<String>,
+    pub provider: String,
+    pub session_id: Option<String>,
+    pub imported_at: String,
+    pub messages: Vec<ProseMessage>,
+    /// The last sequence number read, which the next mark moves to.
+    pub scanned: i64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBatch {
+    pub id: String,
+    pub trigger: String,
+    pub provider: Option<String>,
+    pub source_id: Option<String>,
+    pub project_id: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub status: String,
+    pub files_seen: i64,
+    pub files_imported: i64,
+    pub conversations_imported: i64,
+    pub messages_imported: i64,
+    pub skipped_count: i64,
+    pub error_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFile {
+    pub id: String,
+    pub source_id: Option<String>,
+    pub batch_id: Option<String>,
+    pub provider: String,
+    pub path: String,
+    pub source_kind: String,
+    pub status: String,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+    pub last_imported_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportStatus {
+    pub batches: Vec<ImportBatch>,
+    pub files: Vec<ImportFile>,
+}
+
 /// A conversation's columns as `c`, with its visible message count.
 pub(crate) fn conversation_columns(quiet: bool) -> String {
     format!(
@@ -259,30 +345,41 @@ pub(crate) fn hidden_messages(quiet: bool) -> Option<String> {
 pub struct Reader {
     pub(crate) pool: SqlitePool,
     pub(crate) quiet: bool,
+    search_timeout: Duration,
+    redactor: Arc<Redactor>,
 }
 
 impl Reader {
-    pub(crate) fn new(pool: SqlitePool, quiet: bool) -> Self {
-        Self { pool, quiet }
+    pub(crate) fn new(
+        pool: SqlitePool,
+        quiet: bool,
+        search_timeout: Duration,
+        redactor: Arc<Redactor>,
+    ) -> Self {
+        Self {
+            pool,
+            quiet,
+            search_timeout,
+            redactor,
+        }
+    }
+
+    /// A connection whose statements fail with [`crate::Error::SearchTimeout`]
+    /// once the search timeout passes.
+    pub(crate) async fn search_connection(&self) -> Result<PoolConnection<Sqlite>> {
+        let mut connection = self.pool.acquire().await?;
+        crate::codec::set_deadline(&mut connection, Some(self.search_timeout)).await?;
+        Ok(connection)
     }
 
     pub async fn find_conversation(&self, id: &str) -> Result<Option<Conversation>> {
-        self.conversation_in(&mut *self.pool.acquire().await?, id)
-            .await
-    }
-
-    async fn conversation_in(
-        &self,
-        connection: &mut SqliteConnection,
-        id: &str,
-    ) -> Result<Option<Conversation>> {
         let sql = format!(
             "select {} from conversations c where c.id = ?",
             conversation_columns(self.quiet)
         );
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(id)
-            .fetch_optional(connection)
+            .fetch_optional(&self.pool)
             .await?)
     }
 
@@ -354,8 +451,6 @@ impl Reader {
 
     /// One conversation and a page of its visible messages, oldest first.
     pub async fn get(&self, query: &GetQuery) -> Result<ConversationPage> {
-        // One read transaction, so the page and its media match.
-        let mut snapshot = self.pool.begin().await?;
         let mut offset = query.offset;
         if let Some(anchor) = &query.anchor_message_id {
             let sql = format!(
@@ -367,16 +462,13 @@ impl Reader {
             let before: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                 .bind(anchor)
                 .bind(&query.conversation_id)
-                .fetch_optional(&mut *snapshot)
+                .fetch_optional(&self.pool)
                 .await?;
             if let Some(before) = before {
                 offset = (before - query.limit.div_euclid(2)).max(0);
             }
         }
-        let Some(conversation) = self
-            .conversation_in(&mut snapshot, &query.conversation_id)
-            .await?
-        else {
+        let Some(conversation) = self.find_conversation(&query.conversation_id).await? else {
             return Ok(ConversationPage {
                 conversation: None,
                 messages: Vec::new(),
@@ -392,9 +484,9 @@ impl Reader {
             .bind(&query.conversation_id)
             .bind(query.limit)
             .bind(offset)
-            .fetch_all(&mut *snapshot)
+            .fetch_all(&self.pool)
             .await?;
-        self.attach_media(&mut snapshot, &query.conversation_id, &mut messages)
+        self.attach_media(&query.conversation_id, &mut messages)
             .await?;
         Ok(ConversationPage {
             conversation: Some(conversation),
@@ -403,13 +495,285 @@ impl Reader {
         })
     }
 
-    /// Each message's images, once per hash.
-    async fn attach_media(
+    /// Conversations by ID, for results semantic search found that keyword
+    /// search did not.
+    pub async fn conversations_by_ids(&self, ids: &[String]) -> Result<Vec<Conversation>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "select {} from conversations c where c.id in (select value from json_each(?))",
+            conversation_columns(self.quiet)
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(serde_json::to_string(ids).unwrap_or_default())
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// Visible messages' text by message ID.
+    pub async fn message_texts(&self, ids: &[String]) -> Result<HashMap<String, MessageText>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let sql = format!(
+            "select m.id, m.conversation_id, m.seq, history_text(m.text, m.dict_id) as text from conversation_messages m
+            where m.id in (select value from json_each(?)) and {}",
+            visible(self.quiet, "m")
+        );
+        let rows: Vec<(String, String, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(serde_json::to_string(ids).unwrap_or_default())
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, conversation_id, seq, text)| {
+                (
+                    id,
+                    MessageText {
+                        conversation_id,
+                        seq,
+                        text,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// The imported conversation for a Patterm session, by the session or by
+    /// its native resume ID. The resume ID wins: other threads, such as a
+    /// harness's reviewers, link to the session by directory.
+    pub async fn conversation_for_session(
         &self,
-        connection: &mut SqliteConnection,
+        project_id: &str,
+        session_id: &str,
+        provider: Option<&str>,
+        resume_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "select id from conversations where project_id = ?1 and (session_id = ?2 or (provider = ?3 and provider_conversation_id = ?4))
+            order by (provider = ?3 and provider_conversation_id = ?4) desc, updated_at desc limit 1",
+        )
+        .bind(project_id)
+        .bind(session_id)
+        .bind(provider.unwrap_or_default())
+        .bind(resume_id.unwrap_or_default())
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// A conversation's newest visible messages, oldest first, before a
+    /// sequence number when given. Readers page backwards with it.
+    pub async fn tail(
+        &self,
         conversation_id: &str,
-        messages: &mut [Message],
-    ) -> Result<()> {
+        limit: i64,
+        before_seq: Option<i64>,
+    ) -> Result<Tail> {
+        let Some(conversation) = self.find_conversation(conversation_id).await? else {
+            return Ok(Tail {
+                conversation: None,
+                messages: Vec::new(),
+                has_more: false,
+            });
+        };
+        let sql = format!(
+            "select {MESSAGE_COLUMNS} from conversation_messages m
+            where m.conversation_id = ? and m.seq < ? and {} order by m.seq desc limit ?",
+            visible(self.quiet, "m")
+        );
+        let mut messages: Vec<Message> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(conversation_id)
+            .bind(before_seq.unwrap_or(i64::MAX))
+            .bind(limit + 1)
+            .fetch_all(&self.pool)
+            .await?;
+        let has_more = messages.len() as i64 > limit;
+        messages.truncate(limit.max(0) as usize);
+        messages.reverse();
+        self.attach_media(conversation_id, &mut messages).await?;
+        Ok(Tail {
+            conversation: Some(conversation),
+            messages,
+            has_more,
+        })
+    }
+
+    /// A native conversation's visible messages from before `before`, for
+    /// turns an Integrated session cannot read back from its runtime.
+    pub async fn archive(&self, query: &ArchiveQuery) -> Result<Archive> {
+        let id: Option<String> = sqlx::query_scalar(
+            "select id from conversations where provider = ? and provider_conversation_id = ? and project_id = ?",
+        )
+        .bind(&query.provider)
+        .bind(&query.resume_id)
+        .bind(&query.project_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(id) = id else {
+            return Ok(Archive {
+                count: 0,
+                messages: Vec::new(),
+            });
+        };
+        let predicate = format!(
+            "m.conversation_id = ? and coalesce(m.provider_created_at, m.created_at) < ? and {}",
+            visible(self.quiet, "m")
+        );
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from conversation_messages m where {predicate}"
+        )))
+        .bind(&id)
+        .bind(&query.before)
+        .fetch_one(&self.pool)
+        .await?;
+        let mut messages: Vec<Message> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select {MESSAGE_COLUMNS} from conversation_messages m where {predicate} order by m.seq limit ? offset ?"
+        )))
+        .bind(&id)
+        .bind(&query.before)
+        .bind(query.limit)
+        .bind(query.offset)
+        .fetch_all(&self.pool)
+        .await?;
+        self.attach_media(&id, &mut messages).await?;
+        Ok(Archive { count, messages })
+    }
+
+    /// Prose (see [`crate::prose`]) that conversations imported since
+    /// `imported_since` gained after their reviewed mark, oldest import
+    /// first. A conversation without a mark starts at `first_since`, so a
+    /// long session first seen midway is not read from its start. Unfinished
+    /// OpenCode prose is a boundary: nothing from it on is returned until it
+    /// is final, so a mark never passes text that is still changing.
+    pub async fn new_prose(&self, query: &ProseQuery) -> Result<Vec<ProseConversation>> {
+        type Row = (
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+        );
+        let conversations: Vec<Row> = sqlx::query_as(
+            "select id, title, project_id, provider, session_id, imported_at from conversations
+            where imported_at >= ? order by imported_at, id",
+        )
+        .bind(&query.imported_since)
+        .fetch_all(&self.pool)
+        .await?;
+        let sql = format!(
+            "select m.seq, m.role, m.kind, history_text(m.text, m.dict_id), history_text(m.metadata, m.dict_id),
+              coalesce(m.provider_created_at, m.created_at)
+            from conversation_messages m
+            where m.conversation_id = ? and m.seq > ? and m.kind = 'message' and m.role in ('user', 'assistant') and {}
+              and (? or coalesce(m.provider_created_at, m.created_at) >= ?)
+            order by m.seq limit ?",
+            visible(self.quiet, "m")
+        );
+        let mut out = Vec::new();
+        for (id, title, project_id, provider, session_id, imported_at) in conversations {
+            if session_id
+                .as_ref()
+                .is_some_and(|session| query.exclude_sessions.contains(session))
+            {
+                continue;
+            }
+            let mark = query.marks.get(&id).copied();
+            let found: Vec<(i64, String, String, String, String, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(sql.clone()))
+                    .bind(&id)
+                    .bind(mark.unwrap_or(-1))
+                    .bind(mark.is_some())
+                    .bind(&query.first_since)
+                    .bind(query.limit)
+                    .fetch_all(&self.pool)
+                    .await?;
+            let mut messages = Vec::new();
+            // The last row read before any boundary, prose or not, so rows
+            // that are all filtered out still move the mark on.
+            let mut scanned = None;
+            let mut boundary = false;
+            for (seq, role, kind, text, metadata, at) in &found {
+                let parsed = crate::js::parse_json(metadata).unwrap_or_default();
+                if role == "assistant"
+                    && parsed.get("source").and_then(serde_json::Value::as_str)
+                        == Some("opencode-sqlite")
+                    && parsed.get("prose_finalized") != Some(&serde_json::Value::Bool(true))
+                {
+                    boundary = true;
+                    break;
+                }
+                scanned = Some(*seq);
+                let Some(speaker) = prose::label(role, kind, text, metadata) else {
+                    continue;
+                };
+                let text = prose::text(&self.redactor, text);
+                if !text.is_empty() {
+                    messages.push(ProseMessage {
+                        seq: *seq,
+                        speaker,
+                        text,
+                        at: at.clone(),
+                    });
+                }
+            }
+            let Some(scanned) = scanned else { continue };
+            out.push(ProseConversation {
+                truncated: !boundary && found.len() as i64 == query.limit,
+                id,
+                title,
+                project_id,
+                provider,
+                session_id,
+                imported_at,
+                messages,
+                scanned,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Recent import batches and the files that failed or were skipped with
+    /// a warning. A running batch the server does not name as active, and
+    /// that started long ago, is reported stale.
+    pub async fn import_status(
+        &self,
+        limit: i64,
+        active_batches: &[String],
+    ) -> Result<ImportStatus> {
+        let mut batches: Vec<ImportBatch> = sqlx::query_as(
+            "select id, trigger, provider, source_id, project_id, started_at, finished_at, status, files_seen, files_imported,
+              conversations_imported, messages_imported, skipped_count, error_count
+            from conversation_import_batches order by started_at desc limit ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let now = crate::js::now_ms();
+        for batch in &mut batches {
+            if batch.status != "running" || active_batches.contains(&batch.id) {
+                continue;
+            }
+            let stale = crate::js::parse_date(&batch.started_at)
+                .is_none_or(|started| now - started > IMPORT_STALE_MS);
+            if stale {
+                batch.status = "stale".to_owned();
+            }
+        }
+        let files = sqlx::query_as(
+            "select id, source_id, batch_id, provider, path, source_kind, status, warning, error, last_imported_at
+            from conversation_import_files where status = 'error' or (status = 'skipped' and warning is not null)
+            order by last_imported_at desc limit ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ImportStatus { batches, files })
+    }
+
+    /// Each message's images, once per hash.
+    async fn attach_media(&self, conversation_id: &str, messages: &mut [Message]) -> Result<()> {
         let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
             return Ok(());
         };
@@ -420,7 +784,7 @@ impl Reader {
         .bind(conversation_id)
         .bind(first.seq)
         .bind(last.seq)
-        .fetch_all(connection)
+        .fetch_all(&self.pool)
         .await?;
         let mut by_seq: HashMap<i64, Vec<Media>> = HashMap::new();
         for media in rows {

@@ -7,13 +7,23 @@
 //! the `history_text` function that every connection registers.
 
 mod codec;
+mod families;
 mod import;
+mod ingest;
+mod js;
+mod link;
+mod media;
+mod prose;
 mod read;
+mod redact;
 mod search;
+mod sources;
+mod titles;
+mod watch;
 mod write;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use sqlx::SqlitePool;
@@ -21,27 +31,57 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 use codec::Dictionaries;
 
+pub use families::{Families, FamiliesQuery, FamilyConversation, FamilyRoot, ParentLink};
 pub use import::{ImportReport, Selection, import};
+pub use ingest::{
+    ImportInputs, ImportOutcome, ImportRequest, Progress, ResumeMark, Totals, Trigger,
+};
+pub use link::{LinkContext, LinkProject, LinkSession, LinkWorktree};
+pub use media::{MediaData, MediaItem, MediaList, MediaQuery, ResumedConversation};
 pub use read::{
-    Conversation, ConversationList, ConversationPage, GetQuery, ListQuery, Media, Message,
-    Provider, Reader, SessionState,
+    Archive, ArchiveQuery, Conversation, ConversationList, ConversationPage, GetQuery, ImportBatch,
+    ImportFile, ImportStatus, ListQuery, Media, Message, MessageText, ProseConversation,
+    ProseMessage, ProseQuery, Provider, Reader, SessionState, Tail,
 };
 pub use search::{
     ArtifactHit, ArtifactSearch, ConversationHit, ConversationHits, ConversationSearch, MessageHit,
     MessageSearch, MessageSearchResults, SearchMatch,
 };
+pub use sources::{Source, SourceKind, default_sources};
+pub use titles::SessionTitle;
+pub use watch::{HistoryWatcher, SourceWatch, WatchOptions, WatchStatus};
 pub use write::{NewConversation, NewMessage, Writer};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(sqlx::Error),
+    /// A search ran past [`Options::search_timeout`] and was abandoned.
+    #[error("history search took too long")]
+    SearchTimeout,
     #[error(transparent)]
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error("compressing a payload failed: {0}")]
     Compression(&'static str),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     #[error("import check failed: {0}")]
     Verification(String),
+}
+
+impl From<sqlx::Error> for Error {
+    /// Only search deadlines interrupt statements.
+    fn from(error: sqlx::Error) -> Self {
+        let interrupted = error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .is_some_and(|code| code == libsqlite3_sys::SQLITE_INTERRUPT.to_string());
+        if interrupted {
+            Self::SearchTimeout
+        } else {
+            Self::Database(error)
+        }
+    }
 }
 
 /// Keyword documents for conversation headers have doc IDs above this;
@@ -56,6 +96,8 @@ pub struct Options {
     /// Reads and searches hide them when set.
     pub quiet_replies: Option<PathBuf>,
     pub readers: u32,
+    /// A keyword search still running after this long is abandoned.
+    pub search_timeout: Duration,
 }
 
 impl Default for Options {
@@ -63,6 +105,7 @@ impl Default for Options {
         Self {
             quiet_replies: None,
             readers: 4,
+            search_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -71,6 +114,9 @@ impl Default for Options {
 pub struct History {
     writer: Writer,
     reader: Reader,
+    redactor: Arc<redact::Redactor>,
+    prefixes: Mutex<ingest::Prefixes>,
+    quiet_replies: Option<PathBuf>,
 }
 
 impl History {
@@ -79,12 +125,31 @@ impl History {
         let dictionaries = Arc::new(Dictionaries::default());
         let writer = pool(path, &dictionaries, &options, false, 1).await?;
         sqlx::migrate!().run(&writer).await?;
+        // This is the only writer, so a batch still running was cut short.
+        sqlx::query("update conversation_import_batches set status = 'interrupted' where status = 'running'")
+            .execute(&writer)
+            .await?;
         let writer = Writer::new(writer, dictionaries.clone()).await?;
         let reader = pool(path, &dictionaries, &options, true, options.readers.max(1)).await?;
+        let redactor = Arc::new(redact::Redactor::default());
         Ok(Self {
             writer,
-            reader: Reader::new(reader, options.quiet_replies.is_some()),
+            reader: Reader::new(
+                reader,
+                options.quiet_replies.is_some(),
+                options.search_timeout,
+                redactor.clone(),
+            ),
+            redactor,
+            prefixes: Mutex::default(),
+            quiet_replies: options.quiet_replies,
         })
+    }
+
+    fn prefixes(&self) -> MutexGuard<'_, ingest::Prefixes> {
+        self.prefixes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn writer(&self) -> &Writer {
@@ -152,6 +217,10 @@ async fn pool(
             let dictionaries = dictionaries.clone();
             let quiet_replies = quiet_replies.clone();
             Box::pin(async move { codec::register(connection, dictionaries, quiet_replies).await })
+        })
+        // A search dropped midway leaves its deadline behind.
+        .after_release(|connection, _| {
+            Box::pin(async move { codec::set_deadline(connection, None).await.map(|()| true) })
         })
         .connect_with(connect)
         .await?;

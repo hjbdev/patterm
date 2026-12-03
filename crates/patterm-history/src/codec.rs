@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libsqlite3_sys as ffi;
 use sqlx::SqliteConnection;
@@ -132,6 +134,22 @@ pub(crate) async fn register(
         )
     };
     check(status, "history_text")?;
+    let deadline = Box::into_raw(Box::new(AtomicU64::new(0)));
+    // SAFETY: as above; the progress handler borrows the deadline, which
+    // SQLite frees as client data only when the connection closes.
+    let status = unsafe {
+        ffi::sqlite3_set_clientdata(
+            db,
+            DEADLINE.as_ptr(),
+            deadline.cast(),
+            Some(drop_boxed::<AtomicU64>),
+        )
+    };
+    check(status, "deadline")?;
+    // SAFETY: the deadline outlives the handler, as above.
+    unsafe {
+        ffi::sqlite3_progress_handler(db, PROGRESS_STEPS, Some(past_deadline), deadline.cast())
+    };
     if let Some(directory) = quiet_replies {
         // Reads the filesystem, so neither deterministic nor allowed in the schema.
         // SAFETY: as above.
@@ -161,6 +179,44 @@ fn check(status: c_int, name: &str) -> Result<(), sqlx::Error> {
             "registering {name} failed with SQLite code {status}"
         )))
     }
+}
+
+/// The connection's client data holding its deadline.
+const DEADLINE: &std::ffi::CStr = c"patterm_deadline";
+/// Virtual machine steps between deadline checks.
+const PROGRESS_STEPS: c_int = 10_000;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// Interrupts the running statement once the connection's deadline, in
+/// milliseconds since the epoch, has passed. Zero means none.
+unsafe extern "C" fn past_deadline(deadline: *mut c_void) -> c_int {
+    // SAFETY: the pointer is the connection's live deadline.
+    let at = unsafe { &*deadline.cast::<AtomicU64>() }.load(Ordering::Relaxed);
+    c_int::from(at != 0 && now_ms() > at)
+}
+
+/// Interrupts the connection's statements once `limit` has passed, or
+/// never with `None`. Statements interrupted fail with `SQLITE_INTERRUPT`.
+pub(crate) async fn set_deadline(
+    connection: &mut SqliteConnection,
+    limit: Option<Duration>,
+) -> Result<(), sqlx::Error> {
+    let at = limit.map_or(0, |limit| now_ms() + limit.as_millis() as u64);
+    let mut handle = connection.lock_handle().await?;
+    // SAFETY: the handle is locked; the client data, when set, is the
+    // deadline `register` installed and lives as long as the connection.
+    let deadline =
+        unsafe { ffi::sqlite3_get_clientdata(handle.as_raw_handle().as_ptr(), DEADLINE.as_ptr()) };
+    if !deadline.is_null() {
+        // SAFETY: as above.
+        unsafe { &*deadline.cast::<AtomicU64>() }.store(at, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 unsafe extern "C" fn drop_boxed<T>(state: *mut c_void) {

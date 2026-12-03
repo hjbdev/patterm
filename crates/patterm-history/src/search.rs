@@ -12,6 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection};
 
+use crate::link::OPENCODE_BACKING_REASON;
 use crate::read::{
     Conversation, Provider, Reader, SessionState, conversation_columns, hidden_messages, not_hidden,
 };
@@ -24,9 +25,8 @@ const MIN_PREFIX_UTF16: usize = 3;
 /// Marks a match in a preview; neither can occur in indexed text.
 const MATCH_START: char = '\u{2}';
 const MATCH_END: char = '\u{3}';
-const OPENCODE_BACKING_REASON: &str = "opencode backing transcript";
 /// How a Codex Guardian approval review's first prompt opens.
-const GUARDIAN_PROMPT: &str = "The following is the Codex agent history ";
+pub(crate) const GUARDIAN_PROMPT: &str = "The following is the Codex agent history ";
 
 /// The conversation an index row belongs to, from the rows' leading columns.
 static DOCUMENT_CONVERSATION: LazyLock<String> = LazyLock::new(|| {
@@ -223,9 +223,8 @@ impl Reader {
         push_hidden(&mut sql, self.quiet);
         sql.push(" order by score, conversation_history_fts.rowid limit ")
             .push_bind(input.limit);
-        // One read transaction, so every query sees the snapshot ranking saw.
-        let mut snapshot = self.pool.begin().await?;
-        let ranked: Vec<Ranked> = sql.build_query_as().fetch_all(&mut *snapshot).await?;
+        let mut connection = self.search_connection().await?;
+        let ranked: Vec<Ranked> = sql.build_query_as().fetch_all(&mut *connection).await?;
         for Ranked { rowid, score } in ranked {
             let mut hit: MessageHit = sqlx::query_as(
                 "select d.kind, d.conversation_id, case when d.kind = 'conversation_message' then d.owner_id end as message_id,
@@ -235,9 +234,9 @@ impl Reader {
                 join conversations c on c.id = d.conversation_id",
             )
             .bind(rowid)
-            .fetch_one(&mut *snapshot)
+            .fetch_one(&mut *connection)
             .await?;
-            hit.preview = snippet(&mut snapshot, &query, rowid).await?;
+            hit.preview = snippet(&mut connection, &query, rowid).await?;
             hit.score = score;
             results.push(hit);
         }
@@ -302,9 +301,9 @@ impl Reader {
             where n = 1 order by score, rowid limit ",
         )
         .push_bind(input.limit);
-        // One read transaction, so every query sees the snapshot ranking saw.
-        let mut snapshot = self.pool.begin().await?;
-        let hits: Vec<(i64, f64, String)> = sql.build_query_as().fetch_all(&mut *snapshot).await?;
+        let mut connection = self.search_connection().await?;
+        let hits: Vec<(i64, f64, String)> =
+            sql.build_query_as().fetch_all(&mut *connection).await?;
         if hits.is_empty() {
             return Ok(ConversationHits {
                 conversations: Vec::new(),
@@ -320,7 +319,7 @@ impl Reader {
         rows.push(")");
         let mut by_id: HashMap<String, Conversation> = rows
             .build_query_as::<Conversation>()
-            .fetch_all(&mut *snapshot)
+            .fetch_all(&mut *connection)
             .await?
             .into_iter()
             .map(|row| (row.id.clone(), row))
@@ -344,7 +343,7 @@ impl Reader {
                     from conversation_messages where doc_id = ?",
                 )
                 .bind(rowid)
-                .fetch_one(&mut *snapshot)
+                .fetch_one(&mut *connection)
                 .await?;
                 SearchMatch {
                     message_id: Some(message_id),
@@ -402,9 +401,8 @@ impl Reader {
         push_hidden(&mut sql, self.quiet);
         sql.push(" order by score, conversation_history_fts.rowid limit ")
             .push_bind(input.limit);
-        // One read transaction, so every query sees the snapshot ranking saw.
-        let mut snapshot = self.pool.begin().await?;
-        let ranked: Vec<Ranked> = match sql.build_query_as().fetch_all(&mut *snapshot).await {
+        let mut connection = self.search_connection().await?;
+        let ranked: Vec<Ranked> = match sql.build_query_as().fetch_all(&mut *connection).await {
             Ok(ranked) => ranked,
             Err(sqlx::Error::Database(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
@@ -416,9 +414,9 @@ impl Reader {
                 from history_search_documents where rowid = ?",
             )
             .bind(rowid)
-            .fetch_one(&mut *snapshot)
+            .fetch_one(&mut *connection)
             .await?;
-            hit.preview = snippet(&mut snapshot, &query, rowid).await?;
+            hit.preview = snippet(&mut connection, &query, rowid).await?;
             hit.score = score;
             hits.push(hit);
         }

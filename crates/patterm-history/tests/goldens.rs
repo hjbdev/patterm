@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use patterm_history::{
     ArtifactSearch, ConversationSearch, GetQuery, History, ListQuery, MessageSearch,
-    NewConversation, NewMessage, Options, Selection, SessionState,
+    NewConversation, NewMessage, Options, Selection, SessionState, SessionTitle,
 };
 use serde_json::Value;
 
@@ -178,14 +178,14 @@ async fn apply(history: &History, edit: &Value) {
     let text = |key: &str| edit[key].as_str().unwrap().to_owned();
     match edit["op"].as_str().unwrap() {
         "session_title" => {
-            writer
-                .set_session_title(
-                    &text("provider"),
-                    &text("provider_conversation_id"),
-                    Some(&text("title")),
-                )
-                .await
-                .unwrap();
+            let session = SessionTitle {
+                harness: text("provider"),
+                resume_id: text("provider_conversation_id"),
+                interface_mode: "integrated".to_owned(),
+                display_name: Some(text("title")),
+                ..SessionTitle::default()
+            };
+            writer.sync_session_titles(&[session]).await.unwrap();
         }
         "delete" => assert!(
             writer
@@ -255,6 +255,7 @@ async fn reads_and_searches_match_the_typescript_services() {
         Options {
             quiet_replies: Some(quiet),
             readers: 2,
+            ..Options::default()
         },
     )
     .await
