@@ -17,6 +17,7 @@ mod prose;
 mod read;
 mod redact;
 mod search;
+pub mod semantic;
 mod sources;
 mod titles;
 mod watch;
@@ -67,6 +68,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("import check failed: {0}")]
     Verification(String),
+    #[error(transparent)]
+    Embedding(#[from] patterm_llama::Error),
 }
 
 impl From<sqlx::Error> for Error {

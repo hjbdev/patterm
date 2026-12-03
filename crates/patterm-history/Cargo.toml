@@ -17,6 +17,7 @@ libc = "0.2"
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
 # Watches history sources for new transcripts.
 notify = { version = "8", default-features = false }
+patterm-llama = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 # preserve_order: metadata is flattened for search in JSON.parse key order.

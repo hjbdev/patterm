@@ -188,7 +188,7 @@ pub struct ConversationPage {
 }
 
 /// A running batch not heard from in this long is reported stale.
-const IMPORT_STALE_MS: f64 = 5.0 * 60_000.0;
+pub(crate) const IMPORT_STALE_MS: f64 = 5.0 * 60_000.0;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

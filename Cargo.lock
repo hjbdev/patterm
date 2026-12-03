@@ -4431,6 +4431,7 @@ dependencies = [
  "libc",
  "libsqlite3-sys",
  "notify",
+ "patterm-llama",
  "regex",
  "serde",
  "serde_json",
