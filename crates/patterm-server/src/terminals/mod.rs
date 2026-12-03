@@ -12,6 +12,7 @@ pub mod frames;
 pub mod socket;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
@@ -57,8 +58,8 @@ struct Connected {
 #[derive(Default)]
 pub struct Terminals {
     connected: OnceLock<Connected>,
-    stopping: std::sync::atomic::AtomicBool,
-    lost: Arc<Notify>,
+    stopping: AtomicBool,
+    lost: Arc<Lost>,
     /// The last resize sequence sent to each terminal, whichever client
     /// sent it. The renderer drops frames from older sizes.
     resize_seqs: Mutex<HashMap<String, u32>>,
@@ -128,21 +129,28 @@ impl Terminals {
     /// Resolves when a host connection ends while the server isn't stopping.
     pub async fn lost(&self) {
         loop {
-            self.lost.notified().await;
-            if !self.stopping() {
+            let notified = self.lost.notify.notified();
+            if !self.stopping() && self.lost.count.load(Ordering::Relaxed) > 0 {
                 return;
             }
+            notified.await;
         }
     }
 
     pub fn stopping(&self) -> bool {
-        self.stopping.load(std::sync::atomic::Ordering::Relaxed)
+        self.stopping.load(Ordering::Relaxed)
     }
 
     /// Quit: refuses new terminals and input from now on.
     pub fn begin_stopping(&self) {
-        self.stopping
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stopping.store(true, Ordering::Relaxed);
+    }
+
+    /// A failed Quit: terminals work again, and a host lost meanwhile ends
+    /// the server as it would have.
+    pub fn end_stopping(&self) {
+        self.stopping.store(false, Ordering::Relaxed);
+        self.lost.notify.notify_one();
     }
 
     /// Starts a terminal on the current generation and returns its ID.
@@ -239,13 +247,21 @@ impl Connected {
     }
 }
 
-async fn forward(mut from: mpsc::Receiver<Frame>, to: mpsc::Sender<Frame>, lost: Arc<Notify>) {
+/// Host connections that ended.
+#[derive(Debug, Default)]
+struct Lost {
+    count: AtomicUsize,
+    notify: Notify,
+}
+
+async fn forward(mut from: mpsc::Receiver<Frame>, to: mpsc::Sender<Frame>, lost: Arc<Lost>) {
     while let Some(frame) = from.recv().await {
         if to.send(frame).await.is_err() {
             return;
         }
     }
-    lost.notify_one();
+    lost.count.fetch_add(1, Ordering::Relaxed);
+    lost.notify.notify_one();
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
