@@ -235,7 +235,9 @@ HTTP. Messages are `patterm_protocol::socket` types: requests
    whole value, `POST` for an operation.
 4. Run `mbx test -p patterm-protocol`. ts-rs writes the bindings to
    `resources/js/api/generated/` (`.cargo/config.toml` sets
-   `TS_RS_EXPORT_DIR`). Commit them.
+   `TS_RS_EXPORT_DIR`). ts-rs leaves trailing spaces before doc comments, so
+   strip them with `sed -i 's/[[:space:]]*$//' resources/js/api/generated/*.ts`,
+   then commit them.
 5. Call it from the client through `resources/js/api/client.ts`
    (`apiRequest<T>`), importing the generated types.
 
