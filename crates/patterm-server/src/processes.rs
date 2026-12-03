@@ -36,7 +36,7 @@ const NAME_FROM_COMMAND: usize = 40;
 const RELAUNCH_LIMIT: usize = 5;
 const RELAUNCH_WINDOW: Duration = Duration::from_secs(10);
 
-#[derive(Debug, db::FromRow)]
+#[derive(Clone, Debug, db::FromRow)]
 struct Row {
     id: String,
     project_id: String,
@@ -297,7 +297,19 @@ pub async fn update(
 /// Starts a process's command again in a fresh terminal, replacing any it
 /// has, running or not.
 pub async fn restart(terminals: &Terminals, process_id: &str) -> laravel::Result<CreatedProcess> {
-    let row = command_row(process_id).await?;
+    relaunch(terminals, command_row(process_id).await?, false).await
+}
+
+/// Swaps in a fresh terminal only if the row still holds the terminal it
+/// was read with and isn't closed (or, for an auto-restart, still runs), so
+/// a Stop or Close that lands while the terminal starts wins and the new
+/// terminal goes.
+async fn relaunch(
+    terminals: &Terminals,
+    row: Row,
+    while_running: bool,
+) -> laravel::Result<CreatedProcess> {
+    let process_id = &row.id;
     if row.argv.is_empty() {
         return Err(laravel::abort_with(
             StatusCode::CONFLICT,
@@ -307,16 +319,26 @@ pub async fn restart(terminals: &Terminals, process_id: &str) -> laravel::Result
     let _entry = enter(&row.project_id).await?;
     let pty = spawn(terminals, &row.name, &row.argv, row.cwd.as_deref()).await?;
     let updated = db::transaction(async |_| {
-        db::connection(APP)?
+        let swapped = db::connection(APP)?
             .query(
                 "update processes set pty_process_id = ?, status = 'running', exited_at = null,
-                   exit_code = null, updated_at = ? where id = ?",
+                   exit_code = null, updated_at = ?
+                 where id = ? and pty_process_id is ? and status != 'closed'
+                   and (? = 0 or status = 'running')",
             )
             .bind(&pty)
             .bind(now_iso())
             .bind(&row.id)
-            .statement()
+            .bind(&row.pty_process_id)
+            .bind(while_running)
+            .update()
             .await?;
+        if swapped == 0 {
+            return Err(laravel::abort_with(
+                StatusCode::CONFLICT,
+                format!("process {process_id} was stopped or closed while it restarted"),
+            ));
+        }
         TimelineEvent {
             event_type: "process.relaunched",
             project_id: Some(&row.project_id),
@@ -570,7 +592,7 @@ impl ExitHandler {
         };
         if row.auto_restart {
             if self.within_budget(&row.id) {
-                match restart(terminals, &row.id).await {
+                match relaunch(terminals, row.clone(), true).await {
                     Ok(_) => return Ok(()),
                     Err(error) => {
                         tracing::warn!(process_id = row.id, %error, "an auto-restart failed")
