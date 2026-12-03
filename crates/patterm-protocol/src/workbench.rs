@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::harnesses::HarnessInstallation;
 use crate::processes::Process;
 use crate::projects::Project;
 use crate::settings::SidebarState;
@@ -16,9 +17,8 @@ use crate::worktrees::Worktree;
 #[ts(export_to = "workbench.ts")]
 pub struct WorkbenchSnapshot {
     pub projects: Vec<ProjectWorkbench>,
-    /// Installed agent CLIs. Empty until M4.
-    #[ts(type = "unknown[]")]
-    pub harnesses: Vec<Value>,
+    /// Agent CLIs as the last discovery found them.
+    pub harnesses: Vec<HarnessInstallation>,
     pub sidebar_state: SidebarState,
     /// Whether the terminal host is connected.
     pub terminal_available: bool,

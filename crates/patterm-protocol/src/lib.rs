@@ -15,6 +15,7 @@ pub mod directories;
 pub mod error;
 pub mod figures;
 pub mod harness_host;
+pub mod harnesses;
 pub mod mcp;
 pub mod notifications;
 pub mod palette;
