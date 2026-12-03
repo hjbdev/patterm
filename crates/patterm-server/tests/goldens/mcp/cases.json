@@ -1,0 +1,376 @@
+[
+ {
+  "name": "catalog without identity",
+  "request": {
+   "op": "catalog"
+  }
+ },
+ {
+  "name": "catalog for a code-mode harness",
+  "request": {
+   "op": "catalog",
+   "identity": "identity-orch"
+  }
+ },
+ {
+  "name": "catalog for OpenCode",
+  "request": {
+   "op": "catalog",
+   "identity": "identity-beta"
+  }
+ },
+ {
+  "name": "whoami orchestrator",
+  "request": {
+   "tool": "whoami",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "whoami sub-agent",
+  "request": {
+   "tool": "whoami",
+   "identity": "identity-child",
+   "args": {}
+  }
+ },
+ {
+  "name": "whoami unknown identity",
+  "request": {
+   "tool": "whoami",
+   "identity": "identity-nobody",
+   "args": {}
+  }
+ },
+ {
+  "name": "call without identity",
+  "request": {
+   "tool": "whoami",
+   "args": {}
+  }
+ },
+ {
+  "name": "unknown tool",
+  "request": {
+   "tool": "no_such_tool",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "get_project_status sub-agent",
+  "request": {
+   "tool": "get_project_status",
+   "identity": "identity-child",
+   "args": {}
+  }
+ },
+ {
+  "name": "get_project_status another project",
+  "request": {
+   "tool": "get_project_status",
+   "identity": "identity-child",
+   "args": {
+    "project_id": "project_beta"
+   }
+  }
+ },
+ {
+  "name": "get_project_status unknown project",
+  "request": {
+   "tool": "get_project_status",
+   "identity": "identity-child",
+   "args": {
+    "project_id": "project_nope"
+   }
+  }
+ },
+ {
+  "name": "help direct list",
+  "request": {
+   "tool": "help",
+   "identity": "identity-beta",
+   "args": {}
+  }
+ },
+ {
+  "name": "help direct query",
+  "request": {
+   "tool": "help",
+   "identity": "identity-beta",
+   "args": {
+    "query": "project status"
+   }
+  }
+ },
+ {
+  "name": "help direct tool",
+  "request": {
+   "tool": "help",
+   "identity": "identity-beta",
+   "args": {
+    "tool": "whoami"
+   }
+  }
+ },
+ {
+  "name": "help direct unknown tool",
+  "request": {
+   "tool": "help",
+   "identity": "identity-beta",
+   "args": {
+    "tool": "nope"
+   }
+  }
+ },
+ {
+  "name": "help direct external server",
+  "request": {
+   "tool": "help",
+   "identity": "identity-beta",
+   "args": {
+    "server": "github"
+   }
+  }
+ },
+ {
+  "name": "help direct bad input",
+  "request": {
+   "tool": "help",
+   "identity": "identity-beta",
+   "args": {
+    "tool": ""
+   }
+  }
+ },
+ {
+  "name": "help code mode overview",
+  "request": {
+   "tool": "help",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "help code mode tool",
+  "request": {
+   "tool": "help",
+   "identity": "identity-orch",
+   "args": {
+    "tool": "whoami"
+   }
+  }
+ },
+ {
+  "name": "help code mode dotted tool",
+  "request": {
+   "tool": "help",
+   "identity": "identity-orch",
+   "args": {
+    "tool": "patterm.get_project_status"
+   }
+  }
+ },
+ {
+  "name": "help code mode server query",
+  "request": {
+   "tool": "help",
+   "identity": "identity-orch",
+   "args": {
+    "server": "patterm",
+    "query": "caller"
+   }
+  }
+ },
+ {
+  "name": "help code mode unknown server",
+  "request": {
+   "tool": "help",
+   "identity": "identity-orch",
+   "args": {
+    "server": "github"
+   }
+  }
+ },
+ {
+  "name": "execute value",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "return 1 + 2"
+   }
+  }
+ },
+ {
+  "name": "execute last expression",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "const a = [1, 2]; a.map((x) => x * 2)"
+   }
+  }
+ },
+ {
+  "name": "execute tool call",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "const me = await patterm.whoami(); return { name: me.name, role: me.role }"
+   }
+  }
+ },
+ {
+  "name": "execute logs",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "console.log('hello', { a: 1 }); console.warn('careful'); return null"
+   }
+  }
+ },
+ {
+  "name": "execute missing tool",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "return await patterm.whoam()"
+   }
+  }
+ },
+ {
+  "name": "execute nested namespace",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "return await patterm.whoami.deeper()"
+   }
+  }
+ },
+ {
+  "name": "execute arguments shape",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "return await patterm.whoami(1, 2)"
+   }
+  }
+ },
+ {
+  "name": "execute tool error",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "return await patterm.get_project_status({ project_id: 'project_beta' })"
+   }
+  }
+ },
+ {
+  "name": "execute syntax error",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "return ("
+   }
+  }
+ },
+ {
+  "name": "execute thrown error",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "throw new Error('boom')"
+   }
+  }
+ },
+ {
+  "name": "execute output budget",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "return 'x'.repeat(130000)"
+   }
+  }
+ },
+ {
+  "name": "execute timeout",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "while (true) {}",
+    "timeout_seconds": 1
+   }
+  }
+ },
+ {
+  "name": "execute without code",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "execute in OpenCode",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-beta",
+   "args": {
+    "code": "return 1"
+   }
+  }
+ },
+ {
+  "name": "execute denied tool",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "return await patterm.whoami()"
+   }
+  },
+  "setup": "insert into mcp_tool_permissions (server_key, tool_name, policy, updated_at) values ('patterm', 'whoami', 'deny', '2026-12-01T00:00:00.000Z')"
+ },
+ {
+  "name": "help code mode shows a saved policy",
+  "request": {
+   "tool": "help",
+   "identity": "identity-orch",
+   "args": {
+    "tool": "whoami"
+   }
+  }
+ },
+ {
+  "name": "execute asked tool without a process",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "return await patterm.whoami()"
+   }
+  },
+  "setup": "update mcp_tool_permissions set policy = 'ask' where tool_name = 'whoami'; update sessions set process_id = null where id = 'session_orch'"
+ },
+ {
+  "name": "whoami after exit",
+  "request": {
+   "tool": "whoami",
+   "identity": "identity-child",
+   "args": {}
+  },
+  "setup": "update mcp_tool_permissions set policy = 'allow'; update sessions set process_id = 'process_10' where id = 'session_orch'; update sessions set exited_at = '2026-12-01T02:00:00.000Z' where id = 'session_child'"
+ }
+]
