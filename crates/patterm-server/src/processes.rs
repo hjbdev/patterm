@@ -658,7 +658,7 @@ pub async fn activity_changed(pty: &str, activity: &str) -> laravel::Result<()> 
     let changed_rows = db::connection(APP)?
         .query(
             "update processes set activity = ?, updated_at = ?
-             where pty_process_id = ? and kind != 'agent' and activity != ?",
+             where pty_process_id = ? and kind != 'agent' and status = 'running' and activity != ?",
         )
         .bind(activity.as_str())
         .bind(now_iso())

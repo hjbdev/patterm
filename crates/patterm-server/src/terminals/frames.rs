@@ -2,13 +2,14 @@
 //! `patterm-terminal`) pass to clients untouched; lifecycle frames are JSON
 //! and also drive the process rows.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use laravel::container::Inject;
 use patterm_protocol::socket::{MouseReporting, ServerEvent, TerminalClipboard, TerminalMouseMode};
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use super::Terminals;
 use crate::hosts::Frame;
@@ -42,6 +43,8 @@ pub async fn consume(
     mut frames: mpsc::Receiver<Frame>,
 ) {
     let exits = Arc::new(ExitHandler::default());
+    let activity = Arc::new(Activity::default());
+    laravel::task::spawn(Arc::clone(&activity).record());
     while let Some(frame) = frames.recv().await {
         if frame.kind == DAMAGE {
             match damage_process_id(&frame.payload) {
@@ -96,14 +99,43 @@ pub async fn consume(
                     }
                 });
             }
-            ("activity", Some(activity)) => {
-                if let Err(error) =
-                    processes::activity_changed(&lifecycle.process_id, &activity).await
-                {
-                    tracing::warn!(process_id = lifecycle.process_id, %error, "recording a terminal's activity failed");
+            ("activity", Some(latest)) => activity.set(lifecycle.process_id, latest),
+            _ => {}
+        }
+    }
+}
+
+/// Activity changes waiting to be written, latest per terminal, so a slow
+/// database never holds up frames and a burst writes once.
+#[derive(Debug, Default)]
+struct Activity {
+    pending: Mutex<HashMap<String, String>>,
+    notify: Notify,
+}
+
+impl Activity {
+    fn set(&self, pty: String, activity: String) {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pty, activity);
+        self.notify.notify_one();
+    }
+
+    async fn record(self: Arc<Self>) {
+        loop {
+            self.notify.notified().await;
+            let pending = std::mem::take(
+                &mut *self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for (pty, activity) in pending {
+                if let Err(error) = processes::activity_changed(&pty, &activity).await {
+                    tracing::warn!(process_id = pty, %error, "recording a terminal's activity failed");
                 }
             }
-            _ => {}
         }
     }
 }
