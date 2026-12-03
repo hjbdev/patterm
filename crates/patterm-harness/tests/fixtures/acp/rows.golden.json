@@ -87,7 +87,7 @@
       "id": "tool:run-1",
       "role": "assistant",
       "kind": "tool",
-      "text": "",
+      "text": "> watch\nready",
       "createdAt": "<time>",
       "tool": {
         "name": "run_command",
@@ -233,5 +233,173 @@
       }
     ],
     "revision": "<revision>"
+  },
+  "taskOutputs": {
+    "tool:run-1": {
+      "format": "text",
+      "version": "<version>",
+      "text": "> watch\nready",
+      "truncated": false
+    },
+    "tool:mcp-1": {
+      "format": "text",
+      "version": "<version>",
+      "text": "Use short lines.",
+      "truncated": false
+    },
+    "tool:missing": {
+      "format": "missing"
+    },
+    "wf:7": {
+      "format": "workflow",
+      "version": "<version>",
+      "workflow": {
+        "status": "failed",
+        "phases": [
+          {
+            "index": 1,
+            "title": "Scan",
+            "status": "failed"
+          }
+        ],
+        "agents": [
+          {
+            "id": "child-1",
+            "label": "Scanner",
+            "phaseIndex": 1,
+            "phaseTitle": "Scan",
+            "state": "completed",
+            "taskId": "child-1",
+            "inspectable": true,
+            "result": "Found 2"
+          },
+          {
+            "id": "agy-agent-2",
+            "label": "Checker",
+            "phaseIndex": 1,
+            "phaseTitle": "Scan",
+            "state": "failed",
+            "inspectable": false
+          }
+        ],
+        "logs": [
+          "Checked 3 files"
+        ],
+        "result": "All done"
+      }
+    },
+    "wf:8": {
+      "error": "That workflow does not belong to this session"
+    },
+    "swarm:5e55a0c1-0000-4000-8000-00000000a9e1": {
+      "format": "board",
+      "version": "<version>",
+      "board": {
+        "title": "Fixers",
+        "swarmId": "sw1",
+        "backend": "local",
+        "members": [
+          {
+            "name": "coordinator",
+            "role": "coordinator",
+            "status": "working",
+            "inspectable": false
+          },
+          {
+            "name": "w1",
+            "role": "worker",
+            "model": "model-a",
+            "status": "waiting",
+            "taskId": "child-1",
+            "inspectable": true,
+            "waitSince": 2,
+            "workspaceMode": "shared"
+          },
+          {
+            "name": "w2",
+            "role": "worker",
+            "status": "killed",
+            "inspectable": false
+          }
+        ],
+        "messages": [
+          {
+            "seq": 2,
+            "agent": "coordinator",
+            "text": "Start"
+          },
+          {
+            "seq": 3,
+            "agent": "w1",
+            "time": "2026-01-01T00:00:09Z",
+            "kind": "note",
+            "text": "Done reading"
+          }
+        ]
+      }
+    },
+    "child-1": {
+      "format": "messages",
+      "version": "<version>",
+      "messages": [
+        {
+          "id": "child-1:0",
+          "role": "user",
+          "kind": "text",
+          "text": "Read the notes",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "child-1:1",
+          "role": "assistant",
+          "kind": "reasoning",
+          "text": "Start with the file.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "child-1:2",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Reading notes.md.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "child-1:3",
+          "role": "assistant",
+          "kind": "tool",
+          "text": "# Notes\nline one",
+          "title": "view_file",
+          "tool": {
+            "name": "view_file",
+            "input": {
+              "AbsolutePath": "notes.md"
+            },
+            "state": {
+              "status": "DONE",
+              "output": "# Notes\nline one"
+            }
+          },
+          "createdAt": "<time>",
+          "completedAt": "<time>"
+        },
+        {
+          "id": "child-1:5",
+          "role": "assistant",
+          "kind": "text",
+          "text": "The notes have one line.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "child-1:6",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Quota warning",
+          "createdAt": "<time>"
+        }
+      ]
+    },
+    "stranger-1": {
+      "error": "That subagent does not belong to this session"
+    }
   }
 }

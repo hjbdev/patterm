@@ -54,6 +54,7 @@ function normalise(value: unknown, key = ''): unknown {
     return out;
   }
   if (TIMES.has(key) && typeof value === 'string') return '<time>';
+  if (key === 'version' && typeof value === 'string') return '<version>';
   if ((key === 'id' || key === 'cursor' || key === 'historyCursor') && typeof value === 'string') return value.replace(UUID, '<uuid>');
   return value;
 }
@@ -69,7 +70,9 @@ async function waitFor<T>(read: () => Promise<T | undefined>, what: string): Pro
 
 async function capture(name: string): Promise<void> {
   const fixturePath = path.join(fixtures, `${name}.json`);
-  const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as { turns: Array<{ prompt: string }>; mcpServers: unknown[] };
+  const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as {
+    sessionId: string; turns: Array<{ prompt: string }>; mcpServers: unknown[]; task_files?: Record<string, unknown>; task_outputs?: string[];
+  };
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-acp-golden-'));
   // The host reads agy's private files under the home directory; keep it
   // in the scratch directory.
@@ -99,7 +102,7 @@ async function capture(name: string): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 50));
     const runtimeState = JSON.stringify({ hostKind: 'acp-host', socketPath, pid: null, configPath });
     const database = { connection: { prepare: () => ({
-      get: () => ({ argv: null, runtime_state: runtimeState, session_id: 'session_1', resume_id: null }),
+      get: () => ({ argv: null, runtime_state: runtimeState, session_id: 'session_1', resume_id: fixture.sessionId }),
       all: () => []
     }) } } as unknown as DatabaseService;
     const service = new AcpProviderService(database, run, process.execPath, env);
@@ -112,6 +115,19 @@ async function capture(name: string): Promise<void> {
       const page = record(await service.olderMessages('process_1', cursor));
       older.push({ messages: record(page.messages).data, ...(page.cursor ? { cursor: page.cursor } : {}) });
       cursor = typeof page.cursor === 'string' ? page.cursor : null;
+    }
+    // Task files, under `$BRAIN`, go in after the snapshot so the host's
+    // trackers cannot change it. A string is written as is, a list as
+    // JSONL, anything else as JSON.
+    const brain = path.join(scratch, '.gemini', 'antigravity-cli', 'brain');
+    for (const [name, content] of Object.entries(fixture.task_files ?? {})) {
+      const file = path.join(brain, ...name.split('/').slice(1));
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, typeof content === 'string' ? content : Array.isArray(content) ? content.map((line) => `${JSON.stringify(line)}\n`).join('') : JSON.stringify(content));
+    }
+    const taskOutputs: Json = {};
+    for (const taskId of fixture.task_outputs ?? []) {
+      taskOutputs[taskId] = await service.taskOutput('process_1', taskId, null, null).catch((error: Error) => ({ error: error.message }));
     }
     // The client always says whether a task can be stopped; Rust omits false.
     const tasks = normaliseTasks(snapshot.tasks).map(({ stoppable, ...task }) => (stoppable ? { ...task, stoppable } : task));
@@ -126,7 +142,8 @@ async function capture(name: string): Promise<void> {
       tasks,
       controls: { ...serviceControls, revision: '<revision>' },
       lastTurnBoundaryAt: snapshot.last_turn_boundary_at,
-      older
+      older,
+      ...(fixture.task_outputs ? { taskOutputs } : {})
     }));
     const empty = (value: unknown) => Array.isArray(value) && value.length === 0;
     const trimmed = Object.fromEntries(Object.entries(golden).filter(([, value]) => !empty(value)));

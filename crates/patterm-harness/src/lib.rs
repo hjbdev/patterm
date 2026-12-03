@@ -16,6 +16,7 @@ pub mod elicitation;
 mod ndjson;
 pub mod opencode;
 pub mod projection;
+pub mod task_output;
 
 pub use ndjson::Capture;
 

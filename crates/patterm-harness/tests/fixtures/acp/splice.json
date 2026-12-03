@@ -1,0 +1,112 @@
+{
+  "description": "A reply that streams before agy echoes the prompt: the prompt row goes before it, and the live window starts at the prompt.",
+  "sessionId": "5e55a0c1-0000-4000-8000-00000000a9e1",
+  "configOptions": [
+    {
+      "id": "model",
+      "name": "Model",
+      "type": "select",
+      "currentValue": "model-a",
+      "options": [
+        {
+          "value": "model-a",
+          "name": "Model A"
+        },
+        {
+          "value": "model-b",
+          "name": "Model B",
+          "description": "Faster"
+        }
+      ]
+    },
+    {
+      "id": "thought_level",
+      "name": "Thinking",
+      "type": "select",
+      "currentValue": "high",
+      "options": [
+        {
+          "group": "Levels",
+          "name": "Levels",
+          "options": [
+            {
+              "value": "low",
+              "name": "Low"
+            },
+            {
+              "value": "high",
+              "name": "High"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mode",
+      "name": "Mode",
+      "type": "select",
+      "currentValue": "default",
+      "options": [
+        {
+          "value": "default",
+          "name": "Default"
+        },
+        {
+          "value": "auto",
+          "name": "Auto"
+        }
+      ]
+    }
+  ],
+  "mcpServers": [],
+  "turns": [
+    {
+      "prompt": "First",
+      "stopReason": "end_turn",
+      "frames": [
+        {
+          "echo": true
+        },
+        {
+          "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+              "type": "text",
+              "text": "One."
+            },
+            "messageId": "r1"
+          }
+        }
+      ]
+    },
+    {
+      "prompt": "Second",
+      "stopReason": "end_turn",
+      "frames": [
+        {
+          "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+              "type": "text",
+              "text": "Early "
+            },
+            "messageId": "r2"
+          }
+        },
+        {
+          "echo": true
+        },
+        {
+          "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+              "type": "text",
+              "text": "reply."
+            },
+            "messageId": "r2"
+          }
+        }
+      ]
+    }
+  ]
+}

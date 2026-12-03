@@ -31,7 +31,15 @@
 //!   f64 writes 25.0;
 //! - the client always writes a task's `stoppable` and the capture drops a
 //!   false one, which Rust omits; and it restores a limit's `observedAt`,
-//!   which the client drops and Rust keeps.
+//!   which the client drops and Rust keeps;
+//! - task output `version`s are `<version>`: a file's carries its
+//!   modification time, and TypeScript hashed others with SHA-1 where Rust
+//!   uses SHA-256, neither of which leaves the host.
+//!
+//! A fixture's `task_files` are written under Claude's task and transcript
+//! directories after its turns, and each of its `task_outputs` is read as
+//! the task drawer reads it: `ClaudeStreamService.taskOutput` in TypeScript,
+//! `read_task_output` with the projection's live workflow in Rust.
 
 #![expect(
     clippy::unwrap_used,
@@ -46,7 +54,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use patterm_harness::Event;
-use patterm_harness::claude::projection::{ClaudeProjection, ClaudeSession};
+use patterm_harness::claude::projection::{
+    ClaudeProjection, ClaudeSession, ClaudeTaskLocation, read_task_output, task_root,
+};
 use patterm_harness::claude::{ClaudeDriver, ClaudeEvent, ClaudeLaunch, UserContent};
 use serde_json::{Map, Value, json};
 use support::Scratch;
@@ -161,8 +171,36 @@ async fn golden(name: &str) {
         std::fs::write(directory.join(format!("{SESSION_ID}.jsonl")), body).unwrap();
     }
     let snapshot = projection.snapshot(&driver.snapshot());
+    let location = ClaudeTaskLocation {
+        session: ClaudeSession {
+            config_dir: config_dir.clone(),
+            cwd: cwd.clone(),
+            session_id: SESSION_ID.into(),
+        },
+        task_root: task_root(Some(&scratch.0.join("tmp"))),
+    };
+    write_task_files(&fixture, &location);
+    let mut outputs = Map::new();
+    for task_id in fixture["task_outputs"].as_array().into_iter().flatten() {
+        let task_id = task_id.as_str().unwrap();
+        // The service asks the host for a workflow's live state by task id,
+        // or for a workflow agent's by its run id.
+        let run_id = task_id
+            .strip_prefix("wf-agent:")
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(run_id, _)| run_id);
+        let live = projection.workflow(task_id, run_id).cloned();
+        let output = read_task_output(&location, task_id, None, None, live)
+            .await
+            .unwrap();
+        outputs.insert(task_id.into(), output);
+    }
     driver.stop();
-    let actual = normalise(serde_json::to_value(&snapshot).unwrap());
+    let mut actual = serde_json::to_value(&snapshot).unwrap();
+    if fixture.get("task_outputs").is_some() {
+        actual["taskOutputs"] = Value::Object(outputs);
+    }
+    let actual = normalise(actual);
     let golden: Value = serde_json::from_str(
         &std::fs::read_to_string(fixtures().join(format!("{name}.golden.json"))).unwrap(),
     )
@@ -174,6 +212,26 @@ async fn golden(name: &str) {
         "{name} differs from its golden:\n{}",
         differences.join("\n")
     );
+}
+
+// `$TASKS` is Claude's task directory, `$PROJECTS` its transcripts. A
+// string is written as is, a list as JSONL, anything else as JSON.
+fn write_task_files(fixture: &Value, location: &ClaudeTaskLocation) {
+    for (name, content) in fixture["task_files"].as_object().into_iter().flatten() {
+        let (root, rest) = name.split_once('/').unwrap();
+        let root = match root {
+            "$TASKS" => location.task_root.clone(),
+            _ => location.session.config_dir.join("projects"),
+        };
+        let file = root.join(rest);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let body = match content {
+            Value::String(text) => text.clone(),
+            Value::Array(lines) => lines.iter().map(|line| format!("{line}\n")).collect(),
+            other => other.to_string(),
+        };
+        std::fs::write(file, body).unwrap();
+    }
 }
 
 // Each path where the Rust snapshot differs, with both values.
@@ -268,6 +326,7 @@ fn normalise_value(value: Value, key: &str) -> Value {
             Value::Object(out)
         }
         Value::String(_) if TIMES.contains(&key) => json!("<time>"),
+        Value::String(_) if key == "version" => json!("<version>"),
         Value::String(text) if key == "id" => Value::String(mask_uuids(&text)),
         other => other,
     }

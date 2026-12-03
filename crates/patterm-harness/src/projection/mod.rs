@@ -112,6 +112,22 @@ impl Transcript {
         }
     }
 
+    /// Adds a row straight after `anchor`, or first when `anchor` is `None`
+    /// or gone, and stamps `created_at` unless the harness gave it. Trimming
+    /// keeps the new row. Subscribers only see rows appended, so the caller
+    /// publishes the refresh that shows it.
+    pub fn insert_after(&mut self, anchor: Option<&str>, mut message: Message) {
+        if message.created_at.is_none() {
+            message.created_at = Some(now_iso());
+        }
+        let at = anchor
+            .and_then(|anchor| self.index(anchor))
+            .map_or(0, |index| index + 1);
+        let id = message.id.clone();
+        self.messages.insert(at, message);
+        self.trim(Some(&id));
+    }
+
     pub fn remove(&mut self, id: &str) -> Option<Message> {
         let index = self.index(id)?;
         Some(self.messages.remove(index))

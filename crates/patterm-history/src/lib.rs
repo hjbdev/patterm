@@ -47,7 +47,13 @@ pub use search::{
     ArtifactHit, ArtifactSearch, ConversationHit, ConversationHits, ConversationSearch, MessageHit,
     MessageSearch, MessageSearchResults, SearchMatch,
 };
-pub use sources::{Source, SourceKind, default_sources};
+/// A transcript time as JavaScript's `new Date(Date.parse(text)).toISOString()`
+/// writes it, or `None` when it does not parse.
+pub fn iso_time(text: &str) -> Option<String> {
+    js::iso(js::parse_date(text)?)
+}
+
+pub use sources::{ParsedMessage, Source, SourceKind, default_sources, transcript_messages};
 pub use titles::SessionTitle;
 pub use watch::{HistoryWatcher, SourceWatch, WatchOptions, WatchStatus};
 pub use write::{NewConversation, NewMessage, Writer};

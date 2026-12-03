@@ -12,7 +12,11 @@ mod diff;
 mod paging;
 mod rows;
 mod subagents;
+mod task_output;
+mod task_workflow;
 mod views;
+
+pub use task_output::{AcpTaskQuery, WorkflowMeta, read_task_output};
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;

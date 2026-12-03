@@ -5,6 +5,8 @@
 mod goal;
 mod rows;
 mod system;
+mod task_output;
+mod task_workflow;
 mod views;
 mod workflow;
 
@@ -19,6 +21,9 @@ use crate::projection::{
     Change, ImageStore, Limits, Message, MessageKind, NoticeLevel, Role, Snapshot, Transcript, iso,
 };
 
+#[cfg(unix)]
+pub use task_output::task_root;
+pub use task_output::{ClaudeTaskLocation, read_task_output};
 pub use workflow::{LiveWorkflow, LiveWorkflowAgent, LiveWorkflowPhase};
 
 const TEXT_LIMIT: usize = 200_000;

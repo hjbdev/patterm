@@ -323,28 +323,16 @@ impl AcpProjection {
             .as_ref()
             .and_then(|anchor| rows.iter().position(|row| row.id == *anchor))
             .map_or(0, |index| index + 1);
-        let later_main = rows[insert_at.min(rows.len())..]
-            .iter()
-            .any(|row| row.parent_id.is_none());
+        let later_main = rows[insert_at..].iter().any(|row| row.parent_id.is_none());
         if !later_main {
             self.replace(row, false);
             return;
         }
-        // The transcript only appends, so the rows after the anchor come
-        // out and go back after the prompt. Subscribers refresh.
+        // A reply that streamed before the receipt stays after the prompt it
+        // answers. Subscribers refresh to see the row placed before it.
         let id = row.id.clone();
-        let later: Vec<Message> = rows[insert_at..].to_vec();
-        for moved in &later {
-            self.transcript.remove(&moved.id);
-        }
-        let before =
-            self.main_rows().count() + later.iter().filter(|row| row.parent_id.is_none()).count();
-        self.transcript.upsert(row, false, false);
-        for moved in later {
-            let complete = moved.completed_at.is_some();
-            self.transcript.upsert(moved, false, complete);
-        }
-        self.transcript.trim(Some(&id));
+        let before = self.main_rows().count();
+        self.transcript.insert_after(echo.anchor.as_deref(), row);
         self.dropped += (before + 1).saturating_sub(self.main_rows().count());
         self.floor = Some(id);
         self.transcript.publish(Change::Pending);

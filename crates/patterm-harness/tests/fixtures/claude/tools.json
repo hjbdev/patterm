@@ -1,11 +1,11 @@
 {
-  "description": "An MCP tool, an image result, a failed tool, a subagent with its prompt, streamed text and tool, and background tasks including a workflow.",
+  "description": "An MCP tool, an image result, a failed tool, a subagent with its prompt, streamed text and tool, and background tasks including a workflow; task output for a background shell, a subagent transcript, a workflow with its run record, a workflow agent's transcript and a task without output.",
   "initialize": {
     "models": [
       {
         "value": "default",
         "displayName": "Default",
-        "description": "Model A \u00b7 Best for everyday work",
+        "description": "Model A · Best for everyday work",
         "supportedEffortLevels": [
           "low",
           "medium",
@@ -470,5 +470,256 @@
         }
       ]
     }
+  ],
+  "task_files": {
+    "$TASKS/project/11111111-1111-4111-8111-111111111111/tasks/task_shell.output": "> watch\nWatching for changes\nchange: src/a.ts\n",
+    "$PROJECTS/project/11111111-1111-4111-8111-111111111111/subagents/agent-task_agent.jsonl": [
+      {
+        "parentUuid": null,
+        "isSidechain": true,
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": "Check the docs for retry advice"
+        },
+        "uuid": "u1",
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "sessionId": "11111111-1111-4111-8111-111111111111",
+        "agentId": "a1",
+        "cwd": "/work"
+      },
+      {
+        "parentUuid": "u1",
+        "isSidechain": true,
+        "type": "assistant",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "thinking",
+              "thinking": "The docs folder should say.",
+              "signature": "sig"
+            }
+          ],
+          "model": "model-a",
+          "id": "msg_a1",
+          "type": "message"
+        },
+        "uuid": "a1",
+        "timestamp": "2026-01-01T00:00:01.000Z",
+        "sessionId": "11111111-1111-4111-8111-111111111111",
+        "agentId": "a1",
+        "cwd": "/work"
+      },
+      {
+        "parentUuid": "a1",
+        "isSidechain": true,
+        "type": "assistant",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Reading the guide."
+            }
+          ],
+          "model": "model-a",
+          "id": "msg_a2",
+          "type": "message"
+        },
+        "uuid": "a2",
+        "timestamp": "2026-01-01T00:00:02.000Z",
+        "sessionId": "11111111-1111-4111-8111-111111111111",
+        "agentId": "a1",
+        "cwd": "/work"
+      },
+      {
+        "parentUuid": "a2",
+        "isSidechain": true,
+        "type": "assistant",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_r1",
+              "name": "Read",
+              "input": {
+                "file_path": "docs/retry.md"
+              }
+            }
+          ],
+          "model": "model-a",
+          "id": "msg_a3",
+          "type": "message"
+        },
+        "uuid": "a3",
+        "timestamp": "2026-01-01T00:00:03.000Z",
+        "sessionId": "11111111-1111-4111-8111-111111111111",
+        "agentId": "a1",
+        "cwd": "/work"
+      },
+      {
+        "parentUuid": "a3",
+        "isSidechain": true,
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "toolu_r1",
+              "content": "Retries back off exponentially."
+            }
+          ]
+        },
+        "uuid": "u2",
+        "timestamp": "2026-01-01T00:00:04.000Z",
+        "sessionId": "11111111-1111-4111-8111-111111111111",
+        "agentId": "a1",
+        "cwd": "/work"
+      },
+      {
+        "parentUuid": "u2",
+        "isSidechain": true,
+        "type": "assistant",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_e1",
+              "name": "Edit",
+              "input": {
+                "file_path": "docs/retry.md",
+                "old_string": "a",
+                "new_string": "b"
+              }
+            }
+          ],
+          "model": "model-a",
+          "id": "msg_a4",
+          "type": "message"
+        },
+        "uuid": "a4",
+        "timestamp": "2026-01-01T00:00:05.000Z",
+        "sessionId": "11111111-1111-4111-8111-111111111111",
+        "agentId": "a1",
+        "cwd": "/work"
+      },
+      {
+        "parentUuid": "a4",
+        "isSidechain": true,
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "toolu_e1",
+              "content": "File not found",
+              "is_error": true
+            }
+          ]
+        },
+        "uuid": "u3",
+        "timestamp": "2026-01-01T00:00:06.000Z",
+        "sessionId": "11111111-1111-4111-8111-111111111111",
+        "agentId": "a1",
+        "cwd": "/work"
+      },
+      {
+        "parentUuid": "u3",
+        "isSidechain": true,
+        "type": "assistant",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Retries back off."
+            }
+          ],
+          "model": "model-a",
+          "id": "msg_a5",
+          "type": "message"
+        },
+        "uuid": "a5",
+        "timestamp": "2026-01-01T00:00:07.000Z",
+        "sessionId": "11111111-1111-4111-8111-111111111111",
+        "agentId": "a1",
+        "cwd": "/work"
+      }
+    ],
+    "$PROJECTS/project/11111111-1111-4111-8111-111111111111/workflows/run1.json": {
+      "taskId": "task_wf",
+      "runId": "run1",
+      "workflowName": "Review",
+      "status": "running",
+      "logs": [
+        "Started scan",
+        {
+          "note": "structured"
+        }
+      ],
+      "workflowProgress": [
+        {
+          "type": "workflow_agent",
+          "agentId": "ag1",
+          "label": "Scanner",
+          "phaseIndex": 1,
+          "state": "done",
+          "resultPreview": "Found 2 issues.",
+          "tokens": 120,
+          "toolCalls": 3
+        }
+      ],
+      "totalTokens": 120
+    },
+    "$PROJECTS/project/11111111-1111-4111-8111-111111111111/subagents/workflows/run1/agent-ag1.jsonl": [
+      {
+        "parentUuid": null,
+        "isSidechain": true,
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": "Scan the repository"
+        },
+        "uuid": "w1",
+        "timestamp": "2026-01-01T00:01:00.000Z",
+        "sessionId": "11111111-1111-4111-8111-111111111111",
+        "agentId": "ag1",
+        "cwd": "/work"
+      },
+      {
+        "parentUuid": "w1",
+        "isSidechain": true,
+        "type": "assistant",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Found 2 issues."
+            }
+          ],
+          "model": "model-a",
+          "id": "msg_w2",
+          "type": "message"
+        },
+        "uuid": "w2",
+        "timestamp": "2026-01-01T00:01:01.000Z",
+        "sessionId": "11111111-1111-4111-8111-111111111111",
+        "agentId": "ag1",
+        "cwd": "/work"
+      }
+    ]
+  },
+  "task_outputs": [
+    "task_shell",
+    "task_agent",
+    "task_wf",
+    "wf-agent:run1:ag1",
+    "task_mon"
   ]
 }

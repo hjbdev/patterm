@@ -290,5 +290,150 @@
       "canBudget": false
     }
   },
-  "lastTurnBoundaryAt": "<time>"
+  "lastTurnBoundaryAt": "<time>",
+  "taskOutputs": {
+    "task_shell": {
+      "format": "text",
+      "version": "<version>",
+      "text": "> watch\nWatching for changes\nchange: src/a.ts\n",
+      "truncated": false
+    },
+    "task_agent": {
+      "format": "messages",
+      "version": "<version>",
+      "messages": [
+        {
+          "id": "task_agent:0",
+          "role": "user",
+          "kind": "text",
+          "text": "Check the docs for retry advice",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "task_agent:1",
+          "role": "assistant",
+          "kind": "reasoning",
+          "text": "The docs folder should say.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "task_agent:2",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Reading the guide.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "task_agent:3",
+          "role": "assistant",
+          "kind": "tool",
+          "text": "Retries back off exponentially.",
+          "title": "Read",
+          "tool": {
+            "name": "Read",
+            "input": {
+              "file_path": "docs/retry.md"
+            },
+            "state": {
+              "status": "completed",
+              "output": "Retries back off exponentially."
+            }
+          },
+          "createdAt": "<time>",
+          "completedAt": "<time>"
+        },
+        {
+          "id": "task_agent:5",
+          "role": "assistant",
+          "kind": "tool",
+          "text": "File not found",
+          "title": "Edit",
+          "tool": {
+            "name": "Edit",
+            "input": {
+              "file_path": "docs/retry.md",
+              "old_string": "a",
+              "new_string": "b"
+            },
+            "state": {
+              "status": "error",
+              "output": "File not found"
+            }
+          },
+          "createdAt": "<time>",
+          "completedAt": "<time>"
+        },
+        {
+          "id": "task_agent:7",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Retries back off.",
+          "createdAt": "<time>"
+        }
+      ]
+    },
+    "task_wf": {
+      "format": "workflow",
+      "version": "<version>",
+      "workflow": {
+        "title": "Review",
+        "status": "running",
+        "phases": [
+          {
+            "index": 1,
+            "title": "Scan",
+            "status": "running"
+          }
+        ],
+        "agents": [
+          {
+            "id": "ag1",
+            "label": "Scanner",
+            "phaseIndex": 1,
+            "state": "completed",
+            "tokens": 120,
+            "toolCalls": 3,
+            "result": "Found 2 issues.",
+            "taskId": "wf-agent:run1:ag1",
+            "inspectable": true
+          },
+          {
+            "id": "ag2",
+            "label": "Checker",
+            "phaseIndex": 1,
+            "state": "running",
+            "inspectable": false
+          }
+        ],
+        "logs": [
+          "Started scan",
+          "{\n  \"note\": \"structured\"\n}"
+        ],
+        "totalTokens": 120
+      }
+    },
+    "wf-agent:run1:ag1": {
+      "format": "messages",
+      "version": "<version>",
+      "messages": [
+        {
+          "id": "wf-agent:run1:ag1:0",
+          "role": "user",
+          "kind": "text",
+          "text": "Scan the repository",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "wf-agent:run1:ag1:1",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Found 2 issues.",
+          "createdAt": "<time>"
+        }
+      ]
+    },
+    "task_mon": {
+      "format": "missing"
+    }
+  }
 }

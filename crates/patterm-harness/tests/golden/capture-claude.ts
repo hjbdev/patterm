@@ -59,6 +59,7 @@ function normalise(value: unknown, key = ''): unknown {
     return out;
   }
   if (TIMES.has(key) && typeof value === 'string') return '<time>';
+  if (key === 'version' && typeof value === 'string') return '<version>';
   if (key === 'id' && typeof value === 'string') return value.replace(UUID, '<uuid>');
   return value;
 }
@@ -87,7 +88,9 @@ async function waitFor<T>(read: () => Promise<T | undefined>, what: string): Pro
 
 async function capture(name: string): Promise<void> {
   const fixturePath = path.join(fixtures, `${name}.json`);
-  const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as { turns: Array<{ prompt: string }>; goal_transcript?: unknown[] };
+  const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as {
+    turns: Array<{ prompt: string }>; goal_transcript?: unknown[]; task_files?: Record<string, unknown>; task_outputs?: string[];
+  };
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-claude-golden-'));
   const cwd = path.join(scratch, 'work');
   const configDir = path.join(scratch, 'config');
@@ -101,7 +104,8 @@ async function capture(name: string): Promise<void> {
     socketPath, executable: fake, cwd, sessionId: SESSION_ID, resume: false, context: 'Synthetic context',
     mcpConfigPath, imageDirectory: path.join(scratch, 'images')
   }));
-  const env = { ...process.env, PATTERM_GOLDEN_FIXTURE: fixturePath, CLAUDE_CONFIG_DIR: configDir };
+  const tmpdir = path.join(scratch, 'tmp');
+  const env = { ...process.env, PATTERM_GOLDEN_FIXTURE: fixturePath, CLAUDE_CONFIG_DIR: configDir, CLAUDE_CODE_TMPDIR: tmpdir };
   const session = startClaudeHostSession(configPath, env);
   try {
     const conversation = async () => record(await callIntegratedHost(socketPath, 'conversation', {}));
@@ -116,6 +120,15 @@ async function capture(name: string): Promise<void> {
       fs.mkdirSync(directory, { recursive: true });
       fs.writeFileSync(path.join(directory, `${SESSION_ID}.jsonl`), fixture.goal_transcript.map((line) => `${JSON.stringify(line)}\n`).join(''));
     }
+    // Task files: `$TASKS` is Claude's task directory, `$PROJECTS` its
+    // transcripts. A string is written as is, a list as JSONL, else JSON.
+    const roots: Record<string, string> = { $TASKS: path.join(tmpdir, `claude-${os.userInfo().uid}`), $PROJECTS: path.join(configDir, 'projects') };
+    for (const [name, content] of Object.entries(fixture.task_files ?? {})) {
+      const [root, ...rest] = name.split('/');
+      const file = path.join(roots[root!]!, ...rest);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, typeof content === 'string' ? content : Array.isArray(content) ? content.map((line) => `${JSON.stringify(line)}\n`).join('') : JSON.stringify(content));
+    }
     const runtimeState = JSON.stringify({ hostKind: 'claude-host', executable: fake, socketPath, pid: null, configPath });
     const database = { connection: { prepare: () => ({
       get: () => ({ argv: null, runtime_state: runtimeState, resume_id: SESSION_ID, session_id: 'session_1', cwd }),
@@ -124,6 +137,8 @@ async function capture(name: string): Promise<void> {
     const service = new ClaudeStreamService(database, run, process.execPath, env);
     const snapshot = record(await service.conversation('process_1'));
     const controls = await service.controls('process_1');
+    const taskOutputs: Json = {};
+    for (const taskId of fixture.task_outputs ?? []) taskOutputs[taskId] = await service.taskOutput('process_1', taskId, null, null);
     const usage = normaliseUsage(snapshot.usage);
     // The client drops a limit's observedAt; the Rust usage keeps it.
     const observed = Array.isArray(record(snapshot.usage).limits) ? record(snapshot.usage).limits as Json[] : [];
@@ -140,7 +155,8 @@ async function capture(name: string): Promise<void> {
       tasks: normaliseTasks(snapshot.tasks).map(({ stoppable, ...task }) => (stoppable ? { ...task, stoppable } : task)),
       goal: normaliseGoal(snapshot.goal),
       controls: { ...controls, revision: '<revision>' },
-      lastTurnBoundaryAt: snapshot.last_turn_boundary_at
+      lastTurnBoundaryAt: snapshot.last_turn_boundary_at,
+      ...(fixture.task_outputs ? { taskOutputs } : {})
     });
     const empty = (value: unknown) => Array.isArray(value) && value.length === 0;
     const trimmed = Object.fromEntries(Object.entries(record(golden)).filter(([, value]) => !empty(value)));

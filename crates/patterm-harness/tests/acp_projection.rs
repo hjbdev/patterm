@@ -20,7 +20,15 @@
 //!   chunk and notice rows have random ids, so the order of rows still shows;
 //! - empty `attachments` are dropped: the TS prompt row carries `[]`;
 //! - notice rows lose `createdAt`: the Rust transcript stamps every row, the
-//!   TS host never stamped its notices.
+//!   TS host never stamped its notices;
+//! - task output `version`s are `<version>`: a file's carries its
+//!   modification time, and TypeScript hashed others with SHA-1 where Rust
+//!   uses SHA-256, neither of which leaves the host.
+//!
+//! A fixture's `task_files` are written under agy's brain directory after
+//! the snapshot, and each of its `task_outputs` is read as the task drawer
+//! reads it: `AcpProviderService.taskOutput` in TypeScript, `task_query` and
+//! `read_task_output` in Rust. A refusal is recorded as its `error` text.
 
 #![expect(
     clippy::unwrap_used,
@@ -36,7 +44,7 @@ use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{ContentBlock, TextContent};
 use patterm_harness::Event;
-use patterm_harness::acp::projection::AcpProjection;
+use patterm_harness::acp::projection::{AcpProjection, read_task_output};
 use patterm_harness::acp::{AcpDriver, AcpEvent, AcpLaunch, AcpStatus};
 use serde_json::{Map, Value, json};
 use support::Scratch;
@@ -61,6 +69,7 @@ fn main() -> ExitCode {
             ("rows", || Box::pin(golden("rows"))),
             ("pending", || Box::pin(golden("pending"))),
             ("paging", || Box::pin(golden("paging"))),
+            ("splice", || Box::pin(golden("splice"))),
         ],
     )
 }
@@ -102,7 +111,7 @@ async fn golden(name: &str) {
         restore_saved_settings: false,
         mcp_servers,
         settings_directory: scratch.0.join("settings"),
-        brain,
+        brain: brain.clone(),
         capture: None,
     };
     let (driver, mut events) = AcpDriver::start(launch).unwrap();
@@ -150,9 +159,24 @@ async fn golden(name: &str) {
         older.push(entry);
         cursor = page.cursor;
     }
+    // Written after the snapshot, as the capture does, so the driver's
+    // trackers cannot change it.
+    write_task_files(&fixture, &brain);
+    let mut outputs = Map::new();
+    for task_id in fixture["task_outputs"].as_array().into_iter().flatten() {
+        let task_id = task_id.as_str().unwrap();
+        let query = projection.task_query(&driver, &brain, task_id);
+        let output = read_task_output(query, task_id, None, None)
+            .await
+            .unwrap_or_else(|error| json!({ "error": error.to_string() }));
+        outputs.insert(task_id.into(), output);
+    }
     driver.stop().await;
     let mut actual = serde_json::to_value(&snapshot).unwrap();
     actual["older"] = Value::Array(older);
+    if fixture.get("task_outputs").is_some() {
+        actual["taskOutputs"] = Value::Object(outputs);
+    }
     let actual = normalise(actual);
     let golden: Value = serde_json::from_str(
         &std::fs::read_to_string(fixtures().join(format!("{name}.golden.json"))).unwrap(),
@@ -165,6 +189,21 @@ async fn golden(name: &str) {
         "{name} differs from its golden:\n{}",
         differences.join("\n")
     );
+}
+
+// `$BRAIN` is agy's brain directory. A string is written as is, a list as
+// JSONL, anything else as JSON.
+fn write_task_files(fixture: &Value, brain: &Path) {
+    for (name, content) in fixture["task_files"].as_object().into_iter().flatten() {
+        let file = brain.join(name.split_once('/').unwrap().1);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let body = match content {
+            Value::String(text) => text.clone(),
+            Value::Array(lines) => lines.iter().map(|line| format!("{line}\n")).collect(),
+            other => other.to_string(),
+        };
+        std::fs::write(file, body).unwrap();
+    }
 }
 
 async fn drain_until(
@@ -229,6 +268,7 @@ fn normalise_value(value: Value, key: &str) -> Value {
             Value::Object(out)
         }
         Value::String(_) if TIMES.contains(&key) => json!("<time>"),
+        Value::String(_) if key == "version" => json!("<version>"),
         Value::String(text) if matches!(key, "id" | "cursor" | "historyCursor") => {
             Value::String(mask_uuids(&text))
         }

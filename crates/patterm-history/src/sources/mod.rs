@@ -47,9 +47,10 @@ pub(crate) struct ParsedConversation {
     pub media: Vec<ParsedMedia>,
 }
 
+/// One message of a native transcript, as the history parsers read it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ParsedMessage {
+pub struct ParsedMessage {
     pub provider_message_id: Option<String>,
     pub parent_provider_message_id: Option<String>,
     pub turn_id: Option<String>,
@@ -410,6 +411,28 @@ impl ParsedStream {
             Conversations::Sessions(sessions) => sessions.next(&mut self.warnings).await,
         }
     }
+}
+
+/// The messages of one native transcript file, read as the importer reads
+/// it. A task drawer shows a subagent's own transcript through this, so its
+/// rows match what history shows for the same file.
+pub fn transcript_messages(provider: Provider, path: &str) -> std::io::Result<Vec<ParsedMessage>> {
+    let file = match provider {
+        Provider::Claude => claude::parse(path, None)?,
+        Provider::Agy => agy::parse(path)?,
+        Provider::Codex => codex::parse(path)?,
+        Provider::Opencode => {
+            return Err(std::io::Error::other(
+                "OpenCode keeps its sessions in a database, not a transcript file",
+            ));
+        }
+    };
+    Ok(file
+        .conversations
+        .into_iter()
+        .next()
+        .map(|conversation| conversation.messages)
+        .unwrap_or_default())
 }
 
 pub(crate) fn path_string(path: &Path) -> String {
