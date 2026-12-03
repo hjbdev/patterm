@@ -1,0 +1,381 @@
+{
+  "description": "Streamed reasoning, text and tool input; a shell result; an Edit whose result carries the original file; usage, limits, command output and a notification.",
+  "initialize": {
+    "models": [
+      {
+        "value": "default",
+        "displayName": "Default",
+        "description": "Model A \u00b7 Best for everyday work",
+        "supportedEffortLevels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "supportsAutoMode": true
+      },
+      {
+        "value": "model-b",
+        "displayName": "Model B",
+        "description": "Fast",
+        "supportedEffortLevels": []
+      }
+    ],
+    "commands": [
+      {
+        "name": "compact",
+        "description": "Compact the conversation"
+      },
+      {
+        "name": "__internal"
+      },
+      {
+        "name": "goal",
+        "description": "Set a goal"
+      },
+      {
+        "name": "cost"
+      }
+    ]
+  },
+  "turns": [
+    {
+      "prompt": "Summarise the notes",
+      "frames": [
+        {
+          "type": "system",
+          "subtype": "session_state_changed",
+          "state": "running"
+        },
+        {
+          "type": "command_lifecycle",
+          "command_uuid": "$PROMPT",
+          "state": "started"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "message_start",
+            "message": {
+              "id": "msg_a1"
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+              "type": "thinking",
+              "thinking": ""
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "thinking_delta",
+              "thinking": "Reading the "
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "thinking_delta",
+              "thinking": "notes first."
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_stop",
+            "index": 0
+          }
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_a1",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Reading the notes first."
+              }
+            ]
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+              "type": "text",
+              "text": ""
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "The notes "
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "cover three topics."
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_stop",
+            "index": 1
+          }
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_a1",
+            "content": [
+              {
+                "type": "text",
+                "text": "The notes cover three topics."
+              }
+            ]
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": {
+              "type": "tool_use",
+              "id": "toolu_bash",
+              "name": "Bash",
+              "input": {}
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "{\"command\":"
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "\"ls notes\"}"
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_stop",
+            "index": 2
+          }
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_a1",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_bash",
+                "name": "Bash",
+                "input": {
+                  "command": "ls notes",
+                  "description": "List the notes"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "message_stop"
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_bash",
+                "content": "a.md\nb.md"
+              }
+            ]
+          },
+          "tool_use_result": {
+            "stdout": "a.md\nb.md",
+            "stderr": "",
+            "interrupted": false
+          }
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_a2",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_edit",
+                "name": "Edit",
+                "input": {
+                  "file_path": "notes/a.md",
+                  "old_string": "draft",
+                  "new_string": "final"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_edit",
+                "content": "The file notes/a.md has been updated."
+              }
+            ]
+          },
+          "tool_use_result": {
+            "filePath": "notes/a.md",
+            "oldString": "draft",
+            "newString": "final",
+            "originalFile": "draft notes\n",
+            "structuredPatch": [
+              {
+                "oldStart": 1,
+                "oldLines": 1,
+                "newStart": 1,
+                "newLines": 1,
+                "lines": [
+                  "-draft notes",
+                  "+final notes"
+                ]
+              }
+            ],
+            "userModified": false
+          }
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_a3",
+            "content": [
+              {
+                "type": "text",
+                "text": "Done."
+              }
+            ],
+            "usage": {
+              "input_tokens": 50,
+              "cache_read_input_tokens": 10,
+              "cache_creation_input_tokens": 0,
+              "output_tokens": 5
+            }
+          }
+        },
+        {
+          "type": "rate_limit_event",
+          "rate_limit_info": {
+            "unifiedWindows": {
+              "five_hour": {
+                "utilization": 0.25,
+                "resetsAt": 4102444800
+              },
+              "seven_day": {
+                "utilization": 0.5
+              }
+            }
+          }
+        },
+        {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "user_message_uuid": "$PROMPT",
+          "total_cost_usd": 0.0123,
+          "modelUsage": {
+            "model-a": {
+              "inputTokens": 100,
+              "outputTokens": 20,
+              "cacheReadInputTokens": 5,
+              "cacheCreationInputTokens": 0,
+              "contextWindow": 200000
+            }
+          }
+        },
+        {
+          "type": "command_lifecycle",
+          "command_uuid": "$PROMPT",
+          "state": "completed"
+        },
+        {
+          "type": "system",
+          "subtype": "session_state_changed",
+          "state": "idle"
+        },
+        {
+          "type": "system",
+          "subtype": "local_command_output",
+          "content": "Total cost: $0.01",
+          "uuid": "cmd-1"
+        },
+        {
+          "type": "system",
+          "subtype": "notification",
+          "text": "Background check finished",
+          "priority": "high",
+          "uuid": "note-1"
+        },
+        {
+          "type": "system",
+          "subtype": "notification",
+          "text": "Heads up",
+          "uuid": "note-2"
+        }
+      ]
+    }
+  ]
+}

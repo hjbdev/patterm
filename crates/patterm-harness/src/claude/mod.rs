@@ -2,6 +2,7 @@
 
 mod memory;
 mod process;
+pub mod projection;
 mod protocol;
 mod reports;
 mod turn;
@@ -174,6 +175,8 @@ pub struct ClaudeSnapshot {
     pub controls: ClaudeControls,
     pub pending: Vec<ClaudePending>,
     pub tasks: Vec<ClaudeTask>,
+    /// Background agents that keep the agent working after its turn.
+    pub background_agents: usize,
     pub usage: ClaudeUsage,
     /// Native frame types Patterm does not handle, counted so protocol drift
     /// shows up instead of being silently dropped.
@@ -692,6 +695,7 @@ impl State {
             controls: self.controls.clone(),
             pending: self.pending.clone(),
             tasks: self.background_tasks().cloned().collect(),
+            background_agents: self.background_agent_count(),
             usage: self.usage.clone(),
             unhandled: self.unhandled.clone(),
         }

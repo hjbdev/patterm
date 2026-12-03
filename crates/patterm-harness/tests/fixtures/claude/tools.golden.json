@@ -1,0 +1,294 @@
+{
+  "status": "idle",
+  "messages": [
+    {
+      "id": "user_<uuid>",
+      "role": "user",
+      "kind": "text",
+      "text": "Check the docs",
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "toolu_mcp",
+      "role": "assistant",
+      "kind": "tool",
+      "title": "mcp__docs__search",
+      "text": "Found 2 pages",
+      "tool": {
+        "name": "mcp__docs__search",
+        "input": {
+          "query": "retry policy"
+        },
+        "state": {
+          "status": "completed"
+        },
+        "result": [
+          {
+            "type": "text",
+            "text": "Found 2 pages"
+          }
+        ]
+      },
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "toolu_img",
+      "role": "assistant",
+      "kind": "tool",
+      "title": "Read",
+      "text": "",
+      "tool": {
+        "name": "Read",
+        "input": {
+          "file_path": "diagram.png"
+        },
+        "state": {
+          "status": "completed"
+        },
+        "images": [
+          {
+            "type": "image",
+            "sha256": "6b7fa434f92a8b80aab02d9bf1a12e49ffcae424e4013a1c4f68b67e3d2bbcd0",
+            "mime": "image/png",
+            "size": 70,
+            "width": 1,
+            "height": 1
+          }
+        ]
+      },
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "toolu_fail",
+      "role": "assistant",
+      "kind": "tool",
+      "title": "Bash",
+      "text": "Exit code 1",
+      "tool": {
+        "name": "Bash",
+        "input": {
+          "command": "false"
+        },
+        "state": {
+          "status": "error",
+          "error": {
+            "message": "Exit code 1"
+          }
+        }
+      },
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "toolu_task",
+      "role": "assistant",
+      "kind": "tool",
+      "title": "Task",
+      "text": "{\n  \"status\": \"completed\",\n  \"content\": [\n    {\n      \"type\": \"text\",\n      \"text\": \"Retries back off.\"\n    }\n  ],\n  \"totalDurationMs\": 10\n}",
+      "tool": {
+        "name": "Task",
+        "input": {
+          "description": "Check the docs",
+          "prompt": "Look for retries",
+          "subagent_type": "general-purpose"
+        },
+        "state": {
+          "status": "completed"
+        },
+        "result": {
+          "status": "completed",
+          "content": [
+            {
+              "type": "text",
+              "text": "Retries back off."
+            }
+          ],
+          "totalDurationMs": 10
+        }
+      },
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "subagent_sub-prompt-1",
+      "role": "user",
+      "kind": "text",
+      "text": "Look for retries",
+      "parentId": "toolu_task",
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "msg_s1_0",
+      "role": "assistant",
+      "kind": "text",
+      "text": "Searching.",
+      "parentId": "toolu_task",
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "toolu_grep",
+      "role": "assistant",
+      "kind": "tool",
+      "title": "Grep",
+      "text": "{\n  \"mode\": \"files_with_matches\",\n  \"filenames\": [\n    \"docs/retries.md\"\n  ],\n  \"numFiles\": 1\n}",
+      "parentId": "toolu_task",
+      "tool": {
+        "name": "Grep",
+        "input": {
+          "pattern": "retry"
+        },
+        "state": {
+          "status": "completed"
+        },
+        "result": {
+          "mode": "files_with_matches",
+          "filenames": [
+            "docs/retries.md"
+          ],
+          "numFiles": 1
+        }
+      },
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "msg_b5_0",
+      "role": "assistant",
+      "kind": "text",
+      "text": "All checked.",
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "task_agent",
+      "label": "Check the docs",
+      "kind": "local_agent",
+      "status": "completed",
+      "detail": "Retries back off."
+    },
+    {
+      "id": "task_shell",
+      "label": "npm run watch",
+      "kind": "local_bash",
+      "status": "running",
+      "detail": "Watching for changes",
+      "stoppable": true
+    },
+    {
+      "id": "task_wf",
+      "label": "Review",
+      "kind": "local_workflow",
+      "status": "running",
+      "detail": "Scan · 1/2 agents",
+      "stoppable": true
+    },
+    {
+      "id": "task_mon",
+      "label": "tail log",
+      "kind": "local_bash",
+      "status": "failed",
+      "detail": "Exited with 2"
+    }
+  ],
+  "controls": {
+    "selectors": [
+      {
+        "id": "model",
+        "label": "Model",
+        "value": "default",
+        "options": [
+          {
+            "value": "default",
+            "label": "Default (Model A)"
+          },
+          {
+            "value": "model-b",
+            "label": "Model B"
+          }
+        ]
+      },
+      {
+        "id": "effort",
+        "label": "Effort",
+        "value": "default",
+        "options": [
+          {
+            "value": "default",
+            "label": "Default"
+          },
+          {
+            "value": "low",
+            "label": "Low"
+          },
+          {
+            "value": "medium",
+            "label": "Medium"
+          },
+          {
+            "value": "high",
+            "label": "High"
+          },
+          {
+            "value": "xhigh",
+            "label": "Extra high"
+          }
+        ]
+      },
+      {
+        "id": "mode",
+        "label": "Mode",
+        "value": "auto",
+        "options": [
+          {
+            "value": "auto",
+            "label": "Auto"
+          },
+          {
+            "value": "manual",
+            "label": "Manual"
+          },
+          {
+            "value": "acceptEdits",
+            "label": "Accept edits"
+          },
+          {
+            "value": "plan",
+            "label": "Plan"
+          },
+          {
+            "value": "dontAsk",
+            "label": "Don't ask"
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "name": "compact",
+        "description": "Compact the conversation"
+      },
+      {
+        "name": "goal",
+        "description": "Set a goal"
+      },
+      {
+        "name": "cost"
+      }
+    ],
+    "revision": "<revision>",
+    "goals": {
+      "canPause": false,
+      "canResume": false,
+      "canEdit": true,
+      "canBudget": false
+    }
+  },
+  "lastTurnBoundaryAt": "<time>"
+}

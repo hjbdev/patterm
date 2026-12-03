@@ -20,7 +20,9 @@ percent-encoding = { workspace = true }
 # agy's private transcript and workflow files are free text.
 regex = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# preserve_order: native tool inputs and results keep the key order the
+# client shows and that pretty-printed results are compared by.
+serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -43,6 +45,10 @@ harness = false
 
 [[test]]
 name = "claude_driver"
+harness = false
+
+[[test]]
+name = "claude_projection"
 harness = false
 
 [[test]]

@@ -1,0 +1,474 @@
+{
+  "description": "An MCP tool, an image result, a failed tool, a subagent with its prompt, streamed text and tool, and background tasks including a workflow.",
+  "initialize": {
+    "models": [
+      {
+        "value": "default",
+        "displayName": "Default",
+        "description": "Model A \u00b7 Best for everyday work",
+        "supportedEffortLevels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "supportsAutoMode": true
+      },
+      {
+        "value": "model-b",
+        "displayName": "Model B",
+        "description": "Fast",
+        "supportedEffortLevels": []
+      }
+    ],
+    "commands": [
+      {
+        "name": "compact",
+        "description": "Compact the conversation"
+      },
+      {
+        "name": "__internal"
+      },
+      {
+        "name": "goal",
+        "description": "Set a goal"
+      },
+      {
+        "name": "cost"
+      }
+    ]
+  },
+  "turns": [
+    {
+      "prompt": "Check the docs",
+      "frames": [
+        {
+          "type": "system",
+          "subtype": "session_state_changed",
+          "state": "running"
+        },
+        {
+          "type": "command_lifecycle",
+          "command_uuid": "$PROMPT",
+          "state": "started"
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_b1",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_mcp",
+                "name": "mcp__docs__search",
+                "input": {
+                  "query": "retry policy"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_mcp",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "Found 2 pages"
+                  }
+                ]
+              }
+            ]
+          },
+          "tool_use_result": [
+            {
+              "type": "text",
+              "text": "Found 2 pages"
+            }
+          ]
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_b2",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_img",
+                "name": "Read",
+                "input": {
+                  "file_path": "diagram.png"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_img",
+                "content": [
+                  {
+                    "type": "image",
+                    "source": {
+                      "type": "base64",
+                      "media_type": "image/png",
+                      "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "tool_use_result": {
+            "type": "image",
+            "file": {
+              "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+              "type": "image/png",
+              "originalSize": 70,
+              "dimensions": {
+                "originalWidth": 1,
+                "originalHeight": 1,
+                "displayWidth": 1,
+                "displayHeight": 1
+              }
+            }
+          }
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_b3",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_fail",
+                "name": "Bash",
+                "input": {
+                  "command": "false"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_fail",
+                "content": "Exit code 1",
+                "is_error": true
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_b4",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_task",
+                "name": "Task",
+                "input": {
+                  "description": "Check the docs",
+                  "prompt": "Look for retries",
+                  "subagent_type": "general-purpose"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "system",
+          "subtype": "task_started",
+          "task_id": "task_agent",
+          "task_type": "local_agent",
+          "description": "Check the docs",
+          "tool_use_id": "toolu_task"
+        },
+        {
+          "type": "user",
+          "uuid": "sub-prompt-1",
+          "parent_tool_use_id": "toolu_task",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Look for retries"
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "uuid": "sub-meta-1",
+          "isMeta": true,
+          "parent_tool_use_id": "toolu_task",
+          "message": {
+            "role": "user",
+            "content": "internal hint"
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "message_start",
+            "message": {
+              "id": "msg_s1"
+            }
+          },
+          "parent_tool_use_id": "toolu_task"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+              "type": "text",
+              "text": ""
+            }
+          },
+          "parent_tool_use_id": "toolu_task"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "text_delta",
+              "text": "Searching."
+            }
+          },
+          "parent_tool_use_id": "toolu_task"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_stop",
+            "index": 0
+          },
+          "parent_tool_use_id": "toolu_task"
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_s1",
+            "content": [
+              {
+                "type": "text",
+                "text": "Searching."
+              }
+            ]
+          },
+          "parent_tool_use_id": "toolu_task"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "message_stop"
+          },
+          "parent_tool_use_id": "toolu_task"
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_s2",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_grep",
+                "name": "Grep",
+                "input": {
+                  "pattern": "retry"
+                }
+              }
+            ]
+          },
+          "parent_tool_use_id": "toolu_task"
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_grep",
+                "content": "docs/retries.md"
+              }
+            ]
+          },
+          "tool_use_result": {
+            "mode": "files_with_matches",
+            "filenames": [
+              "docs/retries.md"
+            ],
+            "numFiles": 1
+          },
+          "parent_tool_use_id": "toolu_task"
+        },
+        {
+          "type": "system",
+          "subtype": "task_progress",
+          "task_id": "task_agent",
+          "last_tool_name": "Grep"
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_task",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "Retries back off."
+                  }
+                ]
+              }
+            ]
+          },
+          "tool_use_result": {
+            "status": "completed",
+            "content": [
+              {
+                "type": "text",
+                "text": "Retries back off."
+              }
+            ],
+            "totalDurationMs": 10
+          }
+        },
+        {
+          "type": "system",
+          "subtype": "task_notification",
+          "task_id": "task_agent",
+          "status": "completed",
+          "summary": "Retries back off."
+        },
+        {
+          "type": "system",
+          "subtype": "task_started",
+          "task_id": "task_shell",
+          "task_type": "local_bash",
+          "description": "npm run watch"
+        },
+        {
+          "type": "system",
+          "subtype": "task_progress",
+          "task_id": "task_shell",
+          "summary": "Watching for changes"
+        },
+        {
+          "type": "system",
+          "subtype": "task_started",
+          "task_id": "task_wf",
+          "task_type": "local_workflow",
+          "workflow_name": "Review",
+          "tool_use_id": "toolu_wf",
+          "workflow_progress": [
+            {
+              "type": "workflow_phase",
+              "index": 1,
+              "title": "Scan"
+            }
+          ]
+        },
+        {
+          "type": "system",
+          "subtype": "task_progress",
+          "task_id": "task_wf",
+          "workflow_progress": [
+            {
+              "type": "workflow_agent",
+              "agentId": "ag1",
+              "label": "Scanner",
+              "phaseIndex": 1,
+              "state": "done"
+            },
+            {
+              "type": "workflow_agent",
+              "agentId": "ag2",
+              "label": "Checker",
+              "phaseIndex": 1,
+              "state": "running"
+            }
+          ]
+        },
+        {
+          "type": "system",
+          "subtype": "task_started",
+          "task_id": "task_mon",
+          "task_type": "local_bash",
+          "description": "tail log"
+        },
+        {
+          "type": "system",
+          "subtype": "task_updated",
+          "task_id": "task_mon",
+          "patch": {
+            "status": "failed",
+            "error": "Exited with 2"
+          }
+        },
+        {
+          "type": "system",
+          "subtype": "background_tasks_changed",
+          "tasks": [
+            {
+              "task_id": "task_shell",
+              "task_type": "local_bash"
+            }
+          ]
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "id": "msg_b5",
+            "content": [
+              {
+                "type": "text",
+                "text": "All checked."
+              }
+            ]
+          }
+        },
+        {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "user_message_uuid": "$PROMPT"
+        },
+        {
+          "type": "command_lifecycle",
+          "command_uuid": "$PROMPT",
+          "state": "completed"
+        },
+        {
+          "type": "system",
+          "subtype": "session_state_changed",
+          "state": "idle"
+        }
+      ]
+    }
+  ]
+}

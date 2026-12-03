@@ -1,0 +1,240 @@
+{
+  "status": "idle",
+  "messages": [
+    {
+      "id": "user_<uuid>",
+      "role": "user",
+      "kind": "text",
+      "text": "Summarise the notes",
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "msg_a1_0",
+      "role": "assistant",
+      "kind": "reasoning",
+      "text": "Reading the notes first.",
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "msg_a1_1",
+      "role": "assistant",
+      "kind": "text",
+      "text": "The notes cover three topics.",
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "toolu_bash",
+      "role": "assistant",
+      "kind": "tool",
+      "title": "Bash",
+      "text": "a.md\nb.md",
+      "tool": {
+        "name": "Bash",
+        "input": {
+          "command": "ls notes",
+          "description": "List the notes"
+        },
+        "state": {
+          "status": "completed"
+        },
+        "result": {
+          "stdout": "a.md\nb.md",
+          "stderr": "",
+          "interrupted": false
+        }
+      },
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "toolu_edit",
+      "role": "assistant",
+      "kind": "tool",
+      "title": "Edit",
+      "text": "{\n  \"filePath\": \"notes/a.md\",\n  \"oldString\": \"draft\",\n  \"newString\": \"final\",\n  \"structuredPatch\": [\n    {\n      \"oldStart\": 1,\n      \"oldLines\": 1,\n      \"newStart\": 1,\n      \"newLines\": 1,\n      \"lines\": [\n        \"-draft notes\",\n        \"+final notes\"\n      ]\n    }\n  ],\n  \"userModified\": false\n}",
+      "tool": {
+        "name": "Edit",
+        "input": {
+          "file_path": "notes/a.md",
+          "old_string": "draft",
+          "new_string": "final"
+        },
+        "state": {
+          "status": "completed"
+        },
+        "result": {
+          "filePath": "notes/a.md",
+          "oldString": "draft",
+          "newString": "final",
+          "structuredPatch": [
+            {
+              "oldStart": 1,
+              "oldLines": 1,
+              "newStart": 1,
+              "newLines": 1,
+              "lines": [
+                "-draft notes",
+                "+final notes"
+              ]
+            }
+          ],
+          "userModified": false
+        }
+      },
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "msg_a3_0",
+      "role": "assistant",
+      "kind": "text",
+      "text": "Done.",
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "command_cmd-1",
+      "role": "assistant",
+      "kind": "text",
+      "text": "Total cost: $0.01",
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "notification_note-1",
+      "role": "assistant",
+      "kind": "notice",
+      "level": "warning",
+      "text": "Background check finished",
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    },
+    {
+      "id": "notification_note-2",
+      "role": "assistant",
+      "kind": "notice",
+      "level": "info",
+      "text": "Heads up",
+      "createdAt": "<time>",
+      "completedAt": "<time>"
+    }
+  ],
+  "usage": {
+    "contextTokens": 60,
+    "contextWindow": 200000,
+    "inputTokens": 105,
+    "outputTokens": 20,
+    "costUsd": 0.0123,
+    "limits": [
+      {
+        "label": "5h limit",
+        "usedPercent": 25,
+        "resetsAt": "2100-01-01T00:00:00.000Z",
+        "observedAt": "<time>"
+      },
+      {
+        "label": "Weekly limit",
+        "usedPercent": 50,
+        "observedAt": "<time>"
+      }
+    ],
+    "lastModelActivityAt": "<time>"
+  },
+  "controls": {
+    "selectors": [
+      {
+        "id": "model",
+        "label": "Model",
+        "value": "default",
+        "options": [
+          {
+            "value": "default",
+            "label": "Default (Model A)"
+          },
+          {
+            "value": "model-b",
+            "label": "Model B"
+          }
+        ]
+      },
+      {
+        "id": "effort",
+        "label": "Effort",
+        "value": "default",
+        "options": [
+          {
+            "value": "default",
+            "label": "Default"
+          },
+          {
+            "value": "low",
+            "label": "Low"
+          },
+          {
+            "value": "medium",
+            "label": "Medium"
+          },
+          {
+            "value": "high",
+            "label": "High"
+          },
+          {
+            "value": "xhigh",
+            "label": "Extra high"
+          }
+        ]
+      },
+      {
+        "id": "mode",
+        "label": "Mode",
+        "value": "auto",
+        "options": [
+          {
+            "value": "auto",
+            "label": "Auto"
+          },
+          {
+            "value": "manual",
+            "label": "Manual"
+          },
+          {
+            "value": "acceptEdits",
+            "label": "Accept edits"
+          },
+          {
+            "value": "plan",
+            "label": "Plan"
+          },
+          {
+            "value": "dontAsk",
+            "label": "Don't ask"
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "name": "compact",
+        "description": "Compact the conversation"
+      },
+      {
+        "name": "goal",
+        "description": "Set a goal"
+      },
+      {
+        "name": "cost"
+      }
+    ],
+    "revision": "<revision>",
+    "goals": {
+      "canPause": false,
+      "canResume": false,
+      "canEdit": true,
+      "canBudget": false
+    }
+  },
+  "lastTurnBoundaryAt": "<time>"
+}
