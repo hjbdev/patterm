@@ -7,6 +7,7 @@ mod bindings;
 mod bounded;
 pub mod changes;
 pub mod context;
+pub mod conversation;
 pub mod diffs;
 pub mod directories;
 pub mod error;

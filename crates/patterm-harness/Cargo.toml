@@ -10,6 +10,7 @@ publish.workspace = true
 # Types only: Patterm runs its own JSON-RPC loop over agy's stdio (M0.4).
 agent-client-protocol-schema = { version = "=1.22.0", default-features = false }
 base64 = { workspace = true }
+patterm-protocol = { workspace = true }
 # OpenCode's daemon speaks plain HTTP on loopback or the tailnet, one
 # connection per request, so no pool or TLS is wanted.
 http-body-util = "0.1"

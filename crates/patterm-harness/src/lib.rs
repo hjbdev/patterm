@@ -14,6 +14,7 @@ pub mod claude;
 pub mod codex;
 mod ndjson;
 pub mod opencode;
+pub mod projection;
 
 pub use ndjson::Capture;
 
