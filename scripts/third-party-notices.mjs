@@ -22,6 +22,7 @@ const overrides = {
   '@radix-icons/vue': { license: 'MIT', file: 'radix-icons-vue.LICENSE' },
   '@vue/devtools-api': { license: 'MIT', file: 'vue-devtools-api.LICENSE' },
   dlopen2: { license: 'MIT', file: 'dlopen2.LICENSE' },
+  'crc-catalog': { license: 'MIT', file: 'crc-catalog.LICENSE' },
   http_ece: { license: 'MIT', file: 'http_ece.LICENSE' },
   lru_map: { license: 'MIT', file: 'lru_map.LICENSE' },
   'simple-git': { license: 'MIT', file: 'simple-git.LICENSE' },
