@@ -42,6 +42,8 @@ pub enum Error {
     Load(String),
     #[error("an embedding context could not be created")]
     Context,
+    #[error("an embedding context needs more than {MIN_CONTEXT} tokens")]
+    ContextTooShort,
     #[error("the text is too long to embed")]
     TooLong,
     #[error("llama.cpp could not embed the text")]
@@ -99,8 +101,14 @@ pub struct Context {
 
 unsafe impl Send for Context {}
 
+/// The bridge reserves this many tokens of a context's length.
+const MIN_CONTEXT: u16 = 4;
+
 impl Context {
     pub fn new(model: &Arc<Model>, length: u16, threads: u16) -> Result<Self, Error> {
+        if length <= MIN_CONTEXT {
+            return Err(Error::ContextTooShort);
+        }
         let length = i32::from(length);
         let raw = unsafe { patterm_llama_context(model.raw.as_ptr(), length, i32::from(threads)) };
         Ok(Self {

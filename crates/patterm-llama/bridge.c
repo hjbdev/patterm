@@ -45,6 +45,7 @@ struct llama_context *patterm_llama_context(struct llama_model *model, int32_t l
 // Returns 1, 0 when the text has no tokens, or -1 on failure.
 int32_t patterm_llama_embed(struct llama_model *model, struct llama_context *ctx, const char *text, int32_t bytes,
                             int32_t limit, float *out) {
+    if (limit <= 4) return -1;
     const struct llama_vocab *vocab = llama_model_get_vocab(model);
     int32_t count = -llama_tokenize(vocab, text, bytes, NULL, 0, false, false);
     if (count <= 0) return 0;
