@@ -264,6 +264,10 @@ pub enum AcpError {
     PolicyNotSaved,
     #[error("Antigravity applied the setting, but Patterm could not save it for resume")]
     SettingNotSaved,
+    /// The agent stopped before answering, so the setting may or may not
+    /// have changed.
+    #[error("Antigravity stopped before confirming the setting")]
+    SettingUnconfirmed,
     #[error("Antigravity could not start: {0}")]
     Spawn(#[source] std::io::Error),
 }
@@ -676,9 +680,7 @@ impl AcpDriver {
             );
             receiver
         };
-        applied
-            .await
-            .unwrap_or_else(|_| Err(AcpError::Rejected("ACP host stopped".into())))
+        applied.await.unwrap_or(Err(AcpError::SettingUnconfirmed))
     }
 
     /// Closes the session if agy supports it, then ends the CLI.
@@ -809,21 +811,21 @@ async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFailure> {
     let restore = launch.restore_saved_settings;
     let model_from_saved = (restore || launch.model.is_none()) && saved.model.is_some();
     let wanted_model = if restore && saved.model.is_some() {
-        saved.model.clone()
+        saved.model.clone().flatten()
     } else {
-        launch.model.clone().or(saved.model.clone())
+        launch.model.clone().or(saved.model.clone().flatten())
     };
     // A combined model id can choose its own effort (flash-low, say); saved
     // effort must not undo that choice at resume.
     let reasoning_from_saved = (restore || (launch.reasoning.is_none() && launch.model.is_none()))
         && saved.reasoning.is_some();
     let wanted_reasoning = if restore && saved.reasoning.is_some() {
-        saved.reasoning.clone()
+        saved.reasoning.clone().flatten()
     } else {
         launch.reasoning.clone().or(if launch.model.is_some() {
             None
         } else {
-            saved.reasoning.clone()
+            saved.reasoning.clone().flatten()
         })
     };
 
@@ -2232,7 +2234,13 @@ impl State {
         result: Result<Value, RpcFailure>,
     ) -> Result<(), AcpError> {
         self.configuring = false;
-        let result = result.map_err(|error| AcpError::Rejected(error.message))?;
+        let result = result.map_err(|error| {
+            if error.transport {
+                AcpError::SettingUnconfirmed
+            } else {
+                AcpError::Rejected(error.message)
+            }
+        })?;
         self.take_options(&result);
         if id == "model" {
             self.model = Some(value);
@@ -2249,8 +2257,8 @@ impl State {
     fn remember_settings(&mut self, policy: McpPolicy) -> std::io::Result<()> {
         let value = |id: &str| self.option(id).and_then(current_value).map(str::to_owned);
         let controls = SavedControls {
-            model: value("model").or(self.model.clone()),
-            reasoning: value("thought_level"),
+            model: Some(value("model").or(self.model.clone())),
+            reasoning: Some(value("thought_level")),
             mode: value("mode"),
             mcp_policy: Some(policy),
         };

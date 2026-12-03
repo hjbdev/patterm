@@ -313,3 +313,22 @@ fn workflow_logs_give_phases_agents_and_status() {
     assert_eq!(output.status, TaskStatus::Completed);
     assert_eq!(output.agents.len(), 1);
 }
+
+#[test]
+fn saved_controls_keep_null_apart_from_absent() {
+    use super::settings::{McpPolicy, SavedControls};
+    let saved: SavedControls =
+        serde_json::from_str(r#"{"model":"m","reasoning":null,"mcpPolicy":"ask"}"#).unwrap();
+    assert_eq!(saved.model, Some(Some("m".into())));
+    assert_eq!(saved.reasoning, Some(None));
+    assert_eq!(saved.mode, None);
+    assert_eq!(saved.mcp_policy, Some(McpPolicy::Ask));
+    assert_eq!(
+        serde_json::from_str::<SavedControls>("{}").unwrap(),
+        SavedControls::default()
+    );
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap(),
+        json!({ "model": "m", "reasoning": null, "mcpPolicy": "ask" })
+    );
+}
