@@ -32,6 +32,7 @@ use crate::database::{APP, APP_READ};
 use crate::events::{ActivityChanged, DataChanged, PendingChanged};
 use crate::harness::{Harnesses, Update};
 use crate::hosts::{Frame, HostError};
+use crate::mcp::permissions::Approvals;
 use crate::socket::Sockets;
 use crate::time::now_iso;
 
@@ -221,9 +222,21 @@ impl Agents {
                         followed.status_revision = event.revision;
                     }
                     if *status != DeliveryStatus::Unknown {
-                        self.mark_activity(process_id, activity(*status), false)
-                            .await?;
+                        // A code-mode call waiting on Patterm's approval keeps
+                        // the turn open while the harness reports it working.
+                        let gated =
+                            matches!(status, DeliveryStatus::Working | DeliveryStatus::Idle)
+                                && !self.approvals(process_id).await.is_empty();
+                        let now = if gated {
+                            "permission"
+                        } else {
+                            activity(*status)
+                        };
+                        self.mark_activity(process_id, now, false).await?;
                     }
+                    // A held prompt waits for a turn that takes no input;
+                    // every status retries it, and a busy agent keeps it.
+                    self.flush_held(process_id, false);
                     // Waiting on the user: what it asks is in the snapshot.
                     if matches!(
                         status,
@@ -265,6 +278,9 @@ impl Agents {
         session_id: &str,
         snapshot: &Snapshot,
     ) -> laravel::Result<()> {
+        let mut snapshot = snapshot.clone();
+        self.with_approvals(process_id, &mut snapshot).await;
+        let snapshot = &snapshot;
         let newer = lock(&self.sessions)
             .get(session_id)
             .is_some_and(|followed| followed.status_revision > snapshot.revision);
@@ -431,6 +447,9 @@ impl Agents {
         failure: Option<&str>,
     ) -> laravel::Result<()> {
         self.forget(session_id);
+        if let Ok(approvals) = laravel::resolve::<Approvals>().await {
+            approvals.cancel_for(process_id);
+        }
         let launched = launch::Launched {
             session_id: session_id.to_owned(),
             process_id: process_id.to_owned(),
@@ -522,6 +541,66 @@ impl Agents {
             .command(&session_id, command)
             .await
             .map_err(host_error)
+    }
+
+    /// Patterm's own approvals waiting in an agent's conversation.
+    async fn approvals(&self, process_id: &str) -> Vec<patterm_protocol::conversation::Permission> {
+        match laravel::resolve::<Approvals>().await {
+            Ok(approvals) => approvals.pending_for(process_id),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Shows Patterm's approvals among the harness's permissions. They're
+    /// what the agent waits on while the harness reports it working.
+    pub(crate) async fn with_approvals(&self, process_id: &str, snapshot: &mut Snapshot) {
+        let approvals = self.approvals(process_id).await;
+        if approvals.is_empty() {
+            return;
+        }
+        if matches!(
+            snapshot.status,
+            DeliveryStatus::Working | DeliveryStatus::Idle
+        ) {
+            snapshot.status = DeliveryStatus::Permission;
+        }
+        snapshot.permissions.extend(approvals);
+    }
+
+    /// An approval was asked for or answered. An answered one resumes the
+    /// call, as a native one does: the agent works again, and its next
+    /// approval is a new prompt with its own notice.
+    pub async fn approvals_changed(&self, process_id: &str) {
+        let approvals = self.approvals(process_id).await;
+        let marked = match approvals.first() {
+            Some(first) => {
+                let ask = asking::permission_ask(first);
+                match self.mark_activity(process_id, "permission", false).await {
+                    Ok(()) => self.mark_asking(process_id, Some(&ask)).await,
+                    Err(error) => Err(error),
+                }
+            }
+            None => {
+                let current: Option<String> = match db::connection(APP_READ) {
+                    Ok(connection) => connection
+                        .query("select activity from processes where id = ?")
+                        .bind(process_id)
+                        .scalar()
+                        .await
+                        .unwrap_or(None),
+                    Err(_) => None,
+                };
+                if current.as_deref() == Some("permission") {
+                    self.mark_activity(process_id, "working", false).await
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        if let Err(error) = marked {
+            tracing::debug!(%error, process = process_id, "an agent's approvals could not be marked");
+        }
+        self.resync(process_id).await;
     }
 
     /// Stops an agent's CLI. Its rows end; the conversation stays resumable.

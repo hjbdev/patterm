@@ -527,7 +527,7 @@ impl Agents {
 
     /// Sends held prompts, oldest first, once the agent can take input. A
     /// call while a pass runs joins it.
-    pub fn flush_held(self: &Arc<Self>, process_id: &str, retry_rejected: bool) {
+    pub fn flush_held(&self, process_id: &str, retry_rejected: bool) {
         {
             let mut flushing = lock(&self.ledger.flushing);
             if let Some(again) = flushing.get_mut(process_id) {
@@ -536,9 +536,15 @@ impl Agents {
             }
             flushing.insert(process_id.to_owned(), false);
         }
-        let agents = Arc::clone(self);
         let process_id = process_id.to_owned();
         laravel::task::spawn(async move {
+            let agents: Arc<Agents> = match laravel::resolve::<Agents>().await {
+                Ok(agents) => agents.into(),
+                Err(error) => {
+                    tracing::warn!(%error, "held prompts could not be sent");
+                    return;
+                }
+            };
             let mut retry = retry_rejected;
             loop {
                 if let Err(error) = agents.deliver_held(&process_id, retry).await {
@@ -753,9 +759,13 @@ impl Agents {
             .await
     }
 
-    /// Held prompts changed: subscribers read the conversation again, which
-    /// carries the queue.
     async fn queue_changed(&self, process_id: &str) {
+        self.resync(process_id).await;
+    }
+
+    /// Something the conversation shows besides the host's events changed,
+    /// such as held prompts or approvals: subscribers read it again.
+    pub(crate) async fn resync(&self, process_id: &str) {
         let Ok(sockets) = laravel::resolve::<crate::socket::Sockets>().await else {
             return;
         };

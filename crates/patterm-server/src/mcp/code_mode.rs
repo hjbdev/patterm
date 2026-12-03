@@ -644,34 +644,16 @@ pub async fn execute(
     let trace: Trace = Arc::default();
     let context = Context::current()
         .ok_or_else(|| laravel::Error::msg("execute runs in the application's context"))?;
-    let deadline = Deadline::new(Duration::from_secs(u64::from(timeout_seconds)));
-    let images: Images = Arc::default();
-    let externals = external_servers().await?;
-    let mut globals = vec![(
-        PATTERM_SERVER.to_owned(),
-        patterm_namespace(
-            call,
-            names,
-            Arc::clone(&trace),
-            Arc::clone(&images),
-            context.clone(),
-        ),
-    )];
-    if !externals.is_empty() {
-        let hub = External::resolve().await?.hub.clone();
-        for entry in externals {
-            globals.push((
-                entry.namespace.clone(),
-                external_namespace(
-                    entry,
-                    hub.clone(),
-                    Arc::clone(&trace),
-                    Arc::clone(&images),
-                    context.clone(),
-                ),
-            ));
-        }
-    }
+    let deadline = Arc::new(Deadline::new(Duration::from_secs(u64::from(
+        timeout_seconds,
+    ))));
+    let namespace = patterm_namespace(
+        call,
+        names,
+        Arc::clone(&trace),
+        context,
+        Arc::clone(&deadline),
+    );
     let runtime = Runtime::make()
         .limits(Limits {
             max_output_bytes: Some(MAX_OUTPUT_BYTES),
@@ -778,6 +760,7 @@ fn patterm_namespace(
     trace: Trace,
     images: Images,
     context: Context,
+    deadline: Arc<Deadline>,
 ) -> Namespace {
     let listed = names.clone();
     Namespace::new(
@@ -809,20 +792,20 @@ fn patterm_namespace(
                         .suggestions(suggestions(first, &names)),
                 );
             };
-            let (call, trace, images, context) = (
+            let (call, trace, context, deadline) = (
                 call.clone(),
                 Arc::clone(&trace),
-                Arc::clone(&images),
                 context.clone(),
+                Arc::clone(&deadline),
             );
             HostFunction::new_async(move |args, _| {
-                let (call, trace, images, context) = (
+                let (call, trace, context, deadline) = (
                     call.clone(),
                     Arc::clone(&trace),
-                    Arc::clone(&images),
                     context.clone(),
+                    Arc::clone(&deadline),
                 );
-                context.scope(async move { run_tool(call, name, args, trace, images).await })
+                context.scope(async move { run_tool(call, name, args, trace, &deadline).await })
             })
             .into()
         },
@@ -1007,7 +990,7 @@ async fn run_tool(
     name: &'static str,
     args: Vec<HostValue>,
     trace: Trace,
-    images: Images,
+    deadline: &Deadline,
 ) -> psychoscript::HostResult {
     let label = format!("{PATTERM_SERVER}.{name}");
     let args = Value::Object(arguments(&args, &label)?);
@@ -1017,7 +1000,7 @@ async fn run_tool(
             .tools
             .public(name, &call.caller)
             .map_err(|error| ("ToolError", shown(error)))?;
-        permissions::authorize(tool)
+        permissions::authorize(tool, &args, call.caller.process_id.as_deref(), deadline)
             .await
             .map_err(|error| ("ToolError", shown(error)))?
             .map_err(|denied| ("PermissionDenied", denied))?;

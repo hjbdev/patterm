@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use super::Agents;
 use super::prompts::Resolved;
+use crate::mcp::permissions::Approvals;
 use crate::socket::{Access, Caller, Lane, Operations};
 
 pub fn register(operations: &mut Operations) {
@@ -246,6 +247,7 @@ impl Agents {
     pub async fn conversation(&self, process_id: &str) -> laravel::Result<AgentConversation> {
         let subscribed = self.snapshot(process_id).await?;
         let mut snapshot = subscribed.snapshot;
+        self.with_approvals(process_id, &mut snapshot).await;
         let held = self.held_queue(process_id).await?;
         snapshot.queue.extend(held);
         Ok(AgentConversation {
@@ -281,6 +283,16 @@ impl Agents {
         request_id: &str,
         reply: PermissionReply,
     ) -> laravel::Result<()> {
+        if Approvals::handles(request_id) {
+            let approvals = laravel::resolve::<Approvals>().await?;
+            if !approvals.reply(process_id, request_id, &reply).await? {
+                return Err(laravel::abort_with(
+                    laravel::http::StatusCode::CONFLICT,
+                    "This MCP tool permission request is no longer pending",
+                ));
+            }
+            return Ok(());
+        }
         self.command(
             process_id,
             Command::Permission {

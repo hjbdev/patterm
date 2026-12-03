@@ -4,6 +4,7 @@
 //! refused body, renders as `{ "message": ... }`. The other routes (`/health`,
 //! `/figure-frame` and the client's files) carry no group.
 
+mod agents;
 mod body;
 pub(crate) mod browser;
 mod context;
@@ -67,6 +68,7 @@ pub fn api_routes(route: &mut Router) {
         browser::routes(route);
         updates::routes(route);
         settings::routes(route);
+        agents::routes(route);
         projects::routes(route);
         processes::routes(route);
         workbench::routes(route);

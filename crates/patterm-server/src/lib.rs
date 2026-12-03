@@ -91,8 +91,9 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             // The Integrated session service replaces it (M4).
             app.instance(agent_messages::AgentMessages::default());
             app.instance(harness::Harnesses::default());
-            app.instance(harnesses::models::ModelCatalog::default());
-            app.instance(harnesses::sign_in::SignInChecks::default());
+            app.instance(agents::Agents::default());
+            app.instance(mcp::permissions::Approvals::default());
+            app.instance(uploads::Uploads::new(&config.data_dir));
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());
