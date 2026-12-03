@@ -384,8 +384,10 @@ impl Client {
     async fn replies(&mut self, count: usize) -> Vec<serde_json::Value> {
         let mut replies = Vec::new();
         while replies.len() < count {
-            let Some(Message::Text(text)) = self.message().await else {
-                continue;
+            let text = match self.message().await {
+                Some(Message::Text(text)) => text,
+                Some(Message::Close(_)) | None => panic!("the socket closed with replies due"),
+                Some(_) => continue,
             };
             let message: serde_json::Value = serde_json::from_str(&text).expect("JSON");
             if message.get("event").is_some() {

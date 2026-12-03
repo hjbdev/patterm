@@ -88,11 +88,31 @@ impl<'de> Deserialize<'de> for ProjectName {
 }
 
 /// Sets a project's logo, or removes it with `null`.
-#[derive(Clone, Debug, Deserialize, TS)]
+#[derive(Clone, Debug, TS)]
 #[ts(export, export_to = "projects.ts")]
 pub struct ProjectLogo {
     /// A PNG, JPEG or WebP data URL of at most 64 KiB.
     pub logo: Option<String>,
+}
+
+/// `logo` must be in the body, so one that misspells it can't remove the
+/// logo. Serde reads a missing `Option` as `None` unless the field has its
+/// own deserialiser, which ts-rs can't read, so a private shape carries it.
+impl<'de> Deserialize<'de> for ProjectLogo {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(deserialize_with = "present")]
+            logo: Option<String>,
+        }
+        fn present<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<String>, D::Error> {
+            Option::deserialize(deserializer)
+        }
+        let Body { logo } = Body::deserialize(deserializer)?;
+        Ok(Self { logo })
+    }
 }
 
 /// Image files in a project that look like its logo, best first.
