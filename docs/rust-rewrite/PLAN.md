@@ -133,9 +133,10 @@ rmcp, `psychoscript` (Rust crate), a CDP client, `web-push`, `minisign-verify`,
 ## Coverage rule
 
 Nothing is dropped by omission. Before M1, write `docs/rust-rewrite/COVERAGE.md`
-mapping **every** file in `app/Services`, `app/Actions`, `app/MCP`, `app/Runtime`,
-`app/Http`, `app/Commands`, `routes` and `database` to a milestone, or marking it
-dropped with a reason. Every milestone closes by checking its rows. The
+mapping **every** source file in `app/` (all of it, including `Agents`, `Bots`,
+`Harness`, `Listeners`, `Platform`, `Repositories` and `Database`), `server/`,
+`desktop/`, `mcp/`, `routes/`, `database/`, `scripts/` and
+`native/terminal-core` to a milestone, or marking it dropped with a reason. Every milestone closes by checking its rows. The
 assignments below seed it.
 
 ## Milestones
