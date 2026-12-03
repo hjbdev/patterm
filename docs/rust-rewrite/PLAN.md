@@ -1,6 +1,6 @@
 # Patterm in Rust: rewrite plan
 
-Status: revision 3 (after review and re-review). No code yet.
+Status: revision 4 (M0 spikes folded in). No code yet.
 
 ## Goal
 
@@ -71,10 +71,10 @@ survives only in `resources/js` (the Vue client) until Rune replaces it.
 | Schema | 87 TS migrations, empty legacy tables, `argv`-encoded runtime state | Fresh Rust migration set. A one-shot importer reads the old databases. |
 | Agent hosts | Node supervisor plus per-harness Node hosts, versioned by hashing JS files | One Rust `patterm-host` binary (terminal and harness roles as separate processes), versioned by build ID, systemd units on Linux. Older generations drain on restart; Quit stops every generation. |
 | Workers | Node child processes for history import, search and embeddings | Threads. One writer thread owns `history.db` and takes both imports and embedding writes; keyword and semantic search use separate read-only WAL connections. |
-| Secrets at rest | Plain JSON: MCP OAuth tokens, `mcp_servers.{env,headers,oauth_client_secret}`, `discord-tokens.json`, `paired_hosts.credential` | All sealed by the vault. The server's data key stays a 0600 file unless a persistent unlocked keyring exists (spike M0.7); the desktop shell may use the OS keyring. |
+| Secrets at rest | Plain JSON: MCP OAuth tokens, `mcp_servers.{env,headers,oauth_client_secret}`, `discord-tokens.json`, `paired_hosts.credential` | All sealed by the vault. The server's data key stays a 0600 file (M0.7); the desktop shell may use the OS keyring. |
 | Codex launch | `PATTERM_MCP_IDENTITY` in argv in three places (`CodexAppServerService.ts:2045`, `McpDelivery.ts:164,171`) | `PATTERM_MCP_IDENTITY_FILE` (0600) read by `patterm-mcp-shim`, used at all three sites. |
 | MCP helper ops | Any live agent can get any server's headers or exec env | Checked against the servers delivered to that caller. |
-| Proxy credentials | Never expire | Expire only if M0.7 shows Claude and Codex re-run their header helpers; otherwise unchanged. |
+| Proxy credentials | Never expire | Unchanged in v1 (M0.7: Claude keeps a stale `X-Patterm-Mcp-Authorization`). |
 | `--mcp-bridge` | `patterm_mcp.rs` execs Node with `mcp/shim.ts` (`patterm_mcp.rs:892-936`) | Native streamable-HTTP bridge in `patterm-mcp-shim`, sharing transport code with the MCP hub. |
 | Paired hosts | Peer protocol v2 | v3. All hosts upgrade together. |
 | `html_preview` | Desktop-only (Electron offscreen) | Server-side, headless Chrome over CDP, reusing the browser service. |
@@ -127,8 +127,8 @@ events drive listeners.
 
 Stack: tokio, Laravel Rust on axum (own WebSocket on `WebSocketUpgrade`),
 SQLx everywhere (Laravel's layer for app data, plain SQLx in the history crate), serde, schemars, specta or ts-rs,
-rmcp, `psychoscript` (Rust crate), a CDP client, `web-push`, `minisign-verify`,
-`chrono-tz`. Shell engine and keyring per M0.6 and M0.7.
+rmcp 3.12.1, `psychoscript` 0.2.0, llama.cpp, a CDP client, `web-push`,
+`minisign-verify`, `chrono-tz`; tao + wry for the shell.
 
 ## Coverage rule
 
@@ -144,77 +144,23 @@ assignments below seed it.
 Each milestone ends with something running. From M4 the Rust server runs for
 real on a separate data directory and port beside the TS one.
 
-**M0. Spikes.** Each answers one question with a small program.
+**M0. Spikes.** Done. Briefs, verdicts and evidence are in `SPIKES.md` and
+each `spikes/<dir>/FINDINGS.md`; their build notes are folded into the
+milestones below.
 
-1. **Code mode:** use the `psychoscript` Rust crate directly (`rust/` in
-   anomalyco/psychoscript). The TypeScript package is its reference, and
-   conformance recordings from it keep the two in step, so this is a small
-   port check, not a feasibility question. Every API Patterm uses has a named
-   Rust counterpart: `Namespace`, `HostFunction` (a `Future`),
-   `Failure::missing`, `Translate`, `Limits::max_output_bytes`, and dropping
-   the future to cancel. The pausable timeout stays Patterm's own, as it is
-   today: a tokio deadline around the run that pauses while a permission prompt
-   waits (`McpCodeModeService.ts:244-367`). Check that today's `execute`
-   programs give the same results, and pin the crate version (the npm and
-   crate version numbers are separate tracks).
-2. **Embeddings:** candle or llama-cpp-2 reproduces the stored EmbeddingGemma
-   vectors. If not, plan a background re-embed of ~506k passages under a new
-   model key.
-3. **MCP client:** rmcp covers streamable HTTP, OAuth discovery, PKCE, DCR and
-   CIMD with the loopback fallback, and reads today's stored credentials.
-4. **Harness hosts:** drive from Rust (a) `claude -p` stream-json with
-   permission prompts, `control_request` subtypes and resume, and (b) `agy acp`
-   with its subagent and prompt-receipt handling.
-5. **Importer:** stream a copy of the 16.7 GB `history.db` into the new schema;
-   time it and measure peak disk use. Produces the per-table disposition list.
-6. **Shell engine:** open the Vue production build in tao + wry on Linux
-   (Wayland and X11; wry uses WebKitGTK there) and check WebGL terminal
-   rendering and resize, `@pierre/diffs` and shiki (WASM), `/figure-frame` with
-   video, clipboard, and WebRTC microphone for assistant voice. If WebKitGTK
-   fails, try CEF (Chromium) instead.
-7. **Codex, proxy and keyring:** Codex `app-server` over WebSocket on a Unix
-   socket from Rust; `PATTERM_MCP_IDENTITY_FILE` with no token in argv; whether
-   Claude and Codex re-run `headersHelper` when a credential expires; headless
-   keyring behaviour across reboots.
+1. Code mode: `psychoscript` crate adopted (M3).
+2. Embeddings: stored vectors reproduced bit for bit; no re-embed (M6).
+3. MCP client: rmcp adopted; Patterm keeps its OAuth policy (M7).
+4. Harness hosts: Claude and Antigravity driven from tokio (M4).
+5. Importer: per-table disposition in `spikes/m0-5-importer/DISPOSITION.md` (M8).
+6. Shell engine: tao + wry on WebKitGTK (M1).
+7. Codex, proxy and keyring: identity file, no proxy TTL, vault key file (M4, M7).
+8. Laravel Rust: adopted, routing around parts of it (M1).
+9. History storage and search: compressed SQLite (M6, M8).
 
-8. **Laravel Rust** (`laravel-rust` 0.1.5, beta: 0.1.0 published 29 Nov 2026,
-   0.1.5 on 3 Dec; MIT; on Axum and Tokio. **Passed; adopted.** See
-   `SPIKES.md`.) Original brief: the framework for `patterm-server`: routing, typed
-   validation, container, events and listeners, migrations, models, console
-   commands, testing. Build a throwaway app that must pass every one of these
-   or the framework is out:
-   - Loopback plus extra listeners, a per-connection hook for the loopback uid
-     check, Host/Origin checks, and routes with no session, CSRF or `APP_KEY`
-     cookies (Patterm's own scrypt + HMAC cookie must survive).
-   - A raw WebSocket handler through Axum's `WebSocketUpgrade` extractor, with
-     binary frames and bounded buffers.
-   - SQLite through SQLx: FTS5, triggers, Patterm's pragmas, `VACUUM INTO`, a
-     connection holding `begin exclusive` for the process lifetime (runtime
-     lock), two databases with a single-writer pool and read-only pools, and
-     acceptable query speed on a copy of the 16.7 GB `history.db`.
-   - Long-lived services started at boot (MCP socket, host clients, timers)
-     with ordered shutdown and custom exit codes (75 to restart under
-     systemd).
-   - Queues and scheduling, if used, run in the server process: no separate
-     worker.
-   - Contract tests run on its parallel test harness.
-
-   Out of scope whatever the result: Inertia, Reverb broadcasting and the
-   Pusher protocol (Patterm's socket has its own ordering, control and
-   terminal frames). The framework is confined to the server app; the
-   terminal, host, shim, harness and history engines stay plain crates.
-
-9. **History storage and search** (added 3 Dec 2026). On the M0.5 sample,
-   compare today's layout with two candidates, both through SQLx:
-   (1) SQLite with zstd-compressed messages (trained dictionary) and a leaner
-   FTS5 index that no longer keeps its own copy of the text; (2) Tantivy for
-   keyword search beside SQLite. Measure size, build and incremental write
-   cost, search latency and result parity with today's search. Turso is out of
-   scope. A side probe found 4–4.4× on real messages and that the FTS5 content
-   copy (3.26 GB) duplicates the text (`SPIKES.md`). Harry leaned towards
-   Tantivy without raw tool output, so the spike added that variant.
-   **Passed; compressed SQLite adopted** (identical results, 6.4–6.9 GB). See
-   `SPIKES.md`.
+The framework is confined to the server app; the terminal, host, shim, harness
+and history engines stay plain crates. Inertia, Reverb broadcasting and the
+Pusher protocol are not used.
 
 **M1. Skeleton.**
 - Workspace, licences and notices: carry the vendored `alacritty_terminal`
@@ -235,10 +181,42 @@ real on a separate data directory and port beside the TS one.
   (server picker instead) and `showItemInFolder` (copy path).
 - The Vue client boots against it.
 
+Build notes (M0.6, M0.8):
+- Laravel Rust listens on one address, so take `into_router()` and run one
+  `axum::serve` per listener (loopback plus the chosen address) with a shared
+  shutdown signal. A custom `axum::serve::Listener` checks the loopback uid off
+  the accept path; Host/Origin is a global layer.
+- Disable `TrustHosts`, `TrimStrings` and `ConvertEmptyStringsToNull` in
+  `configure()`. Don't use Laravel queues or its scheduler (they need a
+  separate worker and cron); long-lived services start from an explicit
+  ordered list and exit 75 to restart.
+- Socket tasks are handed database handles explicitly (`laravel::db` panics
+  inside `on_upgrade`, issue #462). Laravel's read/write split shares one
+  `max_connections`, so use named connections: one writer and read-only
+  readers per database. Transactions are always `BEGIN DEFERRED` (#466),
+  harmless with one writer. The runtime lock is a plain
+  `sqlx::SqliteConnection` holding `BEGIN EXCLUSIVE`.
+- Port `ServerAccess` as is; the spike verified Node-minted cookies and scrypt
+  hashes. WebSocket writers sit on a bounded `mpsc`; a full queue disconnects
+  the client.
+- Shell: a persistent `WebContext` directory (wry keeps cookies in memory by
+  default), a theme-matched window background (white flash otherwise), a
+  permission handler scoped to the server origin (media, notifications,
+  clipboard), a main-frame-only link policy, single instance over a Unix
+  socket in `$XDG_RUNTIME_DIR`, `notify-rust` with click-to-navigate, and a
+  `window.pattermShell` bridge. WebKitGTK has no Push API, so the client uses
+  the bridge for notifications inside the shell.
+- Install docs and packaging list `webkit2gtk-4.1`, `gst-plugins-good`,
+  `gst-plugins-bad` and `gst-libav`.
+- Licence audit: LGPL WebKitGTK, GTK, GStreamer and FFmpeg (via `gst-libav`),
+  linked dynamically; MPL-2.0 crates from wry (`cssparser`, `selectors`,
+  `dtoa-short`, `option-ext`); `self_cell` under Apache-2.0.
+
 **M2. Terminals.** `patterm-host` terminal role (from terminal-core), process
 spawn/stop/restart, terminal frames and control ownership, workbench snapshot
 and patches, runtime reconciliation, command palette core (including Quit and
-restart-all).
+restart-all). The shell has WebGL but no WebGPU (M0.6), so renderer checks
+cover WebGL resize and glyph atlas behaviour.
 
 **M3. MCP core and code mode.**
 - Socket server, `patterm-mcp-shim`, caller identity and project scoping.
@@ -255,6 +233,22 @@ restart-all).
 - Timers (persisted, consume-before-send), worktrees, diffs, worktree files
   (`@` references), uploads.
 
+Code mode build notes (M0.1):
+- Pin `psychoscript = "=0.2.0"`. Error wording follows the crate (decision);
+  error kinds and suggestions are unchanged.
+- A lazy `patterm` namespace keeps both missing-tool paths: `Failure::missing`
+  with suggestions, and `UnknownTool` for external servers.
+- Convert results with `Data::to_json_string()`, never through
+  `serde_json::Value`, or lone UTF-16 surrogates are lost.
+- The deadline is Patterm's: a tokio timer around the run, with an outer
+  cancellation branch, that pauses while approvals wait (overlapping ones
+  too) and keeps the budget already spent. Cancel by dropping the future.
+  Keep Tokio's default worker offload for compute.
+- Small synthetic contract cases cover translation, errors, truncation and
+  cancellation. Real `execute` programs stay private. M4 and M7 exercise real
+  permission waits, disconnects and concurrent approvals as those boundaries
+  land.
+
 **M4. Integrated agents. Dogfooding starts here.**
 - Prerequisites: harness discovery, presets, model catalogue, sign-in status,
   transcript images.
@@ -270,6 +264,28 @@ restart-all).
   records and UI events, `notify_user` (with routing to parent agents),
   `request_close`. Triage, presence-based delivery and Web Push stay in M5.
 - Limitation until M7: no external MCP servers through the hub.
+
+Adapter build notes (M0.4, M0.7):
+- One shared `ndjson_child` module (spawn, line reader, bounded writer,
+  capture on debug) under the adapters.
+- Claude: a result settles only the prompt its `user_message_uuid` names; a
+  uuid-less result (resume or background wake) never ends a user's prompt.
+  Unknown control requests get an error reply (Claude knows about 100
+  subtypes); `request_user_dialog` gets `cancelled`.
+- Antigravity: `agent-client-protocol-schema` types with Patterm's own
+  JSON-RPC loop, not the `agent-client-protocol` SDK (it owns ids and the
+  loop and isn't tokio). `session/load` resets model and effort, so re-apply
+  them (today's `AcpSessionSettings`). Receipts, steers and subagents rest on
+  private files under `brain/<id>/.system_generated/` (`logs/transcript.jsonl`,
+  `messages/`, `subagents/`, `tasks/`, `steps/`, `swarm/`); a start-up
+  self-check logs loudly when that layout is missing, so an agy upgrade fails
+  visibly.
+- Codex: app-server over WebSocket on AF_UNIX on Linux. Wait for
+  `turn/started` before interrupting, or Codex answers "no active turn". The
+  host's lifetime stays independent of the server's.
+- `PATTERM_MCP_IDENTITY_FILE` replaces the identity value at all three Codex
+  delivery sites: written atomically, 0600, in a private per-host directory,
+  and kept until that host exits for late helper calls.
 
 **M5. Project context and attention.**
 - Todos, scratchpads, references, decisions, sessions, status labels
@@ -301,6 +317,18 @@ restart-all).
   filters, title edits, tombstones, phrase, path and prefix matches, and
   snippets against goldens captured from the TS server, starting from the
   M0.9 query set.
+- Embeddings (M0.2): keep the installed model, key `bee42637390f8f4c` and
+  today's passage and vector tables. The engine is a pinned llama.cpp v0.7.0
+  or later (MIT), built from source behind a small Patterm-owned FFI layer, or
+  a later `llama-cpp-2` once it carries v0.7.0+; 0.1.161 can't load
+  `gemma-embedding2`. Re-run the stored and query vector parity check with
+  the shipping build.
+- Port the embedding contract exactly: passage chunking (JS `\s+` collapse,
+  UTF-16 limits, the 1,000–1,200 sentence cut, SHA-256 of UTF-8), prompts
+  `title: none | text: ` and `task: search result | query: `, 1,020/508 token
+  caps plus BOS/EOS, mean pooling, 768 → 512 Matryoshka truncation with a
+  Float64 L2 norm, 2,048-byte float32 BLOBs, the Int8 search matrix and the
+  0.65 floor.
 
 **M7. The rest.**
 - External MCP: hub, OAuth (with CIMD), permissions, HTTP proxy, native
@@ -314,29 +342,79 @@ restart-all).
   auto summaries; telemetry; updates; remote access and Tailscale.
 - Pairing, peer v3.
 
+External MCP build notes (M0.3):
+- rmcp 3.12.1 supplies transports, discovery, PKCE, DCR, CIMD, refresh and
+  typed elicitation. Patterm owns redirect selection and the DCR-to-loopback
+  fallback, a SQLite credential adapter (issuer, redirect binding, resource
+  indicator, confidential-client auth method) over today's `mcp_servers` and
+  `mcp_server_credentials` shapes, and one refresh coordinator shared by the
+  hub, proxy and helpers with a stale-bearer check. Keep today's scope
+  precedence and the full advertised scope on first CIMD admission.
+- Parity settings rmcp doesn't default to: refresh on a bare 401 (rmcp needs
+  `WWW-Authenticate`), `prompt=consent` with `offline_access`, restore the
+  resource indicator after `set_metadata`, turn off auto re-initialise and
+  POST replay on 404 sessions, set the response cap deliberately (16 MiB by
+  default), and refresh 60 s early.
+- `--mcp-bridge` is a transparent relay, not an rmcp peer, and keeps native
+  harness elicitation. Legacy HTTP+SSE stays out of scope.
+- Before cutover: mocks for concurrent rejection, bare 401, refresh error and
+  rotation, restart continuity, cached resource indicators and bridge
+  subscriptions, then real providers with disposable accounts, never the live
+  registrations.
+
+Secrets and voice notes (M0.6, M0.7):
+- The vault key is a file because a headless host has no Secret Service and
+  the kernel persistent keyring lasts one boot.
+- Revisit proxy expiry only if the proxy accepts `Authorization` for Claude
+  (the header it re-runs its helper for), keeps upstream auth separate and
+  rejects before forwarding, so a retry can't duplicate a tool call.
+- Assistant voice: the shell captures the microphone with `getUserMedia` and
+  an AudioWorklet and sends PCM over the WebSocket (decision); the server
+  bridges to the realtime API. Confirm early which realtime transport the
+  server can use.
+
 **M8. Cutover (devbox and pc-cachy together).** For each host:
 
 1. **Pre-flight:** free disk space of at least 3× `history.db` (about 50 GB
    on devbox), with a per-filesystem calculation alongside it. Compressed
    staging (6.4–6.9 GB instead of 12.5–12.9) should bring the real need to
    about 37 GB with an 8 GiB reserve, but the 3× floor stays until a rehearsal
-   on both hosts measures it. Any desktop data directory with an
-   Electron-wrapped `secrets.key` is exported while Electron still exists.
+   on both hosts measures it. Size each filesystem for the backup, base
+   staging, rebuilt FTS, assets, bounded WAL, temporary space and the reserve,
+   and run pre-flight on each host independently. Re-run embedding parity
+   (stored vectors, ranking and query latency) with the shipping build on each
+   host. Any desktop data directory with an Electron-wrapped `secrets.key` is
+   exported while Electron still exists.
 2. **Quit** the TS server; all agents stop.
-3. **Back up** with the SQLite online backup (`VACUUM INTO`, as today), with
-   checksums.
+3. **Back up** with the SQLite online backup (`VACUUM INTO`, as today). Write
+   a cutover manifest of source versions, hashes and byte counts, and verify
+   both backups and the rollback before activation. Backup and checksums get
+   their own measured time budget.
 4. **Import** into a sibling staging directory: both databases (every table,
    including `conversation_deletions` tombstones) and every file in the manifest
-   below. Verify row counts per table and checksums for copied files.
+   below, per `spikes/m0-5-importer/DISPOSITION.md`. Keep every ID (vault AAD
+   binds ciphertext to record IDs), text bytes, null versus empty, timestamps
+   and vector BLOBs exactly. Recover typed state from `argv`, validate links
+   between the databases, and seal plaintext credentials before they reach
+   staging or its WAL. Import tombstones, source identity and watermarks
+   before any watcher runs. Verify coverage per table and counts or digests by
+   disposition, and checksums for copied files. Rebuild app and history FTS
+   separately, from content, in bounded commits. Bound the WAL with
+   explicit transactions, checkpoints and disk checks
+   (`wal_autocheckpoint` and `journal_size_limit` alone are not ceilings).
+   An interrupted staging is restarted or discarded deterministically.
    History goes straight into the compressed layout: train the dictionary on
    the source, write it with its rows, and build the FTS index from the staged
    rows in bounded transactions. Before the swap, check that every payload
    decompresses to its source bytes, that the FTS index passes its integrity
    check against the view, that the WAL stayed bounded, and that the search
-   goldens match.
+   goldens match. Also check an already-deleted native conversation, an
+   incremental scan, an expired timer, a pending native submit, an existing
+   sealed secret and a locally stored image.
 5. **Swap:** move `~/.local/share/patterm-server` to
    `~/.local/share/patterm-server.ts-backup-<date>`, then move staging into
-   place. The live path never changes.
+   place, behind an fsynced phase marker so a crash at any point resumes or
+   rolls back. The live path never changes.
 6. **Install** the Rust systemd units and start the server.
 7. **Check:** peer v3 reconnects without re-pairing; `host_identity`,
    `paired_hosts`, `peer_grants`, `project_links`, `peer_messages` and remote
@@ -349,6 +427,12 @@ restart-all).
 Rollback: stop the Rust server and swap the backup directory back. Never run
 the TS server against the Rust data directory.
 
+Rehearse the whole sequence on each host first; budget 25 minutes for the
+history import (M0.5 projects 13–18). If a build ever fails embedding parity,
+re-embed under a new model key in the background, staged so the old vectors
+stay live until it finishes (today's indexer deletes other model keys when it
+reconciles).
+
 **Phase 2. Rune.** A time-boxed prototype of the terminal pane and the
 conversation view against `patterm-protocol`, with an embedded webview for HTML
 figures. Judge it on figures, markdown, diffs, and web and mobile before
@@ -356,9 +440,9 @@ committing to it.
 
 ## Importer manifest
 
-**Databases:** every table in `app.db` and `history.db`. M0.5 produces the
-per-table disposition (carried as-is, transformed, or dropped with a reason).
-Empty legacy `conversation*` tables in `app.db` are dropped.
+**Databases:** every table in `app.db` and `history.db`, per the M0.5
+disposition (`spikes/m0-5-importer/DISPOSITION.md`): carried, transformed,
+rebuilt, or dropped if empty. `COVERAGE.md` maps each table to its milestone.
 
 **Files** (copy, or transform where the format changes):
 
@@ -401,8 +485,8 @@ stay on the last TS release.
 | Assumption | Check | Result |
 |---|---|---|
 | History can be rebuilt by re-importing transcripts | `history.db` against `~/.claude/projects` | **False.** Claude conversations in `history.db` go back to 1 Sep 2026; transcripts on disk start 20 Oct 2026. Migrate, don't re-import. |
-| Data size | Live data directory | `app.db` 166 MB; `history.db` 16.7 GB (+1 GB WAL); ~6.3k conversations, ~1.11M messages, ~506k embedding passages; 87 migrations applied. |
-| Code mode needs Node | crates.io, `rust/README.md` | **False.** The `psychoscript` crate is the same language in pure Rust, held to the TS reference by conformance recordings; M0.1 checks Patterm's programs. |
+| Data size | Live data directory | `app.db` 166 MB; `history.db` 16.7 GB (+1 GB WAL); ~6.3k conversations, ~1.11M messages, ~694k embedding passage references (M0.2); 87 migrations applied. |
+| Code mode needs Node | crates.io, `rust/README.md` | **False.** The `psychoscript` crate is the same language in pure Rust, held to the TS reference by conformance recordings; M0.1 matched 248 real programs. |
 | Harnesses need JS SDKs | Adapter sources | **False.** stream-json, JSON-RPC, HTTP + SSE, ACP. |
 | Native shim is Node-free | `patterm_mcp.rs:892-936` | **False.** `--mcp-bridge` execs Node; ported in M7. |
 | Data directory can move | `PersonalProject.ts:17-22` and bot/routine paths | **False.** Working directories derive from it; cutover swaps in place. |
@@ -438,8 +522,8 @@ Earlier concerns, still standing:
 | Concern | Status |
 |---|---|
 | Scale: ~73k lines, 262 tools, four harness projections | Kept. Milestones, coverage rule, parallel agents, dogfood from M4. |
-| Undocumented Claude and Antigravity control requests | Kept. M0.4; port behaviour line by line. |
-| Embedding parity | Kept. M0.2; fallback is a background re-embed. |
+| Undocumented Claude and Antigravity control requests | Kept. M0.4 passed; port behaviour line by line. |
+| Embedding parity | Passed in M0.2; re-checked at pre-flight, with a staged re-embed as the fallback. |
 | Tool catalogue bytes change for live agents | Out of scope: agents stop at cutover. Keep catalogues stable within the Rust era. |
 | Adopting live Node hosts | Rejected by decision. |
 | Peer v2 compatibility | Rejected: v3, hosts upgrade together. |

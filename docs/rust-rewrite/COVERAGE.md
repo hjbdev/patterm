@@ -1,0 +1,1153 @@
+# Coverage: TypeScript sources to the Rust rewrite
+
+Every source file in `app/`, `server/`, `desktop/`, `mcp/`, `routes/`, `database/`, `scripts/` and
+`native/terminal-core/src` mapped to the milestone that ports it, per `PLAN.md`'s coverage rule.
+Files were classified by reading them. A file with concerns in several milestones has one row per
+concern; its line count is on the first row only.
+
+- **Milestone:** M1–M8 as in `PLAN.md`; `after cutover` for Windows-only code (PLAN "Platforms");
+  `dropped` with the reason; `decision needed` where the plan doesn't settle it.
+- **Rust home:** a crate from the PLAN workspace layout, or `resources/js` for client-side code.
+- **Status:** `todo`, then `done`, `partial` (with what's left) or `dropped` as each milestone closes
+  its rows (`WORKING.md`).
+- Migration files are grouped (a fresh Rust set replaces them); every table they create is in
+  "Database tables" below.
+
+## Rows per milestone
+
+| Milestone | Rows |
+|---|---:|
+| M1 | 70 |
+| M2 | 44 |
+| M3 | 34 |
+| M4 | 79 |
+| M5 | 41 |
+| M6 | 45 |
+| M7 | 97 |
+| M8 | 10 |
+| after cutover | 2 |
+| decision needed | 5 |
+| dropped | 43 |
+| **Total** | **470** rows for 462 files, 86,484 lines |
+
+## Decisions needed
+
+- `scripts/benchmarks/historyRedaction.mjs`: Measures the TS implementation deleted at cutover; PLAN silent on porting benchmarks (port as a Rust bench in M6 or retire)
+- `scripts/benchmarks/terminalTransport.mjs`: Measures TS code deleted at cutover; PLAN silent on porting benchmarks
+- `scripts/benchmarks/workbenchHistory.mjs`: Measures TS code deleted at cutover; PLAN silent on porting benchmarks
+- `scripts/cargo.mjs`: Only builds native/terminal-core for pnpm scripts (cmd.exe-safe); PLAN's Cargo workspace builds with mbx/cargo directly. Retire or keep for resources/js scripts
+- `scripts/check-ci.mjs`: Runs TS smoke tests deleted with app/; PLAN names contract tests but not the post-cutover CI runner
+
+## Where the code and the plan differ
+
+The milestone column follows the code. These are reported to Harry, not edited into PLAN milestone scope.
+
+- `session_context` is an M3 core tool, but it also returns todos, scratchpads and references (M5). M3 ships the worktree part; M5 completes it.
+- Restart-all is in the M2 command palette core, but it relaunches Integrated agents (`RestartAgentSessionAction`, `integrated_restart_all`), so it lands in M4.
+- `spawn_agent` with `conversation_id` resumes from imported history, which arrives in M6; M4 resumes live and native sessions only.
+- M3's core tool list omits tools whose services exist by then: `help`, `execute`, `stop_process`, `restart_process`, `rename_process`, `send_input`, `get_process_status`, `get_process_ports`, `search_output`, `wait_for_pattern`, the other `timer_*` tools, and `worktree_*` and `diff_*` beyond `worktree_create`. All are classified M3.
+- The importer manifest omits the data directory's `archives/` (task-removal archives written by migration 000017, which DISPOSITION says to preserve).
+- DISPOSITION.md cites the wrong or incomplete migrations for `processes` (070–071 don't touch it; 13 column migrations are missing), `sessions` (070), `routines` (038 missing) and `assistant_memory` (059 missing).
+- No document lists the triggers the Rust schema must recreate: 38 `context_revision_*` triggers on 13 tables (the `decisions` pair has no delete trigger) and 3 `history_embedding_message_*` triggers that fill the embedding queue.
+- PLAN makes installers `patterm-server` subcommands but doesn't say what fetches the binary on a first install (today `install.sh` via curl).
+
+## `app/` (root)
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `App.ts` | 1386 | Options, application interface, bootstrap payload | M1 | patterm-server | todo |  |
+| `App.ts` |  | Startup core: debug log, database, Personal project, settings, event-loop monitor | M1 | patterm-server | todo |  |
+| `App.ts` |  | Change notification, workbench sync/patches, data-changed events | M2 | patterm-server | todo |  |
+| `App.ts` |  | Terminal service, startup frame buffering, reconciler, terminal client requests, quit | M2 | patterm-server | todo |  |
+| `App.ts` |  | Timers, worktrees, diffs, MCP registry, code mode, MCP socket start | M3 | patterm-server | todo |  |
+| `App.ts` |  | Integrated agents: supervisor, launcher, adapters, parent requests, idle compaction, Codex/OpenCode servers, harness discovery, model catalogue | M4 | patterm-server | todo |  |
+| `App.ts` |  | Notifications: delivery, triage, activity listener, push, snooze, project snooze | M5 | patterm-server | todo | Basic notification wiring is M4. |
+| `App.ts` |  | History DB, keyword search, import queue, watcher, checkpoints, semantic search | M6 | patterm-server | todo |  |
+| `App.ts` |  | MCP hub, OAuth, permission gate, HTTP proxy, routines, bots, Discord, Focus inbox | M7 | patterm-server | todo |  |
+| `App.ts` |  | Secrets vault/runner/proxy and session reaping, browser service | M7 | patterm-server | todo |  |
+| `App.ts` |  | Usage, prices, alerts, Antigravity quotas, auto summaries, telemetry, updates | M7 | patterm-server | todo |  |
+| `App.ts` |  | Paired hosts, peer links, remote client, project links, remote timer watches | M7 | patterm-server | todo |  |
+| `App.ts` |  | Background startup and ordered dispose/shutdown | M1 | patterm-server | todo |  |
+| `README.md` | 28 | Developer notes on the TS app/ layout | dropped | — | todo | TS layout doc; PLAN: app/ deleted at cutover. |
+
+## `app/Actions/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `AbandonWorktreeAction.ts` | 12 | Thin action: unregister a worktree (worktree_abandon) | M3 | patterm-core | todo |  |
+| `AutoSummaryActions.ts` | 34 | Auto-summary settings and control actions; hidden settings tools | M7 | patterm-core | todo | Registers hidden (UI-only) MCP tools. |
+| `BrowserActions.ts` | 153 | Agent browser open/help, UI view and control of agent Chrome | M7 | patterm-core | todo | Registers agent-facing MCP tools (browser_open, browser_request_help) plus hidden UI tools; browser_open contract changes per PLAN (CDP URL, no patchright). |
+| `CloseProcessAction.ts` | 108 | Close a process/agent and cascade to descendants | M2 | patterm-core | todo | Also backs core tool close_process (M3) and Integrated sessions (M4). |
+| `CloseRequestActions.ts` | 118 | request_close: record, announce and answer close requests | M4 | patterm-core | todo |  |
+| `CreateProjectAction.ts` | 102 | Create a project from a directory | M1 | patterm-core | todo |  |
+| `CreateWorktreeAction.ts` | 26 | Create worktree and link it to calling agent | M3 | patterm-core | todo |  |
+| `DiscoverHarnessesAction.ts` | 66 | Discover installed harness CLIs and persist installations | M4 | patterm-core | todo |  |
+| `FinishedSubagentsAction.ts` | 46 | Find reported, idle child agents for command palette close | M4 | patterm-core | todo | Used only by CommandPalette's agent commands. |
+| `GetCurrentDiffAction.ts` | 24 | diff_current with default worktree resolution | M3 | patterm-core | todo |  |
+| `GetDiffFileAction.ts` | 17 | diff_file for one path | M3 | patterm-core | todo |  |
+| `HostActions.ts` | 169 | Paired host overview, rename, pair, unpair, peer pair request | M7 | patterm-core | todo | Peer protocol v3 per PLAN. |
+| `LinkWorktreeAction.ts` | 21 | Register existing worktree and link to agent | M3 | patterm-core | todo |  |
+| `ListDirectoriesAction.ts` | 104 | Server-side directory listing for project picker | M1 | patterm-core | todo | Windows drive listing waits for post-cutover Windows. |
+| `ListWorktreesAction.ts` | 12 | List a project's worktrees | M3 | patterm-core | todo |  |
+| `McpServerActions.ts` | 294 | External MCP server CRUD, sign-in, tool permissions, test | M7 | patterm-mcp | todo | Uses the JS MCP client SDK; rmcp replaces it (M0.3). |
+| `NewAgentSessionAction.ts` | 97 | Launch a fresh agent session, optionally replacing one | M4 | patterm-core | todo |  |
+| `NotificationActions.ts` | 149 | notify_user, notification list/read/resolve, update notice | M4 | patterm-core | todo | Basic notifications per PLAN M4. |
+| `NotificationActions.ts` |  | Presence updates, test notification, Web Push key/subscribe | M5 | patterm-core | todo |  |
+| `OnboardingActions.ts` | 132 | Onboarding status (harness sign-in, steps) and dismissal | M5 | patterm-core | todo |  |
+| `PreviewHtmlFigureAction.ts` | 54 | html_preview: render agent page off screen for screenshot | M7 | patterm-core | todo | Today Electron offscreen; PLAN moves it to headless Chrome over CDP. |
+| `ProjectContextAction.ts` | 137 | Todos, scratchpads, references, decisions, session_context operations | M5 | patterm-core | todo | PLAN MISMATCH: session_context is listed as an M3 core tool, but its operation lives here with the M5 context tools; M3 needs that slice early. |
+| `ProjectLinkActions.ts` | 104 | Link projects across paired hosts | M7 | patterm-core | todo |  |
+| `ProjectLogoAction.ts` | 153 | Project logo candidates and set/clear logo | M1 | patterm-core | todo |  |
+| `ProjectSnoozeActions.ts` | 116 | Snooze and wake whole projects with reminders | M5 | patterm-core | todo |  |
+| `QuitApplicationAction.ts` | 41 | Quit: stop timers, terminals, agents and all hosts | M2 | patterm-core | todo |  |
+| `ReconcileRuntimeAction.ts` | 63 | Reconcile DB process/session rows with live host inventory | M2 | patterm-core | todo |  |
+| `RegisterProcessAction.ts` | 96 | Register process row; process ID high-water allocation | M2 | patterm-core | todo |  |
+| `RegisterSessionAction.ts` | 104 | Register an Integrated agent session row | M4 | patterm-core | todo | runtime_state is the argv-encoded state the redesign replaces. |
+| `RegistryActions.ts` | 85 | Factory wiring the core actions together | M1 | patterm-server | todo | Wiring only; each wired action carries its own milestone. |
+| `RemoveProjectAction.ts` | 120 | Remove project: fence launches, stop agents, unlink, drop history | M1 | patterm-core | todo | Touches timers, links and history queue from later milestones. |
+| `RenameProcessAction.ts` | 28 | Rename a process (user or agent source) | M2 | patterm-core | todo | Also backs rename_process/session_rename tools. |
+| `RenameProjectAction.ts` | 41 | Rename a project | M1 | patterm-core | todo |  |
+| `RenderHtmlFigureAction.ts` | 134 | html_render: validate page, store images/videos, save figure | M5 | patterm-core | todo |  |
+| `RestartAgentSessionAction.ts` | 240 | Restart one agent session, and restart-all | M4 | patterm-core | todo | PLAN MISMATCH: PLAN puts restart-all in M2 command palette core, but it relaunches harness sessions, which need M4. |
+| `RestartOpenCodeServiceAction.ts` | 24 | Restart the shared OpenCode server | M4 | patterm-harness | todo |  |
+| `ResumeConversationAgentAction.ts` | 154 | Resume a history conversation as a live agent | M4 | patterm-core | todo | Needs history read service (M6) to resolve conversations. |
+| `SearchArtifactsAction.ts` | 12 | Keyword search over app records (artifact FTS) | M5 | patterm-core | todo |  |
+| `SecretActions.ts` | 275 | Secret request/list/run/write/fill and UI save/remove | M7 | patterm-core | todo | Registers agent-facing MCP tools plus hidden UI tools. |
+| `SemanticSearchActions.ts` | 40 | Semantic search settings/status hidden tools | M6 | patterm-history | todo | Registers hidden (UI-only) MCP tools. |
+| `SendMessageAction.ts` | 201 | send_message delivery to agents, processes, assistant, bots | M3 | patterm-core | todo | Bot/assistant Focus holding and BotRelay paths are M7. |
+| `SnoozeActions.ts` | 112 | Snooze agents, reminders, wake on activity | M5 | patterm-core | todo |  |
+| `StatusLabelActions.ts` | 117 | Status labels: settings, status_set, create | M5 | patterm-core | todo |  |
+| `StopProcessAction.ts` | 59 | Stop a process or agent | M2 | patterm-core | todo |  |
+| `TabLayoutActions.ts` | 49 | Tab layout get/save | M5 | patterm-core | todo | Registers hidden (UI-only) MCP tools. |
+| `UpdateSessionTitleAction.ts` | 16 | Update a session's title from its harness | M4 | patterm-core | todo |  |
+| `UsageActions.ts` | 20 | Usage summary with Antigravity quotas | M7 | patterm-core | todo |  |
+
+## `app/Agents/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `AgentAdapterRegistry.ts` | 63 | Registry of harness adapters by ID and capability | M4 | patterm-harness | todo |  |
+| `AgentCapabilitiesDto.ts` | 48 | Client DTO of adapter capabilities; harness tier/reasoning defaults | M4 | patterm-protocol | todo |  |
+| `AgentProtocol.ts` | 344 | Adapter interface: capabilities, launch, controls, runtime state | M4 | patterm-harness | todo |  |
+| `HistoryTaskProjection.ts` | 118 | Project history messages into Claude/Antigravity task output | M4 | patterm-harness | todo | Task output per PLAN M4. |
+| `OpenCodeProjection.ts` | 260 | Project OpenCode rows into conversation messages | M4 | patterm-harness | todo |  |
+| `SessionRuntimeState.ts` | 110 | Parse/serialise argv-encoded session runtime state | M4 | patterm-harness | todo | Redesign replaces argv-encoded runtime state with schema; importer must decode it (M8). |
+
+## `app/Bots/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `BotAvatar.ts` | 31 | Bot avatar kinds and picture validation | M7 | patterm-core | todo |  |
+| `BotIdentity.ts` | 10 | Assistant bot ID and voice names | M7 | patterm-core | todo |  |
+| `BotSettings.ts` | 217 | Bot settings schema: profile, purview, voice, Discord | M7 | patterm-core | todo |  |
+
+## `app/Commands/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `CommandPalette.ts` | 742 | Palette core: list/run, process, navigation, app commands incl Quit | M2 | patterm-core | todo |  |
+| `CommandPalette.ts` |  | Agent commands: new/restart/resume, close finished subagents | M4 | patterm-core | todo |  |
+| `CommandPalette.ts` |  | Worktree and project commands | M3 | patterm-core | todo |  |
+
+## `app/Database/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `Migration.ts` | 21 | Migration interface types | M1 | patterm-db | todo |  |
+| `Migrator.ts` | 166 | Run migrations; refuse databases newer than app | M1 | patterm-db | todo |  |
+| `SqliteConnection.ts` | 138 | node:sqlite wrapper with Windows path-key function | M1 | patterm-db | todo | Replaced by SQLx (PLAN). |
+
+## `app/Harness/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `HarnessPresets.ts` | 233 | Preset schema, seeding, lookup, launch selection | M4 | patterm-core | todo |  |
+| `HarnessProvider.ts` | 56 | Harness provider interface, sign-in check types | M4 | patterm-harness | todo |  |
+| `McpDelivery.ts` | 239 | Per-launch MCP config for Claude, Codex, OpenCode | M4 | patterm-harness | todo | Identity-in-argv sites change to PATTERM_MCP_IDENTITY_FILE (PLAN); external server delivery needs M7 hub. |
+| `ModelCatalog.ts` | 201 | Model catalogue schema and per-harness parsers | M4 | patterm-harness | todo |  |
+| `ProfileLook.ts` | 30 | Face/avatar look enums for presets and bots | M4 | patterm-core | todo |  |
+| `providers.ts` | 93 | Claude/Codex/OpenCode/agy discovery and sign-in probes | M4 | patterm-harness | todo |  |
+
+## `app/Http/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `BrowserTerminalSessions.ts` | 230 | Per-socket terminal subscriptions, control ownership, ordered writes | M2 | patterm-server | todo |  |
+| `BrowserTools.ts` | 52 | Allow-lists of UI-callable tools and control-gated operations | M1 | patterm-server | todo | PLAN replaces /api/rpc tool calls with a typed client API; control gating centralised. Tool names catalogued separately. |
+| `ClientConversationSubscriptions.ts` | 98 | Per-client conversation subscriptions with snapshots | M4 | patterm-server | todo |  |
+| `RemoteAccessPlan.ts` | 90 | Plan listen addresses for local/Tailscale/network modes | M7 | patterm-server | todo |  |
+| `ResponseCompression.ts` | 61 | Brotli/gzip for static files and replies | M1 | patterm-server | todo |  |
+| `ServerAccess.ts` | 275 | Password scrypt, HMAC cookie, server-access.json, loopback uid | M1 | patterm-server | todo | Remote access mode settings are M7. |
+| `UploadService.ts` | 107 | Upload store and MIME sniffing | M3 | patterm-server | todo |  |
+| `WebServer.ts` | 762 | HTTP server: Host/Origin, sign-in routes, /health, static with session meta, /figure-frame, /api/rpc | M1 | patterm-server | todo |  |
+| `WebServer.ts` |  | WebSocket /api/events: events, bounded buffers, ordered lane, presence | M1 | patterm-server | todo |  |
+| `WebServer.ts` |  | Terminal frames and control-gated terminal operations on socket | M2 | patterm-server | todo |  |
+| `WebServer.ts` |  | /api/upload | M3 | patterm-server | todo |  |
+| `WebServer.ts` |  | Conversation subscriptions and integrated writes on socket | M4 | patterm-server | todo |  |
+| `WebServer.ts` |  | /api/figure-video streaming | M5 | patterm-server | todo |  |
+| `WebServer.ts` |  | /oauth/mcp/callback, /api/access/remote, peer pair and link | M7 | patterm-server | todo |  |
+
+## `app/Listeners/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `IntegratedActivityNotifications.ts` | 94 | Turn/attention notifications from agent activity changes, with triage | M4 | patterm-core | todo | Triage decision hook is M5. |
+| `IntegratedHistoryCheckpoints.ts` | 21 | Queue history import when an agent turn ends | M6 | patterm-core | todo |  |
+
+## `app/MCP/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `McpHelperAccess.ts` | 61 | Checks MCP header/exec helper callers against their harness identity | M7 | patterm-mcp | todo | PLAN redesign: helper ops checked against servers delivered to that caller. The pre-cutover identity shim (MCP_HELPER_CUTOVER_KEY) is not needed: every agent stops at cutover. LaunchingMcpIdentities is also needed by M3/M4 launches. |
+| `McpSocketServer.ts` | 204 | Local socket JSON-RPC serving tool calls and catalogue to the shim | M3 | patterm-mcp | todo | Socket server, caller identity, OpenCode bridge identity. |
+| `McpSocketServer.ts` |  | MCP server helper ops: mcp-headers, proxy-headers, endpoint, exec | M7 | patterm-mcp | todo | External MCP hub/proxy/bridge helper modes. |
+| `ToolRegistry.ts` | 247 | Tool registry: descriptors, annotations, call routing, observers | M3 | patterm-mcp | todo |  |
+| `createMcpRegistry.ts` | 3508 | Registry wiring, caller resolution, project/process scoping helpers | M3 | patterm-mcp | todo | Caller identity, project scope, bot purview and assistant workspace-scope helpers (bot/assistant branches exercised from M7). |
+| `createMcpRegistry.ts` |  | Core tools: whoami, help, execute, process status/output/input/stop/restart/rename/ports, list_processes, spawn_process, send_message, report_to_parent, close_process, get_project_status, wait_for_pattern, search_output | M3 | patterm-mcp | todo | Registers agent-facing MCP tools. report_to_parent also routes to routines and Focus-mode bots (M7 branches). |
+| `createMcpRegistry.ts` |  | Timer tools: timer_set, idle/reported any/all, cancel, pause, resume, list | M3 | patterm-mcp | todo | Registers agent-facing MCP tools. timer_fire_when_reported_* can watch host:process on paired hosts (M7 branch). |
+| `createMcpRegistry.ts` |  | Worktree and diff tools: worktree_create/link/list/abandon, diff_current, diff_file | M3 | patterm-mcp | todo | Registers agent-facing MCP tools. |
+| `createMcpRegistry.ts` |  | Owner terminal tools: terminal_process_* and process_create/restart/update | M2 | patterm-server | todo | Hidden UI tools; become typed client API in the redesign. |
+| `createMcpRegistry.ts` |  | Owner project tools: project_list/create/get, fs_directories, logo candidates/set | M1 | patterm-server | todo | Hidden UI tools; become typed client API. |
+| `createMcpRegistry.ts` |  | Integrated agent tools: spawn_agent, integrated_* (send, interrupt, goal, replies, task output…), get_conversation_output | M4 | patterm-mcp | todo | Registers agent-facing MCP tools (spawn_agent, get_conversation_output); integrated_* are hidden UI tools and control-gated in one place per PLAN. spawn_agent with conversation_id looks conversations up in history (M6 records); PLAN MISMATCH: M4 lists resume but conversation_id resume needs imported history from M6. |
+| `createMcpRegistry.ts` |  | Agent lifecycle tools: integrated_new, integrated_restart, integrated_restart_all | M4 | patterm-server | todo | Hidden UI tools. PLAN MISMATCH: M2 lists restart-all in the command palette core, but integrated_restart_all restarts Integrated agents, which need M4. |
+| `createMcpRegistry.ts` |  | Harness tools: harness_list/discover/launch/presets/models, preset CRUD, opencode_service_restart | M4 | patterm-server | todo | harness_list, harness_presets, harness_models are agent-facing; the rest are hidden UI tools. |
+| `createMcpRegistry.ts` |  | Subagent oversight and basic attention: parent_request_reply, agent_request_reply, notify_user, request_close, close_request_answer, notification_list | M4 | patterm-mcp | todo | Registers agent-facing MCP tools. |
+| `createMcpRegistry.ts` |  | Status labels, session_rename, settings status labels, process_status_set | M5 | patterm-mcp | todo | Registers agent-facing MCP tools (status_set, status_label_*, session_rename). |
+| `createMcpRegistry.ts` |  | Shared memory wiring and memory_review_activity/checkpoint | M5 | patterm-mcp | todo | Registers agent-facing MCP tools. Fix OpenCode missing memory tools here (PLAN decision, M5). |
+| `createMcpRegistry.ts` |  | Attention: agent/project snooze, settings_notifications_*, notifications_test, app-record search | M5 | patterm-server | todo | search is agent-facing; the rest are hidden UI tools. |
+| `createMcpRegistry.ts` |  | HTML figures: html_render, template_*, figure_get, figure settings | M5 | patterm-mcp | todo | Registers agent-facing MCP tools. |
+| `createMcpRegistry.ts` |  | html_preview registration (desktop page previewer only) | M7 | patterm-mcp | todo | Agent-facing tool. PLAN redesign: server-side via headless Chrome over CDP, not Electron offscreen. |
+| `createMcpRegistry.ts` |  | History tools: search_conversation_history, history_*, media_list/get, history_resume | M6 | patterm-history + patterm-server | todo | search_conversation_history and history_list/get are agent-facing; others hidden UI tools. |
+| `createMcpRegistry.ts` |  | Assistant and bots: assistant_overview, focus, stay_quiet, assistant_project_*; routine, Discord and usage registration | M7 | patterm-mcp | todo | Registers agent-facing MCP tools. |
+| `createMcpRegistry.ts` |  | Cross-host: host_read and host:process address routing for reads, messages, timers | M7 | patterm-mcp | todo | Registers agent-facing MCP tools. host_read is in the AGENTS.md core list but depends on pairing (M7). |
+| `registerAssistantMemoryTools.ts` | 39 | Registers assistant_memory_read/search/write | M5 | patterm-mcp | todo | Registers agent-facing MCP tools. |
+| `registerBotTools.ts` | 95 | Owner bot settings, start/restart, voice calls, Focus mode | M7 | patterm-server | todo | Hidden owner tools. |
+| `registerDiscordTools.ts` | 76 | discord_reply and owner Discord status/token tools | M7 | patterm-mcp | todo | Registers agent-facing MCP tool (discord_reply). |
+| `registerHostTools.ts` | 26 | Owner pairing tools: pair, unpair, codes, project links | M7 | patterm-server | todo | Hidden owner tools. |
+| `registerIdleCompactionTools.ts` | 32 | Owner idle compaction settings get/update | M4 | patterm-server | todo | Hidden owner tools. |
+| `registerMcpServerTools.ts` | 29 | Owner external MCP server CRUD, import, test, sign-in | M7 | patterm-server | todo | Hidden owner tools. |
+| `registerMcpServerTools.ts` |  | Owner code-mode tool permission rules list/set | M3 | patterm-server | todo | Hidden owner tools. M3 applies saved policies for Patterm tools; M7 extends to external servers. |
+| `registerOnboardingTools.ts` | 31 | Owner Get started checklist status/update | M5 | patterm-server | todo | Hidden owner tools. |
+| `registerProjectContextTools.ts` | 76 | Todo, scratchpad, reference and decision tools from ProjectContextAction | M5 | patterm-mcp | todo | Registers agent-facing MCP tools. |
+| `registerProjectContextTools.ts` |  | session_context, worktree_attach, worktree_detach | M3 | patterm-mcp | todo | Registers agent-facing MCP tools. PLAN MISMATCH: session_context is an M3 core tool but returns todos, scratchpads and references, which arrive in M5. M3 returns worktrees only. |
+| `registerProjectTools.ts` | 31 | Owner project_rename and project_remove | M1 | patterm-server | todo | Hidden owner tools. |
+| `registerRoutineTools.ts` | 253 | Routine tools with forwarding to a paired host | M7 | patterm-mcp | todo | Registers agent-facing MCP tools. |
+| `registerTelemetryTools.ts` | 25 | Owner telemetry settings, record and feedback | M7 | patterm-server | todo | Hidden owner tools. |
+| `registerUpdateTools.ts` | 30 | Owner update settings, check and apply | M7 | patterm-server | todo | Hidden owner tools. |
+| `registerUsageTools.ts` | 37 | usage_summary and owner usage plan settings | M7 | patterm-mcp | todo | Registers agent-facing MCP tool (usage_summary). |
+
+## `app/Platform/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `Environment.ts` | 52 | Case-insensitive env helpers (Windows) | M1 | patterm-core | todo | Mostly Windows; trivial in Rust std::env. |
+| `Executable.ts` | 104 | Find executables; Windows .cmd shim resolution and escaping | M2 | patterm-host | todo | Windows parts wait for post-cutover Windows. |
+| `Ipc.ts` | 70 | Socket path to Windows named pipe; stale socket cleanup, 0600 | M3 | patterm-mcp | todo | Windows pipe naming waits for post-cutover Windows. |
+| `LinkedEntries.ts` | 20 | Hard-link or copy a file (auth files for auto summaries) | M7 | patterm-core | todo | Only caller: AutoSummaryRunner. |
+| `PathIdentity.ts` | 64 | Stored/native path normalisation and SQL path keys | M1 | patterm-core | todo |  |
+| `Paths.ts` | 25 | Path normalise/compare/containment | M1 | patterm-core | todo |  |
+| `ProcessTree.ts` | 18 | Kill a process tree | M2 | patterm-host | todo |  |
+| `ServiceProcess.ts` | 92 | Spawn/exec resolved commands, stop children, user home | M2 | patterm-host | todo |  |
+| `Shell.ts` | 36 | Default shell and shell argv | M2 | patterm-terminal | todo |  |
+
+## `app/Repositories/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `WorkbenchRepository.ts` | 541 | Workbench snapshot DTOs and query | M2 | patterm-db | todo | DTOs move to patterm-protocol. |
+
+## `app/Runtime/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `AcpIntegratedHost.ts` | 1267 | Antigravity ACP host process: drives agy acp over JSON-RPC | M4 | patterm-host + patterm-harness | todo | Harness role and Antigravity adapter; M0.4 passed for agy acp. |
+| `AntigravityPromptReceipt.ts` | 185 | Watches agy transcript/inbox to confirm a prompt was received | M4 | patterm-harness | todo | M0.4 ported the inbox receipt. |
+| `AntigravitySubagents.ts` | 1030 | Tracks Antigravity subagents and workflow logs | M4 | patterm-harness | todo |  |
+| `ApplicationLock.ts` | 17 | Runtime lock via exclusive SQLite transaction on runtime.lock.db | M1 | patterm-server | todo | Same runtime.lock.db protocol. |
+| `ClaudeIntegratedHost.ts` | 1727 | Claude host process: drives claude -p stream-json, control requests | M4 | patterm-host + patterm-harness | todo | Harness role and Claude adapter; M0.4 passed. |
+| `CodexIntegratedHost.ts` | 290 | Codex host process: runs codex app-server, bridges its socket | M4 | patterm-host + patterm-harness | todo | Harness role; M0.7 covers app-server over a Unix socket. |
+| `HostEnvironment.ts` | 13 | Loads host environment from a private file, then deletes it | M4 | patterm-host | todo | Used only by the Integrated host entry points. |
+| `IntegratedHostSupervisor.ts` | 258 | Node supervisor for Integrated host sessions, generation draining | M4 | patterm-host | todo | PLAN redesign: one Rust patterm-host binary, versioned by build ID instead of a JS hash. |
+| `NodeHistoryWorker.ts` | 23 | Forks a Node child process for history import | dropped | — | todo | Node child-process worker; PLAN: workers become threads. |
+| `SupervisedHostClient.ts` | 253 | Server-side client to host sockets: wait, subscribe, reconnect, stop | M4 | patterm-harness | todo | Used by the Claude, Codex and ACP services. |
+
+## `app/Services/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `AcpProviderService.ts` | 338 | Antigravity (agy acp) adapter over supervised host socket | M4 | patterm-harness | todo |  |
+| `AcpSessionSettings.ts` | 36 | Per-session saved Antigravity controls (model, reasoning, mode) | M4 | patterm-harness | todo | Files under harness/acp/settings/ are in the importer manifest |
+| `Activity.ts` | 20 | Agent activity states and awaiting-user helpers | M4 | patterm-core | todo |  |
+| `AgentContextService.ts` | 151 | Launch instructions for project agents (tool, figure, browser lines) | M4 | patterm-core | todo |  |
+| `AgentContextService.ts` |  | Assistant and bot context: focus, Discord, digests, memory snapshot | M7 | patterm-core | todo | Memory snapshot appended via M5 shared memory |
+| `AgentInputService.ts` | 35 | Route input to an Integrated agent prompt or a PTY | M3 | patterm-core | todo | Used by send_message, timers and the MCP registry; Integrated branch is live from M4 |
+| `AntigravityQuotaService.ts` | 133 | Polls agy /usage quota report into usage limits | M7 | patterm-harness | todo | PLAN M7: Antigravity quota |
+| `AntigravityTaskOutput.ts` | 513 | Reads Antigravity task, workflow log and swarm output | M4 | patterm-harness | todo | PLAN M4: task output and workflows |
+| `AssistantMemoryService.ts` | 315 | Shared memory notes: snapshot, read, search, write, supersede | M5 | patterm-core | todo | Backs the assistant_memory_* tools (registered elsewhere); PLAN: OpenCode missing these tools is a bug fixed in M5 |
+| `AssistantProject.ts` | 3 | Assistant project ID constant | M7 | patterm-core | todo | Also imported by M5 memory and notifications |
+| `AssistantVoiceBrief.ts` | 70 | Builds voice-call brief from conversation and agents | M7 | patterm-core | todo | PLAN M7: Codex realtime voice |
+| `AssistantVoiceProfile.ts` | 99 | Bot voice profile settings to realtime options | M7 | patterm-core | todo | PLAN M7: Codex realtime voice |
+| `AutoSummaryHistory.ts` | 185 | Auto-summary state and batches read from history prose index | M7 | patterm-history | todo | Reads history.db summary_prose_sources (M6 data); state in app.db |
+| `AutoSummaryRunner.ts` | 316 | Runs stateless summary calls via Claude, Codex or OpenCode CLIs | M7 | patterm-harness | todo | PLAN M7: auto summaries |
+| `AutoSummaryService.ts` | 351 | Schedules titles and recaps from terminal activity | M7 | patterm-server | todo | PLAN M7: auto summaries |
+| `AutoSummarySettings.ts` | 66 | Auto-summary settings, models, prompts and result schema | M7 | patterm-core | todo |  |
+| `AutoSummaryUsageService.ts` | 57 | Records token usage of summary calls | M7 | patterm-db | todo | Feeds M7 usage |
+| `BotInbox.ts` | 284 | Focus-mode inbox holding bot deliveries across restarts | M7 | patterm-core | todo | PLAN M7: focus mode |
+| `BotRelay.ts` | 696 | Bot notification digests, agent messages and focus flush | M7 | patterm-server | todo |  |
+| `BotRelay.ts` |  | Bot voice calls over Codex realtime | M7 | patterm-server | todo | PLAN M7: Codex realtime voice; shell carries mic audio over the WebSocket (Decisions) |
+| `BotService.ts` | 542 | Bot session lifecycle: launch, resume, handoff, restart | M7 | patterm-server | todo | Working dirs derive from data dir (PLAN: keeps data directory path) |
+| `ChangeTopics.ts` | 14 | Data-change topic names for client event subscriptions | M1 | patterm-protocol | todo | WebSocket events skeleton |
+| `ClaudeGoal.ts` | 116 | Reads Claude /goal status from the session transcript | M4 | patterm-harness | todo | PLAN M4: goals |
+| `ClaudeQuietReplies.ts` | 33 | Claude NO_REPLY quiet replies to digests, recorded per message | M7 | patterm-harness | todo | Serves bot/routine digests; also read by M6 history visibility; harness/claude/quiet-replies/ in importer manifest |
+| `ClaudeStreamService.ts` | 627 | Claude stream-json adapter over supervised host | M4 | patterm-harness | todo |  |
+| `ClaudeStreamService.ts` |  | memoryHookSettings: UserPromptSubmit memory push hook | M5 | patterm-harness | todo | PLAN M5: MemoryPushService incl Claude UserPromptSubmit hook |
+| `ClaudeTaskOutput.ts` | 502 | Reads Claude background task, workflow and subagent output | M4 | patterm-harness | todo | Uses ClaudeHistoryAdapter (M6) for transcripts; claudeConversationSaved used by bots |
+| `CodexAppServerService.ts` | 2368 | Codex app-server adapter: launch, threads, prompts, controls | M4 | patterm-harness | todo | Passes PATTERM_MCP_IDENTITY via -c env argv (codexMcpOverrides ~:2039); PLAN: identity file instead |
+| `CodexAppServerService.ts` |  | CodexRpcClient: JSON-RPC client to app-server (unix socket or stdio) | M4 | patterm-harness | todo | M0.7: Codex over Unix socket from Rust |
+| `CodexAppServerService.ts` |  | Codex realtime voice start/stop/appendText and events | M7 | patterm-harness | todo | PLAN M7: Codex realtime voice |
+| `CodexTranscript.ts` | 501 | Projects Codex items and deltas into conversation messages | M4 | patterm-harness | todo | PLAN M4: transcript projection |
+| `ConversationOutputService.ts` | 313 | get_conversation_output paging over live, native, archive and history | M4 | patterm-server | todo | Backs a core tool registered in createMcpRegistry; falls back to history reads (M6) |
+| `ConversationText.ts` | 125 | Render conversation snapshots and history messages as text rows | M4 | patterm-core | todo | Also used by TimerService and AutoSummary (M7) |
+| `CrossHostService.ts` | 337 | Cross-host reads, remote process lists, peer messages, remote routines | M7 | patterm-server | todo | Pairing/peer v3; backs host_read, remote send_message and host routine tools |
+| `DatabaseBackupService.ts` | 294 | Pre-migration VACUUM INTO backups of app.db and history.db | M1 | patterm-db | todo |  |
+| `DatabaseService.ts` | 79 | Open app.db with pragmas and run migrations | M1 | patterm-db | todo |  |
+| `DebugLogService.ts` | 70 | Size-capped JSON-lines debug.log writer | M1 | patterm-server | todo | PLAN silent on logging; debug.log is recreated not imported; probably tracing in Rust |
+| `DiffService.ts` | 627 | Branch/uncommitted diff summaries and per-file contents via git | M3 | patterm-server | todo | Backs diff_current/diff_file |
+| `FigureTemplateService.ts` | 223 | Versioned html_render templates with JSON Schema validation | M5 | patterm-server | todo | Backs template_* tools |
+| `FigureVideoStore.ts` | 192 | Content-addressed figure video store with MIME sniffing | M5 | patterm-server | todo | Served over /api/figure-video/:sha256 |
+| `FontFamilies.ts` | 47 | UI and terminal font presets and family resolution | M1 | resources/js + patterm-core | todo | Shared with client appearance settings; server uses it for figure fonts (M5) |
+| `FuzzyPathMatch.ts` | 125 | Fuzzy path scoring for worktree file @ references | M3 | patterm-core | todo |  |
+| `GitService.ts` | 88 | git command runner with typed errors | M3 | patterm-server | todo | Used by worktrees, diffs and project links (M7) |
+| `HarnessDiscoveryService.ts` | 87 | Discover installed harness CLIs and versions | M4 | patterm-harness | todo |  |
+| `HarnessLauncher.ts` | 467 | Launch, resume and wake Integrated agent sessions | M4 | patterm-server | todo | Also used by bots and routines (M7) |
+| `HarnessModelCatalogService.ts` | 297 | Cached per-harness model catalogue refresh | M4 | patterm-harness | todo |  |
+| `HarnessPresetService.ts` | 156 | CRUD for harness model presets | M4 | patterm-server | todo |  |
+| `HarnessSignInService.ts` | 80 | Run harness sign-in checks, cache signed-in state | M4 | patterm-harness | todo | Also used by onboarding (M5) |
+| `HistoryDatabaseService.ts` | 113 | Open history.db read/write with pragmas and history migrations | M6 | patterm-history | todo | Also read by usage and quota attribution (M7) |
+| `HostService.ts` | 236 | Host identity, peer list, pairing codes, peer protocol v2 | M7 | patterm-server | todo | Redesign: peer protocol v3; paired_hosts.credential sealed by vault |
+| `HtmlFigure.ts` | 502 | html_render inputs, theme guides, figure fonts, stored figure parsing | M5 | patterm-core | todo | html_preview input also here (M7) |
+| `HtmlFigure.ts` |  | figure-frame HTML, sandbox and CSP | M1 | patterm-server | todo | Served at /figure-frame |
+| `IdleCompactionService.ts` | 376 | Compact idle Integrated conversations after per-harness delays | M4 | patterm-server | todo | Tools registered in registerIdleCompactionTools |
+| `IntegratedAgentService.ts` | 2033 | Integrated session orchestration: prompt ledger, hibernation, permissions, questions, reconcile | M4 | patterm-server | todo | Also hooks memory push (M5) and routine notification digest (M7) |
+| `IntegratedAsking.ts` | 37 | Summarise pending question or permission as asking text | M4 | patterm-core | todo | Also imported by the Vue client |
+| `IntegratedConversation.ts` | 156 | Integrated conversation, usage, task output and event types | M4 | patterm-protocol | todo |  |
+| `IntegratedDelivery.ts` | 29 | Uncertain-delivery and turn-busy error types | M4 | patterm-harness | todo |  |
+| `IntegratedGoal.ts` | 196 | Goal normalisation, transitions and goal marker log | M4 | patterm-core | todo |  |
+| `IntegratedHostLauncher.ts` | 633 | Launch/stop Integrated hosts via Node supervisor or systemd units | M4 | patterm-server | todo | Redesign: single Rust patterm-host harness role versioned by build ID; JS-file hashing and legacy supervisor handling go |
+| `IntegratedInput.ts` | 80 | Prompt input, references, attachments and resolver types | M4 | patterm-protocol | todo |  |
+| `McpCodeModeService.ts` | 593 | help and execute code mode over Patterm and external namespaces | M3 | patterm-mcp | todo | Backs help/execute; external server namespaces arrive in M7 |
+| `McpElicitation.ts` | 218 | Converts MCP elicitation requests into conversation forms and answers | M4 | patterm-harness | todo | Used by Claude/ACP hosts and the Codex adapter |
+| `McpHttpProxyService.ts` | 123 | Local HTTP proxy serving external MCP server headers to harnesses | M7 | patterm-mcp | todo | Owns mcp-proxy.json state (importer manifest) |
+| `McpHubService.ts` | 376 | Pooled clients for external MCP servers: list and call tools | M7 | patterm-mcp | todo |  |
+| `McpOAuthService.ts` | 559 | External MCP OAuth sign-in (PKCE, DCR, CIMD, loopback callback) | M7 | patterm-mcp | todo | Serves /oauth/mcp/callback; tokens become vault-sealed (PLAN redesign) |
+| `McpPermissionGate.ts` | 226 | Code-mode tool policy: saved/default allow, ask, deny | M3 | patterm-mcp | todo | PLAN M3: ask returns approval_unavailable until M4; external servers' gate in M7 |
+| `McpPermissionGate.ts` |  | Interactive ask prompts as conversation permission cards | M4 | patterm-mcp | todo | Replied via integrated_permission_reply |
+| `McpServerImportService.ts` | 203 | Imports MCP server configs found in harness settings | M7 | patterm-mcp | todo | Reads harness configs only; never writes them |
+| `McpServerRegistry.ts` | 238 | External MCP server records CRUD and per-harness launch lists | M7 | patterm-mcp + patterm-db | todo | env/headers/oauth_client_secret become vault-sealed (PLAN redesign) |
+| `McpServerRegistry.ts` |  | mcp_tool_permissions rules storage | M3 | patterm-db | todo | Needed by M3 saved-policy permissions |
+| `MemoryPushService.ts` | 80 | Pushes shared-memory changes into assistant/bot contexts before prompts | M5 | patterm-core | todo |  |
+| `MemoryReviewService.ts` | 138 | Tracks agent activity and checkpoints for memory review prompts | M5 | patterm-core | todo |  |
+| `Minisign.ts` | 35 | Verifies minisign signatures of update downloads | M7 | patterm-server | todo | Used by UpdateService; PLAN: Node minisign check replaced by minisign-verify crate |
+| `ModelPriceService.ts` | 96 | Fetches and caches LiteLLM model price catalogue | M7 | patterm-server | todo |  |
+| `ModelPrices.ts` | 117 | Model price table lookup and API cost calculation | M7 | patterm-core | todo |  |
+| `NotificationDelivery.ts` | 52 | Presence-aware delayed desktop and Web Push delivery | M5 | patterm-server | todo |  |
+| `NotificationService.ts` | 557 | Notification records: raise, dedupe, list, read, resolve, unread | M4 | patterm-core + patterm-db | todo | Basic notifications for dogfooding per PLAN M4 |
+| `NotificationService.ts` |  | Snooze holds, turn-activity quieting, pruning | M5 | patterm-core | todo | Snooze/project snooze and triage hooks per PLAN M5 |
+| `NotificationSettings.ts` | 43 | Notification delivery levels and urgency settings schema | M5 | patterm-core | todo | Also read by settings and the Vue client |
+| `NotificationTriage.ts` | 213 | Turn digests and quiet-probability triage of turn notices | M5 | patterm-core | todo |  |
+| `NotificationTriageWeights.ts` | 28 | Trained word weights for notification triage model | M5 | patterm-core | todo | Data table; carry as-is |
+| `OpenCodeServerService.ts` | 3100 | OpenCode adapter: server, sessions, prompts, permissions, transcript, models | M4 | patterm-harness | todo | Includes OpenCode bridge token (opencode-bridge-token) and memory updates hook (M5 memory push) |
+| `OpenCodeServiceErrors.ts` | 8 | OpenCode version-mismatch error constant and matcher | M4 | patterm-harness + resources/js | todo | Also imported by the Vue client |
+| `ParentRequestService.ts` | 470 | Routes subagent permission/question requests to parent agents | M4 | patterm-core | todo |  |
+| `PeerLinkService.ts` | 444 | Paired-host peer WebSocket link: requests, events, binary frames | M7 | patterm-server | todo | PLAN: peer protocol v2 becomes v3 |
+| `PersonalProject.ts` | 23 | Ensures the Personal project and its data-directory path | M1 | patterm-core | todo |  |
+| `PresenceService.ts` | 51 | Tracks client visibility/focus for presence-based delivery | M5 | patterm-server | todo |  |
+| `ProcessIdentity.ts` | 58 | Resolves process/session IDs to PTY process IDs | M2 | patterm-core | todo |  |
+| `ProcessLauncher.ts` | 296 | Creates, updates and relaunches command/terminal processes | M2 | patterm-core | todo | Used by spawn_process (M3) and runtime reconciliation |
+| `ProjectContextService.ts` | 393 | Todos, scratchpads, references, decisions with scoping and leases | M5 | patterm-core + patterm-db | todo |  |
+| `ProjectContextService.ts` |  | Session worktree links and session_context aggregate | M3 | patterm-core | todo | Backs worktree_attach, session_context and diff default worktree |
+| `ProjectDirectories.ts` | 77 | Finds the registered project worktree containing a directory | M4 | patterm-core | todo | Used by resume/restart actions and history linker (M6) |
+| `ProjectLaunchFence.ts` | 37 | Blocks launches while a project is being removed | M1 | patterm-core | todo |  |
+| `ProjectLinkService.ts` | 85 | Links local projects to paired hosts' projects by git remote | M7 | patterm-core + patterm-db | todo |  |
+| `PromptReferences.ts` | 41 | Matches and replaces @path file reference tokens in prompts | M4 | patterm-harness + resources/js | todo | Used by Claude and Codex adapters and the Vue composer |
+| `PushService.ts` | 170 | Web Push subscriptions and VAPID delivery | M5 | patterm-server | todo | Keeps push-vapid.json keys (PLAN keeps) |
+| `QuotaAttribution.ts` | 455 | Attributes quota-window usage to conversations from history | M7 | patterm-history | todo |  |
+| `RemoteClientService.ts` | 1464 | Paired-host client: relays workbench, terminals, conversations, notifications across peers | M7 | patterm-server | todo | Peer protocol; redesigned as peer v3 per PLAN |
+| `RenderedFigureStore.ts` | 43 | Content-addressed store of rendered html_render figure data | M5 | patterm-server | todo |  |
+| `RoutineSchedule.ts` | 121 | Routine schedule maths: next run, time zones, prompt templating | M7 | patterm-core | todo | Uses chrono-tz per PLAN stack |
+| `RoutineService.ts` | 774 | Routines: schedule, launch runs, reports, delivery, catch-up | M7 | patterm-server | todo |  |
+| `RuntimeReconciler.ts` | 207 | Reacts to PTY exits: auto-restart or mark exited, announce changes | M2 | patterm-server | todo |  |
+| `SearchService.ts` | 582 | App-record keyword FTS index and search, merged with history results | M5 | patterm-db + patterm-server | todo | Merged history keyword results depend on M6 |
+| `SearchService.ts` |  | Indexing legacy app.db conversation/conversation_message rows | dropped | — | todo | PLAN importer manifest: empty legacy conversation* tables in app.db are dropped |
+| `SessionContextService.ts` | 75 | Session inheritance on resume; todo lease release/reconcile | M5 | patterm-core | todo | inherit() is called from session registration (M4) |
+| `SettingsService.ts` | 502 | Settings store facade: appearance, sidebar, workspace layout, changed-settings list | M1 | patterm-core + patterm-db | todo |  |
+| `SettingsService.ts` |  | Harness presets, model catalogue, idle compaction settings | M4 | patterm-core | todo |  |
+| `SettingsService.ts` |  | Notification, onboarding, figures-enabled, status label, tab layout settings | M5 | patterm-core | todo |  |
+| `SettingsService.ts` |  | Semantic search settings | M6 | patterm-core | todo |  |
+| `SettingsService.ts` |  | Auto summary, usage plan, model prices, update, telemetry, bots settings | M7 | patterm-core | todo |  |
+| `ShellEnvironmentService.ts` | 74 | Resolves user's login-shell environment (PATH) at startup | M1 | patterm-server | todo | Also re-run by harness discovery (M4) |
+| `StatusLabelCommon.ts` | 16 | Status label colours and id generation, shared with client | M5 | patterm-core | todo | Imported by resources/js; expose via patterm-protocol types |
+| `StatusLabels.ts` | 75 | Status label schemas, defaults, lookup | M5 | patterm-core | todo |  |
+| `TabLayouts.ts` | 51 | Tab layout/folder schemas and stored layouts | M5 | patterm-core | todo |  |
+| `TailscaleService.ts` | 81 | Queries/configures Tailscale serve for remote access | M7 | patterm-server | todo |  |
+| `TaskIdentityService.ts` | 21 | Project key generator kept for historical identifier migration | dropped | — | todo | Only used by old TS migration; PLAN: fresh Rust migration set, importer reads old DBs |
+| `TaskRemovalArchiveService.ts` | 104 | Archives DBs and drops task columns for task-removal migration | dropped | — | todo | Only used by old TS migrations; PLAN: fresh Rust migration set, importer reads old DBs |
+| `TerminalClientRequestService.ts` | 18 | Routes OSC 52 clipboard requests to the controlling client | M2 | patterm-server | todo |  |
+| `TerminalHostService.ts` | 347 | Terminal host generations via systemd units, handshake, inventory | M2 | patterm-server | todo | PLAN: one patterm-host binary, build-ID versioning |
+| `TerminalHostService.ts` |  | Windows detached host supervisor (named pipes, job objects) | after cutover | patterm-server | todo | PLAN Platforms defers Windows to after cutover; no milestone assigned |
+| `TerminalService.ts` | 561 | Client to terminal host: spawn/input/resize, frame decoding/routing | M2 | patterm-server | todo | Frame v3 format kept per PLAN |
+| `TerminalSubscriptions.ts` | 42 | Tracks which clients subscribe to which terminals | M2 | patterm-server | todo |  |
+| `TimelineService.ts` | 45 | Appends timeline events (project/session/process activity) | M1 | patterm-core + patterm-db | todo | First used by project create/rename; feeds app search (M5) |
+| `TimerService.ts` | 834 | Persisted timers: delay, idle, report, output watches, callbacks | M3 | patterm-server | todo |  |
+| `TranscriptImageStore.ts` | 134 | Content-addressed transcript image store with retention pruning | M4 | patterm-server | todo |  |
+| `TranscriptProjection.ts` | 1986 | Conversation projection types and normalisers (messages, tools, permissions, forms) | M4 | patterm-protocol + patterm-harness | todo | Imported by resources/js; types become generated client API |
+| `UpdateInstaller.ts` | 199 | Plans and runs release installer scripts to apply updates | M7 | patterm-server | todo | Spawns Node installer scripts; PLAN: installers become patterm-server subcommands |
+| `UpdateService.ts` | 366 | Release checks, minisign manifest verify, update status | M7 | patterm-server | todo | PLAN: minisign-verify crate |
+| `UsageAlertService.ts` | 101 | Alerts on runaway quota usage by threads | M7 | patterm-server | todo |  |
+| `UsagePlanSettings.ts` | 20 | Usage plan price settings schema | M7 | patterm-core | todo |  |
+| `UsagePlanValue.ts` | 54 | Computes plan value from quota windows and prices | M7 | patterm-core | todo |  |
+| `UsageService.ts` | 484 | Token usage and quota window summaries from history and live sessions | M7 | patterm-server | todo | Reads history.db |
+| `WorkbenchPatch.ts` | 157 | Diffs workbench snapshots into keyed patches | M2 | patterm-core | todo |  |
+| `WorkbenchSyncService.ts` | 127 | Versioned workbench snapshots and patches since a version | M2 | patterm-server | todo |  |
+| `WorktreeFileService.ts` | 345 | Worktree file listing with ignore rules; resolves @ references | M3 | patterm-server | todo |  |
+| `WorktreeService.ts` | 263 | Create, link, list, abandon project worktrees | M3 | patterm-core + patterm-db | todo |  |
+
+## `app/Services/AgentHistory/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `AgentHistoryDb.ts` | 5 | connection-holder interface for app/history DB handles | M6 | patterm-history | todo | trivial type; becomes a SQLx pool handle |
+| `AgentHistoryDeleteService.ts` | 74 | delete conversation/project history with tombstones; reset imported history | M6 | patterm-history | todo | reset also clears provider_rate_limits(+readings) read by M7 usage |
+| `AgentHistoryImportQueueService.ts` | 733 | history job queue: import/reset/delete/migrate/sync_titles, coalescing, stale batches, status | M6 | patterm-history | todo | PLAN: one writer thread owns history.db and takes imports |
+| `AgentHistoryImportQueueService.ts` |  | warm worker process pool and Electron utilityProcess launcher | dropped | — | todo | Node/Electron child-process worker; PLAN: workers become threads, Electron deleted |
+| `AgentHistoryImportService.ts` | 1046 | import engine: scan sources, fingerprints, parse, redact, link, upsert, chunked writes, FTS | M6 | patterm-history | todo | also writes conversation_usage, skill uses, provider_rate_limits, media, summary_prose (consumed by M7 usage/auto summaries) and a timeline event |
+| `AgentHistoryImportWorker.ts` | 293 | worker job dispatch: import/reset/delete/sync titles/migrate on writer | M6 | patterm-history | todo | becomes the history writer thread's job handler |
+| `AgentHistoryImportWorker.ts` |  | child-process entry, warm loop, result ack, below-normal priority | dropped | — | todo | Node child-process worker; PLAN: workers become threads |
+| `AgentHistoryImportWorker.ts` |  | one-time copy of legacy app.db conversation tables into history.db | dropped | — | todo | PLAN importer manifest: empty legacy conversation* tables in app.db dropped; M8 importer reads history.db directly |
+| `AgentHistoryReadService.ts` | 639 | history list/families/get, resume picker, keyword search (conversation, message, artifact) | M6 | patterm-history | todo | visibility overlays per PLAN M6; bm25 weights and snippet markers to preserve |
+| `AgentHistoryReadService.ts` |  | archive(): imported turns before runtime start for Integrated sessions | M6 | patterm-history | todo | called by IntegratedAgentService (M4); M4 runs without it until M6 |
+| `AgentHistorySourceService.ts` | 91 | configure/list history import sources, default sources, path canonicalisation | M6 | patterm-history | todo |  |
+| `AgentHistoryTypes.ts` | 169 | parsed conversation/message/usage/media types, adapter trait, caps | M6 | patterm-history | todo |  |
+| `AgentHistoryWatcherService.ts` | 318 | fs watchers on history sources, debounced and turn-end imports | M6 | patterm-history | todo |  |
+| `AgentHistoryWatermarkService.ts` | 93 | incremental import watermarks and forced-path planning | M6 | patterm-history | todo |  |
+| `AntigravityHistoryAdapter.ts` | 76 | Antigravity transcript.jsonl history parser | M6 | patterm-history | todo |  |
+| `ClaudeHistoryAdapter.ts` | 439 | Claude Code JSONL history parser incl. subagent usage, skills, media | M6 | patterm-history | todo | reads Claude quiet-reply state |
+| `CodexHistoryAdapter.ts` | 427 | Codex rollout JSONL parser incl. usage deltas and rate limits | M6 | patterm-history | todo |  |
+| `ConversationLinker.ts` | 114 | link imported conversations to project/session/worktree | M6 | patterm-history | todo | reads app.db sessions/worktrees/projects |
+| `ConversationMediaService.ts` | 150 | list and read back transcript images by locator and hash | M6 | patterm-history | todo | PLAN M6 "conversation media" |
+| `ConversationTitleSync.ts` | 60 | copy Patterm session titles onto resumed native conversations | M6 | patterm-history | todo |  |
+| `HistoryAdapterUtils.ts` | 334 | JSONL reader, file walks, fingerprints, skill-use and image helpers | M6 | patterm-history | todo |  |
+| `HistoryFtsMatches.ts` | 53 | ranked FTS5 matches and snippets over conversation_history_fts | M6 | patterm-history | todo | PLAN M6: keep bm25 weights; FTS reads through decompress view |
+| `HistoryKeywordSearch.ts` | 45 | keyword search interface and in-process dispatch | M6 | patterm-history | todo | worker request/event types dropped with the worker |
+| `HistoryMessageVisibility.ts` | 33 | SQL predicate hiding Claude quiet replies in search and reads | M6 | patterm-history | todo | PLAN M6: port quiet visibility overlay; needs a registered SQL function per connection |
+| `HistorySearchIndexService.ts` | 249 | build/maintain conversation_history_fts and row map, stale titles | M6 | patterm-history | todo | PLAN M6: external-content FTS5, one transaction per index change |
+| `HistorySearchWorker.ts` | 46 | child-process entry answering keyword searches on read-only connection | dropped | — | todo | Node child-process worker; PLAN: workers become threads, search uses separate read-only WAL connections |
+| `HistorySearchWorkerService.ts` | 182 | search worker lifecycle, idle stop, worker replacement | dropped | — | todo | Node child-process worker; PLAN: read-only WAL connections replace it |
+| `HistorySearchWorkerService.ts` |  | serialised searches with 60 s abandon timeout | M6 | patterm-history | todo | behaviour to keep on the read-only search pool |
+| `OpenCodeHistoryAdapter.ts` | 482 | OpenCode SQLite (v1/v2) session parser, usage, media, change detection | M6 | patterm-history | todo |  |
+| `ProviderHistoryDiscoveryService.ts` | 35 | registry of history adapters and default source discovery | M6 | patterm-history | todo |  |
+| `ResumeIdCaptureService.ts` | 31 | mark sessions' resume IDs imported/missing from import results | M6 | patterm-core | todo | writes app.db sessions; reindexes M5 session search |
+| `SecretRedactor.ts` | 72 | redact secret patterns and known vault values in imported text | M6 | patterm-history | todo | known values fed by M7 secrets vault |
+| `SummaryProseIndex.ts` | 76 | summary_prose projection of user/assistant prose hashes per conversation | M6 | patterm-history | todo | written by import; read by AutoSummaryService/BotService (M7 auto summaries) |
+
+## `app/Services/Browser/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `BrowserService.ts` | 684 | Per-session Chrome on shared Xvfb, screencast frames, input | M7 | patterm-server | todo | PLAN M7: browser service; also reused by server-side html_preview |
+| `BrowserService.ts` |  | patchrightPath: patchright-core module path for agents | dropped | — | todo | PLAN: browser_open drops patchright; agents get the CDP URL |
+| `CdpConnection.ts` | 80 | Minimal CDP WebSocket client | M7 | patterm-server | todo | PLAN stack: a CDP client |
+| `ChromeInstaller.ts` | 227 | Chrome for Testing download and safe zip extraction | M7 | patterm-server | todo | PLAN: Chrome for Testing install stays |
+
+## `app/Services/Discord/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `DiscordGateway.ts` | 328 | Discord gateway WebSocket and REST client | M7 | patterm-server | todo |  |
+| `DiscordService.ts` | 358 | Discord bot lifecycle, message routing to bots, replies | M7 | patterm-server | todo | Backs discord_reply (registerDiscordTools) |
+| `DiscordTokenStore.ts` | 59 | Plain-JSON Discord bot token store | M7 | patterm-server | todo | Redesign: tokens sealed by the vault; importer moves discord-tokens.json into vault |
+
+## `app/Services/Secrets/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `SecretProxyService.ts` | 156 | Loopback HTTP proxy injecting secrets into agent requests | M7 | patterm-server | todo |  |
+| `SecretRunner.ts` | 287 | Runs commands/writes dotenv with secrets, masks output | M7 | patterm-server | todo |  |
+| `SecretService.ts` | 414 | Secret records: request, save, expiry, uses, injection | M7 | patterm-core + patterm-db | todo |  |
+| `SecretVault.ts` | 96 | AES-GCM vault sealing secrets with data key and key wrapper | M7 | patterm-server | todo | PLAN: vault also seals MCP OAuth, mcp_servers secrets, Discord tokens, peer credentials; keyring per M0.7 |
+
+## `app/Services/SemanticSearch/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `EmbeddingModel.ts` | 77 | pinned EmbeddingGemma 2 manifest, prompts, model key, vector prep | M6 | patterm-history | todo | M0.2: keep model key bee42637390f8f4c and Float64 L2 norm |
+| `EmbeddingModelInstaller.ts` | 164 | download and verify the embedding model on request | M6 | patterm-history | todo |  |
+| `EmbeddingWorker.ts` | 452 | embedding runtime: backfill loop, query embedding, Int8 search matrix | M6 | patterm-history | todo | becomes a thread; history writes go through the single writer per PLAN |
+| `EmbeddingWorker.ts` |  | child-process entry and parentPort messaging | dropped | — | todo | Node child-process worker; PLAN: workers become threads |
+| `EmbeddingWorkerProtocol.ts` | 46 | request/event messages between embedding worker and parent | M6 | patterm-history | todo | becomes an in-process channel enum; base64 vector framing dropped with the worker process |
+| `HistoryEmbeddingIndexer.ts` | 242 | dirty-queue embedding indexer: reconcile, rebuild, publish, GC | M6 | patterm-history | todo |  |
+| `HistoryPassages.ts` | 46 | passage chunking and content hashing for embeddings | M6 | patterm-history | todo | M0.2: port JS \s+ and UTF-16 limits exactly |
+| `HybridHistorySearchService.ts` | 257 | hybrid FTS + semantic search with reciprocal rank fusion | M6 | patterm-history | todo |  |
+| `LlamaEmbedder.ts` | 75 | node-llama-cpp CPU embedder for documents and queries | M6 | patterm-history | todo | M0.2: replace with pinned llama.cpp v0.7.0 FFI |
+| `SemanticSearchService.ts` | 375 | semantic search settings, model install, worker lifecycle, query embedding | M6 | patterm-history | todo | worker process supervision becomes thread management |
+
+## `app/Services/Telemetry/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `TelemetryService.ts` | 212 | PostHog telemetry queue, tallies and feedback sending | M7 | patterm-server | todo |  |
+| `TelemetrySettings.ts` | 47 | Telemetry settings and record/feedback input schemas | M7 | patterm-core | todo |  |
+
+## `server/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `main.ts` | 99 | Headless server entry: env config, runtime lock, start/stop, exit 75 restart | M1 | patterm-server | todo | Also stops for recovery when the terminal sidecar exits (M2 behaviour). |
+| `main.ts` |  | Boot-time remote access plan and Tailscale route; peer route wiring | M7 | patterm-server | todo | remote access, Tailscale, pairing (servePeerRoutes) |
+
+## `desktop/main/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `figureFrame.ts` | 126 | Electron figure-frame custom scheme and frame navigation guard | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover; the shell loads the server URL, which serves /figure-frame (M1) |
+| `figureFrame.ts` |  | ElectronPagePreviewer: offscreen html_preview capture | M7 | patterm-server | todo | PLAN: html_preview moves server-side to headless Chrome over CDP via the browser service; keep 2 concurrent, 20 s deadline, 4000 px cap, console capture |
+| `launchIdentity.ts` | 33 | Electron app name and data dir (prod/dev, PATTERM_APP_DATA_PATH) | M8 | patterm-server | todo | Electron resolution dropped, but PLAN: pc-cachy keeps ~/.config/patterm-desktop as the Rust server's data dir, so cutover config must carry that path |
+| `main.ts` | 374 | Electron app hosting runtime in-process; IPC; quit stops all; GPU switches | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover; shell is a client and closing it stops nothing (PLAN M1). Quit lives in the command palette (M2) |
+| `main.ts` |  | Native bridge: external links, desktop notifications click-to-navigate, unread badge, single instance, icon | M1 | patterm-shell | todo | PLAN M1 patterm-shell bridge; M0.6 settles tao+wry, notify-rust, Unix-socket single instance; Windows overlay badge post-cutover |
+| `main.ts` |  | safeStorage wrapper for secrets.key | M8 | patterm-db | todo | PLAN M8 pre-flight: export Electron-wrapped secrets.key while Electron exists; M0.7 keeps a 0600 key file |
+| `sidecar.ts` | 53 | Locate sidecar and MCP shim binaries for Electron/installed layouts | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover and the JS shim; patterm-server finds patterm-host and patterm-mcp-shim itself (M2/M3) |
+
+## `desktop/preload/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `index.ts` | 117 | Electron preload exposing window.patterm desktop IPC API | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover; the shell loads the browser-mode client over the typed API and exposes window.pattermShell (M1) |
+
+## `mcp/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `shim.ts` | 576 | JS stdio MCP shim, core-tool filter, --mcp-headers/--mcp-exec helpers | dropped | — | todo | PLAN: mcp/shim.ts deleted at cutover; the same behaviour already lives in patterm_mcp.rs → patterm-mcp-shim (M3/M7). Today it is the fallback when the native shim is absent |
+| `shim.ts` |  | --mcp-bridge streamable-HTTP relay (exec'd by native shim) | M7 | patterm-mcp-shim | todo | PLAN: native --mcp-bridge replaces it; this is the reference behaviour |
+
+## `routes/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `application.ts` | 351 | Route registrar, BROWSER_TOOLS gate, bootstrap, mcp call/help, debug log | M1 | patterm-server | todo | PLAN: typed client API replaces channel names and UI mcp:call; control gate in one place |
+| `application.ts` |  | observedRoutes: per-channel telemetry counts | M7 | patterm-server | todo | telemetry |
+| `application.ts` |  | Workbench snapshot/record and terminal input/resize/subscribe/select/search/mouse routes | M2 | patterm-server | todo | Includes the PTY id cache |
+| `application.ts` |  | Appearance, workspace layout, sidebar state settings | M1 | patterm-server | todo |  |
+| `application.ts` |  | timers:set route | M3 | patterm-server | todo |  |
+| `application.ts` |  | Harness presets and model catalogue routes | M4 | patterm-server | todo |  |
+| `application.ts` |  | Notification state/list/read/resolve | M4 | patterm-server | todo | basic notifications |
+| `application.ts` |  | Notification settings, test, Web Push key/subscribe | M5 | patterm-server | todo |  |
+| `application.ts` |  | Auto summary settings routes | M7 | patterm-server | todo |  |
+| `commands.ts` | 39 | Command palette list/run routes | M2 | patterm-server | todo | Registered for both Electron IPC and WebServer |
+| `ipc.ts` | 119 | Electron IPC: control-taking relay, clipboard, presence, conversation subs, figure video, uploads | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover; each concern has a browser path in app/Http that is ported: uploads M3, conversation subscriptions M4, presence and figure video M5, clipboard native in WebKitGTK (M0.6) |
+| `ipc.ts` |  | Native directory/file pickers and showItemInFolder | dropped | — | todo | PLAN M1: native directory picker dropped (server picker), showItemInFolder dropped (copy path) |
+| `remote.ts` | 76 | Relay routes to paired hosts, serve peer routes, remote Integrated reads | M7 | patterm-server | todo | Pairing, peer v3; the desktop takesControl branch drops with Electron |
+
+## `scripts/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `cargo.mjs` | 17 | Run cargo from pnpm scripts with ~/.cargo/bin on PATH | decision needed | — | todo | Only builds native/terminal-core for pnpm scripts (cmd.exe-safe); PLAN's Cargo workspace builds with mbx/cargo directly. Retire or keep for resources/js scripts |
+| `check-ci.mjs` | 46 | Compose and run Node smoke test suites for CI | decision needed | — | todo | Runs TS smoke tests deleted with app/; PLAN names contract tests but not the post-cutover CI runner |
+| `install-service.mjs` | 308 | Render systemd user unit and env file for the server | M8 | patterm-server | todo | PLAN: installers become patterm-server subcommands; M8 installs Rust units. Node-only today |
+| `install-service.mjs` |  | Set password in server-access.json under runtime lock | M1 | patterm-server | todo | sign-in; same scrypt hash and file |
+| `install-service.mjs` |  | Remote access mode and bind address choice | M7 | patterm-server | todo | remote access |
+| `patterm.sh` | 42 | Launcher: open the Electron desktop app | M1 | patterm-shell | todo | Electron launch dropped; launcher opens the shell |
+| `patterm.sh` |  | Launcher: --headless installs and starts the user service | M8 | patterm-server | todo | PLAN: installers become patterm-server subcommands |
+| `patterm.sh` |  | Launcher: --headless --tailscale-serve | M7 | patterm-server | todo | Tailscale |
+| `render-icons.mjs` | 31 | Regenerate app icons from public/icon.svg | M1 | resources/js | todo | Dev asset tool; .ico output only matters for Windows |
+| `start-tailscale-service.mjs` | 130 | Configure Tailscale Serve and switch remote access to Tailscale | M7 | patterm-server | todo | Tailscale; Node-only today |
+| `third-party-notices.mjs` | 338 | Generate THIRD_PARTY_NOTICES.md from npm, Electron, crates, copied source | M1 | patterm-server | todo | PLAN M1: extend to every workspace crate (or a Rust replacement) incl. shell engine; Electron, node-llama-cpp, patchright, web-push, MCP SDK entries go at M8 |
+
+## `scripts/benchmarks/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `historyRedaction.mjs` | 48 | Benchmark TS SecretRedactor against a git ref | decision needed | patterm-history | todo | Measures the TS implementation deleted at cutover; PLAN silent on porting benchmarks (port as a Rust bench in M6 or retire) |
+| `submitAcceptance.py` | 291 | Measure CLI paste/Enter acceptance through the sidecar PTY | M2 | patterm-terminal | todo | Drives the sidecar spawn/input protocol; update to the patterm-host protocol |
+| `terminalLifecycle.mjs` | 87 | RSS stress test against real sidecar binaries | M2 | patterm-host | todo | Speaks the sidecar protocol; update to patterm-host |
+| `terminalRenderer.mjs` | 62 | Benchmark Vue terminal renderer snapshot drawing | M2 | resources/js | todo | Renderer survives; M0.6: WebGL is the shell's production path |
+| `terminalRendererBrowser.mjs` | 170 | WebGL/WebGPU renderer verification page for agent-browser | M2 | resources/js | todo | M0.6: no WebGPU in WebKitGTK, cover WebGL |
+| `terminalRendererDamage.mjs` | 51 | Benchmark renderer damage-frame application | M2 | resources/js | todo | Frame format v3 kept |
+| `terminalRuntime.py` | 143 | Live sidecar request latency and scheduling benchmark | M2 | patterm-host | todo |  |
+| `terminalTransport.mjs` | 70 | Benchmark TS TerminalService pipe framing | decision needed | patterm-host | todo | Measures TS code deleted at cutover; PLAN silent on porting benchmarks |
+| `workbenchHistory.mjs` | 109 | Benchmark TS workbench repository, reconciler, history index vs git ref | decision needed | patterm-db | todo | Measures TS code deleted at cutover; PLAN silent on porting benchmarks |
+
+## `scripts/db/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `databasePath.ts` | 33 | DB CLI helper: data dir, runtime lock, destructive guard | M1 | patterm-server | todo | Becomes console commands (Laravel Rust); same runtime.lock.db protocol |
+| `migrate.ts` | 9 | CLI: back up then run migrations | M1 | patterm-server | todo | pre-migration backups |
+| `refresh.ts` | 8 | CLI: roll back and re-run all migrations (dev dirs) | M1 | patterm-server | todo |  |
+| `rollback.ts` | 7 | CLI: roll back last migration batch (dev dirs) | M1 | patterm-server | todo |  |
+| `status.ts` | 7 | CLI: print migration status | M1 | patterm-server | todo |  |
+
+## `scripts/release/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `apply-update.ps1` | 47 | Windows detached update helper | dropped | — | todo | Windows Electron updater; PLAN Platforms: Windows stays on the last TS release, Electron deleted at M8 |
+| `apply-update.sh` | 36 | Detached helper: wait for quit, run installer, relaunch | M7 | patterm-server | todo | updates; Linux path. Relaunch target changes from Electron to shell/service |
+| `brand-windows.mjs` | 26 | Brand Windows Electron executable resources | dropped | — | todo | Electron Windows packaging; PLAN Platforms: Windows stays on the last TS release |
+| `download-electron.mjs` | 46 | Download and verify Electron archives for packaging | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover |
+| `install-macos.sh` | 152 | Per-user macOS install/update | dropped | — | todo | Electron macOS app; PLAN Platforms: macOS stays on the last TS release |
+| `install.ps1` | 265 | Windows per-user install/update | dropped | — | todo | Electron Windows app; PLAN Platforms: Windows stays on the last TS release |
+| `install.sh` | 304 | Linux curl installer/updater: versions, minisign, service swap, rollback | M8 | patterm-server | todo | PLAN: installers become patterm-server subcommands; its --update also serves the in-app updater (M7). PLAN does not say what bootstraps the first download |
+| `manifest.mjs` | 29 | Write the signed release manifest JSON | M8 | patterm-server | todo | CI-side Node script; format read by install.sh and update checks (M7); macOS/Windows keys drop |
+| `minisign.pub` | 2 | Release signing public key | M7 | patterm-server | todo | updates; verified with minisign-verify (PLAN stack) |
+| `notes.md` | 100 | Release notes text for the GitHub release | M8 | patterm-server | todo | Per-release content; rewrite for the Rust release |
+| `package-macos.mjs` | 175 | Package the macOS Electron app zip | dropped | — | todo | PLAN Platforms: macOS stays on the last TS release; Electron deleted |
+| `package-windows.mjs` | 177 | Package the Windows Electron app zip | dropped | — | todo | PLAN Platforms: Windows stays on the last TS release; Electron deleted |
+| `package.sh` | 130 | Package Linux tarball with Node, Electron, musl sidecar | M8 | patterm-server | todo | PLAN M8: remove bundled Node and Electron from the release; keep the GPL shiki grammar stripping for resources/js |
+| `render-installer.sh` | 15 | Fill repo and minisign key into install.sh | M8 | patterm-server | todo |  |
+| `uninstall.sh` | 93 | Remove services, launcher, versions; optionally data | M8 | patterm-server | todo | PLAN: installers become subcommands; unit names (patterm-terminal@, patterm-integrated-*) change with patterm-host |
+| `verify-minisign.mjs` | 49 | Verify release manifest minisign signature with Node | M7 | patterm-server | todo | Node script goes; PLAN: Node at the edges gone, minisign-verify crate replaces it |
+
+## `scripts/third-party-licences/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `comic-mono.FONT-LICENSE` | 22 | Licence for the comic-mono font (@fontsource) | M1 | resources/js | todo | Bundled WOFF2 font in resources/js; client survives; also embedded by html_preview |
+| `fira-code.FONT-LICENSE` | 93 | Licence for the fira-code font (@fontsource) | M1 | resources/js | todo | Bundled WOFF2 font in resources/js; client survives; also embedded by html_preview |
+| `fira-sans.FONT-LICENSE` | 93 | Licence for the fira-sans font (@fontsource) | M1 | resources/js | todo | Bundled WOFF2 font in resources/js; client survives; also embedded by html_preview |
+| `geist-mono.FONT-LICENSE` | 93 | Licence for the geist-mono font (@fontsource) | M1 | resources/js | todo | Bundled WOFF2 font in resources/js; client survives; also embedded by html_preview |
+| `geist.FONT-LICENSE` | 93 | Licence for the geist font (@fontsource) | M1 | resources/js | todo | Bundled WOFF2 font in resources/js; client survives; also embedded by html_preview |
+| `ibm-plex-mono.FONT-LICENSE` | 93 | Licence for the ibm-plex-mono font (@fontsource) | M1 | resources/js | todo | Bundled WOFF2 font in resources/js; client survives; also embedded by html_preview |
+| `ibm-plex-sans.FONT-LICENSE` | 93 | Licence for the ibm-plex-sans font (@fontsource) | M1 | resources/js | todo | Bundled WOFF2 font in resources/js; client survives; also embedded by html_preview |
+| `inter.FONT-LICENSE` | 93 | Licence for the inter font (@fontsource) | M1 | resources/js | todo | Bundled WOFF2 font in resources/js; client survives; also embedded by html_preview |
+| `iosevka.FONT-LICENSE` | 110 | Licence for the iosevka font (@fontsource) | M1 | resources/js | todo | Bundled WOFF2 font in resources/js; client survives; also embedded by html_preview |
+| `jetbrains-mono.FONT-LICENSE` | 93 | Licence for the jetbrains-mono font (@fontsource) | M1 | resources/js | todo | Bundled WOFF2 font in resources/js; client survives; also embedded by html_preview |
+| `source-code-pro.FONT-LICENSE` | 93 | Licence for the source-code-pro font (@fontsource) | M1 | resources/js | todo | Bundled WOFF2 font in resources/js; client survives; also embedded by html_preview |
+| `http_ece.LICENSE` | 22 | Licence for http_ece, a dependency of Node web-push | dropped | — | todo | Node web-push goes with the TS server; PLAN stack uses the web-push crate, whose notices come from the M1 crate audit |
+| `llama.cpp.LICENSE` | 21 | Licence for llama.cpp and ggml | M6 | patterm-history | todo | Survives: M0.2 builds pinned llama.cpp v0.7.0 behind a Patterm FFI |
+| `llama.cpp.LICENSE-jsonhpp` | 21 | Licence for nlohmann/json compiled into llama.cpp | M6 | patterm-history | todo | Survives if the pinned llama.cpp build still compiles it in |
+| `lobe-icons.LICENSE` | 21 | Licence for Lobe Icons agent logos | M1 | resources/js | todo |  |
+| `lru_map.LICENSE` | 21 | Licence for lru_map, a dependency of @pierre/diffs | M1 | resources/js | todo |  |
+| `musl.COPYRIGHT` | 193 | Licence for musl linked into the static sidecar | M1 | patterm-host | todo | Survives only if Rust release binaries keep musl targets |
+| `node-llama-cpp-binaries.LICENSE` | 21 | Licence for node-llama-cpp prebuilt binaries | dropped | — | todo | node-llama-cpp goes: PLAN workers become threads; M0.2 uses llama.cpp from Rust |
+| `patchright-core.LICENSE` | 210 | Licence for patchright-core | dropped | — | todo | PLAN: browser_open drops patchright; agents get the CDP URL |
+| `radix-icons-vue.LICENSE` | 21 | Licence for @radix-icons/vue | M1 | resources/js | todo |  |
+| `rolldown.LICENSE` | 25 | Licence for Rolldown runtime helpers in renderer bundles | M1 | resources/js | todo | Vite build of the Vue client survives |
+| `rolldown.THIRD-PARTY-LICENSE` | 32 | Rolldown runtime third-party licences | M1 | resources/js | todo |  |
+| `rust-std.LICENSE-APACHE` | 176 | Rust standard library licence (Apache-2.0) | M1 | patterm-server | todo | Every Rust binary; workspace notices |
+| `rust-std.LICENSE-MIT` | 25 | Rust standard library licence (MIT) | M1 | patterm-server | todo | Every Rust binary; workspace notices |
+| `shadcn-ui.LICENSE` | 21 | Licence for shadcn/ui designs | M1 | resources/js | todo |  |
+| `shadcn-vue.LICENSE` | 21 | Licence for copied shadcn-vue components | M1 | resources/js | todo |  |
+| `simple-git.LICENSE` | 20 | Licence for simple-git, a dependency of node-llama-cpp | dropped | — | todo | Goes with node-llama-cpp (M0.2: llama.cpp from Rust) |
+| `vaul-vue.LICENSE` | 21 | Licence for vaul-vue | M1 | resources/js | todo |  |
+| `vue-devtools-api.LICENSE` | 21 | Licence for @vue/devtools-api (vue-router, vue-query) | M1 | resources/js | todo |  |
+
+## `native/terminal-core/src/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `bin/patterm_mcp.rs` | 1715 | Native stdio MCP shim: socket client, catalogue refresh, core-tool filter | M3 | patterm-mcp-shim | todo | Windows named-pipe IPC carried for post-cutover Windows (PLAN Platforms) |
+| `bin/patterm_mcp.rs` |  | Caller identity from PATTERM_MCP_IDENTITY env | M3 | patterm-mcp-shim | todo | PLAN: PATTERM_MCP_IDENTITY_FILE (0600) instead of argv/env token (M0.7); Codex launch sites in M4 |
+| `bin/patterm_mcp.rs` |  | --mcp-headers, --mcp-proxy-headers, --mcp-exec helpers | M7 | patterm-mcp-shim | todo | PLAN: helper ops checked against servers delivered to the caller |
+| `bin/patterm_mcp.rs` |  | --mcp-bridge execs Node JS shim | M7 | patterm-mcp-shim | todo | PLAN: native streamable-HTTP bridge |
+| `lifecycle_tests.rs` | 380 | Tests: terminal output, stop/close, exit retention, output benchmark | M2 | patterm-terminal | todo |  |
+| `main.rs` | 137 | Sidecar entry: stdio or --socket host mode, request dispatch | M2 | patterm-host | todo | terminal host role |
+| `notify_scan.rs` | 446 | Capture OSC 9/777/99 notifications from raw PTY output | M2 | patterm-terminal | todo | Feeds notification records (M4/M5) |
+| `notify_scan_tests.rs` | 157 | Tests for the OSC notification scanner | M2 | patterm-terminal | todo |  |
+| `process_cleanup.rs` | 296 | Linux subreaper and PTY descendant cleanup | M2 | patterm-host | todo |  |
+| `process_job.rs` | 44 | Windows kill-on-close job object for PTY descendants | after cutover | patterm-host | todo | cfg(windows); carried but not exercised until post-cutover Windows (PLAN Platforms) |
+| `protocol.rs` | 53 | Host request/response types and binary frame writer | M2 | patterm-host | todo | Damage frame v3 kept |
+| `scheduling_tests.rs` | 234 | Tests: frame deadlines, input queue ordering and bounds | M2 | patterm-terminal | todo |  |
+| `socket.rs` | 1132 | Reconnectable terminal host over Unix socket or named pipe | M2 | patterm-host | todo | Windows pipe transport post-cutover (PLAN Platforms) |
+| `terminal.rs` | 2090 | TerminalManager: PTYs, alacritty state, input queue, damage frames, search, selection | M2 | patterm-terminal | todo | Carry vendored alacritty_terminal patch and NOTICE (M1) |
+| `terminal_tests.rs` | 702 | Tests for terminal state, frames and encoding | M2 | patterm-terminal | todo |  |
+
+## `database/migrations/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `2026_06_03_000001_create_initial_schema.ts` | 26 | Initial app.db migration; applies INITIAL_SCHEMA_SQL | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). Importer reads source schema at head, not this file. |
+| `2026_06_03_000002_add_process_runtime_columns … 2026_06_08_000010_add_process_exit_metadata [9 files: 000002_add_process_runtime_columns, 000003_add_process_worktree_id, 000004_rebuild_task_artifacts_fts_scope, 000005_add_session_mcp_identity, 000006_add_process_activity, 000007_add_session_display_name, 000008_add_performance_indexes, 000009_add_task_description, 000010_add_process_exit_metadata]` | 202 | Process/session columns, task FTS rebuild, indexes, task description | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). Task FTS/columns later removed by 000017. |
+| `2026_07_01_000011_add_conversation_history … 2026_07_03_000013_add_history_import_watermarks [3 files: 000011_add_conversation_history, 000012_add_history_import_lookup_indexes, 000013_add_history_import_watermarks]` | 211 | Legacy app.db conversation history tables, lookup indexes, watermarks | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). Six legacy tables are empty; DISPOSITION: drop if empty, importer refuses nonempty. conversation_import_sources is carried. |
+| `2026_07_15_000014_create_app_artifacts_search_index … 2026_09_08_000017_remove_tasks [4 files: 000014_create_app_artifacts_search_index, 000015_add_task_identifiers, 000016_add_task_priority, 000017_remove_tasks]` | 153 | App artifacts FTS, task identifiers/priority, task removal | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). 000017 has beforeUp archiveBeforeTaskRemoval (TaskRemovalArchiveService); importer/M8 must preserve existing task-removal archives (DISPOSITION). |
+| `2026_09_08_000018_add_auto_summaries … 2026_10_03_000030_add_process_turn_start [15 files: 000018_add_auto_summaries, 000018_add_project_context, 000019_add_session_title_override, 000020_add_runtime_timers, 000021_add_session_model, 000021_add_integrated_sessions, 000022_add_integrated_submissions, 000023_add_notifications, 000024_add_feed, 000025_add_mcp_servers, 000026_add_session_worktrees, 000027_add_session_service_tier, 000028_add_project_kind, 000029_add_cache_compaction, 000030_add_process_turn_start]` | 365 | Project context, timers, submissions, notifications, feed, MCP servers, session columns | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). Range includes both 000018 files and both 000021 files. Feed tables created here are dropped by 000034. |
+| `2026_10_05_000031_add_assistant_inbox … 2026_10_07_000045_record_mcp_helper_cutover [15 files: 000031_add_assistant_inbox, 000032_add_integrated_held_prompts, 000033_add_harness_rate_limits, 000034_remove_feed, 000035_add_routines, 000036_add_routine_run_report, 000037_backfill_routine_run_reports, 000038_add_routine_run_at, 000039_add_project_logo, 000040_add_process_close_request, 000041_add_hosts, 000042_add_project_links, 000043_add_peer_messages, 000044_add_routine_remote_creator, 000045_record_mcp_helper_cutover]` | 348 | Inbox, held prompts, rate limits, feed removal, routines, hosts, peers, logos | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). 000037 is a data backfill of routine_runs.report (already applied in source data). 000045 inserts settings key mcp.helper_identity_cutover.v1 (DISPOSITION: settings transformed, unknown keys retained). |
+| `2026_10_09_000046_add_assistant_memory … 2026_11_01_000060_add_assistant_bot [15 files: 000046_add_assistant_memory, 000047_add_auto_titles, 000048_add_summary_memory, 000049_add_context_revisions, 000050_add_auto_summary_usage, 000051_add_harness_rate_limit_readings, 000052_add_process_background_tasks, 000053_add_process_snooze, 000054_add_project_snooze, 000055_add_process_asking, 000056_clear_partial_summary_status, 000057_add_session_bot, 000058_add_session_secrets, 000059_add_bot_memory, 000060_add_assistant_bot]` | 332 | Memory, auto titles/summaries, context-revision triggers, snooze, bots, secrets | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). 000049 creates 36 context_revision_* triggers and projects.context_revision; Rust schema must recreate equivalent triggers (DISPOSITION: Rust creates own triggers). 000056 is a one-off data fix. |
+| `2026_11_02_000061_share_memory … 2026_11_30_000073_add_rendered_figures [13 files: 000061_share_memory, 000062_add_process_status_label, 000063_add_opencode_pending_prompts, 000064_add_session_secret_expiry, 000065_add_process_goal_status, 000066_add_figure_templates, 000067_add_decisions, 000068_add_missing_performance_indexes, 000069_add_routine_delivery_bot, 000070_retire_tui_agents, 000071_add_session_runtime_state, 000072_add_mcp_code_mode, 000073_add_rendered_figures]` | 319 | Shared memory, labels, OpenCode prompts, figures, decisions, runtime_state, code mode | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). 000067 adds 2 more context_revision triggers on decisions. 000070 deletes rawpty harness rows/agents.interface.v1 setting. 000071 adds sessions.runtime_state but argv fallback remains (DISPOSITION: sessions transformed). |
+| `index.ts` | 154 | Ordered registry of the 75 app.db migrations | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). Also read by DatabaseBackupService for the version ledger check; M1 backups use the Rust ledger instead. |
+
+## `database/historyMigrations/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `2026_07_04_000001_create_conversation_history_schema … 2026_09_09_000004_index_history_search_rows [4 files: 000001_create_conversation_history_schema, 000002_create_history_search_index_state, 000003_remove_task_scope, 000004_index_history_search_rows]` | 264 | history.db base schema, index state, task-scope FTS rebuild, row map | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). 000003 reuses TaskRemovalArchiveService (archive + removeTaskColumns). FTS layout replaced by compressed external-content FTS5 (PLAN M6/M0.9). |
+| `2026_10_05_000005_create_conversation_usage … 2026_11_02_000012_add_usage_claude_session [8 files: 000005_create_conversation_usage, 000006_create_conversation_skill_uses, 000007_create_conversation_media, 000008_add_summary_prose, 000009_add_provider_rate_limit_readings, 000010_create_history_embeddings, 000011_add_conversation_session_title, 000012_add_usage_claude_session]` | 265 | Usage, skill uses, media, summary prose, rate readings, embeddings, titles | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). 000010 creates 3 history_embedding_message_* triggers feeding history_embedding_queue; DISPOSITION: restore enqueue triggers after copy. |
+| `index.ts` | 28 | Ordered registry of the 12 history.db migrations | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). Also read by HistoryDatabaseService and DatabaseBackupService ledger check. |
+
+## `database/schema/`
+
+| Path | Lines | What it does | Milestone | Rust home | Status | Notes |
+|---|---:|---|---|---|---|---|
+| `initialSchema.ts` | 153 | INITIAL_SCHEMA_SQL: v1 app.db tables incl. tasks and task FTS | dropped | — | todo | Fresh Rust migration set replaces the TS migrations (PLAN: "What the redesign changes" → Schema; M8 importer reads old DBs). Only consumer is migration 000001. |
+
+## Database tables
+
+Every table, FTS shadow table and trigger that a migration, the initial schema or SQLite creates, with
+the milestone that owns it in Rust and its M0.5 disposition (`spikes/m0-5-importer/DISPOSITION.md`).
+Tables gone before today are listed for completeness.
+
+| Database | Table | Created by | At head | Milestone | Disposition | Notes |
+|---|---|---|---|---|---|---|
+| app.db | `projects` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M1 | carried: Keep IDs, names, kind, paths, metadata and context revision epoch. | Later columns: 015 (identifier_key/next_task_number, dropped by 017), 028 kind, 039 logo, 049 context_revision, 054 snoozed_until. DISPOSITION cites 001, 028, 049 only. |
+| app.db | `tasks` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head; task-removal archives preserved per DISPOSITION prose) | Pre-head; archived by TaskRemovalArchiveService before drop. Expected absence from DISPOSITION. |
+| app.db | `revisions` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M8 | dropped if empty: Archive any unexpected rows first. | No current SQL owner (verified: no app/ reads/writes). Importer-only check. |
+| app.db | `task_comments` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | Expected absence from DISPOSITION. |
+| app.db | `sessions` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M4 | transformed: Import structured runtime state and legacy fallback; retain exact native resume and session IDs, harness, model, role, bot/link and directory. | Columns from 005,007,018,019,021×2,027,047,057,071. DISPOSITION cites "001, 005, 057, 070–071" but 070 does not touch sessions (it deletes harness_installations rawpty rows and a setting). M5 session context reads it. |
+| app.db | `processes` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M2 | transformed: Keep IDs, kind, owner and historical exit fields; retire live PID/socket references after Quit. Split true argv from packed harness state. | Columns from 002,003,006,010,018,029,030,040,047,048,052,053,055,062,065. DISPOSITION cites "001–003, 070–071" but neither 070 nor 071 alters processes (071 alters sessions.runtime_state). |
+| app.db | `worktrees` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M3 | carried: Keep IDs, paths, branch/base and Git state. Worktree directories stay in place. | 049 adds context_revision triggers; 017 drops task_id. |
+| app.db | `issue_links` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | Expected absence from DISPOSITION. |
+| app.db | `diff_snapshots` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M8 | dropped if empty: Current diffs use worktrees. Archive and account for nonempty rows before dropping. | 017 adds project_id. No current reader/writer; importer drop-if-empty check only. |
+| app.db | `harness_installations` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M4 | dropped (rebuilt: regenerated, not copied): Rediscover installed harnesses on the same host; keep explicit overrides from settings. | 070 deletes rawpty rows. |
+| app.db | `settings` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M1 | transformed: Decode known keys and retain unknowns losslessly. Reset derived search version and vault-seal any secret values. | Keys written by many milestones (045 cutover key, 014/017 search version, 070 agents.interface.v1 delete). |
+| app.db | `timeline_events` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M2 | carried: Keep IDs, actor/target references, event timestamps and metadata. | First writers: RegisterProcessAction/ProcessLauncher via TimelineService; later milestones add event types. |
+| app.db | `task_artifacts_fts` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema; rebuilt by 2026_06_03_000004_rebuild_task_artifacts_fts_scope | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | FTS5 virtual. Expected absence from DISPOSITION. |
+| app.db | `task_artifacts_fts_{config,content,data,docsize,idx}` | FTS5 shadow tables of task_artifacts_fts | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | Expected absence from DISPOSITION. |
+| app.db | `migrations` | app/Database/Migrator.ts (ensureMigrationTable), not a migration | yes | M1 | dropped (rebuilt: regenerated, not copied): Start the Rust ledger and record the source schema in the import report. | 75 rows = 75 migration files (matches index.ts). |
+| app.db | `conversation_import_sources` | 2026_07_01_000011_add_conversation_history | yes | M6 | carried: Keep ID, provider, source kind and host-local path. Preserve generated source identity rules. | AgentHistorySourceService (M6) owns it; stays in app.db. |
+| app.db | `conversation_import_batches` | 2026_07_01_000011_add_conversation_history | yes | M8 | dropped if empty: History DB replaces this table. | Legacy, empty; history.db holds the live copy. 017 back-fills project_id on conversations/batches. |
+| app.db | `conversation_import_files` | 2026_07_01_000011_add_conversation_history | yes | M8 | dropped if empty: History DB replaces this table. | Legacy, empty; history.db holds the live copy. 017 back-fills project_id on conversations/batches. |
+| app.db | `conversations` | 2026_07_01_000011_add_conversation_history | yes | M8 | dropped if empty: History DB replaces this table. | Legacy, empty; history.db holds the live copy. 017 back-fills project_id on conversations/batches. |
+| app.db | `conversation_messages` | 2026_07_01_000011_add_conversation_history | yes | M8 | dropped if empty: History DB replaces this table. | Legacy, empty; history.db holds the live copy. 017 back-fills project_id on conversations/batches. |
+| app.db | `conversation_deletions` | 2026_07_01_000011_add_conversation_history | yes | M8 | dropped if empty: History DB owns authoritative tombstones. Refuse or explicitly merge nonempty legacy data. | Legacy, empty; history.db holds the live copy. 017 back-fills project_id on conversations/batches. |
+| app.db | `conversation_import_watermarks` | 2026_07_03_000013_add_history_import_watermarks | yes | M8 | dropped if empty: History DB replaces this table. | Legacy, empty; history.db holds the live copy. |
+| app.db | `app_artifacts_fts` | 2026_07_15_000014_create_app_artifacts_search_index; dropped and recreated without task_id by 2026_09_08_000017_remove_tasks | yes | M5 | dropped (rebuilt: regenerated, not copied): Project sessions and timeline with existing fields, tokenizer and access rules. | FTS5 virtual; keyword search over app records. |
+| app.db | `app_artifacts_fts_config` | FTS5 shadow of app_artifacts_fts (2026_09_08_000017_remove_tasks) | yes | M5 | dropped (rebuilt: regenerated, not copied): Generated from the fresh virtual table. |  |
+| app.db | `app_artifacts_fts_content` | FTS5 shadow of app_artifacts_fts (2026_09_08_000017_remove_tasks) | yes | M5 | dropped (rebuilt: regenerated, not copied): Generated from the fresh virtual table. |  |
+| app.db | `app_artifacts_fts_data` | FTS5 shadow of app_artifacts_fts (2026_09_08_000017_remove_tasks) | yes | M5 | dropped (rebuilt: regenerated, not copied): Generated from the fresh virtual table. |  |
+| app.db | `app_artifacts_fts_docsize` | FTS5 shadow of app_artifacts_fts (2026_09_08_000017_remove_tasks) | yes | M5 | dropped (rebuilt: regenerated, not copied): Generated from the fresh virtual table. |  |
+| app.db | `app_artifacts_fts_idx` | FTS5 shadow of app_artifacts_fts (2026_09_08_000017_remove_tasks) | yes | M5 | dropped (rebuilt: regenerated, not copied): Generated from the fresh virtual table. |  |
+| app.db | `todos` | 2026_09_08_000018_add_auto_summaries | yes | M5 | carried: Keep IDs, status, revision, owner and ordering. | 049 adds context_revision triggers. |
+| app.db | `todo_dependencies` | 2026_09_08_000018_add_auto_summaries | yes | M5 | carried: Keep edge IDs and dependency direction. | 049 adds context_revision triggers. |
+| app.db | `todo_assignments` | 2026_09_08_000018_add_auto_summaries | yes | M5 | carried: Keep owners, relation IDs and session links. | 049 adds context_revision triggers. |
+| app.db | `todo_leases` | 2026_09_08_000018_add_auto_summaries | yes | M5 | transformed: Keep expiry and ownership; reconcile ended owners with native lease semantics. | 049 adds context_revision triggers. |
+| app.db | `scratchpads` | 2026_09_08_000018_add_auto_summaries | yes | M5 | carried: Keep IDs, content, dates and revisions. | 049 adds context_revision triggers. |
+| app.db | `session_scratchpads` | 2026_09_08_000018_add_auto_summaries | yes | M5 | carried: Keep join identity and revision semantics. | 049 adds context_revision triggers. |
+| app.db | `external_references` | 2026_09_08_000018_add_auto_summaries | yes | M5 | carried: Keep IDs, provider/resource metadata and URLs. | 049 adds context_revision triggers. |
+| app.db | `todo_references` | 2026_09_08_000018_add_auto_summaries | yes | M5 | carried: Keep attachment identity and links. | 049 adds context_revision triggers. |
+| app.db | `scratchpad_references` | 2026_09_08_000018_add_auto_summaries | yes | M5 | carried: Keep attachment identity and links. | 049 adds context_revision triggers. |
+| app.db | `session_references` | 2026_09_08_000018_add_auto_summaries | yes | M5 | carried: Keep reference relationships. | 049 adds context_revision triggers. |
+| app.db | `runtime_timers` | 2026_09_10_000020_add_runtime_timers | yes | M3 | transformed: Keep deadlines and host-qualified watches; reconcile stopped local activities and deliver overdue callbacks once. |  |
+| app.db | `integrated_submissions` | 2026_09_22_000022_add_integrated_submissions | yes | M4 | transformed: Keep submission/idempotency and attachment metadata; settle interrupted deliveries without replaying ambiguous native sends. |  |
+| app.db | `notifications` | 2026_09_30_000023_add_notifications | yes | M4 | carried: Keep read/delivery state, IDs and deduplication metadata. | Basic records in M4; triage/delivery M5. 054 adds held. |
+| app.db | `push_subscriptions` | 2026_09_30_000023_add_notifications | yes | M5 | carried: Keep endpoints and keys; use same VAPID pair, protect on-disk contents. | Web Push. |
+| app.db | `feed_threads` | 2026_09_30_000024_add_feed | dropped by 2026_10_05_000034_remove_feed | — | n/a (gone before head) | Expected absence from DISPOSITION. PLAN lists orphan feed-images/ dir as not copied. |
+| app.db | `feed_posts` | 2026_09_30_000024_add_feed | dropped by 2026_10_05_000034_remove_feed | — | n/a (gone before head) | Expected absence from DISPOSITION. |
+| app.db | `mcp_servers` | 2026_09_30_000025_add_mcp_servers | yes | M7 | transformed: Keep tools, URLs and IDs; vault-seal env, headers and client secret. | 072 adds delivery. External MCP hub. |
+| app.db | `mcp_server_credentials` | 2026_09_30_000025_add_mcp_servers | yes | M7 | transformed: Seal tokens and any secret-bearing client/discovery state using stable server identity; preserve OAuth bindings without token rotation. |  |
+| app.db | `session_worktrees` | 2026_10_01_000026_add_session_worktrees | yes | M3 | carried: Keep attachments and their worktree/session IDs. | worktree_create/link attach to caller session (M3); 049 context_revision triggers; M5 session context reads. |
+| app.db | `assistant_inbox` | 2026_10_05_000031_add_assistant_inbox | yes | M7 | carried: Keep queued messages and delivery identity; reconcile interrupted claims. | AUTOINCREMENT seq (sqlite_sequence). 060 bot_id, 069 source_scope. |
+| app.db | `integrated_held_prompts` | 2026_10_05_000032_add_integrated_held_prompts | yes | M4 | transformed: Keep prompt and delivery identity; reconcile stopped-runtime state, prevent accidental replay. | AUTOINCREMENT seq (sqlite_sequence). |
+| app.db | `harness_rate_limits` | 2026_10_05_000033_add_harness_rate_limits | yes | M7 | carried: Keep latest limit readings until refreshed. | Usage. |
+| app.db | `routines` | 2026_10_05_000035_add_routines | yes | M7 | carried: Keep schedule, TZ, next run, ownership, remote creator and delivery settings. | 038 run_at/worktree_id, 044 remote creator, 069 delivery_bot_id. DISPOSITION cites 035, 044, 069 (omits 038). |
+| app.db | `routine_runs` | 2026_10_05_000035_add_routines | yes | M7 | transformed: Keep reports and run IDs; settle interrupted runs with explicit recovery state. | 036 report, 037 backfill. |
+| app.db | `host_identity` | 2026_10_06_000041_add_hosts | yes | M7 | carried: Keep exact local host ID and peer identity. | Pairing. |
+| app.db | `paired_hosts` | 2026_10_06_000041_add_hosts | yes | M7 | transformed: Keep remote host ID and URL; seal stable outbound credential bytes. | Pairing; credential sealed. |
+| app.db | `peer_grants` | 2026_10_06_000041_add_hosts | yes | M7 | carried: Keep token hashes, grant IDs, revocations and remote host bindings. | Pairing. |
+| app.db | `project_links` | 2026_10_06_000042_add_project_links | yes | M7 | carried: Keep local and remote IDs and scoped links. | Pairing. |
+| app.db | `peer_messages` | 2026_10_06_000043_add_peer_messages | yes | M7 | carried: Keep IDs, relay states, metadata and host-scoped deduplication; reconcile pending sends. | Cross-host messaging. |
+| app.db | `assistant_memory` | 2026_10_09_000046_add_assistant_memory | yes | M5 | carried: Keep IDs, revisions, replacement chains, authors, project labels and shared visibility. | 059 bot_id, 061 author/evidence columns. DISPOSITION cites 046, 061 (omits 059). |
+| app.db | `auto_summary_enrollments` | 2026_10_12_000048_add_summary_memory | yes | M7 | carried: Keep opt-ins by session. | Auto summaries. |
+| app.db | `auto_summary_memory` | 2026_10_12_000048_add_summary_memory | yes | M7 | carried: Keep stored memory and coverage/hash checkpoints. | Auto summaries. |
+| app.db | `auto_summary_usage` | 2026_10_16_000050_add_auto_summary_usage | yes | M7 | carried: Preserve summary spend and timestamps. |  |
+| app.db | `harness_rate_limit_readings` | 2026_10_16_000051_add_harness_rate_limit_readings | yes | M7 | carried: Keep historical quota observations. | Usage. |
+| app.db | `session_secrets` | 2026_10_30_000058_add_session_secrets | yes | M7 | carried: Keep ciphertext, exact ID/AAD, scope, expiry and vault key. Verify Electron key unwrap separately. | 064 expires_at. Secrets vault. |
+| app.db | `memory_review_marks` | 2026_11_02_000061_share_memory | yes | M5 | carried: Keep reviewed objects, timestamps and marks. | MemoryReviewService. |
+| app.db | `opencode_pending_prompts` | 2026_11_04_000063_add_opencode_pending_prompts | yes | M4 | transformed: Keep prompt/native correlation, fingerprint and retry state; reconcile prior requests before replay. |  |
+| app.db | `figure_templates` | 2026_11_10_000066_add_figure_templates | yes | M5 | carried: Keep template IDs and HTML/settings. | HTML figures. |
+| app.db | `decisions` | 2026_11_16_000067_add_decisions | yes | M5 | carried: Keep IDs, project, revision and references. | Has own context_revision triggers. |
+| app.db | `app_artifacts_fts_rows` | 2026_11_20_000068_add_missing_performance_indexes | yes | M5 | dropped (rebuilt: regenerated, not copied): Generate alongside the new FTS rowids. | Trigger-free FTS rowid map maintained by SearchService. |
+| app.db | `mcp_tool_permissions` | 2026_11_29_000072_add_mcp_code_mode | yes | M3 | carried: Keep decisions and server/tool identity independent of delivery shim. | PLAN M3 applies saved policies; M7 extends to external servers. |
+| app.db | `rendered_figures` | 2026_11_30_000073_add_rendered_figures | yes | M5 | carried: Keep content/hash and aliases; copy file-backed assets from manifest. |  |
+| app.db | `sqlite_sequence` | SQLite (AUTOINCREMENT on migrations, 2026_10_05_000031_add_assistant_inbox, 2026_10_05_000032_add_integrated_held_prompts) | yes | M1 | dropped (rebuilt: regenerated, not copied): If retaining a numeric identity allocator, seed it at or above the source watermark. TS ledger counters can reset. | 3 rows = migrations, assistant_inbox, integrated_held_prompts. |
+| app.db | `sqlite_stat1` | SQLite (pragma optimize in DatabaseService) | yes | M1 | dropped (rebuilt: regenerated, not copied): Regenerate against new indexes. |  |
+| app.db | `sqlite_schema` | SQLite | yes | M1 | dropped (rebuilt: regenerated, not copied): Declare fresh target tables, indexes and triggers. |  |
+| app.db | `trigger: context_revision_<table>_{insert,update,delete} ×36` | 2026_10_15_000049_add_context_revisions | yes | M5 | n/a (DDL; Rust recreates) | Not in DISPOSITION (triggers are not tables; it says the Rust schema creates its own). On 12 tables (todos, scratchpads, external_references, worktrees, todo_*, scratchpad_references, session_references, session_scratchpads, session_worktrees). DISPOSITION: Rust schema creates its own triggers; not listed per trigger. |
+| app.db | `trigger: context_revision_decisions_{insert,update}` | 2026_11_16_000067_add_decisions | yes | M5 | n/a (DDL; Rust recreates) | Not in DISPOSITION (see above). No delete trigger on decisions (unlike the 049 set). |
+| history.db | `conversation_import_batches` | 2026_07_04_000001_create_conversation_history_schema | yes | M6 | transformed: Keep identity, counts and audit history. Settle interrupted running batches explicitly. | 003 removes task_id. |
+| history.db | `conversation_import_files` | 2026_07_04_000001_create_conversation_history_schema | yes | M6 | carried: Keep ID, provider/path uniqueness, parser version, status and mtime/hash metadata including retired/error rows. |  |
+| history.db | `conversations` | 2026_07_04_000001_create_conversation_history_schema | yes | M6 | carried: Keep IDs, provider identity, app-level links, metadata and both titles. Keep backing transcripts required for usage. | 011 adds session_title. |
+| history.db | `conversation_messages` | 2026_07_04_000001_create_conversation_history_schema | yes | M6 | carried: Keep IDs and sequence, nullable fields, tool summaries, already-redacted bytes and metadata. |  |
+| history.db | `conversation_deletions` | 2026_07_04_000001_create_conversation_history_schema | yes | M6 | carried: Keep tombstone ID, provider/external ID uniqueness, source provenance and timestamps. Apply before enabling watchers. |  |
+| history.db | `conversation_import_watermarks` | 2026_07_04_000001_create_conversation_history_schema | yes | M6 | carried: Keep identity and watermark state. Invalidate deliberately when Rust parser source/version semantics differ. |  |
+| history.db | `conversation_history_fts` | 2026_07_04_000001_create_conversation_history_schema; recreated without task scope by 2026_09_08_000003_remove_task_scope | yes | M6 | dropped (rebuilt: regenerated, not copied): Derive from redacted conversations/messages. Keep title precedence, tokenizer, scope and snippet fields. | FTS5 virtual; PLAN M6 replaces with external-content FTS5 over compressed rows. |
+| history.db | `conversation_history_fts_config` | FTS5 shadow of conversation_history_fts | yes | M6 | dropped (rebuilt: regenerated, not copied): Generated from the fresh virtual table. | _content disappears in the M0.9 external-content layout. |
+| history.db | `conversation_history_fts_content` | FTS5 shadow of conversation_history_fts | yes | M6 | dropped (rebuilt: regenerated, not copied): Generated from the fresh virtual table. | _content disappears in the M0.9 external-content layout. |
+| history.db | `conversation_history_fts_data` | FTS5 shadow of conversation_history_fts | yes | M6 | dropped (rebuilt: regenerated, not copied): Generated from the fresh virtual table. | _content disappears in the M0.9 external-content layout. |
+| history.db | `conversation_history_fts_docsize` | FTS5 shadow of conversation_history_fts | yes | M6 | dropped (rebuilt: regenerated, not copied): Generated from the fresh virtual table. | _content disappears in the M0.9 external-content layout. |
+| history.db | `conversation_history_fts_idx` | FTS5 shadow of conversation_history_fts | yes | M6 | dropped (rebuilt: regenerated, not copied): Generated from the fresh virtual table. | _content disappears in the M0.9 external-content layout. |
+| history.db | `previous_history_fts` | 2026_09_08_000003_remove_task_scope (rename of old FTS) | dropped by 2026_09_08_000003_remove_task_scope | — | n/a (gone before head) | Transient within one migration; plus its FTS5 shadows. Expected absence from DISPOSITION. |
+| history.db | `conversation_history_index_state` | 2026_07_15_000002_create_history_search_index_state | yes | M6 | dropped (rebuilt: regenerated, not copied): Derive header/body signature, counts and project per successfully rebuilt conversation. |  |
+| history.db | `conversation_history_rows` | 2026_09_09_000004_index_history_search_rows | yes | M6 | dropped (rebuilt: regenerated, not copied): Regenerate mapping to destination FTS rowids. |  |
+| history.db | `conversation_usage` | 2026_10_05_000005_create_conversation_usage | yes | M6 | carried: Keep model/provider, counters, Claude session links, subagent flags and nullable costs. | Written by history import (M6); read by UsageService/QuotaAttribution (M7). 012 claude_session_id. |
+| history.db | `provider_rate_limits` | 2026_10_05_000005_create_conversation_usage | yes | M6 | carried: Keep current provider windows and reset timestamps. | Written by import (M6); read by usage (M7). |
+| history.db | `conversation_skill_uses` | 2026_10_05_000006_create_conversation_skill_uses | yes | M6 | carried: Keep attribution and subagent flag. | Read by usage (M7). |
+| history.db | `conversation_media` | 2026_10_10_000007_create_conversation_media | yes | M6 | carried: Keep conversation, message seq, locator, path, SHA256 and MIME/length. Validate stored and native media access. |  |
+| history.db | `summary_prose_sources` | 2026_10_12_000008_add_summary_prose | yes | M6 | carried: Keep revision, content hash and totals with the prose rows. | Written by import via SummaryProseIndex; read by auto summaries (M7). |
+| history.db | `summary_prose` | 2026_10_12_000008_add_summary_prose | yes | M6 | carried: Keep message anchors and summary coverage hashes unless rebuild parity is verified. | Same; 011 adds idx_summary_prose_message. |
+| history.db | `provider_rate_limit_readings` | 2026_10_16_000009_add_provider_rate_limit_readings | yes | M6 | carried: Keep quota observation history. | Written by import; read by usage (M7). |
+| history.db | `history_embedding_queue` | 2026_10_19_000010_create_history_embeddings | yes | M6 | transformed: Keep pending generations and backoff. Restore runtime enqueue triggers after copy; reconcile missing/stale work. | Queue fed by 3 message triggers. |
+| history.db | `history_embedding_vectors` | 2026_10_19_000010_create_history_embeddings | yes | M6 | carried: Keep composite key and exact blob encoding when compatible. Keep reusable queued cache; prune unreferenced vectors only once queue is safe. |  |
+| history.db | `history_embedding_passages` | 2026_10_19_000010_create_history_embeddings | yes | M6 | carried: Keep message/conversation FKs and model/hash/chunk/seq. Publish against compatible vectors only. |  |
+| history.db | `history_embedding_state` | 2026_10_19_000010_create_history_embeddings | yes | M6 | carried: Keep published state only if model parity and relationships validate; otherwise queue replacements. |  |
+| history.db | `trigger: history_embedding_message_{insert,delete,update}` | 2026_10_19_000010_create_history_embeddings | yes | M6 | n/a (DDL; Rust recreates) | Not listed as its own row; DISPOSITION asks to restore after copy (history_embedding_queue row). |
+| history.db | `migrations` | app/Database/Migrator.ts via HistoryDatabaseService | yes | M6 | dropped (rebuilt: regenerated, not copied): Start Rust ledger and record source schema separately. | 12 rows = 12 history migrations. |
+| history.db | `sqlite_sequence` | SQLite (AUTOINCREMENT on migrations) | yes | M6 | dropped (rebuilt: regenerated, not copied): If retaining a numeric identity allocator, seed it at or above the source watermark. TS ledger counters can reset. |  |
+| history.db | `sqlite_stat1` | SQLite (pragma optimize in HistoryDatabaseService) | yes | M6 | dropped (rebuilt: regenerated, not copied): Regenerate against new indexes. |  |
+| history.db | `sqlite_schema` | SQLite | yes | M6 | dropped (rebuilt: regenerated, not copied): Declare fresh target tables, indexes and triggers. |  |
+
+## Agent-facing MCP tools
+
+All 117 public tools in the registry (`createMcpRegistry` plus the `register*` functions `App.ts` calls), dumped
+from the code, with the milestone that implements each. Core tools land with their services (PLAN M3).
+"Scoped" tools are hidden from callers whose role can't use them.
+
+| Tool | Namespace | Scoped | Milestone |
+|---|---|---|---|
+| `agent_request_reply` | cli.coordination | yes | M4 |
+| `assistant_focus` | assistant |  | M7 |
+| `assistant_focus_set` | assistant |  | M7 |
+| `assistant_memory_read` | assistant.memory | yes | M5 |
+| `assistant_memory_search` | assistant.memory | yes | M5 |
+| `assistant_memory_write` | assistant.memory | yes | M5 |
+| `assistant_overview` | assistant |  | M7 |
+| `assistant_project_create` | assistant.project | yes | M7 |
+| `assistant_project_list` | assistant.project | yes | M7 |
+| `assistant_project_rename` | assistant.project | yes | M7 |
+| `browser_fill_secret` | browser |  | M7 |
+| `browser_open` | browser |  | M7 |
+| `browser_request_help` | browser |  | M7 |
+| `close_process` | cli.process |  | M3 |
+| `diff_current` | diff |  | M3 |
+| `diff_file` | diff |  | M3 |
+| `discord_reply` | bots | yes | M7 |
+| `execute` | meta | yes | M3 |
+| `get_conversation_output` | cli.process |  | M4 |
+| `get_process_output` | cli.process |  | M3 |
+| `get_process_ports` | cli.process |  | M3 |
+| `get_process_status` | cli.process |  | M3 |
+| `get_project_status` | cli.project |  | M3 |
+| `harness_list` | harness |  | M4 |
+| `harness_models` | harness |  | M4 |
+| `harness_presets` | harness |  | M4 |
+| `help` | meta |  | M3 |
+| `history_get` | history |  | M6 |
+| `history_list` | history |  | M6 |
+| `host_read` | cli.hosts |  | M7 |
+| `html_preview` | cli.ui | yes | M7 |
+| `html_render` | cli.ui | yes | M5 |
+| `list_decisions` | decision |  | M5 |
+| `list_processes` | cli.process |  | M3 |
+| `memory_review_activity` | assistant.memory | yes | M5 |
+| `memory_review_checkpoint` | assistant.memory | yes | M5 |
+| `notification_list` | notification |  | M4 |
+| `notify_user` | cli.coordination |  | M4 |
+| `parent_request_reply` | cli.coordination | yes | M4 |
+| `reference_attach` | reference |  | M5 |
+| `reference_detach` | reference |  | M5 |
+| `reference_list` | reference |  | M5 |
+| `reference_update` | reference |  | M5 |
+| `rename_process` | cli.process |  | M3 |
+| `report_to_parent` | cli.coordination |  | M3 |
+| `request_close` | cli.coordination |  | M4 |
+| `restart_process` | cli.process |  | M3 |
+| `routine_create` | routine |  | M7 |
+| `routine_delete` | routine |  | M7 |
+| `routine_get` | routine |  | M7 |
+| `routine_list` | routine |  | M7 |
+| `routine_log` | routine |  | M7 |
+| `routine_run` | routine |  | M7 |
+| `routine_run_now` | routine |  | M7 |
+| `routine_runs` | routine |  | M7 |
+| `routine_schedule_once` | routine |  | M7 |
+| `routine_update` | routine |  | M7 |
+| `scratchpad_append` | scratchpad |  | M5 |
+| `scratchpad_attach` | scratchpad |  | M5 |
+| `scratchpad_create` | scratchpad |  | M5 |
+| `scratchpad_delete` | scratchpad |  | M5 |
+| `scratchpad_detach` | scratchpad |  | M5 |
+| `scratchpad_get` | scratchpad |  | M5 |
+| `scratchpad_list` | scratchpad |  | M5 |
+| `scratchpad_update` | scratchpad |  | M5 |
+| `search` | search |  | M5 |
+| `search_conversation_history` | cli.history |  | M6 |
+| `search_output` | cli.process |  | M3 |
+| `secret_list` | secrets |  | M7 |
+| `secret_request` | secrets |  | M7 |
+| `secret_run` | secrets |  | M7 |
+| `secret_write` | secrets |  | M7 |
+| `send_input` | cli.process |  | M3 |
+| `send_message` | cli.coordination |  | M3 |
+| `session_context` | session |  | M3 |
+| `session_rename` | session |  | M5 |
+| `spawn_agent` | cli.process |  | M4 |
+| `spawn_process` | cli.process |  | M3 |
+| `status_label_create` | session |  | M5 |
+| `status_label_list` | session |  | M5 |
+| `status_set` | session |  | M5 |
+| `stay_quiet` | cli.coordination | yes | M7 |
+| `stop_process` | cli.process |  | M3 |
+| `store_decision` | decision |  | M5 |
+| `template_get` | cli.ui | yes | M5 |
+| `template_list` | cli.ui | yes | M5 |
+| `template_publish` | cli.ui | yes | M5 |
+| `timer_cancel` | cli.timer |  | M3 |
+| `timer_fire_when_idle_all` | cli.timer |  | M3 |
+| `timer_fire_when_idle_any` | cli.timer |  | M3 |
+| `timer_fire_when_reported_all` | cli.timer |  | M3 |
+| `timer_fire_when_reported_any` | cli.timer |  | M3 |
+| `timer_list` | cli.timer |  | M3 |
+| `timer_pause` | cli.timer |  | M3 |
+| `timer_resume` | cli.timer |  | M3 |
+| `timer_set` | cli.timer |  | M3 |
+| `todo_assign` | todo |  | M5 |
+| `todo_create` | todo |  | M5 |
+| `todo_delete` | todo |  | M5 |
+| `todo_dependency_add` | todo |  | M5 |
+| `todo_dependency_remove` | todo |  | M5 |
+| `todo_get` | todo |  | M5 |
+| `todo_lease_acquire` | todo |  | M5 |
+| `todo_lease_release` | todo |  | M5 |
+| `todo_lease_renew` | todo |  | M5 |
+| `todo_list` | todo |  | M5 |
+| `todo_unassign` | todo |  | M5 |
+| `todo_update` | todo |  | M5 |
+| `usage_summary` | usage | yes | M7 |
+| `wait_for_pattern` | cli.process |  | M3 |
+| `whoami` | cli.meta |  | M3 |
+| `worktree_abandon` | worktree |  | M3 |
+| `worktree_attach` | worktree |  | M3 |
+| `worktree_create` | worktree |  | M3 |
+| `worktree_detach` | worktree |  | M3 |
+| `worktree_link` | worktree |  | M3 |
+| `worktree_list` | worktree |  | M3 |
+
+Per milestone: M3 36, M4 10, M5 40, M6 3, M7 28.
+
+## Browser tools
+
+Every tool in `BROWSER_TOOLS` (B) and `INTEGRATED_CONTROL_TOOLS` (C) in `app/Http/BrowserTools.ts`, 185 in all,
+with the milestone whose typed client API replaces it. C tools are control-gated in one place (PLAN
+"What the redesign changes", Write control).
+
+| Tool | Set | Agent-facing | Milestone |
+|---|---|---|---|
+| `agent_snooze` | B |  | M5 |
+| `agent_snooze_reminder_dismiss` | B |  | M5 |
+| `agent_unsnooze` | B |  | M5 |
+| `auto_summary_control` | B |  | M7 |
+| `bot_discord_status` | B |  | M7 |
+| `bot_discord_token_set` | B |  | M7 |
+| `bot_restart` | C |  | M7 |
+| `bot_set_focus_mode` | B |  | M7 |
+| `bot_start` | B |  | M7 |
+| `bot_state` | B |  | M7 |
+| `bot_voice_start` | B |  | M7 |
+| `bot_voice_stop` | B |  | M7 |
+| `browser_frame` | B |  | M7 |
+| `browser_help_decline` | C |  | M7 |
+| `browser_help_done` | C |  | M7 |
+| `browser_input` | C |  | M7 |
+| `browser_navigate` | C |  | M7 |
+| `browser_select_tab` | C |  | M7 |
+| `browser_state` | B |  | M7 |
+| `close_process` | B | yes | M3 |
+| `close_request_answer` | B |  | M4 |
+| `diff_current` | B | yes | M3 |
+| `diff_file` | B | yes | M3 |
+| `figure_get` | B |  | M5 |
+| `figure_template_page` | B |  | M5 |
+| `fs_directories` | B |  | M1 |
+| `harness_discover` | B |  | M4 |
+| `harness_launch` | B |  | M4 |
+| `harness_list` | B | yes | M4 |
+| `harness_models` | B | yes | M4 |
+| `harness_models_refresh` | B |  | M4 |
+| `harness_presets` | B | yes | M4 |
+| `history_delete` | B |  | M6 |
+| `history_families` | B |  | M6 |
+| `history_get` | B | yes | M6 |
+| `history_import` | B |  | M6 |
+| `history_import_status` | B |  | M6 |
+| `history_list` | B | yes | M6 |
+| `history_reset_imports` | B |  | M6 |
+| `history_resume` | B |  | M6 |
+| `history_search` | B |  | M6 |
+| `hosts_code_cancel` | B |  | M7 |
+| `hosts_code_create` | B |  | M7 |
+| `hosts_get` | B |  | M7 |
+| `hosts_link` | B |  | M7 |
+| `hosts_pair` | B |  | M7 |
+| `hosts_projects` | B |  | M7 |
+| `hosts_rename` | B |  | M7 |
+| `hosts_show_agents` | B |  | M7 |
+| `hosts_unlink` | B |  | M7 |
+| `hosts_unpair` | B |  | M7 |
+| `integrated_command` | B+C |  | M4 |
+| `integrated_configure` | B+C |  | M4 |
+| `integrated_controls` | B |  | M4 |
+| `integrated_delivery` | B |  | M4 |
+| `integrated_files_search` | B |  | M4 |
+| `integrated_form_reply` | B+C |  | M4 |
+| `integrated_get` | B |  | M4 |
+| `integrated_goal` | B+C |  | M4 |
+| `integrated_history` | B |  | M4 |
+| `integrated_image` | B |  | M4 |
+| `integrated_interrupt` | B+C |  | M4 |
+| `integrated_new` | B+C |  | M4 |
+| `integrated_permission_reply` | B+C |  | M4 |
+| `integrated_question_reply` | B+C |  | M4 |
+| `integrated_queue_update` | B+C |  | M4 |
+| `integrated_restart` | C |  | M4 |
+| `integrated_send` | B+C |  | M4 |
+| `integrated_task_output` | B |  | M4 |
+| `integrated_task_stop` | B+C |  | M4 |
+| `list_decisions` | B | yes | M5 |
+| `mcp_callback_paste` | B |  | M7 |
+| `mcp_servers_delete` | B |  | M7 |
+| `mcp_servers_import` | B |  | M7 |
+| `mcp_servers_list` | B |  | M7 |
+| `mcp_servers_save` | B |  | M7 |
+| `mcp_servers_signin_cancel` | B |  | M7 |
+| `mcp_servers_signin_complete` | B |  | M7 |
+| `mcp_servers_signin_start` | B |  | M7 |
+| `mcp_servers_signout` | B |  | M7 |
+| `mcp_servers_test` | B |  | M7 |
+| `mcp_tool_permissions_list` | B |  | M3 |
+| `mcp_tool_permissions_set` | B |  | M3 |
+| `media_get` | B |  | M6 |
+| `media_list` | B |  | M6 |
+| `notifications_test` | B |  | M5 |
+| `onboarding_status` | B |  | M5 |
+| `onboarding_update` | B |  | M5 |
+| `opencode_service_restart` | B |  | M4 |
+| `process_create` | B |  | M2 |
+| `process_restart` | B |  | M2 |
+| `process_status_set` | B |  | M5 |
+| `project_create` | B |  | M1 |
+| `project_get` | B |  | M1 |
+| `project_list` | B |  | M1 |
+| `project_logo_candidates` | B |  | M1 |
+| `project_remove` | B |  | M1 |
+| `project_rename` | B |  | M1 |
+| `project_set_logo` | B |  | M1 |
+| `project_snooze` | B |  | M5 |
+| `project_wake` | B |  | M5 |
+| `reference_attach` | B | yes | M5 |
+| `reference_detach` | B | yes | M5 |
+| `reference_list` | B | yes | M5 |
+| `reference_update` | B | yes | M5 |
+| `rename_process` | B | yes | M3 |
+| `routine_create` | B | yes | M7 |
+| `routine_delete` | B | yes | M7 |
+| `routine_get` | B | yes | M7 |
+| `routine_list` | B | yes | M7 |
+| `routine_log` | B | yes | M7 |
+| `routine_run` | B | yes | M7 |
+| `routine_run_now` | B | yes | M7 |
+| `routine_runs` | B | yes | M7 |
+| `routine_update` | B | yes | M7 |
+| `scratchpad_append` | B | yes | M5 |
+| `scratchpad_attach` | B | yes | M5 |
+| `scratchpad_create` | B | yes | M5 |
+| `scratchpad_delete` | B | yes | M5 |
+| `scratchpad_detach` | B | yes | M5 |
+| `scratchpad_get` | B | yes | M5 |
+| `scratchpad_list` | B | yes | M5 |
+| `scratchpad_update` | B | yes | M5 |
+| `search` | B | yes | M5 |
+| `secret_remove` | C |  | M7 |
+| `secret_save` | C |  | M7 |
+| `secret_session_list` | B |  | M7 |
+| `session_context` | B | yes | M3 |
+| `settings_bots_get` | B |  | M7 |
+| `settings_bots_update` | B |  | M7 |
+| `settings_figure_templates` | B |  | M5 |
+| `settings_figures_get` | B |  | M5 |
+| `settings_figures_update` | B |  | M5 |
+| `settings_harness_presets_get` | B |  | M4 |
+| `settings_harness_presets_update` | B |  | M4 |
+| `settings_idle_compaction_get` | B |  | M4 |
+| `settings_idle_compaction_update` | B |  | M4 |
+| `settings_notifications_get` | B |  | M5 |
+| `settings_notifications_update` | B |  | M5 |
+| `settings_semantic_search_cancel_install` | B |  | M6 |
+| `settings_semantic_search_get` | B |  | M6 |
+| `settings_semantic_search_install` | B |  | M6 |
+| `settings_semantic_search_rebuild` | B |  | M6 |
+| `settings_semantic_search_remove` | B |  | M6 |
+| `settings_semantic_search_update` | B |  | M6 |
+| `settings_status_label_delete` | B |  | M5 |
+| `settings_status_label_save` | B |  | M5 |
+| `settings_status_labels_get` | B |  | M5 |
+| `settings_summaries_get` | B |  | M7 |
+| `settings_summaries_test` | B |  | M7 |
+| `settings_summaries_update` | B |  | M7 |
+| `settings_tab_layout_get` | B |  | M5 |
+| `settings_tab_layout_save` | B |  | M5 |
+| `settings_telemetry_get` | B |  | M7 |
+| `settings_telemetry_update` | B |  | M7 |
+| `settings_updates_apply` | B |  | M7 |
+| `settings_updates_check` | B |  | M7 |
+| `settings_updates_get` | B |  | M7 |
+| `settings_updates_update` | B |  | M7 |
+| `settings_usage_plans_get` | B |  | M7 |
+| `settings_usage_plans_update` | B |  | M7 |
+| `stop_process` | B | yes | M3 |
+| `store_decision` | B | yes | M5 |
+| `telemetry_feedback` | B |  | M7 |
+| `telemetry_record` | B |  | M7 |
+| `todo_assign` | B | yes | M5 |
+| `todo_create` | B | yes | M5 |
+| `todo_delete` | B | yes | M5 |
+| `todo_dependency_add` | B | yes | M5 |
+| `todo_dependency_remove` | B | yes | M5 |
+| `todo_get` | B | yes | M5 |
+| `todo_lease_acquire` | B | yes | M5 |
+| `todo_lease_release` | B | yes | M5 |
+| `todo_lease_renew` | B | yes | M5 |
+| `todo_lease_revoke` | B |  | M5 |
+| `todo_list` | B | yes | M5 |
+| `todo_unassign` | B | yes | M5 |
+| `todo_update` | B | yes | M5 |
+| `usage_summary` | B | yes | M7 |
+| `worktree_abandon` | B | yes | M3 |
+| `worktree_attach` | B | yes | M3 |
+| `worktree_create` | B | yes | M3 |
+| `worktree_detach` | B | yes | M3 |
+| `worktree_link` | B | yes | M3 |
+| `worktree_list` | B | yes | M3 |
+
+Per milestone: M1 8, M2 2, M3 14, M4 31, M5 49, M6 17, M7 64.
+
+## Hidden tools outside the browser sets
+
+Internal tools called by Patterm itself (IPC, the desktop window, routines and wiring), not by
+agents or the browser. They become internal calls or client API in the same milestone.
+
+| Tool | Namespace | Milestone |
+|---|---|---|
+| `harness_preset_create` | harness | M4 |
+| `harness_preset_delete` | harness | M4 |
+| `harness_preset_update` | harness | M4 |
+| `history_configure` | history | M6 |
+| `history_sources` | history | M6 |
+| `integrated_restart_all` | integrated | M4 |
+| `process_update` | process | M2 |
+| `terminal_process_input` | terminal.process | M2 |
+| `terminal_process_output` | terminal.process | M2 |
+| `terminal_process_scroll` | terminal.process | M2 |
+| `terminal_process_search` | terminal.process | M2 |
+| `terminal_process_select` | terminal.process | M2 |
+| `terminal_process_selection_text` | terminal.process | M2 |
+| `terminal_process_spawn` | terminal.process | M2 |

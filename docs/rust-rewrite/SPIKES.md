@@ -1,7 +1,8 @@
 # M0 spike results
 
-Each spike's full write-up is `spikes/<dir>/FINDINGS.md`. Plan changes are
-folded into `PLAN.md` once every spike has reported.
+Each spike's full write-up is `spikes/<dir>/FINDINGS.md`. **Folded:** every
+spike's recommended plan changes are in `PLAN.md` (3 Dec 2026), except those
+that conflict with a decision Harry took (M0.8's plain Axum and rusqlite).
 
 | Spike | Verdict | Summary |
 |---|---|---|
