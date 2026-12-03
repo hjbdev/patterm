@@ -616,8 +616,10 @@ impl Import<'_> {
             )));
         }
         let documents: i64 = sqlx::query_scalar(
-            "select (select count(*) from conversations) + (select count(*) from conversation_messages)",
+            "select (select count(*) from conversations where link_reason is not ?1) + (select count(*) from conversation_messages m
+              join conversations c on c.id = m.conversation_id where c.link_reason is not ?1)",
         )
+        .bind(crate::link::OPENCODE_BACKING_REASON)
         .fetch_one(&mut *self.target)
         .await?;
         let indexed: i64 =

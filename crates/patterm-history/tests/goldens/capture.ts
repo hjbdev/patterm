@@ -359,7 +359,8 @@ async function main(): Promise<void> {
   for (const { conversation, messages } of dataset()) {
     insertConversation(db, conversation);
     insertMessages(db, conversation.id, messages);
-    search.indexConversation(conversation.id);
+    // The importer indexes nothing of an OpenCode backing transcript.
+    if (conversation.link_reason !== 'opencode backing transcript') search.indexConversation(conversation.id);
   }
   db.connection.exec(`update conversations set session_title = 'Rust rewrite planning' where id = 'c05'`);
   db.connection.exec(`update conversations set session_title = '' where id = 'c23'`);

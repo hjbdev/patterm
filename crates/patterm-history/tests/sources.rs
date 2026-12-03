@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use patterm_history::{
-    ArchiveQuery, FamiliesQuery, History, ImportInputs, ImportRequest, LinkContext, MediaQuery,
-    Options, ParentLink, ProseQuery, ResumedConversation, SessionTitle, Source,
+    ArchiveQuery, ArtifactSearch, FamiliesQuery, History, ImportInputs, ImportRequest, LinkContext,
+    MediaQuery, MessageSearch, Options, ParentLink, ProseQuery, ResumedConversation, SessionTitle,
+    Source,
 };
 use serde_json::{Map, Value, json};
 use sqlx::{Column, Row, TypeInfo, ValueRef};
@@ -156,6 +157,10 @@ fn normalize(value: &Value, labels: &HashMap<String, String>, root: &str) -> Val
                                     fingerprint.remove("physicalDigest");
                                 }
                                 normalize(&parsed, labels, root)
+                            }
+                            // bm25 sums in a different order in each SQLite.
+                            _ if key == "score" => {
+                                json!(format!("{:.9e}", value.as_f64().unwrap_or_default()))
                             }
                             _ => normalize(value, labels, root),
                         };
@@ -412,10 +417,20 @@ async fn imports_and_reads_like_typescript() {
         "media": media,
         "mediaSession": reader.media(&MediaQuery { project_id: "proj-app".into(), session_id: Some("sess-resumed".into()), kind: Some("pasted".into()), ..MediaQuery::default() }, &session("11111111-1111-4111-8111-111111111111")).await.unwrap(),
         "mediaData": media_data,
+        "searchArtifacts": reader.search_artifacts(&ArtifactSearch { query: "Summarise the open pull requests".into(), project_id: Some("proj-app".into()), kinds: None, limit: 20 }).await.unwrap(),
+        "searchMessages": reader.search_messages(&MessageSearch { query: "Summarise the open pull requests".into(), project_id: "proj-app".into(), provider: None, limit: 20 }).await.unwrap(),
     });
     for (name, want) in golden["reads"].as_object().unwrap() {
-        let want = normalize(want, &theirs, captured);
-        let got = normalize(&reads[name], &mine, &ours);
+        let mut want = normalize(want, &theirs, captured);
+        let mut got = normalize(&reads[name], &mine, &ours);
+        // Both sides sort these by random IDs.
+        if name == "conversationsByIds" {
+            for list in [&mut want, &mut got] {
+                list.as_array_mut()
+                    .unwrap()
+                    .sort_by_key(|row| row["id"].to_string());
+            }
+        }
         if want != got {
             failures.push(format!("read {name}: {}", difference(&want, &got, "")));
         }

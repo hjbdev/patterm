@@ -148,20 +148,22 @@ create index idx_conversation_messages_created on conversation_messages(provider
 create index idx_conversation_messages_tool on conversation_messages(tool_name);
 
 -- What the keyword index holds for each header and message. Titles prefer
--- the session's title; message bodies include raw tool output.
+-- the session's title; message bodies include raw tool output. OpenCode
+-- backing transcripts, kept only for their usage, are left out.
 create view history_search_documents (rowid, kind, owner_id, conversation_id, project_id, title, body) as
 select c.doc_id, 'conversation', c.id, c.id, c.project_id,
   coalesce(nullif(concat_ws(char(10), nullif(c.session_title, ''), nullif(c.title, '')), ''), c.provider || ' conversation'),
   concat_ws(char(10), nullif(c.provider, ''), nullif(c.provider_conversation_id, ''), nullif(c.cwd, ''),
     nullif(c.provider_version, ''), nullif(c.status, ''), nullif(c.link_reason, ''), nullif(c.search_metadata, ''))
-from conversations c
+from conversations c where c.link_reason is not 'opencode backing transcript'
 union all
 select m.doc_id, 'conversation_message', m.id, m.conversation_id, c.project_id,
   c.provider || ' ' || m.role || coalesce(': ' || nullif(coalesce(c.session_title, c.title), ''), ''),
   concat_ws(char(10), nullif(m.role, ''), nullif(m.kind, ''), nullif(history_text(m.text, m.dict_id), ''),
     nullif(m.tool_name, ''), nullif(m.tool_status, ''), nullif(history_text(m.tool_input_summary, m.dict_id), ''),
     nullif(history_text(m.tool_output_summary, m.dict_id), ''))
-from conversation_messages m join conversations c on c.id = m.conversation_id;
+from conversation_messages m join conversations c on c.id = m.conversation_id
+where c.link_reason is not 'opencode backing transcript';
 
 -- The index keeps no copy of the text: snippets and integrity checks read
 -- the view. Only the writer changes it, in the same transaction as the rows.

@@ -10,6 +10,7 @@ use serde_json::Value;
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 
 use crate::codec::{Dictionaries, Encoder, RAW_BELOW, Stored, train};
+use crate::link::OPENCODE_BACKING_REASON;
 use crate::{HEADER_DOCS, Result};
 
 /// Messages per transaction when appending, as the TypeScript importer did.
@@ -122,6 +123,24 @@ impl Documents<'_> {
     }
 }
 
+/// A stored conversation's header document, and whether its message
+/// documents change with the new row: they carry its title, and a backing
+/// transcript has none (see `history_search_documents`).
+async fn existing(
+    tx: &mut SqliteConnection,
+    conversation: &NewConversation,
+) -> Result<Option<(i64, bool)>> {
+    Ok(sqlx::query_as(
+        "select doc_id, title is not ?2 or (link_reason is ?3) <> (?4 is ?3) from conversations where id = ?1",
+    )
+    .bind(&conversation.id)
+    .bind(&conversation.title)
+    .bind(OPENCODE_BACKING_REASON)
+    .bind(&conversation.link_reason)
+    .fetch_optional(tx)
+    .await?)
+}
+
 /// Owns every write to `history.db`, through a pool of one connection.
 pub struct Writer {
     pub(crate) pool: SqlitePool,
@@ -154,18 +173,11 @@ impl Writer {
     /// provider identity, creation time and session title stay as they were.
     pub async fn upsert_conversation(&self, conversation: &NewConversation) -> Result<()> {
         let mut tx = self.begin().await?;
-        let existing: Option<(i64, Option<String>)> =
-            sqlx::query_as("select doc_id, title from conversations where id = ?")
-                .bind(&conversation.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        // Message titles include the conversation's title.
-        let retitled = existing
-            .as_ref()
-            .is_some_and(|(_, title)| *title != conversation.title);
+        let existing = existing(&mut tx, conversation).await?;
+        let redo_messages = existing.is_some_and(|(_, redo)| redo);
         if let Some((doc, _)) = existing {
             Documents::One(doc).unindex(&mut tx).await?;
-            if retitled {
+            if redo_messages {
                 Documents::Messages(&conversation.id)
                     .unindex(&mut tx)
                     .await?;
@@ -173,7 +185,7 @@ impl Writer {
         }
         let doc = write_conversation(&mut tx, conversation).await?;
         Documents::One(doc).index(&mut tx).await?;
-        if retitled {
+        if redo_messages {
             Documents::Messages(&conversation.id).index(&mut tx).await?;
         }
         tx.commit().await?;
@@ -269,15 +281,8 @@ impl Writer {
     ) -> Result<()> {
         let id = conversation.id.as_str();
         let mut tx = self.begin().await?;
-        let existing: Option<(i64, Option<String>)> =
-            sqlx::query_as("select doc_id, title from conversations where id = ?")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        // Message documents carry their conversation's title.
-        let retitled = existing
-            .as_ref()
-            .is_some_and(|(_, title)| *title != conversation.title);
+        let existing = existing(&mut tx, conversation).await?;
+        let redo_messages = existing.is_some_and(|(_, redo)| redo);
         if let Some((doc, _)) = existing {
             Documents::One(doc).unindex(&mut tx).await?;
         }
@@ -293,7 +298,7 @@ impl Writer {
                 rows
             }
             MessageWrite::Append(rows) => {
-                if retitled {
+                if redo_messages {
                     Documents::Messages(id).unindex(&mut tx).await?;
                 }
                 rows
@@ -308,7 +313,7 @@ impl Writer {
         Documents::One(doc).index(&mut tx).await?;
         match (messages, docs.first(), docs.last()) {
             (MessageWrite::Replace(_), ..) => Documents::Messages(id).index(&mut tx).await?,
-            (MessageWrite::Append(_), ..) if retitled => {
+            (MessageWrite::Append(_), ..) if redo_messages => {
                 Documents::Messages(id).index(&mut tx).await?
             }
             (MessageWrite::Append(_), Some(first), Some(last)) => {

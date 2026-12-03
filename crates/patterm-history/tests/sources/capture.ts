@@ -275,7 +275,8 @@ async function main(): Promise<void> {
 
   const history = new HistoryDatabaseService(appData);
   history.initialize();
-  const imports = new AgentHistoryImportService(history, discovery, null, new HistorySearchIndexService(history), app);
+  const search = new HistorySearchIndexService(history);
+  const imports = new AgentHistoryImportService(history, discovery, null, search, app);
   const parseFile = async (input: { candidate: { provider: keyof typeof roots }; filePath: string; options?: Parameters<typeof discovery.adapters[number]['parseFile']>[1] }) => {
     const adapter = discovery.adapter(input.candidate.provider);
     return adapter.parseFileStream?.(input.filePath, input.options) ?? adapter.parseFile(input.filePath, input.options);
@@ -287,7 +288,9 @@ async function main(): Promise<void> {
     runs.push({ request, result, progressSteps: progress.length, tables: dump(history.connection) });
   };
   await run({ trigger: 'manual' });
+  // As the worker's sync_titles job: sync, then reindex stale titles.
   const retitled = new ConversationTitleSync(history, app).sync();
+  for (const id of search.staleTitles()) await search.indexConversationAsync(id);
   await run({ trigger: 'startup' });
   const grown = path.join(roots.claude, '-work-app', `${CLAUDE_MAIN}.jsonl`);
   const line = `${JSON.stringify({ sessionId: CLAUDE_MAIN, cwd: '/work/app', type: 'user', uuid: 'u10', parentUuid: 'a3', timestamp: at(11), message: { role: 'user', content: 'Thanks, ship it' } })}\n`;
@@ -316,7 +319,10 @@ async function main(): Promise<void> {
     importStatus: read.importStatus(20, []),
     media: mediaList,
     mediaSession: media.list({ project_id: 'proj-app', session_id: 'sess-resumed', kind: 'pasted' }, { provider: 'claude', resumeId: CLAUDE_MAIN }),
-    mediaData: mediaList.items.map((item) => media.read({ project_id: 'proj-app', sha256: item.sha256 }))
+    mediaData: mediaList.items.map((item) => media.read({ project_id: 'proj-app', sha256: item.sha256 })),
+    // An OpenCode backing transcript is kept out of search.
+    searchArtifacts: read.searchArtifacts({ query: 'Summarise the open pull requests', project_id: 'proj-app', limit: 20 }),
+    searchMessages: read.search({ query: 'Summarise the open pull requests', project_id: 'proj-app', limit: 20 })
   };
 
   const output = { root, mtime: MTIME_S, secret: SECRET, sources, link, titles, retitled: retitled.length, grow: { file: grown, line, mtime: MTIME_S + 60 }, parentLinks, parsed, runs, reads };
