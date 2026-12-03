@@ -26,6 +26,10 @@ actions?: Array<Command>,
  */
 inline?: boolean,
 /**
+ * Project pages, such as `worktrees`, where the row is suggested.
+ */
+pages?: Array<string>,
+/**
  * Run by the client without a round trip.
  */
 result?: CommandResult, };

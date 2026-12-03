@@ -94,6 +94,10 @@ pub struct Command {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub inline: bool,
+    /// Project pages, such as `worktrees`, where the row is suggested.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub pages: Vec<String>,
     /// Run by the client without a round trip.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

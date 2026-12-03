@@ -7,6 +7,7 @@ pub mod config;
 pub mod database;
 pub mod directories;
 pub mod events;
+pub mod git;
 pub mod hosts;
 pub mod http;
 pub mod lifecycle;
@@ -24,6 +25,7 @@ pub mod terminals;
 pub mod time;
 pub mod timeline;
 pub mod workbench;
+pub mod worktrees;
 
 use laravel::Application;
 use laravel::config::Env;

@@ -17,5 +17,6 @@ pub mod settings;
 pub mod socket;
 pub mod terminals;
 pub mod workbench;
+pub mod worktrees;
 
 pub use bounded::Bounded;

@@ -21,9 +21,13 @@ export type CreateProcess = { project_id: string, parent_process_id?: string, na
  */
 command?: string,
 /**
- * Defaults to the project's directory.
+ * Defaults to the worktree's directory, else the project's.
  */
-cwd?: string, auto_restart?: boolean, };
+cwd?: string,
+/**
+ * One of the project's worktrees, to start in.
+ */
+worktree_id?: string, auto_restart?: boolean, };
 
 export type CreatedProcess = { process_id: string, pty_process_id: string, };
 
@@ -35,7 +39,11 @@ command: string, cwd: string | null, argv: Array<string>, status: ProcessStatus,
 /**
  * The terminal to subscribe to while it runs.
  */
-ptyProcessId: string | null, autoRestart: boolean, exitedAt: string | null, exitCode: number | null, };
+ptyProcessId: string | null,
+/**
+ * The worktree it started in, while the project keeps it.
+ */
+worktreeId: string | null, autoRestart: boolean, exitedAt: string | null, exitCode: number | null, };
 
 export type ProcessKind = "command" | "agent";
 

@@ -62,6 +62,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 import type { ProjectWorkbench } from '../types';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { pickServerDirectory } from '../lib/directoryPicker';
+import { processesApi, worktreesApi } from '../api/client';
 import EmptyState from './EmptyState.vue';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -100,11 +101,21 @@ async function browse(): Promise<void> {
 
 async function submit(): Promise<void> {
   await run(async () => {
-    await window.patterm.call(`worktree_${formMode.value}`, {
-      project_id: props.project.project.id,
-      ...(formMode.value === 'create' ? { name: name.value.trim() } : {}),
-      ...(path.value.trim() ? { worktree_path: path.value.trim() } : {})
-    });
+    const projectId = props.project.project.id;
+    const worktreePath = path.value.trim();
+    // A paired host's worktrees go through that host's tools until pairing
+    // moves to the typed API.
+    if (remoteHost.value) {
+      await window.patterm.call(`worktree_${formMode.value}`, {
+        project_id: projectId,
+        ...(formMode.value === 'create' ? { name: name.value.trim() } : {}),
+        ...(worktreePath ? { worktree_path: worktreePath } : {})
+      });
+    } else if (formMode.value === 'create') {
+      await worktreesApi.create(projectId, { name: name.value.trim(), ...(worktreePath ? { worktree_path: worktreePath } : {}) });
+    } else {
+      await worktreesApi.link(projectId, { worktree_path: worktreePath });
+    }
     await refresh();
     formOpen.value = false;
   });
@@ -112,7 +123,10 @@ async function submit(): Promise<void> {
 
 async function openShell(worktreeId: string): Promise<void> {
   await run(async () => {
-    const result = await window.patterm.call('process_create', { project_id: props.project.project.id, worktree_id: worktreeId }) as { pty_process_id?: string };
+    const input = { project_id: props.project.project.id, worktree_id: worktreeId };
+    const result = remoteHost.value
+      ? await window.patterm.call('process_create', input) as { pty_process_id?: string }
+      : await processesApi.create(input);
     await refresh();
     if (result.pty_process_id) emit('selectTerminal', result.pty_process_id);
   });
@@ -120,7 +134,8 @@ async function openShell(worktreeId: string): Promise<void> {
 
 async function unlink(worktreeId: string): Promise<void> {
   await run(async () => {
-    await window.patterm.call('worktree_abandon', { worktree_id: worktreeId });
+    if (remoteHost.value) await window.patterm.call('worktree_abandon', { worktree_id: worktreeId });
+    else await worktreesApi.abandon(worktreeId);
     await refresh();
   });
 }

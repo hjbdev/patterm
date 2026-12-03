@@ -8,6 +8,7 @@ use ts_rs::TS;
 use crate::processes::Process;
 use crate::projects::Project;
 use crate::settings::SidebarState;
+use crate::worktrees::Worktree;
 
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -22,8 +23,8 @@ pub struct WorkbenchSnapshot {
     pub terminal_available: bool,
 }
 
-/// A project and what clients show inside it. `projectSessions` (M4),
-/// `worktrees` and `timers` (M3) stay empty until their milestones.
+/// A project and what clients show inside it. `projectSessions` (M4) and
+/// `timers` (M3) stay empty until their services land.
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "workbench.ts")]
@@ -33,8 +34,7 @@ pub struct ProjectWorkbench {
     pub project_sessions: Vec<Value>,
     /// Shells and commands running, or ended within the last day.
     pub processes: Vec<Process>,
-    #[ts(type = "unknown[]")]
-    pub worktrees: Vec<Value>,
+    pub worktrees: Vec<Worktree>,
     #[ts(type = "unknown[]")]
     pub timers: Vec<Value>,
 }

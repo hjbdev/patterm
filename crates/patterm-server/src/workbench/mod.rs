@@ -4,7 +4,7 @@
 
 mod patch;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use laravel::container::Inject;
@@ -17,6 +17,7 @@ use patterm_protocol::workbench::{
     ProjectWorkbench, WorkbenchPatch, WorkbenchProject, WorkbenchRead, WorkbenchRecord,
     WorkbenchRecordQuery, WorkbenchSince, WorkbenchSnapshot,
 };
+use patterm_protocol::worktrees::Worktree;
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
@@ -180,16 +181,23 @@ impl Workbench {
     async fn build(&self) -> laravel::Result<WorkbenchSnapshot> {
         let since = crate::time::iso(Timestamp::now().saturating_sub(HISTORY_WINDOW)?);
         let revisions = projects::context_revisions().await?;
+        let mut worktrees = HashMap::<String, Vec<Worktree>>::new();
+        for row in crate::worktrees::list_all().await? {
+            worktrees
+                .entry(row.project_id.clone())
+                .or_default()
+                .push(row.into());
+        }
         let mut workbench = Vec::new();
         for project in projects::list().await? {
             workbench.push(ProjectWorkbench {
+                worktrees: worktrees.remove(&project.id).unwrap_or_default(),
                 processes: processes::for_workbench(&project.id, &since).await?,
                 project: WorkbenchProject {
                     context_revision: revisions.get(&project.id).copied().unwrap_or_default(),
                     project,
                 },
                 project_sessions: Vec::new(),
-                worktrees: Vec::new(),
                 timers: Vec::new(),
             });
         }

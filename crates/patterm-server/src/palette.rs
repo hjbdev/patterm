@@ -9,6 +9,7 @@ use patterm_protocol::palette::{
 use patterm_protocol::processes::{CreateProcess, Process, ProcessStatus};
 use patterm_protocol::projects::NewProject;
 use patterm_protocol::workbench::{ProjectWorkbench, WorkbenchSnapshot};
+use patterm_protocol::worktrees::{CreateWorktree, LinkWorktree};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
 
@@ -19,7 +20,7 @@ use crate::socket::Sockets;
 use crate::terminals::Terminals;
 use crate::timeline::Actor;
 use crate::workbench::Workbench;
-use crate::{processes, quit};
+use crate::{processes, quit, worktrees};
 
 pub async fn list(workbench: &Workbench, context: &CommandContext) -> laravel::Result<CommandList> {
     let snapshot = workbench.current().await?;
@@ -39,8 +40,9 @@ pub async fn list(workbench: &Workbench, context: &CommandContext) -> laravel::R
     for project in projects {
         commands.extend(process_rows(project, active, current));
     }
-    if active.is_some() {
-        commands.extend(create_commands());
+    if let Some(project) = active {
+        commands.extend(create_commands(&project.project.project.name));
+        commands.extend(worktree_rows(project));
     }
     commands.push(Command {
         hint: Some("Register a local project directory".to_owned()),
@@ -140,6 +142,9 @@ pub async fn run(
     if let Some(rest) = id.strip_prefix("process:") {
         return run_process_command(terminals, rest, &request.input, confirmed).await;
     }
+    if let Some(result) = run_worktree_command(terminals, &request).await? {
+        return Ok(result);
+    }
     let spawn = match id {
         "spawn:terminal" => Some(CreateProcess::default()),
         "spawn:process" => {
@@ -178,6 +183,92 @@ pub async fn run(
         });
     }
     Err(refused(&format!("unknown command {id}")))
+}
+
+/// `worktree:create`, `worktree:link`, `worktree:shell:<id>` and
+/// `worktree:abandon:<id>`; `None` for any other command.
+async fn run_worktree_command(
+    terminals: &Terminals,
+    request: &RunCommand,
+) -> laravel::Result<Option<CommandResult>> {
+    let id = request.id.as_str();
+    if !id.starts_with("worktree:") {
+        return Ok(None);
+    }
+    if let Some(worktree_id) = id.strip_prefix("worktree:abandon:") {
+        worktrees::abandon(worktree_id, &Actor::user()).await?;
+        return Ok(Some(CommandResult {
+            refresh: true,
+            ..CommandResult::default()
+        }));
+    }
+    let project_id = request
+        .context
+        .active_project_id
+        .clone()
+        .ok_or_else(|| refused("No active project"))?;
+    let input = &request.input;
+    let value = |key| text(input, key).or_else(|| text(input, "value"));
+    let opened = |terminal_process_id: Option<String>| CommandResult {
+        navigate: Some(Navigate {
+            project_id: project_id.clone(),
+            tab: terminal_process_id
+                .is_none()
+                .then(|| "worktrees".to_owned()),
+            terminal_process_id,
+            ..Navigate::default()
+        }),
+        refresh: true,
+        ..CommandResult::default()
+    };
+    match id {
+        "worktree:create" => {
+            let name = value("name").ok_or_else(|| refused("A worktree needs a name"))?;
+            worktrees::create(
+                &project_id,
+                CreateWorktree {
+                    name,
+                    repo_path: None,
+                    base_ref: None,
+                    branch: None,
+                    worktree_path: None,
+                },
+                &Actor::user(),
+            )
+            .await?;
+            Ok(Some(opened(None)))
+        }
+        "worktree:link" => {
+            let worktree_path =
+                value("worktree_path").ok_or_else(|| refused("Worktree path is required"))?;
+            worktrees::link(
+                &project_id,
+                LinkWorktree {
+                    worktree_path,
+                    repo_path: None,
+                    branch: None,
+                },
+                &Actor::user(),
+            )
+            .await?;
+            Ok(Some(opened(None)))
+        }
+        _ => {
+            let worktree_id = id
+                .strip_prefix("worktree:shell:")
+                .ok_or_else(|| refused(&format!("unknown command {id}")))?;
+            let created = processes::create(
+                terminals,
+                CreateProcess {
+                    project_id: project_id.clone(),
+                    worktree_id: Some(worktree_id.to_owned()),
+                    ..CreateProcess::default()
+                },
+            )
+            .await?;
+            Ok(Some(opened(Some(created.pty_process_id))))
+        }
+    }
 }
 
 async fn run_process_command(
@@ -378,7 +469,8 @@ fn process_rows(
         .collect()
 }
 
-fn create_commands() -> [Command; 2] {
+fn create_commands(project_name: &str) -> [Command; 4] {
+    let worktrees = || vec!["worktrees".to_owned()];
     [
         command(
             "spawn:terminal",
@@ -401,7 +493,90 @@ fn create_commands() -> [Command; 2] {
                 CommandKind::Backend,
             )
         },
+        Command {
+            hint: Some(project_name.to_owned()),
+            pages: worktrees(),
+            input: Some(CommandInput {
+                kind: "text".to_owned(),
+                title: "Create worktree".to_owned(),
+                placeholder: Some("Worktree name".to_owned()),
+                value: None,
+            }),
+            ..command(
+                "worktree:create",
+                "Create worktree",
+                CommandGroup::Create,
+                CommandKind::Backend,
+            )
+        },
+        Command {
+            hint: Some("Choose an existing worktree directory".to_owned()),
+            pages: worktrees(),
+            input: Some(CommandInput {
+                kind: "text".to_owned(),
+                title: "Link worktree".to_owned(),
+                placeholder: Some("/path/to/worktree".to_owned()),
+                value: None,
+            }),
+            ..command(
+                "worktree:link",
+                "Link worktree…",
+                CommandGroup::Create,
+                CommandKind::Backend,
+            )
+        },
     ]
+}
+
+/// A row per worktree of the open project: Enter opens a terminal in it.
+fn worktree_rows(project: &ProjectWorkbench) -> Vec<Command> {
+    let project_id = &project.project.project.id;
+    project
+        .worktrees
+        .iter()
+        .map(|worktree| {
+            let shell = format!("worktree:shell:{}", worktree.id);
+            let label = worktree
+                .branch
+                .clone()
+                .or_else(|| {
+                    worktree
+                        .worktree_path
+                        .rsplit('/')
+                        .find(|part| !part.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| worktree.id.clone());
+            Command {
+                hint: Some(worktree.worktree_path.clone()),
+                primary: Some("Open terminal".to_owned()),
+                pages: vec!["worktrees".to_owned()],
+                target: Some(CommandTarget {
+                    kind: "worktree".to_owned(),
+                    project_id: project_id.clone(),
+                    process_id: None,
+                }),
+                actions: vec![
+                    command(
+                        &shell,
+                        "Open terminal",
+                        CommandGroup::Worktree,
+                        CommandKind::Backend,
+                    ),
+                    Command {
+                        hint: Some("Keeps files and branch".to_owned()),
+                        ..command(
+                            &format!("worktree:abandon:{}", worktree.id),
+                            "Unlink worktree",
+                            CommandGroup::Worktree,
+                            CommandKind::Backend,
+                        )
+                    },
+                ],
+                ..command(&shell, &label, CommandGroup::Worktree, CommandKind::Backend)
+            }
+        })
+        .collect()
 }
 
 fn project_rows(snapshot: &WorkbenchSnapshot, active: Option<&ProjectWorkbench>) -> Vec<Command> {
@@ -537,6 +712,7 @@ fn command(id: &str, label: &str, group: CommandGroup, kind: CommandKind) -> Com
         primary: None,
         actions: Vec::new(),
         inline: false,
+        pages: Vec::new(),
         result: None,
     }
 }

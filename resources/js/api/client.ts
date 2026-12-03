@@ -7,6 +7,7 @@ import type { CommandContext, CommandList, CommandResult, RunCommand } from './g
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
 import type { AppearanceSettings, WorkspaceLayout } from './generated/settings';
+import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
 import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
 
 export class ApiRequestError extends Error {
@@ -79,6 +80,13 @@ export const processesApi = {
   restart: (processId: string) => apiRequest<CreatedProcess>('POST', `/api/processes/${id(processId)}/restart`, {}),
   stop: (processId: string) => apiRequest<StoppedProcess>('POST', `/api/processes/${id(processId)}/stop`, {}),
   close: (processId: string) => apiRequest<ClosedProcesses>('POST', `/api/processes/${id(processId)}/close`, {})
+};
+
+export const worktreesApi = {
+  list: (projectId: string) => apiRequest<WorktreeList>('GET', `/api/projects/${id(projectId)}/worktrees`),
+  create: (projectId: string, input: CreateWorktree) => apiRequest<CreatedWorktree>('POST', `/api/projects/${id(projectId)}/worktrees`, input),
+  link: (projectId: string, input: LinkWorktree) => apiRequest<CreatedWorktree>('POST', `/api/projects/${id(projectId)}/worktrees/link`, input),
+  abandon: (worktreeId: string) => apiRequest<AbandonedWorktree>('DELETE', `/api/worktrees/${id(worktreeId)}`)
 };
 
 export const workbenchApi = {

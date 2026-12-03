@@ -32,7 +32,7 @@ impl Actor {
 }
 
 impl ActorKind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Agent => "agent",

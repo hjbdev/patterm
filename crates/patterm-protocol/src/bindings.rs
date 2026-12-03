@@ -104,6 +104,12 @@ fn export_bindings() {
             workbench::Placed,
             workbench::WorkbenchRecordQuery,
             workbench::WorkbenchRecord,
+            worktrees::Worktree,
+            worktrees::CreateWorktree,
+            worktrees::LinkWorktree,
+            worktrees::CreatedWorktree,
+            worktrees::WorktreeList,
+            worktrees::AbandonedWorktree,
         ]
     );
 

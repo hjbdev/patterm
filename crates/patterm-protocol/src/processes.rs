@@ -57,6 +57,8 @@ pub struct Process {
     pub activity: Activity,
     /// The terminal to subscribe to while it runs.
     pub pty_process_id: Option<String>,
+    /// The worktree it started in, while the project keeps it.
+    pub worktree_id: Option<String>,
     pub auto_restart: bool,
     pub exited_at: Option<String>,
     #[ts(type = "number | null")]
@@ -78,10 +80,14 @@ pub struct CreateProcess {
     #[serde(default)]
     #[ts(optional)]
     pub command: Option<String>,
-    /// Defaults to the project's directory.
+    /// Defaults to the worktree's directory, else the project's.
     #[serde(default)]
     #[ts(optional)]
     pub cwd: Option<String>,
+    /// One of the project's worktrees, to start in.
+    #[serde(default)]
+    #[ts(optional)]
+    pub worktree_id: Option<String>,
     #[serde(default)]
     #[ts(optional)]
     pub auto_restart: Option<bool>,

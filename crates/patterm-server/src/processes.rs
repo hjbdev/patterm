@@ -49,6 +49,7 @@ struct Row {
     #[db(json)]
     argv: Vec<String>,
     pty_process_id: Option<String>,
+    worktree_id: Option<String>,
     auto_restart: bool,
     exited_at: Option<String>,
     exit_code: Option<i64>,
@@ -60,7 +61,7 @@ macro_rules! select_rows {
     ($rest:literal) => {
         concat!(
             "select id, project_id, parent_process_id, kind, name, status, activity, cwd, argv,
-               pty_process_id, auto_restart, exited_at, exit_code from processes ",
+               pty_process_id, worktree_id, auto_restart, exited_at, exit_code from processes ",
             $rest
         )
     };
@@ -79,6 +80,7 @@ impl Row {
             cwd: self.cwd,
             argv: self.argv,
             pty_process_id: self.pty_process_id,
+            worktree_id: self.worktree_id,
             auto_restart: self.auto_restart,
             exited_at: self.exited_at,
             exit_code: self.exit_code,
@@ -145,9 +147,23 @@ pub async fn create(
             |command| truncate(command, NAME_FROM_COMMAND),
         ),
     };
+    let worktree = match &input.worktree_id {
+        Some(worktree_id) => {
+            let worktree = crate::worktrees::find(worktree_id).await?;
+            if worktree.project_id != input.project_id {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("worktree {worktree_id} belongs to another project"),
+                ));
+            }
+            Some(worktree)
+        }
+        None => None,
+    };
     let cwd = input
         .cwd
         .filter(|cwd| !cwd.trim().is_empty())
+        .or_else(|| worktree.map(|worktree| worktree.worktree_path))
         .unwrap_or(project_path);
     let pty = spawn(terminals, &name, &argv, Some(&cwd)).await?;
     let now = now_iso();
@@ -156,8 +172,8 @@ pub async fn create(
             let id = next_id(tx).await?;
             tx.query(
                 "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, argv,
-                   pty_process_id, auto_restart, created_at, updated_at)
-                 values (?, ?, ?, 'command', ?, 'running', ?, ?, ?, ?, ?, ?)",
+                   pty_process_id, worktree_id, auto_restart, created_at, updated_at)
+                 values (?, ?, ?, 'command', ?, 'running', ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&id)
             .bind(&input.project_id)
@@ -166,6 +182,7 @@ pub async fn create(
             .bind(&cwd)
             .bind(serde_json::to_string(&argv)?)
             .bind(&pty)
+            .bind(input.worktree_id.as_deref())
             .bind(input.auto_restart.unwrap_or(false))
             .bind(&now)
             .bind(&now)
@@ -181,6 +198,7 @@ pub async fn create(
                     "name": name,
                     "kind": "command",
                     "auto_restart": input.auto_restart.unwrap_or(false),
+                    "worktree_id": input.worktree_id,
                 }),
             }
             .append()
