@@ -74,7 +74,8 @@ pub async fn ensure_personal_project(data_dir: &Path) -> laravel::Result<()> {
 }
 
 /// The owner's projects, Personal first, then oldest first. Personal is
-/// listed when the owner turned it on, or when it's the only project.
+/// listed when the owner turned it on, when it's the only project, or while
+/// a process runs there.
 pub async fn list() -> laravel::Result<Vec<Project>> {
     let show_personal = crate::settings::read::<AppearanceSettings>()
         .await?
@@ -84,7 +85,9 @@ pub async fn list() -> laravel::Result<Vec<Project>> {
             "select id, name, path, logo, kind from projects
              where kind in ('workspace', 'personal')
                and (kind <> 'personal' or ?
-                    or not exists (select 1 from projects workspaces where workspaces.kind = 'workspace'))
+                    or not exists (select 1 from projects workspaces where workspaces.kind = 'workspace')
+                    or exists (select 1 from processes where processes.project_id = projects.id
+                                 and processes.status = 'running'))
              order by kind = 'personal' desc, created_at asc",
         )
         .bind(show_personal)
@@ -242,7 +245,12 @@ pub async fn rename(
 /// what removal must do first, such as stopping the project's agents, it
 /// goes after the fence closes and before the delete, so a failure leaves the
 /// project in place to try again.
-pub async fn remove(fence: &LaunchFence, project_id: &str, actor: &Actor) -> laravel::Result<()> {
+pub async fn remove(
+    fence: &LaunchFence,
+    terminals: &crate::terminals::Terminals,
+    project_id: &str,
+    actor: &Actor,
+) -> laravel::Result<()> {
     let project = find(project_id).await?;
     if project.kind == ProjectKind::Personal {
         return Err(refused(
@@ -251,6 +259,7 @@ pub async fn remove(fence: &LaunchFence, project_id: &str, actor: &Actor) -> lar
         ));
     }
     let _closed = fence.close(project_id).await?;
+    crate::processes::stop_project(terminals, project_id).await?;
     db::transaction(async |_| {
         crate::processes::record_id_high_water().await?;
         db::connection(APP)?

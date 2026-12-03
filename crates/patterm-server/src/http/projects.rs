@@ -14,6 +14,7 @@ use patterm_protocol::workbench::WorkbenchSnapshot;
 use super::{ApiJson, ApiQuery};
 use crate::directories;
 use crate::projects::{self, LaunchFence};
+use crate::terminals::Terminals;
 use crate::timeline::Actor;
 use crate::workbench::Workbench;
 
@@ -47,9 +48,10 @@ async fn rename(
 
 async fn destroy(
     fence: Inject<LaunchFence>,
+    terminals: Inject<Terminals>,
     Params(project_id): Params<String>,
 ) -> laravel::Result<NoContent> {
-    projects::remove(&fence, &project_id, &Actor::user()).await?;
+    projects::remove(&fence, &terminals, &project_id, &Actor::user()).await?;
     Ok(NoContent)
 }
 

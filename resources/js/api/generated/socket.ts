@@ -4,9 +4,14 @@ import type { ChangeTopic } from "./changes";
 export type ControlChange = { processId: string, controlling: boolean, };
 
 /**
+ * Which mouse events the terminal program asked for.
+ */
+export type MouseReporting = { click: boolean, drag: boolean, motion: boolean, sgr: boolean, };
+
+/**
  * Something that happened on the server, sent to every client it concerns.
  */
-export type ServerEvent = { "event": "data-changed", "payload": { topics: Array<ChangeTopic>, } } | { "event": "terminal-control", "payload": ControlChange };
+export type ServerEvent = { "event": "data-changed", "payload": { topics: Array<ChangeTopic>, } } | { "event": "terminal-control", "payload": ControlChange } | { "event": "terminal-lifecycle", "payload": TerminalMouseMode } | { "event": "terminal-client-request", "payload": TerminalClipboard };
 
 /**
  * The reply to one request: its result, or an error to show.
@@ -17,3 +22,15 @@ export type SocketReply = { id: number, result: unknown, } | { id?: number, erro
  * A request from the client. `id` comes back on its reply.
  */
 export type SocketRequest = { id: number, channel: string, args?: unknown, };
+
+export type TerminalClipboard = { processId: string, 
+/**
+ * Always `clipboard`.
+ */
+kind: string, text: string, };
+
+export type TerminalMouseMode = { processId: string, 
+/**
+ * Always `mouse_mode`.
+ */
+event: string, mouse: MouseReporting, };

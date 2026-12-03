@@ -17,12 +17,15 @@ use patterm_protocol::processes::{
     StoppedProcess, UpdateProcess, UpdatedProcess,
 };
 use serde::de::DeserializeOwned;
+use serde_json::json;
 
 use crate::database::{APP, APP_READ};
 use crate::events::DataChanged;
 use crate::hosts::HostError;
+use crate::projects::{Entry, LaunchFence};
 use crate::terminals::{HostTerminal, Launch, Terminals};
 use crate::time::now_iso;
+use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
 /// The highest process number handed out, kept when removing a project
 /// deletes its rows, so IDs are never reused. The TypeScript server's key.
@@ -36,6 +39,7 @@ const RELAUNCH_WINDOW: Duration = Duration::from_secs(10);
 #[derive(Debug, db::FromRow)]
 struct Row {
     id: String,
+    project_id: String,
     parent_process_id: Option<String>,
     kind: String,
     name: String,
@@ -55,7 +59,7 @@ struct Row {
 macro_rules! select_rows {
     ($rest:literal) => {
         concat!(
-            "select id, parent_process_id, kind, name, status, activity, cwd, argv,
+            "select id, project_id, parent_process_id, kind, name, status, activity, cwd, argv,
                pty_process_id, auto_restart, exited_at, exit_code from processes ",
             $rest
         )
@@ -112,17 +116,8 @@ pub async fn create(
     terminals: &Terminals,
     input: CreateProcess,
 ) -> laravel::Result<CreatedProcess> {
-    let project_path: Option<String> = db::connection(APP_READ)?
-        .query("select path from projects where id = ?")
-        .bind(&input.project_id)
-        .scalar()
-        .await?;
-    let Some(project_path) = project_path else {
-        return Err(laravel::abort_with(
-            StatusCode::NOT_FOUND,
-            "Project not found",
-        ));
-    };
+    let project_path = crate::projects::find(&input.project_id).await?.path;
+    let _entry = enter(&input.project_id).await?;
     let command = input
         .command
         .as_deref()
@@ -162,6 +157,20 @@ pub async fn create(
             .bind(&now)
             .statement()
             .await?;
+            TimelineEvent {
+                event_type: "process.started",
+                project_id: Some(&input.project_id),
+                session_id: None,
+                process_id: Some(&id),
+                actor: &system(),
+                metadata: json!({
+                    "name": name,
+                    "kind": "command",
+                    "auto_restart": input.auto_restart.unwrap_or(false),
+                }),
+            }
+            .append()
+            .await?;
             Ok(id)
         })
         .await;
@@ -198,13 +207,19 @@ pub async fn update(
     let restart =
         row.running() && row.pty_process_id.is_some() && (argv != row.argv || cwd != row.cwd);
     let mut pty = row.pty_process_id.clone();
+    let _entry = if restart {
+        Some(enter(&row.project_id).await?)
+    } else {
+        None
+    };
     if restart {
         if let Some(old) = &row.pty_process_id {
             terminals.stop(old).await.map_err(HostError::into_http)?;
         }
         pty = Some(spawn(terminals, &input.name, &argv, cwd.as_deref()).await?);
     }
-    let updated = db::connection(APP)?
+    let updated = db::transaction(async |_| {
+        db::connection(APP)?
         .query(
             "update processes set name = ?, cwd = ?, argv = ?, auto_restart = ?, pty_process_id = ?,
                status = case when ? then 'running' else status end,
@@ -224,7 +239,27 @@ pub async fn update(
         .bind(now_iso())
         .bind(&row.id)
         .statement()
-        .await;
+        .await?;
+        TimelineEvent {
+            event_type: if restart {
+                "process.updated_restarted"
+            } else {
+                "process.updated"
+            },
+            project_id: Some(&row.project_id),
+            session_id: None,
+            process_id: Some(&row.id),
+            actor: &system(),
+            metadata: json!({
+                "name": input.name,
+                "auto_restart": input.auto_restart,
+                "restarted": restart,
+            }),
+        }
+        .append()
+        .await
+    })
+    .await;
     if restart {
         let replaced = if updated.is_ok() {
             row.pty_process_id.as_deref()
@@ -254,17 +289,31 @@ pub async fn restart(terminals: &Terminals, process_id: &str) -> laravel::Result
             format!("process {process_id} has no command to restart"),
         ));
     }
+    let _entry = enter(&row.project_id).await?;
     let pty = spawn(terminals, &row.name, &row.argv, row.cwd.as_deref()).await?;
-    let updated = db::connection(APP)?
-        .query(
-            "update processes set pty_process_id = ?, status = 'running', exited_at = null,
-               exit_code = null, updated_at = ? where id = ?",
-        )
-        .bind(&pty)
-        .bind(now_iso())
-        .bind(&row.id)
-        .statement()
-        .await;
+    let updated = db::transaction(async |_| {
+        db::connection(APP)?
+            .query(
+                "update processes set pty_process_id = ?, status = 'running', exited_at = null,
+                   exit_code = null, updated_at = ? where id = ?",
+            )
+            .bind(&pty)
+            .bind(now_iso())
+            .bind(&row.id)
+            .statement()
+            .await?;
+        TimelineEvent {
+            event_type: "process.relaunched",
+            project_id: Some(&row.project_id),
+            session_id: None,
+            process_id: Some(&row.id),
+            actor: &system(),
+            metadata: json!({ "name": row.name }),
+        }
+        .append()
+        .await
+    })
+    .await;
     let replaced = if updated.is_ok() {
         row.pty_process_id.clone()
     } else {
@@ -373,6 +422,27 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
         }
     }
     Ok(ClosedProcesses { closed: ids })
+}
+
+/// Stops and forgets every terminal a project's processes hold, for
+/// removing the project. Its rows go with the project.
+pub async fn stop_project(terminals: &Terminals, project_id: &str) -> laravel::Result<()> {
+    let rows = db::connection(APP_READ)?
+        .query(select_rows!(
+            "where project_id = ? and pty_process_id is not null"
+        ))
+        .bind(project_id)
+        .select_as::<Row>()
+        .await?;
+    for row in rows.iter().filter(|row| row.running()) {
+        if let Some(pty) = &row.pty_process_id {
+            terminals.stop(pty).await.map_err(HostError::into_http)?;
+        }
+    }
+    for pty in rows.iter().filter_map(|row| row.pty_process_id.as_deref()) {
+        terminals.close(pty).await;
+    }
+    Ok(())
 }
 
 pub async fn rename(process_id: &str, name: &str) -> laravel::Result<()> {
@@ -502,11 +572,24 @@ impl ExitHandler {
                     process_id = row.id,
                     "a process keeps exiting; it no longer restarts"
                 );
-                db::connection(APP)?
-                    .query("update processes set auto_restart = 0 where id = ?")
-                    .bind(&row.id)
-                    .statement()
-                    .await?;
+                db::transaction(async |_| {
+                    db::connection(APP)?
+                        .query("update processes set auto_restart = 0 where id = ?")
+                        .bind(&row.id)
+                        .statement()
+                        .await?;
+                    TimelineEvent {
+                        event_type: "process.relaunch_giveup",
+                        project_id: Some(&row.project_id),
+                        session_id: None,
+                        process_id: Some(&row.id),
+                        actor: &system(),
+                        metadata: json!({}),
+                    }
+                    .append()
+                    .await
+                })
+                .await?;
             }
         }
         lock(&self.relaunches).remove(&row.id);
@@ -668,6 +751,18 @@ fn text_enum<T: DeserializeOwned>(text: &str) -> laravel::Result<T> {
     Ok(serde_json::from_value(serde_json::Value::String(
         text.to_owned(),
     ))?)
+}
+
+/// Holds the project's launch fence while a process starts.
+async fn enter(project_id: &str) -> laravel::Result<Entry> {
+    laravel::resolve::<LaunchFence>().await?.enter(project_id)
+}
+
+fn system() -> Actor {
+    Actor {
+        kind: ActorKind::System,
+        id: None,
+    }
 }
 
 async fn changed(topics: &[ChangeTopic]) -> laravel::Result<()> {
