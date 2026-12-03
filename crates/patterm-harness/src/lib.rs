@@ -15,6 +15,7 @@ pub mod codex;
 mod ndjson;
 pub mod opencode;
 pub mod projection;
+pub mod wire;
 
 pub use ndjson::Capture;
 

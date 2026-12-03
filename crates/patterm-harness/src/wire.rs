@@ -1,0 +1,338 @@
+//! The harness host's socket protocol, shared by `patterm-host harness` and
+//! the server.
+//!
+//! The framing is every `patterm-host` role's: JSON-line requests
+//! `{id, method, params}` in; length-prefixed frames out (`u32` LE length,
+//! a type byte, the payload), control responses as [`FRAME_CONTROL`].
+//!
+//! | method | params | result |
+//! |---|---|---|
+//! | `host.handshake` | — | [`Handshake`] |
+//! | `harness.list` | — | [`Sessions`] |
+//! | `harness.start` | [`Start`] | [`SessionInfo`] |
+//! | `harness.subscribe` | [`SessionRef`] | [`Subscribed`] |
+//! | `harness.unsubscribe` | [`SessionRef`] | `{}` |
+//! | `harness.snapshot` | [`SessionRef`] | [`Subscribed`] |
+//! | `harness.older` | [`OlderRequest`] | [`OlderPage`] |
+//! | `harness.command` | [`CommandRequest`] | the command's result |
+//! | `harness.stop` | [`SessionRef`] | `{}` |
+//! | `harness.drain` | — | `{}`; the host exits once its last session ends |
+//!
+//! A subscribed session's events arrive as [`FRAME_EVENTS`] frames holding
+//! [`EventBatch`]. Revisions count up by one within an epoch; a reader that
+//! sees a gap or a new epoch takes a fresh snapshot instead of buffering. A
+//! controller that can't keep up is disconnected; it reconnects, lists the
+//! sessions and subscribes again.
+//!
+//! A [`FRAME_SESSION`] frame holds a [`SessionInfo`] whenever a session ends
+//! or fails on its own, subscribed or not, so the server never has to poll.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub use crate::projection::{DeliveryStatus, Event, OlderPage, Snapshot};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const ROLE: &str = "harness";
+pub const FRAME_CONTROL: u8 = 0x01;
+pub const FRAME_EVENTS: u8 = 0x20;
+pub const FRAME_SESSION: u8 = 0x21;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Handshake {
+    pub protocol_version: u32,
+    pub role: String,
+    pub host_id: String,
+    pub incarnation: String,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Harness {
+    Claude,
+    Codex,
+    OpenCode,
+    Agy,
+}
+
+impl Harness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::Agy => "agy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRef {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Start {
+    /// The server's ID for the session; one host holds it at most once.
+    pub session_id: String,
+    /// Where transcript images are stored and served from by hash.
+    pub images: Option<PathBuf>,
+    pub launch: Launch,
+}
+
+/// What to run. Everything private travels here, over the host's private
+/// socket, never in a process's arguments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "harness", rename_all = "lowercase")]
+pub enum Launch {
+    Claude(ClaudeLaunch),
+    Codex(CodexLaunch),
+    #[serde(rename = "opencode")]
+    OpenCode(OpenCodeLaunch),
+    Agy(AgyLaunch),
+}
+
+impl Launch {
+    pub fn harness(&self) -> Harness {
+        match self {
+            Self::Claude(_) => Harness::Claude,
+            Self::Codex(_) => Harness::Codex,
+            Self::OpenCode(_) => Harness::OpenCode,
+            Self::Agy(_) => Harness::Agy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaudeLaunch {
+    pub executable: PathBuf,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    /// Claude's session ID: new, or the one to resume.
+    pub native_id: String,
+    pub resume: bool,
+    pub mcp_config: PathBuf,
+    pub context: String,
+    pub settings: Option<PathBuf>,
+    /// Keep the memory hook's file current for this session.
+    pub memory_hook: bool,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodexLaunch {
+    pub executable: PathBuf,
+    pub cwd: PathBuf,
+    /// Patterm's launch metadata only; see `codex::CodexLaunch::config`.
+    pub env: Vec<(String, String)>,
+    pub config: Vec<String>,
+    pub identity: Option<String>,
+    pub resume_id: Option<String>,
+    pub context: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub service_tier: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgyLaunch {
+    pub executable: PathBuf,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub resume_id: Option<String>,
+    pub context: String,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub restore_saved_settings: bool,
+    pub mcp_servers: Vec<Value>,
+    pub settings_directory: PathBuf,
+    pub brain: PathBuf,
+}
+
+/// An OpenCode session. The first one a host starts also sets up its shared
+/// daemon client; later ones must agree on `daemon`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenCodeLaunch {
+    pub daemon: OpenCodeDaemon,
+    pub executable: PathBuf,
+    pub cwd: PathBuf,
+    pub resume_id: Option<String>,
+    pub name: Option<String>,
+    pub context: String,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub reconnect_mcp: bool,
+    /// The user's MCP servers as OpenCode configs, by name. Their
+    /// credentials stay behind Patterm's shims.
+    pub mcp_servers: Vec<(String, Value)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenCodeDaemon {
+    pub state_home: PathBuf,
+    pub home: PathBuf,
+    pub env: Vec<(String, String)>,
+    /// Holds the persistent bridge token, `opencode-bridge-token`.
+    pub token_directory: PathBuf,
+    /// Patterm's MCP shim as a stdio command, and the socket it reaches
+    /// Patterm on: the bridge every session in a directory shares.
+    pub shim: Vec<String>,
+    pub socket: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Sessions {
+    pub sessions: Vec<SessionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub harness: Harness,
+    /// The harness's own session or thread ID, for resume.
+    pub native_id: String,
+    /// Changes whenever the session's revisions restart.
+    pub epoch: String,
+    pub status: DeliveryStatus,
+    /// The agent exited; the session stays readable until it's stopped.
+    pub ended: bool,
+    /// Why the session stopped working, when it did.
+    pub failure: Option<String>,
+}
+
+/// A snapshot, and the epoch its revision belongs to. After
+/// `harness.subscribe`, events with a higher revision follow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Subscribed {
+    pub epoch: String,
+    pub snapshot: Snapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OlderRequest {
+    pub session_id: String,
+    pub cursor: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventBatch {
+    pub session_id: String,
+    pub epoch: String,
+    pub events: Vec<Event>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandRequest {
+    pub session_id: String,
+    pub command: Command,
+}
+
+/// One driver call. A command the session's harness lacks is refused.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Command {
+    /// Returns once the harness took the prompt, or with an error that says
+    /// whether it may have.
+    Prompt(Prompt),
+    /// Whether a prompt reached the transcript: `accepted` or `unknown`.
+    Delivery { client_message_id: String },
+    Interrupt,
+    /// OpenCode: steer a queued prompt into the turn, or withdraw it.
+    UpdateQueued { message_id: String, steer: bool },
+    Permission {
+        request_id: String,
+        reply: PermissionReply,
+    },
+    Question {
+        request_id: String,
+        answers: Vec<Vec<String>>,
+    },
+    Form {
+        request_id: String,
+        action: FormAction,
+        content: Map<String, Value>,
+    },
+    /// A composer selector, as the client names it.
+    Configure { selector: String, value: String },
+    StopTask { task_id: String },
+    TaskOutput {
+        task_id: String,
+        cursor: Option<String>,
+    },
+    Title { prompt: String },
+    /// The saved memory: what changed, and the whole of it.
+    Memory {
+        changes: String,
+        snapshot: String,
+        full: bool,
+    },
+    Goal {
+        action: GoalAction,
+        objective: Option<String>,
+    },
+    Compact,
+    /// A native slash command.
+    Command { name: String, text: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Prompt {
+    pub client_message_id: String,
+    pub text: String,
+    /// Images, by path, for harnesses that take them.
+    #[serde(default)]
+    pub images: Vec<PathBuf>,
+    /// Harness-native content beside the text: Claude's content blocks,
+    /// ACP's, or OpenCode's files.
+    #[serde(default)]
+    pub content: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum PermissionReply {
+    Once,
+    Always,
+    Reject { message: Option<String> },
+}
+
+impl From<PermissionReply> for crate::PermissionReply {
+    fn from(reply: PermissionReply) -> Self {
+        match reply {
+            PermissionReply::Once => Self::Once,
+            PermissionReply::Always => Self::Always,
+            PermissionReply::Reject { message } => Self::Reject(message),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FormAction {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+impl From<FormAction> for crate::FormAction {
+    fn from(action: FormAction) -> Self {
+        match action {
+            FormAction::Accept => Self::Accept,
+            FormAction::Decline => Self::Decline,
+            FormAction::Cancel => Self::Cancel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GoalAction {
+    Set,
+    Pause,
+    Resume,
+    Clear,
+}

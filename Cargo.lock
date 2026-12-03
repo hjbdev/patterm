@@ -4440,8 +4440,13 @@ name = "patterm-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "patterm-harness",
  "patterm-terminal",
+ "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

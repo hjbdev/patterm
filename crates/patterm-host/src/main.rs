@@ -13,7 +13,9 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 
-const USAGE: &str = "usage: patterm-host terminal --socket PATH --host-id GENERATION";
+mod harness;
+
+const USAGE: &str = "usage: patterm-host terminal|harness --socket PATH --host-id GENERATION";
 
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -28,6 +30,13 @@ fn main() -> Result<()> {
         "terminal" => {
             patterm_terminal::adopt_descendants()?;
             patterm_terminal::run_socket_host(Path::new(socket), host_id)
+        }
+        "harness" => {
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .init();
+            harness::run(Path::new(socket), host_id)
         }
         other => bail!("unknown host role `{other}`; {USAGE}"),
     }
