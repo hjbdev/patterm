@@ -85,6 +85,13 @@ impl CodexDriver {
         {
             return Err(CodexError::IdentityInArgv);
         }
+        if let Some(key) = launch
+            .config
+            .iter()
+            .find_map(|entry| inline_mcp_secret(entry))
+        {
+            return Err(CodexError::InlineMcpSecret(key));
+        }
         let mut files = Vec::new();
         if let Some(identity) = &launch.identity {
             let written =
@@ -290,4 +297,50 @@ impl CodexDriver {
             }
         });
     }
+}
+
+/// The key of a `-c` override that would put MCP credentials on the command
+/// line: an inline `env` table or entry, inline `http_headers`, a
+/// `bearer_token`, or a whole server or server table, which could hold any
+/// of them. Values belong in app-server's environment, named by `env_vars`,
+/// `env_http_headers` or `bearer_token_env_var`.
+pub(super) fn inline_mcp_secret(entry: &str) -> Option<String> {
+    let key = toml_key(entry)?;
+    let segments = key_segments(key);
+    let carries = |segment: &str| matches!(segment, "env" | "http_headers" | "bearer_token");
+    (segments.first().map(String::as_str) == Some("mcp_servers")
+        && (segments.len() <= 2 || segments[2..].iter().any(|segment| carries(segment))))
+    .then(|| key.trim().to_owned())
+}
+
+// The key of `key=value`: up to the first `=` outside quotes.
+fn toml_key(entry: &str) -> Option<&str> {
+    let mut quote = None;
+    for (index, character) in entry.char_indices() {
+        match (quote, character) {
+            (None, '"' | '\'') => quote = Some(character),
+            (Some(open), _) if character == open => quote = None,
+            (None, '=') => return Some(&entry[..index]),
+            _ => {}
+        }
+    }
+    None
+}
+
+// A dotted TOML key's segments, unquoted.
+fn key_segments(key: &str) -> Vec<String> {
+    let mut segments = vec![String::new()];
+    let mut quote = None;
+    for character in key.chars() {
+        match (quote, character) {
+            (None, '"' | '\'') => quote = Some(character),
+            (Some(open), _) if character == open => quote = None,
+            (None, '.') => segments.push(String::new()),
+            (None, ' ' | '\t') => {}
+            (_, character) => segments
+                .last_mut()
+                .map_or((), |segment| segment.push(character)),
+        }
+    }
+    segments
 }

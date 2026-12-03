@@ -13,7 +13,7 @@ use patterm_harness::codex::{
     CodexDriver, CodexError, CodexEvent, CodexLaunch, CodexPrompt, CodexSettings, CodexStatus,
     RequestKind, identity_file,
 };
-use patterm_harness::{Delivery, Event, PermissionReply};
+use patterm_harness::{Admission, Delivery, Event, PermissionReply};
 use serde_json::{Value, json};
 use support::Scratch;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -29,6 +29,9 @@ fn main() -> ExitCode {
             }),
             ("refuses_identity_in_config", || {
                 Box::pin(refuses_identity_in_config())
+            }),
+            ("guard_has_the_last_word", || {
+                Box::pin(guard_has_the_last_word())
             }),
             ("prompt_runs_a_turn", || Box::pin(prompt_runs_a_turn())),
             ("completed_turn_is_not_revived", || {
@@ -68,11 +71,16 @@ fn launch(scratch: &Scratch) -> CodexLaunch {
     CodexLaunch {
         executable: support::executable(),
         cwd: scratch.0.clone(),
-        env: vec![(support::FAKE.into(), "codex".into())],
-        config: vec![format!(
-            "mcp_servers.patterm.env.PATTERM_MCP_IDENTITY_FILE={}",
-            json!(identity_file(&runtime))
-        )],
+        // The identity file's path reaches the MCP server through the
+        // environment, named by env_vars.
+        env: vec![
+            (support::FAKE.into(), "codex".into()),
+            (
+                "PATTERM_MCP_IDENTITY_FILE".into(),
+                identity_file(&runtime).display().to_string(),
+            ),
+        ],
+        config: vec!["mcp_servers.patterm.env_vars=[\"PATTERM_MCP_IDENTITY_FILE\"]".into()],
         runtime_dir: runtime,
         identity: Some(IDENTITY.into()),
         resume_id: None,
@@ -147,6 +155,42 @@ async fn refuses_identity_in_config() {
         .push(format!("mcp_servers.x.env.TOKEN=\"{IDENTITY}\""));
     let error = CodexDriver::start(launch).await.err().unwrap();
     assert!(matches!(error, CodexError::IdentityInArgv));
+
+    // Any other credential set inline is refused before app-server runs.
+    let mut launch = self::launch(&scratch);
+    launch
+        .config
+        .push("mcp_servers.vendor.env.API_TOKEN=\"credential-canary\"".into());
+    let error = CodexDriver::start(launch).await.err().unwrap();
+    assert!(
+        matches!(error, CodexError::InlineMcpSecret(key) if key == "mcp_servers.vendor.env.API_TOKEN")
+    );
+    assert!(!scratch.0.join("argv.json").exists());
+}
+
+async fn guard_has_the_last_word() {
+    let scratch = Scratch::new("codex-guard");
+    let (driver, mut events) = start(&scratch).await;
+    // Withdrawn while it waited: nothing is sent.
+    let withdrawn = driver
+        .prompt(CodexPrompt {
+            text: "hello".into(),
+            guard: Some(Box::new(|| Admission::Dropped)),
+            ..CodexPrompt::default()
+        })
+        .await;
+    assert!(matches!(withdrawn, Err(CodexError::Withdrawn)));
+    assert_eq!(driver.snapshot().status, CodexStatus::Idle);
+    // Edited while it waited: the current text goes.
+    driver
+        .prompt(CodexPrompt {
+            text: "stale".into(),
+            guard: Some(Box::new(|| Admission::Send("approve".into()))),
+            ..CodexPrompt::default()
+        })
+        .await
+        .unwrap();
+    next(&mut events, |event| matches!(event, CodexEvent::Opened(_))).await;
 }
 
 async fn prompt_runs_a_turn() {
@@ -155,8 +199,8 @@ async fn prompt_runs_a_turn() {
     let turn = driver
         .prompt(CodexPrompt {
             text: "hello".into(),
-            images: vec![],
             client_message_id: Some("client-1".into()),
+            ..CodexPrompt::default()
         })
         .await
         .unwrap();

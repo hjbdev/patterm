@@ -46,18 +46,7 @@ pub struct Prompt {
     pub guard: Option<AdmitGuard>,
 }
 
-/// Asked just before each attempt to send, so a prompt edited or withdrawn
-/// while it waited goes out as it is now, or not at all.
-pub type AdmitGuard = Box<dyn FnMut() -> Admission + Send>;
-
-pub enum Admission {
-    /// Send this text.
-    Send(String),
-    /// The user withdrew the message.
-    Dropped,
-    /// Whoever was to read a relayed message no longer waits for it.
-    Revoked,
-}
+pub use crate::{Admission, AdmitGuard};
 
 pub enum PromptFile {
     /// A project file or directory, which OpenCode reads or lists itself.

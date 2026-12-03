@@ -40,6 +40,19 @@ pub struct LimitReading {
     pub observed_at: std::time::SystemTime,
 }
 
+/// Asked just before each attempt to send, so a prompt edited or withdrawn
+/// while it waited goes out as it is now, or not at all.
+pub type AdmitGuard = Box<dyn FnMut() -> Admission + Send>;
+
+pub enum Admission {
+    /// Send this text.
+    Send(String),
+    /// The user withdrew the message.
+    Dropped,
+    /// Whoever was to read a relayed message no longer waits for it.
+    Revoked,
+}
+
 /// How the user answered an elicitation form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormAction {

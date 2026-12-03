@@ -3,6 +3,9 @@
     reason = "a fixture that fails to decode fails its test"
 )]
 
+use super::reads::{next_cursor, parse_cursor};
+use super::start::inline_mcp_secret;
+use super::turns::not_steerable;
 use super::*;
 
 #[test]
@@ -51,4 +54,31 @@ fn goals_need_an_objective() {
         None
     );
     assert_eq!(threads::goal(&Value::Null), None);
+}
+
+#[test]
+fn inline_mcp_credentials_are_refused() {
+    for entry in [
+        "mcp_servers.vendor.env.API_TOKEN=\"x\"",
+        "mcp_servers.vendor.env={ API_TOKEN = \"x\" }",
+        "mcp_servers.\"my.server\".env.TOKEN=\"x\"",
+        "mcp_servers.vendor.http_headers.Authorization=\"Bearer x\"",
+        "mcp_servers.vendor.bearer_token=\"x\"",
+        "mcp_servers.vendor={ command = \"x\", env = { A = \"b\" } }",
+        "mcp_servers={ vendor = { command = \"x\" } }",
+        " mcp_servers . vendor . env . A = \"x\"",
+    ] {
+        assert!(inline_mcp_secret(entry).is_some(), "{entry}");
+    }
+    for entry in [
+        "mcp_servers.vendor.env_vars=[\"API_TOKEN\"]",
+        "mcp_servers.vendor.bearer_token_env_var=\"PROXY\"",
+        "mcp_servers.vendor.env_http_headers.Authorization=\"AUTH\"",
+        "mcp_servers.vendor.command=\"env\"",
+        "mcp_servers.vendor.args=[\"--env=x\"]",
+        "model=\"gpt\"",
+        "shell_environment_policy.set.A=\"b\"",
+    ] {
+        assert_eq!(inline_mcp_secret(entry), None, "{entry}");
+    }
 }
