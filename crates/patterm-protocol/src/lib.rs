@@ -11,6 +11,7 @@ pub mod processes;
 pub mod session;
 pub mod settings;
 pub mod socket;
+pub mod terminals;
 pub mod workbench;
 
 pub use bounded::Bounded;

@@ -7,6 +7,7 @@
 mod body;
 mod events;
 mod frontend;
+mod processes;
 mod projects;
 mod session;
 mod settings;
@@ -50,6 +51,7 @@ pub fn api_routes(route: &mut Router) {
         route.post("/access/password", session::change_password);
         settings::routes(route);
         projects::routes(route);
+        processes::routes(route);
     });
 }
 

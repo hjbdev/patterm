@@ -20,6 +20,7 @@ use serde::de::DeserializeOwned;
 
 use crate::database::{APP, APP_READ};
 use crate::events::DataChanged;
+use crate::hosts::HostError;
 use crate::terminals::{HostTerminal, Launch, Terminals};
 use crate::time::now_iso;
 
@@ -199,7 +200,7 @@ pub async fn update(
     let mut pty = row.pty_process_id.clone();
     if restart {
         if let Some(old) = &row.pty_process_id {
-            terminals.stop(old).await.map_err(host_error)?;
+            terminals.stop(old).await.map_err(HostError::into_http)?;
         }
         pty = Some(spawn(terminals, &input.name, &argv, cwd.as_deref()).await?);
     }
@@ -286,7 +287,7 @@ pub async fn stop(terminals: &Terminals, process_id: &str) -> laravel::Result<St
     let mut status = ProcessStatus::Stopped;
     if row.running() {
         if let Some(pty) = &row.pty_process_id
-            && terminals.stop(pty).await.map_err(host_error)?
+            && terminals.stop(pty).await.map_err(HostError::into_http)?
         {
             status = ProcessStatus::Exited;
         }
@@ -341,7 +342,7 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
     }
     for process in family.iter().filter(|process| process.running()) {
         if let Some(pty) = &process.pty_process_id {
-            terminals.stop(pty).await.map_err(host_error)?;
+            terminals.stop(pty).await.map_err(HostError::into_http)?;
         }
     }
     let ids = family
@@ -557,9 +558,12 @@ pub async fn activity_changed(pty: &str, activity: &str) -> laravel::Result<()> 
     Ok(())
 }
 
+/// A process by its ID or its terminal's.
 async fn find(process_id: &str) -> laravel::Result<Row> {
     db::connection(APP_READ)?
-        .query(select_rows!("where id = ?"))
+        .query(select_rows!(
+            "where id = ?1 or pty_process_id = ?1 order by status = 'running' desc limit 1"
+        ))
         .bind(process_id)
         .select_one_as::<Row>()
         .await?
@@ -583,7 +587,7 @@ async fn spawn(
     terminals
         .spawn(Launch { name, argv, cwd })
         .await
-        .map_err(host_error)
+        .map_err(HostError::into_http)
 }
 
 /// The highest process number handed out: in a row, or recorded once its
@@ -672,10 +676,6 @@ async fn changed(topics: &[ChangeTopic]) -> laravel::Result<()> {
     }
     .dispatch()
     .await
-}
-
-fn host_error(error: crate::hosts::HostError) -> laravel::Error {
-    laravel::abort_with(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
 }
 
 fn not_found(process_id: &str) -> laravel::Error {

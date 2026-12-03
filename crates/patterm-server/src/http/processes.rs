@@ -1,0 +1,68 @@
+//! Shells and commands: `POST /api/processes`, and per process
+//! `PUT /api/processes/{id}`, `PUT .../name`, `POST .../restart`,
+//! `POST .../stop` and `POST .../close`.
+
+use laravel::container::Inject;
+use laravel::http::Json;
+use laravel::routing::{Params, Router};
+use patterm_protocol::processes::{
+    ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess,
+    UpdatedProcess,
+};
+
+use super::ApiJson;
+use crate::processes;
+use crate::terminals::Terminals;
+
+pub fn routes(route: &mut Router) {
+    route.post("/processes", create);
+    route.put("/processes/{process}", update);
+    route.put("/processes/{process}/name", rename);
+    route.post("/processes/{process}/restart", restart);
+    route.post("/processes/{process}/stop", stop);
+    route.post("/processes/{process}/close", close);
+}
+
+async fn create(
+    terminals: Inject<Terminals>,
+    ApiJson(input): ApiJson<CreateProcess>,
+) -> laravel::Result<Json<CreatedProcess>> {
+    Ok(Json(processes::create(&terminals, input).await?))
+}
+
+async fn update(
+    terminals: Inject<Terminals>,
+    Params(id): Params<String>,
+    ApiJson(input): ApiJson<UpdateProcess>,
+) -> laravel::Result<Json<UpdatedProcess>> {
+    Ok(Json(processes::update(&terminals, &id, input).await?))
+}
+
+async fn rename(
+    Params(id): Params<String>,
+    ApiJson(input): ApiJson<RenameProcess>,
+) -> laravel::Result<Json<RenameProcess>> {
+    processes::rename(&id, &input.name).await?;
+    Ok(Json(input))
+}
+
+async fn restart(
+    terminals: Inject<Terminals>,
+    Params(id): Params<String>,
+) -> laravel::Result<Json<CreatedProcess>> {
+    Ok(Json(processes::restart(&terminals, &id).await?))
+}
+
+async fn stop(
+    terminals: Inject<Terminals>,
+    Params(id): Params<String>,
+) -> laravel::Result<Json<StoppedProcess>> {
+    Ok(Json(processes::stop(&terminals, &id).await?))
+}
+
+async fn close(
+    terminals: Inject<Terminals>,
+    Params(id): Params<String>,
+) -> laravel::Result<Json<ClosedProcesses>> {
+    Ok(Json(processes::close(&terminals, &id).await?))
+}

@@ -49,6 +49,11 @@ pub enum ServerEvent {
     },
     /// Whether this client controls a process it subscribes to.
     TerminalControl(ControlChange),
+    /// A terminal's mouse reporting changed. Sent to its subscribers.
+    TerminalLifecycle(TerminalMouseMode),
+    /// Text a terminal program copied (OSC 52). Sent only to the client
+    /// controlling the terminal, since it acts on that person's clipboard.
+    TerminalClientRequest(TerminalClipboard),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
@@ -57,4 +62,35 @@ pub enum ServerEvent {
 pub struct ControlChange {
     pub process_id: String,
     pub controlling: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "socket.ts")]
+pub struct TerminalMouseMode {
+    pub process_id: String,
+    /// Always `mouse_mode`.
+    pub event: String,
+    pub mouse: MouseReporting,
+}
+
+/// Which mouse events the terminal program asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export, export_to = "socket.ts")]
+pub struct MouseReporting {
+    pub click: bool,
+    pub drag: bool,
+    pub motion: bool,
+    pub sgr: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "socket.ts")]
+pub struct TerminalClipboard {
+    pub process_id: String,
+    /// Always `clipboard`.
+    pub kind: String,
+    pub text: String,
 }

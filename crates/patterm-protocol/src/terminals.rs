@@ -1,0 +1,56 @@
+//! Terminal requests on the `/api/events` socket, as `patterm:terminal:<op>`.
+//! Each names the terminal by its `ptyProcessId`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use ts_rs::TS;
+
+/// `patterm:terminal:subscribe`. A subscriber that controls the terminal
+/// may send its pane size; it applies before the first snapshot.
+#[derive(Clone, Debug, Deserialize, TS)]
+#[ts(export, export_to = "terminals.ts")]
+pub struct TerminalSubscribe {
+    pub process_id: String,
+    pub subscribed: bool,
+    #[serde(flatten)]
+    #[ts(skip)]
+    pub size: Option<TerminalSize>,
+}
+
+/// A pane's size: `cols` and `rows` with the cell size in pixels, and the
+/// client's resize sequence, which only grows.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[ts(export, export_to = "terminals.ts")]
+pub struct TerminalSize {
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cell_width: Option<u16>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cell_height: Option<u16>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub resize_seq: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, TS)]
+#[ts(export, export_to = "terminals.ts")]
+pub struct TerminalSubscribed {
+    pub ok: bool,
+    pub process_id: String,
+    pub controlling: bool,
+    pub resized: bool,
+}
+
+/// Any other `patterm:terminal:<op>`. The parameters pass to the terminal
+/// host as sent; it validates them.
+#[derive(Clone, Debug, Deserialize, TS)]
+#[ts(export, export_to = "terminals.ts")]
+pub struct TerminalRequest {
+    pub process_id: String,
+    #[serde(flatten)]
+    #[ts(skip)]
+    pub params: Map<String, Value>,
+}

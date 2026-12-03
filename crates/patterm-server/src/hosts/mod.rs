@@ -62,6 +62,18 @@ pub enum HostError {
     Systemd(String),
 }
 
+impl HostError {
+    /// As an API error: a host's refusal is the request's fault; anything
+    /// else means the host is unavailable.
+    pub fn into_http(self) -> laravel::Error {
+        let status = match self {
+            Self::Refused(_) => laravel::http::StatusCode::CONFLICT,
+            _ => laravel::http::StatusCode::SERVICE_UNAVAILABLE,
+        };
+        laravel::abort_with(status, self.to_string())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Terminal,

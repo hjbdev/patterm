@@ -20,7 +20,7 @@ use patterm_server::peer::CheckedListener;
 use patterm_server::runtime_lock::RuntimeLock;
 use patterm_server::socket::Sockets;
 
-use patterm_server::terminals::{Terminals, frames};
+use patterm_server::terminals::{self, Terminals, frames};
 use patterm_server::{backup, configure, database, processes, projects};
 
 /// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
@@ -95,7 +95,7 @@ async fn serve() -> anyhow::Result<u8> {
     let lifecycle = application.resolve::<Lifecycle>().await;
     let sockets = application.resolve::<Sockets>().await;
     let terminals = application.resolve::<Terminals>().await;
-    start_terminals(&application, &terminals).await?;
+    start_terminals(&application, &terminals, &sockets).await?;
 
     let router = application
         .clone()
@@ -178,13 +178,16 @@ async fn serve() -> anyhow::Result<u8> {
 async fn start_terminals(
     application: &Application,
     terminals: &laravel::container::Inject<Terminals>,
+    sockets: &Sockets,
 ) -> anyhow::Result<()> {
     let supervisor = application.resolve::<Supervisor>().await;
     let (inventory, host_frames) = terminals
         .start(&supervisor)
         .await
         .context("starting the terminal hosts failed")?;
+    terminals::socket::release_on_leave(terminals.clone(), sockets);
     let terminals = terminals.clone();
+    let sockets = sockets.clone();
     application
         .scope(async || {
             let ended = processes::reconcile(&inventory).await?;
@@ -194,7 +197,7 @@ async fn start_terminals(
                     "processes ended while the server was down"
                 );
             }
-            laravel::task::spawn(frames::consume(terminals, host_frames));
+            laravel::task::spawn(frames::consume(terminals, sockets, host_frames));
             Ok::<_, laravel::Error>(())
         })
         .await

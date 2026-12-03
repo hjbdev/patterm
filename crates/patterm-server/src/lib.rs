@@ -75,7 +75,9 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(projects::LaunchFence::default());
             app.instance(workbench::Workbench::default());
             // Each milestone's socket operations are added here.
-            app.instance(Sockets::new(Operations::default()));
+            let mut operations = Operations::default();
+            terminals::socket::register(&mut operations);
+            app.instance(Sockets::new(operations));
         })
         .with_events(|events, _| {
             events.listen(workbench::count_changes);

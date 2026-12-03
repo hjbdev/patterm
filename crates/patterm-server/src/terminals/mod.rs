@@ -9,6 +9,7 @@
 //! which reconnects and reconciles; nothing is replayed.
 
 pub mod frames;
+pub mod socket;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -58,6 +59,9 @@ pub struct Terminals {
     connected: OnceLock<Connected>,
     stopping: std::sync::atomic::AtomicBool,
     lost: Arc<Notify>,
+    /// The last resize sequence sent to each terminal, whichever client
+    /// sent it. The renderer drops frames from older sizes.
+    resize_seqs: Mutex<HashMap<String, u32>>,
 }
 
 impl std::fmt::Debug for Terminals {
@@ -187,6 +191,7 @@ impl Terminals {
         let result = connected.host(&generation)?.request(method, params).await;
         if method == "terminal.process.close" && result.is_ok() {
             lock(&connected.routes).remove(process_id);
+            lock(&self.resize_seqs).remove(process_id);
         }
         result
     }
@@ -208,6 +213,15 @@ impl Terminals {
         {
             tracing::warn!(process_id, %error, "a terminal could not be closed");
         }
+    }
+
+    /// The next resize sequence for a terminal: past every earlier one, and
+    /// at least what the client asked for.
+    pub fn next_resize_seq(&self, process_id: &str, requested: Option<u32>) -> u32 {
+        let mut sequences = lock(&self.resize_seqs);
+        let sequence = sequences.entry(process_id.to_owned()).or_default();
+        *sequence = sequence.saturating_add(1).max(requested.unwrap_or(0));
+        *sequence
     }
 
     fn connected(&self) -> Result<&Connected, HostError> {

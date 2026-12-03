@@ -17,8 +17,9 @@ mod operations;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes};
 use axum::http::StatusCode;
 use patterm_protocol::socket::{ControlChange, ServerEvent, SocketReply};
@@ -53,6 +54,8 @@ struct Shared {
     /// Notified whenever a client leaves, for [`Sockets::stop`].
     left: Notify,
     control: Mutex<Control>,
+    /// Told which processes a leaving client was the last to subscribe to.
+    released: OnceLock<Box<dyn Fn(Vec<String>) + Send + Sync>>,
 }
 
 /// Who controls each process, and what each client subscribes to.
@@ -94,7 +97,43 @@ impl Sockets {
             clients: Mutex::default(),
             left: Notify::new(),
             control: Mutex::default(),
+            released: OnceLock::new(),
         }))
+    }
+
+    /// Sets what to do when a client leaves: `hook` gets the processes it
+    /// was the last subscriber of. Set once, at start-up.
+    pub fn on_released(&self, hook: impl Fn(Vec<String>) + Send + Sync + 'static) {
+        if self.0.released.set(Box::new(hook)).is_err() {
+            tracing::error!("the socket release hook was set twice");
+        }
+    }
+
+    /// Whether any client subscribes to a process.
+    pub fn subscribed(&self, process_id: &str) -> bool {
+        lock(&self.0.control).subscribed(process_id)
+    }
+
+    /// Sends a terminal's binary frame to each client subscribed to it.
+    pub fn send_frame(&self, process_id: &str, frame: Bytes) {
+        for client in lock(&self.0.control).subscribers(process_id) {
+            self.push(client, Message::Binary(frame.clone()));
+        }
+    }
+
+    pub fn send_to_subscribers(&self, process_id: &str, event: &ServerEvent) {
+        let Some(text) = encode(event) else { return };
+        for client in lock(&self.0.control).subscribers(process_id) {
+            self.push(client, Message::Text(text.clone()));
+        }
+    }
+
+    /// Sends an event to the client controlling a process, if one does.
+    pub fn send_to_controller(&self, process_id: &str, event: &ServerEvent) {
+        let owner = lock(&self.0.control).owners.get(process_id).copied();
+        if let Some(owner) = owner {
+            self.send(owner, event);
+        }
     }
 
     /// Whether another client can connect now.
@@ -250,17 +289,27 @@ impl Sockets {
     /// Forgets a client once its connection has finished, releasing what it
     /// controlled.
     fn disconnect(&self, client: ClientId) {
-        let changes = {
+        let (changes, released) = {
             let mut control = lock(&self.0.control);
             let subscriptions = control.subscriptions.remove(&client).unwrap_or_default();
             control.owners.retain(|_, owner| *owner != client);
-            subscriptions
+            let changes = subscriptions
                 .iter()
                 .flat_map(|process_id| control.changes(process_id))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            let released = subscriptions
+                .into_iter()
+                .filter(|process_id| !control.subscribed(process_id))
+                .collect::<Vec<_>>();
+            (changes, released)
         };
         lock(&self.0.clients).remove(&client);
         self.deliver(changes);
+        if let Some(hook) = self.0.released.get()
+            && !released.is_empty()
+        {
+            hook(released);
+        }
         self.0.left.notify_waiters();
     }
 
@@ -310,18 +359,31 @@ impl Sockets {
 }
 
 impl Control {
-    /// The control state of a process, for each client subscribed to it.
-    fn changes(&self, process_id: &str) -> Vec<(ClientId, ServerEvent)> {
-        let owner = self.owners.get(process_id);
+    fn subscribed(&self, process_id: &str) -> bool {
+        self.subscriptions
+            .values()
+            .any(|subscriptions| subscriptions.contains(process_id))
+    }
+
+    fn subscribers(&self, process_id: &str) -> Vec<ClientId> {
         self.subscriptions
             .iter()
             .filter(|(_, subscriptions)| subscriptions.contains(process_id))
-            .map(|(client, _)| {
+            .map(|(client, _)| *client)
+            .collect()
+    }
+
+    /// The control state of a process, for each client subscribed to it.
+    fn changes(&self, process_id: &str) -> Vec<(ClientId, ServerEvent)> {
+        let owner = self.owners.get(process_id).copied();
+        self.subscribers(process_id)
+            .into_iter()
+            .map(|client| {
                 let change = ControlChange {
                     process_id: process_id.to_owned(),
                     controlling: owner == Some(client),
                 };
-                (*client, ServerEvent::TerminalControl(change))
+                (client, ServerEvent::TerminalControl(change))
             })
             .collect()
     }

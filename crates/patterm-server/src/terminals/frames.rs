@@ -4,32 +4,55 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use laravel::container::Inject;
+use patterm_protocol::socket::{MouseReporting, ServerEvent, TerminalClipboard, TerminalMouseMode};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use super::Terminals;
 use crate::hosts::Frame;
 use crate::processes::{self, ExitHandler};
+use crate::socket::Sockets;
 
 pub const DAMAGE: u8 = 0x05;
 pub const LIFECYCLE: u8 = 0x06;
 
-/// The fields of a lifecycle frame the server acts on. Titles, mouse modes,
-/// clipboard writes and notifications only interest clients.
+/// Where a damage frame names its terminal: after the version, kind and
+/// three sequence numbers.
+const DAMAGE_PROCESS_ID_OFFSET: usize = 2 + 1 + 4 + 4 + 4;
+
+/// The lifecycle fields the server acts on or passes on. Titles and
+/// notifications (M4) reach no client yet.
 #[derive(Debug, Deserialize)]
 struct Lifecycle {
     process_id: String,
     event: String,
     exit_code: Option<i64>,
     activity: Option<String>,
+    mouse: Option<MouseReporting>,
+    text: Option<String>,
 }
 
 /// Runs until every host connection has closed. Call it inside the
 /// application's context: it writes `app.db`.
-pub async fn consume(terminals: Inject<Terminals>, mut frames: mpsc::Receiver<Frame>) {
+pub async fn consume(
+    terminals: Inject<Terminals>,
+    sockets: Sockets,
+    mut frames: mpsc::Receiver<Frame>,
+) {
     let exits = Arc::new(ExitHandler::default());
     while let Some(frame) = frames.recv().await {
+        if frame.kind == DAMAGE {
+            match damage_process_id(&frame.payload) {
+                Some(process_id) => {
+                    let process_id = process_id.to_owned();
+                    sockets.send_frame(&process_id, Bytes::from(frame.payload));
+                }
+                None => tracing::warn!("a terminal host sent an unreadable damage frame"),
+            }
+            continue;
+        }
         if frame.kind != LIFECYCLE {
             continue;
         }
@@ -41,6 +64,26 @@ pub async fn consume(terminals: Inject<Terminals>, mut frames: mpsc::Receiver<Fr
             }
         };
         match (lifecycle.event.as_str(), lifecycle.activity) {
+            ("mouse_mode", _) => sockets.send_to_subscribers(
+                &lifecycle.process_id,
+                &ServerEvent::TerminalLifecycle(TerminalMouseMode {
+                    process_id: lifecycle.process_id.clone(),
+                    event: lifecycle.event.clone(),
+                    mouse: lifecycle.mouse.unwrap_or_default(),
+                }),
+            ),
+            ("clipboard", _) => {
+                if let Some(text) = lifecycle.text {
+                    sockets.send_to_controller(
+                        &lifecycle.process_id,
+                        &ServerEvent::TerminalClientRequest(TerminalClipboard {
+                            process_id: lifecycle.process_id.clone(),
+                            kind: "clipboard".to_owned(),
+                            text,
+                        }),
+                    );
+                }
+            }
             // An auto-restart spawns a terminal, which waits on the host;
             // frames for other terminals keep flowing meanwhile.
             ("exit", _) => {
@@ -63,4 +106,11 @@ pub async fn consume(terminals: Inject<Terminals>, mut frames: mpsc::Receiver<Fr
             _ => {}
         }
     }
+}
+
+fn damage_process_id(payload: &[u8]) -> Option<&str> {
+    let length = payload.get(DAMAGE_PROCESS_ID_OFFSET..DAMAGE_PROCESS_ID_OFFSET + 2)?;
+    let length = usize::from(u16::from_le_bytes([length[0], length[1]]));
+    let start = DAMAGE_PROCESS_ID_OFFSET + 2;
+    std::str::from_utf8(payload.get(start..start + length)?).ok()
 }
