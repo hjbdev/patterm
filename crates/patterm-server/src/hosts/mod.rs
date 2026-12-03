@@ -58,8 +58,10 @@ pub enum HostError {
     ConnectionLost,
     #[error("host protocol error: {0}")]
     Protocol(String),
+    /// Installing, checking or starting a host: its binary, directories and
+    /// systemd units.
     #[error("{0}")]
-    Systemd(String),
+    Setup(String),
 }
 
 impl HostError {
@@ -134,14 +136,14 @@ impl Supervisor {
     /// installed into its private directory.
     pub async fn current(&self, role: Role) -> Result<Generation, HostError> {
         let binary = tokio::fs::read(&self.binary).await.map_err(|error| {
-            HostError::Systemd(format!(
+            HostError::Setup(format!(
                 "patterm-host is missing at {}: {error}",
                 self.binary.display()
             ))
         })?;
         let generation = self.generation(role, hex(&Sha256::digest(&binary)[..6]));
         if generation.socket().as_os_str().len() > MAX_SOCKET_PATH {
-            return Err(HostError::Systemd(
+            return Err(HostError::Setup(
                 "the data directory's path is too long for host sockets".to_owned(),
             ));
         }
@@ -151,7 +153,7 @@ impl Supervisor {
         match tokio::fs::read(generation.binary()).await {
             Ok(installed) if installed == binary => {}
             Ok(_) => {
-                return Err(HostError::Systemd(format!(
+                return Err(HostError::Setup(format!(
                     "{} doesn't match its generation",
                     generation.binary().display()
                 )));
@@ -353,7 +355,7 @@ async fn private_directory(directory: &Path) -> Result<(), HostError> {
         || metadata.uid() != nix::unistd::getuid().as_raw()
         || metadata.mode() & 0o077 != 0
     {
-        return Err(HostError::Systemd(format!(
+        return Err(HostError::Setup(format!(
             "{} must be a private directory owned by the Patterm user",
             directory.display()
         )));
@@ -384,7 +386,7 @@ async fn command(program: &str, args: &[&str]) -> Result<std::process::Output, H
         Command::new(program).args(args).kill_on_drop(true).output(),
     )
     .await
-    .map_err(|_| HostError::Systemd(format!("{program} didn't finish in time")))?;
+    .map_err(|_| HostError::Setup(format!("{program} didn't finish in time")))?;
     Ok(output?)
 }
 
@@ -400,7 +402,7 @@ async fn systemctl(program: &str, args: &[String]) -> Result<std::process::Outpu
 
 fn failure(program: &str, output: &std::process::Output) -> HostError {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    HostError::Systemd(format!(
+    HostError::Setup(format!(
         "{program} failed ({}): {}; check the systemd user journal",
         output.status,
         stderr.trim()
