@@ -4,7 +4,7 @@
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fancy_regex::{Captures, Regex};
+use fancy_regex::{Captures, Regex, RegexBuilder};
 use serde_json::Value;
 
 use crate::js;
@@ -72,7 +72,9 @@ static PATTERNS: LazyLock<Vec<(Regex, bool)>> = LazyLock::new(|| {
         ),
     ]
     .into_iter()
-    .filter_map(|(pattern, keeps)| match Regex::new(&pattern) {
+    // No backtracking limit, as in JavaScript: these patterns backtrack in
+    // linear time, and the default limit fails on multi-megabyte tool output.
+    .filter_map(|(pattern, keeps)| match RegexBuilder::new(&pattern).backtrack_limit(usize::MAX).build() {
         Ok(regex) => Some((regex, keeps)),
         Err(error) => {
             tracing::error!(%error, "a secret pattern did not compile");
@@ -133,7 +135,7 @@ impl Redactor {
         }
         for (pattern, keeps) in PATTERNS.iter() {
             let mut matched = 0;
-            let replaced = pattern.replace_all(&text, |captures: &Captures<'_>| {
+            let replaced = pattern.try_replacen(&text, 0, |captures: &Captures<'_>| {
                 matched += 1;
                 if !keeps {
                     return REDACTED.to_owned();
@@ -141,6 +143,14 @@ impl Redactor {
                 let group = |n| captures.get(n).map_or("", |m| m.as_str());
                 format!("{}{REDACTED}{}", group(1), group(2))
             });
+            let Ok(replaced) = replaced else {
+                // Text that cannot be scanned is withheld whole.
+                tracing::warn!("a secret pattern failed; redacting the whole field");
+                return Redacted {
+                    text: REDACTED.to_owned(),
+                    count: count + 1,
+                };
+            };
             if matched > 0 {
                 count += matched;
                 text = replaced.into_owned();
