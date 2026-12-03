@@ -1,0 +1,123 @@
+//! Writes the client API's TypeScript bindings to `resources/js/api/generated/`.
+//!
+//! One test exports every type, rather than ts-rs's `#[ts(export)]` test per
+//! type, so the files can be finished before they're written: ts-rs leaves a
+//! trailing space before each doc comment. A test run then rewrites the
+//! bindings only when a type has changed.
+
+use std::path::Path;
+
+use ts_rs::{Config, TS};
+
+use crate::*;
+
+/// Exports `$type` and the types it uses into `config`'s directory.
+macro_rules! export {
+    ($config:expr, [$($type:ty,)+]) => {
+        $(<$type as TS>::export_all($config).expect(stringify!($type));)+
+    };
+}
+
+#[test]
+fn export_bindings() {
+    let staging = tempfile::tempdir().expect("staging directory");
+    let config = Config::new().with_out_dir(staging.path());
+    // Every type the client imports. A type left out still exports when a
+    // listed one uses it; one nothing uses has no binding, and the client's
+    // typecheck says so.
+    export!(
+        &config,
+        [
+            changes::ChangeTopic,
+            directories::DirectoryQuery,
+            directories::DirectoryListing,
+            directories::DirectoryEntry,
+            error::ApiError,
+            palette::CommandContext,
+            palette::CommandList,
+            palette::CommandGroup,
+            palette::CommandKind,
+            palette::Command,
+            palette::CommandInput,
+            palette::CommandTarget,
+            palette::CommandResult,
+            palette::Navigate,
+            palette::RendererAction,
+            palette::RunCommand,
+            processes::ProcessKind,
+            processes::ProcessStatus,
+            processes::Activity,
+            processes::Process,
+            processes::CreateProcess,
+            processes::CreatedProcess,
+            processes::UpdateProcess,
+            processes::UpdatedProcess,
+            processes::RenameProcess,
+            processes::StoppedProcess,
+            processes::ClosedProcesses,
+            projects::Project,
+            projects::ProjectKind,
+            projects::NewProject,
+            projects::CreatedProject,
+            projects::ProjectRename,
+            projects::ProjectLogo,
+            projects::LogoCandidates,
+            projects::LogoCandidate,
+            session::ServerSession,
+            session::SignIn,
+            session::SignedIn,
+            session::PasswordChange,
+            session::PasswordState,
+            settings::AppearanceSettings,
+            settings::UiFont,
+            settings::UiFontPreset,
+            settings::TerminalFont,
+            settings::TerminalFontPreset,
+            settings::ConversationWidth,
+            settings::ConversationBreakout,
+            settings::DiffViewer,
+            settings::WorkspaceLayout,
+            settings::SidebarState,
+            socket::SocketRequest,
+            socket::SocketReply,
+            socket::ServerEvent,
+            socket::ControlChange,
+            socket::TerminalMouseMode,
+            socket::MouseReporting,
+            socket::TerminalClipboard,
+            terminals::TerminalSubscribe,
+            terminals::TerminalSize,
+            terminals::TerminalSubscribed,
+            terminals::TerminalResize,
+            terminals::TerminalConfigure,
+            terminals::TerminalRequest,
+            workbench::WorkbenchSnapshot,
+            workbench::ProjectWorkbench,
+            workbench::WorkbenchProject,
+            workbench::WorkbenchSince,
+            workbench::WorkbenchRead,
+            workbench::WorkbenchPatch,
+            workbench::WorkbenchChanges,
+            workbench::ProjectsPatch,
+            workbench::ProjectPatch,
+            workbench::KeyedPatch,
+            workbench::Placed,
+            workbench::WorkbenchRecordQuery,
+            workbench::WorkbenchRecord,
+        ]
+    );
+
+    let generated = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/js/api/generated");
+    for entry in std::fs::read_dir(staging.path()).expect("staged bindings") {
+        let staged = entry.expect("staged binding").path();
+        let exported = std::fs::read_to_string(&staged).expect("binding");
+        let finished: String = exported
+            .lines()
+            .map(|line| format!("{}\n", line.trim_end()))
+            .collect();
+        let target = generated.join(staged.file_name().expect("file name"));
+        if std::fs::read_to_string(&target).ok().as_deref() != Some(finished.as_str()) {
+            std::fs::write(&target, finished).expect("write binding");
+        }
+    }
+}

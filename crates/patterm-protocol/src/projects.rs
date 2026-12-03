@@ -5,7 +5,7 @@ use ts_rs::TS;
 /// A project the owner works in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "projects.ts")]
+#[ts(export_to = "projects.ts")]
 pub struct Project {
     pub id: String,
     pub name: String,
@@ -18,7 +18,7 @@ pub struct Project {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export, export_to = "projects.ts")]
+#[ts(export_to = "projects.ts")]
 pub enum ProjectKind {
     /// A folder the owner added, usually a repository.
     Workspace,
@@ -29,7 +29,7 @@ pub enum ProjectKind {
 /// Adds a folder as a project. Adding one that is already a project returns it.
 #[derive(Clone, Debug, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "projects.ts")]
+#[ts(export_to = "projects.ts")]
 pub struct NewProject {
     /// Absolute, or starting with `~/`.
     pub path: String,
@@ -45,7 +45,7 @@ pub struct NewProject {
 
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "projects.ts")]
+#[ts(export_to = "projects.ts")]
 pub struct CreatedProject {
     pub project: Project,
     /// The folder was already a project.
@@ -54,7 +54,7 @@ pub struct CreatedProject {
 }
 
 #[derive(Clone, Debug, Deserialize, TS)]
-#[ts(export, export_to = "projects.ts")]
+#[ts(export_to = "projects.ts")]
 pub struct ProjectRename {
     #[ts(type = "string")]
     pub name: ProjectName,
@@ -89,7 +89,7 @@ impl<'de> Deserialize<'de> for ProjectName {
 
 /// Sets a project's logo, or removes it with `null`.
 #[derive(Clone, Debug, TS)]
-#[ts(export, export_to = "projects.ts")]
+#[ts(export_to = "projects.ts")]
 pub struct ProjectLogo {
     /// A PNG, JPEG or WebP data URL of at most 64 KiB.
     pub logo: Option<String>,
@@ -117,14 +117,14 @@ impl<'de> Deserialize<'de> for ProjectLogo {
 
 /// Image files in a project that look like its logo, best first.
 #[derive(Clone, Debug, Serialize, TS)]
-#[ts(export, export_to = "projects.ts")]
+#[ts(export_to = "projects.ts")]
 pub struct LogoCandidates {
     pub candidates: Vec<LogoCandidate>,
 }
 
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "projects.ts")]
+#[ts(export_to = "projects.ts")]
 pub struct LogoCandidate {
     /// Relative to the project's folder.
     pub path: String,

@@ -8,7 +8,7 @@ use ts_rs::TS;
 /// Where the client is. Integrated agents have no terminal, so the routed
 /// session or process, not the terminal, names the current item.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
-#[ts(export, export_to = "palette.ts")]
+#[ts(export_to = "palette.ts")]
 pub struct CommandContext {
     #[serde(default)]
     pub active_project_id: Option<String>,
@@ -25,14 +25,14 @@ pub struct CommandContext {
 }
 
 #[derive(Clone, Debug, Serialize, TS)]
-#[ts(export, export_to = "palette.ts")]
+#[ts(export_to = "palette.ts")]
 pub struct CommandList {
     pub commands: Vec<Command>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export, export_to = "palette.ts")]
+#[ts(export_to = "palette.ts")]
 pub enum CommandGroup {
     Current,
     Agent,
@@ -48,7 +48,7 @@ pub enum CommandGroup {
 /// a `page` row opens its actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export, export_to = "palette.ts")]
+#[ts(export_to = "palette.ts")]
 pub enum CommandKind {
     Backend,
     Navigate,
@@ -58,7 +58,7 @@ pub enum CommandKind {
 
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "palette.ts")]
+#[ts(export_to = "palette.ts")]
 pub struct Command {
     pub id: String,
     pub label: String,
@@ -101,7 +101,7 @@ pub struct Command {
 }
 
 #[derive(Clone, Debug, Serialize, TS)]
-#[ts(export, export_to = "palette.ts")]
+#[ts(export_to = "palette.ts")]
 pub struct CommandInput {
     /// `text` or `process-form`.
     #[serde(rename = "type")]
@@ -117,7 +117,7 @@ pub struct CommandInput {
 
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "palette.ts")]
+#[ts(export_to = "palette.ts")]
 pub struct CommandTarget {
     /// `process` or `project`.
     pub kind: String,
@@ -129,7 +129,7 @@ pub struct CommandTarget {
 
 #[derive(Clone, Debug, Default, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "palette.ts")]
+#[ts(export_to = "palette.ts")]
 pub struct CommandResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -153,7 +153,7 @@ pub struct CommandResult {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "palette.ts")]
+#[ts(export_to = "palette.ts")]
 pub struct Navigate {
     pub project_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -172,7 +172,7 @@ pub struct Navigate {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "palette.ts")]
+#[ts(export_to = "palette.ts")]
 pub enum RendererAction {
     Settings,
     WorkspaceSearch,
@@ -183,7 +183,7 @@ pub enum RendererAction {
 }
 
 #[derive(Clone, Debug, Deserialize, TS)]
-#[ts(export, export_to = "palette.ts")]
+#[ts(export_to = "palette.ts")]
 pub struct RunCommand {
     pub id: String,
     #[serde(default)]

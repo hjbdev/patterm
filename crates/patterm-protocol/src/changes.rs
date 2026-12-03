@@ -7,7 +7,7 @@ use ts_rs::TS;
 /// signals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export, export_to = "changes.ts")]
+#[ts(export_to = "changes.ts")]
 pub enum ChangeTopic {
     Workbench,
     Context,

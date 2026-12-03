@@ -277,24 +277,24 @@ in `ProjectWorkbench`; the diff works on JSON, so it needs no change.
 ## Adding an endpoint
 
 1. Put the request and response types in `patterm-protocol`, deriving
-   `Serialize`, `Deserialize` and `TS` with `#[ts(export, export_to =
-   "<area>.ts")]`. A field whose Rust type has its own serde form, such as
+   `Serialize`, `Deserialize` and `TS` with `#[ts(export_to =
+   "<area>.ts")]`, and add each type the client imports to the list in
+   `src/bindings.rs`. A field whose Rust type has its own serde form, such as
    `Bounded`, needs `#[ts(type = "number")]`.
 2. Write the action in `patterm-server`, returning `laravel::Result`. Dispatch
    `DataChanged` with the topics a change makes stale.
 3. Add the handler under `src/http/` and register it in `api_routes` (behind
    `require_sign_in` unless sign-in itself needs it). Writes use `PUT` for a
    whole value, `POST` for an operation.
-4. Run `mbx test -p patterm-protocol`. ts-rs writes the bindings to
-   `resources/js/api/generated/` (`.cargo/config.toml` sets
-   `TS_RS_EXPORT_DIR`). ts-rs leaves trailing spaces before doc comments, so
-   strip them with `sed -i 's/[[:space:]]*$//' resources/js/api/generated/*.ts`,
-   then commit them.
+4. Run `mbx test -p patterm-protocol`. Its `export_bindings` test writes the
+   finished bindings to `resources/js/api/generated/`, rewriting a file only
+   when its types changed, so an ordinary test run leaves no diff. Commit
+   them.
 5. Call it from the client through `resources/js/api/client.ts`
    (`apiRequest<T>`), importing the generated types.
 
 ts-rs was chosen over specta: ts-rs 12 is stable, MIT, follows serde's
-attributes, and exports through `cargo test` with no build step; specta 2 has
+attributes, and exports from a test with no build step; specta 2 has
 been a release candidate for a long time and needs an export binary.
 
 ## Contract tests

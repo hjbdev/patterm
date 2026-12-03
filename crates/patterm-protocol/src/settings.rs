@@ -12,7 +12,7 @@ use crate::Bounded;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default, rename_all = "camelCase")]
-#[ts(export, export_to = "settings.ts")]
+#[ts(export_to = "settings.ts")]
 pub struct AppearanceSettings {
     pub ui_font: UiFont,
     pub terminal_font: TerminalFont,
@@ -59,7 +59,7 @@ impl Default for AppearanceSettings {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default, rename_all = "camelCase")]
-#[ts(export, export_to = "settings.ts")]
+#[ts(export_to = "settings.ts")]
 pub struct UiFont {
     pub preset: UiFontPreset,
     #[ts(type = "string")]
@@ -68,7 +68,7 @@ pub struct UiFont {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export, export_to = "settings.ts")]
+#[ts(export_to = "settings.ts")]
 pub enum UiFontPreset {
     #[default]
     Inter,
@@ -81,7 +81,7 @@ pub enum UiFontPreset {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default, rename_all = "camelCase")]
-#[ts(export, export_to = "settings.ts")]
+#[ts(export_to = "settings.ts")]
 pub struct TerminalFont {
     pub preset: TerminalFontPreset,
     #[ts(type = "string")]
@@ -90,7 +90,7 @@ pub struct TerminalFont {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export, export_to = "settings.ts")]
+#[ts(export_to = "settings.ts")]
 pub enum TerminalFontPreset {
     #[default]
     JetbrainsNerd,
@@ -123,7 +123,7 @@ impl<'de> Deserialize<'de> for FontFamily {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export, export_to = "settings.ts")]
+#[ts(export_to = "settings.ts")]
 pub enum ConversationWidth {
     Narrow,
     #[default]
@@ -134,7 +134,7 @@ pub enum ConversationWidth {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export, export_to = "settings.ts")]
+#[ts(export_to = "settings.ts")]
 pub enum ConversationBreakout {
     #[default]
     Off,
@@ -145,7 +145,7 @@ pub enum ConversationBreakout {
 /// How the worktree diff viewer lays out a review.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export, export_to = "settings.ts")]
+#[ts(export_to = "settings.ts")]
 pub enum DiffViewer {
     /// A file tree.
     #[default]
@@ -156,7 +156,7 @@ pub enum DiffViewer {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default, rename_all = "camelCase")]
-#[ts(export, export_to = "settings.ts")]
+#[ts(export_to = "settings.ts")]
 pub struct WorkspaceLayout {
     #[ts(type = "number")]
     pub terminal_width_percent: Bounded<30, 100>,
@@ -173,7 +173,7 @@ impl Default for WorkspaceLayout {
 /// Which sidebar projects and sections are expanded.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default, rename_all = "camelCase")]
-#[ts(export, export_to = "settings.ts")]
+#[ts(export_to = "settings.ts")]
 pub struct SidebarState {
     pub projects: Vec<String>,
     pub sections: Vec<String>,

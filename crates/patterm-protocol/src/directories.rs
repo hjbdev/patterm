@@ -5,7 +5,7 @@ use ts_rs::TS;
 
 #[derive(Clone, Debug, Default, Deserialize, TS)]
 #[serde(default, rename_all = "camelCase")]
-#[ts(export, export_to = "directories.ts")]
+#[ts(export_to = "directories.ts")]
 pub struct DirectoryQuery {
     /// Absolute or `~/…`; the home folder when empty.
     #[ts(optional, as = "Option<String>")]
@@ -18,7 +18,7 @@ pub struct DirectoryQuery {
 }
 
 #[derive(Clone, Debug, Serialize, TS)]
-#[ts(export, export_to = "directories.ts")]
+#[ts(export_to = "directories.ts")]
 pub struct DirectoryListing {
     pub path: String,
     /// None at the root.
@@ -31,7 +31,7 @@ pub struct DirectoryListing {
 }
 
 #[derive(Clone, Debug, Serialize, TS)]
-#[ts(export, export_to = "directories.ts")]
+#[ts(export_to = "directories.ts")]
 pub struct DirectoryEntry {
     pub name: String,
     pub path: String,

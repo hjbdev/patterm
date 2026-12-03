@@ -9,7 +9,7 @@ use crate::changes::ChangeTopic;
 
 /// A request from the client. `id` comes back on its reply.
 #[derive(Clone, Debug, Deserialize, TS)]
-#[ts(export, export_to = "socket.ts")]
+#[ts(export_to = "socket.ts")]
 pub struct SocketRequest {
     #[ts(type = "number")]
     pub id: u64,
@@ -22,7 +22,7 @@ pub struct SocketRequest {
 /// The reply to one request: its result, or an error to show.
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(untagged)]
-#[ts(export, export_to = "socket.ts")]
+#[ts(export_to = "socket.ts")]
 pub enum SocketReply {
     Result {
         #[ts(type = "number")]
@@ -42,7 +42,7 @@ pub enum SocketReply {
 /// Something that happened on the server, sent to every client it concerns.
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(tag = "event", content = "payload", rename_all = "kebab-case")]
-#[ts(export, export_to = "socket.ts")]
+#[ts(export_to = "socket.ts")]
 pub enum ServerEvent {
     DataChanged {
         topics: Vec<ChangeTopic>,
@@ -62,7 +62,7 @@ pub enum ServerEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "socket.ts")]
+#[ts(export_to = "socket.ts")]
 pub struct ControlChange {
     pub process_id: String,
     pub controlling: bool,
@@ -70,7 +70,7 @@ pub struct ControlChange {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "socket.ts")]
+#[ts(export_to = "socket.ts")]
 pub struct TerminalMouseMode {
     pub process_id: String,
     /// Always `mouse_mode`.
@@ -81,7 +81,7 @@ pub struct TerminalMouseMode {
 /// Which mouse events the terminal program asked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default)]
-#[ts(export, export_to = "socket.ts")]
+#[ts(export_to = "socket.ts")]
 pub struct MouseReporting {
     pub click: bool,
     pub drag: bool,
@@ -91,7 +91,7 @@ pub struct MouseReporting {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "socket.ts")]
+#[ts(export_to = "socket.ts")]
 pub struct TerminalClipboard {
     pub process_id: String,
     /// Always `clipboard`.

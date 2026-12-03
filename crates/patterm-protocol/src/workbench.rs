@@ -11,7 +11,7 @@ use crate::settings::SidebarState;
 
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct WorkbenchSnapshot {
     pub projects: Vec<ProjectWorkbench>,
     /// Installed agent CLIs. Empty until M4.
@@ -26,7 +26,7 @@ pub struct WorkbenchSnapshot {
 /// `worktrees` and `timers` (M3) stay empty until their milestones.
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct ProjectWorkbench {
     pub project: WorkbenchProject,
     #[ts(type = "unknown[]")]
@@ -41,7 +41,7 @@ pub struct ProjectWorkbench {
 
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct WorkbenchProject {
     #[serde(flatten)]
     pub project: Project,
@@ -53,7 +53,7 @@ pub struct WorkbenchProject {
 
 /// `GET /api/workbench`: the version a client holds, if any.
 #[derive(Clone, Debug, Default, Deserialize, TS)]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct WorkbenchSince {
     #[serde(default)]
     #[ts(optional)]
@@ -67,7 +67,7 @@ pub struct WorkbenchSince {
 /// snapshot when the server restarted or no longer keeps those patches.
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(untagged)]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub enum WorkbenchRead {
     Current {
         epoch: String,
@@ -93,7 +93,7 @@ pub enum WorkbenchRead {
 /// One workbench change. `epoch` names one server run; versions restart
 /// with each.
 #[derive(Clone, Debug, Serialize, TS)]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct WorkbenchPatch {
     pub epoch: String,
     #[ts(type = "number")]
@@ -106,7 +106,7 @@ pub struct WorkbenchPatch {
 /// New projects arrive whole; changed ones carry list patches only.
 #[derive(Clone, Debug, Default, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct WorkbenchChanges {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -123,7 +123,7 @@ pub struct WorkbenchChanges {
 }
 
 #[derive(Clone, Debug, Default, Serialize, TS)]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct ProjectsPatch {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<String>>", optional)]
@@ -143,7 +143,7 @@ pub struct ProjectsPatch {
 /// list that changed.
 #[derive(Clone, Debug, Default, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct ProjectPatch {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,7 +168,7 @@ pub struct ProjectPatch {
 /// when null. `order` lists every key, sent only when kept items moved.
 /// `replace` is the whole list, sent when keys are not unique.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, TS)]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct KeyedPatch {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<String>>", optional)]
@@ -185,7 +185,7 @@ pub struct KeyedPatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct Placed {
     #[ts(type = "unknown")]
     pub item: Value,
@@ -194,7 +194,7 @@ pub struct Placed {
 
 /// `GET /api/workbench/record`: a process the snapshot may no longer list.
 #[derive(Clone, Debug, Deserialize, TS)]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct WorkbenchRecordQuery {
     pub project_id: String,
     #[serde(default)]
@@ -206,7 +206,7 @@ pub struct WorkbenchRecordQuery {
 }
 
 #[derive(Clone, Debug, Serialize, TS)]
-#[ts(export, export_to = "workbench.ts")]
+#[ts(export_to = "workbench.ts")]
 pub struct WorkbenchRecord {
     /// Always null until M4.
     #[ts(type = "null")]
