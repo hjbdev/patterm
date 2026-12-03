@@ -10,15 +10,13 @@ fn main() {
     println!("cargo:rerun-if-changed={SOURCE}");
 
     // Release even in debug builds: unoptimised inference is unusably slow.
-    // GGML_NATIVE targets this machine's CPU; the server is built on the host
-    // it runs on. Vectors depend on the compiler as well as the source: GCC
-    // 11.4, which built node-llama-cpp's binaries, reproduces the stored
-    // vectors bit for bit, and GCC 16 differs in ggml-cpu/ops.cpp by a cosine
-    // of about 1e-4.
-    let out = cmake::Config::new(SOURCE)
+    // Vectors depend on the compiler as well as the source: GCC 11.4, which
+    // built node-llama-cpp's binaries, reproduces the stored vectors bit for
+    // bit, and GCC 16 differs in ggml-cpu/ops.cpp by a cosine of about 1e-4.
+    let mut config = cmake::Config::new(SOURCE);
+    config
         .profile("Release")
         .define("BUILD_SHARED_LIBS", "OFF")
-        .define("GGML_NATIVE", "ON")
         .define("GGML_OPENMP", "OFF")
         .define("LLAMA_BUILD_COMMON", "OFF")
         .define("LLAMA_BUILD_TESTS", "OFF")
@@ -26,8 +24,23 @@ fn main() {
         .define("LLAMA_BUILD_TOOLS", "OFF")
         .define("LLAMA_BUILD_SERVER", "OFF")
         .define("LLAMA_BUILD_APP", "OFF")
-        .build_target("llama")
-        .build();
+        .build_target("llama");
+    // A binary built for one CPU can stop with an illegal instruction on
+    // another, so x86-64 builds target x86-64-v3 (AVX2, FMA, F16C, BMI2),
+    // node-llama-cpp's haswell variant. PATTERM_LLAMA_NATIVE=1 builds for
+    // this machine instead, for local use only.
+    println!("cargo:rerun-if-env-changed=PATTERM_LLAMA_NATIVE");
+    if std::env::var("PATTERM_LLAMA_NATIVE").is_ok_and(|value| value == "1") {
+        config.define("GGML_NATIVE", "ON");
+    } else {
+        config.define("GGML_NATIVE", "OFF");
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+            for feature in ["SSE42", "AVX", "AVX2", "FMA", "F16C", "BMI2"] {
+                config.define(format!("GGML_{feature}"), "ON");
+            }
+        }
+    }
+    let out = config.build();
 
     cc::Build::new()
         .file("bridge.c")
