@@ -1,5 +1,6 @@
 import { pickServerDirectory } from './lib/directoryPicker';
-import { ApiRequestError, commandsApi, errorMessage, settingsApi, timersApi, workbenchApi } from './api/client';
+import { ApiRequestError, commandsApi, errorMessage, notificationsApi, settingsApi, workbenchApi } from './api/client';
+import type { NotificationListQuery, NotificationRead, NotificationResolve } from './api/generated/notifications';
 import type { CommandContext, RunCommand } from './api/generated/palette';
 import type { AppearanceSettings } from './api/generated/settings';
 import type { SetTimer } from './api/generated/timers';
@@ -328,10 +329,10 @@ function createBrowserApi(): Window['patterm'] {
     },
     onWorkbenchPatch: (handler) => listen(workbenchPatches, handler),
     onDataChanged: (handler) => listen(dataChanges, handler),
-    notificationState: () => rpc('patterm:notifications:state'),
-    notificationsList: (args) => rpc('patterm:notifications:list', args),
-    notificationsRead: (args) => rpc('patterm:notifications:read', args),
-    notificationsResolve: (args) => rpc('patterm:notifications:resolve', args),
+    notificationState: () => api(notificationsApi.state()),
+    notificationsList: (args) => api(notificationsApi.list((args ?? {}) as NotificationListQuery)),
+    notificationsRead: (args) => api(notificationsApi.read(args as NotificationRead)),
+    notificationsResolve: (args) => api(notificationsApi.resolve(args as NotificationResolve)),
     notificationTest: () => rpc('patterm:notifications:test'),
     notificationSettings: () => rpc('patterm:settings:notifications:get'),
     notificationSettingsUpdate: (value) => rpc('patterm:settings:notifications:update', value),
