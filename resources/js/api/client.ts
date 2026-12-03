@@ -6,7 +6,7 @@ import type { UpdateApplied, UpdateSettingsChange, UpdateState } from './generat
 import type { BrowserFrame, BrowserState } from './generated/browser';
 import type { ApiError } from './generated/error';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
-import type { CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, NotificationPage, NotificationRead, NotificationResolve, NotificationState, NotificationsUpdated } from './generated/notifications';
+import type { HarnessModelCatalog, HarnessPresetSettings, TranscriptImage } from './generated/harnesses';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
@@ -102,6 +102,15 @@ export const notificationsApi = {
   list: (input: NotificationListQuery = {}) => apiRequest<NotificationPage>('GET', `/api/notifications${query(input)}`),
   read: (input: NotificationRead) => apiRequest<NotificationsUpdated>('POST', '/api/notifications/read', input),
   resolve: (input: NotificationResolve) => apiRequest<NotificationsUpdated>('POST', '/api/notifications/resolve', input)
+};
+
+export const harnessApi = {
+  presets: () => apiRequest<HarnessPresetSettings>('GET', '/api/settings/harness-presets'),
+  updatePresets: (value: HarnessPresetSettings) => apiRequest<HarnessPresetSettings>('PUT', '/api/settings/harness-presets', value),
+  models: () => apiRequest<HarnessModelCatalog>('GET', '/api/harnesses/models'),
+  refreshModels: () => apiRequest<HarnessModelCatalog>('POST', '/api/harnesses/models/refresh'),
+  // A stored Integrated transcript image by its hash.
+  transcriptImage: (sha256: string) => apiRequest<TranscriptImage>('GET', `/api/transcript-images/${id(sha256)}`)
 };
 
 export const workbenchApi = {

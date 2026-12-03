@@ -1,6 +1,6 @@
 import { pickServerDirectory } from './lib/directoryPicker';
-import { ApiRequestError, commandsApi, errorMessage, notificationsApi, settingsApi, workbenchApi } from './api/client';
-import type { NotificationListQuery, NotificationRead, NotificationResolve } from './api/generated/notifications';
+import { ApiRequestError, commandsApi, errorMessage, harnessApi, settingsApi, workbenchApi } from './api/client';
+import type { HarnessPresetSettings } from './api/generated/harnesses';
 import type { CommandContext, RunCommand } from './api/generated/palette';
 import type { AppearanceSettings } from './api/generated/settings';
 import type { SetTimer } from './api/generated/timers';
@@ -315,10 +315,11 @@ function createBrowserApi(): Window['patterm'] {
     autoSummarySettingsUpdate: (value) => rpc('patterm:settings:summaries:update', value),
     autoSummaryTest: (value) => rpc('patterm:settings:summaries:test', value),
     appearanceSettingsUpdate: (value) => api(settingsApi.updateAppearance(value as AppearanceSettings)),
-    harnessPresets: () => rpc('patterm:settings:harness-presets:get'),
-    harnessPresetsUpdate: (value) => rpc('patterm:settings:harness-presets:update', value),
-    harnessModels: () => rpc('patterm:harness:models:get'),
-    harnessModelsRefresh: () => rpc('patterm:harness:models:refresh'),
+    harnessPresets: () => api(harnessApi.presets()),
+    harnessPresetsUpdate: (value) => api(harnessApi.updatePresets(value as HarnessPresetSettings)),
+    harnessModels: () => api(harnessApi.models()),
+    harnessModelsRefresh: () => api(harnessApi.refreshModels()),
+    transcriptImage: (sha256) => api(harnessApi.transcriptImage(sha256)),
     workspaceLayout: async () => localRead('layout') ?? await api(settingsApi.layout()),
     workspaceLayoutUpdate: (value) => localWrite('layout', value),
     commandsList: (context) => api(commandsApi.list(context as CommandContext)),

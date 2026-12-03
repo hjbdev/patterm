@@ -31,7 +31,7 @@ export async function transcriptImageData(sha256: string, projectId?: string): P
   const read = async (tool: 'media_get' | 'integrated_image'): Promise<{ mime: string; data: string } | null> => {
     const result = await (tool === 'media_get'
       ? window.patterm.call('media_get', { project_id: projectId, sha256 })
-      : window.patterm.call('integrated_image', { sha256 })) as { mime?: unknown; data?: unknown } | null;
+      : window.patterm.transcriptImage?.(sha256) ?? window.patterm.call('integrated_image', { sha256 })) as { mime?: unknown; data?: unknown } | null;
     return typeof result?.data === 'string' && typeof result.mime === 'string' && result.mime.startsWith('image/')
       ? { mime: result.mime, data: result.data }
       : null;

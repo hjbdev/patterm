@@ -40,6 +40,8 @@ declare global {
       figureImage?(sha256: string): Promise<Blob>;
       // A figure's stored local video, by hash.
       figureVideo?(sha256: string): Promise<Blob>;
+      // A stored Integrated transcript image's type and base64 bytes.
+      transcriptImage?(sha256: string): Promise<{ mime: string; data: string }>;
       bootstrap(): Promise<unknown>;
       debugLog(event: unknown): void;
       help(tool: string): Promise<unknown>;
