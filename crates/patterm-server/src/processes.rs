@@ -755,10 +755,10 @@ pub async fn send_input(
         .scalar()
         .await?;
     if agent.as_deref() == Some("agent") || session.is_some() {
-        return Err(laravel::abort_with(
-            StatusCode::CONFLICT,
-            "Integrated agent input is unavailable",
-        ));
+        let agents: std::sync::Arc<crate::agents::Agents> =
+            laravel::resolve::<crate::agents::Agents>().await?.into();
+        let sent = agents.input(process_id, text, false).await?;
+        return Ok(serde_json::to_value(sent)?);
     }
     terminals
         .request(

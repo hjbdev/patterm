@@ -326,6 +326,17 @@ impl Agents {
         activity: &str,
         snapshot: bool,
     ) -> laravel::Result<()> {
+        self.set_activity(process_id, activity, snapshot, false)
+            .await
+    }
+
+    pub(crate) async fn set_activity(
+        &self,
+        process_id: &str,
+        activity: &str,
+        snapshot: bool,
+        preserve_attention: bool,
+    ) -> laravel::Result<()> {
         let previous: Option<String> = db::connection(APP_READ)?
             .query("select activity from processes where id = ? and status = 'running' and activity != ?")
             .bind(process_id)
@@ -357,6 +368,7 @@ impl Agents {
             previous,
             activity: activity.to_owned(),
             snapshot,
+            preserve_attention,
         }
         .dispatch()
         .await

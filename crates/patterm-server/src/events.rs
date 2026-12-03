@@ -11,13 +11,16 @@ pub struct DataChanged {
 
 /// An Integrated agent's activity changed, such as from working to waiting
 /// on a permission. `snapshot` says a snapshot read set it rather than a
-/// streamed status.
+/// streamed status. `preserve_attention` says a prompt from someone other
+/// than the user or the agent's parent started the turn, so the agent's
+/// open notices stay open.
 #[derive(Clone, Debug, Event)]
 pub struct ActivityChanged {
     pub process_id: String,
     pub previous: String,
     pub activity: String,
     pub snapshot: bool,
+    pub preserve_attention: bool,
 }
 
 /// What an Integrated agent waits on the user for, read from a snapshot:

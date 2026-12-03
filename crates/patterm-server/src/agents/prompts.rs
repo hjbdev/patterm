@@ -56,6 +56,10 @@ pub struct Resolved {
     pub references: Vec<ResolvedReference>,
     #[serde(default)]
     pub attachments: Vec<ResolvedAttachment>,
+    /// From someone other than the user or the agent's parent: the turn it
+    /// starts leaves the agent's open notices alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_attention: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -385,6 +389,25 @@ impl Agents {
         }
     }
 
+    /// Text typed to an agent by Patterm on someone's behalf: a message,
+    /// a timer's callback, a parent's reply.
+    pub async fn input(
+        self: &Arc<Self>,
+        process_id: &str,
+        text: &str,
+        preserve_attention: bool,
+    ) -> laravel::Result<AgentSent> {
+        self.send(
+            process_id,
+            Resolved {
+                text: text.to_owned(),
+                preserve_attention,
+                ..Resolved::default()
+            },
+        )
+        .await
+    }
+
     /// A command that starts a turn: a native slash command, a goal or a
     /// compaction. It waits its place behind prompts, and a busy agent or
     /// an uncertain send is reported rather than retried.
@@ -435,7 +458,9 @@ impl Agents {
             Err(_) => None,
         };
         if !matches!(waiting.as_deref(), Some("permission" | "question"))
-            && let Err(error) = self.mark_activity(process_id, "working", false).await
+            && let Err(error) = self
+                .set_activity(process_id, "working", false, resolved.preserve_attention)
+                .await
         {
             tracing::debug!(%error, "an agent's activity could not be marked");
         }
