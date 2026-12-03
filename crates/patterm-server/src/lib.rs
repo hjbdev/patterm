@@ -20,6 +20,7 @@ pub mod processes;
 pub mod projects;
 pub mod quit;
 pub mod runtime_lock;
+pub mod session_worktrees;
 pub mod settings;
 pub mod socket;
 pub mod terminals;

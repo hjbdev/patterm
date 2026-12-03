@@ -100,6 +100,46 @@ impl Caller {
         }
     }
 
+    /// A process the caller names, refused when it is outside the
+    /// caller's projects. Workspace callers reach any that exists.
+    pub async fn process_for(&self, process_id: &str) -> laravel::Result<String> {
+        let project: Option<String> = db::connection(APP_READ)?
+            .query("select project_id from processes where id = ?")
+            .bind(process_id)
+            .scalar()
+            .await?;
+        match project {
+            None if self.has_workspace_scope() => {
+                Err(refused(format!("unknown process: {process_id}")))
+            }
+            Some(_) if self.has_workspace_scope() => Ok(process_id.to_owned()),
+            Some(project) if self.reaches(&project).await? => Ok(process_id.to_owned()),
+            _ => Err(refused("process is outside the current caller scope")),
+        }
+    }
+
+    /// A worktree the caller names, refused when it is outside the
+    /// caller's projects. Workspace callers pass any ID through.
+    pub async fn worktree_for(&self, worktree_id: &str) -> laravel::Result<String> {
+        if self.has_workspace_scope() {
+            return Ok(worktree_id.to_owned());
+        }
+        let project: Option<String> = db::connection(APP_READ)?
+            .query("select project_id from worktrees where id = ?")
+            .bind(worktree_id)
+            .scalar()
+            .await?;
+        match project {
+            Some(project) if self.reaches(&project).await? => Ok(worktree_id.to_owned()),
+            _ => Err(refused("worktree is outside the current caller scope")),
+        }
+    }
+
+    /// Its own project, or one in a bot's purview.
+    async fn reaches(&self, project_id: &str) -> laravel::Result<bool> {
+        Ok(project_id == self.project_id || self.purview_allows(project_id).await?)
+    }
+
     /// Whether this bot's settings name `project_id`, a user project.
     pub async fn purview_allows(&self, project_id: &str) -> laravel::Result<bool> {
         let Some(bot_id) = self.bot_id.as_deref().filter(|_| self.is_bot()) else {
@@ -110,7 +150,7 @@ impl Caller {
 }
 
 /// Whether `project_id` is one of the owner's projects, not a bot's.
-async fn is_user_project(project_id: &str) -> laravel::Result<bool> {
+pub async fn is_user_project(project_id: &str) -> laravel::Result<bool> {
     let kind: Option<String> = db::connection(APP_READ)?
         .query("select kind from projects where id = ?")
         .bind(project_id)

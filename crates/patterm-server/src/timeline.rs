@@ -9,7 +9,8 @@ use crate::database::APP;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Actor {
     pub kind: ActorKind,
-    /// The agent's process, for an agent.
+    /// The agent's process or session, for an agent, as the TypeScript
+    /// server recorded each event.
     pub id: Option<String>,
 }
 
