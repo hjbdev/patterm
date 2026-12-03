@@ -49,6 +49,9 @@ struct State {
     history: VecDeque<WorkbenchPatch>,
     /// A change arrived that the current snapshot may not show.
     dirty: bool,
+    /// A rebuild is waiting out its burst. Separate from `dirty`, which a
+    /// failed rebuild leaves set.
+    scheduled: bool,
 }
 
 impl Default for Workbench {
@@ -66,7 +69,11 @@ impl Workbench {
     /// rebuild shortly after; later ones in the burst put it off, up to
     /// `MAX_DELAY`, so a burst publishes one patch.
     pub async fn invalidate(workbench: Inject<Self>) {
-        let pending = std::mem::replace(&mut workbench.state.lock().await.dirty, true);
+        let pending = {
+            let mut state = workbench.state.lock().await;
+            state.dirty = true;
+            std::mem::replace(&mut state.scheduled, true)
+        };
         if pending {
             workbench.invalidated.notify_one();
             return;
@@ -81,6 +88,8 @@ impl Workbench {
                     () = tokio::time::sleep(wait) => break,
                 }
             }
+            // A change from here on schedules the next rebuild.
+            workbench.state.lock().await.scheduled = false;
             if let Err(error) = workbench.flush().await {
                 tracing::warn!(%error, "the workbench could not be rebuilt");
             }
