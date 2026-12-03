@@ -302,8 +302,7 @@ impl CodexDriver {
 /// The key of a `-c` override that would put MCP credentials on the command
 /// line: an inline `env` table or entry, inline `http_headers`, a
 /// `bearer_token`, or a whole server or server table, which could hold any
-/// of them. Values belong in app-server's environment, named by `env_vars`,
-/// `env_http_headers` or `bearer_token_env_var`.
+/// of them. See [`CodexLaunch::config`] for where such values go instead.
 pub(super) fn inline_mcp_secret(entry: &str) -> Option<String> {
     let key = toml_key(entry)?;
     let segments = key_segments(key);

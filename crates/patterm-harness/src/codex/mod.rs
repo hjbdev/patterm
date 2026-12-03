@@ -51,10 +51,16 @@ pub struct CodexLaunch {
     /// identity file live here until the driver stops.
     pub runtime_dir: PathBuf,
     /// `-c` overrides, such as MCP servers. They reach `ps`, so nothing
-    /// private goes here: MCP credentials and the path to the identity live
-    /// in `env`, named by `env_vars`, `env_http_headers` or
-    /// `bearer_token_env_var`. Start refuses inline MCP `env`,
+    /// private goes here, and start refuses inline MCP `env`,
     /// `http_headers` or `bearer_token`, and whole-server tables.
+    ///
+    /// Nor do an upstream server's credentials belong in `env`: Codex hands
+    /// its environment to every shell command it runs. As today, a local
+    /// server with its own environment runs through Patterm's `--mcp-exec`
+    /// shim, which fetches that environment for it alone, and a remote one
+    /// goes through Patterm's proxy and header helper. `env_vars` names
+    /// only Patterm's own launch metadata, such as the path to
+    /// [`identity_file`].
     pub config: Vec<String>,
     /// The agent's MCP identity, written to [`identity_file`] (0600).
     pub identity: Option<String>,
