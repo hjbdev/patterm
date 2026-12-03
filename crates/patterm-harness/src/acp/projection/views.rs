@@ -55,22 +55,28 @@ pub(super) fn pending(items: &[AcpPending]) -> (Vec<Permission>, Vec<FormRequest
                 request_id,
                 request,
                 pair_other_fields,
-            } => forms.push(
-                elicitation::form(&Elicitation {
-                    id: request_id,
-                    message: &request.message,
-                    title: request.title.as_deref(),
-                    source: None,
-                    mode: request.mode.as_deref(),
-                    schema: request.requested_schema.as_ref(),
-                    url: request.url.as_deref(),
-                    pair_other_fields: *pair_other_fields,
-                })
-                .view,
-            ),
+            } => forms.push(form(request_id, request, *pair_other_fields).view),
         }
     }
     (permissions, forms)
+}
+
+/// The form a pending elicitation shows, which also shapes its answer.
+pub(super) fn form(
+    request_id: &str,
+    request: &crate::acp::Elicitation,
+    pair_other_fields: bool,
+) -> elicitation::ElicitationForm {
+    elicitation::form(&Elicitation {
+        id: request_id,
+        message: &request.message,
+        title: request.title.as_deref(),
+        source: None,
+        mode: request.mode.as_deref(),
+        schema: request.requested_schema.as_ref(),
+        url: request.url.as_deref(),
+        pair_other_fields,
+    })
 }
 
 fn permission(id: &str, params: &Value) -> Permission {

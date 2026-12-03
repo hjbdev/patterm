@@ -182,6 +182,27 @@ impl AcpProjection {
         }
     }
 
+    /// The form a pending elicitation shows, to shape its answer to the
+    /// schema's own types.
+    pub fn form(
+        driver: &AcpSnapshot,
+        request_id: &str,
+    ) -> Option<crate::elicitation::ElicitationForm> {
+        driver.pending.iter().find_map(|pending| match pending {
+            crate::acp::AcpPending::Form {
+                request_id: id,
+                request,
+                pair_other_fields,
+            } if id == request_id => Some(views::form(id, request, *pair_other_fields)),
+            _ => None,
+        })
+    }
+
+    /// What the agent is doing, as clients show it.
+    pub fn status(driver: &AcpSnapshot) -> crate::projection::DeliveryStatus {
+        views::status(&driver.status).0
+    }
+
     /// The page before `cursor`, or an error when the cursor is from an
     /// earlier host or names rows no longer kept.
     pub fn older(&self, cursor: &str) -> Result<OlderPage, StaleCursor> {

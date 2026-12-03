@@ -18,9 +18,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+pub use agent_client_protocol_schema::v1::ContentBlock;
 use agent_client_protocol_schema::v1::{
-    ContentBlock, PermissionOptionKind, RequestPermissionRequest, SessionNotification,
-    SessionUpdate, ToolCallContent, ToolCallStatus,
+    PermissionOptionKind, RequestPermissionRequest, SessionNotification, SessionUpdate,
+    ToolCallContent, ToolCallStatus,
 };
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
