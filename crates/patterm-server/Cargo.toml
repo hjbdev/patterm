@@ -38,6 +38,7 @@ minisign-verify = { workspace = true }
 nix = { workspace = true, features = ["process", "signal"] }
 percent-encoding = { workspace = true }
 psychoscript = { workspace = true }
+pulldown-cmark = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 # The MCP proxy's upstream client: streams, no redirects, no system proxy.

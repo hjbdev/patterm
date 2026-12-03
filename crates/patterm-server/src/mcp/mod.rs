@@ -34,14 +34,5 @@ pub struct Call {
 pub fn register(registry: &mut Registry) {
     tools::meta::register(registry);
     tools::project::register(registry);
-    tools::worktrees::register(registry);
-    tools::timers::register(registry);
-    crate::context::operations::register(registry);
-    tools::processes::register(registry);
-    tools::memory::register(registry);
-    tools::session::register(registry);
-    tools::search::register(registry);
-    tools::figures::register(registry);
-    tools::secrets::register(registry);
-    tools::browser::register(registry);
+    tools::attention::register(registry);
 }

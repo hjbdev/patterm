@@ -47,6 +47,8 @@ md-5 = "0.11"
 minisign-verify = "0.3"
 nix = { version = "0.31.4", default-features = false, features = ["fs", "net", "user"] }
 percent-encoding = "2.3.2"
+# Notification text: Markdown read as plain text, as markdown-it did.
+pulldown-cmark = { version = "0.13", default-features = false }
 # Code mode's sandbox; M0.1 matched it against the TypeScript runtime.
 psychoscript = "=0.2.0"
 rand = "0.9.5"

@@ -2,6 +2,7 @@
 //! startup that guards them.
 
 pub mod access;
+pub mod agent_messages;
 pub mod backup;
 pub mod browser;
 pub mod config;
@@ -17,7 +18,7 @@ pub mod hosts;
 pub mod http;
 pub mod lifecycle;
 pub mod mcp;
-pub mod memory;
+pub mod notifications;
 pub mod palette;
 pub mod paths;
 pub mod peer;
@@ -87,8 +88,8 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
                 config.host_binary.clone(),
             ));
             app.instance(Terminals::default());
-            app.instance(mcp::external::service::External::default());
-            app.instance(uploads::Uploads::new(&config.data_dir));
+            // The Integrated session service replaces it (M4).
+            app.instance(agent_messages::AgentMessages::default());
             app.instance(harness::Harnesses::default());
             app.instance(figures::Figures::new(&config.data_dir));
             app.instance(secrets::Secrets::new(&config.data_dir));
@@ -127,8 +128,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
         .with_events(|events, _| {
             events.listen(http::send_data_changes);
             events.listen(workbench::invalidate_on_change);
-            events.listen(secrets::reap_on_change);
-            events.listen(browser::reap_on_change);
+            events.listen(notifications::notifications_changed);
         })
         .with_middleware(|middleware, _| {
             // The API takes JSON as sent: no trimming, no "" -> null.
