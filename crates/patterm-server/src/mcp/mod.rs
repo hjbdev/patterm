@@ -35,4 +35,5 @@ pub fn register(registry: &mut Registry) {
     tools::project::register(registry);
     tools::worktrees::register(registry);
     tools::timers::register(registry);
+    tools::context::register(registry);
 }

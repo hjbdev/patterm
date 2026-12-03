@@ -224,6 +224,20 @@ pub async fn default_worktree_id(session_id: Option<&str>) -> laravel::Result<St
         })
 }
 
+/// The session must be in the actor's project.
+pub async fn require_session(actor: &ContextActor, session_id: &str) -> laravel::Result<()> {
+    let found: Option<i64> = db::connection(APP_READ)?
+        .query("select 1 from sessions where id = ? and project_id = ?")
+        .bind(session_id)
+        .bind(&actor.project_id)
+        .scalar()
+        .await?;
+    match found {
+        Some(_) => Ok(()),
+        None => Err(refused("sessions record not found in this project")),
+    }
+}
+
 /// Both records must be in the actor's project. True when the worktree is
 /// the session's own.
 async fn scoped(
