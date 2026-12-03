@@ -483,12 +483,12 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
                 .bind(id)
                 .statement()
                 .await?;
-                let pty: Option<String> = tx
+                let pty: Option<Option<String>> = tx
                     .query("select pty_process_id from processes where id = ?")
                     .bind(id)
                     .scalar()
                     .await?;
-                current.push(pty);
+                current.push(pty.flatten());
             }
             Ok(current)
         })
