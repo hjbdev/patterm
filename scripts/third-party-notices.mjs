@@ -31,7 +31,23 @@ const overrides = {
   'patchright-core': { license: 'Apache-2.0', file: 'patchright-core.LICENSE' },
   'alloc-stdlib': { license: 'BSD-3-Clause', file: 'alloc-stdlib.LICENSE' },
   'ts-rs': { license: 'MIT', file: 'ts-rs.LICENSE' },
-  'agent-client-protocol-schema': { license: 'Apache-2.0', file: 'agent-client-protocol-schema.LICENSE' }
+  'agent-client-protocol-schema': { license: 'Apache-2.0', file: 'agent-client-protocol-schema.LICENSE' },
+  // The oxc parser crates under psychoscript; the text is the oxc repository's.
+  oxc_allocator: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_ast: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_ast_visit: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_data_structures: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_diagnostics: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_ecmascript: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_estree: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_parser: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_regular_expression: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_semantic: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_span: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_str: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_syntax: { license: 'MIT', file: 'oxc.LICENSE' },
+  // Offered as Apache-2.0 OR GPL-2.0-only; Patterm uses it under Apache-2.0.
+  self_cell: { license: 'Apache-2.0', file: 'self_cell.LICENSE-APACHE' }
 };
 // JavaScript dependencies bundled into the renderer or MCP shim. Keep their
 // complete dependency graphs in the notices even though release installs omit them.

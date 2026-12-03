@@ -179,12 +179,18 @@ fn check(schema: &Value, value: &Value, at: &str) -> Result<(), String> {
             if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
                 && count < min
             {
-                return Err(field(&format!("must have at least {min} items")));
+                return Err(field(&format!(
+                    "must have at least {min} {}",
+                    plural(min, "item")
+                )));
             }
             if let Some(max) = schema.get("maxItems").and_then(Value::as_u64)
                 && count > max
             {
-                return Err(field(&format!("must have at most {max} items")));
+                return Err(field(&format!(
+                    "must have at most {max} {}",
+                    plural(max, "item")
+                )));
             }
             if let Some(item) = schema.get("items") {
                 for (index, entry) in items.iter().enumerate() {
@@ -232,12 +238,18 @@ fn check_string(schema: &Map<String, Value>, text: &str) -> Result<(), String> {
     if let Some(min) = schema.get("minLength").and_then(Value::as_u64)
         && length < min
     {
-        return Err(format!("must be at least {min} characters"));
+        return Err(format!(
+            "must be at least {min} {}",
+            plural(min, "character")
+        ));
     }
     if let Some(max) = schema.get("maxLength").and_then(Value::as_u64)
         && length > max
     {
-        return Err(format!("must be at most {max} characters"));
+        return Err(format!(
+            "must be at most {max} {}",
+            plural(max, "character")
+        ));
     }
     if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
         let fits = regex::Regex::new(pattern).is_ok_and(|pattern| pattern.is_match(text));
@@ -263,6 +275,14 @@ fn check_number(schema: &Map<String, Value>, value: &Value) -> Result<(), String
         return Err(format!("must be at most {max}"));
     }
     Ok(())
+}
+
+fn plural(count: u64, noun: &str) -> String {
+    if count == 1 {
+        noun.to_owned()
+    } else {
+        format!("{noun}s")
+    }
 }
 
 fn is_type(kind: &str, value: &Value) -> bool {

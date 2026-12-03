@@ -25,13 +25,14 @@ laravel = { workspace = true }
 laravel_database = { workspace = true }
 nix = { workspace = true }
 percent-encoding = { workspace = true }
+psychoscript = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 schemars = { workspace = true }
 scrypt = { workspace = true }
 serde = { workspace = true }
 # Tool schemas list arguments in declaration order.
-serde_json = { workspace = true, features = ["preserve_order"] }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -174,10 +175,10 @@ async fn serve(
     mut stopped: watch::Receiver<bool>,
 ) {
     let (read, mut write) = stream.into_split();
-    let (replies, mut queued) = mpsc::channel::<Value>(REPLY_QUEUE);
+    let (replies, mut queued) = mpsc::channel::<String>(REPLY_QUEUE);
     let writer = tokio::spawn(async move {
         while let Some(reply) = queued.recv().await {
-            let mut line = reply.to_string();
+            let mut line = reply;
             line.push('\n');
             if write.write_all(line.as_bytes()).await.is_err() {
                 return;
@@ -194,7 +195,7 @@ async fn serve(
             read = read_line(&mut lines, &mut line) => read,
             changed = catalog.recv(), if subscribed => {
                 if !matches!(changed, Err(broadcast::error::RecvError::Closed)) {
-                    let _ = replies.send(json!({ "event": "catalog_changed" })).await;
+                    let _ = replies.send(json!({ "event": "catalog_changed" }).to_string()).await;
                 }
                 continue;
             }
@@ -215,7 +216,8 @@ async fn serve(
             Ok(request) => request,
             Err(error) => {
                 let reply =
-                    json!({ "id": Value::Null, "error": format!("invalid MCP request: {error}") });
+                    json!({ "id": Value::Null, "error": format!("invalid MCP request: {error}") })
+                        .to_string();
                 let _ = replies.send(reply).await;
                 continue;
             }
@@ -240,7 +242,9 @@ async fn serve(
                 let tools = tools.clone();
                 laravel::task::spawn(async move {
                     let reply = match catalogue(&tools, request.identity()).await {
-                        Ok(result) => json!({ "id": id, "result": result, "push": true }),
+                        Ok(result) => {
+                            json!({ "id": id, "result": result, "push": true }).to_string()
+                        }
                         Err(error) => failed(&id, &shown(error)),
                     };
                     let _ = replies.send(reply).await;
@@ -249,7 +253,7 @@ async fn serve(
             Some("catalog-subscribe") => {
                 subscribed = true;
                 let _ = replies
-                    .send(json!({ "id": id, "result": { "subscribed": true } }))
+                    .send(json!({ "id": id, "result": { "subscribed": true } }).to_string())
                     .await;
             }
             Some(op) if MCP_SERVER_OPS.contains(&op) => {
@@ -274,7 +278,7 @@ async fn serve(
 }
 
 /// Starts a tool call, replying when it ends unless it's cancelled.
-fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Sender<Value>) {
+fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Sender<String>) {
     let id = request.id.clone();
     let refuse = |message: &str| {
         let reply = failed(&id, message);
@@ -315,7 +319,7 @@ fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Se
             lock(&finished).remove(&key);
         }
         let reply = match result {
-            Ok(result) => json!({ "id": id, "result": result }),
+            Ok(result) => answered(&id, &result),
             Err(error) => failed(&id, &shown(error)),
         };
         let _ = replies.send(reply).await;
@@ -335,13 +339,24 @@ async fn catalogue(tools: &Tools, identity: Option<&str>) -> laravel::Result<Val
     };
     let listed: Vec<_> = tools
         .listed(caller.as_ref())
-        .map(|tool| tool.descriptor())
+        .map(|tool| tool.descriptor(caller.as_ref()))
         .collect();
     Ok(serde_json::to_value(listed)?)
 }
 
-fn failed(id: &Value, message: &str) -> Value {
-    json!({ "id": id, "error": message })
+/// A reply carrying a tool's result as the JSON text it returned.
+fn answered(id: &Value, result: &RawValue) -> String {
+    #[derive(serde::Serialize)]
+    struct Answer<'a> {
+        id: &'a Value,
+        result: &'a RawValue,
+    }
+    // Writing references to JSON values into a string can't fail.
+    serde_json::to_string(&Answer { id, result }).unwrap_or_default()
+}
+
+fn failed(id: &Value, message: &str) -> String {
+    json!({ "id": id, "error": message }).to_string()
 }
 
 /// What the agent sees of a failed request: the message of one it caused,

@@ -6,6 +6,8 @@
 //! reach the rest through `help` and `execute`.
 
 pub mod callers;
+pub mod code_mode;
+pub mod permissions;
 pub mod registry;
 pub mod schema;
 pub mod socket;

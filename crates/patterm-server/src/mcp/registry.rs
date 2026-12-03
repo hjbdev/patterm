@@ -11,13 +11,14 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::schema;
 use super::{Call, Caller};
 use crate::events::DataChanged;
 
 type Handler = Arc<
-    dyn Fn(Call, Value) -> Pin<Box<dyn Future<Output = laravel::Result<Value>> + Send>>
+    dyn Fn(Call, Value) -> Pin<Box<dyn Future<Output = laravel::Result<Box<RawValue>>> + Send>>
         + Send
         + Sync,
 >;
@@ -39,6 +40,9 @@ pub enum Effect {
 /// `None` for a catalogue listed without an identity.
 pub type Unavailable = fn(Option<&Caller>) -> Option<String>;
 
+/// A description that depends on the caller, such as `help`'s in code mode.
+pub type Describe = fn(Option<&Caller>) -> &'static str;
+
 /// One registered tool.
 pub struct Tool {
     pub name: &'static str,
@@ -50,6 +54,7 @@ pub struct Tool {
     pub hidden: bool,
     changes: Option<&'static [ChangeTopic]>,
     unavailable: Option<Unavailable>,
+    describe: Option<Describe>,
     pub input_schema: Value,
     handler: Handler,
 }
@@ -73,12 +78,14 @@ impl Tool {
         self.unavailable.and_then(|unavailable| unavailable(caller))
     }
 
-    /// The catalogue entry.
-    pub fn descriptor(&self) -> Descriptor {
+    /// The catalogue entry, described for `caller`.
+    pub fn descriptor(&self, caller: Option<&Caller>) -> Descriptor {
         Descriptor {
             name: self.name,
             namespace: self.namespace,
-            description: self.description,
+            description: self
+                .describe
+                .map_or(self.description, |describe| describe(caller)),
             input_schema: self.input_schema.clone(),
             usage_notes: self.usage_notes,
             annotations: Annotations {
@@ -88,7 +95,9 @@ impl Tool {
         }
     }
 
-    pub async fn run(&self, call: Call, args: Value) -> laravel::Result<Value> {
+    /// Runs the tool, returning its result as JSON text: `execute` passes on
+    /// strings a `serde_json::Value` can't hold, such as lone surrogates.
+    pub async fn run(&self, call: Call, args: Value) -> laravel::Result<Box<RawValue>> {
         (self.handler)(call, args).await
     }
 }
@@ -157,7 +166,12 @@ impl Tools {
 
     /// Runs an agent's call to a listed tool, then tells clients what it
     /// made stale.
-    pub async fn call_public(&self, name: &str, args: Value, call: Call) -> laravel::Result<Value> {
+    pub async fn call_public(
+        &self,
+        name: &str,
+        args: Value,
+        call: Call,
+    ) -> laravel::Result<Box<RawValue>> {
         let tool = self.public(name, &call.caller)?;
         let result = tool.run(call, args).await?;
         if !tool.changes().is_empty() {
@@ -196,6 +210,7 @@ impl Registry {
             hidden: false,
             changes: None,
             unavailable: None,
+            describe: None,
         }
     }
 }
@@ -211,6 +226,7 @@ pub struct ToolBuilder<'a> {
     hidden: bool,
     changes: Option<&'static [ChangeTopic]>,
     unavailable: Option<Unavailable>,
+    describe: Option<Describe>,
 }
 
 impl ToolBuilder<'_> {
@@ -245,6 +261,11 @@ impl ToolBuilder<'_> {
         self
     }
 
+    pub fn describe(mut self, describe: Describe) -> Self {
+        self.describe = Some(describe);
+        self
+    }
+
     /// Registers the tool. `A` is its arguments: its JSON Schema is the
     /// tool's input schema, every call is checked against it, then serde
     /// reads it. Absent arguments read as `{}`.
@@ -276,6 +297,7 @@ impl ToolBuilder<'_> {
             hidden: self.hidden,
             changes: self.changes,
             unavailable: self.unavailable,
+            describe: self.describe,
             input_schema: Value::clone(&input_schema),
             handler: Arc::new(move |call, args| {
                 let handler = Arc::clone(&handler);
@@ -293,7 +315,7 @@ impl ToolBuilder<'_> {
                         refused(format!("invalid arguments for {name}: {error}"))
                     })?;
                     let result = handler(call, args).await?;
-                    Ok(serde_json::to_value(result)?)
+                    Ok(serde_json::value::to_raw_value(&result)?)
                 })
             }),
         };
