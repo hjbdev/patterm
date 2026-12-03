@@ -1,8 +1,12 @@
 # M0 spike results
 
 Each spike's full write-up is `spikes/<dir>/FINDINGS.md`. **Folded:** every
-spike's recommended plan changes are in `PLAN.md` (3 Dec 2026), except those
-that conflict with a decision Harry took (M0.8's plain Axum and rusqlite).
+spike's recommended plan changes are in `PLAN.md` (3 Dec 2026). The two
+"What the redesign changes" rows that waited on M0.7 (secrets at rest, proxy
+credentials) now state its result. Not folded: M0.8's plain Axum, rusqlite and
+`oneshot` tests (they conflict with Harry's decisions); M0.4's replay fixtures
+(a test type outside the approved set, so it needs the orchestrator's OK); and
+M0.4's size estimates, which stay in its FINDINGS.
 
 | Spike | Verdict | Summary |
 |---|---|---|

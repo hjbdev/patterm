@@ -280,7 +280,8 @@ Adapter build notes (M0.4, M0.7):
   `messages/`, `subagents/`, `tasks/`, `steps/`, `swarm/`); a start-up
   self-check logs loudly when that layout is missing, so an agy upgrade fails
   visibly.
-- Codex: app-server over WebSocket on AF_UNIX on Linux. Wait for
+- Codex: app-server over WebSocket on AF_UNIX on Linux; keep today's stdio
+  fallback for Windows after cutover. Wait for
   `turn/started` before interrupting, or Codex answers "no active turn". The
   host's lifetime stays independent of the server's.
 - `PATTERM_MCP_IDENTITY_FILE` replaces the identity value at all three Codex
@@ -379,7 +380,8 @@ Secrets and voice notes (M0.6, M0.7):
    on devbox), with a per-filesystem calculation alongside it. Compressed
    staging (6.4–6.9 GB instead of 12.5–12.9) should bring the real need to
    about 37 GB with an 8 GiB reserve, but the 3× floor stays until a rehearsal
-   on both hosts measures it. Size each filesystem for the backup, base
+   on both hosts measures it. Size each filesystem for the backup, the
+   retained source directory, base
    staging, rebuilt FTS, assets, bounded WAL, temporary space and the reserve,
    and run pre-flight on each host independently. Re-run embedding parity
    (stored vectors, ranking and query latency) with the shipping build on each
