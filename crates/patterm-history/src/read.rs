@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sqlx::pool::PoolConnection;
-use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqlitePool};
+use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
 use crate::redact::Redactor;
 use crate::{Result, prose};
@@ -364,22 +363,32 @@ impl Reader {
         }
     }
 
-    /// A connection whose statements fail with [`crate::Error::SearchTimeout`]
-    /// once the search timeout passes.
-    pub(crate) async fn search_connection(&self) -> Result<PoolConnection<Sqlite>> {
-        let mut connection = self.pool.acquire().await?;
-        crate::codec::set_deadline(&mut connection, Some(self.search_timeout)).await?;
-        Ok(connection)
+    /// A read transaction, so every query in a search sees one snapshot,
+    /// whose statements fail with [`crate::Error::SearchTimeout`] once the
+    /// search timeout passes.
+    pub(crate) async fn search_snapshot(&self) -> Result<Transaction<'static, Sqlite>> {
+        let mut snapshot = self.pool.begin().await?;
+        crate::codec::set_deadline(&mut snapshot, Some(self.search_timeout)).await?;
+        Ok(snapshot)
     }
 
     pub async fn find_conversation(&self, id: &str) -> Result<Option<Conversation>> {
+        self.conversation_in(&mut *self.pool.acquire().await?, id)
+            .await
+    }
+
+    async fn conversation_in(
+        &self,
+        connection: &mut SqliteConnection,
+        id: &str,
+    ) -> Result<Option<Conversation>> {
         let sql = format!(
             "select {} from conversations c where c.id = ?",
             conversation_columns(self.quiet)
         );
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(connection)
             .await?)
     }
 
@@ -451,6 +460,7 @@ impl Reader {
 
     /// One conversation and a page of its visible messages, oldest first.
     pub async fn get(&self, query: &GetQuery) -> Result<ConversationPage> {
+        let mut snapshot = self.pool.begin().await?;
         let mut offset = query.offset;
         if let Some(anchor) = &query.anchor_message_id {
             let sql = format!(
@@ -462,13 +472,16 @@ impl Reader {
             let before: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                 .bind(anchor)
                 .bind(&query.conversation_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *snapshot)
                 .await?;
             if let Some(before) = before {
                 offset = (before - query.limit.div_euclid(2)).max(0);
             }
         }
-        let Some(conversation) = self.find_conversation(&query.conversation_id).await? else {
+        let Some(conversation) = self
+            .conversation_in(&mut snapshot, &query.conversation_id)
+            .await?
+        else {
             return Ok(ConversationPage {
                 conversation: None,
                 messages: Vec::new(),
@@ -484,10 +497,9 @@ impl Reader {
             .bind(&query.conversation_id)
             .bind(query.limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *snapshot)
             .await?;
-        self.attach_media(&query.conversation_id, &mut messages)
-            .await?;
+        attach_media(&mut snapshot, &query.conversation_id, &mut messages).await?;
         Ok(ConversationPage {
             conversation: Some(conversation),
             messages,
@@ -570,7 +582,8 @@ impl Reader {
         limit: i64,
         before_seq: Option<i64>,
     ) -> Result<Tail> {
-        let Some(conversation) = self.find_conversation(conversation_id).await? else {
+        let mut snapshot = self.pool.begin().await?;
+        let Some(conversation) = self.conversation_in(&mut snapshot, conversation_id).await? else {
             return Ok(Tail {
                 conversation: None,
                 messages: Vec::new(),
@@ -586,12 +599,12 @@ impl Reader {
             .bind(conversation_id)
             .bind(before_seq.unwrap_or(i64::MAX))
             .bind(limit + 1)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *snapshot)
             .await?;
         let has_more = messages.len() as i64 > limit;
         messages.truncate(limit.max(0) as usize);
         messages.reverse();
-        self.attach_media(conversation_id, &mut messages).await?;
+        attach_media(&mut snapshot, conversation_id, &mut messages).await?;
         Ok(Tail {
             conversation: Some(conversation),
             messages,
@@ -602,13 +615,14 @@ impl Reader {
     /// A native conversation's visible messages from before `before`, for
     /// turns an Integrated session cannot read back from its runtime.
     pub async fn archive(&self, query: &ArchiveQuery) -> Result<Archive> {
+        let mut snapshot = self.pool.begin().await?;
         let id: Option<String> = sqlx::query_scalar(
             "select id from conversations where provider = ? and provider_conversation_id = ? and project_id = ?",
         )
         .bind(&query.provider)
         .bind(&query.resume_id)
         .bind(&query.project_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *snapshot)
         .await?;
         let Some(id) = id else {
             return Ok(Archive {
@@ -625,7 +639,7 @@ impl Reader {
         )))
         .bind(&id)
         .bind(&query.before)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *snapshot)
         .await?;
         let mut messages: Vec<Message> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select {MESSAGE_COLUMNS} from conversation_messages m where {predicate} order by m.seq limit ? offset ?"
@@ -634,9 +648,9 @@ impl Reader {
         .bind(&query.before)
         .bind(query.limit)
         .bind(query.offset)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *snapshot)
         .await?;
-        self.attach_media(&id, &mut messages).await?;
+        attach_media(&mut snapshot, &id, &mut messages).await?;
         Ok(Archive { count, messages })
     }
 
@@ -771,35 +785,39 @@ impl Reader {
         .await?;
         Ok(ImportStatus { batches, files })
     }
+}
 
-    /// Each message's images, once per hash.
-    async fn attach_media(&self, conversation_id: &str, messages: &mut [Message]) -> Result<()> {
-        let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
-            return Ok(());
-        };
-        let rows: Vec<Media> = sqlx::query_as(
-            "select message_seq, kind, mime, sha256, size_bytes, name from conversation_media
-            where conversation_id = ? and message_seq is not null and message_seq between ? and ? order by id",
-        )
-        .bind(conversation_id)
-        .bind(first.seq)
-        .bind(last.seq)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut by_seq: HashMap<i64, Vec<Media>> = HashMap::new();
-        for media in rows {
-            let list = by_seq.entry(media.message_seq).or_default();
-            if !list.iter().any(|item| item.sha256 == media.sha256) {
-                list.push(media);
-            }
+/// Each message's images, once per hash.
+async fn attach_media(
+    connection: &mut SqliteConnection,
+    conversation_id: &str,
+    messages: &mut [Message],
+) -> Result<()> {
+    let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
+        return Ok(());
+    };
+    let rows: Vec<Media> = sqlx::query_as(
+        "select message_seq, kind, mime, sha256, size_bytes, name from conversation_media
+        where conversation_id = ? and message_seq is not null and message_seq between ? and ? order by id",
+    )
+    .bind(conversation_id)
+    .bind(first.seq)
+    .bind(last.seq)
+    .fetch_all(connection)
+    .await?;
+    let mut by_seq: HashMap<i64, Vec<Media>> = HashMap::new();
+    for media in rows {
+        let list = by_seq.entry(media.message_seq).or_default();
+        if !list.iter().any(|item| item.sha256 == media.sha256) {
+            list.push(media);
         }
-        for message in messages {
-            if let Some(media) = by_seq.remove(&message.seq) {
-                message.media = media;
-            }
-        }
-        Ok(())
     }
+    for message in messages {
+        if let Some(media) = by_seq.remove(&message.seq) {
+            message.media = media;
+        }
+    }
+    Ok(())
 }
 
 /// Excludes sessions Patterm started for someone else (children and

@@ -223,8 +223,8 @@ impl Reader {
         push_hidden(&mut sql, self.quiet);
         sql.push(" order by score, conversation_history_fts.rowid limit ")
             .push_bind(input.limit);
-        let mut connection = self.search_connection().await?;
-        let ranked: Vec<Ranked> = sql.build_query_as().fetch_all(&mut *connection).await?;
+        let mut snapshot = self.search_snapshot().await?;
+        let ranked: Vec<Ranked> = sql.build_query_as().fetch_all(&mut *snapshot).await?;
         for Ranked { rowid, score } in ranked {
             let mut hit: MessageHit = sqlx::query_as(
                 "select d.kind, d.conversation_id, case when d.kind = 'conversation_message' then d.owner_id end as message_id,
@@ -234,9 +234,9 @@ impl Reader {
                 join conversations c on c.id = d.conversation_id",
             )
             .bind(rowid)
-            .fetch_one(&mut *connection)
+            .fetch_one(&mut *snapshot)
             .await?;
-            hit.preview = snippet(&mut connection, &query, rowid).await?;
+            hit.preview = snippet(&mut snapshot, &query, rowid).await?;
             hit.score = score;
             results.push(hit);
         }
@@ -301,9 +301,8 @@ impl Reader {
             where n = 1 order by score, rowid limit ",
         )
         .push_bind(input.limit);
-        let mut connection = self.search_connection().await?;
-        let hits: Vec<(i64, f64, String)> =
-            sql.build_query_as().fetch_all(&mut *connection).await?;
+        let mut snapshot = self.search_snapshot().await?;
+        let hits: Vec<(i64, f64, String)> = sql.build_query_as().fetch_all(&mut *snapshot).await?;
         if hits.is_empty() {
             return Ok(ConversationHits {
                 conversations: Vec::new(),
@@ -319,7 +318,7 @@ impl Reader {
         rows.push(")");
         let mut by_id: HashMap<String, Conversation> = rows
             .build_query_as::<Conversation>()
-            .fetch_all(&mut *connection)
+            .fetch_all(&mut *snapshot)
             .await?
             .into_iter()
             .map(|row| (row.id.clone(), row))
@@ -343,7 +342,7 @@ impl Reader {
                     from conversation_messages where doc_id = ?",
                 )
                 .bind(rowid)
-                .fetch_one(&mut *connection)
+                .fetch_one(&mut *snapshot)
                 .await?;
                 SearchMatch {
                     message_id: Some(message_id),
@@ -401,8 +400,8 @@ impl Reader {
         push_hidden(&mut sql, self.quiet);
         sql.push(" order by score, conversation_history_fts.rowid limit ")
             .push_bind(input.limit);
-        let mut connection = self.search_connection().await?;
-        let ranked: Vec<Ranked> = match sql.build_query_as().fetch_all(&mut *connection).await {
+        let mut snapshot = self.search_snapshot().await?;
+        let ranked: Vec<Ranked> = match sql.build_query_as().fetch_all(&mut *snapshot).await {
             Ok(ranked) => ranked,
             Err(sqlx::Error::Database(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
@@ -414,9 +413,9 @@ impl Reader {
                 from history_search_documents where rowid = ?",
             )
             .bind(rowid)
-            .fetch_one(&mut *connection)
+            .fetch_one(&mut *snapshot)
             .await?;
-            hit.preview = snippet(&mut connection, &query, rowid).await?;
+            hit.preview = snippet(&mut snapshot, &query, rowid).await?;
             hit.score = score;
             hits.push(hit);
         }
