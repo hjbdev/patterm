@@ -582,6 +582,14 @@ async fn replaced_handle_leaves_its_replacement_attached() {
 
     let refused = old.update_queued("msg_1", QueueAction::Steer).await;
     assert!(matches!(refused, Err(OpenCodeError::Refused(_))));
+    // Native-only calls are refused too, and never reach the daemon: an
+    // interrupt would stop the replacement's turn.
+    let refused = old.interrupt(false).await;
+    assert!(matches!(refused, Err(OpenCodeError::Refused(_))));
+    assert!(
+        fake.sent(&format!("POST /api/session/{SESSION}/interrupt"))
+            .is_empty()
+    );
     old.unsubscribe();
     drop(old);
 

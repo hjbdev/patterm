@@ -163,8 +163,7 @@ impl OpenCodeSession {
             Ok(Some(body))
         };
         let sent = self
-            .shared
-            .send(&self.cli, Method::POST, &self.route("/prompt"), &mut body)
+            .native_send(Method::POST, &self.route("/prompt"), &mut body)
             .await
             .and_then(|response| {
                 response["data"]["id"]
@@ -269,13 +268,7 @@ impl OpenCodeSession {
                 Ok(())
             }
             (QueueAction::Steer, false) => self
-                .shared
-                .api(
-                    &self.cli,
-                    Method::PATCH,
-                    &route,
-                    Some(json!({ "delivery": "steer" })),
-                )
+                .native_api(Method::PATCH, &route, Some(json!({ "delivery": "steer" })))
                 .await
                 .map(drop),
             (QueueAction::Cancel, false) => {
@@ -284,8 +277,7 @@ impl OpenCodeSession {
                 // own cancel for a drop.
                 self.state(|session| session.cancelling.insert(message_id.to_owned()))?;
                 let cancelled = self
-                    .shared
-                    .api(&self.cli, Method::DELETE, &route, None)
+                    .native_api(Method::DELETE, &route, None)
                     .await
                     .map(|_| self.forget(message_id));
                 let _ = self.state(|session| session.cancelling.remove(message_id));
@@ -304,10 +296,7 @@ impl OpenCodeSession {
         } else {
             "/interrupt"
         });
-        self.shared
-            .api(&self.cli, Method::POST, &route, None)
-            .await
-            .map(drop)
+        self.native_api(Method::POST, &route, None).await.map(drop)
     }
 
     /// Memory lives in two instruction entries: the whole memory as a
@@ -343,32 +332,22 @@ impl OpenCodeSession {
             } else {
                 (update.snapshot)()
             };
-            self.shared
-                .api(
-                    &self.cli,
-                    Method::PUT,
-                    &entry("patterm-memory"),
-                    Some(json!({ "value": baseline })),
-                )
-                .await?;
-            self.shared
-                .api(
-                    &self.cli,
-                    Method::DELETE,
-                    &entry("patterm-memory-changes"),
-                    None,
-                )
+            self.native_api(
+                Method::PUT,
+                &entry("patterm-memory"),
+                Some(json!({ "value": baseline })),
+            )
+            .await?;
+            self.native_api(Method::DELETE, &entry("patterm-memory-changes"), None)
                 .await?;
             return self.state(|session| session.memory_changes.clear());
         }
-        self.shared
-            .api(
-                &self.cli,
-                Method::PUT,
-                &entry("patterm-memory-changes"),
-                Some(json!({ "value": changes })),
-            )
-            .await?;
+        self.native_api(
+            Method::PUT,
+            &entry("patterm-memory-changes"),
+            Some(json!({ "value": changes })),
+        )
+        .await?;
         self.state(|session| session.memory_changes = changes)
     }
 
@@ -385,7 +364,7 @@ impl OpenCodeSession {
     // the transcript in one transaction, so one missing from the inbox and
     // then from the transcript left without arriving.
     async fn whereabouts(&self, id: &str) -> Whereabouts {
-        let inbox = self.shared.get(&self.cli, &self.route("/inbox")).await.ok();
+        let inbox = self.native_get(&self.route("/inbox")).await.ok();
         if inbox
             .as_ref()
             .is_some_and(|inbox| rows(inbox).iter().any(|item| item["id"] == id))
@@ -393,7 +372,7 @@ impl OpenCodeSession {
             return Whereabouts::Inbox;
         }
         let message = self.route(&format!("/message/{}", component(id)));
-        match self.shared.get(&self.cli, &message).await {
+        match self.native_get(&message).await {
             Ok(_) => Whereabouts::Message,
             // Only OpenCode's own answer proves absence, never a missing
             // route.

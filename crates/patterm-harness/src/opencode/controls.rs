@@ -91,7 +91,7 @@ impl OpenCodeSession {
         let query = location(&self.cli.cwd);
         let read = |name: &str| {
             let route = format!("/api/{name}?{query}");
-            async move { self.shared.get(&self.cli, &route).await }
+            async move { self.native_get(&route).await }
         };
         let (models, agents, commands, default, providers, info) = tokio::join!(
             read("model"),
@@ -283,8 +283,7 @@ impl OpenCodeSession {
                 ("/model", body)
             }
         };
-        self.shared
-            .api(&self.cli, Method::POST, &self.route(route), Some(body))
+        self.native_api(Method::POST, &self.route(route), Some(body))
             .await?;
         self.state(|session| {
             match setting {
@@ -308,7 +307,7 @@ impl OpenCodeSession {
         // A custom command with a built-in's name wins.
         let custom = builtin(name) && {
             let route = format!("/api/command?{}", location(&self.cli.cwd));
-            let listed = self.shared.get(&self.cli, &route).await;
+            let listed = self.native_get(&route).await;
             listed
                 .as_ref()
                 .map_or(&[][..], rows)
@@ -335,7 +334,7 @@ impl OpenCodeSession {
             // reply, which /redo clears. The TUI never commits it. A running
             // turn is not reverted underneath itself.
             "undo" => {
-                let active = self.shared.get(&self.cli, "/api/session/active").await?;
+                let active = self.native_get("/api/session/active").await?;
                 if running(&active, &self.id)? == Some(true) {
                     return Err(OpenCodeError::refused(
                         "Stop the running turn before undoing it",
@@ -356,9 +355,7 @@ impl OpenCodeSession {
             "redo" => (Method::DELETE, "/revert", None),
             _ => return self.native_command(name, text).await,
         };
-        self.shared
-            .api(&self.cli, method, &self.route(route), body)
-            .await
+        self.native_api(method, &self.route(route), body).await
     }
 
     // A native command starts a turn. Built-ins other than compact do not:
@@ -367,8 +364,7 @@ impl OpenCodeSession {
         self.shared.ensure_mcp(&self.cli, &self.id).await?;
         let body = json!({ "name": name, "text": text, "delivery": "queue" });
         let result = self
-            .shared
-            .api(&self.cli, Method::POST, &self.route("/command"), Some(body))
+            .native_api(Method::POST, &self.route("/command"), Some(body))
             .await?;
         self.admitted();
         Ok(result)
@@ -377,8 +373,7 @@ impl OpenCodeSession {
     pub async fn compact(&self) -> Result<Value, OpenCodeError> {
         let body = json!({ "delivery": "queue" });
         let result = self
-            .shared
-            .api(&self.cli, Method::POST, &self.route("/compact"), Some(body))
+            .native_api(Method::POST, &self.route("/compact"), Some(body))
             .await
             .map_err(|error| match error {
                 // As for prompts, a 4xx answer is a definitive rejection.

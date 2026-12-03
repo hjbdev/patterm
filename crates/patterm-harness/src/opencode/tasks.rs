@@ -87,11 +87,7 @@ impl OpenCodeSession {
     async fn shell_output(&self, shell_id: &str) -> Result<TaskOutput, OpenCodeError> {
         let route = format!("/api/shell/{}", component(shell_id));
         let query = location(&self.cli.cwd);
-        let shell = match self
-            .shared
-            .get(&self.cli, &format!("{route}?{query}"))
-            .await
-        {
+        let shell = match self.native_get(&format!("{route}?{query}")).await {
             Ok(shell) => shell,
             Err(error) if error.status() == Some(404) => return Ok(TaskOutput::Missing),
             Err(error) => return Err(error),
@@ -113,17 +109,14 @@ impl OpenCodeSession {
         }
         // Any read reports the output size; the daemon rejects an empty one.
         let probe = self
-            .shared
-            .get(&self.cli, &format!("{route}/output?{query}&limit=1"))
+            .native_get(&format!("{route}/output?{query}&limit=1"))
             .await?;
         let size = probe["data"]["size"].as_u64().unwrap_or(0);
         let start = size.saturating_sub(SHELL_BYTES);
         let output = self
-            .shared
-            .get(
-                &self.cli,
-                &format!("{route}/output?{query}&cursor={start}&limit={SHELL_BYTES}"),
-            )
+            .native_get(&format!(
+                "{route}/output?{query}&cursor={start}&limit={SHELL_BYTES}"
+            ))
             .await?;
         let mut text = output["data"]["output"]
             .as_str()
@@ -153,10 +146,7 @@ impl OpenCodeSession {
             ));
         }
         let route = format!("/api/session/{}/interrupt", component(task_id));
-        self.shared
-            .api(&self.cli, Method::POST, &route, None)
-            .await
-            .map(drop)
+        self.native_api(Method::POST, &route, None).await.map(drop)
     }
 
     // Running shells; older daemons without the route show none as running.
@@ -164,7 +154,7 @@ impl OpenCodeSession {
     // route to their session.
     pub(super) async fn running_shells(&self) -> HashSet<String> {
         let route = format!("/api/shell?{}", location(&self.cli.cwd));
-        let Ok(listing) = self.shared.get(&self.cli, &route).await else {
+        let Ok(listing) = self.native_get(&route).await else {
             return HashSet::new();
         };
         let mut state = lock(&self.shared.state);

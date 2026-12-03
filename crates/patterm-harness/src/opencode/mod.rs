@@ -32,6 +32,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
+use hyper::Method;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -485,7 +486,35 @@ impl OpenCodeSession {
     }
 
     async fn get(&self, rest: &str) -> Result<Value, OpenCodeError> {
-        self.shared.get(&self.cli, &self.route(rest)).await
+        self.native_get(&self.route(rest)).await
+    }
+
+    // Every native call goes through these. A handle a later attachment of
+    // the same session replaced makes none: the replacement owns the
+    // session now, and an interrupt or reply from the old one would act on
+    // its turn.
+    async fn native_api(
+        &self,
+        method: Method,
+        route: &str,
+        body: Option<Value>,
+    ) -> Result<Value, OpenCodeError> {
+        self.state(|_| ())?;
+        self.shared.api(&self.cli, method, route, body).await
+    }
+
+    async fn native_get(&self, route: &str) -> Result<Value, OpenCodeError> {
+        self.native_api(Method::GET, route, None).await
+    }
+
+    async fn native_send(
+        &self,
+        method: Method,
+        route: &str,
+        body: &mut (dyn FnMut() -> Result<Option<Value>, OpenCodeError> + Send),
+    ) -> Result<Value, OpenCodeError> {
+        self.state(|_| ())?;
+        self.shared.send(&self.cli, method, route, body).await
     }
 }
 

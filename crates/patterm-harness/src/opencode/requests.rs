@@ -37,8 +37,7 @@ impl OpenCodeSession {
             component(&self.request_session(request_id)?),
             component(request_id)
         );
-        self.shared
-            .api(&self.cli, Method::POST, &route, Some(body))
+        self.native_api(Method::POST, &route, Some(body))
             .await
             .map(drop)
     }
@@ -59,18 +58,10 @@ impl OpenCodeSession {
         );
         let sent = if action == FormAction::Accept {
             let body = json!({ "answer": answer });
-            self.shared
-                .api(
-                    &self.cli,
-                    Method::POST,
-                    &format!("{route}/reply"),
-                    Some(body),
-                )
+            self.native_api(Method::POST, &format!("{route}/reply"), Some(body))
                 .await
         } else {
-            self.shared
-                .api(&self.cli, Method::DELETE, &route, None)
-                .await
+            self.native_api(Method::DELETE, &route, None).await
         };
         sent.map(drop)
     }
@@ -108,10 +99,8 @@ impl OpenCodeSession {
             format!("/api/permission/request?{query}"),
             format!("/api/form?{query}"),
         );
-        let (permissions, forms) = tokio::join!(
-            self.shared.get(&self.cli, &permissions),
-            self.shared.get(&self.cli, &forms),
-        );
+        let (permissions, forms) =
+            tokio::join!(self.native_get(&permissions), self.native_get(&forms),);
         (
             self.descendants(permissions).await,
             self.descendants(forms).await,

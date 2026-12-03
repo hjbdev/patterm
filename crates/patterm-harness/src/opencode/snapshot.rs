@@ -134,7 +134,7 @@ impl OpenCodeSession {
             self.shared.page(&self.cli, &self.id, &window),
             self.get("/permission"),
             self.get("/form"),
-            self.shared.get(&self.cli, "/api/session/active"),
+            self.native_get("/api/session/active"),
             self.child_requests(),
             // Older daemons without the inbox route simply show no queue.
             self.get("/inbox"),
@@ -276,13 +276,7 @@ impl OpenCodeSession {
         let seen = self.state(|session| session.goal_events).ok()?;
         let body = json!({ "input": { "sessionID": self.id } });
         let read = self
-            .shared
-            .api(
-                &self.cli,
-                Method::POST,
-                "/api/rpc/opencode.goal/get",
-                Some(body),
-            )
+            .native_api(Method::POST, "/api/rpc/opencode.goal/get", Some(body))
             .await;
         self.state(|session| {
             if let Ok(read) = &read
