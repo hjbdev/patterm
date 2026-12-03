@@ -9,6 +9,7 @@
 mod acp;
 mod claude;
 mod codex;
+mod common;
 mod opencode;
 mod sessions;
 mod socket;

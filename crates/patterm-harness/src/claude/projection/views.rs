@@ -59,34 +59,37 @@ pub(super) fn pending(
             ClaudePending::Form {
                 request_id,
                 request,
-            } => {
-                let source = request
-                    .mcp_server_name
-                    .as_deref()
-                    .filter(|server| !server.is_empty())
-                    .map(|server| {
-                        format!(
-                            "the {} MCP server",
-                            request.display_name.as_deref().unwrap_or(server)
-                        )
-                    });
-                forms.push(
-                    elicitation::form(&Elicitation {
-                        id: request_id,
-                        message: &request.message,
-                        title: request.title.as_deref(),
-                        source,
-                        mode: request.mode.as_deref(),
-                        schema: request.requested_schema.as_ref(),
-                        url: request.url.as_deref(),
-                        pair_other_fields: false,
-                    })
-                    .view,
-                );
-            }
+            } => forms.push(form(request_id, request).view),
         }
     }
     (permissions, questions, forms)
+}
+
+/// The form a pending elicitation shows, which also shapes its answer.
+pub(super) fn form(
+    request_id: &str,
+    request: &crate::claude::protocol::Elicitation,
+) -> elicitation::ElicitationForm {
+    let source = request
+        .mcp_server_name
+        .as_deref()
+        .filter(|server| !server.is_empty())
+        .map(|server| {
+            format!(
+                "the {} MCP server",
+                request.display_name.as_deref().unwrap_or(server)
+            )
+        });
+    elicitation::form(&Elicitation {
+        id: request_id,
+        message: &request.message,
+        title: request.title.as_deref(),
+        source,
+        mode: request.mode.as_deref(),
+        schema: request.requested_schema.as_ref(),
+        url: request.url.as_deref(),
+        pair_other_fields: false,
+    })
 }
 
 // Claude persists a rule only when the request offers permission

@@ -1,12 +1,392 @@
-//! claude sessions in the harness host.
+//! Claude Code sessions: the stream-json driver and its projection, with
+//! the prompt, control and form handling ClaudeStreamService and the
+//! TypeScript Claude host did.
 
-use patterm_protocol::harness_host;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
-use super::sessions::{Context, Live};
+use base64::Engine as _;
+use patterm_harness::claude::projection::{ClaudeProjection, ClaudeSession};
+use patterm_harness::claude::{self, ClaudeDriver, ClaudeSetting, ClaudeSnapshot, UserContent};
+use patterm_harness::projection::{DeliveryStatus, ImageStore, OlderPage, Snapshot};
+use patterm_harness::{Delivery, FormAction, PermissionReply};
+use patterm_protocol::harness_host::{self, Command, GoalAction, PromptOutcome};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::common::{Held, attachment_data, text_with_references};
+use super::sessions::{Boxed, Context, Live, Sink, lock, pump};
+
+struct Claude {
+    driver: Held<ClaudeDriver>,
+    projection: Mutex<ClaudeProjection>,
+    /// Stores prompt images so the user's row shows them by hash.
+    images: Option<Mutex<ImageStore>>,
+    native_id: String,
+    sink: Sink,
+}
 
 pub(super) async fn start(
-    _launch: harness_host::ClaudeLaunch,
-    _context: Context,
-) -> Result<std::sync::Arc<dyn Live>, String> {
-    Err("not yet".into())
+    launch: harness_host::ClaudeLaunch,
+    context: Context,
+) -> Result<Arc<dyn Live>, String> {
+    let session_id = Uuid::parse_str(&launch.native_id)
+        .map_err(|_| "Claude's session ID must be a UUID".to_owned())?;
+    let session = ClaudeSession {
+        config_dir: config_dir(&launch.env),
+        cwd: launch.cwd.clone(),
+        session_id: session_id.to_string(),
+    };
+    let (driver, events) = ClaudeDriver::start(claude::ClaudeLaunch {
+        executable: launch.executable,
+        cwd: launch.cwd,
+        env: launch.env,
+        session_id,
+        resume: launch.resume,
+        mcp_config: launch.mcp_config,
+        context: launch.context,
+        context_file: context.dir.join("context.md"),
+        settings: launch.settings,
+        memory_hook: launch.memory_hook.then(|| context.dir.join("memory.md")),
+        model: launch.model,
+        effort: launch.effort,
+        capture: None,
+    })
+    .map_err(|error| error.to_string())?;
+    let live = Arc::new(Claude {
+        driver: Held::new(driver),
+        projection: Mutex::new(ClaudeProjection::new(context.images.clone(), Some(session))),
+        images: context.images.map(|dir| Mutex::new(ImageStore::new(dir))),
+        native_id: session_id.to_string(),
+        sink: context.sink.clone(),
+    });
+    let pumped = Arc::downgrade(&live);
+    let flushed = Arc::downgrade(&live);
+    context.sink.spawn(pump(
+        events,
+        context.sink.clone(),
+        move |event| {
+            let Some(live) = pumped.upgrade() else {
+                return (Vec::new(), false);
+            };
+            let snapshot = live.driver_snapshot();
+            let mut projection = lock(&live.projection);
+            if let Some(snapshot) = &snapshot {
+                projection.apply(&event.event, snapshot);
+            }
+            let transcript = projection.transcript();
+            (transcript.take_events(), transcript.has_appends())
+        },
+        move || {
+            flushed.upgrade().map_or_else(Vec::new, |live| {
+                let mut projection = lock(&live.projection);
+                let transcript = projection.transcript();
+                transcript.flush_appends();
+                transcript.take_events()
+            })
+        },
+    ));
+    Ok(live)
+}
+
+/// Where Claude keeps its own files: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
+fn config_dir(env: &[(String, String)]) -> PathBuf {
+    let var = |name: &str| {
+        env.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| PathBuf::from(value))
+    };
+    var("CLAUDE_CONFIG_DIR")
+        .or_else(|| var("HOME").map(|home| home.join(".claude")))
+        .unwrap_or_else(|| PathBuf::from(".claude"))
+}
+
+impl Claude {
+    fn driver_snapshot(&self) -> Option<ClaudeSnapshot> {
+        self.driver.get().ok().map(|driver| driver.snapshot())
+    }
+
+    /// Sends what the projection published, while it's still locked, so
+    /// events leave in revision order.
+    fn publish(&self, projection: &mut ClaudeProjection) {
+        self.sink.send(projection.transcript().take_events());
+    }
+
+    async fn prompt(&self, prompt: harness_host::Prompt) -> Result<Value, String> {
+        let client_message_id = Uuid::parse_str(&prompt.client_message_id)
+            .map_err(|_| "A Claude prompt's ID must be a UUID".to_owned())?;
+        let text = text_with_references(&prompt.text, &prompt.references);
+        let mut uploads = Vec::with_capacity(prompt.attachments.len());
+        for attachment in &prompt.attachments {
+            uploads.push((attachment, attachment_data(attachment).await?));
+        }
+        if text.is_empty() && uploads.is_empty() {
+            return Err("Message is empty".into());
+        }
+        // Images become image blocks; PDFs and text become documents.
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(UserContent::Text { text: text.clone() });
+        }
+        let (mut images, mut documents) = (0, 0);
+        for (attachment, data) in uploads.iter().filter(|(a, _)| a.mime.starts_with("image/")) {
+            images += 1;
+            content.push(UserContent::image(attachment.mime.clone(), data.clone()));
+        }
+        for (attachment, data) in uploads
+            .iter()
+            .filter(|(a, _)| !a.mime.starts_with("image/"))
+        {
+            documents += 1;
+            let title = Some(attachment.name.clone());
+            content.push(if attachment.mime == "application/pdf" {
+                UserContent::pdf(data.clone(), title)
+            } else {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|_| format!("{} is not valid base64", attachment.name))?;
+                UserContent::text_file(String::from_utf8_lossy(&bytes), title)
+            });
+        }
+        // Descriptors for Patterm's own row: never paths or bytes.
+        let mut attachments: Vec<Map<String, Value>> = prompt
+            .references
+            .iter()
+            .map(|reference| {
+                descriptor(json!({
+                    "type": "reference",
+                    "name": reference.name,
+                    "detail": format!("@{}", reference.relative_path),
+                }))
+            })
+            .collect();
+        for (attachment, data) in &uploads {
+            attachments.push(if attachment.mime.starts_with("image/") {
+                let stored = self
+                    .images
+                    .as_ref()
+                    .and_then(|images| lock(images).from_base64(data, Some(&attachment.name)));
+                let mut image = descriptor(json!({
+                    "type": "image",
+                    "name": attachment.name,
+                    "mime": attachment.mime,
+                }));
+                if let Some(stored) = stored {
+                    image.insert("sha256".into(), stored.sha256.into());
+                }
+                image
+            } else {
+                descriptor(json!({
+                    "type": "file",
+                    "name": attachment.name,
+                    "mime": attachment.mime,
+                }))
+            });
+        }
+        let driver = self.driver.get()?;
+        {
+            let mut projection = lock(&self.projection);
+            projection.prompt(client_message_id, &text, (images, documents), &attachments);
+            self.publish(&mut projection);
+        }
+        // Claude takes the line once it's queued to its stdin; a refusal
+        // means it never was.
+        driver
+            .prompt(client_message_id, content)
+            .map_err(|error| error.to_string())?;
+        outcome(PromptOutcome::Accepted {
+            message_id: Some(format!("user_{client_message_id}")),
+            turn_id: None,
+            queued: false,
+        })
+    }
+
+    /// A native slash command, sent as a prompt of its own.
+    async fn slash(&self, name: &str, text: &str) -> Result<Value, String> {
+        let text = if text.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} {text}")
+        };
+        self.prompt(harness_host::Prompt {
+            client_message_id: Uuid::new_v4().to_string(),
+            text,
+            references: Vec::new(),
+            attachments: Vec::new(),
+        })
+        .await
+    }
+
+    fn configure(&self, selector: &str, value: &str) -> Result<(), String> {
+        let driver = self.driver.get()?;
+        let controls = lock(&self.projection).controls(&driver.snapshot());
+        let offered = controls
+            .selectors
+            .iter()
+            .find(|control| control.id == selector)
+            .is_some_and(|control| control.options.iter().any(|option| option.value == value));
+        if !offered {
+            return Err("Unknown Claude setting".into());
+        }
+        let setting = match selector {
+            "model" => ClaudeSetting::Model(value.to_owned()),
+            // Default returns to the model's own level.
+            "effort" => ClaudeSetting::Effort((value != "default").then(|| value.to_owned())),
+            "mode" => ClaudeSetting::Mode(value.to_owned()),
+            _ => return Err("Unknown Claude setting".into()),
+        };
+        driver.configure(setting).map_err(|error| error.to_string())
+    }
+
+    fn answer_form(
+        &self,
+        request_id: &str,
+        action: harness_host::FormAction,
+        answer: &Map<String, Value>,
+    ) -> Result<(), String> {
+        let driver = self.driver.get()?;
+        let action = FormAction::from(action);
+        let content = if action == FormAction::Accept {
+            let form = ClaudeProjection::form(&driver.snapshot(), request_id)
+                .ok_or_else(|| "Claude input request is no longer pending".to_owned())?;
+            form.content(answer)
+                .map_err(|error| error.to_string())?
+                .unwrap_or_default()
+        } else {
+            Map::new()
+        };
+        driver
+            .answer_form(request_id, action, content)
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl Live for Claude {
+    fn native_id(&self) -> String {
+        self.native_id.clone()
+    }
+
+    fn status(&self) -> DeliveryStatus {
+        self.driver_snapshot()
+            .map_or(DeliveryStatus::Error, |snapshot| {
+                ClaudeProjection::status(&snapshot)
+            })
+    }
+
+    fn snapshot(&self) -> Boxed<'_, Result<Snapshot, String>> {
+        Box::pin(async move {
+            let driver = self.driver.get()?.snapshot();
+            let mut projection = lock(&self.projection);
+            let snapshot = projection.snapshot(&driver);
+            self.publish(&mut projection);
+            Ok(snapshot)
+        })
+    }
+
+    fn older<'a>(&'a self, _cursor: &'a str) -> Boxed<'a, Result<OlderPage, String>> {
+        // Claude's window is its whole live transcript.
+        Box::pin(async {
+            Ok(OlderPage {
+                messages: Vec::new(),
+                cursor: None,
+            })
+        })
+    }
+
+    fn command(&self, command: Command) -> Boxed<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let done = |result: Result<(), claude::ClaudeError>| {
+                result
+                    .map(|()| json!({}))
+                    .map_err(|error| error.to_string())
+            };
+            match command {
+                Command::Prompt(prompt) => self.prompt(prompt).await,
+                Command::Delivery { client_message_id } => {
+                    let id = Uuid::parse_str(&client_message_id)
+                        .map_err(|_| "A Claude prompt's ID must be a UUID".to_owned())?;
+                    let state = match self.driver.get()?.delivery(id) {
+                        Delivery::Accepted => "accepted",
+                        Delivery::Unknown => "unknown",
+                    };
+                    Ok(json!({ "state": state }))
+                }
+                Command::Interrupt => done(self.driver.get()?.interrupt()),
+                Command::Permission { request_id, reply } => done(
+                    self.driver
+                        .get()?
+                        .answer_permission(&request_id, PermissionReply::from(reply)),
+                ),
+                Command::Question {
+                    request_id,
+                    answers,
+                } => done(self.driver.get()?.answer_question(&request_id, &answers)),
+                Command::Form {
+                    request_id,
+                    action,
+                    content,
+                } => self
+                    .answer_form(&request_id, action, &content)
+                    .map(|()| json!({})),
+                Command::Configure { selector, value } => {
+                    self.configure(&selector, &value).map(|()| json!({}))
+                }
+                Command::StopTask { task_id } => done(self.driver.get()?.stop_task(&task_id)),
+                Command::TaskOutput { .. } => Err("task output isn't available yet".into()),
+                Command::Title { prompt } => {
+                    let title = self.driver.get()?.title(&prompt).await;
+                    Ok(json!({ "title": title }))
+                }
+                Command::Memory {
+                    changes,
+                    snapshot,
+                    full,
+                } => {
+                    // Kept to leave again after Claude compacts.
+                    let whole = (!changes.is_empty())
+                        .then(|| if full { changes.clone() } else { snapshot });
+                    done(self.driver.get()?.leave_memory(whole, &changes))
+                }
+                // Claude's goal is a stop condition: replaced or cleared, never
+                // paused.
+                Command::Goal { action, objective } => match (action, objective) {
+                    (GoalAction::Pause | GoalAction::Resume, _) => {
+                        Err("Claude Code goals cannot be paused".into())
+                    }
+                    (GoalAction::Set, Some(objective)) if !objective.trim().is_empty() => {
+                        self.slash("goal", objective.trim()).await
+                    }
+                    (GoalAction::Set, _) => Err("Describe the goal after /goal".into()),
+                    (GoalAction::Clear, _) => self.slash("goal", "clear").await,
+                },
+                // Claude Code's built-in /compact wins over custom commands.
+                Command::Compact => self.slash("compact", "").await,
+                Command::Command { name, text } => self.slash(&name, text.trim()).await,
+                Command::UpdateQueued { .. } | Command::Tracked => {
+                    Err("Claude Code has no prompt queue".into())
+                }
+            }
+        })
+    }
+
+    fn stop(&self) -> Boxed<'_, ()> {
+        Box::pin(async move {
+            if let Some(driver) = self.driver.take()
+                && let Ok(driver) = Arc::try_unwrap(driver)
+            {
+                driver.stop();
+            }
+        })
+    }
+}
+
+fn descriptor(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+fn outcome(outcome: PromptOutcome) -> Result<Value, String> {
+    serde_json::to_value(outcome).map_err(|error| error.to_string())
 }

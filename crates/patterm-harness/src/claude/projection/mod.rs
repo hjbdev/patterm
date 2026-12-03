@@ -218,6 +218,31 @@ impl ClaudeProjection {
         }
     }
 
+    /// The form a pending elicitation shows, to shape its answer to the
+    /// schema's own types.
+    pub fn form(
+        driver: &ClaudeSnapshot,
+        request_id: &str,
+    ) -> Option<crate::elicitation::ElicitationForm> {
+        driver.pending.iter().find_map(|pending| match pending {
+            crate::claude::ClaudePending::Form {
+                request_id: id,
+                request,
+            } if id == request_id => Some(views::form(id, request)),
+            _ => None,
+        })
+    }
+
+    /// What the agent is doing, as clients show it.
+    pub fn status(driver: &ClaudeSnapshot) -> crate::projection::DeliveryStatus {
+        views::delivery_status(driver.status)
+    }
+
+    /// The composer's selectors and commands, as the snapshot has them.
+    pub fn controls(&self, driver: &ClaudeSnapshot) -> crate::projection::Controls {
+        views::controls(&driver.controls, self.salt)
+    }
+
     /// The live state of a workflow task, by task id or by run id, for the
     /// task drawer.
     pub fn workflow(&self, task_id: &str, run_id: Option<&str>) -> Option<&LiveWorkflow> {
