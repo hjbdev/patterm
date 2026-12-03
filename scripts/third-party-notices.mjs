@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Writes THIRD_PARTY_NOTICES.md from the shipped dependencies: npm production
-// packages, Electron, development packages compiled into the app, the terminal
-// sidecar's runtime crates and static libraries, and source copied into the
-// repository. `--check` fails if the file is out of date or a
+// packages, Electron, development packages compiled into the app, the runtime
+// crates of every Rust workspace member and static libraries, and source
+// copied into the repository. `--check` fails if the file is out of date or a
 // dependency's licence needs review.
 import { execFileSync, execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -132,7 +132,7 @@ const notes = {
   '@shikijs/langs': 'It bundles TextMate grammars from many projects. Patterm highlights with the grammars in resources/js/lib/shiki.ts, and releases leave out the GPL-3.0 Ada, gnuplot, nginx, and Racket grammars. Each grammar\'s source and licence are listed at https://github.com/shikijs/textmate-grammars-themes/blob/main/packages/tm-grammars/README.md.',
   '@shikijs/themes': 'It bundles themes from many projects. Patterm uses only github-dark, and releases leave out the GPL-3.0 Aurora X theme. Each theme\'s source and licence are listed at https://github.com/shikijs/textmate-grammars-themes/blob/main/packages/tm-themes/README.md.',
   // Apache-2.0 requires stating that modified files were changed.
-  alacritty_terminal: 'Patterm ships a modified copy from native/terminal-core/vendor/alacritty_terminal. src/event_loop.rs is changed so that bytes read from the PTY just before a read error still reach the terminal and to reduce the per-PTY read buffer from 1 MiB to 64 KiB; the changes are marked "Changed by Patterm".',
+  alacritty_terminal: 'Patterm ships a modified copy from crates/patterm-terminal/vendor/alacritty_terminal. src/event_loop.rs is changed so that bytes read from the PTY just before a read error still reach the terminal and to reduce the per-PTY read buffer from 1 MiB to 64 KiB; the changes are marked "Changed by Patterm".',
   // MPL-2.0 requires telling recipients where to get the source.
   'node-llama-cpp': 'It runs EmbeddingGemma 2 (Apache-2.0) for optional semantic history search. Patterm does not ship the model; Settings downloads it from Hugging Face only when the owner asks.',
   'web-push': 'Patterm ships it unmodified. Its source is available from https://github.com/web-push-libs/web-push and in the installed node_modules/web-push directory.'
@@ -235,7 +235,7 @@ function npmPackages() {
 
 function crates() {
   const cargoEnv = { ...process.env, PATH: `${path.join(os.homedir(), '.cargo/bin')}:${process.env.PATH}` };
-  const args = ['metadata', '--format-version', '1', '--locked', '--manifest-path', path.join(root, 'native/terminal-core/Cargo.toml')];
+  const args = ['metadata', '--format-version', '1', '--locked', '--manifest-path', path.join(root, 'Cargo.toml')];
   for (const platform of platforms) args.push('--filter-platform', platform);
   const metadata = JSON.parse(execFileSync('cargo', args, { env: cargoEnv, encoding: 'utf8', maxBuffer: 64 << 20 }));
   const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
@@ -243,8 +243,10 @@ function crates() {
   const isProcMacro = (pkg) => pkg.targets.some((target) => target.kind.includes('proc-macro'));
   // Follow normal dependencies only. Build scripts, dev dependencies, and
   // procedural macros run while compiling and are not part of the binary.
+  // Every workspace member is Patterm's own code; list what they pull in.
+  const members = new Set(metadata.workspace_members);
   const shipped = new Set();
-  const pending = [metadata.resolve.root];
+  const pending = [...members];
   while (pending.length) {
     const id = pending.pop();
     if (shipped.has(id)) continue;
@@ -253,7 +255,7 @@ function crates() {
       if (dep.dep_kinds.some((kind) => kind.kind === null) && !isProcMacro(byId.get(dep.pkg))) pending.push(dep.pkg);
     }
   }
-  shipped.delete(metadata.resolve.root);
+  for (const member of members) shipped.delete(member);
   return [...shipped].map((id) => {
     const pkg = byId.get(id);
     return { name: pkg.name, version: pkg.version, license: pkg.license, dir: path.dirname(pkg.manifest_path) };

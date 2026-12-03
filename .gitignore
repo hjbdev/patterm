@@ -7,7 +7,7 @@ out/
 *.log
 *.tmp
 # Also a symlink with mr-boxington (mbx), so no trailing slash.
-native/terminal-core/target
+/target
 debug-pty-logs/
 .worktrees/
 .claude/

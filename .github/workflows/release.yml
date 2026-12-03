@@ -81,8 +81,8 @@ jobs:
           target: ${{ matrix.target }}
       - name: Build and test the static sidecar
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} --manifest-path native/terminal-core/Cargo.toml
-          cargo test --release --locked --target ${{ matrix.target }} --manifest-path native/terminal-core/Cargo.toml
+          cargo build --release --locked --target ${{ matrix.target }} -p patterm-terminal
+          cargo test --release --locked --target ${{ matrix.target }} -p patterm-terminal
       - run: pnpm install --frozen-lockfile
       - name: Build the application
         run: |
@@ -91,7 +91,7 @@ jobs:
           pnpm run build:renderer
           pnpm run build:mcp
       - name: Package
-        run: scripts/release/package.sh --version "${GITHUB_REF_NAME#v}" --arch ${{ matrix.arch }} --sidecar native/terminal-core/target/${{ matrix.target }}/release/patterm-terminal-core --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
+        run: scripts/release/package.sh --version "${GITHUB_REF_NAME#v}" --arch ${{ matrix.arch }} --sidecar target/${{ matrix.target }}/release/patterm-terminal-core --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-${{ matrix.arch }}
@@ -119,8 +119,8 @@ jobs:
       - uses: ./.github/actions/cache-rust
       - name: Build the sidecar
         run: |
-          cargo build --release --locked --manifest-path native/terminal-core/Cargo.toml
-          cargo test --release --locked --manifest-path native/terminal-core/Cargo.toml
+          cargo build --release --locked -p patterm-terminal
+          cargo test --release --locked -p patterm-terminal
       - run: pnpm install --frozen-lockfile
       - name: Build the application
         run: |
@@ -128,7 +128,7 @@ jobs:
           pnpm run build:renderer
           pnpm run build:mcp
       - name: Package
-        run: node scripts/release/package-windows.mjs --version $("$env:GITHUB_REF_NAME".Substring(1)) --sidecar native/terminal-core/target/release/patterm-terminal-core.exe --out "${{ runner.temp }}/release"
+        run: node scripts/release/package-windows.mjs --version $("$env:GITHUB_REF_NAME".Substring(1)) --sidecar target/release/patterm-terminal-core.exe --out "${{ runner.temp }}/release"
       - name: Test the Windows installer with the built package
         shell: powershell
         run: ./tests/windowsInstallerSmoke.ps1 -PackageDirectory "$env:RUNNER_TEMP/release" -CheckStartRegistration
@@ -175,8 +175,8 @@ jobs:
       - uses: ./.github/actions/cache-rust
       - name: Build and test the sidecar
         run: |
-          cargo build --release --locked --manifest-path native/terminal-core/Cargo.toml
-          cargo test --release --locked --manifest-path native/terminal-core/Cargo.toml
+          cargo build --release --locked -p patterm-terminal
+          cargo test --release --locked -p patterm-terminal
       - run: pnpm install --frozen-lockfile
       - name: Build the application
         run: |
@@ -186,7 +186,7 @@ jobs:
       - name: Package
         run: |
           version="${GITHUB_REF_NAME#v}"
-          node scripts/release/package-macos.mjs --version "$version" --sidecar native/terminal-core/target/release/patterm-terminal-core --out "$RUNNER_TEMP/release"
+          node scripts/release/package-macos.mjs --version "$version" --sidecar target/release/patterm-terminal-core --out "$RUNNER_TEMP/release"
       - name: Test the packaged Mac app
         env:
           MAC_PACKAGE_DIRECTORY: ${{ runner.temp }}/release

@@ -799,7 +799,7 @@ async function main(): Promise<void> {
 
     // Per-request MCP cancellation withdraws a pending approval card through
     // both the JS shim and the native Rust shim (when built).
-    const nativeShim = path.resolve('native/terminal-core/target', process.env.PATTERM_NATIVE_PROFILE ?? 'debug', process.platform === 'win32' ? 'patterm-mcp.exe' : 'patterm-mcp');
+    const nativeShim = path.resolve('target', process.env.PATTERM_NATIVE_PROFILE ?? 'debug', process.platform === 'win32' ? 'patterm-mcp.exe' : 'patterm-mcp');
     const cancelShims: Array<[string, string, string[]]> = [
       ['JS', process.execPath, [shim]],
       ...(process.platform !== 'win32' && fs.existsSync(nativeShim) ? [['native', nativeShim, []] as [string, string, string[]]] : [])

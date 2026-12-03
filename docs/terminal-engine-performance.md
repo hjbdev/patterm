@@ -113,18 +113,18 @@ The baseline numbers are historical. To compare two versions, build each one's r
 
 ```sh
 python3 scripts/benchmarks/terminalRuntime.py --sidecar BASELINE_BINARY --samples 10
-python3 scripts/benchmarks/terminalRuntime.py --sidecar native/terminal-core/target/release/patterm-terminal-core --samples 10
-node scripts/benchmarks/terminalLifecycle.mjs BASELINE_BINARY native/terminal-core/target/release/patterm-terminal-core
+python3 scripts/benchmarks/terminalRuntime.py --sidecar target/release/patterm-terminal-core --samples 10
+node scripts/benchmarks/terminalLifecycle.mjs BASELINE_BINARY target/release/patterm-terminal-core
 node scripts/benchmarks/terminalRendererDamage.mjs BASELINE_RENDERER resources/js/terminal/TerminalRenderer.ts
 python3 scripts/benchmarks/submitAcceptance.py --samples 10 --output native-paste.json
 python3 scripts/benchmarks/submitAcceptance.py --kind text --workload short --samples 10 --output native-raw.json
-python3 scripts/benchmarks/submitAcceptance.py --sidecar native/terminal-core/target/release/patterm-terminal-core --samples 10 --output sidecar-paste.json
-python3 scripts/benchmarks/submitAcceptance.py --sidecar native/terminal-core/target/release/patterm-terminal-core --kind text --workload short --samples 10 --output sidecar-raw.json
+python3 scripts/benchmarks/submitAcceptance.py --sidecar target/release/patterm-terminal-core --samples 10 --output sidecar-paste.json
+python3 scripts/benchmarks/submitAcceptance.py --sidecar target/release/patterm-terminal-core --kind text --workload short --samples 10 --output sidecar-raw.json
 ```
 
 `BASELINE_BINARY` is the absolute baseline release binary path. `BASELINE_RENDERER` is its `TerminalRenderer.ts` path.
 
-Output extraction is measured by `cargo test --release --manifest-path native/terminal-core/Cargo.toml benchmark_terminal_output -- --ignored --nocapture --test-threads=1`.
+Output extraction is measured by `cargo test --release -p patterm-terminal benchmark_terminal_output -- --ignored --nocapture --test-threads=1`.
 
 To reproduce browser checks, start the local harness:
 

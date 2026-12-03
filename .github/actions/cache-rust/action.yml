@@ -33,12 +33,12 @@ runs:
           ~/.cargo/registry/cache
           ~/.cargo/registry/src
           ~/.cargo/git/db
-          native/terminal-core/target
+          target
         # Cargo validates restored artifacts; keep OS, architecture, target and
         # toolchain separate, and save fresh builds when sidecar sources change.
-        key: rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('native/terminal-core/Cargo.lock', 'native/terminal-core/Cargo.toml') }}-${{ hashFiles('native/terminal-core/src/**', 'native/terminal-core/tests/**', 'native/terminal-core/vendor/**') }}
+        key: rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/patterm-terminal/Cargo.toml') }}-${{ hashFiles('crates/patterm-terminal/src/**', 'crates/patterm-terminal/tests/**', 'crates/patterm-terminal/vendor/**') }}
         restore-keys: |
-          rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('native/terminal-core/Cargo.lock', 'native/terminal-core/Cargo.toml') }}-
+          rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/patterm-terminal/Cargo.toml') }}-
     - name: Preserve unchanged Rust source freshness on an exact cache hit
       if: steps.rust-cache.outputs.cache-hit == 'true'
       shell: bash
@@ -48,8 +48,8 @@ runs:
         node --input-type=module <<'JS'
         import fs from 'node:fs';
         import path from 'node:path';
-        const root = 'native/terminal-core';
-        const files = ['Cargo.toml', 'Cargo.lock'].map(file => path.join(root, file));
+        const root = 'crates/patterm-terminal';
+        const files = ['Cargo.toml', 'Cargo.lock', path.join(root, 'Cargo.toml')];
         for (const directory of ['src', 'tests', 'vendor']) {
           for (const entry of fs.readdirSync(path.join(root, directory), { recursive: true, withFileTypes: true })) {
             if (entry.isFile()) files.push(path.join(entry.parentPath, entry.name));

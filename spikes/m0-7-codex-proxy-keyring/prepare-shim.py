@@ -2,7 +2,7 @@
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
-source = (here / "../../native/terminal-core/src/bin/patterm_mcp.rs").read_text()
+source = (here / "../../crates/patterm-terminal/src/bin/patterm_mcp.rs").read_text()
 old = '''        let identity = env::var("PATTERM_MCP_IDENTITY")
             .ok()
             .filter(|s| !s.is_empty());'''

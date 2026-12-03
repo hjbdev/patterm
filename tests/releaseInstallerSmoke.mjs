@@ -100,7 +100,7 @@ test('the release installer verifies, swaps versions, updates the service, and u
       fs.copyFileSync('scripts/release/verify-minisign.mjs', path.join(stage, 'scripts/verify-minisign.mjs'));
       fs.copyFileSync(installer, path.join(stage, 'scripts/install-release.sh'));
       executable(path.join(stage, 'runtime/node'), `exec ${JSON.stringify(process.execPath)} "$@"`);
-      executable(path.join(stage, 'native/terminal-core/target/release/patterm-terminal-core'), 'exit 0');
+      executable(path.join(stage, 'target/release/patterm-terminal-core'), 'exit 0');
       for (const file of ['dist/server/server/main.js', 'dist/renderer/index.html', 'dist/mcp/patterm-mcp.js']) {
         fs.mkdirSync(path.dirname(path.join(stage, file)), { recursive: true });
         fs.writeFileSync(path.join(stage, file), version);

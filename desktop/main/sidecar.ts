@@ -27,7 +27,7 @@ export function resolveSidecarPath(isPackaged: boolean): string {
     return path.join(process.resourcesPath, 'native', binary);
   }
 
-  return path.join(process.cwd(), 'native', 'terminal-core', 'target', 'debug', binary);
+  return path.join(process.cwd(), 'target', 'debug', binary);
 }
 
 // The MCP stdio shim that launched harnesses run (esbuild output, see build:mcp).

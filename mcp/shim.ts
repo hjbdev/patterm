@@ -262,7 +262,7 @@ function isImage(value: unknown): value is { data: string; mimeType: string } {
 // routing peripheral Patterm tools and external MCP servers through code mode.
 // Legacy PATTERM_MCP_GATEWAY=1 is still honoured for running hosts.
 const CODE_MODE = process.env.PATTERM_MCP_CODEMODE === '1' || process.env.PATTERM_MCP_GATEWAY === '1';
-// Keep in step with native/terminal-core/src/bin/patterm_mcp.rs.
+// Keep in step with crates/patterm-terminal/src/bin/patterm_mcp.rs.
 const CORE_TOOLS = new Set([
   'help',
   'execute',

@@ -94,7 +94,7 @@ jobs:
       - name: Package
         run: |
           $version = "$((Get-Content package.json -Raw | ConvertFrom-Json).version)-ci.${{ github.run_number }}"
-          node scripts/release/package-windows.mjs --version $version --sidecar native/terminal-core/target/release/patterm-terminal-core.exe --out "${{ runner.temp }}/release"
+          node scripts/release/package-windows.mjs --version $version --sidecar target/release/patterm-terminal-core.exe --out "${{ runner.temp }}/release"
       - name: Install the built Windows package in an isolated directory
         shell: powershell
         run: ./tests/windowsInstallerSmoke.ps1 -PackageDirectory "$env:RUNNER_TEMP/release" -CheckStartRegistration
@@ -139,8 +139,8 @@ jobs:
       - uses: ./.github/actions/cache-rust
       - name: Build and test the sidecar
         run: |
-          cargo build --release --locked --manifest-path native/terminal-core/Cargo.toml
-          cargo test --release --locked --manifest-path native/terminal-core/Cargo.toml
+          cargo build --release --locked -p patterm-terminal
+          cargo test --release --locked -p patterm-terminal
       - run: pnpm install --frozen-lockfile
       - name: Build the application
         run: |
@@ -150,7 +150,7 @@ jobs:
       - name: Package
         run: |
           version="$(node -p "require('./package.json').version")-ci.${{ github.run_number }}"
-          node scripts/release/package-macos.mjs --version "$version" --sidecar native/terminal-core/target/release/patterm-terminal-core --out "$RUNNER_TEMP/release"
+          node scripts/release/package-macos.mjs --version "$version" --sidecar target/release/patterm-terminal-core --out "$RUNNER_TEMP/release"
       - name: Test the packaged Mac app
         env:
           MAC_PACKAGE_DIRECTORY: ${{ runner.temp }}/release

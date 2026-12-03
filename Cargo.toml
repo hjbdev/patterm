@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Vendored upstream code: built through [patch.crates-io], never formatted or
+# linted as Patterm's own.
+exclude = ["crates/patterm-terminal/vendor"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+# Pinned exactly where the M0 spikes proved a version: laravel-rust is a beta,
+# and SQLx pins the bundled SQLite (libsqlite3-sys 0.40, SQLite 3.54.1).
+[workspace.dependencies]
+laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-sqlite"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite"] }
+tokio = { version = "1.54", features = ["full"] }
+axum = { version = "0.8.9", features = ["ws"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.dev]
+# Line tables keep backtraces readable; full debug info costs gigabytes per
+# worktree on a shared disk.
+debug = "line-tables-only"
+
+# scrypt at N = 2^15 takes seconds unoptimised, which stalls sign-in in
+# debug builds and tests.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+
+# alacritty_terminal with a fix for final PTY output lost at child exit; see
+# crates/patterm-terminal/vendor/alacritty_terminal/Cargo.toml.
+[patch.crates-io]
+alacritty_terminal = { path = "crates/patterm-terminal/vendor/alacritty_terminal" }

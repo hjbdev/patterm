@@ -54,7 +54,7 @@ STAGE="$OUT/$NAME"
 DOWNLOADS="$(mktemp -d)"
 trap 'rm -rf "$DOWNLOADS"' EXIT
 rm -rf "$STAGE" "$OUT/$NAME.tar.gz" "$OUT/$NAME.tar.gz.sha256"
-mkdir -p "$STAGE/dist" "$STAGE/runtime" "$STAGE/resources/native" "$STAGE/resources/mcp" "$STAGE/scripts" "$STAGE/deploy" "$STAGE/native/terminal-core/target/release"
+mkdir -p "$STAGE/dist" "$STAGE/runtime" "$STAGE/resources/native" "$STAGE/resources/mcp" "$STAGE/scripts" "$STAGE/deploy" "$STAGE/target/release"
 
 cp -a "$ROOT/dist/main" "$ROOT/dist/server" "$ROOT/dist/renderer" "$ROOT/dist/mcp" "$STAGE/dist/"
 cp "$ROOT/package.json" "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/"
@@ -96,11 +96,11 @@ mv "$DOWNLOADS/node-v$NODE_VERSION-linux-$ARCH/LICENSE" "$STAGE/runtime/LICENSE"
 
 # One sidecar serves both apps; the service finds it at its source-tree path.
 install -m 0755 "$SIDECAR" "$STAGE/resources/native/patterm-terminal-core"
-ln -s ../../../../resources/native/patterm-terminal-core "$STAGE/native/terminal-core/target/release/patterm-terminal-core"
+ln -s ../../resources/native/patterm-terminal-core "$STAGE/target/release/patterm-terminal-core"
 NATIVE_MCP="$(dirname "$SIDECAR")/patterm-mcp"
 if [[ -f "$NATIVE_MCP" ]]; then
   install -m 0755 "$NATIVE_MCP" "$STAGE/resources/native/patterm-mcp"
-  ln -s ../../../../resources/native/patterm-mcp "$STAGE/native/terminal-core/target/release/patterm-mcp"
+  ln -s ../../resources/native/patterm-mcp "$STAGE/target/release/patterm-mcp"
 fi
 cp "$ROOT/dist/mcp/patterm-mcp.js" "$STAGE/resources/mcp/patterm-mcp.js"
 install -m 0755 "$ROOT/scripts/patterm.sh" "$STAGE/scripts/patterm.sh"
