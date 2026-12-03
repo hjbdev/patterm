@@ -2,7 +2,7 @@
 //! startup that guards them.
 
 pub mod access;
-pub mod agent_messages;
+pub mod agents;
 pub mod backup;
 pub mod browser;
 pub mod config;
@@ -91,22 +91,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             // The Integrated session service replaces it (M4).
             app.instance(agent_messages::AgentMessages::default());
             app.instance(harness::Harnesses::default());
-            app.instance(figures::Figures::new(&config.data_dir));
-            app.instance(secrets::Secrets::new(&config.data_dir));
-            app.instance(remote::RemoteStatus::new(
-                patterm_protocol::remote::RemoteAccessMode::Local,
-                config.public_origin.clone(),
-                Vec::new(),
-            ));
-            app.instance(remote::Tailscale::default());
-            app.instance(browser::Browsers::new(
-                &config.data_dir.join("browser"),
-                config.browser_idle_retire,
-            ));
-            app.instance(updates::Updates::new(
-                updates::detect(&config.app_root),
-                config.supervised,
-            ));
+            app.instance(agents::Agents::default());
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());
@@ -120,8 +105,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             // Each milestone's socket operations are added here.
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);
-            secrets::socket::register(&mut operations);
-            browser::socket::register(&mut operations);
+            agents::socket::register(&mut operations);
             app.instance(Sockets::new(operations));
             app.instance(mcp::Tools::build(mcp::register));
         })

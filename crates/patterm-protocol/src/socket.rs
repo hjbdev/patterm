@@ -58,8 +58,8 @@ pub enum ServerEvent {
     /// Text a terminal program copied (OSC 52). Sent only to the client
     /// controlling the terminal, since it acts on that person's clipboard.
     TerminalClientRequest(TerminalClipboard),
-    /// Notification records changed. Clients update badges and show toasts.
-    NotificationsChanged(Box<crate::notifications::NotificationChange>),
+    /// An Integrated agent's conversation changed. Sent to its subscribers.
+    ConversationEvents(crate::agents::ConversationEvents),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]

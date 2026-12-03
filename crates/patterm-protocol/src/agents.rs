@@ -1,0 +1,273 @@
+//! Integrated agent conversations as the client reads and drives them.
+//!
+//! Reads go over HTTP; every write goes over the `/api/events` socket,
+//! where only the client controlling the agent may send it.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use ts_rs::TS;
+
+use crate::conversation::{Event, Snapshot};
+
+/// `GET /api/agents/{process_id}/conversation`, and a subscription's
+/// snapshot: the conversation, and the epoch its revision belongs to.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "agents.ts")]
+pub struct AgentConversation {
+    pub process_id: String,
+    pub epoch: String,
+    pub snapshot: Snapshot,
+}
+
+/// `patterm:agent:subscribe`. With `snapshot`, the reply carries the
+/// conversation, read after the subscription started; events with a later
+/// revision follow as [`ConversationEvents`].
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentSubscribe {
+    pub process_id: String,
+    pub subscribed: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub snapshot: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentSubscribed {
+    /// Whether this client controls the agent: only the controller writes.
+    pub controlling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub conversation: Option<AgentConversation>,
+    /// Why the conversation couldn't be read; the subscription still holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snapshot_error: Option<String>,
+}
+
+/// Events for a conversation a client subscribes to. `resync`: the epoch
+/// changed or events were missed; read the conversation again and apply
+/// only later revisions.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "agents.ts")]
+pub struct ConversationEvents {
+    pub process_id: String,
+    pub epoch: String,
+    pub resync: bool,
+    pub events: Vec<Event>,
+}
+
+/// Any agent request that names only the agent.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentRequest {
+    pub process_id: String,
+}
+
+/// `patterm:agent:send`. `message_id` makes a retry safe: the same id with
+/// the same content is answered, not sent twice.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentSend {
+    pub process_id: String,
+    pub message_id: String,
+    pub text: String,
+    /// Worktree-relative paths the agent reads itself.
+    #[serde(default)]
+    pub references: Vec<String>,
+    /// Upload store paths.
+    #[serde(default)]
+    pub attachments: Vec<AgentAttachment>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentAttachment {
+    pub path: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub mime: Option<String>,
+}
+
+/// How a prompt went. `uncertain` may have reached the agent: check with
+/// `GET …/delivery` before sending it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "agents.ts")]
+pub enum DeliveryOutcome {
+    Accepted,
+    /// Waits behind a turn that takes no input; sent when it ends.
+    Held,
+    Uncertain,
+    Dropped,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentSent {
+    pub delivery: DeliveryOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+}
+
+/// `GET /api/agents/{process_id}/delivery?message_id=`: whether a prompt
+/// reached the transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "agents.ts")]
+pub enum DeliveryState {
+    Accepted,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentDelivery {
+    pub state: DeliveryState,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct DeliveryQuery {
+    pub message_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "agents.ts")]
+pub enum PermissionChoice {
+    Once,
+    Always,
+    Reject,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentPermissionReply {
+    pub process_id: String,
+    pub request_id: String,
+    pub reply: PermissionChoice,
+    /// Feedback for the agent with a rejection, where the harness takes it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentQuestionReply {
+    pub process_id: String,
+    pub request_id: String,
+    /// One list of chosen labels or typed answers per question.
+    pub answers: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "agents.ts")]
+pub enum FormChoice {
+    #[default]
+    Accept,
+    Decline,
+    Cancel,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentFormReply {
+    pub process_id: String,
+    pub form_id: String,
+    #[ts(type = "Record<string, unknown>")]
+    pub answer: Map<String, Value>,
+    #[serde(default)]
+    pub action: FormChoice,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentConfigure {
+    pub process_id: String,
+    pub selector: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentCommand {
+    pub process_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "agents.ts")]
+pub enum GoalChoice {
+    Set,
+    Pause,
+    Resume,
+    Clear,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentGoal {
+    pub process_id: String,
+    pub action: GoalChoice,
+    #[serde(default)]
+    #[ts(optional)]
+    pub objective: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "agents.ts")]
+pub enum QueueAction {
+    Steer,
+    Cancel,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentQueueUpdate {
+    pub process_id: String,
+    pub message_id: String,
+    pub action: QueueAction,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentTask {
+    pub process_id: String,
+    pub task_id: String,
+}
+
+/// `GET /api/agents/{process_id}/tasks/{task_id}/output`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct TaskOutputQuery {
+    #[serde(default)]
+    #[ts(optional)]
+    pub since: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cursor: Option<String>,
+}
+
+/// `GET /api/agents/{process_id}/older?cursor=`.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct OlderQuery {
+    pub cursor: String,
+}

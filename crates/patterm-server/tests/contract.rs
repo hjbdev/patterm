@@ -64,8 +64,7 @@ async fn server_with(
         browser_idle_retire: None,
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
-        origin_from_env: false,
-        supervised: false,
+        mcp_binary: data.path().join("patterm-mcp"),
     };
     let access = ServerAccess::load(data.path()).expect("access");
     let mut builder = configure(config, access);

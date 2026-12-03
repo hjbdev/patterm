@@ -2,6 +2,7 @@
 //! clients share. Their TypeScript bindings are written to
 //! `resources/js/api/generated/` when this crate's tests run (`bindings`).
 
+pub mod agents;
 #[cfg(test)]
 mod bindings;
 mod bounded;

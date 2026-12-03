@@ -40,6 +40,7 @@ percent-encoding = { workspace = true }
 psychoscript = { workspace = true }
 pulldown-cmark = { workspace = true }
 rand = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
 regex = { workspace = true }
 # The MCP proxy's upstream client: streams, no redirects, no system proxy.
 # TLS through ring, the provider Laravel installs; `rustls` would add aws-lc.

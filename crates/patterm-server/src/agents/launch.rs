@@ -1,0 +1,510 @@
+//! Launching an Integrated agent: its rows, its private files, and its
+//! harness's launch on the current harness host (TypeScript
+//! `HarnessLauncher`).
+//!
+//! The process and session rows are written before the CLI starts, so the
+//! agent's helper resolves its identity while the CLI is still loading its
+//! tools; the TypeScript server reserved launching identities for this. A
+//! launch that fails marks both rows ended.
+
+use std::path::PathBuf;
+
+use laravel::db;
+use laravel::http::StatusCode;
+use patterm_protocol::changes::ChangeTopic;
+use patterm_protocol::harness_host::{
+    AgyLaunch, ClaudeLaunch, CodexLaunch, Launch, OpenCodeDaemon, OpenCodeLaunch, SessionInfo,
+    Start,
+};
+use serde::Serialize;
+use serde_json::json;
+
+use super::context;
+use super::delivery::{Helper, SessionFiles, uses_code_mode};
+use crate::config::ServerConfig;
+use crate::database::{APP, APP_READ};
+use crate::harness::Harnesses;
+use crate::hosts::{Supervisor, child_environment};
+use crate::time::now_iso;
+use crate::timeline::{Actor, ActorKind, TimelineEvent};
+
+/// What to launch, with the harness, executable and model already chosen.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub harness: String,
+    pub executable: PathBuf,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub service_tier: Option<String>,
+    pub project_id: String,
+    pub worktree_id: Option<String>,
+    pub cwd: String,
+    /// Who asked: an agent's session ID, or `user`.
+    pub actor_id: Option<String>,
+    pub parent_process_id: Option<String>,
+    pub session_role: String,
+    pub bot_id: Option<String>,
+    /// The name the user or agent gave it.
+    pub name: Option<String>,
+    pub resume: Option<Resume>,
+    /// Keeps the process ID and session of an agent being restarted.
+    pub replacing: Option<Replacing>,
+}
+
+/// A conversation to continue.
+#[derive(Clone, Debug, Default)]
+pub struct Resume {
+    pub resume_id: String,
+    /// The session it came from, whose todos and links it inherits.
+    pub source_session_id: Option<String>,
+    /// A restart picks up changed MCP servers.
+    pub reconnect_mcp: bool,
+    pub restore_saved_settings: bool,
+}
+
+/// The rows a relaunch reuses: the process keeps its ID and place.
+#[derive(Clone, Debug)]
+pub struct Replacing {
+    pub process_id: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Launched {
+    pub session_id: String,
+    pub process_id: String,
+    pub harness: String,
+    pub name: String,
+}
+
+pub fn display_name(harness: &str) -> &'static str {
+    match harness {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        "agy" => "Antigravity",
+        _ => "Agent",
+    }
+}
+
+/// The context an agent launches with, by role.
+pub fn context_for(role: &str, project_id: &str, harness: &str, figures: bool) -> String {
+    match role {
+        "assistant" => context::assistant(),
+        "routine" => context::routine(),
+        _ => context::project(project_id, figures, uses_code_mode(harness)),
+    }
+}
+
+/// Registers the agent and starts it. Returns once the harness host holds
+/// the session; its first prompt is the caller's to send.
+pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
+    let config = laravel::resolve::<ServerConfig>().await?;
+    let harnesses = laravel::resolve::<Harnesses>().await?;
+    let supervisor = laravel::resolve::<Supervisor>().await?;
+    let _entry = crate::processes::enter(&plan.project_id).await?;
+    if let Some(resume) = &plan.resume {
+        refuse_attached(&plan.harness, &resume.resume_id, plan.replacing.as_ref()).await?;
+    }
+
+    let identity = format!("mcp_{}", uuid::Uuid::new_v4());
+    let name = plan
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| display_name(&plan.harness).to_owned(), str::to_owned);
+    let registered = register(&plan, &identity, &name).await?;
+    let launched = Launched {
+        session_id: registered.session_id.clone(),
+        process_id: registered.process_id.clone(),
+        harness: plan.harness.clone(),
+        name,
+    };
+
+    let started = async {
+        let files = SessionFiles::create(&config, &launched.session_id)
+            .map_err(|error| failed(format!("the agent's files could not be written: {error}")))?;
+        let launch = assemble(&config, &plan, &files, &identity)?;
+        let start = Start {
+            session_id: launched.session_id.clone(),
+            images: Some(config.transcript_images()),
+            launch,
+        };
+        harnesses
+            .start(&supervisor, start)
+            .await
+            .map_err(|error| failed(error.to_string()))
+    }
+    .await;
+    match started {
+        Ok(info) => {
+            record_started(&plan, &launched, &info).await?;
+            Ok((launched, info))
+        }
+        Err(error) => {
+            ended(&launched, "failed", Some(&error.to_string())).await?;
+            SessionFiles::existing(&config, &launched.session_id).remove();
+            Err(error)
+        }
+    }
+}
+
+/// Each harness's launch, with Patterm's MCP server in its own form.
+fn assemble(
+    config: &ServerConfig,
+    plan: &Plan,
+    files: &SessionFiles,
+    identity: &str,
+) -> laravel::Result<Launch> {
+    let helper = Helper::of(config);
+    let cwd = PathBuf::from(&plan.cwd);
+    let env: Vec<(String, String)> = child_environment().into_iter().collect();
+    let context = context_for(&plan.session_role, &plan.project_id, &plan.harness, true);
+    let resume_id = plan.resume.as_ref().map(|resume| resume.resume_id.clone());
+    let io =
+        |error: std::io::Error| failed(format!("the agent's files could not be written: {error}"));
+    Ok(match plan.harness.as_str() {
+        "claude" => {
+            files.write_identity(identity).map_err(io)?;
+            Launch::Claude(ClaudeLaunch {
+                executable: plan.executable.clone(),
+                cwd,
+                env,
+                native_id: resume_id
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                resume: resume_id.is_some(),
+                mcp_config: helper.claude_config(files).map_err(io)?,
+                context,
+                settings: None,
+                memory_hook: false,
+                model: plan.model.clone(),
+                effort: plan.reasoning.clone(),
+            })
+        }
+        "codex" => {
+            let mut env = env;
+            env.extend(helper.codex_env());
+            Launch::Codex(CodexLaunch {
+                executable: plan.executable.clone(),
+                cwd,
+                env,
+                config: helper.codex_config(),
+                identity: Some(identity.to_owned()),
+                resume_id,
+                context,
+                model: plan.model.clone(),
+                effort: plan.reasoning.clone(),
+                service_tier: plan.service_tier.clone(),
+            })
+        }
+        "agy" => {
+            files.write_identity(identity).map_err(io)?;
+            Launch::Agy(AgyLaunch {
+                executable: plan.executable.clone(),
+                cwd,
+                env,
+                resume_id,
+                context,
+                model: plan.model.clone(),
+                reasoning: plan.reasoning.clone(),
+                restore_saved_settings: plan
+                    .resume
+                    .as_ref()
+                    .is_some_and(|resume| resume.restore_saved_settings),
+                mcp_servers: helper.agy_servers(files),
+                settings_directory: files.dir.join("settings"),
+                brain: antigravity_brain(),
+            })
+        }
+        "opencode" => Launch::OpenCode(OpenCodeLaunch {
+            daemon: opencode_daemon(config, &helper, env),
+            executable: plan.executable.clone(),
+            cwd,
+            resume_id,
+            name: plan.name.clone(),
+            context,
+            model: plan.model.clone(),
+            reasoning: plan.reasoning.clone(),
+            reconnect_mcp: plan
+                .resume
+                .as_ref()
+                .is_some_and(|resume| resume.reconnect_mcp),
+            mcp_servers: Vec::new(),
+            tracked: Vec::new(),
+        }),
+        other => {
+            return Err(laravel::abort_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("unknown harness: {other}"),
+            ));
+        }
+    })
+}
+
+/// OpenCode's shared daemon: every session a host starts must agree on it.
+pub fn opencode_daemon(
+    config: &ServerConfig,
+    helper: &Helper,
+    env: Vec<(String, String)>,
+) -> OpenCodeDaemon {
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".local/state"));
+    OpenCodeDaemon {
+        state_home,
+        home,
+        env,
+        token_directory: config.data_dir.clone(),
+        shim: vec![helper.binary.to_string_lossy().into_owned()],
+        socket: helper.socket.to_string_lossy().into_owned(),
+    }
+}
+
+/// Antigravity's state directory, where its private transcript files live.
+fn antigravity_brain() -> PathBuf {
+    std::env::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .join(".gemini/antigravity/brain")
+}
+
+/// A harness conversation is attached to one live agent at most.
+async fn refuse_attached(
+    harness: &str,
+    resume_id: &str,
+    replacing: Option<&Replacing>,
+) -> laravel::Result<()> {
+    let attached: Option<String> = db::connection(APP_READ)?
+        .query(
+            "select id from sessions where harness = ? and resume_id = ? and exited_at is null
+               and (? is null or process_id is not ?)",
+        )
+        .bind(harness)
+        .bind(resume_id)
+        .bind(replacing.map(|replacing| replacing.process_id.as_str()))
+        .bind(replacing.map(|replacing| replacing.process_id.as_str()))
+        .scalar()
+        .await?;
+    if attached.is_some() {
+        return Err(laravel::abort_with(
+            StatusCode::CONFLICT,
+            format!(
+                "{} session is already attached to Patterm",
+                display_name(harness)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+struct Registered {
+    process_id: String,
+    session_id: String,
+}
+
+async fn register(plan: &Plan, identity: &str, name: &str) -> laravel::Result<Registered> {
+    let session_id = format!("session_{}", uuid::Uuid::new_v4());
+    let now = now_iso();
+    let actor = plan.actor_id.clone().unwrap_or_else(|| "user".to_owned());
+    let display_name = plan
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let resume_status = if plan.resume.is_some() {
+        "imported"
+    } else {
+        "unknown"
+    };
+    let process_id = db::connection(APP)?
+        .transaction(async |tx| {
+            let process_id = match &plan.replacing {
+                Some(replacing) => {
+                    tx.query(
+                        "update processes set status = 'running', name = ?, cwd = ?, exited_at = null,
+                           exit_code = null, activity = 'idle', asking = null, turn_started_at = null,
+                           background_tasks = 0, close_requested_at = null,
+                           close_request_summary = null, goal_status = null, updated_at = ?
+                         where id = ?",
+                    )
+                    .bind(name)
+                    .bind(&plan.cwd)
+                    .bind(&now)
+                    .bind(&replacing.process_id)
+                    .statement()
+                    .await?;
+                    replacing.process_id.clone()
+                }
+                None => {
+                    let process_id = crate::processes::next_id(tx).await?;
+                    tx.query(
+                        "insert into processes (id, project_id, parent_process_id, kind, name, status,
+                           cwd, argv, created_at, updated_at)
+                         values (?, ?, ?, 'agent', ?, 'running', ?, '[]', ?, ?)",
+                    )
+                    .bind(&process_id)
+                    .bind(&plan.project_id)
+                    .bind(plan.parent_process_id.as_deref())
+                    .bind(name)
+                    .bind(&plan.cwd)
+                    .bind(&now)
+                    .bind(&now)
+                    .statement()
+                    .await?;
+                    process_id
+                }
+            };
+            tx.query(
+                "insert into sessions (id, project_id, process_id, mcp_identity, harness, interface_mode,
+                   session_role, resume_status, resume_id, started_at, cwd, worktree_id, last_title,
+                   display_name, model, reasoning, service_tier, created_by_actor, bot_id,
+                   resumed_from_session_id)
+                 values (?, ?, ?, ?, ?, 'integrated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&session_id)
+            .bind(&plan.project_id)
+            .bind(&process_id)
+            .bind(identity)
+            .bind(&plan.harness)
+            .bind(&plan.session_role)
+            .bind(resume_status)
+            .bind(plan.resume.as_ref().map(|resume| resume.resume_id.as_str()))
+            .bind(&now)
+            .bind(&plan.cwd)
+            .bind(plan.worktree_id.as_deref())
+            .bind(name)
+            .bind(display_name)
+            .bind(plan.model.as_deref())
+            .bind(plan.reasoning.as_deref())
+            .bind(plan.service_tier.as_deref())
+            .bind(&actor)
+            .bind(plan.bot_id.as_deref())
+            .bind(
+                plan.resume
+                    .as_ref()
+                    .and_then(|resume| resume.source_session_id.as_deref()),
+            )
+            .statement()
+            .await?;
+            if plan.replacing.is_none() {
+                TimelineEvent {
+                    event_type: "process.started",
+                    project_id: Some(&plan.project_id),
+                    session_id: None,
+                    process_id: Some(&process_id),
+                    actor: &system(),
+                    metadata: json!({ "name": name, "kind": "agent", "auto_restart": false }),
+                }
+                .append()
+                .await?;
+            }
+            let mut metadata = json!({
+                "harness": plan.harness,
+                "session_role": plan.session_role,
+                "process_id": process_id,
+                "worktree_id": plan.worktree_id,
+            });
+            for (key, value) in [
+                ("model", &plan.model),
+                ("reasoning", &plan.reasoning),
+                ("service_tier", &plan.service_tier),
+            ] {
+                if let Some(value) = value {
+                    metadata[key] = json!(value);
+                }
+            }
+            TimelineEvent {
+                event_type: "session.started",
+                project_id: Some(&plan.project_id),
+                session_id: Some(&session_id),
+                process_id: None,
+                actor: &system(),
+                metadata,
+            }
+            .append()
+            .await?;
+            Ok(process_id)
+        })
+        .await?;
+    super::changed(&[ChangeTopic::Workbench]).await?;
+    Ok(Registered {
+        process_id,
+        session_id,
+    })
+}
+
+/// The harness took the session: its native ID is the one to resume.
+async fn record_started(
+    plan: &Plan,
+    launched: &Launched,
+    info: &SessionInfo,
+) -> laravel::Result<()> {
+    let resume_status = if plan.resume.is_some() {
+        "imported"
+    } else {
+        "found"
+    };
+    db::connection(APP)?
+        .query(
+            "update sessions set resume_id = ?, resume_status = ?, runtime_state = ? where id = ?",
+        )
+        .bind(&info.native_id)
+        .bind(resume_status)
+        .bind(json!({ "hostKind": "harness", "epoch": info.epoch }).to_string())
+        .bind(&launched.session_id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Marks an agent's rows ended: `failed` when it never started, `exited`
+/// when it stopped.
+pub async fn ended(launched: &Launched, status: &str, error: Option<&str>) -> laravel::Result<()> {
+    let now = now_iso();
+    db::connection(APP)?
+        .transaction(async |tx| {
+            tx.query(
+                "update processes set status = ?, activity = 'idle', asking = null,
+                   turn_started_at = null, exited_at = ?, updated_at = ? where id = ?",
+            )
+            .bind(status)
+            .bind(&now)
+            .bind(&now)
+            .bind(&launched.process_id)
+            .statement()
+            .await?;
+            tx.query("update sessions set exited_at = coalesce(exited_at, ?) where id = ?")
+                .bind(&now)
+                .bind(&launched.session_id)
+                .statement()
+                .await?;
+            if let Some(error) = error {
+                TimelineEvent {
+                    event_type: "session.launch_failed",
+                    project_id: None,
+                    session_id: Some(&launched.session_id),
+                    process_id: Some(&launched.process_id),
+                    actor: &system(),
+                    metadata: json!({ "error": error }),
+                }
+                .append()
+                .await?;
+            }
+            Ok(())
+        })
+        .await?;
+    super::changed(&[ChangeTopic::Workbench, ChangeTopic::Context]).await
+}
+
+fn system() -> Actor {
+    Actor {
+        kind: ActorKind::System,
+        id: None,
+    }
+}
+
+fn failed(message: String) -> laravel::Error {
+    laravel::abort_with(StatusCode::BAD_GATEWAY, message)
+}

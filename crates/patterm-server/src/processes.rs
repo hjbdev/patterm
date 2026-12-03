@@ -842,7 +842,7 @@ macro_rules! highest_id {
 }
 
 /// `process_<n>`, one past the highest number ever handed out.
-async fn next_id(tx: &mut AnyTransaction<'_>) -> laravel::Result<String> {
+pub(crate) async fn next_id(tx: &mut AnyTransaction<'_>) -> laravel::Result<String> {
     let highest: Option<i64> = tx
         .query(concat!("select ", highest_id!()))
         .bind(ID_HIGH_WATER_KEY)
@@ -923,7 +923,7 @@ fn text_enum<T: DeserializeOwned>(text: &str) -> laravel::Result<T> {
 }
 
 /// Holds the project's launch fence while a process starts.
-async fn enter(project_id: &str) -> laravel::Result<Entry> {
+pub(crate) async fn enter(project_id: &str) -> laravel::Result<Entry> {
     laravel::resolve::<LaunchFence>().await?.enter(project_id)
 }
 

@@ -42,18 +42,9 @@ pub struct ServerConfig {
     pub listen: Vec<IpAddr>,
     /// `patterm-host`, installed beside the server.
     pub host_binary: PathBuf,
-    /// Whether `PATTERM_PUBLIC_ORIGIN` set the origin, as on servers set up
-    /// before the Remote access setting.
-    pub origin_from_env: bool,
-    /// Whether a supervisor (systemd) restarts the server when it exits to
-    /// restart, so a Remote access change can apply itself.
-    pub supervised: bool,
-    /// The install: a release package, which updates itself, or a source
-    /// checkout, which doesn't.
-    pub app_root: PathBuf,
-    /// How long an idle agent browser runs (`PATTERM_BROWSER_IDLE_MS`; zero
-    /// keeps it), or the default.
-    pub browser_idle_retire: Option<std::time::Duration>,
+    /// `patterm-mcp`, the helper agents reach Patterm's tools through,
+    /// installed beside the server.
+    pub mcp_binary: PathBuf,
 }
 
 impl ServerConfig {
@@ -96,12 +87,9 @@ impl ServerConfig {
             host_binary: std::env::current_exe()
                 .map_err(ConfigError::NoHostBinary)?
                 .with_file_name("patterm-host"),
-            origin_from_env,
-            supervised: var("INVOCATION_ID")?.is_some(),
-            app_root,
-            browser_idle_retire: var("PATTERM_BROWSER_IDLE_MS")?
-                .and_then(|ms| ms.parse::<u64>().ok())
-                .map(std::time::Duration::from_millis),
+            mcp_binary: std::env::current_exe()
+                .map_err(ConfigError::NoHostBinary)?
+                .with_file_name("patterm-mcp"),
         })
     }
 
@@ -135,6 +123,21 @@ impl ServerConfig {
     /// Cookies over HTTPS are marked `Secure`.
     pub fn secure(&self) -> bool {
         self.public_origin.starts_with("https://")
+    }
+
+    /// The socket agents' `patterm-mcp` helpers connect to.
+    pub fn mcp_socket(&self) -> PathBuf {
+        self.data_dir.join("mcp.sock")
+    }
+
+    /// Each agent session's private files: its MCP identity and configs.
+    pub fn agents_dir(&self) -> PathBuf {
+        self.data_dir.join("agents")
+    }
+
+    /// Images agents' transcripts show, stored by hash.
+    pub fn transcript_images(&self) -> PathBuf {
+        self.data_dir.join("transcript-images")
     }
 
     pub fn app_database(&self) -> PathBuf {

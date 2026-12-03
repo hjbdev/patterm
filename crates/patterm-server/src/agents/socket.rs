@@ -1,0 +1,338 @@
+//! Integrated agents on the `/api/events` socket: conversation
+//! subscriptions, and every write to an agent, which only the client
+//! controlling it may send.
+//!
+//! Subscriptions run in the concurrent lane, four at a time per client,
+//! with a fifth waiting in the ordered lane as the TypeScript server did:
+//! a subscription's snapshot read never holds back terminal input, and a
+//! client can't take more than four reads' worth of the host at once.
+
+use std::sync::Arc;
+
+use patterm_protocol::agents::{
+    AgentCommand, AgentConfigure, AgentConversation, AgentFormReply, AgentGoal,
+    AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentSend, AgentSent,
+    AgentSubscribe, AgentSubscribed, AgentTask, FormChoice, GoalChoice, PermissionChoice,
+    QueueAction,
+};
+use patterm_protocol::harness_host::{Command, FormAction, GoalAction, PermissionReply};
+use serde_json::{Value, json};
+
+use super::Agents;
+use super::prompts::Resolved;
+use crate::socket::{Access, Caller, Lane, Operations};
+
+pub fn register(operations: &mut Operations) {
+    operations.add(
+        "patterm:agent:subscribe",
+        Lane::Concurrent,
+        Access::Any,
+        subscribe,
+    );
+    operations.add(
+        "patterm:agent:send",
+        Lane::Interruptible,
+        Access::Controller,
+        async |_caller: Caller, request: AgentSend| -> laravel::Result<AgentSent> {
+            agents().await?.send_input(request).await
+        },
+    );
+    operations.add(
+        "patterm:agent:interrupt",
+        Lane::Interrupt,
+        Access::Controller,
+        async |_caller: Caller, request: AgentRequest| {
+            agents()
+                .await?
+                .command(&request.process_id, Command::Interrupt)
+                .await
+                .map(|_| ok())
+        },
+    );
+    operations.add(
+        "patterm:agent:permission",
+        Lane::Ordered,
+        Access::Controller,
+        async |_caller: Caller, request: AgentPermissionReply| {
+            let reply = match request.reply {
+                PermissionChoice::Once => PermissionReply::Once,
+                PermissionChoice::Always => PermissionReply::Always,
+                PermissionChoice::Reject => PermissionReply::Reject {
+                    message: request.message.filter(|message| !message.trim().is_empty()),
+                },
+            };
+            agents()
+                .await?
+                .reply_permission(&request.process_id, &request.request_id, reply)
+                .await
+                .map(|()| ok())
+        },
+    );
+    operations.add(
+        "patterm:agent:question",
+        Lane::Ordered,
+        Access::Controller,
+        async |_caller: Caller, request: AgentQuestionReply| {
+            agents()
+                .await?
+                .reply_question(&request.process_id, &request.request_id, request.answers)
+                .await
+                .map(|()| ok())
+        },
+    );
+    operations.add(
+        "patterm:agent:form",
+        Lane::Ordered,
+        Access::Controller,
+        async |_caller: Caller, request: AgentFormReply| {
+            let action = match request.action {
+                FormChoice::Accept => FormAction::Accept,
+                FormChoice::Decline => FormAction::Decline,
+                FormChoice::Cancel => FormAction::Cancel,
+            };
+            agents()
+                .await?
+                .reply_form(
+                    &request.process_id,
+                    &request.form_id,
+                    action,
+                    request.answer,
+                )
+                .await
+                .map(|()| ok())
+        },
+    );
+    operations.add(
+        "patterm:agent:configure",
+        Lane::Ordered,
+        Access::Controller,
+        async |_caller: Caller, request: AgentConfigure| {
+            agents()
+                .await?
+                .command(
+                    &request.process_id,
+                    Command::Configure {
+                        selector: request.selector,
+                        value: request.value,
+                    },
+                )
+                .await
+        },
+    );
+    operations.add(
+        "patterm:agent:command",
+        Lane::Interruptible,
+        Access::Controller,
+        async |_caller: Caller, request: AgentCommand| {
+            agents()
+                .await?
+                .turn_command(
+                    &request.process_id,
+                    Command::Command {
+                        name: request.name,
+                        text: request.text,
+                    },
+                )
+                .await
+        },
+    );
+    operations.add(
+        "patterm:agent:goal",
+        Lane::Interruptible,
+        Access::Controller,
+        async |_caller: Caller, request: AgentGoal| {
+            let action = match request.action {
+                GoalChoice::Set => GoalAction::Set,
+                GoalChoice::Pause => GoalAction::Pause,
+                GoalChoice::Resume => GoalAction::Resume,
+                GoalChoice::Clear => GoalAction::Clear,
+            };
+            agents()
+                .await?
+                .turn_command(
+                    &request.process_id,
+                    Command::Goal {
+                        action,
+                        objective: request.objective,
+                    },
+                )
+                .await
+        },
+    );
+    operations.add(
+        "patterm:agent:compact",
+        Lane::Interruptible,
+        Access::Controller,
+        async |_caller: Caller, request: AgentRequest| {
+            agents()
+                .await?
+                .turn_command(&request.process_id, Command::Compact)
+                .await
+        },
+    );
+    operations.add(
+        "patterm:agent:queue",
+        Lane::Ordered,
+        Access::Controller,
+        async |_caller: Caller, request: AgentQueueUpdate| {
+            agents()
+                .await?
+                .update_queued(
+                    &request.process_id,
+                    &request.message_id,
+                    request.action == QueueAction::Steer,
+                )
+                .await
+                .map(|()| ok())
+        },
+    );
+    operations.add(
+        "patterm:agent:task-stop",
+        Lane::Ordered,
+        Access::Controller,
+        async |_caller: Caller, request: AgentTask| {
+            agents()
+                .await?
+                .command(
+                    &request.process_id,
+                    Command::StopTask {
+                        task_id: request.task_id,
+                    },
+                )
+                .await
+                .map(|_| ok())
+        },
+    );
+}
+
+async fn subscribe(caller: Caller, request: AgentSubscribe) -> laravel::Result<AgentSubscribed> {
+    if !request.subscribed {
+        caller
+            .sockets
+            .unsubscribe(caller.client, &request.process_id);
+        return Ok(AgentSubscribed {
+            controlling: false,
+            conversation: None,
+            snapshot_error: None,
+        });
+    }
+    // Subscribed first: events that race the read carry later revisions.
+    let controlling = caller
+        .sockets
+        .subscribe(caller.client, &request.process_id)?;
+    if request.snapshot != Some(true) {
+        return Ok(AgentSubscribed {
+            controlling,
+            conversation: None,
+            snapshot_error: None,
+        });
+    }
+    match agents().await?.conversation(&request.process_id).await {
+        Ok(conversation) => Ok(AgentSubscribed {
+            controlling,
+            conversation: Some(conversation),
+            snapshot_error: None,
+        }),
+        Err(error) => Ok(AgentSubscribed {
+            controlling,
+            conversation: None,
+            snapshot_error: Some(error.to_string()),
+        }),
+    }
+}
+
+impl Agents {
+    /// The conversation with Patterm's held prompts in its queue.
+    pub async fn conversation(&self, process_id: &str) -> laravel::Result<AgentConversation> {
+        let subscribed = self.snapshot(process_id).await?;
+        let mut snapshot = subscribed.snapshot;
+        let held = self.held_queue(process_id).await?;
+        snapshot.queue.extend(held);
+        Ok(AgentConversation {
+            process_id: process_id.to_owned(),
+            epoch: subscribed.epoch,
+            snapshot,
+        })
+    }
+
+    /// A browser's prompt. File references and uploads join it with the
+    /// worktree file service.
+    pub async fn send_input(self: &Arc<Self>, request: AgentSend) -> laravel::Result<AgentSent> {
+        if !request.references.is_empty() || !request.attachments.is_empty() {
+            return Err(laravel::abort_with(
+                laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "Integrated file references are unavailable",
+            ));
+        }
+        self.send(
+            &request.process_id,
+            Resolved {
+                text: request.text,
+                message_id: Some(request.message_id),
+                ..Resolved::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn reply_permission(
+        &self,
+        process_id: &str,
+        request_id: &str,
+        reply: PermissionReply,
+    ) -> laravel::Result<()> {
+        self.command(
+            process_id,
+            Command::Permission {
+                request_id: request_id.to_owned(),
+                reply,
+            },
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn reply_question(
+        &self,
+        process_id: &str,
+        request_id: &str,
+        answers: Vec<Vec<String>>,
+    ) -> laravel::Result<()> {
+        self.command(
+            process_id,
+            Command::Question {
+                request_id: request_id.to_owned(),
+                answers,
+            },
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn reply_form(
+        &self,
+        process_id: &str,
+        form_id: &str,
+        action: FormAction,
+        content: serde_json::Map<String, Value>,
+    ) -> laravel::Result<()> {
+        self.command(
+            process_id,
+            Command::Form {
+                request_id: form_id.to_owned(),
+                action,
+                content,
+            },
+        )
+        .await
+        .map(drop)
+    }
+}
+
+async fn agents() -> laravel::Result<Arc<Agents>> {
+    Ok(laravel::resolve::<Agents>().await?.into())
+}
+
+fn ok() -> Value {
+    json!({ "ok": true })
+}

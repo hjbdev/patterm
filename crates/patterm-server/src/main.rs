@@ -13,6 +13,7 @@ use axum::serve::ListenerExt as _;
 use laravel::Application;
 use laravel::foundation::LogGuard;
 use patterm_server::access::ServerAccess;
+use patterm_server::agents::Agents;
 use patterm_server::config::ServerConfig;
 use patterm_server::harness::Harnesses;
 use patterm_server::hosts::Supervisor;
@@ -156,7 +157,7 @@ async fn serve() -> anyhow::Result<u8> {
     let terminals = application.resolve::<Terminals>().await;
     start_terminals(&application, &terminals, &sockets).await?;
     let tools = application.resolve::<mcp::Tools>().await;
-    let mcp_path = config.data_dir.join("mcp.sock");
+    let mcp_path = config.mcp_socket();
     let mcp_socket = application
         .scope(async || Ok::<_, laravel::Error>(McpSocket::start(&mcp_path, Tools::clone(&tools))))
         .await
@@ -175,20 +176,21 @@ async fn serve() -> anyhow::Result<u8> {
         .map_err(failed("external MCP servers could not start"))?;
     let harnesses = application.resolve::<Harnesses>().await;
     let supervisor = application.resolve::<Supervisor>().await;
-    harnesses
+    let held = harnesses
         .reconnect(&supervisor)
         .await
         .context("reconnecting to the harness hosts failed")?;
-    let secrets = application.resolve::<Secrets>().await;
-    let secret_proxy = application
+    let agents: std::sync::Arc<Agents> = application.resolve::<Agents>().await.into();
+    let frames = harnesses.take_frames();
+    application
         .scope(async || {
-            let proxy = Proxy::start(&config.data_dir, secrets.clone()).await;
-            laravel::task::spawn(secrets::sweep(secrets.clone()));
-            Ok::<_, laravel::Error>(proxy)
+            if let Some(frames) = frames {
+                laravel::task::spawn(std::sync::Arc::clone(&agents).run(frames));
+            }
+            agents.reconcile(held).await
         })
         .await
-        .map_err(failed("the secrets proxy could not start"))?
-        .context("the secrets proxy could not start")?;
+        .map_err(failed("reconciling agents failed"))?;
 
     let router = application
         .clone()

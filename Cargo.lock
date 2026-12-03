@@ -4742,8 +4742,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "unicode-normalization",
- "url",
- "zip",
+ "uuid",
 ]
 
 [[package]]

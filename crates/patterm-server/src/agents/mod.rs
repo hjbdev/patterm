@@ -1,0 +1,583 @@
+//! Integrated agents on the server: launching them on the harness hosts,
+//! following each session's events, and what the rest of Patterm reads of
+//! them (TypeScript `IntegratedAgentService`).
+//!
+//! The harness hosts own the conversations; this service keeps the agent's
+//! process row in step with them (activity, what it asks, its tasks and
+//! goal), forwards their revisioned events to subscribed browsers, and sends
+//! them commands. Revisions order everything: a snapshot read never
+//! overwrites a status a later event set.
+
+pub mod asking;
+pub mod context;
+pub mod delivery;
+pub mod launch;
+pub mod prompts;
+pub mod socket;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use laravel::db;
+use laravel::http::StatusCode;
+use patterm_protocol::agents::ConversationEvents;
+use patterm_protocol::changes::ChangeTopic;
+use patterm_protocol::conversation::{Change, DeliveryStatus, Event, Snapshot, TaskStatus};
+use patterm_protocol::harness_host::{Command, SessionInfo, Subscribed};
+use patterm_protocol::socket::ServerEvent;
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::database::{APP, APP_READ};
+use crate::events::{ActivityChanged, DataChanged, PendingChanged};
+use crate::harness::{Harnesses, Update};
+use crate::hosts::{Frame, HostError};
+use crate::socket::Sockets;
+use crate::time::now_iso;
+
+/// One live session the server follows.
+#[derive(Debug, Clone)]
+struct Followed {
+    process_id: String,
+    harness: String,
+    /// The epoch the events belong to, from the last subscription.
+    epoch: String,
+    /// The last revision whose status reached the process row, so an older
+    /// snapshot never overwrites it.
+    status_revision: u64,
+}
+
+/// The app's Integrated agents. One instance, from the container.
+#[derive(Debug, Default)]
+pub struct Agents {
+    /// Followed sessions, by the server's session ID.
+    sessions: Mutex<HashMap<String, Followed>>,
+    /// Session IDs by process ID.
+    processes: Mutex<HashMap<String, String>>,
+    ledger: prompts::Ledger,
+}
+
+impl Agents {
+    /// Reads the hosts' frames until the server stops. Run once, at start.
+    pub async fn run(self: Arc<Self>, mut frames: mpsc::Receiver<Frame>) {
+        let Ok(harnesses) = laravel::resolve::<Harnesses>().await else {
+            tracing::error!("the harness host client is missing");
+            return;
+        };
+        while let Some(frame) = frames.recv().await {
+            let Some(update) = harnesses.accept(&frame) else {
+                continue;
+            };
+            let result = match update {
+                Update::Events { session_id, events } => self.events(&session_id, events).await,
+                Update::Resync { session_id } => self.follow(&session_id).await,
+                Update::Session(info) => self.session_changed(info).await,
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, "an agent update could not be applied");
+            }
+        }
+    }
+
+    /// Follows the sessions the hosts still hold after a restart, and ends
+    /// the agents whose sessions are gone.
+    pub async fn reconcile(self: &Arc<Self>, held: Vec<SessionInfo>) -> laravel::Result<()> {
+        #[derive(db::FromRow)]
+        struct Row {
+            session_id: String,
+            process_id: String,
+        }
+        let live: Vec<Row> = db::connection(APP_READ)?
+            .query(
+                "select sessions.id as session_id, sessions.process_id from sessions
+                 join processes on processes.id = sessions.process_id
+                 where sessions.exited_at is null and processes.status = 'running'
+                   and processes.kind = 'agent' and sessions.interface_mode = 'integrated'",
+            )
+            .select_as::<Row>()
+            .await?;
+        let held: HashMap<String, SessionInfo> = held
+            .into_iter()
+            .map(|info| (info.session_id.clone(), info))
+            .collect();
+        for row in live {
+            match held.get(&row.session_id) {
+                Some(info) if !info.ended => {
+                    if let Err(error) = self.track(&row.session_id).await {
+                        tracing::warn!(%error, session = %row.session_id, "a live agent could not be followed");
+                    }
+                }
+                Some(info) => self.session_changed(info.clone()).await?,
+                None => {
+                    // The host and its native process are gone; the agent can
+                    // be resumed from its conversation.
+                    self.exited(&row.session_id, &row.process_id, None).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts following a session the server just launched or found.
+    pub async fn track(self: &Arc<Self>, session_id: &str) -> laravel::Result<()> {
+        #[derive(db::FromRow)]
+        struct Row {
+            process_id: String,
+            harness: String,
+        }
+        let row: Row = db::connection(APP_READ)?
+            .query("select process_id, harness from sessions where id = ?")
+            .bind(session_id)
+            .select_one_as::<Row>()
+            .await?
+            .ok_or_else(|| not_found(session_id))?;
+        lock(&self.processes).insert(row.process_id.clone(), session_id.to_owned());
+        lock(&self.sessions).insert(
+            session_id.to_owned(),
+            Followed {
+                process_id: row.process_id,
+                harness: row.harness,
+                epoch: String::new(),
+                status_revision: 0,
+            },
+        );
+        self.follow(session_id).await
+    }
+
+    /// Subscribes to a session's events from a fresh snapshot.
+    async fn follow(&self, session_id: &str) -> laravel::Result<()> {
+        let harnesses = laravel::resolve::<Harnesses>().await?;
+        let (subscribed, early) = harnesses.subscribe(session_id).await.map_err(host_error)?;
+        let Some(process_id) = self.process_of(session_id) else {
+            return Ok(());
+        };
+        if let Some(followed) = lock(&self.sessions).get_mut(session_id) {
+            followed.epoch = subscribed.epoch.clone();
+        }
+        // Browsers drop what they hold and read the conversation again.
+        if let Ok(sockets) = laravel::resolve::<Sockets>().await {
+            sockets.send_to_subscribers(
+                &process_id,
+                &ServerEvent::ConversationEvents(ConversationEvents {
+                    process_id: process_id.clone(),
+                    epoch: subscribed.epoch.clone(),
+                    resync: true,
+                    events: Vec::new(),
+                }),
+            );
+        }
+        self.mark_snapshot(&process_id, session_id, &subscribed.snapshot)
+            .await?;
+        if !early.is_empty() {
+            self.forward(&process_id, &subscribed.epoch, &early).await;
+            self.apply(session_id, &process_id, &early).await?;
+        }
+        Ok(())
+    }
+
+    async fn events(&self, session_id: &str, events: Vec<Event>) -> laravel::Result<()> {
+        let Some(process_id) = self.process_of(session_id) else {
+            return Ok(());
+        };
+        let epoch = lock(&self.sessions)
+            .get(session_id)
+            .map(|followed| followed.epoch.clone())
+            .unwrap_or_default();
+        self.forward(&process_id, &epoch, &events).await;
+        self.apply(session_id, &process_id, &events).await
+    }
+
+    /// Sends events to the browsers that show the conversation.
+    async fn forward(&self, process_id: &str, epoch: &str, events: &[Event]) {
+        let Ok(sockets) = laravel::resolve::<Sockets>().await else {
+            return;
+        };
+        if !sockets.subscribed(process_id) {
+            return;
+        }
+        sockets.send_to_subscribers(
+            process_id,
+            &ServerEvent::ConversationEvents(ConversationEvents {
+                process_id: process_id.to_owned(),
+                epoch: epoch.to_owned(),
+                resync: false,
+                events: events.to_vec(),
+            }),
+        );
+    }
+
+    /// What the process row shows of the events.
+    async fn apply(
+        &self,
+        session_id: &str,
+        process_id: &str,
+        events: &[Event],
+    ) -> laravel::Result<()> {
+        let mut reread = false;
+        for event in events {
+            match &event.change {
+                Change::Status { status, .. } => {
+                    if let Some(followed) = lock(&self.sessions).get_mut(session_id) {
+                        followed.status_revision = event.revision;
+                    }
+                    if *status != DeliveryStatus::Unknown {
+                        self.mark_activity(process_id, activity(*status), false)
+                            .await?;
+                    }
+                    // Waiting on the user: what it asks is in the snapshot.
+                    if matches!(
+                        status,
+                        DeliveryStatus::Permission | DeliveryStatus::Question
+                    ) || matches!(status, DeliveryStatus::Idle | DeliveryStatus::Error)
+                    {
+                        reread = true;
+                    }
+                }
+                Change::Pending | Change::Reconnecting => reread = true,
+                Change::Tasks {
+                    background_tasks: Some(count),
+                } => self.mark_background_tasks(process_id, *count).await?,
+                Change::Tasks { .. } => reread = true,
+                Change::TurnBoundary => {}
+                Change::Replace { .. } | Change::Append { .. } | Change::Error { .. } => {}
+            }
+        }
+        if reread {
+            let harnesses = laravel::resolve::<Harnesses>().await?;
+            match harnesses.snapshot(session_id).await {
+                Ok(subscribed) => {
+                    self.mark_snapshot(process_id, session_id, &subscribed.snapshot)
+                        .await?;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, session = session_id, "an agent's snapshot could not be read");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Activity, tasks, goal and what it asks, from a snapshot. A status a
+    /// newer event set wins.
+    async fn mark_snapshot(
+        &self,
+        process_id: &str,
+        session_id: &str,
+        snapshot: &Snapshot,
+    ) -> laravel::Result<()> {
+        let newer = lock(&self.sessions)
+            .get(session_id)
+            .is_some_and(|followed| followed.status_revision > snapshot.revision);
+        if !newer && snapshot.status != DeliveryStatus::Unknown {
+            self.mark_activity(process_id, activity(snapshot.status), true)
+                .await?;
+        }
+        let running = snapshot
+            .tasks
+            .iter()
+            .filter(|task| matches!(task.status, TaskStatus::Running | TaskStatus::Pending))
+            .count();
+        self.mark_background_tasks(process_id, u32::try_from(running).unwrap_or(u32::MAX))
+            .await?;
+        let goal = snapshot
+            .goal
+            .as_ref()
+            .filter(|goal| {
+                !matches!(
+                    goal.status,
+                    patterm_protocol::conversation::GoalStatus::Complete
+                )
+            })
+            .map(|goal| serde_json::to_value(goal.status).ok())
+            .and_then(|value| value.and_then(|value| value.as_str().map(str::to_owned)));
+        self.mark_goal(process_id, goal.as_deref()).await?;
+        self.mark_asking(process_id, asking::pending_ask(snapshot).as_deref())
+            .await?;
+        PendingChanged {
+            process_id: process_id.to_owned(),
+            permissions: snapshot.permissions.clone(),
+            questions: snapshot.questions.clone(),
+            forms: snapshot.forms.clone(),
+        }
+        .dispatch()
+        .await
+    }
+
+    /// Writes the agent's activity; moving off a prompt drops what it asked.
+    async fn mark_activity(
+        &self,
+        process_id: &str,
+        activity: &str,
+        snapshot: bool,
+    ) -> laravel::Result<()> {
+        let previous: Option<String> = db::connection(APP_READ)?
+            .query("select activity from processes where id = ? and status = 'running' and activity != ?")
+            .bind(process_id)
+            .bind(activity)
+            .scalar()
+            .await?;
+        let Some(previous) = previous else {
+            return Ok(());
+        };
+        let changed = db::connection(APP)?
+            .query(
+                "update processes set activity = ?, updated_at = ?,
+                   asking = case when ? in ('permission', 'question') then asking else null end
+                 where id = ? and status = 'running' and activity != ?",
+            )
+            .bind(activity)
+            .bind(now_iso())
+            .bind(activity)
+            .bind(process_id)
+            .bind(activity)
+            .statement()
+            .await?;
+        if changed.rows_affected() == 0 {
+            return Ok(());
+        }
+        changed_topics(&[ChangeTopic::Workbench]).await?;
+        ActivityChanged {
+            process_id: process_id.to_owned(),
+            previous,
+            activity: activity.to_owned(),
+            snapshot,
+        }
+        .dispatch()
+        .await
+    }
+
+    /// Background tasks only change how rows look; they don't touch
+    /// `updated_at`, which idle timers read.
+    async fn mark_background_tasks(&self, process_id: &str, count: u32) -> laravel::Result<()> {
+        let changed = db::connection(APP)?
+            .query(
+                "update processes set background_tasks = ?
+                 where id = ? and status = 'running' and background_tasks != ?",
+            )
+            .bind(i64::from(count))
+            .bind(process_id)
+            .bind(i64::from(count))
+            .statement()
+            .await?;
+        if changed.rows_affected() > 0 {
+            changed_topics(&[ChangeTopic::Workbench]).await?;
+        }
+        Ok(())
+    }
+
+    async fn mark_goal(&self, process_id: &str, value: Option<&str>) -> laravel::Result<()> {
+        let changed = db::connection(APP)?
+            .query(
+                "update processes set goal_status = ? where id = ? and status = 'running' and goal_status is not ?",
+            )
+            .bind(value)
+            .bind(process_id)
+            .bind(value)
+            .statement()
+            .await?;
+        if changed.rows_affected() > 0 {
+            changed_topics(&[ChangeTopic::Workbench]).await?;
+        }
+        Ok(())
+    }
+
+    /// What a waiting agent asks, for its list row. A read that lands after
+    /// the answer moved the agent on writes nothing.
+    async fn mark_asking(&self, process_id: &str, asking: Option<&str>) -> laravel::Result<()> {
+        let changed = db::connection(APP)?
+            .query(
+                "update processes set asking = ? where id = ? and status = 'running' and asking is not ?
+                   and (? is null or activity in ('permission', 'question'))",
+            )
+            .bind(asking)
+            .bind(process_id)
+            .bind(asking)
+            .bind(asking)
+            .statement()
+            .await?;
+        if changed.rows_affected() > 0 {
+            changed_topics(&[ChangeTopic::Workbench]).await?;
+        }
+        Ok(())
+    }
+
+    /// A session ended or failed by itself.
+    async fn session_changed(&self, info: SessionInfo) -> laravel::Result<()> {
+        if !info.ended && info.failure.is_none() {
+            return Ok(());
+        }
+        let process_id: Option<String> = match self.process_of(&info.session_id) {
+            Some(process_id) => Some(process_id),
+            None => {
+                db::connection(APP_READ)?
+                    .query("select process_id from sessions where id = ?")
+                    .bind(&info.session_id)
+                    .scalar()
+                    .await?
+            }
+        };
+        let Some(process_id) = process_id else {
+            return Ok(());
+        };
+        self.exited(&info.session_id, &process_id, info.failure.as_deref())
+            .await
+    }
+
+    /// Marks an agent whose CLI ended. Its conversation stays resumable.
+    async fn exited(
+        &self,
+        session_id: &str,
+        process_id: &str,
+        failure: Option<&str>,
+    ) -> laravel::Result<()> {
+        self.forget(session_id);
+        let launched = launch::Launched {
+            session_id: session_id.to_owned(),
+            process_id: process_id.to_owned(),
+            harness: String::new(),
+            name: String::new(),
+        };
+        launch::ended(
+            &launched,
+            if failure.is_some() {
+                "failed"
+            } else {
+                "exited"
+            },
+            failure,
+        )
+        .await
+    }
+
+    fn forget(&self, session_id: &str) {
+        if let Some(followed) = lock(&self.sessions).remove(session_id) {
+            lock(&self.processes).remove(&followed.process_id);
+        }
+    }
+
+    /// The live session behind an agent process.
+    pub fn session_of(&self, process_id: &str) -> Option<String> {
+        lock(&self.processes).get(process_id).cloned()
+    }
+
+    /// The epoch of the events last forwarded for an agent.
+    pub(crate) fn epoch_of(&self, process_id: &str) -> Option<String> {
+        let session_id = self.session_of(process_id)?;
+        lock(&self.sessions)
+            .get(&session_id)
+            .map(|followed| followed.epoch.clone())
+    }
+
+    fn process_of(&self, session_id: &str) -> Option<String> {
+        lock(&self.sessions)
+            .get(session_id)
+            .map(|followed| followed.process_id.clone())
+    }
+
+    pub fn harness_of(&self, process_id: &str) -> Option<String> {
+        let session_id = self.session_of(process_id)?;
+        lock(&self.sessions)
+            .get(&session_id)
+            .map(|followed| followed.harness.clone())
+    }
+
+    /// The live session behind a process, or why there's none.
+    pub fn live(&self, process_id: &str) -> laravel::Result<String> {
+        self.session_of(process_id).ok_or_else(|| {
+            laravel::abort_with(
+                StatusCode::CONFLICT,
+                format!("process {process_id} is not a running Integrated agent"),
+            )
+        })
+    }
+
+    /// The conversation as its host holds it now.
+    pub async fn snapshot(&self, process_id: &str) -> laravel::Result<Subscribed> {
+        let session_id = self.live(process_id)?;
+        laravel::resolve::<Harnesses>()
+            .await?
+            .snapshot(&session_id)
+            .await
+            .map_err(host_error)
+    }
+
+    pub async fn older(
+        &self,
+        process_id: &str,
+        cursor: &str,
+    ) -> laravel::Result<patterm_protocol::conversation::OlderPage> {
+        let session_id = self.live(process_id)?;
+        laravel::resolve::<Harnesses>()
+            .await?
+            .older(&session_id, cursor)
+            .await
+            .map_err(host_error)
+    }
+
+    /// One driver call on a live agent.
+    pub async fn command(&self, process_id: &str, command: Command) -> laravel::Result<Value> {
+        let session_id = self.live(process_id)?;
+        laravel::resolve::<Harnesses>()
+            .await?
+            .command(&session_id, command)
+            .await
+            .map_err(host_error)
+    }
+
+    /// Stops an agent's CLI. Its rows end; the conversation stays resumable.
+    pub async fn stop(&self, process_id: &str) -> laravel::Result<()> {
+        let session_id = self.live(process_id)?;
+        laravel::resolve::<Harnesses>()
+            .await?
+            .stop(&session_id)
+            .await
+            .map_err(host_error)?;
+        self.exited(&session_id, process_id, None).await
+    }
+}
+
+/// Process activity, in the TypeScript vocabulary.
+fn activity(status: DeliveryStatus) -> &'static str {
+    match status {
+        DeliveryStatus::Working => "working",
+        DeliveryStatus::Idle => "idle",
+        DeliveryStatus::Error => "error",
+        DeliveryStatus::Permission => "permission",
+        DeliveryStatus::Question => "question",
+        DeliveryStatus::Unknown => "unknown",
+    }
+}
+
+pub(crate) async fn changed(topics: &[ChangeTopic]) -> laravel::Result<()> {
+    changed_topics(topics).await
+}
+
+async fn changed_topics(topics: &[ChangeTopic]) -> laravel::Result<()> {
+    DataChanged {
+        topics: topics.to_vec(),
+    }
+    .dispatch()
+    .await
+}
+
+/// A host's refusal is the caller's to see; a lost connection is the
+/// server's.
+pub(crate) fn host_error(error: HostError) -> laravel::Error {
+    match error {
+        HostError::Refused(message) => laravel::abort_with(StatusCode::CONFLICT, message),
+        other => laravel::abort_with(StatusCode::BAD_GATEWAY, other.to_string()),
+    }
+}
+
+fn not_found(session_id: &str) -> laravel::Error {
+    laravel::abort_with(
+        StatusCode::NOT_FOUND,
+        format!("unknown session: {session_id}"),
+    )
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
