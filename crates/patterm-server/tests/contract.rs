@@ -2077,6 +2077,74 @@ async fn notifications_round_trip() {
     )
     .await
     .assert_status(422);
+
+    // A turn: work after idle starts it, and idle ends it with a notice,
+    // or with the close request the agent made meanwhile.
+    let activity = |previous: &'static str, activity: &'static str| async move {
+        app.scope(async || {
+            patterm_server::events::ActivityChanged {
+                process_id: "process_10".to_owned(),
+                previous: previous.to_owned(),
+                activity: activity.to_owned(),
+                snapshot: false,
+            }
+            .dispatch()
+            .await
+        })
+        .await
+        .expect("activity");
+    };
+    activity("idle", "working").await;
+    let status = call("identity-orch", "get_project_status", json!({})).await;
+    let me = status["result"]["processes"]
+        .as_array()
+        .expect("processes")
+        .iter()
+        .find(|process| process["process_id"] == "process_10")
+        .expect("orchestrator");
+    assert!(me["turn_started_at"].is_string(), "{status}");
+    activity("working", "idle").await;
+    let page: serde_json::Value = get("/api/notifications?process_id=process_10")
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(page["items"][0]["kind"], "turn_finished", "{page}");
+    assert_eq!(page["items"][0]["body"], "Finished its turn");
+
+    activity("idle", "working").await;
+    call(
+        "identity-orch",
+        "request_close",
+        json!({ "summary": "All done." }),
+    )
+    .await;
+    activity("working", "idle").await;
+    let page: serde_json::Value = get("/api/notifications?process_id=process_10")
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(page["items"][0]["title"], "Ready to close", "{page}");
+    let workbench: serde_json::Value = get("/api/workbench").await.assert_ok().json();
+    let alpha = workbench["projects"]
+        .as_array()
+        .expect("projects")
+        .iter()
+        .find(|project| project["project"]["id"] == "project_alpha")
+        .expect("Alpha");
+    let sessions = alpha["projectSessions"].as_array().expect("sessions");
+    let orch = sessions
+        .iter()
+        .find(|session| session["id"] == "session_orch")
+        .expect("orchestrator");
+    assert_eq!(orch["closeRequest"]["summary"], "All done.");
+    assert_eq!(orch["processId"], "process_10");
+    assert_eq!(orch["activity"], "idle");
+    let child = sessions
+        .iter()
+        .find(|session| session["id"] == "session_child")
+        .expect("child");
+    assert_eq!(child["parentId"], "session_orch");
+    assert_eq!(child["parentProcessId"], "process_10");
     mcp.stop();
 }
 

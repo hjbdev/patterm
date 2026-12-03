@@ -1,9 +1,8 @@
 //! Agents and processes as MCP tools list them: agents from their
 //! sessions, everything else from `processes`.
 //!
-//! `processes` has no `asking` or `turn_started_at` yet; they arrive with
-//! the harness drivers (M4) and fill `waiting_for` and `turn_started_at`
-//! here. A running agent's status label shows by name.
+//! A running agent shows what it waits on the user for (`waiting_for`) and
+//! when its turn began. Status labels arrive with their own column.
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,11 +29,30 @@ pub struct Listed {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
+}
+
+/// What an agent waiting on the user asks, or the kind of wait when it
+/// didn't say.
+fn waiting_for(activity: Option<&str>, asking: Option<&str>) -> Option<String> {
+    match activity {
+        Some(activity @ ("permission" | "question")) => Some(
+            asking
+                .map(str::trim)
+                .filter(|asking| !asking.is_empty())
+                .unwrap_or(activity)
+                .to_owned(),
+        ),
+        _ => None,
+    }
 }
 
 #[derive(db::FromRow)]
@@ -47,6 +65,8 @@ struct SessionRow {
     parent_process_id: Option<String>,
     process_status: Option<String>,
     activity: Option<String>,
+    asking: Option<String>,
+    turn_started_at: Option<String>,
     updated_at: Option<String>,
     status_label_id: Option<String>,
 }
@@ -69,6 +89,9 @@ impl SessionRow {
             kind: "agent".to_owned(),
             status,
             parent_process_id: self.parent_process_id,
+            waiting_for: waiting_for(self.activity.as_deref(), self.asking.as_deref())
+                .filter(|_| running),
+            turn_started_at: self.turn_started_at.filter(|_| running),
             activity: self.activity.filter(|_| running),
             updated_at: self.updated_at.filter(|_| running),
             status_label: label_name(self.status_label_id.as_deref(), running, labels),
@@ -96,6 +119,8 @@ impl ProcessRow {
             status: self.status,
             parent_process_id: self.parent_process_id,
             activity: None,
+            waiting_for: None,
+            turn_started_at: None,
             updated_at: None,
             status_label: None,
             exit_code: None,
@@ -129,8 +154,8 @@ macro_rules! select_sessions {
         concat!(
             "select sessions.process_id, sessions.title, sessions.harness, sessions.exited_at,
                     sessions.exit_code, processes.parent_process_id,
-                    processes.status as process_status, processes.activity, processes.updated_at,
-                    processes.status_label_id
+                    processes.status as process_status, processes.activity, processes.asking,
+                    processes.turn_started_at, processes.updated_at
              from sessions left join processes on processes.id = sessions.process_id
              where sessions.process_id is not null and (? is null or sessions.project_id = ?) ",
             $rest
@@ -249,6 +274,10 @@ pub struct Active {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_label: Option<String>,
@@ -264,6 +293,8 @@ pub async fn active(project_id: &str) -> laravel::Result<Vec<Active>> {
         harness: Option<String>,
         parent_process_id: Option<String>,
         activity: Option<String>,
+        asking: Option<String>,
+        turn_started_at: Option<String>,
         updated_at: Option<String>,
         status_label_id: Option<String>,
     }
@@ -272,7 +303,7 @@ pub async fn active(project_id: &str) -> laravel::Result<Vec<Active>> {
         .query(
             "select sessions.process_id, coalesce(sessions.title, sessions.harness) as name,
                     sessions.harness, processes.parent_process_id, processes.activity,
-                    processes.updated_at, processes.status_label_id
+                    processes.asking, processes.turn_started_at, processes.updated_at
              from sessions join processes on processes.id = sessions.process_id
              where sessions.project_id = ? and sessions.exited_at is null
                and processes.status = 'running' and processes.kind = 'agent'
@@ -299,6 +330,8 @@ pub async fn active(project_id: &str) -> laravel::Result<Vec<Active>> {
             name: row.name.unwrap_or_default(),
             kind: "agent".to_owned(),
             harness: row.harness,
+            waiting_for: waiting_for(row.activity.as_deref(), row.asking.as_deref()),
+            turn_started_at: row.turn_started_at,
             activity: row.activity,
             updated_at: row.updated_at,
             parent_process_id: row.parent_process_id,
@@ -309,6 +342,8 @@ pub async fn active(project_id: &str) -> laravel::Result<Vec<Active>> {
             kind: row.kind,
             harness: None,
             activity: None,
+            waiting_for: None,
+            turn_started_at: None,
             updated_at: None,
             status_label: None,
             parent_process_id: row.parent_process_id,
