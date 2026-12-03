@@ -336,6 +336,11 @@ registry
    descriptions. `Option` fields are optional and refuse `null`; mark one
    that takes `null` with `#[schemars(extend("x-nullable" = true))]`. Use
    `#[serde(deny_unknown_fields)]` unless the TypeScript schema was open.
+   A `#[serde(default)]` shows as `"default"` only when the field's type
+   is `Serialize`. Unsigned integers add `"minimum": 0`, so use `i64` with
+   `extend("exclusiveMinimum" = 0)` for a positive count. A field the
+   TypeScript schema lists as required but defaulted keeps no
+   `#[serde(default)]` and takes `extend("default" = ..)`.
 3. Say what the tool does: `.reads()` for no change, the default for a
    write, `.destructive()` for one that loses work or stops something. That
    sets its MCP annotations, its code-mode permission default (destructive
@@ -345,7 +350,9 @@ registry
    `.unavailable(fn)` takes a tool out of one caller's catalogue, with the
    reason a call gets.
 5. Scope every project, process or record an agent names through
-   `call.caller` (`project_for`, `has_workspace_scope`, `is_bot`), never
+   `call.caller` (`project_for`, `process_for`, `worktree_for`,
+   `has_workspace_scope`, `is_bot`; `session_worktrees::ContextActor::of`
+   for the project context tools), never
    by trusting a passed `project_id`. Errors the caller caused use
    `mcp::refused`, which shows the message; any other error shows
    "Server Error" and is reported.
