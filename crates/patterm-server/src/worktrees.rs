@@ -140,6 +140,9 @@ pub async fn link(
         )));
     }
     let real = tokio::fs::canonicalize(&path).await?;
+    // One link at a time, so two for one checkout share its registration.
+    static LINKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _linking = LINKING.lock().await;
     for row in list(project_id).await? {
         let registered = Path::new(&row.worktree_path);
         if registered == path

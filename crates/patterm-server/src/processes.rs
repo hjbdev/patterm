@@ -319,9 +319,9 @@ pub async fn restart(terminals: &Terminals, process_id: &str) -> laravel::Result
 }
 
 /// Swaps in a fresh terminal only if the row still holds the terminal it
-/// was read with and isn't closed (or, for an auto-restart, still runs), so
-/// a Stop or Close that lands while the terminal starts wins and the new
-/// terminal goes.
+/// was read with, isn't closed, wasn't stopped since (and, for an
+/// auto-restart, still runs), so a Stop or Close that lands while the
+/// terminal starts wins and the new terminal goes.
 async fn relaunch(
     terminals: &Terminals,
     row: Row,
@@ -342,13 +342,15 @@ async fn relaunch(
                 "update processes set pty_process_id = ?, status = 'running', exited_at = null,
                    exit_code = null, updated_at = ?
                  where id = ? and pty_process_id is ? and status != 'closed'
-                   and (? = 0 or status = 'running')",
+                   and (? = 0 or status = 'running')
+                   and (status != 'stopped' or ? = 'stopped')",
             )
             .bind(&pty)
             .bind(now_iso())
             .bind(&row.id)
             .bind(&row.pty_process_id)
             .bind(while_running)
+            .bind(&row.status)
             .update()
             .await?;
         if swapped == 0 {
@@ -385,36 +387,48 @@ async fn relaunch(
     })
 }
 
-/// Stops a process's terminal; it stays listed with its scrollback.
+/// Stops a process's terminal; it stays listed with its scrollback. A
+/// restart that swaps in a fresh terminal meanwhile is stopped in turn.
 pub async fn stop(terminals: &Terminals, process_id: &str) -> laravel::Result<StoppedProcess> {
-    let row = command_row(process_id).await?;
-    let mut status = ProcessStatus::Stopped;
-    if row.running() {
+    for _ in 0..3 {
+        let row = command_row(process_id).await?;
+        if !row.running() {
+            return Ok(StoppedProcess {
+                status: text_enum(&row.status)?,
+                process_id: row.id,
+            });
+        }
+        let mut status = ProcessStatus::Stopped;
         if let Some(pty) = &row.pty_process_id
             && terminals.stop(pty).await.map_err(HostError::into_http)?
         {
             status = ProcessStatus::Exited;
         }
         let now = now_iso();
-        db::connection(APP)?
+        let stopped = db::connection(APP)?
             .query(
                 "update processes set status = ?, exited_at = coalesce(exited_at, ?), updated_at = ?
-                 where id = ? and status = 'running'",
+                 where id = ? and status = 'running' and pty_process_id is ?",
             )
             .bind(status.as_str())
             .bind(&now)
             .bind(&now)
             .bind(&row.id)
-            .statement()
+            .bind(&row.pty_process_id)
+            .update()
             .await?;
-        changed(&[ChangeTopic::Workbench]).await?;
-    } else {
-        status = text_enum(&row.status)?;
+        if stopped > 0 {
+            changed(&[ChangeTopic::Workbench]).await?;
+            return Ok(StoppedProcess {
+                process_id: row.id,
+                status,
+            });
+        }
     }
-    Ok(StoppedProcess {
-        process_id: row.id,
-        status,
-    })
+    Err(laravel::abort_with(
+        StatusCode::CONFLICT,
+        format!("process {process_id} kept restarting while it stopped"),
+    ))
 }
 
 /// Closes a process and its descendants: stops what runs, then forgets

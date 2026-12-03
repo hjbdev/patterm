@@ -398,7 +398,7 @@ impl Timers {
             if !satisfied(saved.timer.kind, &states) {
                 continue;
             }
-            if self.remove(&saved.timer.id).await? {
+            if self.consume(&saved.timer.id).await? {
                 taken
                     .texts
                     .push(callback_text(&saved, Trigger::Condition, &states).await?);
@@ -732,7 +732,7 @@ impl Timers {
         };
         let text = callback_text(&saved, trigger, &states).await?;
         // Consume before sending.
-        if !self.remove(&saved.timer.id).await? {
+        if !self.consume(&saved.timer.id).await? {
             return Ok(());
         }
         if let Some(owner) = &saved.timer.owner_process_id
@@ -772,6 +772,24 @@ impl Timers {
             changed().await?;
         }
         Ok(removed)
+    }
+
+    /// Forgets a timer that is due, unless it was paused or removed since
+    /// it was checked; false then.
+    async fn consume(&self, timer_id: &str) -> laravel::Result<bool> {
+        let consumed = {
+            let mut state = lock(&self.state);
+            let before = state.timers.len();
+            state.timers.retain(|entry| {
+                entry.saved.timer.id != timer_id || entry.saved.timer.status != TimerStatus::Pending
+            });
+            state.timers.len() != before
+        };
+        if consumed {
+            forget(timer_id).await?;
+            changed().await?;
+        }
+        Ok(consumed)
     }
 
     async fn update_seen(&self, saved: &Saved) -> laravel::Result<()> {
