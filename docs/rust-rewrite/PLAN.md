@@ -394,7 +394,9 @@ Secrets and voice notes (M0.6, M0.7):
    their own measured time budget.
 4. **Import** into a sibling staging directory: both databases (every table,
    including `conversation_deletions` tombstones) and every file in the manifest
-   below, per `spikes/m0-5-importer/DISPOSITION.md`. Keep every ID (vault AAD
+   below, per `spikes/m0-5-importer/DISPOSITION.md`. History import batches
+   still marked running are carried as interrupted, since the TS server has
+   quit (Harry, 3 Dec 2026). Keep every ID (vault AAD
    binds ciphertext to record IDs), text bytes, null versus empty, timestamps
    and vector BLOBs exactly. Recover typed state from `argv`, validate links
    between the databases, and seal plaintext credentials before they reach
