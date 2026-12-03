@@ -67,10 +67,6 @@ pub async fn change_password(
     config: Inject<ServerConfig>,
     ApiJson(input): ApiJson<PasswordChange>,
 ) -> laravel::Result<Response> {
-    // The network listener runs until the server restarts, whatever is saved.
-    if input.password.is_none() && config.listen.len() > 1 {
-        return Err(refused(AccessError::NetworkNeedsPassword));
-    }
     let token = access
         .set_password(input.password, input.current)
         .await

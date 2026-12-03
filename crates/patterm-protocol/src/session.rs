@@ -33,6 +33,7 @@ pub struct SignedIn {
 #[ts(export, export_to = "session.ts")]
 pub struct PasswordChange {
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub current: Option<String>,
     pub password: Option<String>,
 }

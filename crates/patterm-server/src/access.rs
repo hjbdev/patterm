@@ -85,7 +85,7 @@ pub struct ServerAccess {
     /// Replaced, never changed in place, so a check can tell whether the state
     /// it read is still current.
     state: Mutex<Arc<Stored>>,
-    attempts: Mutex<Attempts>,
+    attempts: Arc<Mutex<Attempts>>,
 }
 
 impl ServerAccess {
@@ -117,7 +117,7 @@ impl ServerAccess {
         Ok(Self {
             file,
             state: Mutex::new(Arc::new(state)),
-            attempts: Mutex::default(),
+            attempts: Arc::default(),
         })
     }
 
@@ -187,8 +187,11 @@ impl ServerAccess {
         }
         let password = match next {
             Some(next) => Some(
-                run_blocking(move || hash_password(&next))
+                // scrypt takes about 100 ms, so it runs off the async workers.
+                tokio::task::spawn_blocking(move || hash_password(&next))
                     .await
+                    .ok()
+                    .flatten()
                     .ok_or(AccessError::Hash)?,
             ),
             None => None,
@@ -240,19 +243,23 @@ impl ServerAccess {
             }
             attempts.checking += 1;
         }
+        // The outcome is recorded on the blocking pool, which finishes the
+        // check even when the client disconnects and the request is dropped.
+        let attempts = Arc::clone(&self.attempts);
         let encoded = state.password.clone();
-        let ok = match encoded {
-            Some(encoded) if password.encode_utf16().count() <= MAX_PASSWORD_LENGTH => {
-                run_blocking(move || verify_password(&password, &encoded)).await
+        let check = tokio::task::spawn_blocking(move || {
+            let ok = encoded.is_some_and(|encoded| {
+                password.encode_utf16().count() <= MAX_PASSWORD_LENGTH
+                    && verify_password(&password, &encoded)
+            });
+            let mut attempts = attempts.lock().unwrap_or_else(PoisonError::into_inner);
+            attempts.checking -= 1;
+            if !ok {
+                attempts.failures.push(Instant::now());
             }
-            _ => false,
-        };
-        let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-        attempts.checking -= 1;
-        if !ok {
-            attempts.failures.push(Instant::now());
-        }
-        Ok(ok)
+            ok
+        });
+        Ok(check.await.unwrap_or(false))
     }
 }
 
@@ -357,12 +364,6 @@ pub fn read_cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
         let (key, value) = part.split_once('=')?;
         (!key.is_empty() && key.trim() == name).then(|| value.trim())
     })
-}
-
-/// scrypt takes about 100 ms, so it runs off the async workers. A panic there
-/// is a bug in scrypt; it fails the check rather than the server.
-async fn run_blocking<T: Send + Default + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(work).await.unwrap_or_default()
 }
 
 fn write_atomically(file: &Path, state: &Stored) -> std::io::Result<()> {

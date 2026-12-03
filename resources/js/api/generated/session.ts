@@ -4,7 +4,7 @@
  * Sets, changes or removes the password. Changing or removing one needs the
  * current password. Every change signs out every other browser.
  */
-export type PasswordChange = { current: string | null, password: string | null, };
+export type PasswordChange = { current?: string | null, password: string | null, };
 
 export type PasswordState = { password_set: boolean, };
 
