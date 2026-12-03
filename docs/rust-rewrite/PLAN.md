@@ -386,8 +386,9 @@ Secrets and voice notes (M0.6, M0.7):
    staging, rebuilt FTS, assets, bounded WAL, temporary space and the reserve,
    and run pre-flight on each host independently. Re-run embedding parity
    (stored vectors, ranking and query latency) with the shipping build on each
-   host. Any desktop data directory with an Electron-wrapped `secrets.key` is
-   exported while Electron still exists.
+   host. Each host's CPU supports x86-64-v3 (AVX2), the baseline the
+   embedding engine is built for. Any desktop data directory with an
+   Electron-wrapped `secrets.key` is exported while Electron still exists.
 2. **Quit** the TS server; all agents stop.
 3. **Back up** with the SQLite online backup (`VACUUM INTO`, as today). Write
    a cutover manifest of source versions, hashes and byte counts, and verify
