@@ -193,11 +193,13 @@ export function startNotifications(router: Router): void {
 
   // The shell has no Web Push, so it shows the desktop notification the
   // server would push (NotificationDelivery): after the same delay, unless it
-  // was read meanwhile or this window has the focus.
+  // was read meanwhile or this window has the focus. Unlike the server, it
+  // ignores focus in other clients.
   const desktopTimers = new Map<string, ReturnType<typeof setTimeout>>();
   function showOnDesktop(notification: NotificationRecord): void {
-    if (!shell || notification.delivery !== 'all' || notification.held) return;
-    clearTimeout(desktopTimers.get(notification.id));
+    if (!shell) return;
+    cancelDesktop(notification.id);
+    if (notification.delivery !== 'all' || notification.held) return;
     desktopTimers.set(notification.id, setTimeout(() => {
       desktopTimers.delete(notification.id);
       if (focused()) return;

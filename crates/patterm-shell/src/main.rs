@@ -15,8 +15,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::unix::{EventLoopBuilderExtUnix, EventLoopWindowTargetExtUnix, WindowExtUnix};
 use tao::window::{UserAttentionType, WindowBuilder};
-use webkit2gtk::{SettingsExt, WebViewExt};
-use wry::{NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
+use wry::{NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtUnix};
 
 use crate::desktop::{Message, Urgency};
 
@@ -140,11 +139,6 @@ fn main() -> Result<()> {
                 .context("the window has no content box")?,
         )
         .context("could not create the web view")?;
-    if let Some(settings) = WebViewExt::settings(&webview.webview()) {
-        // Terminal copies arrive as server events, outside a key press.
-        settings.set_javascript_can_access_clipboard(true);
-    }
-
     let clipboard = proxy.clone();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -178,6 +172,9 @@ fn main() -> Result<()> {
             }
             Event::UserEvent(UserEvent::Bridge(Message::Badge { count })) => {
                 desktop::set_badge(&app, count)
+            }
+            Event::UserEvent(UserEvent::Bridge(Message::WriteClipboard { text })) => {
+                desktop::write_clipboard(&text)
             }
             Event::UserEvent(UserEvent::Bridge(Message::ReadClipboard { id })) => {
                 let reply = clipboard.clone();

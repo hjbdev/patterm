@@ -19,7 +19,6 @@ tao = "0.38"
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 url = "2.5"
-webkit2gtk = { version = "3", features = ["v2_38"] }
 wry = "0.58"
 
 [lints]

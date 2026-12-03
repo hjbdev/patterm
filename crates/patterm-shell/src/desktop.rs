@@ -13,6 +13,7 @@ pub enum Message {
     Notify(Notification),
     Badge { count: u32 },
     ReadClipboard { id: u64 },
+    WriteClipboard { text: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,6 +87,13 @@ pub fn read_clipboard(reply: impl FnOnce(String, bool) + 'static) {
             None => reply(String::new(), clipboard.wait_is_image_available()),
         }
     });
+}
+
+/// Terminal copies arrive as server events, outside a key press, where
+/// WebKit's `writeText()` needs JavaScript clipboard access. Turning that on
+/// would let figure frames read the clipboard too.
+pub fn write_clipboard(text: &str) {
+    gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(text);
 }
 
 pub fn open_in_browser(url: &str) {

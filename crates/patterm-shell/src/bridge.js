@@ -22,6 +22,7 @@
       reads.set(id, resolve);
       post({ kind: 'read_clipboard', id });
     }),
+    writeClipboard: (text) => post({ kind: 'write_clipboard', text }),
     // A clicked notification opens its page.
     onNavigate: (handler) => {
       const listener = (event) => handler(event.detail);

@@ -29,7 +29,7 @@ pacman -S --needed webkit2gtk-4.1 gst-plugins-base gst-plugins-good gst-plugins-
 ## Bridge
 
 `window.pattermShell`, in the top frame only: `notify`, `setBadge`,
-`readClipboard` and `onNavigate`. The client uses it when present and
+`readClipboard`, `writeClipboard` and `onNavigate`. The client uses it when present and
 behaves as a browser otherwise. Messages carry a per-launch token, because
 WebKit offers the message handler to figure frames too.
 

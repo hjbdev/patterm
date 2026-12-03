@@ -173,6 +173,7 @@ function createBrowserApi(): Window['patterm'] {
   // drag, so the browser's user-activation window normally still applies.
   function handleTerminalClientRequest(request: TerminalClientRequest): void {
     if (request.kind === 'clipboard') {
+      if (window.pattermShell) return window.pattermShell.writeClipboard(request.text);
       // navigator.clipboard only exists on secure (HTTPS or localhost) pages.
       if (!navigator.clipboard) console.warn('Terminal copy needs an HTTPS page');
       else void navigator.clipboard.writeText(request.text).catch((error: unknown) => console.warn('Terminal copy was blocked by the browser', error));
@@ -274,7 +275,7 @@ function createBrowserApi(): Window['patterm'] {
     readClipboardPaste: async () => window.pattermShell
       ? { ...await window.pattermShell.readClipboard(), formats: [] }
       : { text: await navigator.clipboard.readText(), hasImage: false, formats: ['text/plain'] },
-    writeClipboardText: (text) => navigator.clipboard.writeText(text),
+    writeClipboardText: async (text) => window.pattermShell ? window.pattermShell.writeClipboard(text) : navigator.clipboard.writeText(text),
     uploadFile: async (file, processId) => {
       if (file.size > 10 * 1024 * 1024) throw new Error('Files must be at most 10 MiB');
       const response = await fetch(`/api/upload?name=${encodeURIComponent(file.name)}${processId ? `&process_id=${encodeURIComponent(processId)}` : ''}`, { method: 'POST', body: file, signal: AbortSignal.timeout(60_000) });

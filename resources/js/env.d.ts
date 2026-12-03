@@ -32,6 +32,7 @@ declare global {
       notify(notification: { id: string; title: string; body: string; urgency: 'low' | 'normal' | 'high'; url: string }): void;
       setBadge(count: number): void;
       readClipboard(): Promise<{ text: string; hasImage: boolean }>;
+      writeClipboard(text: string): void;
       onNavigate(handler: (url: string) => void): () => void;
     };
     patterm: {
