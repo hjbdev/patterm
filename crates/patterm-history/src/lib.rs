@@ -1,0 +1,147 @@
+//! Patterm's conversation history: `history.db` storage, keyword search and
+//! the importer from the TypeScript layout.
+//!
+//! One [`Writer`] owns every write; searches and reads go through a pool of
+//! read-only WAL connections ([`Reader`]). Message payloads are compressed
+//! with a trained zstd dictionary, and the FTS5 index reads them back through
+//! the `history_text` function that every connection registers.
+
+mod codec;
+mod import;
+mod read;
+mod search;
+mod write;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+
+use codec::Dictionaries;
+
+pub use import::{ImportReport, Selection, import};
+pub use read::{
+    Conversation, ConversationList, ConversationPage, GetQuery, ListQuery, Media, Message,
+    Provider, Reader, SessionState,
+};
+pub use search::{
+    ArtifactHit, ArtifactSearch, ConversationHit, ConversationHits, ConversationSearch, MessageHit,
+    MessageSearch, MessageSearchResults, SearchMatch,
+};
+pub use write::{NewConversation, NewMessage, Writer};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+    #[error("compressing a payload failed: {0}")]
+    Compression(&'static str),
+    #[error("training a dictionary failed: {0}")]
+    Dictionary(String),
+    #[error("conversation {0} does not exist")]
+    MissingConversation(String),
+    #[error("import check failed: {0}")]
+    Verification(String),
+}
+
+/// Keyword documents for conversation headers have doc IDs above this;
+/// messages' are below it. The schema seeds the headers' sequence with it.
+pub(crate) const HEADER_DOCS: i64 = 1 << 52;
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Claude replies Patterm recorded as quiet (`harness/claude/quiet-replies`).
+    /// Reads and searches hide them when set.
+    pub quiet_replies: Option<PathBuf>,
+    pub readers: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            quiet_replies: None,
+            readers: 4,
+        }
+    }
+}
+
+/// An open history database.
+pub struct History {
+    writer: Writer,
+    reader: Reader,
+}
+
+impl History {
+    /// Opens or creates `history.db` at `path` and brings its schema up to date.
+    pub async fn open(path: &Path, options: Options) -> Result<Self> {
+        let dictionaries = Arc::new(Dictionaries::default());
+        let writer = pool(path, &dictionaries, &options, false, 1).await?;
+        sqlx::migrate!().run(&writer).await?;
+        let writer = Writer::new(writer, dictionaries.clone()).await?;
+        let reader = pool(path, &dictionaries, &options, true, options.readers.max(1)).await?;
+        Ok(Self {
+            writer,
+            reader: Reader::new(reader, options.quiet_replies.is_some()),
+        })
+    }
+
+    pub fn writer(&self) -> &Writer {
+        &self.writer
+    }
+
+    pub fn reader(&self) -> &Reader {
+        &self.reader
+    }
+
+    /// Refreshes planner statistics, as the TypeScript service did, then
+    /// closes every connection, checkpointing the WAL.
+    pub async fn close(self) {
+        if let Err(error) = sqlx::raw_sql("pragma optimize")
+            .execute(&self.writer.pool)
+            .await
+        {
+            tracing::warn!(%error, "pragma optimize failed");
+        }
+        self.reader.pool.close().await;
+        self.writer.pool.close().await;
+    }
+}
+
+/// A pool whose connections all decode payloads. The writer pool has one
+/// connection, which makes it the only writer.
+async fn pool(
+    path: &Path,
+    dictionaries: &Arc<Dictionaries>,
+    options: &Options,
+    read_only: bool,
+    connections: u32,
+) -> Result<SqlitePool> {
+    let connect = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(read_only)
+        .create_if_missing(!read_only)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5))
+        .pragma("cache_size", "-32000")
+        .pragma("temp_store", "MEMORY");
+    let dictionaries = dictionaries.clone();
+    let quiet_replies = options.quiet_replies.clone();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(connections)
+        .after_connect(move |connection, _| {
+            let dictionaries = dictionaries.clone();
+            let quiet_replies = quiet_replies.clone();
+            Box::pin(async move { codec::register(connection, dictionaries, quiet_replies).await })
+        })
+        .connect_with(connect)
+        .await?;
+    Ok(pool)
+}
