@@ -48,7 +48,8 @@ pub struct ClaudeLaunch {
     pub mcp_config: PathBuf,
     /// Appended to Claude's system prompt.
     pub context: String,
-    /// Where the context goes when it must stay out of argv.
+    /// The owner-only file the context goes through, never argv. The
+    /// driver writes it at each launch and removes it when stopped.
     pub context_file: PathBuf,
     /// `--settings`, such as the memory prompt hook for the assistant and bots.
     pub settings: Option<PathBuf>,

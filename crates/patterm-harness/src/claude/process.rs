@@ -27,6 +27,7 @@ impl State {
                 self.control_with_id(INITIALIZE_REQUEST_ID.into(), ControlRequest::Initialize)
             }
             Err(error) => {
+                let _ = std::fs::remove_file(&self.launch.context_file);
                 self.end_process(true, Some(format!("Claude Code could not start: {error}")));
                 Err(ClaudeError::Spawn(error))
             }
@@ -56,18 +57,14 @@ impl State {
             // Headless Claude registers AskUserQuestion, EnterPlanMode and
             // ExitPlanMode only when a permission prompt tool is named.
             .args(["--permission-prompt-tool", "stdio"]);
-        // Context carrying a conversation handoff goes through an owner-only
-        // file so private history never appears in process arguments; so
-        // does any context on Windows, whose command line is capped.
-        if cfg!(windows) || launch.context.contains("[Conversation handoff") {
-            write_private(&launch.context_file, launch.context.as_bytes())
-                .map_err(ClaudeError::Spawn)?;
-            command
-                .arg("--append-system-prompt-file")
-                .arg(&launch.context_file);
-        } else {
-            command.args(["--append-system-prompt", &launch.context]);
-        }
+        // The context always goes through an owner-only file: it carries
+        // shared memory, private bot instructions and handoffs, which must
+        // never appear in process arguments. Each launch rewrites it, so a
+        // restart that resumes reads it afresh.
+        write_context(&launch.context_file, &launch.context).map_err(ClaudeError::Spawn)?;
+        command
+            .arg("--append-system-prompt-file")
+            .arg(&launch.context_file);
         if let Some(settings) = &launch.settings {
             command.arg("--settings").arg(settings);
         }
@@ -240,4 +237,19 @@ impl State {
         });
         Some(receiver)
     }
+}
+
+/// Replaces the context file with an owner-only one in a single rename, so
+/// a file left from an earlier launch with wider permissions is not reused.
+fn write_context(path: &std::path::Path, context: &str) -> std::io::Result<()> {
+    let (Some(directory), Some(name)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "context file has no name",
+        ));
+    };
+    crate::replace_private(directory, name, context.as_bytes()).map(|_| ())
 }

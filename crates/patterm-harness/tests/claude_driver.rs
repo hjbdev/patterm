@@ -15,6 +15,8 @@ use support::Scratch;
 use tokio::sync::mpsc::UnboundedReceiver;
 use uuid::Uuid;
 
+const CONTEXT: &str = "Private context canary.";
+
 fn main() -> ExitCode {
     support::main(
         fake,
@@ -52,7 +54,7 @@ fn start(scratch: &Scratch) -> (ClaudeDriver, Events) {
         session_id: Uuid::new_v4(),
         resume: false,
         mcp_config: scratch.0.join("mcp.json"),
-        context: "Be brief.".into(),
+        context: CONTEXT.into(),
         context_file: scratch.0.join("context.md"),
         settings: None,
         memory_hook: None,
@@ -110,7 +112,20 @@ async fn result_settles_its_own_prompt() {
         matches!(event, ClaudeEvent::Status(ClaudeStatus::Idle))
     })
     .await;
+    // The context reaches Claude through an owner-only file, never argv.
+    let argv = std::fs::read_to_string(scratch.0.join("argv.json")).unwrap();
+    assert!(!argv.contains(CONTEXT), "{argv}");
+    assert!(argv.contains("--append-system-prompt-file"), "{argv}");
+    let file = scratch.0.join("context.md");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), CONTEXT);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     driver.stop();
+    assert!(!file.exists());
 }
 
 async fn uuidless_result_never_settles_a_prompt() {
