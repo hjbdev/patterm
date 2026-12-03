@@ -134,7 +134,7 @@ const prebuilt = [
     note: 'Compiled into the node-llama-cpp binaries, with nlohmann/json. They run the optional semantic search model on the CPU.'
   }
 ];
-// Libraries the Rust toolchain links statically into the musl sidecar.
+// Libraries linked statically into Patterm's Rust binaries.
 const linked = [
   {
     name: 'Rust standard library',
@@ -147,6 +147,13 @@ const linked = [
     license: 'MIT',
     files: ['musl.COPYRIGHT'],
     note: "The C library that Rust's musl targets bundle."
+  },
+  {
+    name: 'llama.cpp and ggml (vendored)',
+    version: 'v0.7.0',
+    license: 'MIT',
+    files: ['llama.cpp.LICENSE'],
+    note: "Vendored unmodified in crates/patterm-llama/vendor/llama.cpp, pruned to the CPU build, and linked into the Rust server's optional semantic history search."
   }
 ];
 // Libraries the desktop shell (crates/patterm-shell) uses from the system,

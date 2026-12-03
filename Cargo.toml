@@ -8,6 +8,7 @@ default-members = [
     "crates/patterm-harness",
     "crates/patterm-history",
     "crates/patterm-host",
+    "crates/patterm-llama",
     "crates/patterm-mcp-shim",
     "crates/patterm-protocol",
     "crates/patterm-server",
@@ -36,6 +37,7 @@ sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite"] }
 tokio = { version = "1.54", features = ["full"] }
 axum = { version = "0.8.9", features = ["ws"] }
 
+patterm-llama = { path = "crates/patterm-llama" }
 patterm-protocol = { path = "crates/patterm-protocol" }
 
 anyhow = "1.0.105"
