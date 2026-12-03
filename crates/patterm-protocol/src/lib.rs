@@ -5,6 +5,7 @@
 mod bounded;
 pub mod changes;
 pub mod error;
+pub mod projects;
 pub mod session;
 pub mod settings;
 pub mod socket;

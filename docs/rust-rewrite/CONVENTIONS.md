@@ -120,8 +120,14 @@ Two kinds, both kept from the TypeScript schema by behaviour, not shape:
   its parent (`todo_dependencies` through `todos`). The TypeScript schema has
   38 such triggers on 13 tables; recreate them as each table arrives, not in
   one migration.
+- **Foreign keys to later tables.** SQLite refuses every write to a table
+  whose foreign key names a table that doesn't exist yet, so a column that
+  points at a later milestone's table (`timeline_events.process_id`) has no
+  foreign key. The later table's migration adds triggers that do what the
+  key would have, such as setting the column to null on delete.
 
-M1 has no table that needs either yet.
+M1's tables need neither yet: `projects` holds `context_revision`, and
+nothing it owns is edited concurrently.
 
 ## Errors
 

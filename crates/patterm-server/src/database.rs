@@ -3,8 +3,7 @@
 //!
 //! Laravel's read/write split shares one `max_connections`, so the database
 //! has two named connections instead: `app`, one writer, and `app_read`,
-//! read-only readers. Socket tasks, which run outside a request's context, are
-//! handed connections explicitly (laravel/rust-framework#462).
+//! read-only readers.
 
 use std::path::Path;
 use std::time::Duration;

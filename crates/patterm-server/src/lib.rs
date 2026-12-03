@@ -9,10 +9,13 @@ pub mod events;
 pub mod http;
 pub mod lifecycle;
 pub mod peer;
+pub mod processes;
+pub mod projects;
 pub mod runtime_lock;
 pub mod settings;
 pub mod socket;
 pub mod time;
+pub mod timeline;
 
 use laravel::Application;
 use laravel::config::Env;
@@ -56,6 +59,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(access);
             app.instance(Lifecycle::default());
             app.instance(http::InFlight::default());
+            app.instance(projects::LaunchFence::default());
             // Each milestone's socket operations are added here.
             app.instance(Sockets::new(Operations::default()));
         })

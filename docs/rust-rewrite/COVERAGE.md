@@ -79,7 +79,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `BrowserActions.ts` | 153 | Agent browser open/help, UI view and control of agent Chrome | M7 | patterm-core | todo | Registers agent-facing MCP tools (browser_open, browser_request_help) plus hidden UI tools; browser_open contract changes per PLAN (CDP URL, no patchright). |
 | `CloseProcessAction.ts` | 108 | Close a process/agent and cascade to descendants | M2 | patterm-core | todo | Also backs core tool close_process (M3) and Integrated sessions (M4). |
 | `CloseRequestActions.ts` | 118 | request_close: record, announce and answer close requests | M4 | patterm-core | todo |  |
-| `CreateProjectAction.ts` | 102 | Create a project from a directory | M1 | patterm-core | todo |  |
+| `CreateProjectAction.ts` | 102 | Create a project from a directory | M1 | patterm-core | done | `projects::create`, `POST /api/projects`. In patterm-server (see CONVENTIONS). |
 | `CreateWorktreeAction.ts` | 26 | Create worktree and link it to calling agent | M3 | patterm-core | todo |  |
 | `DiscoverHarnessesAction.ts` | 66 | Discover installed harness CLIs and persist installations | M4 | patterm-core | todo |  |
 | `FinishedSubagentsAction.ts` | 46 | Find reported, idle child agents for command palette close | M4 | patterm-core | todo | Used only by CommandPalette's agent commands. |
@@ -101,12 +101,12 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `ProjectSnoozeActions.ts` | 116 | Snooze and wake whole projects with reminders | M5 | patterm-core | todo |  |
 | `QuitApplicationAction.ts` | 41 | Quit: stop timers, terminals, agents and all hosts | M2 | patterm-core | todo |  |
 | `ReconcileRuntimeAction.ts` | 63 | Reconcile DB process/session rows with live host inventory | M2 | patterm-core | todo |  |
-| `RegisterProcessAction.ts` | 96 | Register process row; process ID high-water allocation | M2 | patterm-core | todo |  |
+| `RegisterProcessAction.ts` | 96 | Register process row; process ID high-water allocation | M2 | patterm-core | partial | M1: `processes::record_id_high_water`, which project removal calls. Left (M2): registering processes and allocating IDs. |
 | `RegisterSessionAction.ts` | 104 | Register an Integrated agent session row | M4 | patterm-core | todo | runtime_state is the argv-encoded state the redesign replaces. |
 | `RegistryActions.ts` | 85 | Factory wiring the core actions together | M1 | patterm-server | todo | Wiring only; each wired action carries its own milestone. |
-| `RemoveProjectAction.ts` | 120 | Remove project: fence launches, stop agents, unlink, drop history | M1 | patterm-core | todo | Touches timers, links and history queue from later milestones. |
+| `RemoveProjectAction.ts` | 120 | Remove project: fence launches, stop agents, unlink, drop history | M1 | patterm-core | partial | Touches timers, links and history queue from later milestones. `projects::remove`, `DELETE /api/projects/{id}`: fence, high water, cascade, timeline. Each milestone adds its step: stopping processes and cancelling timers (M2), unlinked rows, links (M7), history (M6). |
 | `RenameProcessAction.ts` | 28 | Rename a process (user or agent source) | M2 | patterm-core | todo | Also backs rename_process/session_rename tools. |
-| `RenameProjectAction.ts` | 41 | Rename a project | M1 | patterm-core | todo |  |
+| `RenameProjectAction.ts` | 41 | Rename a project | M1 | patterm-core | done | `projects::rename`, `PUT /api/projects/{id}/name`. |
 | `RenderHtmlFigureAction.ts` | 134 | html_render: validate page, store images/videos, save figure | M5 | patterm-core | todo |  |
 | `RestartAgentSessionAction.ts` | 240 | Restart one agent session, and restart-all | M4 | patterm-core | todo | PLAN MISMATCH: PLAN puts restart-all in M2 command palette core, but it relaunches harness sessions, which need M4. |
 | `RestartOpenCodeServiceAction.ts` | 24 | Restart the shared OpenCode server | M4 | patterm-harness | todo |  |
@@ -360,14 +360,14 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `OpenCodeServiceErrors.ts` | 8 | OpenCode version-mismatch error constant and matcher | M4 | patterm-harness + resources/js | todo | Also imported by the Vue client |
 | `ParentRequestService.ts` | 470 | Routes subagent permission/question requests to parent agents | M4 | patterm-core | todo |  |
 | `PeerLinkService.ts` | 444 | Paired-host peer WebSocket link: requests, events, binary frames | M7 | patterm-server | todo | PLAN: peer protocol v2 becomes v3 |
-| `PersonalProject.ts` | 23 | Ensures the Personal project and its data-directory path | M1 | patterm-core | todo |  |
+| `PersonalProject.ts` | 23 | Ensures the Personal project and its data-directory path | M1 | patterm-core | partial | `projects::ensure_personal_project` at startup; listed when turned on or alone. Left (M2): also listed while a process runs there. |
 | `PresenceService.ts` | 51 | Tracks client visibility/focus for presence-based delivery | M5 | patterm-server | todo |  |
 | `ProcessIdentity.ts` | 58 | Resolves process/session IDs to PTY process IDs | M2 | patterm-core | todo |  |
 | `ProcessLauncher.ts` | 296 | Creates, updates and relaunches command/terminal processes | M2 | patterm-core | todo | Used by spawn_process (M3) and runtime reconciliation |
 | `ProjectContextService.ts` | 393 | Todos, scratchpads, references, decisions with scoping and leases | M5 | patterm-core + patterm-db | todo |  |
 | `ProjectContextService.ts` |  | Session worktree links and session_context aggregate | M3 | patterm-core | todo | Backs worktree_attach, session_context and diff default worktree |
 | `ProjectDirectories.ts` | 77 | Finds the registered project worktree containing a directory | M4 | patterm-core | todo | Used by resume/restart actions and history linker (M6) |
-| `ProjectLaunchFence.ts` | 37 | Blocks launches while a project is being removed | M1 | patterm-core | todo |  |
+| `ProjectLaunchFence.ts` | 37 | Blocks launches while a project is being removed | M1 | patterm-core | done | `projects::LaunchFence`; launches hold an `Entry` (M2). |
 | `ProjectLinkService.ts` | 85 | Links local projects to paired hosts' projects by git remote | M7 | patterm-core + patterm-db | todo |  |
 | `PromptReferences.ts` | 41 | Matches and replaces @path file reference tokens in prompts | M4 | patterm-harness + resources/js | todo | Used by Claude and Codex adapters and the Vue composer |
 | `PushService.ts` | 170 | Web Push subscriptions and VAPID delivery | M5 | patterm-server | todo | Keeps push-vapid.json keys (PLAN keeps) |
@@ -397,7 +397,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `TerminalHostService.ts` |  | Windows detached host supervisor (named pipes, job objects) | after cutover | patterm-server | todo | PLAN Platforms defers Windows to after cutover; no milestone assigned |
 | `TerminalService.ts` | 561 | Client to terminal host: spawn/input/resize, frame decoding/routing | M2 | patterm-server | todo | Frame v3 format kept per PLAN |
 | `TerminalSubscriptions.ts` | 42 | Tracks which clients subscribe to which terminals | M2 | patterm-server | todo |  |
-| `TimelineService.ts` | 45 | Appends timeline events (project/session/process activity) | M1 | patterm-core + patterm-db | todo | First used by project create/rename; feeds app search (M5) |
+| `TimelineService.ts` | 45 | Appends timeline events (project/session/process activity) | M1 | patterm-core + patterm-db | done | First used by project create/rename; feeds app search (M5) `timeline::TimelineEvent::append`. The on-append hook arrives with its first listener. |
 | `TimerService.ts` | 834 | Persisted timers: delay, idle, report, output watches, callbacks | M3 | patterm-server | todo |  |
 | `TranscriptImageStore.ts` | 134 | Content-addressed transcript image store with retention pruning | M4 | patterm-server | todo |  |
 | `TranscriptProjection.ts` | 1986 | Conversation projection types and normalisers (messages, tools, permissions, forms) | M4 | patterm-protocol + patterm-harness | todo | Imported by resources/js; types become generated client API |
@@ -699,7 +699,7 @@ Tables gone before today are listed for completeness.
 
 | Database | Table | Created by | At head | Milestone | Disposition | Notes |
 |---|---|---|---|---|---|---|
-| app.db | `projects` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M1 | carried: Keep IDs, names, kind, paths, metadata and context revision epoch. | Later columns: 015 (identifier_key/next_task_number, dropped by 017), 028 kind, 039 logo, 049 context_revision, 054 snoozed_until. DISPOSITION cites 001, 028, 049 only. |
+| app.db | `projects` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M1 | carried: Keep IDs, names, kind, paths, metadata and context revision epoch. | Later columns: 015 (identifier_key/next_task_number, dropped by 017), 028 kind, 039 logo, 049 context_revision, 054 snoozed_until. DISPOSITION cites 001, 028, 049 only. Rust: `2026_12_03_000002_create_projects_table` (M1); `snoozed_until` comes with project snooze (M5). |
 | app.db | `tasks` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head; task-removal archives preserved per DISPOSITION prose) | Pre-head; archived by TaskRemovalArchiveService before drop. Expected absence from DISPOSITION. |
 | app.db | `revisions` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M8 | dropped if empty: Archive any unexpected rows first. | No current SQL owner (verified: no app/ reads/writes). Importer-only check. |
 | app.db | `task_comments` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | Expected absence from DISPOSITION. |
@@ -709,11 +709,11 @@ Tables gone before today are listed for completeness.
 | app.db | `issue_links` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | Expected absence from DISPOSITION. |
 | app.db | `diff_snapshots` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M8 | dropped if empty: Current diffs use worktrees. Archive and account for nonempty rows before dropping. | 017 adds project_id. No current reader/writer; importer drop-if-empty check only. |
 | app.db | `harness_installations` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M4 | dropped (rebuilt: regenerated, not copied): Rediscover installed harnesses on the same host; keep explicit overrides from settings. | 070 deletes rawpty rows. |
-| app.db | `settings` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M1 | transformed: Decode known keys and retain unknowns losslessly. Reset derived search version and vault-seal any secret values. | Keys written by many milestones (045 cutover key, 014/017 search version, 070 agents.interface.v1 delete). |
-| app.db | `timeline_events` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M2 | carried: Keep IDs, actor/target references, event timestamps and metadata. | First writers: RegisterProcessAction/ProcessLauncher via TimelineService; later milestones add event types. |
+| app.db | `settings` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M1 | transformed: Decode known keys and retain unknowns losslessly. Reset derived search version and vault-seal any secret values. | Keys written by many milestones (045 cutover key, 014/017 search version, 070 agents.interface.v1 delete). Rust: `2026_12_03_000001_create_settings_table` (M1). |
+| app.db | `timeline_events` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M2 | carried: Keep IDs, actor/target references, event timestamps and metadata. | First writers: RegisterProcessAction/ProcessLauncher via TimelineService; later milestones add event types. Rust: `2026_12_03_000003_create_timeline_events_table` (M1). Its `session_id`/`process_id` set-null are triggers added with `sessions` (M4) and `processes` (M2). |
 | app.db | `task_artifacts_fts` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema; rebuilt by 2026_06_03_000004_rebuild_task_artifacts_fts_scope | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | FTS5 virtual. Expected absence from DISPOSITION. |
 | app.db | `task_artifacts_fts_{config,content,data,docsize,idx}` | FTS5 shadow tables of task_artifacts_fts | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | Expected absence from DISPOSITION. |
-| app.db | `migrations` | app/Database/Migrator.ts (ensureMigrationTable), not a migration | yes | M1 | dropped (rebuilt: regenerated, not copied): Start the Rust ledger and record the source schema in the import report. | 75 rows = 75 migration files (matches index.ts). |
+| app.db | `migrations` | app/Database/Migrator.ts (ensureMigrationTable), not a migration | yes | M1 | dropped (rebuilt: regenerated, not copied): Start the Rust ledger and record the source schema in the import report. | 75 rows = 75 migration files (matches index.ts). Rust: Laravel's migrator creates it (M1). |
 | app.db | `conversation_import_sources` | 2026_07_01_000011_add_conversation_history | yes | M6 | carried: Keep ID, provider, source kind and host-local path. Preserve generated source identity rules. | AgentHistorySourceService (M6) owns it; stays in app.db. |
 | app.db | `conversation_import_batches` | 2026_07_01_000011_add_conversation_history | yes | M8 | dropped if empty: History DB replaces this table. | Legacy, empty; history.db holds the live copy. 017 back-fills project_id on conversations/batches. |
 | app.db | `conversation_import_files` | 2026_07_01_000011_add_conversation_history | yes | M8 | dropped if empty: History DB replaces this table. | Legacy, empty; history.db holds the live copy. 017 back-fills project_id on conversations/batches. |

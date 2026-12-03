@@ -1,0 +1,88 @@
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use ts_rs::TS;
+
+/// A project the owner works in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "projects.ts")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    /// The project's folder on the server.
+    pub path: String,
+    /// An image data URL, or none for the default mark.
+    pub logo: Option<String>,
+    pub kind: ProjectKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export, export_to = "projects.ts")]
+pub enum ProjectKind {
+    /// A folder the owner added, usually a repository.
+    Workspace,
+    /// For agents that belong to no repository, in Patterm's data directory.
+    Personal,
+}
+
+/// Adds a folder as a project. Adding one that is already a project returns it.
+#[derive(Clone, Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "projects.ts")]
+pub struct NewProject {
+    /// Absolute, or starting with `~/`.
+    pub path: String,
+    /// The folder's name when empty.
+    #[serde(default)]
+    #[ts(as = "Option<String>", optional)]
+    pub name: String,
+    /// Creates the folder first when it's missing. Its parent must exist.
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub create_directory: bool,
+}
+
+#[derive(Clone, Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "projects.ts")]
+pub struct CreatedProject {
+    pub project: Project,
+    /// The folder was already a project.
+    pub existed: bool,
+    pub created_directory: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, TS)]
+#[ts(export, export_to = "projects.ts")]
+pub struct ProjectRename {
+    #[ts(type = "string")]
+    pub name: ProjectName,
+}
+
+/// A project's name, trimmed: 1 to 200 characters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ProjectName(String);
+
+impl ProjectName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for ProjectName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?.trim().to_owned();
+        if name.is_empty() {
+            return Err(D::Error::custom("Name the project"));
+        }
+        // The TypeScript server counted UTF-16 code units.
+        if name.encode_utf16().count() > 200 {
+            return Err(D::Error::custom(
+                "a project name has at most 200 characters",
+            ));
+        }
+        Ok(Self(name))
+    }
+}

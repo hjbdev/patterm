@@ -18,7 +18,7 @@ use patterm_server::lifecycle::Lifecycle;
 use patterm_server::peer::CheckedListener;
 use patterm_server::runtime_lock::RuntimeLock;
 use patterm_server::socket::Sockets;
-use patterm_server::{backup, configure, database};
+use patterm_server::{backup, configure, database, projects};
 
 /// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
 const RESTART_EXIT_CODE: u8 = 75;
@@ -85,6 +85,10 @@ async fn start() -> anyhow::Result<(ServerConfig, RuntimeLock, Application, LogG
 
 async fn serve() -> anyhow::Result<u8> {
     let (config, lock, application, _logging) = start().await?;
+    application
+        .scope(async || projects::ensure_personal_project(&config.data_dir).await)
+        .await
+        .map_err(failed("the Personal project could not be set up"))?;
     let lifecycle = application.resolve::<Lifecycle>().await;
     let sockets = application.resolve::<Sockets>().await;
 
