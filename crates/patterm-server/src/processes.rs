@@ -17,7 +17,7 @@ use patterm_protocol::processes::{
     StoppedProcess, UpdateProcess, UpdatedProcess,
 };
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::database::{APP, APP_READ};
 use crate::events::DataChanged;
@@ -669,6 +669,71 @@ impl ExitHandler {
         recent.push(now);
         true
     }
+}
+
+/// Whether a process is an Integrated agent's: one with a live session.
+pub async fn is_integrated(process_id: &str) -> laravel::Result<bool> {
+    let found: Option<i64> = db::connection(APP_READ)?
+        .query("select 1 from sessions where process_id = ? and exited_at is null")
+        .bind(process_id)
+        .scalar()
+        .await?;
+    Ok(found.is_some())
+}
+
+/// The terminal a process ID names: the process's own, or the ID itself,
+/// which may already be a terminal's.
+pub async fn pty_for(process_id: &str) -> laravel::Result<String> {
+    let pty: Option<Option<String>> = db::connection(APP_READ)?
+        .query(
+            "select pty_process_id from processes where id = ? or pty_process_id = ?
+             order by status = 'running' desc limit 1",
+        )
+        .bind(process_id)
+        .bind(process_id)
+        .scalar()
+        .await?;
+    Ok(pty.flatten().unwrap_or_else(|| process_id.to_owned()))
+}
+
+/// Types text, or pastes it, into a process's terminal, then submits it
+/// when asked. Integrated agents take prompts from M4.
+pub async fn send_input(
+    terminals: &Terminals,
+    process_id: &str,
+    kind: &str,
+    text: &str,
+    submit: bool,
+) -> laravel::Result<Value> {
+    let agent: Option<String> = db::connection(APP_READ)?
+        .query(
+            "select kind from processes where id = ? or pty_process_id = ?
+             order by status = 'running' desc limit 1",
+        )
+        .bind(process_id)
+        .bind(process_id)
+        .scalar()
+        .await?;
+    let session: Option<i64> = db::connection(APP_READ)?
+        .query("select 1 from sessions where process_id = ? or id = ? limit 1")
+        .bind(process_id)
+        .bind(process_id)
+        .scalar()
+        .await?;
+    if agent.as_deref() == Some("agent") || session.is_some() {
+        return Err(laravel::abort_with(
+            StatusCode::CONFLICT,
+            "Integrated agent input is unavailable",
+        ));
+    }
+    terminals
+        .request(
+            "terminal.process.input",
+            &pty_for(process_id).await?,
+            json!({ "kind": kind, "text": text, "submit": submit }),
+        )
+        .await
+        .map_err(HostError::into_http)
 }
 
 /// The project a process belongs to, if it exists.

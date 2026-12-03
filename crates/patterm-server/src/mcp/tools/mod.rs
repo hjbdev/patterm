@@ -3,5 +3,6 @@
 pub mod context;
 pub mod meta;
 pub mod project;
+pub mod processes;
 pub mod timers;
 pub mod worktrees;

@@ -739,7 +739,9 @@ impl Timers {
             && !text.is_empty()
         {
             let terminals = laravel::resolve::<Terminals>().await?;
-            if let Err(error) = send_agent_input(&terminals, owner, &text).await {
+            if let Err(error) =
+                crate::processes::send_input(&terminals, owner, "text", &text, true).await
+            {
                 tracing::warn!(timer_id = saved.timer.id, process_id = owner, %error, "a timer callback could not be sent");
             }
         }
@@ -1079,17 +1081,10 @@ async fn output_watched(row: WatchedRow, pattern: &str) -> laravel::Result<Optio
 /// The last line holding `pattern` that the process's terminal keeps.
 /// Integrated agents' conversations are searched from M4.
 async fn find_output_line(process_id: &str, pattern: &str) -> laravel::Result<Option<String>> {
-    let integrated: Option<i64> = db::connection(APP_READ)?
-        .query("select 1 from sessions where process_id = ? and exited_at is null")
-        .bind(process_id)
-        .scalar()
-        .await?;
-    if integrated.is_some() {
+    if crate::processes::is_integrated(process_id).await? {
         return Ok(None);
     }
-    let Some(pty) = pty_process_id(process_id).await? else {
-        return Ok(None);
-    };
+    let pty = crate::processes::pty_for(process_id).await?;
     let terminals = laravel::resolve::<Terminals>().await?;
     let Ok(result) = terminals
         .request(
@@ -1109,66 +1104,6 @@ async fn find_output_line(process_id: &str, pattern: &str) -> laravel::Result<Op
         return Ok(None);
     };
     Ok(Some(last["text"].as_str().unwrap_or(pattern).to_owned()))
-}
-
-/// The terminal a process ID names: its own, or the one it is.
-async fn pty_process_id(process_id: &str) -> laravel::Result<Option<String>> {
-    let pty: Option<Option<String>> = db::connection(APP_READ)?
-        .query(
-            "select pty_process_id from processes where id = ? or pty_process_id = ?
-             order by status = 'running' desc limit 1",
-        )
-        .bind(process_id)
-        .bind(process_id)
-        .scalar()
-        .await?;
-    Ok(pty.flatten())
-}
-
-/// Sends a callback to its owner: typed into a shell's terminal and
-/// submitted. Integrated agents take prompts from M4.
-pub async fn send_agent_input(
-    terminals: &Terminals,
-    process_id: &str,
-    text: &str,
-) -> laravel::Result<Value> {
-    #[derive(db::FromRow)]
-    struct Target {
-        kind: String,
-        pty_process_id: Option<String>,
-    }
-    let target = db::connection(APP_READ)?
-        .query(
-            "select kind, pty_process_id from processes where id = ? or pty_process_id = ?
-             order by status = 'running' desc limit 1",
-        )
-        .bind(process_id)
-        .bind(process_id)
-        .select_one_as::<Target>()
-        .await?;
-    let session: Option<i64> = db::connection(APP_READ)?
-        .query("select 1 from sessions where process_id = ? or id = ? limit 1")
-        .bind(process_id)
-        .bind(process_id)
-        .scalar()
-        .await?;
-    if target.as_ref().is_some_and(|target| target.kind == "agent") || session.is_some() {
-        return Err(laravel::abort_with(
-            laravel::http::StatusCode::CONFLICT,
-            "Integrated agent input is unavailable",
-        ));
-    }
-    let pty = target
-        .and_then(|target| target.pty_process_id)
-        .unwrap_or_else(|| process_id.to_owned());
-    terminals
-        .request(
-            "terminal.process.input",
-            &pty,
-            json!({ "kind": "text", "text": text, "submit": true }),
-        )
-        .await
-        .map_err(crate::hosts::HostError::into_http)
 }
 
 async fn watched_process(process_id: &str) -> laravel::Result<Option<WatchedRow>> {
