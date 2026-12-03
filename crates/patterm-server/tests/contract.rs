@@ -1,6 +1,8 @@
 //! Contract tests: sign-in stays byte-compatible with the TypeScript server,
 //! settings round-trip as the client expects, and the `/api/events` socket
-//! keeps its lanes, control gate and bounds.
+//! keeps its lanes, control gate and bounds. Projects, folder listing and the
+//! workbench round-trip as the client expects, and the server refuses work
+//! past its request bounds.
 //!
 //! The goldens came from the TypeScript `ServerAccess` (`app/Http/ServerAccess.ts`),
 //! bundled with esbuild and run under Node 26: `hashPassword("correct horse ﬁ")`,
@@ -70,6 +72,10 @@ async fn server_with(
     app.scope(async || database::migrate(&migrations).await)
         .await
         .expect("migrate");
+    // As `serve` does after migrating.
+    app.scope(async || patterm_server::projects::ensure_personal_project(data.path()).await)
+        .await
+        .expect("Personal");
     Server { app, _data: data }
 }
 
@@ -577,4 +583,277 @@ async fn the_socket_keeps_its_lanes_gate_and_bounds() {
         .assert_ok();
     assert_eq!(a.close_code().await, Some(4001));
     assert_eq!(b.close_code().await, Some(4001));
+}
+
+/// A one-pixel PNG.
+const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA1sAAAAASUVORK5CYII=";
+
+#[tokio::test]
+async fn projects_round_trip() {
+    let server = server(None).await;
+    let app = &server.app;
+    let folders = tempfile::tempdir().expect("folders");
+    let root = folders.path().to_str().expect("UTF-8").to_owned();
+    let repo = format!("{root}/repo");
+    std::fs::create_dir(&repo).expect("repo");
+    std::fs::write(
+        format!("{repo}/logo.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#,
+    )
+    .expect("logo");
+
+    let get = |path: String| app.get(path).header("host", HOST);
+    let send = |method: &str, path: String, body: serde_json::Value| {
+        let request = match method {
+            "POST" => app.post(path),
+            "PUT" => app.put(path),
+            _ => app.delete(path),
+        };
+        request
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(body)
+    };
+
+    // Personal is listed while it's the only project.
+    let listed: serde_json::Value = get("/api/projects".into()).await.assert_ok().json();
+    assert_eq!(listed[0]["id"], "project_personal");
+    assert_eq!(listed[0]["kind"], "personal");
+    assert_eq!(listed.as_array().map(Vec::len), Some(1));
+    let workbench: serde_json::Value = get("/api/workbench".into()).await.assert_ok().json();
+    let version = workbench["version"].as_u64().expect("version");
+    assert!(workbench["epoch"].is_string());
+    assert_eq!(workbench["projects"][0]["project"], listed[0]);
+    assert_eq!(
+        workbench["sidebarState"],
+        json!({ "projects": [], "sections": [], "knownProjects": [], "knownSections": [] })
+    );
+
+    let created: serde_json::Value = send("POST", "/api/projects".into(), json!({ "path": repo }))
+        .await
+        .assert_ok()
+        .json();
+    let id = created["project"]["id"].as_str().expect("id").to_owned();
+    assert!(id.starts_with("project_"));
+    assert_eq!(
+        created,
+        json!({
+            "project": { "id": id, "name": "repo", "path": repo, "logo": null, "kind": "workspace" },
+            "existed": false,
+            "createdDirectory": false
+        })
+    );
+    // The same folder, spelt differently, is the same project.
+    send(
+        "POST",
+        "/api/projects".into(),
+        json!({ "path": format!("{root}/./repo/../repo/") }),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("existed", true)
+    .assert_json_path("project.id", id.as_str());
+    send(
+        "POST",
+        "/api/projects".into(),
+        json!({ "path": format!("{root}/made"), "name": "Made", "createDirectory": true }),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("createdDirectory", true)
+    .assert_json_path("project.name", "Made");
+    for (body, message) in [
+        (
+            json!({ "path": "repo" }),
+            "path must be absolute or start with ~/: repo".to_owned(),
+        ),
+        (
+            json!({ "path": format!("{root}/missing") }),
+            format!("path does not exist: {root}/missing"),
+        ),
+        (
+            json!({ "path": format!("{repo}/logo.svg") }),
+            format!("path is not a directory: {repo}/logo.svg"),
+        ),
+        (
+            json!({ "path": format!("{root}/no/such"), "createDirectory": true }),
+            format!("parent directory does not exist: {root}/no"),
+        ),
+    ] {
+        send("POST", "/api/projects".into(), body)
+            .await
+            .assert_status(422)
+            .assert_exact_json(json!({ "message": message }));
+    }
+
+    // Personal is hidden once there are workspace projects.
+    let listed: serde_json::Value = get("/api/projects".into()).await.assert_ok().json();
+    let names: Vec<&str> = listed
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|project| project["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(names, ["repo", "Made"]);
+    let workbench: serde_json::Value = get("/api/workbench".into()).await.assert_ok().json();
+    assert!(workbench["version"].as_u64().expect("version") > version);
+
+    let project = format!("/api/projects/{id}");
+    send(
+        "PUT",
+        format!("{project}/name"),
+        json!({ "name": "  Renamed  " }),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("name", "Renamed");
+    send("PUT", format!("{project}/name"), json!({ "name": " " }))
+        .await
+        .assert_status(422);
+
+    let candidates: serde_json::Value = get(format!("{project}/logo-candidates"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(candidates["candidates"][0]["path"], "logo.svg");
+    assert!(
+        candidates["candidates"][0]["dataUrl"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("data:image/svg+xml;base64,"))
+    );
+    send("PUT", format!("{project}/logo"), json!({ "logo": PNG }))
+        .await
+        .assert_ok()
+        .assert_json_path("logo", PNG);
+    // A body without the field mustn't remove the logo.
+    send("PUT", format!("{project}/logo"), json!({}))
+        .await
+        .assert_status(422);
+    send(
+        "PUT",
+        format!("{project}/logo"),
+        json!({ "logo": PNG.replace("png", "jpeg") }),
+    )
+    .await
+    .assert_status(422)
+    .assert_exact_json(json!({ "message": "Logo content does not match its type" }));
+    send("PUT", format!("{project}/logo"), json!({ "logo": null }))
+        .await
+        .assert_ok()
+        .assert_json_path("logo", serde_json::Value::Null);
+
+    send("DELETE", "/api/projects/project_personal".into(), json!({}))
+        .await
+        .assert_status(422);
+    send("DELETE", project.clone(), json!({}))
+        .await
+        .assert_status(204);
+    send("DELETE", project, json!({}))
+        .await
+        .assert_status(404)
+        .assert_exact_json(json!({ "message": format!("unknown project {id}") }));
+}
+
+#[tokio::test]
+async fn directories_list_a_server_folder() {
+    let server = server(None).await;
+    let app = &server.app;
+    let folders = tempfile::tempdir().expect("folders");
+    let root = folders.path().to_str().expect("UTF-8").to_owned();
+    for name in ["v10", "v2", "Beta", "site/.git", ".hidden"] {
+        std::fs::create_dir_all(format!("{root}/{name}")).expect("folder");
+    }
+    std::fs::write(format!("{root}/file"), "").expect("file");
+    let list = |query: &str| {
+        app.get(format!("/api/directories?path={root}{query}"))
+            .header("host", HOST)
+    };
+
+    let listing: serde_json::Value = list("").await.assert_ok().json();
+    assert_eq!(listing["path"], root.as_str());
+    assert_eq!(
+        listing["parent"],
+        folders
+            .path()
+            .parent()
+            .and_then(|parent| parent.to_str())
+            .expect("parent")
+    );
+    assert_eq!(listing["truncated"], false);
+    assert_eq!(
+        listing["entries"],
+        json!([
+            { "name": "Beta", "path": format!("{root}/Beta"), "git": false },
+            { "name": "site", "path": format!("{root}/site"), "git": true },
+            { "name": "v2", "path": format!("{root}/v2"), "git": false },
+            { "name": "v10", "path": format!("{root}/v10"), "git": false }
+        ])
+    );
+    let hidden: serde_json::Value = list("&showHidden=true&filter=H").await.assert_ok().json();
+    assert_eq!(hidden["entries"][0]["name"], ".hidden");
+    assert_eq!(hidden["entries"].as_array().map(Vec::len), Some(1));
+    list("/missing")
+        .await
+        .assert_status(422)
+        .assert_exact_json(json!({ "message": format!("path does not exist: {root}/missing") }));
+    list("&showHidden=maybe").await.assert_status(422);
+}
+
+#[tokio::test]
+async fn requests_past_the_bounds_are_refused() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let server = server_with(port, None, None).await;
+    let router = server.app.clone().into_router();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let head = |method: &str, path: &str, length: usize| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\norigin: http://127.0.0.1:{port}\r\ncontent-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n"
+        )
+    };
+    let status = |request: String| async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("read");
+        String::from_utf8_lossy(&reply)
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("status")
+    };
+
+    // Each holds an API place while the server waits for the rest of its body.
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        stream
+            .write_all(format!("{}{{", head("POST", "/api/projects", 100)).as_bytes())
+            .await
+            .expect("write");
+        held.push(stream);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(status(head("GET", "/api/projects", 0)).await, 503);
+    // Other requests have places of their own.
+    assert_eq!(status(head("GET", "/health", 0)).await, 200);
+
+    // A client that leaves gives its place back.
+    held.pop();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(status(head("GET", "/api/projects", 0)).await, 200);
 }
