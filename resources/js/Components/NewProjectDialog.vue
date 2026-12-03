@@ -19,7 +19,7 @@
           <label class="text-xs font-medium text-muted-foreground">{{ selectedHost ? `Path on ${selectedHost}` : isBrowser ? 'Server path' : 'Path' }}</label>
           <div class="flex gap-2">
             <Input ref="pathInput" v-model="path" placeholder="/path/to/repo" class="font-mono" />
-            <Button type="button" variant="outline" class="shrink-0" @click="browse">Browse…</Button>
+            <Button type="button" variant="outline" class="shrink-0" @click="browsing = true">Browse…</Button>
           </div>
         </div>
 
@@ -34,6 +34,16 @@
           <Button type="submit" :disabled="busy || path.trim().length === 0">{{ busy ? 'Creating…' : 'Create project' }}</Button>
         </DialogFooter>
       </form>
+      <!-- Nested, so choosing a folder keeps this dialog, and any menu it opened from, open. -->
+      <Dialog v-model:open="browsing">
+        <DialogContent class="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Choose a folder</DialogTitle>
+            <DialogDescription>{{ selectedHost ? `Folders on ${selectedHost}. Type to filter, Tab to complete.` : 'Folders on the server. Type to filter, Tab to complete.' }}</DialogDescription>
+          </DialogHeader>
+          <DirectoryBrowser v-if="browsing" :initial="path.trim()" :host="selectedHost ?? undefined" @select="chooseFolder" @cancel="browsing = false" />
+        </DialogContent>
+      </Dialog>
     </DialogContent>
   </Dialog>
 </template>
@@ -46,7 +56,7 @@ import { Input } from './ui/input';
 import SettingsChoice from './settings/SettingsChoice.vue';
 import { useAutofocus } from '../Composables/useAutofocus';
 import { focusArrivalInput } from '../lib/arrivalFocus';
-import { pickServerDirectory } from '../lib/directoryPicker';
+import DirectoryBrowser from './DirectoryBrowser.vue';
 import { projectsApi } from '../api/client';
 import { readHosts, type PeerHost } from '../lib/hosts';
 
@@ -58,6 +68,7 @@ const pathInput = ref<{ $el?: unknown } | null>(null);
 const peers = ref<PeerHost[]>([]);
 const selectedHost = ref<string | null>(null);
 const path = ref('');
+const browsing = ref(false);
 const name = ref('');
 const error = ref('');
 const busy = ref(false);
@@ -94,13 +105,9 @@ function onCloseAutoFocus(event: Event): void {
   created = false;
 }
 
-async function browse(): Promise<void> {
-  const picked = selectedHost.value
-    ? await pickServerDirectory(path.value.trim(), selectedHost.value)
-    : await window.patterm?.pickDirectory?.(path.value.trim());
-  if (picked) {
-    path.value = picked;
-  }
+function chooseFolder(picked: string): void {
+  path.value = picked;
+  browsing.value = false;
 }
 
 async function submit(): Promise<void> {
