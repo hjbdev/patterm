@@ -267,8 +267,8 @@ pub struct CommandRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Command {
-    /// Returns once the harness took the prompt, or with an error that says
-    /// whether it may have.
+    /// Returns a [`PromptOutcome`] once the harness took the prompt, or an
+    /// error if it was refused before reaching the agent.
     Prompt(Prompt),
     /// Whether a prompt reached the transcript: `accepted` or `unknown`.
     Delivery {
@@ -323,6 +323,7 @@ pub enum Command {
         action: GoalAction,
         objective: Option<String>,
     },
+    /// Returns a [`PromptOutcome`], as `Command` and setting a goal do.
     Compact,
     /// OpenCode: the prompts it's tracking now, as [`TrackedPrompt`]s, to
     /// save for the next launch.
@@ -332,6 +333,32 @@ pub enum Command {
         name: String,
         text: String,
     },
+}
+
+/// How a prompt, or a command that starts a turn, went. An error reply
+/// instead means it was definitively refused, never admitted, so the
+/// server frees its ID. Anything that fails after the native call may have
+/// gone out is [`PromptOutcome::Uncertain`], never an error; the server
+/// treats a lost connection or a timeout the same way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "delivery", rename_all = "snake_case")]
+pub enum PromptOutcome {
+    Accepted {
+        /// The harness's ID for the message, where it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        /// Waiting behind the running turn rather than starting one.
+        #[serde(default)]
+        queued: bool,
+    },
+    /// It may have reached the agent: record it, check with
+    /// [`Command::Delivery`], never resend it blindly.
+    Uncertain { error: String },
+    /// A turn that takes no input is running, such as Codex compaction or
+    /// an agy prompt turn: hold the prompt until that turn ends.
+    Busy { turn_kind: String, error: String },
 }
 
 /// A prompt as the server resolved it: references and uploads already
