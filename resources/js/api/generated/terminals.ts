@@ -3,7 +3,7 @@
 /**
  * `patterm:terminal:configure`: how often the terminal sends frames.
  */
-export type TerminalConfigure = { process_id: string, 
+export type TerminalConfigure = { process_id: string,
 /**
  * Up to 1000.
  */

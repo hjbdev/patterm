@@ -62,10 +62,16 @@ impl Default for Workbench {
 }
 
 impl Workbench {
-    /// Rebuilds shortly after each change, publishing one patch per burst.
-    pub async fn run(workbench: Inject<Self>) {
-        loop {
-            workbench.invalidated.notified().await;
+    /// Marks the workbench changed. The first change of a burst starts a
+    /// rebuild shortly after; later ones in the burst put it off, up to
+    /// `MAX_DELAY`, so a burst publishes one patch.
+    pub async fn invalidate(workbench: Inject<Self>) {
+        let pending = std::mem::replace(&mut workbench.state.lock().await.dirty, true);
+        if pending {
+            workbench.invalidated.notify_one();
+            return;
+        }
+        laravel::task::spawn(async move {
             let first = Instant::now();
             loop {
                 let wait =
@@ -78,12 +84,7 @@ impl Workbench {
             if let Err(error) = workbench.flush().await {
                 tracing::warn!(%error, "the workbench could not be rebuilt");
             }
-        }
-    }
-
-    pub async fn invalidate(&self) {
-        self.state.lock().await.dirty = true;
-        self.invalidated.notify_one();
+        });
     }
 
     /// What a client holding `since` lacks. Pending changes publish first,
@@ -212,7 +213,7 @@ pub async fn invalidate_on_change(event: Event<DataChanged>, workbench: Inject<W
         .iter()
         .any(|topic| matches!(topic, ChangeTopic::Workbench | ChangeTopic::Context))
     {
-        workbench.invalidate().await;
+        Workbench::invalidate(workbench).await;
     }
 }
 

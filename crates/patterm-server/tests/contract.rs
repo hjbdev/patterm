@@ -518,7 +518,12 @@ async fn the_socket_keeps_its_lanes_gate_and_bounds() {
     let order = ids(&b.replies(6).await);
     assert_eq!(order[4..], [send, reads[4]], "{order:?}");
 
-    // Data changes reach every client.
+    // Workbench changes reach every client as one patch, against the
+    // snapshot a client loaded.
+    app.get("/api/workbench")
+        .header("host", format!("127.0.0.1:{port}"))
+        .await
+        .assert_ok();
     a.events.clear();
     b.events.clear();
     app.put("/api/settings/sidebar")
@@ -527,11 +532,18 @@ async fn the_socket_keeps_its_lanes_gate_and_bounds() {
         .json(json!({ "projects": ["x"] }))
         .await
         .assert_ok();
-    let changed = json!({ "event": "data-changed", "payload": { "topics": ["workbench"] } });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     for client in [&mut a, &mut b] {
         client.send("nope", json!({})).await;
         client.replies(1).await;
-        assert_eq!(client.events, std::slice::from_ref(&changed));
+        let [patch] = client.events.as_slice() else {
+            panic!("expected one event, got {:?}", client.events);
+        };
+        assert_eq!(patch["event"], "workbench-patch");
+        assert_eq!(
+            patch["payload"]["changes"]["sidebarState"]["projects"],
+            json!(["x"])
+        );
     }
 
     // A binary message, or more than 128 pending requests, drops the client.

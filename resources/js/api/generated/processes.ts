@@ -6,7 +6,7 @@
  */
 export type Activity = "working" | "thinking" | "idle" | "permission" | "question" | "error" | "unknown";
 
-export type ClosedProcesses = { 
+export type ClosedProcesses = {
 /**
  * The process and every descendant it closed.
  */
@@ -15,11 +15,11 @@ closed: Array<string>, };
 /**
  * Starts a shell, or `command` through the shell.
  */
-export type CreateProcess = { project_id: string, parent_process_id?: string, name?: string, 
+export type CreateProcess = { project_id: string, parent_process_id?: string, name?: string,
 /**
  * Run through the user's shell; empty or absent starts the shell itself.
  */
-command?: string, 
+command?: string,
 /**
  * Defaults to the project's directory.
  */
@@ -27,11 +27,11 @@ cwd?: string, auto_restart?: boolean, };
 
 export type CreatedProcess = { process_id: string, pty_process_id: string, };
 
-export type Process = { id: string, parentProcessId: string | null, kind: ProcessKind, name: string, 
+export type Process = { id: string, parentProcessId: string | null, kind: ProcessKind, name: string,
 /**
  * The command a shell runs, or "" for an interactive shell.
  */
-command: string, cwd: string | null, argv: Array<string>, status: ProcessStatus, activity: Activity, 
+command: string, cwd: string | null, argv: Array<string>, status: ProcessStatus, activity: Activity,
 /**
  * The terminal to subscribe to while it runs.
  */
@@ -49,11 +49,11 @@ export type StoppedProcess = { process_id: string, status: ProcessStatus, };
  * Changes a process. A running process restarts when its command or
  * directory changes.
  */
-export type UpdateProcess = { name: string, 
+export type UpdateProcess = { name: string,
 /**
  * Absent keeps the command.
  */
-command?: string, 
+command?: string,
 /**
  * Absent keeps the directory; "" clears it.
  */

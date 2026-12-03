@@ -24,13 +24,13 @@ export type SocketReply = { id: number, result: unknown, } | { id?: number, erro
  */
 export type SocketRequest = { id: number, channel: string, args?: unknown, };
 
-export type TerminalClipboard = { processId: string, 
+export type TerminalClipboard = { processId: string,
 /**
  * Always `clipboard`.
  */
 kind: string, text: string, };
 
-export type TerminalMouseMode = { processId: string, 
+export type TerminalMouseMode = { processId: string,
 /**
  * Always `mouse_mode`.
  */

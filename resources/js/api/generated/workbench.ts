@@ -23,7 +23,7 @@ export type ProjectPatch = { id: string, project?: unknown, projectSessions?: Ke
  * A project and what clients show inside it. `projectSessions` (M4),
  * `worktrees` and `timers` (M3) stay empty until their milestones.
  */
-export type ProjectWorkbench = { project: WorkbenchProject, projectSessions: unknown[], 
+export type ProjectWorkbench = { project: WorkbenchProject, projectSessions: unknown[],
 /**
  * Shells and commands running, or ended within the last day.
  */
@@ -42,16 +42,16 @@ export type WorkbenchChanges = { projects?: ProjectsPatch, harnesses?: KeyedPatc
  */
 export type WorkbenchPatch = { epoch: string, from: number, to: number, changes: WorkbenchChanges, };
 
-export type WorkbenchProject = { 
+export type WorkbenchProject = {
 /**
  * Counts writes to the project's context: todos, scratchpads, links
  * and worktrees. Clients key cached context reads by it.
  */
-contextRevision: number, id: string, name: string, 
+contextRevision: number, id: string, name: string,
 /**
  * The project's folder on the server.
  */
-path: string, 
+path: string,
 /**
  * An image data URL, or none for the default mark.
  */
@@ -61,17 +61,17 @@ logo: string | null, kind: ProjectKind, };
  * What a client lacks: nothing, the patches it missed, or the whole
  * snapshot when the server restarted or no longer keeps those patches.
  */
-export type WorkbenchRead = { epoch: string, version: number, current: boolean, } | { epoch: string, version: number, patches: Array<WorkbenchPatch>, } | { epoch: string, version: number, projects: Array<ProjectWorkbench>, 
+export type WorkbenchRead = { epoch: string, version: number, current: boolean, } | { epoch: string, version: number, patches: Array<WorkbenchPatch>, } | { epoch: string, version: number, projects: Array<ProjectWorkbench>,
 /**
  * Installed agent CLIs. Empty until M4.
  */
-harnesses: unknown[], sidebarState: SidebarState, 
+harnesses: unknown[], sidebarState: SidebarState,
 /**
  * Whether the terminal host is connected.
  */
 terminalAvailable: boolean, };
 
-export type WorkbenchRecord = { 
+export type WorkbenchRecord = {
 /**
  * Always null until M4.
  */
@@ -87,11 +87,11 @@ export type WorkbenchRecordQuery = { project_id: string, session_id?: string, pr
  */
 export type WorkbenchSince = { epoch?: string, version?: number, };
 
-export type WorkbenchSnapshot = { projects: Array<ProjectWorkbench>, 
+export type WorkbenchSnapshot = { projects: Array<ProjectWorkbench>,
 /**
  * Installed agent CLIs. Empty until M4.
  */
-harnesses: unknown[], sidebarState: SidebarState, 
+harnesses: unknown[], sidebarState: SidebarState,
 /**
  * Whether the terminal host is connected.
  */
