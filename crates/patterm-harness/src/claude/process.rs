@@ -27,7 +27,6 @@ impl State {
                 self.control_with_id(INITIALIZE_REQUEST_ID.into(), ControlRequest::Initialize)
             }
             Err(error) => {
-                let _ = std::fs::remove_file(&self.launch.context_file);
                 self.end_process(true, Some(format!("Claude Code could not start: {error}")));
                 Err(ClaudeError::Spawn(error))
             }

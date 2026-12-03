@@ -232,30 +232,32 @@ async fn interrupt_settles_as_interrupted() {
 }
 
 async fn failed_start_removes_the_context() {
-    // A CLI that exits at once fails the start when its exit is reaped
-    // before the first write, and otherwise leaves a driver whose drop
-    // cleans up. The reaper runs on another worker, so the failing order
-    // cannot be forced from outside; both orders must leave no file.
-    let (mut failed, mut started) = (0, 0);
-    for _ in 0..20 {
+    // The context file is written before the spawn, so a CLI that cannot
+    // start must not leave it behind.
+    let scratch = Scratch::new("claude-missing");
+    let mut missing = launch(&scratch);
+    missing.executable = scratch.0.join("no-such-claude");
+    let file = missing.context_file.clone();
+    assert!(ClaudeDriver::start(missing).is_err());
+    assert!(!file.exists());
+
+    // A CLI that exits at once fails the start if its exit is reaped before
+    // the first write, and otherwise leaves a driver whose drop cleans up;
+    // the reaper's worker decides which. Neither may leave the file.
+    for _ in 0..5 {
         let scratch = Scratch::new("claude-exit");
         let mut launch = launch(&scratch);
         launch.env.push((EXIT_AT_ONCE.into(), "1".into()));
         let file = launch.context_file.clone();
-        match ClaudeDriver::start(launch) {
-            Err(_) => failed += 1,
-            Ok((driver, mut events)) => {
-                started += 1;
-                next(&mut events, |event| {
-                    matches!(event, ClaudeEvent::Exited { .. })
-                })
-                .await;
-                drop(driver);
-            }
+        if let Ok((driver, mut events)) = ClaudeDriver::start(launch) {
+            next(&mut events, |event| {
+                matches!(event, ClaudeEvent::Exited { .. })
+            })
+            .await;
+            drop(driver);
         }
         assert!(!file.exists());
     }
-    println!("  exit-at-once: {failed} failed starts, {started} started");
 }
 
 async fn exit_then_prompt_resumes() {
