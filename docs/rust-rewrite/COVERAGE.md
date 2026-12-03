@@ -191,11 +191,11 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `RemoteAccessPlan.ts` | 90 | Plan listen addresses for local/Tailscale/network modes | M7 | patterm-server | todo |  |
 | `ResponseCompression.ts` | 61 | Brotli/gzip for static files and replies | M1 | patterm-server | done | tower-http `CompressionLayer` (Brotli, gzip) on the whole router; no compressed-file cache. |
 | `ServerAccess.ts` | 275 | Password scrypt, HMAC cookie, server-access.json, loopback uid | M1 | patterm-server | done | `access.rs` and `peer.rs`; contract test against a Node-minted hash and cookie. Remote access mode settings are M7. |
-| `UploadService.ts` | 107 | Upload store and MIME sniffing | M3 | patterm-server | todo |  |
-| `WebServer.ts` | 762 | HTTP server: Host/Origin, sign-in routes, /health, static with session meta, /figure-frame, /api/rpc | M1 | patterm-server | partial | Done: Host/Origin/fetch-metadata/Tailscale checks, sign-in routes, password change, `/health`, static files with session meta, `/figure-frame`, security headers. The 32/128 request bounds (503), as `http::limit`. Left: `/api/upload`, `/api/figure-video`, OAuth callback, peer pairing, and `/api/rpc` until each caller moves to the typed API. |
+| `UploadService.ts` | 107 | Upload store and MIME sniffing | M3 | patterm-server | partial | Done: the store (`uploads.rs`): retention, size and count limits, safe names, one save at a time. Left for M4 part 2: `describe` and MIME sniffing, whose only caller is Integrated prompt delivery. |
+| `WebServer.ts` | 762 | HTTP server: Host/Origin, sign-in routes, /health, static with session meta, /figure-frame, /api/rpc | M1 | patterm-server | partial | Done: Host/Origin/fetch-metadata/Tailscale checks, sign-in routes, password change, `/health`, static files with session meta, `/figure-frame`, security headers. The 32/128 request bounds (503), as `http::limit`. Left: `/api/figure-video`, OAuth callback, peer pairing, and `/api/rpc` until each caller moves to the typed API. |
 | `WebServer.ts` |  | WebSocket /api/events: events, bounded buffers, ordered lane, presence | M1 | patterm-server | done | `socket/`: data-change events, bounded outboxes and sends, the five lanes, heartbeat, 4001 on password change, drained on stop. No permessage-deflate (axum has none); terminal snapshots go uncompressed until M2 decides. Presence registers with notifications (M4). No operations are registered until M2 (terminals) and M4 (Integrated calls, presence), so until then every socket request is answered "Unknown operation". |
 | `WebServer.ts` |  | Terminal frames and control-gated terminal operations on socket | M2 | patterm-server | done | Damage frames to subscribers, mouse modes to subscribers, OSC 52 to the controller only; `patterm:terminal:*` operations, writes gated by `Access::Controller`. Snapshots stay uncompressed (no permessage-deflate in axum). |
-| `WebServer.ts` |  | /api/upload | M3 | patterm-server | todo |  |
+| `WebServer.ts` |  | /api/upload | M3 | patterm-server | done | `POST /api/upload`, body limited to 10 MiB. A paired host's agent is refused with 409 until M7. |
 | `WebServer.ts` |  | Conversation subscriptions and integrated writes on socket | M4 | patterm-server | todo |  |
 | `WebServer.ts` |  | /api/figure-video streaming | M5 | patterm-server | todo |  |
 | `WebServer.ts` |  | /oauth/mcp/callback, /api/access/remote, peer pair and link | M7 | patterm-server | todo |  |
@@ -329,7 +329,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `FigureTemplateService.ts` | 223 | Versioned html_render templates with JSON Schema validation | M5 | patterm-server | todo | Backs template_* tools |
 | `FigureVideoStore.ts` | 192 | Content-addressed figure video store with MIME sniffing | M5 | patterm-server | todo | Served over /api/figure-video/:sha256 |
 | `FontFamilies.ts` | 47 | UI and terminal font presets and family resolution | M1 | resources/js + patterm-core | todo | Shared with client appearance settings; server uses it for figure fonts (M5) |
-| `FuzzyPathMatch.ts` | 125 | Fuzzy path scoring for worktree file @ references | M3 | patterm-core | todo |  |
+| `FuzzyPathMatch.ts` | 125 | Fuzzy path scoring for worktree file @ references | M4 | patterm-core | todo | Moved from M3: only `integrated_files_search` uses it. |
 | `GitService.ts` | 88 | git command runner with typed errors | M3 | patterm-server | todo | Used by worktrees, diffs and project links (M7) |
 | `HarnessDiscoveryService.ts` | 87 | Discover installed harness CLIs and versions | M4 | patterm-harness | todo |  |
 | `HarnessLauncher.ts` | 467 | Launch, resume and wake Integrated agent sessions | M4 | patterm-server | todo | Also used by bots and routines (M7) |
@@ -422,7 +422,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `UsageService.ts` | 484 | Token usage and quota window summaries from history and live sessions | M7 | patterm-server | todo | Reads history.db |
 | `WorkbenchPatch.ts` | 157 | Diffs workbench snapshots into keyed patches | M2 | patterm-core | done | `workbench/patch.rs`: the same keyed patch shape, compared as JSON. |
 | `WorkbenchSyncService.ts` | 127 | Versioned workbench snapshots and patches since a version | M2 | patterm-server | done | `workbench/mod.rs`: 16 ms debounce, 100 ms ceiling, 64 patches kept, `GET /api/workbench?epoch=&version=`. |
-| `WorktreeFileService.ts` | 345 | Worktree file listing with ignore rules; resolves @ references | M3 | patterm-server | todo |  |
+| `WorktreeFileService.ts` | 345 | Worktree file listing with ignore rules; resolves @ references | M4 | patterm-server | todo | Moved from M3 (part 2 of M4): its callers, `integrated_files_search` and Integrated prompt delivery, are M4, and it is keyed on an Integrated session's working directory. |
 | `WorktreeService.ts` | 263 | Create, link, list, abandon project worktrees | M3 | patterm-core + patterm-db | todo |  |
 
 ## `app/Services/AgentHistory/`

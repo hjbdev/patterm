@@ -123,6 +123,8 @@ fn export_bindings() {
             timers::TimerStatus,
             timers::Timer,
             timers::SetTimer,
+            uploads::UploadQuery,
+            uploads::Uploaded,
         ]
     );
 

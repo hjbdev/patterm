@@ -281,8 +281,8 @@ function createBrowserApi(): Window['patterm'] {
     uploadFile: async (file, processId) => {
       if (file.size > 10 * 1024 * 1024) throw new Error('Files must be at most 10 MiB');
       const response = await fetch(`/api/upload?name=${encodeURIComponent(file.name)}${processId ? `&process_id=${encodeURIComponent(processId)}` : ''}`, { method: 'POST', body: file, signal: AbortSignal.timeout(60_000) });
-      const result = await response.json() as { path: string; error?: string };
-      if (!response.ok) throw new Error(result.error ?? 'Upload failed');
+      const result = await response.json() as { path: string; message?: string };
+      if (!response.ok) throw new Error(result.message ?? 'Upload failed');
       return result.path;
     },
     figureVideo: async (sha256) => {

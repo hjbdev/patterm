@@ -13,6 +13,7 @@ mod projects;
 mod session;
 mod settings;
 mod timers;
+mod uploads;
 mod workbench;
 mod worktrees;
 
@@ -60,6 +61,7 @@ pub fn api_routes(route: &mut Router) {
         palette::routes(route);
         worktrees::routes(route);
         timers::routes(route);
+        uploads::routes(route);
     });
 }
 

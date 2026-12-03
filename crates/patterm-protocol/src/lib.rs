@@ -18,6 +18,7 @@ pub mod settings;
 pub mod socket;
 pub mod terminals;
 pub mod timers;
+pub mod uploads;
 pub mod workbench;
 pub mod worktrees;
 

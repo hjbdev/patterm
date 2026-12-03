@@ -26,6 +26,7 @@ pub mod terminals;
 pub mod time;
 pub mod timeline;
 pub mod timers;
+pub mod uploads;
 pub mod workbench;
 pub mod worktrees;
 
@@ -74,6 +75,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
                 config.host_binary.clone(),
             ));
             app.instance(Terminals::default());
+            app.instance(uploads::Uploads::new(&config.data_dir));
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());
