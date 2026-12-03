@@ -2,6 +2,7 @@
 import type { Process } from "./processes";
 import type { ProjectKind } from "./projects";
 import type { SidebarState } from "./settings";
+import type { Timer } from "./timers";
 import type { Worktree } from "./worktrees";
 
 /**
@@ -21,14 +22,18 @@ export type Placed = { item: unknown, after: string | null, };
 export type ProjectPatch = { id: string, project?: unknown, projectSessions?: KeyedPatch, processes?: KeyedPatch, worktrees?: KeyedPatch, timers?: KeyedPatch, };
 
 /**
- * A project and what clients show inside it. `projectSessions` (M4) and
- * `timers` (M3) stay empty until their services land.
+ * A project and what clients show inside it. `projectSessions` stays
+ * empty until M4.
  */
 export type ProjectWorkbench = { project: WorkbenchProject, projectSessions: unknown[],
 /**
  * Shells and commands running, or ended within the last day.
  */
-processes: Array<Process>, worktrees: Array<Worktree>, timers: unknown[], };
+processes: Array<Process>, worktrees: Array<Worktree>,
+/**
+ * Pending and paused timers that call back this project's processes.
+ */
+timers: Array<Timer>, };
 
 export type ProjectsPatch = { remove?: Array<string>, add?: Array<Placed>, change?: Array<ProjectPatch>, order?: Array<string>, };
 

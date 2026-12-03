@@ -1,7 +1,8 @@
 import { pickServerDirectory } from './lib/directoryPicker';
-import { ApiRequestError, commandsApi, errorMessage, settingsApi, workbenchApi } from './api/client';
+import { ApiRequestError, commandsApi, errorMessage, settingsApi, timersApi, workbenchApi } from './api/client';
 import type { CommandContext, RunCommand } from './api/generated/palette';
 import type { AppearanceSettings } from './api/generated/settings';
+import type { SetTimer } from './api/generated/timers';
 
 type ConnectionState = 'connecting' | 'connected' | 'disconnected';
 type ControlState = { processId: string; controlling: boolean };
@@ -301,7 +302,7 @@ function createBrowserApi(): Window['patterm'] {
     },
     workbenchRecord: (args) => api(workbenchApi.record(args)),
     sidebarStateUpdate: (value) => localWrite('sidebar', value),
-    timerSet: (args) => rpc('patterm:timers:set', args),
+    timerSet: (args) => api(timersApi.set(args as SetTimer)),
     appearanceSettings: () => api(settingsApi.appearance()),
     autoSummarySettings: () => rpc('patterm:settings:summaries:get'),
     autoSummarySettingsUpdate: (value) => rpc('patterm:settings:summaries:update', value),

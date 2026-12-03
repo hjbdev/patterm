@@ -13,6 +13,7 @@ use laravel::time::{SignedDuration, Timestamp};
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::settings::SidebarState;
 use patterm_protocol::socket::ServerEvent;
+use patterm_protocol::timers::Timer;
 use patterm_protocol::workbench::{
     ProjectWorkbench, WorkbenchPatch, WorkbenchProject, WorkbenchRead, WorkbenchRecord,
     WorkbenchRecordQuery, WorkbenchSince, WorkbenchSnapshot,
@@ -25,6 +26,7 @@ use tokio::time::Instant;
 use crate::events::DataChanged;
 use crate::socket::Sockets;
 use crate::terminals::Terminals;
+use crate::timers::Timers;
 use crate::{processes, projects};
 
 /// Changes within this window share one rebuild...
@@ -188,17 +190,26 @@ impl Workbench {
                 .or_default()
                 .push(row.into());
         }
+        let mut timers = HashMap::<String, Vec<Timer>>::new();
+        for timer in laravel::resolve::<Timers>().await?.list() {
+            let Some(owner) = &timer.owner_process_id else {
+                continue;
+            };
+            if let Some(project_id) = processes::project_of(owner).await? {
+                timers.entry(project_id).or_default().push(timer);
+            }
+        }
         let mut workbench = Vec::new();
         for project in projects::list().await? {
             workbench.push(ProjectWorkbench {
                 worktrees: worktrees.remove(&project.id).unwrap_or_default(),
+                timers: timers.remove(&project.id).unwrap_or_default(),
                 processes: processes::for_workbench(&project.id, &since).await?,
                 project: WorkbenchProject {
                     context_revision: revisions.get(&project.id).copied().unwrap_or_default(),
                     project,
                 },
                 project_sessions: Vec::new(),
-                timers: Vec::new(),
             });
         }
         Ok(WorkbenchSnapshot {

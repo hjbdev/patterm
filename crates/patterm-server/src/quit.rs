@@ -9,6 +9,7 @@ use crate::lifecycle::Lifecycle;
 use crate::processes;
 use crate::socket::Sockets;
 use crate::terminals::Terminals;
+use crate::timers::Timers;
 
 pub async fn quit(
     terminals: &Terminals,
@@ -26,6 +27,7 @@ pub async fn quit(
         )
     })?;
     processes::mark_all_stopped().await?;
+    laravel::resolve::<Timers>().await?.cancel_all().await?;
     // Clients that hear this stop reconnecting.
     sockets.broadcast(&ServerEvent::ApplicationStopped);
     sockets.close_all(1001, "Patterm quit");

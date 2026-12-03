@@ -17,6 +17,7 @@ pub mod session;
 pub mod settings;
 pub mod socket;
 pub mod terminals;
+pub mod timers;
 pub mod workbench;
 pub mod worktrees;
 

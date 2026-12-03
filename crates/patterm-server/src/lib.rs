@@ -25,6 +25,7 @@ pub mod socket;
 pub mod terminals;
 pub mod time;
 pub mod timeline;
+pub mod timers;
 pub mod workbench;
 pub mod worktrees;
 
@@ -80,6 +81,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(projects::LaunchFence::default());
             app.instance(workbench::Workbench::default());
             app.instance(diffs::Diffs::default());
+            app.instance(timers::Timers::default());
             // Each milestone's socket operations are added here.
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);

@@ -119,6 +119,10 @@ fn export_bindings() {
             diffs::DiffTotals,
             diffs::DiffSummary,
             diffs::DiffFileContents,
+            timers::TimerKind,
+            timers::TimerStatus,
+            timers::Timer,
+            timers::SetTimer,
         ]
     );
 

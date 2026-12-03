@@ -22,6 +22,7 @@ use patterm_server::runtime_lock::RuntimeLock;
 use patterm_server::socket::Sockets;
 
 use patterm_server::terminals::{self, Terminals, frames};
+use patterm_server::timers::Timers;
 use patterm_server::{backup, configure, database, processes, projects};
 
 /// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
@@ -207,6 +208,12 @@ async fn start_terminals(
                 );
             }
             laravel::task::spawn(frames::consume(terminals, sockets, host_frames));
+            // Timers start once processes are reconciled, so restored
+            // watchers see them as they are, and overdue ones fire now.
+            let timers = laravel::resolve::<Timers>().await?;
+            timers.restore().await?;
+            timers.activate();
+            laravel::task::spawn(Timers::run(timers));
             Ok::<_, laravel::Error>(())
         })
         .await

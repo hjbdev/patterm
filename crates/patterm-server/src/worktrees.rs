@@ -204,11 +204,18 @@ pub async fn find(worktree_id: &str) -> laravel::Result<Row> {
         })
 }
 
-/// Forgets a worktree. Processes started in it lose the link; the
-/// directory and branch stay.
+/// Forgets a worktree. Sessions and processes that worked in it lose the
+/// link; the directory and branch stay.
 pub async fn abandon(worktree_id: &str, actor: &Actor) -> laravel::Result<AbandonedWorktree> {
     let row = find(worktree_id).await?;
     db::transaction(async |_| {
+        // `sessions.worktree_id` has no foreign key; process links and
+        // session links clear with the row.
+        db::connection(APP)?
+            .query("update sessions set worktree_id = null where worktree_id = ?")
+            .bind(&row.id)
+            .statement()
+            .await?;
         db::connection(APP)?
             .query("delete from worktrees where id = ?")
             .bind(&row.id)

@@ -19,6 +19,7 @@ use crate::lifecycle::Lifecycle;
 use crate::socket::Sockets;
 use crate::terminals::Terminals;
 use crate::timeline::Actor;
+use crate::timers::Timers;
 use crate::workbench::Workbench;
 use crate::{processes, quit, worktrees};
 
@@ -141,6 +142,19 @@ pub async fn run(
     }
     if let Some(rest) = id.strip_prefix("process:") {
         return run_process_command(terminals, rest, &request.input, confirmed).await;
+    }
+    if let Some(rest) = id.strip_prefix("timer:") {
+        let timers = laravel::resolve::<Timers>().await?;
+        match rest.split_once(':') {
+            Some(("cancel", timer_id)) if !timer_id.is_empty() => timers.cancel(timer_id).await?,
+            Some(("pause", timer_id)) if !timer_id.is_empty() => timers.pause(timer_id).await?,
+            Some(("resume", timer_id)) if !timer_id.is_empty() => timers.resume(timer_id).await?,
+            _ => return Err(refused(&format!("unknown timer command {id}"))),
+        }
+        return Ok(CommandResult {
+            refresh: true,
+            ..CommandResult::default()
+        });
     }
     if let Some(result) = run_worktree_command(terminals, &request).await? {
         return Ok(result);
@@ -320,7 +334,8 @@ async fn quit_confirmation() -> laravel::Result<Option<String>> {
         .select_one_as()
         .await?
         .unwrap_or_default();
-    if agents == 0 && commands == 0 {
+    let timers = laravel::resolve::<Timers>().await?.list().len();
+    if agents == 0 && commands == 0 && timers == 0 {
         return Ok(None);
     }
     Ok(Some(format!(

@@ -269,6 +269,11 @@ pub async fn remove(
     }
     let _closed = fence.close(project_id).await?;
     crate::processes::stop_project(terminals, project_id).await?;
+    let process_ids: Vec<String> = db::connection(APP_READ)?
+        .query("select id from processes where project_id = ?")
+        .bind(project_id)
+        .select_as()
+        .await?;
     db::transaction(async |_| {
         crate::processes::record_id_high_water().await?;
         db::connection(APP)?
@@ -289,7 +294,12 @@ pub async fn remove(
         .await?;
         changed().await
     })
-    .await
+    .await?;
+    // Their processes are gone, so nothing would answer these.
+    laravel::resolve::<crate::timers::Timers>()
+        .await?
+        .cancel_owned_by(&process_ids)
+        .await
 }
 
 /// The project inside a write transaction, so what's read can't change

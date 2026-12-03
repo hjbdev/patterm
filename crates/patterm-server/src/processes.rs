@@ -671,6 +671,15 @@ impl ExitHandler {
     }
 }
 
+/// The project a process belongs to, if it exists.
+pub async fn project_of(process_id: &str) -> laravel::Result<Option<String>> {
+    db::connection(APP_READ)?
+        .query("select project_id from processes where id = ?")
+        .bind(process_id)
+        .scalar()
+        .await
+}
+
 pub async fn activity_changed(pty: &str, activity: &str) -> laravel::Result<()> {
     let activity = text_enum::<Activity>(activity)?;
     let changed_rows = db::connection(APP)?

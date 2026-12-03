@@ -8,6 +8,7 @@ import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, Sto
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
 import type { AppearanceSettings, WorkspaceLayout } from './generated/settings';
 import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs';
+import type { SetTimer, Timer } from './generated/timers';
 import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
 import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
 
@@ -90,6 +91,10 @@ export const worktreesApi = {
   abandon: (worktreeId: string) => apiRequest<AbandonedWorktree>('DELETE', `/api/worktrees/${id(worktreeId)}`),
   diff: (worktreeId: string, scope: DiffScope) => apiRequest<DiffSummary>('GET', `/api/worktrees/${id(worktreeId)}/diff${query({ scope })}`),
   diffFile: (worktreeId: string, scope: DiffScope, path: string) => apiRequest<DiffFileContents>('GET', `/api/worktrees/${id(worktreeId)}/diff/file${query({ path, scope })}`)
+};
+
+export const timersApi = {
+  set: (input: SetTimer) => apiRequest<Timer>('POST', '/api/timers', input)
 };
 
 export const workbenchApi = {
