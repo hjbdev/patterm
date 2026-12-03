@@ -88,7 +88,6 @@ impl Encoder {
     }
 }
 
-/// Trains a dictionary on sample payloads.
 /// Trains a dictionary, or returns `None` when zstd refuses the samples, as
 /// it does when there are too few. Payloads are then stored as text.
 pub(crate) fn train(samples: &[Vec<u8>]) -> Option<Vec<u8>> {
