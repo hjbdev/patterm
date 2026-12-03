@@ -91,7 +91,8 @@ const busy = ref(false);
 const error = ref('');
 const devices = ref<Device[]>([]);
 const currentEndpoint = ref<string | null>(null);
-const isBrowser = window.patterm.runtime === 'browser';
+// The shell shows native notifications itself, as the desktop app did.
+const isBrowser = window.patterm.runtime === 'browser' && !window.pattermShell;
 const pushSupported = isBrowser && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 const subscribed = computed(() => Boolean(currentEndpoint.value && devices.value.some((device) => device.endpoint === currentEndpoint.value)));
 const standalone = window.matchMedia?.('(display-mode: standalone)').matches;

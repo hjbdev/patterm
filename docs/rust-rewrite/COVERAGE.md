@@ -509,11 +509,11 @@ The milestone column follows the code. These are reported to Harry, not edited i
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `figureFrame.ts` | 126 | Electron figure-frame custom scheme and frame navigation guard | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover; the shell loads the server URL, which serves /figure-frame (M1) |
+| `figureFrame.ts` | 126 | Electron figure-frame custom scheme and frame navigation guard | dropped | — | dropped | Electron-only; PLAN: Electron deleted at cutover; the shell loads the server URL, which serves /figure-frame (M1). The shell refuses every navigation off the server origin, figure frames included; the page CSP (`frame-src`) already stops them. |
 | `figureFrame.ts` |  | ElectronPagePreviewer: offscreen html_preview capture | M7 | patterm-server | todo | PLAN: html_preview moves server-side to headless Chrome over CDP via the browser service; keep 2 concurrent, 20 s deadline, 4000 px cap, console capture |
 | `launchIdentity.ts` | 33 | Electron app name and data dir (prod/dev, PATTERM_APP_DATA_PATH) | M8 | patterm-server | todo | Electron resolution dropped, but PLAN: pc-cachy keeps ~/.config/patterm-desktop as the Rust server's data dir, so cutover config must carry that path |
-| `main.ts` | 374 | Electron app hosting runtime in-process; IPC; quit stops all; GPU switches | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover; shell is a client and closing it stops nothing (PLAN M1). Quit lives in the command palette (M2) |
-| `main.ts` |  | Native bridge: external links, desktop notifications click-to-navigate, unread badge, single instance, icon | M1 | patterm-shell | todo | PLAN M1 patterm-shell bridge; M0.6 settles tao+wry, notify-rust, Unix-socket single instance; Windows overlay badge post-cutover |
+| `main.ts` | 374 | Electron app hosting runtime in-process; IPC; quit stops all; GPU switches | dropped | — | dropped | Electron-only; PLAN: Electron deleted at cutover; shell is a client and closing it stops nothing (PLAN M1). Quit lives in the command palette (M2) Closing the shell window exits only the shell. |
+| `main.ts` |  | Native bridge: external links, desktop notifications click-to-navigate, unread badge, single instance, icon | M1 | patterm-shell | done | PLAN M1 patterm-shell bridge; M0.6 settles tao+wry, notify-rust, Unix-socket single instance; Windows overlay badge post-cutover. tao + wry on WebKitGTK. Single instance and notifications use the GApplication tao already registers (`com.patterm.Patterm`), not a Unix socket and notify-rust: no extra crates and no thread per notification. Badge through Unity LauncherEntry; high urgency requests attention; icon embedded. The client sends notifications through the bridge, since WebKitGTK has no Web Push, and reads the clipboard natively through it. |
 | `main.ts` |  | safeStorage wrapper for secrets.key | M8 | patterm-db | todo | PLAN M8 pre-flight: export Electron-wrapped secrets.key while Electron exists; M0.7 keeps a 0600 key file |
 | `sidecar.ts` | 53 | Locate sidecar and MCP shim binaries for Electron/installed layouts | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover and the JS shim; patterm-server finds patterm-host and patterm-mcp-shim itself (M2/M3) |
 
@@ -521,7 +521,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `index.ts` | 117 | Electron preload exposing window.patterm desktop IPC API | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover; the shell loads the browser-mode client over the typed API and exposes window.pattermShell (M1) |
+| `index.ts` | 117 | Electron preload exposing window.patterm desktop IPC API | dropped | — | dropped | Electron-only; PLAN: Electron deleted at cutover; the shell loads the browser-mode client over the typed API and exposes window.pattermShell (M1). It offers notify, setBadge, readClipboard and onNavigate. |
 
 ## `mcp/`
 
@@ -557,12 +557,12 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `install-service.mjs` | 308 | Render systemd user unit and env file for the server | M8 | patterm-server | todo | PLAN: installers become patterm-server subcommands; M8 installs Rust units. Node-only today |
 | `install-service.mjs` |  | Set password in server-access.json under runtime lock | M1 | patterm-server | todo | sign-in; same scrypt hash and file |
 | `install-service.mjs` |  | Remote access mode and bind address choice | M7 | patterm-server | todo | remote access |
-| `patterm.sh` | 42 | Launcher: open the Electron desktop app | M1 | patterm-shell | todo | Electron launch dropped; launcher opens the shell |
+| `patterm.sh` | 42 | Launcher: open the Electron desktop app | M1 | patterm-shell | partial | Electron launch dropped; launcher opens the shell. The shell binary exists; the launcher opens Electron until the cutover packaging (M8) installs the shell and `com.patterm.Patterm.desktop`. |
 | `patterm.sh` |  | Launcher: --headless installs and starts the user service | M8 | patterm-server | todo | PLAN: installers become patterm-server subcommands |
 | `patterm.sh` |  | Launcher: --headless --tailscale-serve | M7 | patterm-server | todo | Tailscale |
 | `render-icons.mjs` | 31 | Regenerate app icons from public/icon.svg | M1 | resources/js | todo | Dev asset tool; .ico output only matters for Windows |
 | `start-tailscale-service.mjs` | 130 | Configure Tailscale Serve and switch remote access to Tailscale | M7 | patterm-server | todo | Tailscale; Node-only today |
-| `third-party-notices.mjs` | 338 | Generate THIRD_PARTY_NOTICES.md from npm, Electron, crates, copied source | M1 | patterm-server | partial | Walks every workspace crate and reads REUSE `LICENSES/` directories. Left: the shell engine's licences when patterm-shell lands; Electron, node-llama-cpp, patchright, web-push and MCP SDK entries go at M8. |
+| `third-party-notices.mjs` | 338 | Generate THIRD_PARTY_NOTICES.md from npm, Electron, crates, copied source | M1 | patterm-server | done | Walks every workspace crate and reads REUSE `LICENSES/` directories. Resolves crates one release platform at a time and lists the system libraries the shell links dynamically. Electron, node-llama-cpp, patchright, web-push and MCP SDK entries go at M8. |
 
 ## `scripts/benchmarks/`
 

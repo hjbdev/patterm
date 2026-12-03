@@ -1,0 +1,26 @@
+[package]
+name = "patterm-shell"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Linux only until after cutover (PLAN.md, Platforms). WebKitGTK, GTK and
+# GStreamer are LGPL system libraries, linked dynamically (PLAN.md, Shell
+# licence).
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow.workspace = true
+gtk = "0.19"
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tao = "0.38"
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+url = "2.5"
+webkit2gtk = { version = "3", features = ["v2_38"] }
+wry = "0.58"
+
+[lints]
+workspace = true

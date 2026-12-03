@@ -12,6 +12,7 @@ whichever is wrong in the same change.
 | `patterm-protocol` | Client API types: requests, responses, settings, change topics. serde plus `ts-rs`, nothing else. | — |
 | `patterm-server` | The `patterm-server` binary and its library: config, runtime lock, `app.db`, migrations, backups, sign-in, HTTP, settings. | Laravel Rust, `patterm-protocol` |
 | `patterm-terminal` | Today's terminal sidecar and `patterm-mcp` shim, unchanged. | — |
+| `patterm-shell` | The Linux desktop shell: one tao + wry window onto a server URL, and the `window.pattermShell` bridge. Owns nothing on the server. | tao, wry, the system WebKitGTK |
 
 PLAN's `patterm-core` (domain, no I/O) and `patterm-db` (SQLx, repositories)
 don't exist yet. App data goes through Laravel's database layer, which needs

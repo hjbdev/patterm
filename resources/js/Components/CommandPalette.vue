@@ -79,6 +79,7 @@ import { projectSnoozed } from '../lib/projectSnooze';
 import { actionCluster, actionProgressLabel, createPaletteDocument, mergePaletteCommands, rankedCommands, readRecentIds, recordsRecent, rememberRecent, rendererCommands, resolveNavigateCommand, SECTION_TITLES, withIntegratedSelectors, workbenchPaletteCommands, type CommandDescriptor, type CommandRunResult, type PaletteRow, type PaletteSection } from '../lib/commandPalette';
 import { agentLabel } from '../lib/agentTabs';
 import { restartBot } from '../lib/bots';
+import { newConversationShortcut } from '../lib/newConversation';
 import { harnessLabel } from '../lib/harnesses';
 import type { HarnessLaunchInput } from '../lib/harnessLaunches';
 import { publishedIntegratedControls } from '../lib/integratedControlsRegistry';
@@ -193,11 +194,10 @@ const currentControls = computed(() => {
 const sessionsById = computed<Map<string, SessionRecord>>((previous) => open.value ? new Map(projects.value.flatMap(project => project.projectSessions.map(session => [session.id, session] as const))) : (previous ?? new Map<string, SessionRecord>()));
 const processesById = computed<Map<string, ProcessRecord>>((previous) => open.value ? new Map(projects.value.flatMap(project => project.processes.map(process => [process.id, process] as const))) : (previous ?? new Map<string, ProcessRecord>()));
 
-const showNewChatShortcut = computed(() => window.patterm?.runtime !== 'browser' || Boolean(window.matchMedia?.('(display-mode: standalone)').matches));
 const localCommands = computed(() => {
   if (!open.value) return [];
   const project = activeProject.value?.project;
-  return rendererCommands(props.context.active_project_id, project?.kind !== 'personal', showSnoozed.value, project && canSnoozeProject(project) ? projectSnoozed(project) : null, showBotAgents.value, showNewChatShortcut.value);
+  return rendererCommands(props.context.active_project_id, project?.kind !== 'personal', showSnoozed.value, project && canSnoozeProject(project) ? projectSnoozed(project) : null, showBotAgents.value, newConversationShortcut());
 });
 // Launching, resuming, and timers each open a page of their own.
 const sourceCommands = computed<CommandDescriptor[]>(() => {

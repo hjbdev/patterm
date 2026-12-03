@@ -26,6 +26,14 @@ declare global {
   const __PATTERM_VERSION__: string;
 
   interface Window {
+    // The desktop shell's bridge (crates/patterm-shell), which loads the
+    // browser client. Absent in a browser.
+    pattermShell?: {
+      notify(notification: { id: string; title: string; body: string; urgency: 'low' | 'normal' | 'high'; url: string }): void;
+      setBadge(count: number): void;
+      readClipboard(): Promise<{ text: string; hasImage: boolean }>;
+      onNavigate(handler: (url: string) => void): () => void;
+    };
     patterm: {
       runtime?: 'browser' | 'desktop';
       connectionState?(): 'connecting' | 'connected' | 'disconnected';
@@ -81,7 +89,7 @@ declare global {
       presenceUpdate(state: unknown): Promise<unknown>;
       onNotificationsChanged(handler: (change: unknown) => void): () => void;
       onAssistantEvent(handler: (event: unknown) => void): () => void;
-      // Desktop only: a native notification was clicked.
+      // Desktop app and shell: a native notification was clicked.
       onNavigate?(handler: (url: string) => void): () => void;
       // Desktop only: the window was closed; confirm quitting in the app.
       onQuitRequest?(handler: (request: { id: number; detail: string }) => void): () => void;

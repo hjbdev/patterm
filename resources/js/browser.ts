@@ -269,7 +269,11 @@ function createBrowserApi(): Window['patterm'] {
     pickFileOrDirectory: async () => window.prompt('File or directory path on the server'),
     showItemInFolder: (filename) => navigator.clipboard.writeText(filename),
     readClipboardText: () => navigator.clipboard.readText(),
-    readClipboardPaste: async () => ({ text: await navigator.clipboard.readText(), hasImage: false, formats: ['text/plain'] }),
+    // WebKitGTK's readText() returns nothing for another app's text, so the
+    // shell reads its clipboard natively.
+    readClipboardPaste: async () => window.pattermShell
+      ? { ...await window.pattermShell.readClipboard(), formats: [] }
+      : { text: await navigator.clipboard.readText(), hasImage: false, formats: ['text/plain'] },
     writeClipboardText: (text) => navigator.clipboard.writeText(text),
     uploadFile: async (file, processId) => {
       if (file.size > 10 * 1024 * 1024) throw new Error('Files must be at most 10 MiB');
@@ -331,6 +335,7 @@ function createBrowserApi(): Window['patterm'] {
     },
     onNotificationsChanged: (handler) => listen(notificationListeners, handler),
     onAssistantEvent: (handler) => listen(assistantListeners, handler),
+    ...(window.pattermShell ? { onNavigate: window.pattermShell.onNavigate } : {}),
     pushKey: () => rpc('patterm:push:key'),
     pushSubscribe: (subscription) => rpc('patterm:push:subscribe', subscription),
     pushUnsubscribe: (args) => rpc('patterm:push:unsubscribe', args),

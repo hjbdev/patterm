@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Writes THIRD_PARTY_NOTICES.md from the shipped dependencies: npm production
 // packages, Electron, development packages compiled into the app, the runtime
-// crates of every Rust workspace member and static libraries, and source
-// copied into the repository. `--check` fails if the file is out of date or a
-// dependency's licence needs review.
+// crates of every Rust workspace member, static libraries, the system
+// libraries the desktop shell links, and source copied into the repository.
+// `--check` fails if the file is out of date or a dependency's licence needs
+// review.
 import { execFileSync, execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
@@ -20,6 +21,7 @@ const check = process.argv.includes('--check');
 const overrides = {
   '@radix-icons/vue': { license: 'MIT', file: 'radix-icons-vue.LICENSE' },
   '@vue/devtools-api': { license: 'MIT', file: 'vue-devtools-api.LICENSE' },
+  dlopen2: { license: 'MIT', file: 'dlopen2.LICENSE' },
   http_ece: { license: 'MIT', file: 'http_ece.LICENSE' },
   lru_map: { license: 'MIT', file: 'lru_map.LICENSE' },
   'simple-git': { license: 'MIT', file: 'simple-git.LICENSE' },
@@ -129,6 +131,26 @@ const linked = [
     note: "The C library that Rust's musl targets bundle."
   }
 ];
+// Libraries the desktop shell (crates/patterm-shell) uses from the system,
+// linked dynamically. Patterm does not ship them: the system's packages
+// provide them, with their own licence files.
+const system = [
+  {
+    name: 'WebKitGTK (webkit2gtk-4.1)',
+    license: 'LGPL-2.1-or-later AND BSD-2-Clause',
+    files: ['LGPL-2.1-or-later.txt'],
+    note: "The desktop shell's web engine, with JavaScriptCore. Its BSD-2-Clause and other notices ship with the system package."
+  },
+  { name: 'GTK 3', license: 'LGPL-2.1-or-later', files: ['LGPL-2.1-or-later.txt'], note: "The desktop shell's window toolkit." },
+  { name: 'GLib and GIO', license: 'LGPL-2.1-or-later', files: ['LGPL-2.1-or-later.txt'], note: 'Desktop notifications, the launcher badge, and opening links in the system browser.' },
+  { name: 'libsoup 3', license: 'LGPL-2.0-or-later', files: ['LGPL-2.0-or-later.txt'], note: "WebKitGTK's HTTP client." },
+  {
+    name: 'GStreamer',
+    license: 'LGPL-2.1-or-later',
+    files: ['LGPL-2.1-or-later.txt'],
+    note: 'Plays figure videos in the desktop shell. It loads its plugins from the system: gst-plugins-base, -good and -bad, and gst-libav, which decodes H.264 with the system FFmpeg under that build\'s licence.'
+  }
+];
 const notes = {
   // Shiki bundles grammars and themes whose licences its upstream repository lists.
   '@shikijs/langs': 'It bundles TextMate grammars from many projects. Patterm highlights with the grammars in resources/js/lib/shiki.ts, and releases leave out the GPL-3.0 Ada, gnuplot, nginx, and Racket grammars. Each grammar\'s source and licence are listed at https://github.com/shikijs/textmate-grammars-themes/blob/main/packages/tm-grammars/README.md.',
@@ -137,6 +159,7 @@ const notes = {
   alacritty_terminal: 'Patterm ships a modified copy from crates/patterm-terminal/vendor/alacritty_terminal. src/event_loop.rs is changed so that bytes read from the PTY just before a read error still reach the terminal and to reduce the per-PTY read buffer from 1 MiB to 64 KiB; the changes are marked "Changed by Patterm".',
   // MPL-2.0 requires telling recipients where to get the source.
   'node-llama-cpp': 'It runs EmbeddingGemma 2 (Apache-2.0) for optional semantic history search. Patterm does not ship the model; Settings downloads it from Hugging Face only when the owner asks.',
+  'option-ext': 'Patterm ships it unmodified. Its source is available from https://github.com/soc/option-ext.',
   'web-push': 'Patterm ships it unmodified. Its source is available from https://github.com/web-push-libs/web-push and in the installed node_modules/web-push directory.'
 };
 // Font binaries are vendored unchanged from pinned Fontsource packages.
@@ -241,31 +264,33 @@ function npmPackages() {
 
 function crates() {
   const cargoEnv = { ...process.env, PATH: `${path.join(os.homedir(), '.cargo/bin')}:${process.env.PATH}` };
-  const args = ['metadata', '--format-version', '1', '--locked', '--manifest-path', path.join(root, 'Cargo.toml')];
-  for (const platform of platforms) args.push('--filter-platform', platform);
-  const metadata = JSON.parse(execFileSync('cargo', args, { env: cargoEnv, encoding: 'utf8', maxBuffer: 64 << 20 }));
-  const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
-  const byId = new Map(metadata.packages.map((pkg) => [pkg.id, pkg]));
   const isProcMacro = (pkg) => pkg.targets.some((target) => target.kind.includes('proc-macro'));
-  // Follow normal dependencies only. Build scripts, dev dependencies, and
-  // procedural macros run while compiling and are not part of the binary.
-  // Every workspace member is Patterm's own code; list what they pull in.
-  const members = new Set(metadata.workspace_members);
-  const shipped = new Set();
-  const pending = [...members];
-  while (pending.length) {
-    const id = pending.pop();
-    if (shipped.has(id)) continue;
-    shipped.add(id);
-    for (const dep of nodes.get(id).deps) {
-      if (dep.dep_kinds.some((kind) => kind.kind === null) && !isProcMacro(byId.get(dep.pkg))) pending.push(dep.pkg);
+  const shipped = new Map();
+  // One platform at a time: given several, cargo keeps every dependency whose
+  // target matches any of them, so a Linux-only crate's Windows dependencies
+  // would be listed too.
+  for (const platform of platforms) {
+    const args = ['metadata', '--format-version', '1', '--locked', '--manifest-path', path.join(root, 'Cargo.toml'), '--filter-platform', platform];
+    const metadata = JSON.parse(execFileSync('cargo', args, { env: cargoEnv, encoding: 'utf8', maxBuffer: 64 << 20 }));
+    const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
+    const byId = new Map(metadata.packages.map((pkg) => [pkg.id, pkg]));
+    // Follow normal dependencies only. Build scripts, dev dependencies, and
+    // procedural macros run while compiling and are not part of the binary.
+    // Every workspace member is Patterm's own code; list what they pull in.
+    const members = new Set(metadata.workspace_members);
+    const reached = new Set();
+    const pending = [...members];
+    while (pending.length) {
+      const id = pending.pop();
+      if (reached.has(id)) continue;
+      reached.add(id);
+      for (const dep of nodes.get(id).deps) {
+        if (dep.dep_kinds.some((kind) => kind.kind === null) && !isProcMacro(byId.get(dep.pkg))) pending.push(dep.pkg);
+      }
     }
+    for (const id of reached) if (!members.has(id)) shipped.set(id, byId.get(id));
   }
-  for (const member of members) shipped.delete(member);
-  return [...shipped].map((id) => {
-    const pkg = byId.get(id);
-    return { name: pkg.name, version: pkg.version, license: pkg.license, dir: path.dirname(pkg.manifest_path) };
-  });
+  return [...shipped.values()].map((pkg) => ({ name: pkg.name, version: pkg.version, license: pkg.license, dir: path.dirname(pkg.manifest_path) }));
 }
 
 // A Windows checkout may hold text files with CRLF line endings.
@@ -322,6 +347,7 @@ const packages = [
   ...copied.map((entry) => bundled(entry, 'copied source')),
   ...fonts.map((entry) => bundled(entry, 'font')),
   ...linked.map((entry) => bundled(entry, 'statically linked')),
+  ...system.map((entry) => bundled(entry, 'system library')),
   ...prebuilt.map((entry) => bundled(entry, 'prebuilt binary'))
 ].sort(byName);
 const notices = render(packages);
