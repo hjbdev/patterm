@@ -11,7 +11,8 @@ whichever is wrong in the same change.
 |---|---|---|
 | `patterm-protocol` | Client API types: requests, responses, settings, change topics. serde plus `ts-rs`, nothing else. | — |
 | `patterm-server` | The `patterm-server` binary and its library: config, runtime lock, `app.db`, migrations, backups, sign-in, HTTP, settings. | Laravel Rust, `patterm-protocol` |
-| `patterm-terminal` | Today's terminal sidecar and `patterm-mcp` shim, unchanged. | — |
+| `patterm-terminal` | The terminal engine (PTYs, alacritty state, damage frames v3) and its socket host, as a library, plus the TypeScript server's sidecar binary and the `patterm-mcp` shim, whose protocol stays compatible. | — |
+| `patterm-host` | The `patterm-host <role>` binary the server runs as systemd units. The terminal role is `patterm-terminal`'s socket host; the harness role joins in M4. | `patterm-terminal` |
 | `patterm-history` | `history.db`: compressed storage, keyword search, reads, and the importer from the TS `history.db`. Plain SQLx. | SQLx, zstd |
 | `patterm-shell` | The Linux desktop shell: one tao + wry window onto a server URL, and the `window.pattermShell` bridge. Owns nothing on the server. | tao, wry, the system WebKitGTK |
 
@@ -186,6 +187,39 @@ nothing it owns is edited concurrently.
   passwords, cookies, secrets, headers, environment values or conversation
   text.
 
+## Hosts
+
+PTYs (and from M4, agents) live in `patterm-host` processes, so a server
+restart leaves them running. `hosts::Supervisor` owns them.
+
+- **Generations.** One generation per role and build: the unit
+  `patterm-host-<scope>-<role>-<build>.service`, where `scope` is 8 hex
+  characters of SHA-256 of the data directory and `build` 12 of the
+  binary's. It's a transient user unit started with `systemd-run`, from a
+  copy of the binary in `<data>/hosts/<role>/<build>/` (0700) beside its
+  `control.sock`. The environment it needs goes in a 0600
+  `environment.json` that `PATTERM_HOST_ENV_FILE` names; the host reads it,
+  deletes it and replaces its own environment, so nothing shows in `ps` or
+  the unit's properties.
+- **Restart.** At start-up the server connects to every live generation of
+  its scope, starting this build's when missing. New work goes only to the
+  current generation; older ones drain (terminals keep running until they
+  exit or Quit). Inactive generations' directories are removed.
+- **Quit** stops `patterm-host-<scope>-*.service`: every role, every
+  generation. Throwaway servers get their own scope from their own data
+  directory, so their units never touch the live service's.
+- **Wire.** Every role speaks the same framing: JSON-line requests
+  `{id, method, params}`, length-prefixed frames back (`u32` LE length, type
+  byte, payload), control responses as type `0x01`. The server opens with
+  `host.handshake` and checks protocol 1, the role and the host ID. A role
+  lists what it holds (terminal: `terminal.process.list`), streams one item
+  after its subscribe, starting with a full snapshot, and numbers its frames
+  (epoch, frame sequence) so a reader that misses one asks for a fresh
+  snapshot instead of buffering. M4's harness role follows the same
+  pattern.
+- **Losing a host** ends the server with exit 75, so systemd restarts it and
+  it reconnects and reconciles; quitting exits 0 (`Lifecycle::request_quit`).
+
 ## The socket
 
 `/api/events` carries events to every client and the requests that need
@@ -216,11 +250,29 @@ HTTP. Messages are `patterm_protocol::socket` types: requests
   subscriber of an uncontrolled process controls it
   (`Sockets::subscribe`); `take_control` moves it; leaving releases it.
   Subscribers hear `terminal-control` changes.
+- **Terminals.** `patterm:terminal:<op>` operations (`terminals/socket.rs`)
+  name the PTY ID. The host streams a terminal while any client subscribes
+  (`Sockets::on_released` stops it when the last one leaves). Damage frames
+  go to subscribers as binary messages, unchanged; mouse modes to
+  subscribers, and OSC 52 copies only to the controlling client. A client
+  that reconnects resubscribes and asks for a refresh before applying
+  frames.
+- **Closing.** `Sockets::close_all` is graceful: what was queued goes before
+  the close frame. `stop()` drops connections at once.
 - **Bounds.** A client may have 128 requests or 4 MiB pending, and 4 MiB or
   1,024 messages queued to it; past either, or when one message takes over
   15 s to send, it's dropped and reconnects. A
   reply over 2 MiB is refused. Requests still queued when a client leaves
   never run, because the client has already said they weren't sent.
+
+## The workbench
+
+`GET /api/workbench` is the snapshot clients load; `workbench-patch` events
+keep it current. Dispatch `DataChanged` with `ChangeTopic::Workbench` after a
+write that changes what it shows, and `workbench::Workbench` rebuilds within
+16 ms (100 ms under a stream of changes), diffs against what clients have,
+and broadcasts the patch. Add a milestone's lists by filling the empty ones
+in `ProjectWorkbench`; the diff works on JSON, so it needs no change.
 
 ## Adding an endpoint
 

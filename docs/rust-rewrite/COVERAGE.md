@@ -71,8 +71,8 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 |---|---:|---|---|---|---|---|
 | `App.ts` | 1386 | Options, application interface, bootstrap payload | M1 | patterm-server | todo |  |
 | `App.ts` |  | Startup core: debug log, database, Personal project, settings, event-loop monitor | M1 | patterm-server | partial | Database and settings done (`main.rs` startup, `settings.rs`). Left: Personal project (M1 second half), debug log, event-loop monitor. |
-| `App.ts` |  | Change notification, workbench sync/patches, data-changed events | M2 | patterm-server | todo |  |
-| `App.ts` |  | Terminal service, startup frame buffering, reconciler, terminal client requests, quit | M2 | patterm-server | todo |  |
+| `App.ts` |  | Change notification, workbench sync/patches, data-changed events | M2 | patterm-server | done | `workbench/`: versioned snapshot and patches on `DataChanged` (workbench or context topics); data-changed omits the workbench topic. Paired-host merging is M7. |
+| `App.ts` |  | Terminal service, startup frame buffering, reconciler, terminal client requests, quit | M2 | patterm-server | done | `terminals/`, `hosts/`, `processes::reconcile`, `quit.rs`. Frames are consumed from the host connection as it opens, so start-up needs no separate buffer. |
 | `App.ts` |  | Timers, worktrees, diffs, MCP registry, code mode, MCP socket start | M3 | patterm-server | todo |  |
 | `App.ts` |  | Integrated agents: supervisor, launcher, adapters, parent requests, idle compaction, Codex/OpenCode servers, harness discovery, model catalogue | M4 | patterm-server | todo |  |
 | `App.ts` |  | Notifications: delivery, triage, activity listener, push, snooze, project snooze | M5 | patterm-server | todo | Basic notification wiring is M4. |
@@ -91,7 +91,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `AbandonWorktreeAction.ts` | 12 | Thin action: unregister a worktree (worktree_abandon) | M3 | patterm-core | todo |  |
 | `AutoSummaryActions.ts` | 34 | Auto-summary settings and control actions; hidden settings tools | M7 | patterm-core | todo | Registers hidden (UI-only) MCP tools. |
 | `BrowserActions.ts` | 153 | Agent browser open/help, UI view and control of agent Chrome | M7 | patterm-core | todo | Registers agent-facing MCP tools (browser_open, browser_request_help) plus hidden UI tools; browser_open contract changes per PLAN (CDP URL, no patchright). |
-| `CloseProcessAction.ts` | 108 | Close a process/agent and cascade to descendants | M2 | patterm-core | todo | Also backs core tool close_process (M3) and Integrated sessions (M4). |
+| `CloseProcessAction.ts` | 108 | Close a process/agent and cascade to descendants | M2 | patterm-core | partial | `processes::close` for shells and commands, with descendants; a running agent refuses. Agents and Integrated sessions (M4) and the close_process tool (M3) remain. |
 | `CloseRequestActions.ts` | 118 | request_close: record, announce and answer close requests | M4 | patterm-core | todo |  |
 | `CreateProjectAction.ts` | 102 | Create a project from a directory | M1 | patterm-core | done | `projects::create`, `POST /api/projects`. In patterm-server (see CONVENTIONS). |
 | `CreateWorktreeAction.ts` | 26 | Create worktree and link it to calling agent | M3 | patterm-core | todo |  |
@@ -113,13 +113,13 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `ProjectLinkActions.ts` | 104 | Link projects across paired hosts | M7 | patterm-core | todo |  |
 | `ProjectLogoAction.ts` | 153 | Project logo candidates and set/clear logo | M1 | patterm-core | done | `projects::logo`, `GET /api/projects/{id}/logo-candidates`, `PUT /api/projects/{id}/logo`. |
 | `ProjectSnoozeActions.ts` | 116 | Snooze and wake whole projects with reminders | M5 | patterm-core | todo |  |
-| `QuitApplicationAction.ts` | 41 | Quit: stop timers, terminals, agents and all hosts | M2 | patterm-core | todo |  |
-| `ReconcileRuntimeAction.ts` | 63 | Reconcile DB process/session rows with live host inventory | M2 | patterm-core | todo |  |
-| `RegisterProcessAction.ts` | 96 | Register process row; process ID high-water allocation | M2 | patterm-core | partial | M1: `processes::record_id_high_water`, which project removal calls. Left (M2): registering processes and allocating IDs. |
+| `QuitApplicationAction.ts` | 41 | Quit: stop timers, terminals, agents and all hosts | M2 | patterm-core | partial | `quit::quit`: stops every host generation (`systemctl --user stop`), marks processes stopped, tells clients, exits 0. Timers (M3) and agents (M4) join it. |
+| `ReconcileRuntimeAction.ts` | 63 | Reconcile DB process/session rows with live host inventory | M2 | patterm-core | partial | `processes::reconcile` against the host inventory at start-up. Sessions are M4. |
+| `RegisterProcessAction.ts` | 96 | Register process row; process ID high-water allocation | M2 | patterm-core | done | `processes::create` with `next_id` and `record_id_high_water` sharing one SQL expression; `process.started` on the timeline. |
 | `RegisterSessionAction.ts` | 104 | Register an Integrated agent session row | M4 | patterm-core | todo | runtime_state is the argv-encoded state the redesign replaces. |
 | `RegistryActions.ts` | 85 | Factory wiring the core actions together | M1 | patterm-server | todo | Wiring only; each wired action carries its own milestone. |
 | `RemoveProjectAction.ts` | 120 | Remove project: fence launches, stop agents, unlink, drop history | M1 | patterm-core | partial | Touches timers, links and history queue from later milestones. `projects::remove`, `DELETE /api/projects/{id}`: fence, high water, cascade, timeline. Each milestone adds its step: stopping processes and cancelling timers (M2), unlinked rows, links (M7), history (M6). |
-| `RenameProcessAction.ts` | 28 | Rename a process (user or agent source) | M2 | patterm-core | todo | Also backs rename_process/session_rename tools. |
+| `RenameProcessAction.ts` | 28 | Rename a process (user or agent source) | M2 | patterm-core | partial | Also backs rename_process/session_rename tools. `processes::rename`, `PUT /api/processes/{id}/name`. The agent source and session display names arrive with sessions (M4). |
 | `RenameProjectAction.ts` | 41 | Rename a project | M1 | patterm-core | done | `projects::rename`, `PUT /api/projects/{id}/name`. |
 | `RenderHtmlFigureAction.ts` | 134 | html_render: validate page, store images/videos, save figure | M5 | patterm-core | todo |  |
 | `RestartAgentSessionAction.ts` | 240 | Restart one agent session, and restart-all | M4 | patterm-core | todo | PLAN MISMATCH: PLAN puts restart-all in M2 command palette core, but it relaunches harness sessions, which need M4. |
@@ -131,7 +131,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `SendMessageAction.ts` | 201 | send_message delivery to agents, processes, assistant, bots | M3 | patterm-core | todo | Bot/assistant Focus holding and BotRelay paths are M7. |
 | `SnoozeActions.ts` | 112 | Snooze agents, reminders, wake on activity | M5 | patterm-core | todo |  |
 | `StatusLabelActions.ts` | 117 | Status labels: settings, status_set, create | M5 | patterm-core | todo |  |
-| `StopProcessAction.ts` | 59 | Stop a process or agent | M2 | patterm-core | todo |  |
+| `StopProcessAction.ts` | 59 | Stop a process or agent | M2 | patterm-core | partial | `processes::stop`, `POST /api/processes/{id}/stop`, `patterm:terminal:stop`. Agents are M4. |
 | `TabLayoutActions.ts` | 49 | Tab layout get/save | M5 | patterm-core | todo | Registers hidden (UI-only) MCP tools. |
 | `UpdateSessionTitleAction.ts` | 16 | Update a session's title from its harness | M4 | patterm-core | todo |  |
 | `UsageActions.ts` | 20 | Usage summary with Antigravity quotas | M7 | patterm-core | todo |  |
@@ -159,7 +159,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `CommandPalette.ts` | 742 | Palette core: list/run, process, navigation, app commands incl Quit | M2 | patterm-core | todo |  |
+| `CommandPalette.ts` | 742 | Palette core: list/run, process, navigation, app commands incl Quit | M2 | patterm-core | partial | `palette.rs`, `GET /api/commands`, `POST /api/commands/run`: process rows and actions, New terminal/process, projects, settings, search, Quit. Agent, worktree, timer, preset and assistant rows, and restart-all, arrive with M3/M4. |
 | `CommandPalette.ts` |  | Agent commands: new/restart/resume, close finished subagents | M4 | patterm-core | todo |  |
 | `CommandPalette.ts` |  | Worktree and project commands | M3 | patterm-core | todo |  |
 
@@ -186,7 +186,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `BrowserTerminalSessions.ts` | 230 | Per-socket terminal subscriptions, control ownership, ordered writes | M2 | patterm-server | partial | M1: subscriptions, control ownership and the gate in `socket/mod.rs`. Left (M2): resolving terminals and sessions, sidecar subscription sync, resize sequences; paired-host control (M7). |
+| `BrowserTerminalSessions.ts` | 230 | Per-socket terminal subscriptions, control ownership, ordered writes | M2 | patterm-server | partial | M1: subscriptions, control ownership and the gate in `socket/mod.rs`. M2: `terminals/socket.rs` subscribes the host while any client watches, sizes before the first snapshot, keeps resize sequences, and releases on leave. Paired-host control (M7) and Integrated sessions (M4) remain. |
 | `BrowserTools.ts` | 52 | Allow-lists of UI-callable tools and control-gated operations | M1 | patterm-server | partial | PLAN replaces /api/rpc tool calls with a typed client API; control gating centralised. Tool names catalogued separately. Control gating: `socket::Access::Controller`; each milestone registers its control operations there. `BROWSER_TOOLS` goes as each caller moves to the typed API. |
 | `ClientConversationSubscriptions.ts` | 98 | Per-client conversation subscriptions with snapshots | M4 | patterm-server | todo |  |
 | `RemoteAccessPlan.ts` | 90 | Plan listen addresses for local/Tailscale/network modes | M7 | patterm-server | todo |  |
@@ -195,7 +195,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `UploadService.ts` | 107 | Upload store and MIME sniffing | M3 | patterm-server | todo |  |
 | `WebServer.ts` | 762 | HTTP server: Host/Origin, sign-in routes, /health, static with session meta, /figure-frame, /api/rpc | M1 | patterm-server | partial | Done: Host/Origin/fetch-metadata/Tailscale checks, sign-in routes, password change, `/health`, static files with session meta, `/figure-frame`, security headers. The 32/128 request bounds (503), as `http::limit`. Left: `/api/upload`, `/api/figure-video`, OAuth callback, peer pairing, and `/api/rpc` until each caller moves to the typed API. |
 | `WebServer.ts` |  | WebSocket /api/events: events, bounded buffers, ordered lane, presence | M1 | patterm-server | done | `socket/`: data-change events, bounded outboxes and sends, the five lanes, heartbeat, 4001 on password change, drained on stop. No permessage-deflate (axum has none); terminal snapshots go uncompressed until M2 decides. Presence registers with notifications (M4). No operations are registered until M2 (terminals) and M4 (Integrated calls, presence), so until then every socket request is answered "Unknown operation". |
-| `WebServer.ts` |  | Terminal frames and control-gated terminal operations on socket | M2 | patterm-server | todo |  |
+| `WebServer.ts` |  | Terminal frames and control-gated terminal operations on socket | M2 | patterm-server | done | Damage frames to subscribers, mouse modes to subscribers, OSC 52 to the controller only; `patterm:terminal:*` operations, writes gated by `Access::Controller`. Snapshots stay uncompressed (no permessage-deflate in axum). |
 | `WebServer.ts` |  | /api/upload | M3 | patterm-server | todo |  |
 | `WebServer.ts` |  | Conversation subscriptions and integrated writes on socket | M4 | patterm-server | todo |  |
 | `WebServer.ts` |  | /api/figure-video streaming | M5 | patterm-server | todo |  |
@@ -220,7 +220,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `createMcpRegistry.ts` |  | Core tools: whoami, help, execute, process status/output/input/stop/restart/rename/ports, list_processes, spawn_process, send_message, report_to_parent, close_process, get_project_status, wait_for_pattern, search_output | M3 | patterm-mcp | todo | Registers agent-facing MCP tools. report_to_parent also routes to routines and Focus-mode bots (M7 branches). |
 | `createMcpRegistry.ts` |  | Timer tools: timer_set, idle/reported any/all, cancel, pause, resume, list | M3 | patterm-mcp | todo | Registers agent-facing MCP tools. timer_fire_when_reported_* can watch host:process on paired hosts (M7 branch). |
 | `createMcpRegistry.ts` |  | Worktree and diff tools: worktree_create/link/list/abandon, diff_current, diff_file | M3 | patterm-mcp | todo | Registers agent-facing MCP tools. |
-| `createMcpRegistry.ts` |  | Owner terminal tools: terminal_process_* and process_create/restart/update | M2 | patterm-server | todo | Hidden UI tools; become typed client API in the redesign. |
+| `createMcpRegistry.ts` |  | Owner terminal tools: terminal_process_* and process_create/restart/update | M2 | patterm-server | done | Hidden UI tools; become typed client API in the redesign. Typed API instead: `/api/processes*` and `patterm:terminal:*` on the socket. |
 | `createMcpRegistry.ts` |  | Owner project tools: project_list/create/get, fs_directories, logo candidates/set | M1 | patterm-server | todo | Hidden UI tools; become typed client API. |
 | `createMcpRegistry.ts` |  | Integrated agent tools: spawn_agent, integrated_* (send, interrupt, goal, replies, task output…), get_conversation_output | M4 | patterm-mcp | todo | Registers agent-facing MCP tools (spawn_agent, get_conversation_output); integrated_* are hidden UI tools and control-gated in one place per PLAN. spawn_agent with conversation_id looks conversations up in history (M6 records); PLAN MISMATCH: M4 lists resume but conversation_id resume needs imported history from M6. |
 | `createMcpRegistry.ts` |  | Agent lifecycle tools: integrated_new, integrated_restart, integrated_restart_all | M4 | patterm-server | todo | Hidden UI tools. PLAN MISMATCH: M2 lists restart-all in the command palette core, but integrated_restart_all restarts Integrated agents, which need M4. |
@@ -255,20 +255,20 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
 | `Environment.ts` | 52 | Case-insensitive env helpers (Windows) | M1 | patterm-core | todo | Mostly Windows; trivial in Rust std::env. |
-| `Executable.ts` | 104 | Find executables; Windows .cmd shim resolution and escaping | M2 | patterm-host | todo | Windows parts wait for post-cutover Windows. |
+| `Executable.ts` | 104 | Find executables; Windows .cmd shim resolution and escaping | M2 | patterm-host | partial | Linux needs no shim resolution: hosts start through `systemd-run` with `std::process::Command`. PATH lookup comes with harness discovery (M4); Windows parts after cutover. |
 | `Ipc.ts` | 70 | Socket path to Windows named pipe; stale socket cleanup, 0600 | M3 | patterm-mcp | todo | Windows pipe naming waits for post-cutover Windows. |
 | `LinkedEntries.ts` | 20 | Hard-link or copy a file (auth files for auto summaries) | M7 | patterm-core | todo | Only caller: AutoSummaryRunner. |
 | `PathIdentity.ts` | 64 | Stored/native path normalisation and SQL path keys | M1 | patterm-core | todo |  |
 | `Paths.ts` | 25 | Path normalise/compare/containment | M1 | patterm-core | todo |  |
-| `ProcessTree.ts` | 18 | Kill a process tree | M2 | patterm-host | todo |  |
-| `ServiceProcess.ts` | 92 | Spawn/exec resolved commands, stop children, user home | M2 | patterm-host | todo |  |
-| `Shell.ts` | 36 | Default shell and shell argv | M2 | patterm-terminal | todo |  |
+| `ProcessTree.ts` | 18 | Kill a process tree | M2 | patterm-host | done | The terminal host ends a PTY's descendants (`process_cleanup.rs`); Windows after cutover. |
+| `ServiceProcess.ts` | 92 | Spawn/exec resolved commands, stop children, user home | M2 | patterm-host | partial | M2 spawns only `systemctl`/`systemd-run`, with `std::process::Command`. Later services port what they use. |
+| `Shell.ts` | 36 | Default shell and shell argv | M2 | patterm-terminal | done | `processes::shell_argv` and `command_of`: `$SHELL -lc <command>`, or the shell alone. |
 
 ## `app/Repositories/`
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `WorkbenchRepository.ts` | 541 | Workbench snapshot DTOs and query | M2 | patterm-db | partial | DTOs move to patterm-protocol. M1: `workbench::Workbench` snapshots projects and the sidebar (`patterm_protocol::workbench`). |
+| `WorkbenchRepository.ts` | 541 | Workbench snapshot DTOs and query | M2 | patterm-db | partial | DTOs move to patterm-protocol. `workbench::build`, DTOs in `patterm_protocol::workbench`: projects with context revisions and processes from the last 24 hours. Sessions (M4), worktrees and timers (M3), harnesses (M4) and remote records (M7) stay empty lists. |
 
 ## `app/Runtime/`
 
@@ -376,8 +376,8 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `PeerLinkService.ts` | 444 | Paired-host peer WebSocket link: requests, events, binary frames | M7 | patterm-server | todo | PLAN: peer protocol v2 becomes v3 |
 | `PersonalProject.ts` | 23 | Ensures the Personal project and its data-directory path | M1 | patterm-core | partial | `projects::ensure_personal_project` at startup; listed when turned on or alone. Left (M2): also listed while a process runs there. |
 | `PresenceService.ts` | 51 | Tracks client visibility/focus for presence-based delivery | M5 | patterm-server | todo |  |
-| `ProcessIdentity.ts` | 58 | Resolves process/session IDs to PTY process IDs | M2 | patterm-core | todo |  |
-| `ProcessLauncher.ts` | 296 | Creates, updates and relaunches command/terminal processes | M2 | patterm-core | todo | Used by spawn_process (M3) and runtime reconciliation |
+| `ProcessIdentity.ts` | 58 | Resolves process/session IDs to PTY process IDs | M2 | patterm-core | partial | Terminal requests name the PTY ID; process actions accept a process or PTY ID (`processes::find`). Session IDs resolve in M4. |
+| `ProcessLauncher.ts` | 296 | Creates, updates and relaunches command/terminal processes | M2 | patterm-core | done | Used by spawn_process (M3) and runtime reconciliation `processes::{create, update, restart}`: launches hold the project's `LaunchFence`, replace terminals on restart and append `process.updated`, `process.updated_restarted` and `process.relaunched`. Worktree shells come with worktrees (M3). |
 | `ProjectContextService.ts` | 393 | Todos, scratchpads, references, decisions with scoping and leases | M5 | patterm-core + patterm-db | todo |  |
 | `ProjectContextService.ts` |  | Session worktree links and session_context aggregate | M3 | patterm-core | todo | Backs worktree_attach, session_context and diff default worktree |
 | `ProjectDirectories.ts` | 77 | Finds the registered project worktree containing a directory | M4 | patterm-core | todo | Used by resume/restart actions and history linker (M6) |
@@ -390,7 +390,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `RenderedFigureStore.ts` | 43 | Content-addressed store of rendered html_render figure data | M5 | patterm-server | todo |  |
 | `RoutineSchedule.ts` | 121 | Routine schedule maths: next run, time zones, prompt templating | M7 | patterm-core | todo | Uses chrono-tz per PLAN stack |
 | `RoutineService.ts` | 774 | Routines: schedule, launch runs, reports, delivery, catch-up | M7 | patterm-server | todo |  |
-| `RuntimeReconciler.ts` | 207 | Reacts to PTY exits: auto-restart or mark exited, announce changes | M2 | patterm-server | todo |  |
+| `RuntimeReconciler.ts` | 207 | Reacts to PTY exits: auto-restart or mark exited, announce changes | M2 | patterm-server | done | `processes::ExitHandler`: auto-restart within 5 exits in 10 s, then `process.relaunch_giveup`; activity changes patch the workbench. |
 | `SearchService.ts` | 582 | App-record keyword FTS index and search, merged with history results | M5 | patterm-db + patterm-server | todo | Merged history keyword results depend on M6 |
 | `SearchService.ts` |  | Indexing legacy app.db conversation/conversation_message rows | dropped | — | todo | PLAN importer manifest: empty legacy conversation* tables in app.db are dropped |
 | `SessionContextService.ts` | 75 | Session inheritance on resume; todo lease release/reconcile | M5 | patterm-core | todo | inherit() is called from session registration (M4) |
@@ -406,11 +406,11 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `TailscaleService.ts` | 81 | Queries/configures Tailscale serve for remote access | M7 | patterm-server | todo |  |
 | `TaskIdentityService.ts` | 21 | Project key generator kept for historical identifier migration | dropped | — | todo | Only used by old TS migration; PLAN: fresh Rust migration set, importer reads old DBs |
 | `TaskRemovalArchiveService.ts` | 104 | Archives DBs and drops task columns for task-removal migration | dropped | — | todo | Only used by old TS migrations; PLAN: fresh Rust migration set, importer reads old DBs |
-| `TerminalClientRequestService.ts` | 18 | Routes OSC 52 clipboard requests to the controlling client | M2 | patterm-server | todo |  |
-| `TerminalHostService.ts` | 347 | Terminal host generations via systemd units, handshake, inventory | M2 | patterm-server | todo | PLAN: one patterm-host binary, build-ID versioning |
+| `TerminalClientRequestService.ts` | 18 | Routes OSC 52 clipboard requests to the controlling client | M2 | patterm-server | done | `frames.rs` sends OSC 52 text as `terminal-client-request` to the controlling client only. |
+| `TerminalHostService.ts` | 347 | Terminal host generations via systemd units, handshake, inventory | M2 | patterm-server | done | PLAN: one patterm-host binary, build-ID versioning `hosts/mod.rs`: `patterm-host` generations as transient systemd user units named by data-directory scope and build ID; older generations drain until Quit; reconnects on restart. |
 | `TerminalHostService.ts` |  | Windows detached host supervisor (named pipes, job objects) | after cutover | patterm-server | todo | PLAN Platforms defers Windows to after cutover; no milestone assigned |
-| `TerminalService.ts` | 561 | Client to terminal host: spawn/input/resize, frame decoding/routing | M2 | patterm-server | todo | Frame v3 format kept per PLAN |
-| `TerminalSubscriptions.ts` | 42 | Tracks which clients subscribe to which terminals | M2 | patterm-server | todo |  |
+| `TerminalService.ts` | 561 | Client to terminal host: spawn/input/resize, frame decoding/routing | M2 | patterm-server | done | Frame v3 format kept per PLAN `terminals/`: spawn/request/stop/close over the host socket; damage v3 frames routed by the process ID in their header. |
+| `TerminalSubscriptions.ts` | 42 | Tracks which clients subscribe to which terminals | M2 | patterm-server | done | `Sockets::{subscribed, subscribers, on_released}`. |
 | `TimelineService.ts` | 45 | Appends timeline events (project/session/process activity) | M1 | patterm-core + patterm-db | done | First used by project create/rename; feeds app search (M5) `timeline::TimelineEvent::append`. The on-append hook arrives with its first listener. |
 | `TimerService.ts` | 834 | Persisted timers: delay, idle, report, output watches, callbacks | M3 | patterm-server | todo |  |
 | `TranscriptImageStore.ts` | 134 | Content-addressed transcript image store with retention pruning | M4 | patterm-server | todo |  |
@@ -421,8 +421,8 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `UsagePlanSettings.ts` | 20 | Usage plan price settings schema | M7 | patterm-core | todo |  |
 | `UsagePlanValue.ts` | 54 | Computes plan value from quota windows and prices | M7 | patterm-core | todo |  |
 | `UsageService.ts` | 484 | Token usage and quota window summaries from history and live sessions | M7 | patterm-server | todo | Reads history.db |
-| `WorkbenchPatch.ts` | 157 | Diffs workbench snapshots into keyed patches | M2 | patterm-core | todo |  |
-| `WorkbenchSyncService.ts` | 127 | Versioned workbench snapshots and patches since a version | M2 | patterm-server | todo |  |
+| `WorkbenchPatch.ts` | 157 | Diffs workbench snapshots into keyed patches | M2 | patterm-core | done | `workbench/patch.rs`: the same keyed patch shape, compared as JSON. |
+| `WorkbenchSyncService.ts` | 127 | Versioned workbench snapshots and patches since a version | M2 | patterm-server | done | `workbench/mod.rs`: 16 ms debounce, 100 ms ceiling, 64 patches kept, `GET /api/workbench?epoch=&version=`. |
 | `WorktreeFileService.ts` | 345 | Worktree file listing with ignore rules; resolves @ references | M3 | patterm-server | todo |  |
 | `WorktreeService.ts` | 263 | Create, link, list, abandon project worktrees | M3 | patterm-core + patterm-db | todo |  |
 
@@ -550,14 +550,14 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 |---|---:|---|---|---|---|---|
 | `application.ts` | 351 | Route registrar, BROWSER_TOOLS gate, bootstrap, mcp call/help, debug log | M1 | patterm-server | partial | PLAN: typed client API replaces channel names and UI mcp:call; control gate in one place. Done: the gate (`socket::Access::Controller`). `bootstrap` is never called and is dropped. mcp call/help and the debug log move with the callers in "Client calls still on `/api/rpc`". |
 | `application.ts` |  | observedRoutes: per-channel telemetry counts | M7 | patterm-server | todo | telemetry |
-| `application.ts` |  | Workbench snapshot/record and terminal input/resize/subscribe/select/search/mouse routes | M2 | patterm-server | partial | M1: `GET /api/workbench` sends whole snapshots of projects and the sidebar; the client hears `data-changed` `workbench` and reads it again. Left: sessions, processes, worktrees and timers in it, patches, the record read, terminal routes and the PTY id cache. |
+| `application.ts` |  | Workbench snapshot/record and terminal input/resize/subscribe/select/search/mouse routes | M2 | patterm-server | done | Includes the PTY id cache `GET /api/workbench`, `GET /api/workbench/record` and `patterm:terminal:*` socket operations. The PTY ID cache is unnecessary: requests name the PTY. |
 | `application.ts` |  | Appearance, workspace layout, sidebar state settings | M1 | patterm-server | done | `GET`/`PUT /api/settings/{appearance,layout,sidebar}`; contract-tested. |
 | `application.ts` |  | timers:set route | M3 | patterm-server | todo |  |
 | `application.ts` |  | Harness presets and model catalogue routes | M4 | patterm-server | todo |  |
 | `application.ts` |  | Notification state/list/read/resolve | M4 | patterm-server | todo | basic notifications |
 | `application.ts` |  | Notification settings, test, Web Push key/subscribe | M5 | patterm-server | todo |  |
 | `application.ts` |  | Auto summary settings routes | M7 | patterm-server | todo |  |
-| `commands.ts` | 39 | Command palette list/run routes | M2 | patterm-server | todo | Registered for both Electron IPC and WebServer |
+| `commands.ts` | 39 | Command palette list/run routes | M2 | patterm-server | done | Registered for both Electron IPC and WebServer `GET /api/commands`, `POST /api/commands/run`. |
 | `ipc.ts` | 119 | Electron IPC: control-taking relay, clipboard, presence, conversation subs, figure video, uploads | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover; each concern has a browser path in app/Http that is ported: uploads M3, conversation subscriptions M4, presence and figure video M5, clipboard native in WebKitGTK (M0.6) |
 | `ipc.ts` |  | Native directory/file pickers and showItemInFolder | dropped | — | todo | PLAN M1: native directory picker dropped (server picker), showItemInFolder dropped (copy path) |
 | `remote.ts` | 76 | Relay routes to paired hosts, serve peer routes, remote Integrated reads | M7 | patterm-server | todo | Pairing, peer v3; the desktop takesControl branch drops with Electron |
@@ -583,12 +583,12 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
 | `historyRedaction.mjs` | 48 | Benchmark TS SecretRedactor against a git ref | decision needed | patterm-history | todo | Measures the TS implementation deleted at cutover; PLAN silent on porting benchmarks (port as a Rust bench in M6 or retire) |
-| `submitAcceptance.py` | 291 | Measure CLI paste/Enter acceptance through the sidecar PTY | M2 | patterm-terminal | todo | Drives the sidecar spawn/input protocol; update to the patterm-host protocol |
-| `terminalLifecycle.mjs` | 87 | RSS stress test against real sidecar binaries | M2 | patterm-host | todo | Speaks the sidecar protocol; update to patterm-host |
-| `terminalRenderer.mjs` | 62 | Benchmark Vue terminal renderer snapshot drawing | M2 | resources/js | todo | Renderer survives; M0.6: WebGL is the shell's production path |
-| `terminalRendererBrowser.mjs` | 170 | WebGL/WebGPU renderer verification page for agent-browser | M2 | resources/js | todo | M0.6: no WebGPU in WebKitGTK, cover WebGL |
-| `terminalRendererDamage.mjs` | 51 | Benchmark renderer damage-frame application | M2 | resources/js | todo | Frame format v3 kept |
-| `terminalRuntime.py` | 143 | Live sidecar request latency and scheduling benchmark | M2 | patterm-host | todo |  |
+| `submitAcceptance.py` | 291 | Measure CLI paste/Enter acceptance through the sidecar PTY | M2 | patterm-terminal | partial | Drives the sidecar spawn/input protocol; update to the patterm-host protocol The stdio protocol it drives is unchanged in `patterm-terminal`; not re-run in M2. |
+| `terminalLifecycle.mjs` | 87 | RSS stress test against real sidecar binaries | M2 | patterm-host | partial | Speaks the sidecar protocol; update to patterm-host The protocol it drives is unchanged; not re-run in M2. |
+| `terminalRenderer.mjs` | 62 | Benchmark Vue terminal renderer snapshot drawing | M2 | resources/js | done | Renderer survives; M0.6: WebGL is the shell's production path Renderer and frame format unchanged. |
+| `terminalRendererBrowser.mjs` | 170 | WebGL/WebGPU renderer verification page for agent-browser | M2 | resources/js | done | M0.6: no WebGPU in WebKitGTK, cover WebGL Renderer unchanged. |
+| `terminalRendererDamage.mjs` | 51 | Benchmark renderer damage-frame application | M2 | resources/js | done | Frame format v3 kept Frame format v3 unchanged. |
+| `terminalRuntime.py` | 143 | Live sidecar request latency and scheduling benchmark | M2 | patterm-host | partial | The protocol it drives is unchanged; not re-run in M2. |
 | `terminalTransport.mjs` | 70 | Benchmark TS TerminalService pipe framing | decision needed | patterm-host | todo | Measures TS code deleted at cutover; PLAN silent on porting benchmarks |
 | `workbenchHistory.mjs` | 109 | Benchmark TS workbench repository, reconciler, history index vs git ref | decision needed | patterm-db | todo | Measures TS code deleted at cutover; PLAN silent on porting benchmarks |
 
@@ -665,17 +665,17 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `bin/patterm_mcp.rs` |  | Caller identity from PATTERM_MCP_IDENTITY env | M3 | patterm-mcp-shim | todo | PLAN: PATTERM_MCP_IDENTITY_FILE (0600) instead of argv/env token (M0.7); Codex launch sites in M4 |
 | `bin/patterm_mcp.rs` |  | --mcp-headers, --mcp-proxy-headers, --mcp-exec helpers | M7 | patterm-mcp-shim | todo | PLAN: helper ops checked against servers delivered to the caller |
 | `bin/patterm_mcp.rs` |  | --mcp-bridge execs Node JS shim | M7 | patterm-mcp-shim | todo | PLAN: native streamable-HTTP bridge |
-| `lifecycle_tests.rs` | 380 | Tests: terminal output, stop/close, exit retention, output benchmark | M2 | patterm-terminal | todo |  |
-| `main.rs` | 137 | Sidecar entry: stdio or --socket host mode, request dispatch | M2 | patterm-host | todo | terminal host role |
-| `notify_scan.rs` | 446 | Capture OSC 9/777/99 notifications from raw PTY output | M2 | patterm-terminal | todo | Feeds notification records (M4/M5) |
-| `notify_scan_tests.rs` | 157 | Tests for the OSC notification scanner | M2 | patterm-terminal | todo |  |
-| `process_cleanup.rs` | 296 | Linux subreaper and PTY descendant cleanup | M2 | patterm-host | todo |  |
+| `lifecycle_tests.rs` | 380 | Tests: terminal output, stop/close, exit retention, output benchmark | M2 | patterm-terminal | done | Carried in `crates/patterm-terminal`. |
+| `main.rs` | 137 | Sidecar entry: stdio or --socket host mode, request dispatch | M2 | patterm-host | done | `patterm-terminal`'s `lib.rs` (`run_stdio`, `run_socket_host`); `patterm-host --role terminal` runs the socket host. `host.handshake` answers with `role`. |
+| `notify_scan.rs` | 446 | Capture OSC 9/777/99 notifications from raw PTY output | M2 | patterm-terminal | done | Feeds notification records (M4/M5) Carried in `crates/patterm-terminal`; notifications reach records in M4/M5. |
+| `notify_scan_tests.rs` | 157 | Tests for the OSC notification scanner | M2 | patterm-terminal | done | Carried. |
+| `process_cleanup.rs` | 296 | Linux subreaper and PTY descendant cleanup | M2 | patterm-host | done | Carried; `patterm-host` adopts PTY descendants (`adopt_descendants`). |
 | `process_job.rs` | 44 | Windows kill-on-close job object for PTY descendants | after cutover | patterm-host | todo | cfg(windows); carried but not exercised until post-cutover Windows (PLAN Platforms) |
-| `protocol.rs` | 53 | Host request/response types and binary frame writer | M2 | patterm-host | todo | Damage frame v3 kept |
-| `scheduling_tests.rs` | 234 | Tests: frame deadlines, input queue ordering and bounds | M2 | patterm-terminal | todo |  |
-| `socket.rs` | 1132 | Reconnectable terminal host over Unix socket or named pipe | M2 | patterm-host | todo | Windows pipe transport post-cutover (PLAN Platforms) |
-| `terminal.rs` | 2090 | TerminalManager: PTYs, alacritty state, input queue, damage frames, search, selection | M2 | patterm-terminal | todo | Carry vendored alacritty_terminal patch and NOTICE (M1) |
-| `terminal_tests.rs` | 702 | Tests for terminal state, frames and encoding | M2 | patterm-terminal | todo |  |
+| `protocol.rs` | 53 | Host request/response types and binary frame writer | M2 | patterm-host | done | Damage frame v3 kept Carried unchanged; damage frame v3 kept. |
+| `scheduling_tests.rs` | 234 | Tests: frame deadlines, input queue ordering and bounds | M2 | patterm-terminal | done | Carried. |
+| `socket.rs` | 1132 | Reconnectable terminal host over Unix socket or named pipe | M2 | patterm-host | done | Windows pipe transport post-cutover (PLAN Platforms) Carried; the socket host behind `patterm-host`. Named pipes after cutover. |
+| `terminal.rs` | 2090 | TerminalManager: PTYs, alacritty state, input queue, damage frames, search, selection | M2 | patterm-terminal | done | Carry vendored alacritty_terminal patch and NOTICE (M1) Carried in `crates/patterm-terminal`. |
+| `terminal_tests.rs` | 702 | Tests for terminal state, frames and encoding | M2 | patterm-terminal | done | Carried. |
 
 ## `database/migrations/`
 
@@ -718,13 +718,13 @@ Tables gone before today are listed for completeness.
 | app.db | `revisions` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M8 | dropped if empty: Archive any unexpected rows first. | No current SQL owner (verified: no app/ reads/writes). Importer-only check. |
 | app.db | `task_comments` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | Expected absence from DISPOSITION. |
 | app.db | `sessions` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M4 | transformed: Import structured runtime state and legacy fallback; retain exact native resume and session IDs, harness, model, role, bot/link and directory. | Columns from 005,007,018,019,021×2,027,047,057,071. DISPOSITION cites "001, 005, 057, 070–071" but 070 does not touch sessions (it deletes harness_installations rawpty rows and a setting). M5 session context reads it. |
-| app.db | `processes` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M2 | transformed: Keep IDs, kind, owner and historical exit fields; retire live PID/socket references after Quit. Split true argv from packed harness state. | Columns from 002,003,006,010,018,029,030,040,047,048,052,053,055,062,065. DISPOSITION cites "001–003, 070–071" but neither 070 nor 071 alters processes (071 alters sessions.runtime_state). |
+| app.db | `processes` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M2 | transformed: Keep IDs, kind, owner and historical exit fields; retire live PID/socket references after Quit. Split true argv from packed harness state. | Columns from 002,003,006,010,018,029,030,040,047,048,052,053,055,062,065. DISPOSITION cites "001–003, 070–071" but neither 070 nor 071 alters processes (071 alters sessions.runtime_state). Rust: `2026_12_04_000001_create_processes_table` (M2) has the columns shells and commands use; later milestones add theirs (worktree_id M3, agent state M4). |
 | app.db | `worktrees` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M3 | carried: Keep IDs, paths, branch/base and Git state. Worktree directories stay in place. | 049 adds context_revision triggers; 017 drops task_id. |
 | app.db | `issue_links` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | Expected absence from DISPOSITION. |
 | app.db | `diff_snapshots` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M8 | dropped if empty: Current diffs use worktrees. Archive and account for nonempty rows before dropping. | 017 adds project_id. No current reader/writer; importer drop-if-empty check only. |
 | app.db | `harness_installations` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M4 | dropped (rebuilt: regenerated, not copied): Rediscover installed harnesses on the same host; keep explicit overrides from settings. | 070 deletes rawpty rows. |
 | app.db | `settings` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M1 | transformed: Decode known keys and retain unknowns losslessly. Reset derived search version and vault-seal any secret values. | Keys written by many milestones (045 cutover key, 014/017 search version, 070 agents.interface.v1 delete). Rust: `2026_12_03_000001_create_settings_table` (M1). |
-| app.db | `timeline_events` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M2 | carried: Keep IDs, actor/target references, event timestamps and metadata. | First writers: RegisterProcessAction/ProcessLauncher via TimelineService; later milestones add event types. Rust: `2026_12_03_000003_create_timeline_events_table` (M1). Its `session_id`/`process_id` set-null are triggers added with `sessions` (M4) and `processes` (M2). |
+| app.db | `timeline_events` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema | yes | M2 | carried: Keep IDs, actor/target references, event timestamps and metadata. | First writers: RegisterProcessAction/ProcessLauncher via TimelineService; later milestones add event types. Rust: `2026_12_03_000003_create_timeline_events_table` (M1). Its `session_id`/`process_id` set-null are triggers added with `sessions` (M4) and `processes` (M2: `processes_timeline_unlink`). |
 | app.db | `task_artifacts_fts` | database/schema/initialSchema.ts via 2026_06_03_000001_create_initial_schema; rebuilt by 2026_06_03_000004_rebuild_task_artifacts_fts_scope | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | FTS5 virtual. Expected absence from DISPOSITION. |
 | app.db | `task_artifacts_fts_{config,content,data,docsize,idx}` | FTS5 shadow tables of task_artifacts_fts | dropped by 2026_09_08_000017_remove_tasks | — | n/a (gone before head) | Expected absence from DISPOSITION. |
 | app.db | `migrations` | app/Database/Migrator.ts (ensureMigrationTable), not a migration | yes | M1 | dropped (rebuilt: regenerated, not copied): Start the Rust ledger and record the source schema in the import report. | 75 rows = 75 migration files (matches index.ts). Rust: Laravel's migrator creates it (M1). |
