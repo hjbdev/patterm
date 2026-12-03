@@ -377,7 +377,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `PersonalProject.ts` | 23 | Ensures the Personal project and its data-directory path | M1 | patterm-core | partial | `projects::ensure_personal_project` at startup; listed when turned on or alone. Left (M2): also listed while a process runs there. |
 | `PresenceService.ts` | 51 | Tracks client visibility/focus for presence-based delivery | M5 | patterm-server | todo |  |
 | `ProcessIdentity.ts` | 58 | Resolves process/session IDs to PTY process IDs | M2 | patterm-core | partial | Terminal requests name the PTY ID; process actions accept a process or PTY ID (`processes::find`). Session IDs resolve in M4. |
-| `ProcessLauncher.ts` | 296 | Creates, updates and relaunches command/terminal processes | M2 | patterm-core | done | Used by spawn_process (M3) and runtime reconciliation `processes::{create, update, restart}`: launches hold the project's `LaunchFence`, replace terminals on restart and append `process.updated`, `process.updated_restarted` and `process.relaunched`. Worktree shells come with worktrees (M3). |
+| `ProcessLauncher.ts` | 296 | Creates, updates and relaunches command/terminal processes | M2 | patterm-core | done | Used by spawn_process (M3) and runtime reconciliation. `processes::{create, update, restart}`: launches hold the project's `LaunchFence`, replace terminals on restart and append `process.updated`, `process.updated_restarted` and `process.relaunched`. Worktree shells come with worktrees (M3). |
 | `ProjectContextService.ts` | 393 | Todos, scratchpads, references, decisions with scoping and leases | M5 | patterm-core + patterm-db | todo |  |
 | `ProjectContextService.ts` |  | Session worktree links and session_context aggregate | M3 | patterm-core | todo | Backs worktree_attach, session_context and diff default worktree |
 | `ProjectDirectories.ts` | 77 | Finds the registered project worktree containing a directory | M4 | patterm-core | todo | Used by resume/restart actions and history linker (M6) |
@@ -407,9 +407,9 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `TaskIdentityService.ts` | 21 | Project key generator kept for historical identifier migration | dropped | — | todo | Only used by old TS migration; PLAN: fresh Rust migration set, importer reads old DBs |
 | `TaskRemovalArchiveService.ts` | 104 | Archives DBs and drops task columns for task-removal migration | dropped | — | todo | Only used by old TS migrations; PLAN: fresh Rust migration set, importer reads old DBs |
 | `TerminalClientRequestService.ts` | 18 | Routes OSC 52 clipboard requests to the controlling client | M2 | patterm-server | done | `frames.rs` sends OSC 52 text as `terminal-client-request` to the controlling client only. |
-| `TerminalHostService.ts` | 347 | Terminal host generations via systemd units, handshake, inventory | M2 | patterm-server | done | PLAN: one patterm-host binary, build-ID versioning `hosts/mod.rs`: `patterm-host` generations as transient systemd user units named by data-directory scope and build ID; older generations drain until Quit; reconnects on restart. |
+| `TerminalHostService.ts` | 347 | Terminal host generations via systemd units, handshake, inventory | M2 | patterm-server | done | PLAN: one patterm-host binary, build-ID versioning. `hosts/mod.rs`: `patterm-host` generations as transient systemd user units named by data-directory scope and build ID; older generations drain until Quit; reconnects on restart. |
 | `TerminalHostService.ts` |  | Windows detached host supervisor (named pipes, job objects) | after cutover | patterm-server | todo | PLAN Platforms defers Windows to after cutover; no milestone assigned |
-| `TerminalService.ts` | 561 | Client to terminal host: spawn/input/resize, frame decoding/routing | M2 | patterm-server | done | Frame v3 format kept per PLAN `terminals/`: spawn/request/stop/close over the host socket; damage v3 frames routed by the process ID in their header. |
+| `TerminalService.ts` | 561 | Client to terminal host: spawn/input/resize, frame decoding/routing | M2 | patterm-server | done | Frame v3 format kept per PLAN. `terminals/`: spawn/request/stop/close over the host socket; damage v3 frames routed by the process ID in their header. |
 | `TerminalSubscriptions.ts` | 42 | Tracks which clients subscribe to which terminals | M2 | patterm-server | done | `Sockets::{subscribed, subscribers, on_released}`. |
 | `TimelineService.ts` | 45 | Appends timeline events (project/session/process activity) | M1 | patterm-core + patterm-db | done | First used by project create/rename; feeds app search (M5) `timeline::TimelineEvent::append`. The on-append hook arrives with its first listener. |
 | `TimerService.ts` | 834 | Persisted timers: delay, idle, report, output watches, callbacks | M3 | patterm-server | todo |  |
@@ -550,14 +550,14 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 |---|---:|---|---|---|---|---|
 | `application.ts` | 351 | Route registrar, BROWSER_TOOLS gate, bootstrap, mcp call/help, debug log | M1 | patterm-server | partial | PLAN: typed client API replaces channel names and UI mcp:call; control gate in one place. Done: the gate (`socket::Access::Controller`). `bootstrap` is never called and is dropped. mcp call/help and the debug log move with the callers in "Client calls still on `/api/rpc`". |
 | `application.ts` |  | observedRoutes: per-channel telemetry counts | M7 | patterm-server | todo | telemetry |
-| `application.ts` |  | Workbench snapshot/record and terminal input/resize/subscribe/select/search/mouse routes | M2 | patterm-server | done | Includes the PTY id cache `GET /api/workbench`, `GET /api/workbench/record` and `patterm:terminal:*` socket operations. The PTY ID cache is unnecessary: requests name the PTY. |
+| `application.ts` |  | Workbench snapshot/record and terminal input/resize/subscribe/select/search/mouse routes | M2 | patterm-server | done | Includes the PTY id cache. `GET /api/workbench`, `GET /api/workbench/record` and `patterm:terminal:*` socket operations. The PTY ID cache is unnecessary: requests name the PTY. |
 | `application.ts` |  | Appearance, workspace layout, sidebar state settings | M1 | patterm-server | done | `GET`/`PUT /api/settings/{appearance,layout,sidebar}`; contract-tested. |
 | `application.ts` |  | timers:set route | M3 | patterm-server | todo |  |
 | `application.ts` |  | Harness presets and model catalogue routes | M4 | patterm-server | todo |  |
 | `application.ts` |  | Notification state/list/read/resolve | M4 | patterm-server | todo | basic notifications |
 | `application.ts` |  | Notification settings, test, Web Push key/subscribe | M5 | patterm-server | todo |  |
 | `application.ts` |  | Auto summary settings routes | M7 | patterm-server | todo |  |
-| `commands.ts` | 39 | Command palette list/run routes | M2 | patterm-server | done | Registered for both Electron IPC and WebServer `GET /api/commands`, `POST /api/commands/run`. |
+| `commands.ts` | 39 | Command palette list/run routes | M2 | patterm-server | done | Registered for both Electron IPC and WebServer. `GET /api/commands`, `POST /api/commands/run`. |
 | `ipc.ts` | 119 | Electron IPC: control-taking relay, clipboard, presence, conversation subs, figure video, uploads | dropped | — | todo | Electron-only; PLAN: Electron deleted at cutover; each concern has a browser path in app/Http that is ported: uploads M3, conversation subscriptions M4, presence and figure video M5, clipboard native in WebKitGTK (M0.6) |
 | `ipc.ts` |  | Native directory/file pickers and showItemInFolder | dropped | — | todo | PLAN M1: native directory picker dropped (server picker), showItemInFolder dropped (copy path) |
 | `remote.ts` | 76 | Relay routes to paired hosts, serve peer routes, remote Integrated reads | M7 | patterm-server | todo | Pairing, peer v3; the desktop takesControl branch drops with Electron |
@@ -583,11 +583,11 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
 | `historyRedaction.mjs` | 48 | Benchmark TS SecretRedactor against a git ref | decision needed | patterm-history | todo | Measures the TS implementation deleted at cutover; PLAN silent on porting benchmarks (port as a Rust bench in M6 or retire) |
-| `submitAcceptance.py` | 291 | Measure CLI paste/Enter acceptance through the sidecar PTY | M2 | patterm-terminal | partial | Drives the sidecar spawn/input protocol; update to the patterm-host protocol The stdio protocol it drives is unchanged in `patterm-terminal`; not re-run in M2. |
-| `terminalLifecycle.mjs` | 87 | RSS stress test against real sidecar binaries | M2 | patterm-host | partial | Speaks the sidecar protocol; update to patterm-host The protocol it drives is unchanged; not re-run in M2. |
-| `terminalRenderer.mjs` | 62 | Benchmark Vue terminal renderer snapshot drawing | M2 | resources/js | done | Renderer survives; M0.6: WebGL is the shell's production path Renderer and frame format unchanged. |
-| `terminalRendererBrowser.mjs` | 170 | WebGL/WebGPU renderer verification page for agent-browser | M2 | resources/js | done | M0.6: no WebGPU in WebKitGTK, cover WebGL Renderer unchanged. |
-| `terminalRendererDamage.mjs` | 51 | Benchmark renderer damage-frame application | M2 | resources/js | done | Frame format v3 kept Frame format v3 unchanged. |
+| `submitAcceptance.py` | 291 | Measure CLI paste/Enter acceptance through the sidecar PTY | M2 | patterm-terminal | partial | The stdio protocol it drives is unchanged in `patterm-terminal`; not re-run in M2. |
+| `terminalLifecycle.mjs` | 87 | RSS stress test against real sidecar binaries | M2 | patterm-host | partial | The protocol it drives is unchanged; not re-run in M2. |
+| `terminalRenderer.mjs` | 62 | Benchmark Vue terminal renderer snapshot drawing | M2 | resources/js | done | Renderer and frame format unchanged; re-run in M2. M0.6: WebGL is the shell's production path. |
+| `terminalRendererBrowser.mjs` | 170 | WebGL/WebGPU renderer verification page for agent-browser | M2 | resources/js | done | M2 ran `verify('webgl')`: six workloads plus resize pixel-match the baseline, no errors. M0.6: no WebGPU in WebKitGTK, so WebGL is what counts. |
+| `terminalRendererDamage.mjs` | 51 | Benchmark renderer damage-frame application | M2 | resources/js | done | Frame format v3 unchanged; re-run in M2. |
 | `terminalRuntime.py` | 143 | Live sidecar request latency and scheduling benchmark | M2 | patterm-host | partial | The protocol it drives is unchanged; not re-run in M2. |
 | `terminalTransport.mjs` | 70 | Benchmark TS TerminalService pipe framing | decision needed | patterm-host | todo | Measures TS code deleted at cutover; PLAN silent on porting benchmarks |
 | `workbenchHistory.mjs` | 109 | Benchmark TS workbench repository, reconciler, history index vs git ref | decision needed | patterm-db | todo | Measures TS code deleted at cutover; PLAN silent on porting benchmarks |
@@ -666,15 +666,15 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `bin/patterm_mcp.rs` |  | --mcp-headers, --mcp-proxy-headers, --mcp-exec helpers | M7 | patterm-mcp-shim | todo | PLAN: helper ops checked against servers delivered to the caller |
 | `bin/patterm_mcp.rs` |  | --mcp-bridge execs Node JS shim | M7 | patterm-mcp-shim | todo | PLAN: native streamable-HTTP bridge |
 | `lifecycle_tests.rs` | 380 | Tests: terminal output, stop/close, exit retention, output benchmark | M2 | patterm-terminal | done | Carried in `crates/patterm-terminal`. |
-| `main.rs` | 137 | Sidecar entry: stdio or --socket host mode, request dispatch | M2 | patterm-host | done | `patterm-terminal`'s `lib.rs` (`run_stdio`, `run_socket_host`); `patterm-host --role terminal` runs the socket host. `host.handshake` answers with `role`. |
-| `notify_scan.rs` | 446 | Capture OSC 9/777/99 notifications from raw PTY output | M2 | patterm-terminal | done | Feeds notification records (M4/M5) Carried in `crates/patterm-terminal`; notifications reach records in M4/M5. |
+| `main.rs` | 137 | Sidecar entry: stdio or --socket host mode, request dispatch | M2 | patterm-host | done | `patterm-terminal`'s `lib.rs` (`run_stdio`, `run_socket_host`); `patterm-host terminal --socket .. --host-id ..` runs the socket host. `host.handshake` answers with `role`. |
+| `notify_scan.rs` | 446 | Capture OSC 9/777/99 notifications from raw PTY output | M2 | patterm-terminal | done | Feeds notification records (M4/M5). Carried in `crates/patterm-terminal`; notifications reach records in M4/M5. |
 | `notify_scan_tests.rs` | 157 | Tests for the OSC notification scanner | M2 | patterm-terminal | done | Carried. |
 | `process_cleanup.rs` | 296 | Linux subreaper and PTY descendant cleanup | M2 | patterm-host | done | Carried; `patterm-host` adopts PTY descendants (`adopt_descendants`). |
 | `process_job.rs` | 44 | Windows kill-on-close job object for PTY descendants | after cutover | patterm-host | todo | cfg(windows); carried but not exercised until post-cutover Windows (PLAN Platforms) |
-| `protocol.rs` | 53 | Host request/response types and binary frame writer | M2 | patterm-host | done | Damage frame v3 kept Carried unchanged; damage frame v3 kept. |
+| `protocol.rs` | 53 | Host request/response types and binary frame writer | M2 | patterm-host | done | Damage frame v3 kept. Carried unchanged; damage frame v3 kept. |
 | `scheduling_tests.rs` | 234 | Tests: frame deadlines, input queue ordering and bounds | M2 | patterm-terminal | done | Carried. |
-| `socket.rs` | 1132 | Reconnectable terminal host over Unix socket or named pipe | M2 | patterm-host | done | Windows pipe transport post-cutover (PLAN Platforms) Carried; the socket host behind `patterm-host`. Named pipes after cutover. |
-| `terminal.rs` | 2090 | TerminalManager: PTYs, alacritty state, input queue, damage frames, search, selection | M2 | patterm-terminal | done | Carry vendored alacritty_terminal patch and NOTICE (M1) Carried in `crates/patterm-terminal`. |
+| `socket.rs` | 1132 | Reconnectable terminal host over Unix socket or named pipe | M2 | patterm-host | done | Carried; the socket host behind `patterm-host`. Windows named pipes after cutover (PLAN Platforms). |
+| `terminal.rs` | 2090 | TerminalManager: PTYs, alacritty state, input queue, damage frames, search, selection | M2 | patterm-terminal | done | Carry vendored alacritty_terminal patch and NOTICE (M1). Carried in `crates/patterm-terminal`. |
 | `terminal_tests.rs` | 702 | Tests for terminal state, frames and encoding | M2 | patterm-terminal | done | Carried. |
 
 ## `database/migrations/`
