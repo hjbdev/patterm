@@ -83,15 +83,25 @@ pub fn run(path: &Path, host_id: &str) -> Result<()> {
         for request in requests {
             let mut shutdown = false;
             let response = match request {
-                Ok(request) if request.method == "terminal.host.handshake" => CoreResponse::result(
-                    request.id,
-                    serde_json::json!({
-                        "protocol_version": PROTOCOL_VERSION,
-                        "host_id": host_id,
-                        "incarnation": incarnation,
-                        "pid": std::process::id(),
-                    }),
-                ),
+                // `host.handshake` is every patterm-host role's; the TypeScript
+                // server sends the older name.
+                Ok(request)
+                    if matches!(
+                        request.method.as_str(),
+                        "host.handshake" | "terminal.host.handshake"
+                    ) =>
+                {
+                    CoreResponse::result(
+                        request.id,
+                        serde_json::json!({
+                            "protocol_version": PROTOCOL_VERSION,
+                            "role": "terminal",
+                            "host_id": host_id,
+                            "incarnation": incarnation,
+                            "pid": std::process::id(),
+                        }),
+                    )
+                }
                 Ok(request) => {
                     shutdown = request.method == "terminal.host.shutdown";
                     super::dispatch(&mut terminals, request)

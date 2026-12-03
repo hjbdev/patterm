@@ -1,41 +1,699 @@
-//! Process IDs, `process_<n>`, which are never handed out twice.
+//! Shells and commands: their rows in `processes`, and the actions that
+//! start, change, stop and close them.
+//!
+//! `id` (`process_<n>`) is the stable key clients and agents use;
+//! `pty_process_id` names the live terminal in its host, and is replaced
+//! when the process restarts.
 
-use laravel::db;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use crate::database::APP;
+use laravel::db::{self, AnyTransaction};
+use laravel::http::StatusCode;
+use patterm_protocol::changes::ChangeTopic;
+use patterm_protocol::processes::{
+    Activity, ClosedProcesses, CreateProcess, CreatedProcess, Process, ProcessStatus,
+    StoppedProcess, UpdateProcess, UpdatedProcess,
+};
+use serde::de::DeserializeOwned;
 
-/// The highest process number ever handed out, kept in `settings` once the
-/// processes that held it are deleted.
+use crate::database::{APP, APP_READ};
+use crate::events::DataChanged;
+use crate::terminals::{HostTerminal, Launch, Terminals};
+use crate::time::now_iso;
+
+/// The highest process number handed out, kept when removing a project
+/// deletes its rows, so IDs are never reused. The TypeScript server's key.
 pub const ID_HIGH_WATER_KEY: &str = "processes.id_high_water";
+const NAME_FROM_COMMAND: usize = 40;
+/// An auto-restarting process that exits this often within the window is
+/// crash-looping; it stops restarting.
+const RELAUNCH_LIMIT: usize = 5;
+const RELAUNCH_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Debug, db::FromRow)]
+struct Row {
+    id: String,
+    parent_process_id: Option<String>,
+    kind: String,
+    name: String,
+    status: String,
+    activity: String,
+    cwd: Option<String>,
+    #[db(json)]
+    argv: Vec<String>,
+    pty_process_id: Option<String>,
+    auto_restart: bool,
+    exited_at: Option<String>,
+    exit_code: Option<i64>,
+}
+
+/// `select <every Row column> from processes <rest>`, as a literal, which
+/// SQLx asks of SQL text.
+macro_rules! select_rows {
+    ($rest:literal) => {
+        concat!(
+            "select id, parent_process_id, kind, name, status, activity, cwd, argv,
+               pty_process_id, auto_restart, exited_at, exit_code from processes ",
+            $rest
+        )
+    };
+}
+
+impl Row {
+    fn into_process(self) -> laravel::Result<Process> {
+        Ok(Process {
+            command: command_of(&self.argv),
+            kind: text_enum(&self.kind)?,
+            status: text_enum(&self.status)?,
+            activity: text_enum(&self.activity)?,
+            id: self.id,
+            parent_process_id: self.parent_process_id,
+            name: self.name,
+            cwd: self.cwd,
+            argv: self.argv,
+            pty_process_id: self.pty_process_id,
+            auto_restart: self.auto_restart,
+            exited_at: self.exited_at,
+            exit_code: self.exit_code,
+        })
+    }
+
+    fn is_agent(&self) -> bool {
+        self.kind == "agent"
+    }
+
+    fn running(&self) -> bool {
+        self.status == "running"
+    }
+}
+
+/// A project's processes for the workbench: every running one, and those
+/// that ended since `since`. Agents are listed with their sessions instead.
+pub async fn for_workbench(project_id: &str, since: &str) -> laravel::Result<Vec<Process>> {
+    db::connection(APP_READ)?
+        .query(select_rows!(
+            "where project_id = ? and kind != 'agent'
+               and (status = 'running' or exited_at is null or exited_at >= ?)
+             order by created_at, rowid"
+        ))
+        .bind(project_id)
+        .bind(since)
+        .select_as::<Row>()
+        .await?
+        .into_iter()
+        .map(Row::into_process)
+        .collect()
+}
+
+pub async fn create(
+    terminals: &Terminals,
+    input: CreateProcess,
+) -> laravel::Result<CreatedProcess> {
+    let project_path: Option<String> = db::connection(APP_READ)?
+        .query("select path from projects where id = ?")
+        .bind(&input.project_id)
+        .scalar()
+        .await?;
+    let Some(project_path) = project_path else {
+        return Err(laravel::abort_with(
+            StatusCode::NOT_FOUND,
+            "Project not found",
+        ));
+    };
+    let command = input
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty());
+    let argv = shell_argv(command);
+    let name = match input.name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => command.map_or_else(
+            || "terminal".to_owned(),
+            |command| truncate(command, NAME_FROM_COMMAND),
+        ),
+    };
+    let cwd = input
+        .cwd
+        .filter(|cwd| !cwd.trim().is_empty())
+        .unwrap_or(project_path);
+    let pty = spawn(terminals, &name, &argv, Some(&cwd)).await?;
+    let now = now_iso();
+    let inserted = db::connection(APP)?
+        .transaction(async |tx| {
+            let id = next_id(tx).await?;
+            tx.query(
+                "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, argv,
+                   pty_process_id, auto_restart, created_at, updated_at)
+                 values (?, ?, ?, 'command', ?, 'running', ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(&input.project_id)
+            .bind(input.parent_process_id.as_deref())
+            .bind(&name)
+            .bind(&cwd)
+            .bind(serde_json::to_string(&argv)?)
+            .bind(&pty)
+            .bind(input.auto_restart.unwrap_or(false))
+            .bind(&now)
+            .bind(&now)
+            .statement()
+            .await?;
+            Ok(id)
+        })
+        .await;
+    let process_id = match inserted {
+        Ok(id) => id,
+        Err(error) => {
+            terminals.close(&pty).await;
+            return Err(error);
+        }
+    };
+    changed(&[ChangeTopic::Workbench]).await?;
+    Ok(CreatedProcess {
+        process_id,
+        pty_process_id: pty,
+    })
+}
+
+/// Changes a process's name, command, directory and restart policy. A
+/// running process whose command or directory changed restarts.
+pub async fn update(
+    terminals: &Terminals,
+    process_id: &str,
+    input: UpdateProcess,
+) -> laravel::Result<UpdatedProcess> {
+    let row = command_row(process_id).await?;
+    let argv = match input.command.as_deref() {
+        Some(command) => shell_argv(Some(command.trim()).filter(|command| !command.is_empty())),
+        None => row.argv.clone(),
+    };
+    let cwd = match input.cwd {
+        None => row.cwd.clone(),
+        Some(cwd) => Some(cwd.trim().to_owned()).filter(|cwd| !cwd.is_empty()),
+    };
+    let restart =
+        row.running() && row.pty_process_id.is_some() && (argv != row.argv || cwd != row.cwd);
+    let mut pty = row.pty_process_id.clone();
+    if restart {
+        if let Some(old) = &row.pty_process_id {
+            terminals.stop(old).await.map_err(host_error)?;
+        }
+        pty = Some(spawn(terminals, &input.name, &argv, cwd.as_deref()).await?);
+    }
+    let updated = db::connection(APP)?
+        .query(
+            "update processes set name = ?, cwd = ?, argv = ?, auto_restart = ?, pty_process_id = ?,
+               status = case when ? then 'running' else status end,
+               exited_at = case when ? then null else exited_at end,
+               exit_code = case when ? then null else exit_code end,
+               updated_at = ?
+             where id = ?",
+        )
+        .bind(&input.name)
+        .bind(cwd.as_deref())
+        .bind(serde_json::to_string(&argv)?)
+        .bind(input.auto_restart)
+        .bind(pty.as_deref())
+        .bind(restart)
+        .bind(restart)
+        .bind(restart)
+        .bind(now_iso())
+        .bind(&row.id)
+        .statement()
+        .await;
+    if restart {
+        let replaced = if updated.is_ok() {
+            row.pty_process_id.as_deref()
+        } else {
+            pty.as_deref()
+        };
+        if let Some(replaced) = replaced {
+            terminals.close(replaced).await;
+        }
+    }
+    updated?;
+    changed(&[ChangeTopic::Workbench]).await?;
+    Ok(UpdatedProcess {
+        process_id: row.id,
+        pty_process_id: pty,
+        restarted: restart,
+    })
+}
+
+/// Starts a process's command again in a fresh terminal, replacing any it
+/// has, running or not.
+pub async fn restart(terminals: &Terminals, process_id: &str) -> laravel::Result<CreatedProcess> {
+    let row = command_row(process_id).await?;
+    if row.argv.is_empty() {
+        return Err(laravel::abort_with(
+            StatusCode::CONFLICT,
+            format!("process {process_id} has no command to restart"),
+        ));
+    }
+    let pty = spawn(terminals, &row.name, &row.argv, row.cwd.as_deref()).await?;
+    let updated = db::connection(APP)?
+        .query(
+            "update processes set pty_process_id = ?, status = 'running', exited_at = null,
+               exit_code = null, updated_at = ? where id = ?",
+        )
+        .bind(&pty)
+        .bind(now_iso())
+        .bind(&row.id)
+        .statement()
+        .await;
+    let replaced = if updated.is_ok() {
+        row.pty_process_id.clone()
+    } else {
+        Some(pty.clone())
+    };
+    if let Some(replaced) = replaced {
+        terminals.close(&replaced).await;
+    }
+    updated?;
+    changed(&[ChangeTopic::Workbench]).await?;
+    Ok(CreatedProcess {
+        process_id: row.id,
+        pty_process_id: pty,
+    })
+}
+
+/// Stops a process's terminal; it stays listed with its scrollback.
+pub async fn stop(terminals: &Terminals, process_id: &str) -> laravel::Result<StoppedProcess> {
+    let row = command_row(process_id).await?;
+    let mut status = ProcessStatus::Stopped;
+    if row.running() {
+        if let Some(pty) = &row.pty_process_id
+            && terminals.stop(pty).await.map_err(host_error)?
+        {
+            status = ProcessStatus::Exited;
+        }
+        let now = now_iso();
+        db::connection(APP)?
+            .query(
+                "update processes set status = ?, exited_at = coalesce(exited_at, ?), updated_at = ?
+                 where id = ? and status = 'running'",
+            )
+            .bind(status.as_str())
+            .bind(&now)
+            .bind(&now)
+            .bind(&row.id)
+            .statement()
+            .await?;
+        changed(&[ChangeTopic::Workbench]).await?;
+    } else {
+        status = text_enum(&row.status)?;
+    }
+    Ok(StoppedProcess {
+        process_id: row.id,
+        status,
+    })
+}
+
+/// Closes a process and its descendants: stops what runs, then forgets
+/// their terminals. A terminal that refuses to stop leaves every row as it
+/// was.
+pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<ClosedProcesses> {
+    let root = find(process_id).await?;
+    let mut family = vec![root];
+    let mut seen = HashSet::new();
+    let mut index = 0;
+    while let Some(process) = family.get(index) {
+        index += 1;
+        if !seen.insert(process.id.clone()) {
+            continue;
+        }
+        let children = db::connection(APP_READ)?
+            .query(select_rows!("where parent_process_id = ?"))
+            .bind(&process.id)
+            .select_as::<Row>()
+            .await?;
+        family.extend(children);
+    }
+    family.retain(|process| seen.remove(&process.id));
+    if let Some(agent) = family
+        .iter()
+        .find(|process| process.is_agent() && process.running())
+    {
+        return Err(is_agent(&agent.id));
+    }
+    for process in family.iter().filter(|process| process.running()) {
+        if let Some(pty) = &process.pty_process_id {
+            terminals.stop(pty).await.map_err(host_error)?;
+        }
+    }
+    let ids = family
+        .iter()
+        .map(|process| process.id.clone())
+        .collect::<Vec<_>>();
+    let now = now_iso();
+    db::connection(APP)?
+        .transaction(async |tx| {
+            for id in &ids {
+                tx.query(
+                    "update processes set status = 'closed', exited_at = coalesce(exited_at, ?),
+                       updated_at = ? where id = ?",
+                )
+                .bind(&now)
+                .bind(&now)
+                .bind(id)
+                .statement()
+                .await?;
+            }
+            Ok(())
+        })
+        .await?;
+    changed(&[ChangeTopic::Workbench, ChangeTopic::Context]).await?;
+    for process in family.iter().filter(|process| process.status != "closed") {
+        if let Some(pty) = &process.pty_process_id {
+            terminals.close(pty).await;
+        }
+    }
+    Ok(ClosedProcesses { closed: ids })
+}
+
+pub async fn rename(process_id: &str, name: &str) -> laravel::Result<()> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 500 {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "A name needs 1 to 500 characters",
+        ));
+    }
+    let renamed = db::connection(APP)?
+        .query("update processes set name = ?, updated_at = ? where id = ?")
+        .bind(name)
+        .bind(now_iso())
+        .bind(process_id)
+        .update()
+        .await?;
+    if renamed == 0 {
+        return Err(not_found(process_id));
+    }
+    changed(&[ChangeTopic::Workbench]).await
+}
+
+/// Matches running rows to what the hosts hold at start-up. A terminal the
+/// hosts still run stays running; any other running row ended while the
+/// server was down, with its exit code if its host kept one.
+pub async fn reconcile(inventory: &[HostTerminal]) -> laravel::Result<usize> {
+    let terminals = inventory
+        .iter()
+        .map(|terminal| (terminal.process_id.as_str(), terminal))
+        .collect::<HashMap<_, _>>();
+    let rows = db::connection(APP_READ)?
+        .query(select_rows!("where status = 'running' and kind != 'agent'"))
+        .select_as::<Row>()
+        .await?;
+    let now = now_iso();
+    let mut ended = 0;
+    for row in rows {
+        let terminal = row
+            .pty_process_id
+            .as_deref()
+            .and_then(|pty| terminals.get(pty));
+        if let Some(terminal) = terminal.filter(|terminal| terminal.status == "running") {
+            db::connection(APP)?
+                .query("update processes set activity = ?, updated_at = ? where id = ? and activity != ?")
+                .bind(&terminal.activity)
+                .bind(&now)
+                .bind(&row.id)
+                .bind(&terminal.activity)
+                .statement()
+                .await?;
+            continue;
+        }
+        let code = terminal.and_then(|terminal| terminal.exit_code);
+        db::connection(APP)?
+            .query(
+                "update processes set status = ?, activity = 'idle', pty_process_id = null,
+                   exited_at = ?, exit_code = ?, updated_at = ? where id = ?",
+            )
+            .bind(exit_status(code).as_str())
+            .bind(&now)
+            .bind(code)
+            .bind(&now)
+            .bind(&row.id)
+            .statement()
+            .await?;
+        ended += 1;
+    }
+    Ok(ended)
+}
+
+/// After Quit has stopped every host: nothing runs, and no terminal handle
+/// survives.
+pub async fn mark_all_stopped() -> laravel::Result<()> {
+    let now = now_iso();
+    db::connection(APP)?
+        .query(
+            "update processes set status = 'exited', activity = 'idle',
+               exited_at = coalesce(exited_at, ?), updated_at = ? where status = 'running'",
+        )
+        .bind(&now)
+        .bind(&now)
+        .statement()
+        .await?;
+    db::connection(APP)?
+        .query("update processes set pty_process_id = null where pty_process_id is not null")
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Reacts to a terminal's exit: an auto-restarting process starts again
+/// unless it is crash-looping; any other process ends.
+#[derive(Debug, Default)]
+pub struct ExitHandler {
+    relaunches: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl ExitHandler {
+    pub async fn exited(
+        &self,
+        terminals: &Terminals,
+        pty: &str,
+        code: Option<i64>,
+    ) -> laravel::Result<()> {
+        let row = db::connection(APP_READ)?
+            .query(select_rows!(
+                "where pty_process_id = ? and kind != 'agent' and status = 'running'"
+            ))
+            .bind(pty)
+            .select_one_as::<Row>()
+            .await?;
+        let Some(row) = row else {
+            // A stopped, closed or replaced terminal.
+            return Ok(());
+        };
+        if row.auto_restart {
+            if self.within_budget(&row.id) {
+                match restart(terminals, &row.id).await {
+                    Ok(_) => return Ok(()),
+                    Err(error) => {
+                        tracing::warn!(process_id = row.id, %error, "an auto-restart failed")
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    process_id = row.id,
+                    "a process keeps exiting; it no longer restarts"
+                );
+                db::connection(APP)?
+                    .query("update processes set auto_restart = 0 where id = ?")
+                    .bind(&row.id)
+                    .statement()
+                    .await?;
+            }
+        }
+        lock(&self.relaunches).remove(&row.id);
+        let now = now_iso();
+        db::connection(APP)?
+            .query(
+                "update processes set status = ?, activity = 'idle', exited_at = ?, exit_code = ?,
+                   updated_at = ? where id = ? and status = 'running'",
+            )
+            .bind(exit_status(code).as_str())
+            .bind(&now)
+            .bind(code)
+            .bind(&now)
+            .bind(&row.id)
+            .statement()
+            .await?;
+        changed(&[ChangeTopic::Workbench, ChangeTopic::Context]).await
+    }
+
+    fn within_budget(&self, process_id: &str) -> bool {
+        let now = Instant::now();
+        let mut relaunches = lock(&self.relaunches);
+        let recent = relaunches.entry(process_id.to_owned()).or_default();
+        recent.retain(|at| now.duration_since(*at) < RELAUNCH_WINDOW);
+        if recent.len() >= RELAUNCH_LIMIT {
+            return false;
+        }
+        recent.push(now);
+        true
+    }
+}
+
+pub async fn activity_changed(pty: &str, activity: &str) -> laravel::Result<()> {
+    let activity = text_enum::<Activity>(activity)?;
+    let changed_rows = db::connection(APP)?
+        .query(
+            "update processes set activity = ?, updated_at = ?
+             where pty_process_id = ? and kind != 'agent' and activity != ?",
+        )
+        .bind(activity.as_str())
+        .bind(now_iso())
+        .bind(pty)
+        .bind(activity.as_str())
+        .update()
+        .await?;
+    if changed_rows > 0 {
+        changed(&[ChangeTopic::Workbench]).await?;
+    }
+    Ok(())
+}
+
+async fn find(process_id: &str) -> laravel::Result<Row> {
+    db::connection(APP_READ)?
+        .query(select_rows!("where id = ?"))
+        .bind(process_id)
+        .select_one_as::<Row>()
+        .await?
+        .ok_or_else(|| not_found(process_id))
+}
+
+async fn command_row(process_id: &str) -> laravel::Result<Row> {
+    let row = find(process_id).await?;
+    if row.is_agent() {
+        return Err(is_agent(process_id));
+    }
+    Ok(row)
+}
+
+async fn spawn(
+    terminals: &Terminals,
+    name: &str,
+    argv: &[String],
+    cwd: Option<&str>,
+) -> laravel::Result<String> {
+    terminals
+        .spawn(Launch { name, argv, cwd })
+        .await
+        .map_err(host_error)
+}
+
+/// The highest process number handed out: in a row, or recorded once its
+/// rows were deleted. Binds `ID_HIGH_WATER_KEY` once.
+macro_rules! highest_id {
+    () => {
+        "max(
+           coalesce((select max(cast(substr(id, 9) as integer)) from processes
+             where id glob 'process_[0-9]*' and substr(id, 9) not glob '*[^0-9]*'), 0),
+           coalesce((select cast(value as integer) from settings where key = ?), 0))"
+    };
+}
+
+/// `process_<n>`, one past the highest number ever handed out.
+async fn next_id(tx: &mut AnyTransaction<'_>) -> laravel::Result<String> {
+    let highest: Option<i64> = tx
+        .query(concat!("select ", highest_id!()))
+        .bind(ID_HIGH_WATER_KEY)
+        .scalar()
+        .await?;
+    Ok(format!("process_{}", highest.unwrap_or(0) + 1))
+}
 
 /// Records the highest process number in use, so deleting processes, such as
 /// with their project, never frees a number. Call it in the deleting
 /// transaction, before the delete.
 pub async fn record_id_high_water() -> laravel::Result<()> {
-    let connection = db::connection(APP)?;
-    // Before M2's `processes` table, no number has been handed out. M2 drops
-    // this check with the migration that creates it.
-    let processes: Option<i64> = connection
-        .query("select 1 from sqlite_master where type = 'table' and name = 'processes'")
-        .scalar()
-        .await?;
-    if processes.is_none() {
-        return Ok(());
-    }
-    connection
-        .query(
-            "insert into settings (key, value, updated_at)
-             values (?, (select cast(max(
-                 coalesce((select max(cast(substr(id, 9) as integer)) from processes
-                     where id glob 'process_[0-9]*' and substr(id, 9) not glob '*[^0-9]*'), 0),
-                 coalesce((select cast(value as integer) from settings where key = ?), 0)
-             ) as text)), ?)
-             on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
-        )
+    db::connection(APP)?
+        .query(concat!(
+            "insert into settings (key, value, updated_at) values (?, cast(",
+            highest_id!(),
+            " as text), ?)
+             on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at"
+        ))
         .bind(ID_HIGH_WATER_KEY)
         .bind(ID_HIGH_WATER_KEY)
-        .bind(crate::time::now_iso())
+        .bind(now_iso())
         .statement()
         .await?;
     Ok(())
+}
+
+/// The user's shell, run with `-lc command`, or on its own for a terminal.
+fn shell_argv(command: Option<&str>) -> Vec<String> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+    match command {
+        Some(command) => vec![shell, "-lc".to_owned(), command.to_owned()],
+        None => vec![shell],
+    }
+}
+
+/// What a `shell_argv` runs, or "" for a plain shell.
+fn command_of(argv: &[String]) -> String {
+    match argv {
+        [_, flag, rest @ ..] if flag == "-lc" => rest.join(" "),
+        _ => String::new(),
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut short = text.chars().take(max - 1).collect::<String>();
+    short.push('…');
+    short
+}
+
+fn exit_status(code: Option<i64>) -> ProcessStatus {
+    match code {
+        Some(code) if code != 0 => ProcessStatus::Failed,
+        _ => ProcessStatus::Exited,
+    }
+}
+
+/// Reads a kebab-case enum stored as text.
+fn text_enum<T: DeserializeOwned>(text: &str) -> laravel::Result<T> {
+    Ok(serde_json::from_value(serde_json::Value::String(
+        text.to_owned(),
+    ))?)
+}
+
+async fn changed(topics: &[ChangeTopic]) -> laravel::Result<()> {
+    DataChanged {
+        topics: topics.to_vec(),
+    }
+    .dispatch()
+    .await
+}
+
+fn host_error(error: crate::hosts::HostError) -> laravel::Error {
+    laravel::abort_with(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+}
+
+fn not_found(process_id: &str) -> laravel::Error {
+    laravel::abort_with(
+        StatusCode::NOT_FOUND,
+        format!("unknown process: {process_id}"),
+    )
+}
+
+fn is_agent(process_id: &str) -> laravel::Error {
+    laravel::abort_with(
+        StatusCode::CONFLICT,
+        format!("process {process_id} is an agent; resume or restart its conversation instead"),
+    )
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

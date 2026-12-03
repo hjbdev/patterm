@@ -23,6 +23,8 @@ pub enum ConfigError {
     NoDataDirectory,
     #[error("PATTERM_RENDERER_DIR is unset and the server's own path is unknown")]
     NoRendererDirectory(#[source] std::io::Error),
+    #[error("the server's own path is unknown, so patterm-host can't be found")]
+    NoHostBinary(#[source] std::io::Error),
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +40,8 @@ pub struct ServerConfig {
     pub renderer_dir: PathBuf,
     /// Addresses to listen on. Loopback always comes first.
     pub listen: Vec<IpAddr>,
+    /// `patterm-host`, installed beside the server.
+    pub host_binary: PathBuf,
 }
 
 impl ServerConfig {
@@ -71,6 +75,9 @@ impl ServerConfig {
             owner_login: var("PATTERM_OWNER_LOGIN")?.filter(|login| !login.is_empty()),
             renderer_dir,
             listen: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            host_binary: std::env::current_exe()
+                .map_err(ConfigError::NoHostBinary)?
+                .with_file_name("patterm-host"),
         })
     }
 

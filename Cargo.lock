@@ -3859,6 +3859,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "patterm-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "patterm-terminal",
+ "serde_json",
+]
+
+[[package]]
 name = "patterm-protocol"
 version = "0.1.0"
 dependencies = [

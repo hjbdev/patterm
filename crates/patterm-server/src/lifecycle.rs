@@ -3,11 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
 /// The server's run state: whether it has begun stopping, which `/health`
-/// reports, and whether something asked it to restart.
+/// reports, and whether something asked it to restart or to stop.
 #[derive(Debug, Default)]
 pub struct Lifecycle {
     stopping: AtomicBool,
     restart: Notify,
+    quit: Notify,
 }
 
 impl Lifecycle {
@@ -28,5 +29,15 @@ impl Lifecycle {
 
     pub async fn restart_requested(&self) {
         self.restart.notified().await;
+    }
+
+    /// Stops the server with exit code 0, which systemd leaves stopped. Quit
+    /// asks for this once it has stopped every host.
+    pub fn request_quit(&self) {
+        self.quit.notify_one();
+    }
+
+    pub async fn quit_requested(&self) {
+        self.quit.notified().await;
     }
 }

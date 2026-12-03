@@ -30,7 +30,7 @@ Additional methods:
 
 | Method | Result |
 | --- | --- |
-| `terminal.host.handshake` | `protocol_version` (`1`), `host_id`, a random `incarnation`, and the host's `pid`. |
+| `host.handshake` (or `terminal.host.handshake`) | `protocol_version` (`1`), `role` (`terminal`), `host_id`, a random `incarnation`, and the host's `pid`. |
 | `terminal.process.list` | A `processes` array with each retained terminal's ID, title, kind, status, exit code, activity, dimensions, and mouse mode. |
 | `terminal.host.shutdown` | `{ "ok": true }`, followed by PTY teardown and host exit. |
 

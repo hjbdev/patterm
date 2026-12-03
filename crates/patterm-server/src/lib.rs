@@ -7,15 +7,18 @@ pub mod config;
 pub mod database;
 pub mod directories;
 pub mod events;
+pub mod hosts;
 pub mod http;
 pub mod lifecycle;
 pub mod paths;
 pub mod peer;
 pub mod processes;
 pub mod projects;
+pub mod quit;
 pub mod runtime_lock;
 pub mod settings;
 pub mod socket;
+pub mod terminals;
 pub mod time;
 pub mod timeline;
 pub mod workbench;
@@ -29,8 +32,10 @@ use laravel::http::middleware::{
 
 use crate::access::ServerAccess;
 use crate::config::ServerConfig;
+use crate::hosts::Supervisor;
 use crate::lifecycle::Lifecycle;
 use crate::socket::{Operations, Sockets};
+use crate::terminals::Terminals;
 
 /// Laravel reads only these variables, never the process's environment or a
 /// `.env` file. Logging variables pass through.
@@ -58,6 +63,11 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
         .replace_env(laravel_env(&config))
         .with_config(move |laravel, _env| database::configure_connections(laravel, &database))
         .with_services(move |app| {
+            app.instance(Supervisor::new(
+                &config.data_dir,
+                config.host_binary.clone(),
+            ));
+            app.instance(Terminals::default());
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());

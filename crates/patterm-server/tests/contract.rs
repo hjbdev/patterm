@@ -55,6 +55,7 @@ async fn server_with(
         owner_login: None,
         renderer_dir: data.path().join("renderer"),
         listen: vec![[127, 0, 0, 1].into()],
+        host_binary: data.path().join("patterm-host"),
     };
     let access = ServerAccess::load(data.path()).expect("access");
     let mut builder = configure(config, access);

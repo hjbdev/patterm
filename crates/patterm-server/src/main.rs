@@ -14,11 +14,14 @@ use laravel::Application;
 use laravel::foundation::LogGuard;
 use patterm_server::access::ServerAccess;
 use patterm_server::config::ServerConfig;
+use patterm_server::hosts::Supervisor;
 use patterm_server::lifecycle::Lifecycle;
 use patterm_server::peer::CheckedListener;
 use patterm_server::runtime_lock::RuntimeLock;
 use patterm_server::socket::Sockets;
-use patterm_server::{backup, configure, database, projects};
+
+use patterm_server::terminals::{Terminals, frames};
+use patterm_server::{backup, configure, database, processes, projects};
 
 /// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
 const RESTART_EXIT_CODE: u8 = 75;
@@ -91,6 +94,8 @@ async fn serve() -> anyhow::Result<u8> {
         .map_err(failed("the Personal project could not be set up"))?;
     let lifecycle = application.resolve::<Lifecycle>().await;
     let sockets = application.resolve::<Sockets>().await;
+    let terminals = application.resolve::<Terminals>().await;
+    start_terminals(&application, &terminals).await?;
 
     let router = application
         .clone()
@@ -128,6 +133,11 @@ async fn serve() -> anyhow::Result<u8> {
 
     let code = tokio::select! {
         () = lifecycle.restart_requested() => RESTART_EXIT_CODE,
+        () = lifecycle.quit_requested() => 0,
+        () = terminals.lost() => {
+            tracing::error!("a terminal host connection ended; restarting to reconnect");
+            RESTART_EXIT_CODE
+        }
         signal = stop_signal() => {
             signal?;
             0
@@ -161,6 +171,34 @@ async fn serve() -> anyhow::Result<u8> {
     lock.release().await;
     tracing::info!(exit = code, "Patterm stopped");
     Ok(code)
+}
+
+/// Connects to the terminal hosts, starting this build's if needed, and
+/// settles the process rows with what they still run.
+async fn start_terminals(
+    application: &Application,
+    terminals: &laravel::container::Inject<Terminals>,
+) -> anyhow::Result<()> {
+    let supervisor = application.resolve::<Supervisor>().await;
+    let (inventory, host_frames) = terminals
+        .start(&supervisor)
+        .await
+        .context("starting the terminal hosts failed")?;
+    let terminals = terminals.clone();
+    application
+        .scope(async || {
+            let ended = processes::reconcile(&inventory).await?;
+            if ended > 0 {
+                tracing::info!(
+                    processes = ended,
+                    "processes ended while the server was down"
+                );
+            }
+            laravel::task::spawn(frames::consume(terminals, host_frames));
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .map_err(failed("reconciling processes failed"))
 }
 
 /// Laravel's errors aren't `std::error::Error`, so they convert by message.
