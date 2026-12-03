@@ -260,11 +260,11 @@ The milestone column follows the code. These are reported to Harry, not edited i
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `AcpIntegratedHost.ts` | 1267 | Antigravity ACP host process: drives agy acp over JSON-RPC | M4 | patterm-host + patterm-harness | todo | Harness role and Antigravity adapter; M0.4 passed for agy acp. |
-| `AntigravityPromptReceipt.ts` | 185 | Watches agy transcript/inbox to confirm a prompt was received | M4 | patterm-harness | todo | M0.4 ported the inbox receipt. |
-| `AntigravitySubagents.ts` | 1030 | Tracks Antigravity subagents and workflow logs | M4 | patterm-harness | todo |  |
+| `AcpIntegratedHost.ts` | 1267 | Antigravity ACP host process: drives agy acp over JSON-RPC | M4 | patterm-host + patterm-harness | partial | Protocol driver in `patterm-harness::acp` (start and settings restore, prompts and steers, permissions, forms, MCP auto-approve, interrupt, background commands, resume). Left: transcript projection (rows, paging, diff previews, image store) and the host process. |
+| `AntigravityPromptReceipt.ts` | 185 | Watches agy transcript/inbox to confirm a prompt was received | M4 | patterm-harness | done | `patterm-harness::acp::receipt`, with the PNG-as-JPEG rule and inbox steers. |
+| `AntigravitySubagents.ts` | 1030 | Tracks Antigravity subagents and workflow logs | M4 | patterm-harness | partial | Tracker in `patterm-harness::acp::subagents` emits typed subagent steps and tasks. Left: projecting steps into transcript rows. |
 | `ApplicationLock.ts` | 17 | Runtime lock via exclusive SQLite transaction on runtime.lock.db | M1 | patterm-server | done | `runtime_lock.rs`, same `runtime.lock.db` protocol. |
-| `ClaudeIntegratedHost.ts` | 1727 | Claude host process: drives claude -p stream-json, control requests | M4 | patterm-host + patterm-harness | todo | Harness role and Claude adapter; M0.4 passed. |
+| `ClaudeIntegratedHost.ts` | 1727 | Claude host process: drives claude -p stream-json, control requests | M4 | patterm-host + patterm-harness | partial | Protocol driver in `patterm-harness::claude` (launch, prompts, every control request, interrupt, resume, tasks, usage, memory hook file). Left: transcript projection, quiet replies (M7) and the host process. |
 | `CodexIntegratedHost.ts` | 290 | Codex host process: runs codex app-server, bridges its socket | M4 | patterm-host + patterm-harness | todo | Harness role; M0.7 covers app-server over a Unix socket. |
 | `HostEnvironment.ts` | 13 | Loads host environment from a private file, then deletes it | M4 | patterm-host | todo | Used only by the Integrated host entry points. |
 | `IntegratedHostSupervisor.ts` | 258 | Node supervisor for Integrated host sessions, generation draining | M4 | patterm-host | todo | PLAN redesign: one Rust patterm-host binary, versioned by build ID instead of a JS hash. |
@@ -276,13 +276,13 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
 | `AcpProviderService.ts` | 338 | Antigravity (agy acp) adapter over supervised host socket | M4 | patterm-harness | todo |  |
-| `AcpSessionSettings.ts` | 36 | Per-session saved Antigravity controls (model, reasoning, mode) | M4 | patterm-harness | todo | Files under harness/acp/settings/ are in the importer manifest |
+| `AcpSessionSettings.ts` | 36 | Per-session saved Antigravity controls (model, reasoning, mode) | M4 | patterm-harness | done | `patterm-harness::acp::settings`; reads and writes today's files under harness/acp/settings/. |
 | `Activity.ts` | 20 | Agent activity states and awaiting-user helpers | M4 | patterm-core | todo |  |
 | `AgentContextService.ts` | 151 | Launch instructions for project agents (tool, figure, browser lines) | M4 | patterm-core | todo |  |
 | `AgentContextService.ts` |  | Assistant and bot context: focus, Discord, digests, memory snapshot | M7 | patterm-core | todo | Memory snapshot appended via M5 shared memory |
 | `AgentInputService.ts` | 35 | Route input to an Integrated agent prompt or a PTY | M3 | patterm-core | todo | Used by send_message, timers and the MCP registry; Integrated branch is live from M4 |
 | `AntigravityQuotaService.ts` | 133 | Polls agy /usage quota report into usage limits | M7 | patterm-harness | todo | PLAN M7: Antigravity quota |
-| `AntigravityTaskOutput.ts` | 513 | Reads Antigravity task, workflow log and swarm output | M4 | patterm-harness | todo | PLAN M4: task output and workflows |
+| `AntigravityTaskOutput.ts` | 513 | Reads Antigravity task, workflow log and swarm output | M4 | patterm-harness | partial | Subagent id extraction, workflow log parse and swarm summary are in `acp::subagents`. Left: task output reads for the task drawer. |
 | `AssistantMemoryService.ts` | 315 | Shared memory notes: snapshot, read, search, write, supersede | M5 | patterm-core | todo | Backs the assistant_memory_* tools (registered elsewhere); PLAN: OpenCode missing these tools is a bug fixed in M5 |
 | `AssistantProject.ts` | 3 | Assistant project ID constant | M7 | patterm-core | todo | Also imported by M5 memory and notifications |
 | `AssistantVoiceBrief.ts` | 70 | Builds voice-call brief from conversation and agents | M7 | patterm-core | todo | PLAN M7: Codex realtime voice |

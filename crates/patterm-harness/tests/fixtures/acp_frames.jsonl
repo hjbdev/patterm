@@ -1,0 +1,19 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-0001","configOptions":[{"id":"model","name":"Model","type":"select","currentValue":"gemini-4-hydrogen","options":[{"value":"gemini-4-hydrogen","name":"Hydrogen"}]},{"id":"mode","name":"Mode","type":"select","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"ask","name":"Ask"}]}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"Hello"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Say hello"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"Run ls","name":"run_command","kind":"execute","status":"pending","rawInput":{"CommandLine":"ls","Cwd":"."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"a\nb"}}],"rawOutput":{"output":"a\nb"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"tool_call","toolCallId":"tc-2","title":"Edit file","name":"replace_file_content","kind":"edit","status":"pending","content":[{"type":"diff","path":"notes.txt","oldText":"a\n","newText":"b\n"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","name":"Mode","type":"select","currentValue":"ask","options":[{"value":"auto","name":"Auto"}]}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact the conversation"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"usage_update","used":1200,"size":1000000}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"session_info_update","title":"Greeting"}}}
+{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"sess-0001","toolCall":{"toolCallId":"tc-3","title":"Call MCP tool","name":"mcp_patterm_todo_list","kind":"other","rawInput":{}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}
+{"jsonrpc":"2.0","id":8,"method":"elicitation/create","params":{"sessionId":"sess-0001","toolCallId":"tc-4","mode":"form","message":"Which option?","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","enum":["a","b"]}}}}}
+{"jsonrpc":"2.0","id":9,"method":"fs/read_text_file","params":{"sessionId":"sess-0001","path":"notes.txt"}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":8,"totalTokens":128}}}
+{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"Model not available"}}

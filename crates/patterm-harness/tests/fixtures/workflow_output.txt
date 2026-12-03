@@ -1,0 +1,4 @@
+Workflow "Ship the fix" completed.
+Logs:
+[phase] Research
+- [agent:1] Scout: done (child-0001)

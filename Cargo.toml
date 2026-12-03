@@ -5,6 +5,7 @@ members = ["crates/*"]
 # so builds only where their development packages are installed:
 # `mbx build -p patterm-shell`. Add each new crate here.
 default-members = [
+    "crates/patterm-harness",
     "crates/patterm-history",
     "crates/patterm-protocol",
     "crates/patterm-server",

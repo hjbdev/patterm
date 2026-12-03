@@ -1,0 +1,315 @@
+//! Decode tests over hand-written ACP frames and agy's private file formats.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "a fixture that fails to decode fails its test"
+)]
+
+use std::path::{Path, PathBuf};
+
+use agent_client_protocol_schema::v1::{SessionNotification, SessionUpdate};
+use base64::Engine as _;
+use serde_json::{Value, json};
+
+use super::protocol::{Elicitation, Frame, Message, permission_request};
+use super::receipt::{Receipt, inbox_text, parse_timestamp};
+use super::subagents::{TaskStatus, WorkflowAgent, WorkflowLog};
+use super::{configured_mcp_server, option_values, raw_output_text};
+
+fn frames() -> Vec<Frame> {
+    include_str!("../../tests/fixtures/acp_frames.jsonl")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| Frame::parse(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn frames_sort_by_json_rpc_shape() {
+    let frames = frames();
+    let updates: Vec<SessionNotification> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Notification { method, params } if method == "session/update" => {
+                Some(serde_json::from_value(params.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates.len(), 12);
+    // agy names its tools outside the spec's title, and the schema keeps it.
+    let SessionUpdate::ToolCall(call) = &updates[3].update else {
+        panic!("{:?}", updates[3].update)
+    };
+    assert_eq!(call.name.as_deref(), Some("run_command"));
+    assert_eq!(
+        call.raw_input,
+        Some(json!({ "CommandLine": "ls", "Cwd": "." }))
+    );
+    assert!(matches!(
+        updates[11].update,
+        SessionUpdate::SessionInfoUpdate(_)
+    ));
+
+    let Frame::Request { id, method, params } = &frames[14] else {
+        panic!()
+    };
+    assert_eq!(
+        (id, method.as_str()),
+        (&json!(7), "session/request_permission")
+    );
+    let permission = permission_request(params).unwrap();
+    assert_eq!(
+        permission.tool_call.fields.name.as_deref(),
+        Some("mcp_patterm_todo_list")
+    );
+    assert_eq!(permission.options[0].option_id.0.as_ref(), "allow");
+
+    let Frame::Request { params, .. } = &frames[15] else {
+        panic!()
+    };
+    let form: Elicitation = serde_json::from_value(params.clone()).unwrap();
+    assert_eq!(form.tool_call_id.as_deref(), Some("tc-4"));
+    assert_eq!(form.mode.as_deref(), Some("form"));
+
+    assert!(matches!(&frames[16], Frame::Request { method, .. } if method == "fs/read_text_file"));
+    let Frame::Response {
+        outcome: Ok(result),
+        ..
+    } = &frames[17]
+    else {
+        panic!()
+    };
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(
+        frames[18],
+        Frame::Response {
+            id: json!(4),
+            outcome: Err("Model not available".into())
+        }
+    );
+}
+
+#[test]
+fn replies_encode_exactly() {
+    let id = json!(9);
+    let encode = |message: Message<'_>| serde_json::to_value(message).unwrap();
+    assert_eq!(
+        encode(Message::unsupported(&id)),
+        json!({ "jsonrpc": "2.0", "id": 9, "error": { "code": -32601, "message": "Client capability not supported by Patterm" } })
+    );
+    let params = json!({ "sessionId": "s" });
+    assert_eq!(
+        encode(Message::notification("session/cancel", &params)),
+        json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "s" } })
+    );
+    let result = json!({ "outcome": { "outcome": "cancelled" } });
+    assert_eq!(
+        encode(Message::result(&id, &result)),
+        json!({ "jsonrpc": "2.0", "id": 9, "result": { "outcome": { "outcome": "cancelled" } } })
+    );
+}
+
+#[test]
+fn config_options_flatten_groups() {
+    let option = json!({ "options": [{ "value": "a" }, { "options": [{ "value": "b" }, { "value": "c" }] }] });
+    assert_eq!(option_values(&option).collect::<Vec<_>>(), ["a", "b", "c"]);
+}
+
+#[test]
+fn mcp_tools_match_the_longest_configured_server() {
+    let servers = [
+        json!({ "name": "patterm" }),
+        json!({ "name": "patterm-todo" }),
+    ];
+    assert_eq!(
+        configured_mcp_server(&servers, "mcp_patterm_todo_list"),
+        Some("patterm-todo")
+    );
+    assert_eq!(
+        configured_mcp_server(&servers, "mcp_patterm_spawn_agent"),
+        Some("patterm")
+    );
+    assert_eq!(configured_mcp_server(&servers, "mcp_patterm_"), None);
+    assert_eq!(configured_mcp_server(&servers, "run_command"), None);
+}
+
+#[test]
+fn raw_output_text_looks_inside_wrappers() {
+    assert_eq!(
+        raw_output_text(&json!({ "result": [{ "text": "a" }, "b"] })),
+        "a\nb"
+    );
+    assert_eq!(
+        raw_output_text(&json!({ "output": "" , "content": "c" })),
+        "c"
+    );
+}
+
+#[test]
+fn timestamps_parse_to_milliseconds() {
+    assert_eq!(parse_timestamp("1970-01-01T00:00:01Z"), Some(1000));
+    assert_eq!(
+        parse_timestamp("1970-01-01T00:00:01.250999999Z"),
+        Some(1250)
+    );
+    assert_eq!(parse_timestamp("1970-01-01T01:00:00+01:00"), Some(0));
+    assert_eq!(
+        parse_timestamp("2026-12-03T12:56:57Z"),
+        Some(1_796_302_617_000)
+    );
+    assert_eq!(parse_timestamp("yesterday"), None);
+}
+
+// A user-input step as agy files it: field 1 the step type (14), field 4
+// its source (3, explicit), field 19 the input with its text in field 2.
+fn inbox_step(text: &str) -> String {
+    let mut input = vec![0x12, u8::try_from(text.len()).unwrap()];
+    input.extend_from_slice(text.as_bytes());
+    let mut step = vec![
+        0x08,
+        14,
+        0x20,
+        3,
+        0x9a,
+        0x01,
+        u8::try_from(input.len()).unwrap(),
+    ];
+    step.extend(input);
+    base64::engine::general_purpose::STANDARD.encode(step)
+}
+
+#[test]
+fn inbox_steps_decode_their_text() {
+    assert_eq!(
+        inbox_text(&inbox_step("steer left")).as_deref(),
+        Some("steer left")
+    );
+    let mut model_step = base64::engine::general_purpose::STANDARD
+        .decode(inbox_step("x"))
+        .unwrap();
+    model_step[1] = 15;
+    assert_eq!(
+        inbox_text(&base64::engine::general_purpose::STANDARD.encode(model_step)),
+        None
+    );
+    assert_eq!(inbox_text("not base64!"), None);
+}
+
+struct Brain(PathBuf);
+
+impl Brain {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("patterm-harness-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("sess-0001/.system_generated/logs")).unwrap();
+        std::fs::create_dir_all(root.join("sess-0001/.system_generated/messages")).unwrap();
+        Self(root)
+    }
+
+    fn generated(&self) -> PathBuf {
+        self.0.join("sess-0001/.system_generated")
+    }
+
+    fn append(&self, row: &Value) {
+        use std::io::Write as _;
+        let path = self.generated().join("logs/transcript.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{row}").unwrap();
+    }
+}
+
+impl Drop for Brain {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn user_row(text: &str, media: Value, at: &str) -> Value {
+    json!({ "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>"), "media": media, "created_at": at })
+}
+
+fn path(brain: &Brain) -> &Path {
+    &brain.0
+}
+
+#[test]
+fn transcript_receipts_skip_history_and_allow_png_as_jpeg() {
+    let brain = Brain::new();
+    brain.append(&user_row("look", Value::Null, "2026-01-01T00:00:00Z"));
+    let mut receipt =
+        Receipt::new(path(&brain), "sess-0001", "look", vec!["image/png".into()]).unwrap();
+    assert_eq!(receipt.poll(), None);
+    // agy may record an inline PNG as JPEG.
+    brain.append(&user_row(
+        "look",
+        json!([{ "mime_type": "image/jpeg" }]),
+        "2099-01-01T00:00:00Z",
+    ));
+    assert_eq!(receipt.poll(), Some(true));
+
+    let mut receipt =
+        Receipt::new(path(&brain), "sess-0001", "look", vec!["image/gif".into()]).unwrap();
+    brain.append(&user_row(
+        "look",
+        json!([{ "mime_type": "image/jpeg" }]),
+        "2099-01-01T00:00:00Z",
+    ));
+    assert_eq!(receipt.poll(), Some(false));
+}
+
+#[test]
+fn inbox_receipts_confirm_steers() {
+    let brain = Brain::new();
+    let mut receipt = Receipt::new(path(&brain), "sess-0001", "steer left", Vec::new()).unwrap();
+    assert_eq!(receipt.poll(), None);
+    let record = json!({ "sender": "user", "recipient": "sess-0001", "timestamp": "2099-01-01T00:00:00.5Z", "stepPayload": inbox_step("steer left") });
+    std::fs::write(
+        brain.generated().join("messages/0001.json"),
+        record.to_string(),
+    )
+    .unwrap();
+    assert_eq!(receipt.poll(), Some(true));
+}
+
+#[test]
+fn workflow_logs_give_phases_agents_and_status() {
+    let log = WorkflowLog::parse(
+        include_str!("../../tests/fixtures/workflow_task_log.txt"),
+        "",
+        None,
+    );
+    assert_eq!(log.phases, ["Research", "Write"]);
+    assert_eq!(
+        log.agents,
+        [
+            WorkflowAgent {
+                label: "Scout".into(),
+                phase: Some(1),
+                state: TaskStatus::Completed,
+                conversation_id: Some("child-0001".into())
+            },
+            WorkflowAgent {
+                label: "Writer".into(),
+                phase: Some(2),
+                state: TaskStatus::Failed,
+                conversation_id: Some("child-0002".into())
+            },
+        ]
+    );
+    // A result with nothing running settles the workflow, failed if any
+    // agent failed.
+    assert_eq!(log.status, TaskStatus::Failed);
+
+    let output = WorkflowLog::parse(
+        "",
+        include_str!("../../tests/fixtures/workflow_output.txt"),
+        None,
+    );
+    assert_eq!(output.title.as_deref(), Some("Ship the fix"));
+    assert_eq!(output.status, TaskStatus::Completed);
+    assert_eq!(output.agents.len(), 1);
+}

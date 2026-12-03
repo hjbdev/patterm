@@ -1,0 +1,106 @@
+//! Protocol drivers for the agent CLIs Patterm hosts.
+//!
+//! Each driver owns one native CLI process and the protocol state today's
+//! Integrated host keeps across server reconnects: pending prompts the user
+//! must answer, prompt delivery, turn and status, and the CLI's controls.
+//! Callers send typed commands and receive typed native events, each stamped
+//! with a revision. A driver's `snapshot()` carries the revision it reflects,
+//! so a reconnecting reader applies only later events.
+//!
+//! Drivers know nothing of Patterm's transcript model, database or server.
+
+pub mod acp;
+pub mod claude;
+mod ndjson;
+
+pub use ndjson::Capture;
+
+/// A driver event with the revision that orders it against snapshots.
+#[derive(Debug, Clone)]
+pub struct Event<T> {
+    pub revision: u64,
+    pub event: T,
+}
+
+/// Whether the CLI has acknowledged a prompt Patterm sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Accepted,
+    Unknown,
+}
+
+/// How the user answered an elicitation form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormAction {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+impl FormAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Decline => "decline",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+/// How the user answered a permission prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionReply {
+    Once,
+    Always,
+    /// Optional feedback goes back to the model (Claude only).
+    Reject(Option<String>),
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // State stays consistent between statements, so a panic elsewhere never
+    // leaves it half-updated in a way that matters more than losing the agent.
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Insertion-ordered set that forgets its oldest entries past a cap, for ids
+/// a long session would otherwise accumulate without bound.
+#[derive(Debug, Default)]
+struct BoundedSet {
+    order: std::collections::VecDeque<String>,
+    items: std::collections::HashSet<String>,
+}
+
+impl BoundedSet {
+    const CAP: usize = 1000;
+
+    fn insert(&mut self, value: &str) {
+        if self.items.contains(value) {
+            self.order.retain(|item| item != value);
+        } else {
+            self.items.insert(value.to_owned());
+        }
+        self.order.push_back(value.to_owned());
+        while self.order.len() > Self::CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.items.remove(&oldest);
+            }
+        }
+    }
+
+    fn contains(&self, value: &str) -> bool {
+        self.items.contains(value)
+    }
+}
+
+/// Writes a file only its owner can read: context, memory and settings can
+/// carry private conversation text.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
+}

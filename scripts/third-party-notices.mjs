@@ -29,7 +29,8 @@ const overrides = {
   'vaul-vue': { license: 'MIT', file: 'vaul-vue.LICENSE' },
   'patchright-core': { license: 'Apache-2.0', file: 'patchright-core.LICENSE' },
   'alloc-stdlib': { license: 'BSD-3-Clause', file: 'alloc-stdlib.LICENSE' },
-  'ts-rs': { license: 'MIT', file: 'ts-rs.LICENSE' }
+  'ts-rs': { license: 'MIT', file: 'ts-rs.LICENSE' },
+  'agent-client-protocol-schema': { license: 'Apache-2.0', file: 'agent-client-protocol-schema.LICENSE' }
 };
 // JavaScript dependencies bundled into the renderer or MCP shim. Keep their
 // complete dependency graphs in the notices even though release installs omit them.
