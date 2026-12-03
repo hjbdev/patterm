@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -165,8 +166,21 @@ impl Request {
     }
 }
 
+/// A running call. Whichever of the call and a cancel claims `settled`
+/// first answers the request, so each gets exactly one reply.
+struct Running {
+    task: AbortHandle,
+    settled: Arc<AtomicBool>,
+}
+
+impl Running {
+    fn settle(settled: &AtomicBool) -> bool {
+        !settled.swap(true, Ordering::AcqRel)
+    }
+}
+
 /// Calls running on one connection, by request `id`.
-type Calls = Arc<Mutex<HashMap<String, AbortHandle>>>;
+type Calls = Arc<Mutex<HashMap<String, Running>>>;
 
 async fn serve(
     stream: UnixStream,
@@ -231,10 +245,17 @@ async fn serve(
         }
         match request.op.as_deref() {
             Some("cancel") => {
+                // The shim waits for the cancelled call's reply to free its
+                // worker, then drops it, as TypeScript's aborted call replied.
                 if let Some(call) =
                     key(&request.cancel_id).and_then(|key| lock(&calls).remove(&key))
                 {
-                    call.abort();
+                    call.task.abort();
+                    if Running::settle(&call.settled) {
+                        let _ = replies
+                            .send(failed(&request.cancel_id, "MCP request cancelled"))
+                            .await;
+                    }
                 }
             }
             Some("catalog") => {
@@ -271,13 +292,13 @@ async fn serve(
     }
     // Closing drops the connection's calls.
     for (_, call) in lock(&calls).drain() {
-        call.abort();
+        call.task.abort();
     }
     drop(replies);
     let _ = writer.await;
 }
 
-/// Starts a tool call, replying when it ends unless it's cancelled.
+/// Starts a tool call, replying when it ends unless a cancel answered first.
 fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Sender<String>) {
     let id = request.id.clone();
     let refuse = |message: &str| {
@@ -305,6 +326,8 @@ fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Se
     let replies = replies.clone();
     let finished = Arc::clone(calls);
     let finished_key = key.clone();
+    let settled = Arc::new(AtomicBool::new(false));
+    let mine = Arc::clone(&settled);
     let task = laravel::task::spawn(async move {
         let result = async {
             let caller = Arc::new(Caller::resolve(&identity).await?);
@@ -316,7 +339,17 @@ fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Se
         }
         .await;
         if let Some(key) = finished_key {
-            lock(&finished).remove(&key);
+            let mut running = lock(&finished);
+            // A reused id may have replaced this call's entry.
+            if running
+                .get(&key)
+                .is_some_and(|call| Arc::ptr_eq(&call.settled, &mine))
+            {
+                running.remove(&key);
+            }
+        }
+        if !Running::settle(&mine) {
+            return;
         }
         let reply = match result {
             Ok(result) => answered(&id, &result),
@@ -327,7 +360,13 @@ fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Se
     if let Some(key) = key {
         // A reused id replaces the earlier call's handle; that call still
         // runs and replies.
-        running.insert(key, task.abort_handle());
+        running.insert(
+            key,
+            Running {
+                task: task.abort_handle(),
+                settled,
+            },
+        );
     }
 }
 
@@ -380,7 +419,7 @@ fn key(id: &Value) -> Option<String> {
     }
 }
 
-fn lock(calls: &Calls) -> std::sync::MutexGuard<'_, HashMap<String, AbortHandle>> {
+fn lock(calls: &Calls) -> std::sync::MutexGuard<'_, HashMap<String, Running>> {
     // A panic while holding the map can't leave it inconsistent.
     calls
         .lock()

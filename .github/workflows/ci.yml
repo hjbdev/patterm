@@ -139,7 +139,7 @@ jobs:
       - uses: ./.github/actions/cache-rust
       - name: Build and test the sidecar
         run: |
-          cargo build --release --locked -p patterm-terminal
+          cargo build --release --locked -p patterm-terminal -p patterm-mcp-shim
           cargo test --release --locked -p patterm-terminal
       - run: pnpm install --frozen-lockfile
       - name: Build the application
