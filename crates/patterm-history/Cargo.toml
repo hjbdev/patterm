@@ -10,13 +10,13 @@ publish.workspace = true
 # The same bundled SQLite as sqlx; used directly to register history_text.
 libc = "0.2"
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
-regex = "1"
-serde = { version = "1", features = ["derive"] }
+regex = { workspace = true }
+serde = { workspace = true }
 # preserve_order: metadata is flattened for search in JSON.parse key order.
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { workspace = true, features = ["preserve_order"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "migrate", "macros"] }
-thiserror = "2"
-tracing = "0.1"
+thiserror = { workspace = true }
+tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 zstd = { version = "0.13", default-features = false, features = ["zdict_builder"] }
 
