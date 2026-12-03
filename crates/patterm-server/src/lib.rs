@@ -115,6 +115,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(http::send_data_changes);
             events.listen(workbench::invalidate_on_change);
             events.listen(notifications::notifications_changed);
+            events.listen(notifications::activity::activity_changed);
         })
         .with_middleware(|middleware, _| {
             // The API takes JSON as sent: no trimming, no "" -> null.

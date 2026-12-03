@@ -8,6 +8,7 @@
 //! as a `notifications-changed` event. Delivery beyond the app (desktop,
 //! Web Push), triage, presence and project snoozes arrive in M5.
 
+pub mod activity;
 pub mod close_requests;
 pub mod text;
 

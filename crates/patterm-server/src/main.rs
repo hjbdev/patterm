@@ -184,8 +184,12 @@ async fn serve() -> anyhow::Result<u8> {
     let catalog = application.resolve::<ModelCatalog>().await;
     application
         .scope(async || {
-            patterm_server::harnesses::start(catalog);
-            Ok::<_, laravel::Error>(())
+            if let Some(frames) = frames {
+                laravel::task::spawn(std::sync::Arc::clone(&agents).run(frames));
+            }
+            agents.reconcile(held).await?;
+            // Turns running before this start count from their last change.
+            patterm_server::notifications::activity::resume_turns().await
         })
         .await
         .map_err(failed("harness discovery could not start"))?;
