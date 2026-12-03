@@ -47,6 +47,7 @@ import SettingsChoice from './settings/SettingsChoice.vue';
 import { useAutofocus } from '../Composables/useAutofocus';
 import { focusArrivalInput } from '../lib/arrivalFocus';
 import { pickServerDirectory } from '../lib/directoryPicker';
+import { projectsApi } from '../api/client';
 import { readHosts, type PeerHost } from '../lib/hosts';
 
 const emit = defineEmits<{ created: [projectId: string] }>();
@@ -109,16 +110,17 @@ async function submit(): Promise<void> {
   busy.value = true;
   error.value = '';
   try {
-    const result = (await window.patterm?.call?.('project_create', {
-      path: path.value.trim(),
-      name: name.value.trim(),
-    }, selectedHost.value ?? undefined)) as { project_id?: string } | null;
+    const input = { path: path.value.trim(), name: name.value.trim() };
+    // A paired host's projects are still made through its tools.
+    const projectId = selectedHost.value
+      ? ((await window.patterm.call('project_create', input, selectedHost.value)) as { project_id?: string } | null)?.project_id
+      : (await projectsApi.create(input)).project.id;
     open.value = false;
     path.value = '';
     name.value = '';
-    if (result?.project_id) {
+    if (projectId) {
       created = true;
-      emit('created', result.project_id);
+      emit('created', projectId);
     }
   } catch (caught) {
     error.value = caught instanceof Error ? caught.message : String(caught);

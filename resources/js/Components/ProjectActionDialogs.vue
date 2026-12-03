@@ -44,6 +44,7 @@ import ProjectLogoDialog from './ProjectLogoDialog.vue';
 import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
 import { Input } from './ui/input';
+import { projectsApi } from '../api/client';
 import type { ProjectSummary } from '../types';
 
 const { projects } = useWorkbench();
@@ -74,13 +75,13 @@ async function submitRename(): Promise<void> {
   const project = projectActions.rename;
   const next = name.value.trim();
   if (busy.value || !project || !next) return;
-  if (await run(() => window.patterm.call('project_rename', { project_id: project.id, name: next }))) projectActions.rename = null;
+  if (await run(() => projectsApi.rename(project.id, next))) projectActions.rename = null;
 }
 
 async function submitRemove(): Promise<void> {
   const target = projectActions.remove;
   if (busy.value || !target) return;
-  if (!await run(() => window.patterm.call('project_remove', { project_id: target.project.id }))) return;
+  if (!await run(() => projectsApi.remove(target.project.id))) return;
   projectActions.remove = null;
   // Removing the project you're in leaves nothing to show, so go to the list.
   if (route.params.projectId === target.project.id) void router.push({ name: 'projects' });

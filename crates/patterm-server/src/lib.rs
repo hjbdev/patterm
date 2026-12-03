@@ -18,6 +18,7 @@ pub mod settings;
 pub mod socket;
 pub mod time;
 pub mod timeline;
+pub mod workbench;
 
 use laravel::Application;
 use laravel::config::Env;
@@ -62,10 +63,12 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(Lifecycle::default());
             app.instance(http::InFlight::default());
             app.instance(projects::LaunchFence::default());
+            app.instance(workbench::Workbench::default());
             // Each milestone's socket operations are added here.
             app.instance(Sockets::new(Operations::default()));
         })
         .with_events(|events, _| {
+            events.listen(workbench::count_changes);
             events.listen(http::send_data_changes);
         })
         .with_middleware(|middleware, _| {

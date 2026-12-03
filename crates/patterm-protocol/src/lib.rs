@@ -10,5 +10,6 @@ pub mod projects;
 pub mod session;
 pub mod settings;
 pub mod socket;
+pub mod workbench;
 
 pub use bounded::Bounded;

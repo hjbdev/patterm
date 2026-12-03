@@ -1,5 +1,5 @@
 import { pickServerDirectory } from './lib/directoryPicker';
-import { ApiRequestError, errorMessage, settingsApi } from './api/client';
+import { ApiRequestError, errorMessage, settingsApi, workbenchApi } from './api/client';
 import type { AppearanceSettings } from './api/generated/settings';
 
 type ConnectionState = 'connecting' | 'connected' | 'disconnected';
@@ -289,15 +289,17 @@ function createBrowserApi(): Window['patterm'] {
       return response.blob();
     },
     // The sidebar layout belongs to this browser, so the server's copy is
-    // replaced in snapshots and dropped from patches.
-    workbench: async (since) => {
-      const result = await rpc('patterm:workbench:snapshot', since) as Record<string, unknown> | null;
-      if (!result) return result;
-      if ('projects' in result) {
-        const sidebarState = localRead('sidebar');
-        return sidebarState ? { ...result, sidebarState } : result;
-      }
-      return Array.isArray(result.patches) ? { ...result, patches: result.patches.map(withoutSidebarState) } : result;
+    // replaced. The server sends whole snapshots; sessions, processes,
+    // worktrees, timers and harnesses join them in M2 to M4.
+    workbench: async () => {
+      const snapshot = await api(workbenchApi.snapshot());
+      return {
+        ...snapshot,
+        projects: snapshot.projects.map((item) => ({ ...item, projectSessions: [], processes: [], worktrees: [], timers: [] })),
+        harnesses: [],
+        terminalAvailable: false,
+        sidebarState: localRead('sidebar') ?? snapshot.sidebarState
+      };
     },
     workbenchRecord: (args) => rpc('patterm:workbench:record', args),
     sidebarStateUpdate: (value) => localWrite('sidebar', value),

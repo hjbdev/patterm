@@ -51,6 +51,20 @@ The milestone column follows the code. These are reported to Harry, not edited i
 - No document lists the triggers the Rust schema must recreate: 38 `context_revision_*` triggers on 13 tables (the `decisions` pair has no delete trigger) and 3 `history_embedding_message_*` triggers that fill the embedding queue.
 - PLAN makes installers `patterm-server` subcommands but doesn't say what fetches the binary on a first install (today `install.sh` via curl).
 
+## Client calls still on `/api/rpc`
+
+The Vue client reaches the server three ways: `rpc()` channels and UI tool calls (`window.patterm.call`) over `/api/rpc`, and requests over `/api/events`. M1 moved the boot path (session, settings, the workbench snapshot) and local projects, logos and the folder picker to the typed API. Each row below moves to the typed API in its milestone; a paired host's `project_create` and `fs_directories` keep using that host's tools until pairing (M7). Tool names come from a search for literal names at call sites.
+
+| Call | Milestone |
+|---|---|
+| `patterm:workbench:record`, `patterm:commands:list`, `patterm:commands:run`; terminal requests (`subscribe`, `input`, `resize`, `configure`, `stop`, `refresh`, `output`, `status`, `scroll`, `wheel`, `mouse`, `search`, `select`, `selection-text`, `take-control`), `patterm:terminal:focus`; tools `process_create`, `stop_process`, `close_process`, `rename_process`, `process_status_set` | M2 |
+| `patterm:timers:set`, `patterm:mcp:help`; tools `diff_current`, `diff_file`, `worktree_abandon`; uploads | M3 |
+| `patterm:harness:models:get`, `patterm:harness:models:refresh`, `patterm:settings:harness-presets:get`, `patterm:settings:harness-presets:update`, `patterm:notifications:{state,list,read,resolve}`, `patterm:conversation:subscribe`, `patterm:integrated:call`; tools `harness_list`, `harness_launch`, `harness_models`, `harness_models_refresh`, `harness_presets`, `settings_harness_presets_get`, `settings_harness_presets_update`, `integrated_get`, `integrated_history`, `integrated_controls`, `integrated_delivery`, `integrated_image`, `integrated_task_output`, `close_request_answer`, `settings_idle_compaction_get`, `settings_idle_compaction_update`, `opencode_service_restart` | M4 |
+| `patterm:notifications:test`, `patterm:settings:notifications:{get,update}`, `patterm:push:{key,subscribe,unsubscribe,list}`, `patterm:presence:update`; tools `project_snooze`, `project_wake`, `agent_snooze`, `agent_unsnooze`, `agent_snooze_reminder_dismiss`, `notifications_test`, `settings_notifications_get`, `settings_notifications_update`, `settings_status_labels_get`, `settings_status_label_save`, `settings_status_label_delete`, `settings_tab_layout_get`, `settings_tab_layout_save`, `onboarding_status`, `onboarding_update`, `search`, `figure_get`, `figure_template_page`, `settings_figures_get`, `settings_figures_update`, `settings_figure_templates`, `media_get` | M5 |
+| tools `history_search`, `history_resume`, `history_import`, `history_import_status`, `history_reset_imports`, `settings_semantic_search_get` | M6 |
+| `patterm:settings:summaries:{get,update,test}`, `patterm:debug:log`; tools `project_list` (paired hosts), `bot_*`, `settings_bots_get`, `settings_bots_update`, `routine_run`, `mcp_callback_paste`, `secret_session_list`, `browser_frame`, `browser_state`, `usage_summary`, `settings_usage_plans_get`, `settings_usage_plans_update`, `settings_summaries_get`, `settings_summaries_update`, `settings_summaries_test`, `settings_telemetry_get`, `settings_telemetry_update`, `telemetry_record`, `telemetry_feedback`, `settings_updates_get`, `settings_updates_update`, `settings_updates_check`, `settings_updates_apply` | M7 |
+| `patterm:bootstrap`: declared in `env.d.ts`, never called | dropped |
+
 ## `app/` (root)
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
@@ -254,7 +268,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `WorkbenchRepository.ts` | 541 | Workbench snapshot DTOs and query | M2 | patterm-db | todo | DTOs move to patterm-protocol. |
+| `WorkbenchRepository.ts` | 541 | Workbench snapshot DTOs and query | M2 | patterm-db | partial | DTOs move to patterm-protocol. M1: `workbench::Workbench` snapshots projects and the sidebar (`patterm_protocol::workbench`). |
 
 ## `app/Runtime/`
 
@@ -534,9 +548,9 @@ The milestone column follows the code. These are reported to Harry, not edited i
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `application.ts` | 351 | Route registrar, BROWSER_TOOLS gate, bootstrap, mcp call/help, debug log | M1 | patterm-server | todo | PLAN: typed client API replaces channel names and UI mcp:call; control gate in one place |
+| `application.ts` | 351 | Route registrar, BROWSER_TOOLS gate, bootstrap, mcp call/help, debug log | M1 | patterm-server | partial | PLAN: typed client API replaces channel names and UI mcp:call; control gate in one place. Done: the gate (`socket::Access::Controller`). `bootstrap` is never called and is dropped. mcp call/help and the debug log move with the callers in "Client calls still on `/api/rpc`". |
 | `application.ts` |  | observedRoutes: per-channel telemetry counts | M7 | patterm-server | todo | telemetry |
-| `application.ts` |  | Workbench snapshot/record and terminal input/resize/subscribe/select/search/mouse routes | M2 | patterm-server | todo | Includes the PTY id cache |
+| `application.ts` |  | Workbench snapshot/record and terminal input/resize/subscribe/select/search/mouse routes | M2 | patterm-server | partial | M1: `GET /api/workbench` sends whole snapshots of projects and the sidebar; the client hears `data-changed` `workbench` and reads it again. Left: sessions, processes, worktrees and timers in it, patches, the record read, terminal routes and the PTY id cache. |
 | `application.ts` |  | Appearance, workspace layout, sidebar state settings | M1 | patterm-server | done | `GET`/`PUT /api/settings/{appearance,layout,sidebar}`; contract-tested. |
 | `application.ts` |  | timers:set route | M3 | patterm-server | todo |  |
 | `application.ts` |  | Harness presets and model catalogue routes | M4 | patterm-server | todo |  |
