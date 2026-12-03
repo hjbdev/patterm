@@ -1,0 +1,1547 @@
+{
+  "status": "idle",
+  "messages": [
+    {
+      "id": "<uuid>",
+      "clientMessageId": "00000000-0000-4000-8000-000000000002",
+      "role": "user",
+      "kind": "text",
+      "text": "Shorter",
+      "createdAt": "<time>"
+    },
+    {
+      "id": "<uuid>",
+      "role": "assistant",
+      "kind": "text",
+      "text": "Short.",
+      "createdAt": "<time>"
+    }
+  ],
+  "historyCursor": "<uuid>:206",
+  "usage": {
+    "lastModelActivityAt": "<time>"
+  },
+  "controls": {
+    "selectors": [
+      {
+        "id": "model",
+        "label": "Model",
+        "value": "model-a",
+        "options": [
+          {
+            "value": "model-a",
+            "label": "Model A"
+          },
+          {
+            "value": "model-b",
+            "label": "Model B",
+            "description": "Faster"
+          }
+        ]
+      },
+      {
+        "id": "thought_level",
+        "label": "Thinking",
+        "value": "high",
+        "options": [
+          {
+            "value": "low",
+            "label": "Low"
+          },
+          {
+            "value": "high",
+            "label": "High"
+          }
+        ]
+      },
+      {
+        "id": "mode",
+        "label": "Mode",
+        "value": "auto",
+        "options": [
+          {
+            "value": "default",
+            "label": "Default"
+          },
+          {
+            "value": "auto",
+            "label": "Auto"
+          }
+        ]
+      },
+      {
+        "id": "patterm_mcp",
+        "label": "MCP in Auto",
+        "value": "allow",
+        "options": [
+          {
+            "value": "allow",
+            "label": "Allow MCP tools",
+            "description": "In Auto mode, approve reads and writes on MCP servers supplied to this session. Other tool requests still follow agy permissions."
+          },
+          {
+            "value": "ask",
+            "label": "Ask for MCP tools",
+            "description": "Show native MCP approval requests, including in Auto mode."
+          }
+        ]
+      }
+    ],
+    "commands": [],
+    "revision": "<revision>"
+  },
+  "older": [
+    {
+      "messages": [
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 6.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 7.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 8.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 9.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 10.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 11.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 12.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 13.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 14.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 15.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 16.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 17.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 18.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 19.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 20.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 21.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 22.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 23.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 24.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 25.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 26.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 27.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 28.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 29.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 30.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 31.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 32.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 33.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 34.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 35.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 36.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 37.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 38.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 39.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 40.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 41.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 42.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 43.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 44.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 45.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 46.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 47.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 48.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 49.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 50.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 51.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 52.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 53.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 54.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 55.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 56.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 57.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 58.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 59.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 60.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 61.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 62.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 63.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 64.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 65.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 66.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 67.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 68.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 69.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 70.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 71.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 72.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 73.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 74.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 75.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 76.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 77.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 78.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 79.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 80.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 81.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 82.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 83.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 84.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 85.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 86.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 87.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 88.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 89.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 90.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 91.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 92.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 93.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 94.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 95.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 96.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 97.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 98.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 99.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 100.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 101.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 102.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 103.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 104.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 105.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 106.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 107.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 108.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 109.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 110.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 111.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 112.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 113.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 114.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 115.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 116.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 117.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 118.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 119.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 120.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 121.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 122.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 123.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 124.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 125.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 126.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 127.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 128.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 129.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 130.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 131.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 132.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 133.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 134.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 135.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 136.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 137.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 138.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 139.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 140.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 141.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 142.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 143.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 144.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 145.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 146.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 147.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 148.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 149.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 150.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 151.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 152.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 153.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 154.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 155.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 156.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 157.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 158.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 159.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 160.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 161.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 162.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 163.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 164.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 165.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 166.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 167.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 168.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 169.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 170.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 171.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 172.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 173.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 174.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 175.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 176.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 177.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 178.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 179.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 180.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 181.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 182.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 183.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 184.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 185.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 186.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 187.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 188.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 189.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 190.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 191.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 192.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 193.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 194.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 195.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 196.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 197.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 198.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 199.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 200.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 201.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 202.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 203.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 204.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 205.",
+          "createdAt": "<time>"
+        }
+      ],
+      "cursor": "<uuid>:6"
+    },
+    {
+      "messages": [
+        {
+          "id": "<uuid>",
+          "clientMessageId": "00000000-0000-4000-8000-000000000001",
+          "role": "user",
+          "kind": "text",
+          "text": "Write a lot",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 1.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 2.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 3.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 4.",
+          "createdAt": "<time>"
+        },
+        {
+          "id": "<uuid>",
+          "role": "assistant",
+          "kind": "text",
+          "text": "Line 5.",
+          "createdAt": "<time>"
+        }
+      ]
+    }
+  ]
+}

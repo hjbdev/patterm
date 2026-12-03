@@ -1,0 +1,225 @@
+{
+  "description": "Permissions (shell with a reason, an edit with its diff), a schema form and an ask_question form with paired other fields, left pending in an open turn.",
+  "sessionId": "5e55a0c1-0000-4000-8000-00000000a9e1",
+  "configOptions": [
+    {
+      "id": "model",
+      "name": "Model",
+      "type": "select",
+      "currentValue": "model-a",
+      "options": [
+        {
+          "value": "model-a",
+          "name": "Model A"
+        },
+        {
+          "value": "model-b",
+          "name": "Model B",
+          "description": "Faster"
+        }
+      ]
+    },
+    {
+      "id": "thought_level",
+      "name": "Thinking",
+      "type": "select",
+      "currentValue": "high",
+      "options": [
+        {
+          "group": "Levels",
+          "name": "Levels",
+          "options": [
+            {
+              "value": "low",
+              "name": "Low"
+            },
+            {
+              "value": "high",
+              "name": "High"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mode",
+      "name": "Mode",
+      "type": "select",
+      "currentValue": "default",
+      "options": [
+        {
+          "value": "default",
+          "name": "Default"
+        },
+        {
+          "value": "auto",
+          "name": "Auto"
+        }
+      ]
+    }
+  ],
+  "mcpServers": [],
+  "turns": [
+    {
+      "prompt": "Clean up",
+      "frames": [
+        {
+          "echo": true
+        },
+        {
+          "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+              "type": "text",
+              "text": "Asking first."
+            },
+            "messageId": "m1"
+          }
+        },
+        {
+          "request": {
+            "id": "perm-1",
+            "method": "session/request_permission",
+            "params": {
+              "sessionId": "5e55a0c1-0000-4000-8000-00000000a9e1",
+              "toolCall": {
+                "toolCallId": "cmd-1",
+                "title": "Run rm -rf build",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {
+                  "CommandLine": "rm -rf build",
+                  "Reason": "Clean the build"
+                }
+              },
+              "options": [
+                {
+                  "optionId": "once",
+                  "name": "Allow once",
+                  "kind": "allow_once"
+                },
+                {
+                  "optionId": "always",
+                  "name": "Always allow",
+                  "kind": "allow_always"
+                },
+                {
+                  "optionId": "no",
+                  "name": "Reject",
+                  "kind": "reject_once"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "id": "perm-2",
+            "method": "session/request_permission",
+            "params": {
+              "sessionId": "5e55a0c1-0000-4000-8000-00000000a9e1",
+              "toolCall": {
+                "toolCallId": "edit-2",
+                "title": "Edit a.ts",
+                "kind": "edit",
+                "status": "pending",
+                "locations": [
+                  {
+                    "path": "src/a.ts"
+                  }
+                ],
+                "content": [
+                  {
+                    "type": "diff",
+                    "path": "src/a.ts",
+                    "oldText": null,
+                    "newText": "one\ntwo\n"
+                  }
+                ]
+              },
+              "options": [
+                {
+                  "optionId": "once",
+                  "name": "Allow",
+                  "kind": "allow_once"
+                },
+                {
+                  "optionId": "no",
+                  "name": "Reject",
+                  "kind": "reject_once"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "ask-1",
+            "title": "Ask",
+            "kind": "other",
+            "status": "in_progress",
+            "name": "ask_question",
+            "rawInput": {}
+          }
+        },
+        {
+          "request": {
+            "id": "form-1",
+            "method": "elicitation/create",
+            "params": {
+              "sessionId": "5e55a0c1-0000-4000-8000-00000000a9e1",
+              "toolCallId": "ask-1",
+              "message": "Which branch?",
+              "requestedSchema": {
+                "type": "object",
+                "properties": {
+                  "branch": {
+                    "type": "string",
+                    "enum": [
+                      "main",
+                      "dev"
+                    ],
+                    "title": "Branch"
+                  },
+                  "branch_other": {
+                    "type": "string",
+                    "title": "Other"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "request": {
+            "id": "form-2",
+            "method": "elicitation/create",
+            "params": {
+              "sessionId": "5e55a0c1-0000-4000-8000-00000000a9e1",
+              "message": "Pick a size",
+              "title": "Size",
+              "requestedSchema": {
+                "type": "object",
+                "properties": {
+                  "size": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5
+                  },
+                  "note": {
+                    "type": "string",
+                    "description": "Why"
+                  }
+                },
+                "required": [
+                  "size"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

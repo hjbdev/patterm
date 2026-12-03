@@ -3,6 +3,7 @@
 //! ACP is a native CLI transport, not a model API. Patterm advertises no
 //! filesystem or terminal capabilities: the agent owns its tools and sandbox.
 
+pub mod projection;
 mod protocol;
 mod receipt;
 mod rpc;

@@ -1,0 +1,237 @@
+{
+  "status": "idle",
+  "messages": [
+    {
+      "id": "<uuid>",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001",
+      "role": "user",
+      "kind": "text",
+      "text": "Tidy the notes",
+      "createdAt": "<time>"
+    },
+    {
+      "id": "<uuid>",
+      "role": "assistant",
+      "kind": "reasoning",
+      "text": "Looking at the notes.",
+      "createdAt": "<time>"
+    },
+    {
+      "id": "<uuid>",
+      "role": "assistant",
+      "kind": "text",
+      "text": "I will tidy them.",
+      "createdAt": "<time>"
+    },
+    {
+      "id": "<uuid>",
+      "role": "assistant",
+      "kind": "text",
+      "text": "",
+      "createdAt": "<time>",
+      "attachments": [
+        {
+          "type": "image",
+          "mime": "image/png",
+          "sha256": "6b7fa434f92a8b80aab02d9bf1a12e49ffcae424e4013a1c4f68b67e3d2bbcd0"
+        }
+      ]
+    },
+    {
+      "id": "tool:edit-1",
+      "role": "assistant",
+      "kind": "tool",
+      "text": "Edited notes.md",
+      "createdAt": "<time>",
+      "completedAt": "<time>",
+      "tool": {
+        "name": "replace_file_content",
+        "input": {
+          "Path": "notes.md",
+          "Instruction": "tidy",
+          "path": "notes.md"
+        },
+        "state": {
+          "status": "completed"
+        }
+      }
+    },
+    {
+      "id": "tool:mcp-1",
+      "role": "assistant",
+      "kind": "tool",
+      "text": "Use short lines.",
+      "createdAt": "<time>",
+      "completedAt": "<time>",
+      "tool": {
+        "name": "mcp_docs_search",
+        "input": {
+          "query": "style"
+        },
+        "state": {
+          "status": "completed",
+          "output": {
+            "content": [
+              {
+                "type": "text",
+                "text": "Use short lines."
+              }
+            ]
+          }
+        },
+        "server": "docs",
+        "tool": "search"
+      }
+    },
+    {
+      "id": "tool:run-1",
+      "role": "assistant",
+      "kind": "tool",
+      "text": "",
+      "createdAt": "<time>",
+      "tool": {
+        "name": "run_command",
+        "input": {
+          "CommandLine": "npm run watch",
+          "Cwd": "."
+        },
+        "state": {
+          "status": "in_progress"
+        }
+      }
+    },
+    {
+      "id": "<uuid>",
+      "role": "assistant",
+      "kind": "text",
+      "text": "Watching for changes.",
+      "createdAt": "<time>"
+    },
+    {
+      "id": "<uuid>",
+      "role": "assistant",
+      "kind": "text",
+      "text": "Run joined.",
+      "createdAt": "<time>"
+    },
+    {
+      "id": "tool:late-1",
+      "role": "assistant",
+      "kind": "tool",
+      "text": "",
+      "createdAt": "<time>",
+      "tool": {
+        "name": "view_file",
+        "input": {
+          "path": "later.md"
+        },
+        "state": {
+          "status": "failed",
+          "error": "Antigravity ended the turn before this tool started"
+        }
+      },
+      "completedAt": "<time>"
+    },
+    {
+      "id": "<uuid>",
+      "role": "assistant",
+      "kind": "notice",
+      "level": "warning",
+      "text": "Antigravity stopped at its token limit."
+    }
+  ],
+  "usage": {
+    "contextTokens": 5000,
+    "contextWindow": 100000,
+    "inputTokens": 120,
+    "outputTokens": 30,
+    "lastModelActivityAt": "<time>"
+  },
+  "tasks": [
+    {
+      "id": "tool:run-1",
+      "label": "npm run watch",
+      "kind": "local_bash",
+      "status": "running",
+      "stoppable": true
+    }
+  ],
+  "controls": {
+    "selectors": [
+      {
+        "id": "model",
+        "label": "Model",
+        "value": "model-a",
+        "options": [
+          {
+            "value": "model-a",
+            "label": "Model A"
+          },
+          {
+            "value": "model-b",
+            "label": "Model B",
+            "description": "Faster"
+          }
+        ]
+      },
+      {
+        "id": "thought_level",
+        "label": "Thinking",
+        "value": "high",
+        "options": [
+          {
+            "value": "low",
+            "label": "Low"
+          },
+          {
+            "value": "high",
+            "label": "High"
+          }
+        ]
+      },
+      {
+        "id": "mode",
+        "label": "Mode",
+        "value": "auto",
+        "options": [
+          {
+            "value": "default",
+            "label": "Default"
+          },
+          {
+            "value": "auto",
+            "label": "Auto"
+          }
+        ]
+      },
+      {
+        "id": "patterm_mcp",
+        "label": "MCP in Auto",
+        "value": "allow",
+        "options": [
+          {
+            "value": "allow",
+            "label": "Allow MCP tools",
+            "description": "In Auto mode, approve reads and writes on MCP servers supplied to this session. Other tool requests still follow agy permissions."
+          },
+          {
+            "value": "ask",
+            "label": "Ask for MCP tools",
+            "description": "Show native MCP approval requests, including in Auto mode."
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "name": "compact",
+        "description": "Compact the conversation"
+      },
+      {
+        "name": "help",
+        "description": ""
+      }
+    ],
+    "revision": "<revision>"
+  }
+}

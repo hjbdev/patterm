@@ -301,23 +301,25 @@ impl State {
             self.update_status();
         }
         if !self.tools.contains_key(id) {
-            self.new_assistant_row();
+            // Recorded before its row counts, so a tool that starts running
+            // is never taken for a command the reply has moved past.
             self.tool_order.push(id.to_owned());
             self.tools.insert(
                 id.to_owned(),
                 Tool {
                     name: None,
                     kind: None,
-                    input: None,
+                    input: update.raw_input.clone(),
                     status,
                     text: String::new(),
-                    row: self.rows,
+                    row: self.rows + 1,
                 },
             );
             if self.tool_order.len() > MAX_TRACKED_TOOLS {
                 let oldest = self.tool_order.remove(0);
                 self.tools.remove(&oldest);
             }
+            self.new_assistant_row();
         }
         let output = update.content.as_ref().map(|content| {
             content
