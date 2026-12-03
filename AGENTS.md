@@ -118,7 +118,7 @@ Harnesses without native code mode (Antigravity, Codex, and Claude) declare
 Patterm's core orchestration tools directly plus `help` and `execute`, running
 peripheral Patterm tools and code-mode external MCP servers inside a confined
 Psychoscript sandbox with per-tool permissions. OpenCode keeps its native code
-mode. Both shims, `mcp/shim.ts` and the native `patterm_mcp.rs`, implement the
+mode. Both shims, `mcp/shim.ts` and the native `patterm-mcp-shim`, implement the
 core tool filter and must stay in step.
 
 Every tool name is snake_case, so it reads the same in every harness. Never

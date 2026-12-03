@@ -1,0 +1,25 @@
+[package]
+name = "patterm-mcp-shim"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Harnesses launch `patterm-mcp`; the TypeScript server looks for it beside
+# the terminal sidecar.
+[[bin]]
+name = "patterm-mcp"
+path = "src/main.rs"
+
+[dependencies]
+patterm-protocol = { workspace = true }
+
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[lints]
+workspace = true

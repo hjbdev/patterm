@@ -10,10 +10,6 @@ publish.workspace = true
 name = "patterm-terminal-core"
 path = "src/main.rs"
 
-[[bin]]
-name = "patterm-mcp"
-path = "src/bin/patterm_mcp.rs"
-
 # alacritty_terminal comes from vendor/ through the workspace's [patch.crates-io].
 [dependencies]
 alacritty_terminal = "0.26.0"

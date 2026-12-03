@@ -9,16 +9,16 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{self, Command};
 #[cfg(windows)]
 use std::process::Stdio;
+use std::process::{self, Command};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
-use serde_json::{json, Map, Value};
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Map, Value, json};
 
 const DISCONNECTED_MESSAGE: &str =
     "Patterm disconnected before responding. The command may have run and was not retried.";
@@ -35,15 +35,47 @@ struct EnvConfig {
     node_path: String,
 }
 
+/// The agent's MCP identity: from the private file the server names in
+/// `PATTERM_MCP_IDENTITY_FILE`, which keeps it out of the environment other
+/// processes can read, else from `PATTERM_MCP_IDENTITY`. A file others can
+/// read, or one that can't be read, is refused, so calls carry no identity.
+fn identity() -> Option<String> {
+    let file = env::var("PATTERM_MCP_IDENTITY_FILE")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let Some(file) = file else {
+        return env::var("PATTERM_MCP_IDENTITY")
+            .ok()
+            .filter(|s| !s.is_empty());
+    };
+    match read_identity_file(Path::new(&file)) {
+        Ok(identity) => Some(identity).filter(|s| !s.is_empty()),
+        Err(error) => {
+            eprintln!("patterm-mcp: ignoring the identity file {file}: {error:#}");
+            None
+        }
+    }
+}
+
+fn read_identity_file(path: &Path) -> Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            bail!("it is readable by other users (mode {:o})", mode & 0o777);
+        }
+    }
+    Ok(std::fs::read_to_string(path)?.trim().to_owned())
+}
+
 impl EnvConfig {
     fn from_env() -> Self {
         let socket_path = env::var("PATTERM_MCP_SOCKET")
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(default_socket_path);
-        let identity = env::var("PATTERM_MCP_IDENTITY")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let identity = identity();
         let opencode_bridge = env::var("PATTERM_OPENCODE_BRIDGE")
             .ok()
             .filter(|s| !s.is_empty());
@@ -176,16 +208,16 @@ mod ipc {
     use std::os::windows::io::IntoRawHandle;
     use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
         FALSE, HANDLE, TRUE,
     };
-    use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile, FILE_FLAG_OVERLAPPED};
-    use windows_sys::Win32::System::Threading::CreateEventW;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, ReadFile, WriteFile};
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::CreateEventW;
 
     const PIPE_PREFIX: &str = r"\\.\pipe\";
 
@@ -200,9 +232,9 @@ mod ipc {
         };
         let normalized = normalize_path(&abs);
         let lower = normalized.to_string_lossy().to_lowercase();
-        let dir = Path::new(&lower)
-            .parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path needs a parent"))?;
+        let dir = Path::new(&lower).parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "socket path needs a parent")
+        })?;
         let key_path = dir.join(".ipc-key");
         let key = fs::read_to_string(&key_path)?.trim().to_string();
         let mut input = Vec::with_capacity(key.len() + lower.len());
@@ -413,8 +445,9 @@ mod ipc {
                 }
             }
             let mut transferred: u32 = 0;
-            if unsafe { GetOverlappedResult(self.handle.handle, &overlapped, &mut transferred, TRUE) }
-                == 0
+            if unsafe {
+                GetOverlappedResult(self.handle.handle, &overlapped, &mut transferred, TRUE)
+            } == 0
             {
                 let err = io::Error::last_os_error();
                 return if is_pipe_eof(&err) || self.handle.is_closed() {
@@ -456,8 +489,9 @@ mod ipc {
                 }
             }
             let mut transferred: u32 = 0;
-            if unsafe { GetOverlappedResult(self.handle.handle, &overlapped, &mut transferred, TRUE) }
-                == 0
+            if unsafe {
+                GetOverlappedResult(self.handle.handle, &overlapped, &mut transferred, TRUE)
+            } == 0
             {
                 return Err(io::Error::last_os_error());
             }
@@ -539,7 +573,7 @@ impl PersistentSocket {
     }
 
     fn send_cancel(&self, cancel_id: u64) {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(ref mut writer) = guard.writer {
             let line = serde_json::to_string(&json!({
                 "version": 2,
@@ -556,12 +590,16 @@ impl PersistentSocket {
         }
     }
 
-    fn request_with_id<F>(&self, mut payload: Map<String, Value>, on_id: F) -> Result<SocketResponse>
+    fn request_with_id<F>(
+        &self,
+        mut payload: Map<String, Value>,
+        on_id: F,
+    ) -> Result<SocketResponse>
     where
         F: FnOnce(u64),
     {
         let (rx, id) = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.writer.is_none() {
                 let (reader, writer) = connect_ipc(&self.socket_path)
                     .with_context(|| format!("failed to connect to {}", self.socket_path))?;
@@ -589,7 +627,12 @@ impl PersistentSocket {
                                 if value.get("event").and_then(Value::as_str)
                                     == Some("catalog_changed")
                                 {
-                                    if state.lock().unwrap().generation != generation {
+                                    if state
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .generation
+                                        != generation
+                                    {
                                         break;
                                     }
                                     if let Some(ref tx) = notify {
@@ -597,7 +640,7 @@ impl PersistentSocket {
                                     }
                                     continue;
                                 }
-                                let mut s = state.lock().unwrap();
+                                let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
                                 if s.generation != generation {
                                     break;
                                 }
@@ -618,10 +661,8 @@ impl PersistentSocket {
                                                 .get("push")
                                                 .and_then(Value::as_bool)
                                                 .unwrap_or(false);
-                                            let result = value
-                                                .get("result")
-                                                .cloned()
-                                                .unwrap_or(Value::Null);
+                                            let result =
+                                                value.get("result").cloned().unwrap_or(Value::Null);
                                             let _ = tx.send(Ok(SocketResponse { result, push }));
                                         }
                                     }
@@ -629,7 +670,7 @@ impl PersistentSocket {
                             }
                         }
                     }
-                    let mut s = state.lock().unwrap();
+                    let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
                     if s.generation == generation {
                         s.writer = None;
                         s.subscribed = false;
@@ -678,7 +719,7 @@ impl PersistentSocket {
             Ok(Ok(resp)) => Ok(resp),
             Ok(Err(msg)) => Err(anyhow!(msg)),
             Err(_) => {
-                let mut guard = self.state.lock().unwrap();
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.pending.remove(&id);
                 guard.fifo_order.retain(|&x| x != id);
                 Err(anyhow!(DISCONNECTED_MESSAGE))
@@ -688,7 +729,7 @@ impl PersistentSocket {
 
     fn subscribe_catalog_if_needed(&self, cfg: &EnvConfig) {
         let should_subscribe = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.writer.is_some() && !guard.subscribed {
                 guard.subscribed = true;
                 true
@@ -713,16 +754,12 @@ impl PersistentSocket {
 }
 
 #[cfg(unix)]
-fn connect_ipc(
-    socket_path: &str,
-) -> io::Result<(Box<dyn io::Read + Send>, Box<dyn Write + Send>)> {
+fn connect_ipc(socket_path: &str) -> io::Result<(Box<dyn io::Read + Send>, Box<dyn Write + Send>)> {
     ipc::IpcReader::connect(socket_path)
 }
 
 #[cfg(windows)]
-fn connect_ipc(
-    socket_path: &str,
-) -> io::Result<(Box<dyn io::Read + Send>, Box<dyn Write + Send>)> {
+fn connect_ipc(socket_path: &str) -> io::Result<(Box<dyn io::Read + Send>, Box<dyn Write + Send>)> {
     ipc::connect(socket_path)
 }
 
@@ -766,7 +803,9 @@ fn attach_auth(
 // --- One-shot modes ---
 
 fn run_print_headers(cfg: &EnvConfig, op: &str, args: &[String]) -> Result<()> {
-    let server_id = args.first().ok_or_else(|| anyhow!("missing MCP server ID"))?;
+    let server_id = args
+        .first()
+        .ok_or_else(|| anyhow!("missing MCP server ID"))?;
     let sock = PersistentSocket::new(cfg.socket_path.clone(), None);
     let mut req = Map::new();
     req.insert("op".to_string(), json!(op));
@@ -792,9 +831,9 @@ fn enable_kill_on_exit_job() {
     use std::ptr;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -822,7 +861,9 @@ fn enable_kill_on_exit_job() {
 }
 
 fn run_mcp_exec(cfg: &EnvConfig, args: &[String]) -> Result<()> {
-    let server_id = args.first().ok_or_else(|| anyhow!("missing MCP server ID"))?;
+    let server_id = args
+        .first()
+        .ok_or_else(|| anyhow!("missing MCP server ID"))?;
     let sock = PersistentSocket::new(cfg.socket_path.clone(), None);
     let mut req = Map::new();
     req.insert("op".to_string(), json!("mcp-exec"));
@@ -890,14 +931,22 @@ fn run_mcp_exec(cfg: &EnvConfig, args: &[String]) -> Result<()> {
 }
 
 fn run_mcp_bridge(cfg: &EnvConfig, args: &[String]) -> Result<()> {
-    let server_id = args.first().ok_or_else(|| anyhow!("missing MCP server ID"))?;
+    let server_id = args
+        .first()
+        .ok_or_else(|| anyhow!("missing MCP server ID"))?;
     let js_shim = cfg.js_shim.clone().or_else(|| {
         let exe = env::current_exe().ok()?;
         let dir = exe.parent()?;
         for candidate in [
             dir.join("patterm-mcp.js"),
             dir.join("..").join("mcp").join("patterm-mcp.js"),
-            dir.join("..").join("..").join("..").join("..").join("dist").join("mcp").join("patterm-mcp.js"),
+            dir.join("..")
+                .join("..")
+                .join("..")
+                .join("..")
+                .join("dist")
+                .join("mcp")
+                .join("patterm-mcp.js"),
         ] {
             if candidate.exists() {
                 return Some(candidate.to_string_lossy().into_owned());
@@ -998,37 +1047,8 @@ fn parse_catalogue(value: Value) -> Result<Vec<ToolDescriptor>> {
 // Harnesses without native code mode (Antigravity, Codex, Claude) declare
 // Patterm's core orchestration tools directly plus `help` and `execute`,
 // routing peripheral Patterm tools and external MCP servers through code mode.
-// Keep in step with mcp/shim.ts.
-const CORE_TOOLS: &[&str] = &[
-    "help",
-    "execute",
-    "whoami",
-    "get_project_status",
-    "session_context",
-    "list_processes",
-    "spawn_agent",
-    "spawn_process",
-    "send_message",
-    "report_to_parent",
-    "notify_user",
-    "request_close",
-    "close_process",
-    "get_conversation_output",
-    "get_process_output",
-    "timer_fire_when_reported_any",
-    "timer_fire_when_reported_all",
-    "status_set",
-    "reference_attach",
-    "worktree_create",
-    "assistant_memory_search",
-    "stay_quiet",
-    "parent_request_reply",
-    "agent_request_reply",
-    "discord_reply",
-    "assistant_overview",
-    "assistant_memory_read",
-    "assistant_memory_write",
-];
+// mcp/shim.ts keeps its own copy in step.
+use patterm_protocol::mcp::CORE_TOOLS;
 
 // The tools this session declares to its client.
 fn advertised(tools: Vec<ToolDescriptor>, code_mode: bool) -> Vec<ToolDescriptor> {
@@ -1070,24 +1090,23 @@ fn advertised_schema(schema: &Value) -> Value {
         if matches!(
             key.as_str(),
             "properties" | "patternProperties" | "$defs" | "definitions"
-        ) {
-            if let Some(map) = value.as_object() {
-                let mut inner = Map::new();
-                for (name, entry) in map {
-                    inner.insert(name.clone(), advertised_schema(entry));
-                }
-                result.insert(key.clone(), Value::Object(inner));
-                continue;
+        ) && let Some(map) = value.as_object()
+        {
+            let mut inner = Map::new();
+            for (name, entry) in map {
+                inner.insert(name.clone(), advertised_schema(entry));
             }
+            result.insert(key.clone(), Value::Object(inner));
+            continue;
         }
-        if matches!(key.as_str(), "anyOf" | "oneOf" | "allOf" | "prefixItems") {
-            if let Some(list) = value.as_array() {
-                result.insert(
-                    key.clone(),
-                    Value::Array(list.iter().map(advertised_schema).collect()),
-                );
-                continue;
-            }
+        if matches!(key.as_str(), "anyOf" | "oneOf" | "allOf" | "prefixItems")
+            && let Some(list) = value.as_array()
+        {
+            result.insert(
+                key.clone(),
+                Value::Array(list.iter().map(advertised_schema).collect()),
+            );
+            continue;
         }
         if matches!(
             key.as_str(),
@@ -1158,15 +1177,19 @@ fn validate_arguments(schema: &Value, args: &Value) -> std::result::Result<(), S
         };
         if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
             for field in required {
-                if let Some(name) = field.as_str() {
-                    if !args_obj.contains_key(name) {
-                        return Err(format!("missing required property '{name}'"));
-                    }
+                if let Some(name) = field.as_str()
+                    && !args_obj.contains_key(name)
+                {
+                    return Err(format!("missing required property '{name}'"));
                 }
             }
         }
         let props = schema_obj.get("properties").and_then(Value::as_object);
-        if schema_obj.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+        if schema_obj
+            .get("additionalProperties")
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
             for key in args_obj.keys() {
                 if !props.is_some_and(|p| p.contains_key(key)) {
                     return Err(format!("unexpected property '{key}'"));
@@ -1207,12 +1230,9 @@ fn validate_value(
     if let (Some(min_len), Some(s)) = (
         prop_schema.get("minLength").and_then(Value::as_u64),
         value.as_str(),
-    ) {
-        if (s.chars().count() as u64) < min_len {
-            return Err(format!(
-                "property '{key}' must have length >= {min_len}"
-            ));
-        }
+    ) && (s.chars().count() as u64) < min_len
+    {
+        return Err(format!("property '{key}' must have length >= {min_len}"));
     }
     Ok(())
 }
@@ -1259,10 +1279,10 @@ impl CatalogueState {
         if self.noticed.as_ref() == Some(&self.signatures) {
             return None;
         }
-        if let Some(changed_at) = self.changed_at {
-            if changed_at.elapsed() < Duration::from_millis(grace_ms) {
-                return None;
-            }
+        if let Some(changed_at) = self.changed_at
+            && changed_at.elapsed() < Duration::from_millis(grace_ms)
+        {
+            return None;
         }
         if listed == &self.signatures {
             return None;
@@ -1285,7 +1305,7 @@ fn fetch_catalogue(sock: &PersistentSocket, cfg: &EnvConfig) -> Result<Vec<ToolD
 
 fn write_json_line(out: &Arc<Mutex<io::Stdout>>, value: &Value) {
     if let Ok(line) = serde_json::to_string(value) {
-        let mut guard = out.lock().unwrap();
+        let mut guard = out.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = guard.write_all(line.as_bytes());
         let _ = guard.write_all(b"\n");
         let _ = guard.flush();
@@ -1320,7 +1340,10 @@ fn run_stdio_server(cfg: EnvConfig) -> Result<()> {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 if let Ok(next) = fetch_catalogue(&sock, &cfg) {
-                    let changed = catalogue.lock().unwrap().update(next, cfg.gateway);
+                    let changed = catalogue
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .update(next, cfg.gateway);
                     if changed {
                         write_json_line(
                             &stdout,
@@ -1357,26 +1380,26 @@ fn run_stdio_server(cfg: EnvConfig) -> Result<()> {
         };
         let id = msg.get("id").cloned();
         let Some(req_id) = id else {
-            if method == "notifications/cancelled" {
-                if let Some(target) = msg.get("params").and_then(|p| p.get("requestId")) {
-                    let key = serde_json::to_string(target).unwrap_or_default();
-                    let sock_id = {
-                        let mut map = inflight.lock().unwrap();
-                        match map.get_mut(&key) {
-                            Some(InflightCall::Starting { cancelled }) => {
-                                *cancelled = true;
-                                None
-                            }
-                            Some(InflightCall::Running { sock_id, cancelled }) => {
-                                *cancelled = true;
-                                Some(*sock_id)
-                            }
-                            None => None,
+            if method == "notifications/cancelled"
+                && let Some(target) = msg.get("params").and_then(|p| p.get("requestId"))
+            {
+                let key = serde_json::to_string(target).unwrap_or_default();
+                let sock_id = {
+                    let mut map = inflight.lock().unwrap_or_else(PoisonError::into_inner);
+                    match map.get_mut(&key) {
+                        Some(InflightCall::Starting { cancelled }) => {
+                            *cancelled = true;
+                            None
                         }
-                    };
-                    if let Some(sock_id) = sock_id {
-                        sock.send_cancel(sock_id);
+                        Some(InflightCall::Running { sock_id, cancelled }) => {
+                            *cancelled = true;
+                            Some(*sock_id)
+                        }
+                        None => None,
                     }
+                };
+                if let Some(sock_id) = sock_id {
+                    sock.send_cancel(sock_id);
                 }
             }
             continue;
@@ -1418,7 +1441,7 @@ fn run_stdio_server(cfg: EnvConfig) -> Result<()> {
             }
             "tools/list" => {
                 let tools_json: Vec<Value> = {
-                    let mut guard = catalogue.lock().unwrap();
+                    let mut guard = catalogue.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.listed = Some(guard.signatures.clone());
                     guard
                         .tools
@@ -1455,7 +1478,7 @@ fn run_stdio_server(cfg: EnvConfig) -> Result<()> {
                 let req_key = serde_json::to_string(&req_id).unwrap_or_default();
                 inflight
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .insert(req_key.clone(), InflightCall::Starting { cancelled: false });
                 let sock = Arc::clone(&sock);
                 let catalogue = Arc::clone(&catalogue);
@@ -1491,6 +1514,10 @@ enum InflightCall {
     Running { sock_id: u64, cancelled: bool },
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call's request, connection and shared state, passed to its worker thread"
+)]
 fn handle_tool_call(
     req_id: Value,
     req_key: &str,
@@ -1507,14 +1534,21 @@ fn handle_tool_call(
     }
     impl Drop for InflightGuard<'_> {
         fn drop(&mut self) {
-            self.map.lock().unwrap().remove(self.key);
+            self.map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(self.key);
         }
     }
     let _guard = InflightGuard {
         map: inflight,
         key: req_key,
     };
-    let is_cancelled = || match inflight.lock().unwrap().get(req_key) {
+    let is_cancelled = || match inflight
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(req_key)
+    {
         Some(InflightCall::Starting { cancelled })
         | Some(InflightCall::Running { cancelled, .. }) => *cancelled,
         None => true,
@@ -1534,12 +1568,15 @@ fn handle_tool_call(
     let meta = params.get("_meta").and_then(Value::as_object);
 
     let tool = {
-        let guard = catalogue.lock().unwrap();
+        let guard = catalogue.lock().unwrap_or_else(PoisonError::into_inner);
         guard.by_name.get(&name).cloned()
     };
 
     let Some(tool) = tool else {
-        let notice = catalogue.lock().unwrap().pending_notice(cfg.relist_grace_ms);
+        let notice = catalogue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_notice(cfg.relist_grace_ms);
         let mut message = format!("Tool {name} not found");
         if let Some(n) = notice {
             message.push_str("\n\n");
@@ -1565,7 +1602,11 @@ fn handle_tool_call(
             "type": "text",
             "text": format!("Invalid arguments for tool {name}: {reason}")
         })];
-        if let Some(notice) = catalogue.lock().unwrap().pending_notice(cfg.relist_grace_ms) {
+        if let Some(notice) = catalogue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_notice(cfg.relist_grace_ms)
+        {
             content.push(json!({ "type": "text", "text": notice }));
         }
         write_json_line(
@@ -1592,7 +1633,7 @@ fn handle_tool_call(
 
     match sock.request_with_id(req, |sock_id| {
         let already_cancelled = {
-            let mut map = inflight.lock().unwrap();
+            let mut map = inflight.lock().unwrap_or_else(PoisonError::into_inner);
             match map.get_mut(req_key) {
                 Some(entry) => {
                     let cancelled = match entry {
@@ -1614,7 +1655,11 @@ fn handle_tool_call(
                 return;
             }
             let mut content = format_tool_content(resp.result);
-            if let Some(notice) = catalogue.lock().unwrap().pending_notice(cfg.relist_grace_ms) {
+            if let Some(notice) = catalogue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending_notice(cfg.relist_grace_ms)
+            {
                 content.push(json!({ "type": "text", "text": notice }));
             }
             write_json_line(
@@ -1643,7 +1688,11 @@ fn send_tool_error(
     cfg: &EnvConfig,
 ) {
     let mut content = vec![json!({ "type": "text", "text": message })];
-    if let Some(notice) = catalogue.lock().unwrap().pending_notice(cfg.relist_grace_ms) {
+    if let Some(notice) = catalogue
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pending_notice(cfg.relist_grace_ms)
+    {
         content.push(json!({ "type": "text", "text": notice }));
     }
     write_json_line(
@@ -1667,23 +1716,23 @@ fn format_tool_content(result: Value) -> Vec<Value> {
                 .unwrap_or_else(|_| "{}".to_string());
             let mut content = vec![json!({ "type": "text", "text": text })];
             for image in images {
-                if let Some(img) = image.as_object() {
-                    if let (Some(data), Some(mime)) = (
+                if let Some(img) = image.as_object()
+                    && let (Some(data), Some(mime)) = (
                         img.get("data").and_then(Value::as_str),
                         img.get("mimeType").and_then(Value::as_str),
-                    ) {
-                        content.push(json!({
-                            "type": "image",
-                            "data": data,
-                            "mimeType": mime
-                        }));
-                    }
+                    )
+                {
+                    content.push(json!({
+                        "type": "image",
+                        "data": data,
+                        "mimeType": mime
+                    }));
                 }
             }
             return content;
         }
-        let text = serde_json::to_string_pretty(&Value::Object(obj))
-            .unwrap_or_else(|_| "{}".to_string());
+        let text =
+            serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string());
         return vec![json!({ "type": "text", "text": text })];
     }
     let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "null".to_string());

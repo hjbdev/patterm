@@ -8,6 +8,7 @@ default-members = [
     "crates/patterm-harness",
     "crates/patterm-history",
     "crates/patterm-host",
+    "crates/patterm-mcp-shim",
     "crates/patterm-protocol",
     "crates/patterm-server",
     "crates/patterm-terminal",
