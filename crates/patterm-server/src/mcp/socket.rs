@@ -256,8 +256,10 @@ async fn serve(
                 if let Some(call) =
                     key(&request.cancel_id).and_then(|key| lock(&calls).remove(&key))
                 {
-                    call.task.abort();
+                    // A call that already claimed its reply may be waiting
+                    // to send it; leave that one to finish.
                     if Running::settle(&call.settled) {
+                        call.task.abort();
                         let _ = replies
                             .send(failed(&request.cancel_id, "MCP request cancelled"))
                             .await;
