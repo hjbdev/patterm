@@ -96,8 +96,9 @@ survives only in `resources/js` (the Vue client) until Rune replaces it.
   and writes that need ordering and control ownership.
 - **Concurrency classes on the socket:** ordered per-process writes, where
   `integrated_interrupt` overtakes an in-flight `integrated_send`; concurrent
-  requests that never block the ordered lane (conversation subscriptions with
-  their snapshot reads, up to 4 at once); presence, unordered.
+  requests (conversation subscriptions with their snapshot reads, up to 4 at
+  once per client; as in TS, a fifth waits in the ordered lane, and M4 decides
+  whether to keep that, add a bounded lane or refuse); presence, unordered.
 - **Bounds (AGENTS.md):** slow consumers are disconnected and resynchronised,
   never buffered without a bound. Replies over the socket stay small; anything
   large goes over HTTP.

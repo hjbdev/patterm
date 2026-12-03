@@ -4,11 +4,11 @@ import type { SidebarState } from "./settings";
 
 export type ProjectWorkbench = { project: Project, };
 
-export type WorkbenchSnapshot = {
+export type WorkbenchSnapshot = { 
 /**
  * The server instance. A restarted server has a new one.
  */
-epoch: string,
+epoch: string, 
 /**
  * Counts changes within an epoch.
  */
