@@ -1,0 +1,128 @@
+//! Orientation in the caller's project: `get_project_status`.
+//! `session_context` joins it once part 2's session worktrees are in.
+
+use laravel::db;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::meta::{Identity, ProjectMeta};
+use crate::database::APP_READ;
+use crate::mcp::callers::bot_purview;
+use crate::mcp::listing::{self, Active, Listed};
+use crate::mcp::{Call, Caller, Registry};
+
+pub fn register(registry: &mut Registry) {
+    registry
+        .tool(
+            "get_project_status",
+            "cli.project",
+            "Return project, caller, and process orientation.",
+        )
+        .reads()
+        .handle(project_status);
+}
+
+/// The TypeScript schema was `{type: "object"}`: `project_id`, for callers
+/// that pick their project, isn't advertised.
+#[derive(Deserialize, JsonSchema)]
+struct StatusArgs {
+    #[schemars(skip)]
+    project_id: Option<String>,
+}
+
+async fn project_status(call: Call, args: StatusArgs) -> laravel::Result<Value> {
+    let caller = &call.caller;
+    let explicit = args.project_id.as_deref().filter(|id| !id.is_empty());
+    if caller.has_workspace_scope() && explicit.is_none() {
+        return workspace_overview(caller).await;
+    }
+    if caller.is_bot() && explicit.is_none() {
+        return bot_overview(caller).await;
+    }
+    // A project agent always sees its own project, whatever it passes.
+    let project_id = if caller.picks_project() {
+        caller.project_for(explicit).await?
+    } else {
+        Some(caller.project_id.clone())
+    };
+    let processes =
+        listing::project_status(project_id.as_deref(), caller.process_id.as_deref()).await?;
+    Ok(serde_json::to_value(Status {
+        project: match project_id.as_deref() {
+            Some(project_id) => project_meta(project_id).await?,
+            None => None,
+        },
+        caller: Identity::of(caller),
+        current_process_id: caller.process_id.clone().unwrap_or_default(),
+        processes,
+    })?)
+}
+
+#[derive(Serialize)]
+struct Status {
+    project: Option<ProjectMeta>,
+    caller: Identity,
+    current_process_id: String,
+    processes: Vec<Listed>,
+}
+
+async fn project_meta(project_id: &str) -> laravel::Result<Option<ProjectMeta>> {
+    let path: Option<String> = db::connection(APP_READ)?
+        .query("select path from projects where id = ?")
+        .bind(project_id)
+        .scalar()
+        .await?;
+    Ok(path.map(|path| ProjectMeta {
+        key: project_id.to_owned(),
+        path,
+    }))
+}
+
+#[derive(Serialize)]
+struct Overview {
+    project_id: String,
+    name: String,
+    path: String,
+    processes: Vec<Active>,
+}
+
+/// The owner's projects and what runs in each, oldest first.
+async fn overviews(keep: impl Fn(&str) -> bool) -> laravel::Result<Vec<Overview>> {
+    let mut overviews = Vec::new();
+    for project in crate::projects::list().await? {
+        if !keep(&project.id) {
+            continue;
+        }
+        overviews.push(Overview {
+            processes: listing::active(&project.id).await?,
+            project_id: project.id,
+            name: project.name,
+            path: project.path,
+        });
+    }
+    Ok(overviews)
+}
+
+/// The assistant's and workspace routines' view: every project. Open
+/// notifications join it when notifications are ported.
+async fn workspace_overview(caller: &Caller) -> laravel::Result<Value> {
+    Ok(json!({
+        "current_process_id": caller.process_id.clone().unwrap_or_default(),
+        "projects": overviews(|_| true).await?,
+    }))
+}
+
+/// A bot's own processes, and the user projects its settings name with
+/// what runs there.
+async fn bot_overview(caller: &Caller) -> laravel::Result<Value> {
+    let purview = match caller.bot_id.as_deref() {
+        Some(bot_id) => bot_purview(bot_id).await?,
+        None => Default::default(),
+    };
+    Ok(json!({
+        "current_process_id": caller.process_id.clone().unwrap_or_default(),
+        "own": listing::active(&caller.project_id).await?,
+        "projects": overviews(|project_id| purview.allows(project_id)).await?,
+    }))
+}

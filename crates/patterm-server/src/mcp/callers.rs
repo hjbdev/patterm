@@ -100,13 +100,23 @@ impl Caller {
         }
     }
 
-    /// Whether this bot's settings name `project_id`.
+    /// Whether this bot's settings name `project_id`, a user project.
     pub async fn purview_allows(&self, project_id: &str) -> laravel::Result<bool> {
         let Some(bot_id) = self.bot_id.as_deref().filter(|_| self.is_bot()) else {
             return Ok(false);
         };
-        Ok(bot_purview(bot_id).await?.allows(project_id))
+        Ok(is_user_project(project_id).await? && bot_purview(bot_id).await?.allows(project_id))
     }
+}
+
+/// Whether `project_id` is one of the owner's projects, not a bot's.
+async fn is_user_project(project_id: &str) -> laravel::Result<bool> {
+    let kind: Option<String> = db::connection(APP_READ)?
+        .query("select kind from projects where id = ?")
+        .bind(project_id)
+        .scalar()
+        .await?;
+    Ok(matches!(kind.as_deref(), Some("workspace" | "personal")))
 }
 
 /// A user project a workspace caller names: it must exist and not be a

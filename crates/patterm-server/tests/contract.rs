@@ -2,7 +2,8 @@
 //! settings round-trip as the client expects, and the `/api/events` socket
 //! keeps its lanes, control gate and bounds. Projects, folder listing and the
 //! workbench round-trip as the client expects, and the server refuses work
-//! past its request bounds.
+//! past its request bounds. MCP tools answer agents as the TypeScript
+//! server's did.
 //!
 //! The goldens came from the TypeScript `ServerAccess` (`app/Http/ServerAccess.ts`),
 //! bundled with esbuild and run under Node 26: `hashPassword("correct horse ﬁ")`,
@@ -858,4 +859,243 @@ async fn requests_past_the_bounds_are_refused() {
     held.pop();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(status(head("GET", "/api/projects", 0)).await, 200);
+}
+
+// MCP: the TypeScript server's replies, captured by
+// scripts/rust-rewrite/capture-mcp-goldens.mjs into tests/goldens/mcp, for
+// the tools this server registers.
+
+const MCP_GOLDENS: &str = include_str!("goldens/mcp/goldens.json");
+
+/// The capture script's fixture, in this server's schema.
+fn mcp_fixture(root: &str) -> String {
+    format!(
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_alpha', 'Alpha', '{root}/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+           ('project_beta', 'Beta', '{root}/beta', '2026-12-01T00:00:01.000Z', '2026-12-01T00:00:01.000Z', 'workspace');
+         insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, created_at, updated_at) values
+           ('process_10', 'project_alpha', null, 'agent', 'Orchestrator', 'running', '{root}/alpha', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z'),
+           ('process_11', 'project_alpha', 'process_10', 'agent', 'Child', 'running', '{root}/alpha', '2026-12-01T01:00:01.000Z', '2026-12-01T01:00:01.000Z'),
+           ('process_12', 'project_alpha', null, 'command', 'shell', 'running', '{root}/alpha', '2026-12-01T01:00:02.000Z', '2026-12-01T01:00:02.000Z'),
+           ('process_13', 'project_beta', null, 'agent', 'Beta agent', 'running', '{root}/beta', '2026-12-01T01:00:03.000Z', '2026-12-01T01:00:03.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity, display_name) values
+           ('session_orch', 'project_alpha', 'process_10', 'codex', 'orchestrator', '2026-12-01T01:00:00.000Z', '{root}/alpha', 'identity-orch', 'Orchestrator'),
+           ('session_child', 'project_alpha', 'process_11', 'claude', 'child', '2026-12-01T01:00:01.000Z', '{root}/alpha', 'identity-child', 'Child'),
+           ('session_beta', 'project_beta', 'process_13', 'opencode', 'orchestrator', '2026-12-01T01:00:03.000Z', '{root}/beta', 'identity-beta', 'Beta agent');"
+    )
+}
+
+/// Runs `;`-separated statements against app.db.
+async fn run_sql(sql: &str) -> laravel::Result<()> {
+    for statement in sql
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+    {
+        laravel::db::connection(database::APP)?
+            // The checked-in goldens and the fixture above.
+            .query(laravel::db::sqlx::AssertSqlSafe(statement.to_owned()))
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
+
+async fn mcp_request(socket: &std::path::Path, request: &serde_json::Value) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    let mut line = request.clone();
+    line["version"] = json!(2);
+    line["id"] = json!(1);
+    let stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .expect("MCP socket");
+    let (read, mut write) = stream.into_split();
+    write
+        .write_all(format!("{line}\n").as_bytes())
+        .await
+        .expect("request");
+    let mut reply = String::new();
+    tokio::io::BufReader::new(read)
+        .read_line(&mut reply)
+        .await
+        .expect("reply");
+    let mut reply: serde_json::Value = serde_json::from_str(&reply).expect("JSON reply");
+    reply.as_object_mut().expect("object").remove("id");
+    reply
+}
+
+/// A schema as the helpers advertise it (`advertised_schema` in
+/// patterm-mcp-shim): no `$schema`, empty `required` or `properties`.
+fn advertised(schema: &serde_json::Value) -> serde_json::Value {
+    match schema {
+        serde_json::Value::Object(fields) => serde_json::Value::Object(
+            fields
+                .iter()
+                .filter(|(key, value)| {
+                    !(*key == "$schema"
+                        || (*key == "required" && value.as_array().is_some_and(Vec::is_empty))
+                        || (*key == "properties"
+                            && value.as_object().is_some_and(serde_json::Map::is_empty)))
+                })
+                .map(|(key, value)| (key.clone(), advertised(value)))
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(advertised).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// What agents read of a reply: schemas as advertised, call timings as 0,
+/// psychoscript's diagnostics without their `Error: ` prefix and source
+/// location, which M0.1 found differ between its releases.
+fn as_read(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(fields) => serde_json::Value::Object(
+            fields
+                .iter()
+                // TypeScript-only registry fields; no helper reads them.
+                .filter(|(key, _)| *key != "hidden" && *key != "changes")
+                .map(|(key, value)| {
+                    let value = match key.as_str() {
+                        "inputSchema" => advertised(value),
+                        "ms" => json!(0),
+                        "message" => value
+                            .as_str()
+                            .map_or_else(|| value.clone(), |text| json!(diagnostic(text))),
+                        _ => as_read(value),
+                    };
+                    (key.clone(), value)
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(as_read).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn diagnostic(message: &str) -> String {
+    let message = message.strip_prefix("Error: ").unwrap_or(message);
+    let message = message
+        .split("\n    at <program>:")
+        .next()
+        .unwrap_or(message);
+    match message.rfind(" (line ") {
+        Some(at) if message.ends_with(')') => message[..at].to_owned(),
+        _ => message.to_owned(),
+    }
+}
+
+/// The TypeScript reply narrowed to the tools this server registers.
+fn registered_only(
+    name: &str,
+    reply: &serde_json::Value,
+    registered: &[String],
+) -> serde_json::Value {
+    let mut reply = reply.clone();
+    let keep = |tools: &mut serde_json::Value| {
+        if let Some(list) = tools.as_array_mut() {
+            list.retain(|tool| registered.iter().any(|name| tool["name"] == json!(name)));
+        }
+    };
+    if reply.get("result").is_none() {
+        return reply;
+    }
+    if name.starts_with("catalog") {
+        keep(&mut reply["result"]);
+    } else if let Some(tools) = reply["result"].get_mut("tools") {
+        keep(tools);
+        let count = reply["result"]["tools"].as_array().map_or(0, Vec::len);
+        if let Some(namespaces) = reply["result"]
+            .get_mut("namespaces")
+            .and_then(|namespaces| namespaces.as_array_mut())
+        {
+            for namespace in namespaces {
+                namespace["tools_cached"] = json!(count);
+            }
+        }
+    }
+    reply
+}
+
+/// Catalogue entries by name: the order isn't part of the contract.
+fn by_name(list: &serde_json::Value) -> std::collections::BTreeMap<String, serde_json::Value> {
+    list.as_array()
+        .expect("tool list")
+        .iter()
+        .map(|tool| {
+            (
+                tool["name"].as_str().expect("name").to_owned(),
+                tool.clone(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn mcp_tools_answer_as_the_typescript_server_did() {
+    let server = server_with(48018, None, None).await;
+    let root = server._data.path().join("fixture");
+    let root = root.to_str().expect("UTF-8 path").to_owned();
+    let socket = server._data.path().join("mcp.sock");
+    let tools = server.app.resolve::<patterm_server::mcp::Tools>().await;
+    let mcp = server
+        .app
+        .scope(async || {
+            run_sql(&mcp_fixture(&root)).await?;
+            Ok::<_, laravel::Error>(patterm_server::mcp::McpSocket::start(
+                &socket,
+                patterm_server::mcp::Tools::clone(&tools),
+            ))
+        })
+        .await
+        .expect("fixture")
+        .expect("MCP socket");
+    let registered: Vec<String> = tools
+        .listed(None)
+        .map(|tool| tool.name.to_owned())
+        .chain(["execute".to_owned()])
+        .collect();
+
+    let cases: Vec<serde_json::Value> = serde_json::from_str(MCP_GOLDENS).expect("goldens");
+    for case in cases {
+        let name = case["name"].as_str().expect("case name");
+        if let Some(setup) = case["setup"].as_str() {
+            server
+                .app
+                .scope(async || run_sql(setup).await)
+                .await
+                .expect("setup");
+        }
+        let reply = mcp_request(&socket, &case["request"]).await;
+        let reply: serde_json::Value =
+            serde_json::from_str(&reply.to_string().replace(&root, "<root>")).expect("reply");
+        let golden = registered_only(name, &case["reply"], &registered);
+        if let Some(error) = golden["error"]
+            .as_str()
+            .filter(|error| error.starts_with("[\n"))
+        {
+            // zod's issue list; this server names the field instead.
+            let issues: serde_json::Value = serde_json::from_str(error).expect("zod issues");
+            let field = issues[0]["path"][0].as_str().expect("field");
+            let tool = case["request"]["tool"].as_str().expect("tool");
+            let message = reply["error"].as_str().unwrap_or_default();
+            assert!(
+                message.starts_with(&format!("invalid arguments for {tool}: {field} ")),
+                "{name}: {reply}"
+            );
+        } else if name.starts_with("catalog") {
+            assert_eq!(
+                by_name(&as_read(&reply["result"])),
+                by_name(&as_read(&golden["result"])),
+                "{name}"
+            );
+        } else {
+            assert_eq!(as_read(&reply), as_read(&golden), "{name}");
+        }
+    }
+    mcp.stop();
 }

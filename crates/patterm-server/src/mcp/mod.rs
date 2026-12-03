@@ -7,6 +7,7 @@
 
 pub mod callers;
 pub mod code_mode;
+pub mod listing;
 pub mod permissions;
 pub mod registry;
 pub mod schema;
@@ -31,4 +32,5 @@ pub struct Call {
 /// Registers every area's tools. Each milestone adds its own here.
 pub fn register(registry: &mut Registry) {
     tools::meta::register(registry);
+    tools::project::register(registry);
 }
