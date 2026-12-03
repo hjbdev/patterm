@@ -56,7 +56,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
 | `App.ts` | 1386 | Options, application interface, bootstrap payload | M1 | patterm-server | todo |  |
-| `App.ts` |  | Startup core: debug log, database, Personal project, settings, event-loop monitor | M1 | patterm-server | todo |  |
+| `App.ts` |  | Startup core: debug log, database, Personal project, settings, event-loop monitor | M1 | patterm-server | partial | Database and settings done (`main.rs` startup, `settings.rs`). Left: Personal project (M1 second half), debug log, event-loop monitor. |
 | `App.ts` |  | Change notification, workbench sync/patches, data-changed events | M2 | patterm-server | todo |  |
 | `App.ts` |  | Terminal service, startup frame buffering, reconciler, terminal client requests, quit | M2 | patterm-server | todo |  |
 | `App.ts` |  | Timers, worktrees, diffs, MCP registry, code mode, MCP socket start | M3 | patterm-server | todo |  |
@@ -67,7 +67,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `App.ts` |  | Secrets vault/runner/proxy and session reaping, browser service | M7 | patterm-server | todo |  |
 | `App.ts` |  | Usage, prices, alerts, Antigravity quotas, auto summaries, telemetry, updates | M7 | patterm-server | todo |  |
 | `App.ts` |  | Paired hosts, peer links, remote client, project links, remote timer watches | M7 | patterm-server | todo |  |
-| `App.ts` |  | Background startup and ordered dispose/shutdown | M1 | patterm-server | todo |  |
+| `App.ts` |  | Background startup and ordered dispose/shutdown | M1 | patterm-server | partial | Ordered start and reverse stop in `main.rs` (lock, `app.db`, listeners, exit 75). Later services join that list as they are ported. |
 | `README.md` | 28 | Developer notes on the TS app/ layout | dropped | — | todo | TS layout doc; PLAN: app/ deleted at cutover. |
 
 ## `app/Actions/`
@@ -153,9 +153,9 @@ The milestone column follows the code. These are reported to Harry, not edited i
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `Migration.ts` | 21 | Migration interface types | M1 | patterm-db | todo |  |
-| `Migrator.ts` | 166 | Run migrations; refuse databases newer than app | M1 | patterm-db | todo |  |
-| `SqliteConnection.ts` | 138 | node:sqlite wrapper with Windows path-key function | M1 | patterm-db | todo | Replaced by SQLx (PLAN). |
+| `Migration.ts` | 21 | Migration interface types | M1 | patterm-db | done | Laravel migration files in `crates/patterm-server/database/migrations/`; forward-only. Lives in patterm-server, not patterm-db (see CONVENTIONS). |
+| `Migrator.ts` | 166 | Run migrations; refuse databases newer than app | M1 | patterm-db | done | Laravel's migrator, plus `database::migration_state`, which refuses a database with unknown migrations (including a TypeScript-migrated one). |
+| `SqliteConnection.ts` | 138 | node:sqlite wrapper with Windows path-key function | M1 | patterm-db | done | Replaced by SQLx (PLAN). SQLx through Laravel's named connections (`database.rs`). The Windows path key waits for post-cutover Windows. |
 
 ## `app/Harness/`
 
@@ -176,10 +176,10 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `BrowserTools.ts` | 52 | Allow-lists of UI-callable tools and control-gated operations | M1 | patterm-server | todo | PLAN replaces /api/rpc tool calls with a typed client API; control gating centralised. Tool names catalogued separately. |
 | `ClientConversationSubscriptions.ts` | 98 | Per-client conversation subscriptions with snapshots | M4 | patterm-server | todo |  |
 | `RemoteAccessPlan.ts` | 90 | Plan listen addresses for local/Tailscale/network modes | M7 | patterm-server | todo |  |
-| `ResponseCompression.ts` | 61 | Brotli/gzip for static files and replies | M1 | patterm-server | todo |  |
-| `ServerAccess.ts` | 275 | Password scrypt, HMAC cookie, server-access.json, loopback uid | M1 | patterm-server | todo | Remote access mode settings are M7. |
+| `ResponseCompression.ts` | 61 | Brotli/gzip for static files and replies | M1 | patterm-server | done | tower-http `CompressionLayer` (Brotli, gzip) on the whole router; no compressed-file cache. |
+| `ServerAccess.ts` | 275 | Password scrypt, HMAC cookie, server-access.json, loopback uid | M1 | patterm-server | done | Remote access mode settings are M7. `access.rs` and `peer.rs`; contract test against Node-minted hash and cookie. Remote access mode stays M7. |
 | `UploadService.ts` | 107 | Upload store and MIME sniffing | M3 | patterm-server | todo |  |
-| `WebServer.ts` | 762 | HTTP server: Host/Origin, sign-in routes, /health, static with session meta, /figure-frame, /api/rpc | M1 | patterm-server | todo |  |
+| `WebServer.ts` | 762 | HTTP server: Host/Origin, sign-in routes, /health, static with session meta, /figure-frame, /api/rpc | M1 | patterm-server | partial | Done: Host/Origin/fetch-metadata/Tailscale checks, sign-in routes, password change, `/health`, static files with session meta, `/figure-frame`, security headers. Left: the 32/128 request bounds (503), `/api/upload`, `/api/figure-video`, OAuth callback, peer pairing, and `/api/rpc` until each caller moves to the typed API. |
 | `WebServer.ts` |  | WebSocket /api/events: events, bounded buffers, ordered lane, presence | M1 | patterm-server | todo |  |
 | `WebServer.ts` |  | Terminal frames and control-gated terminal operations on socket | M2 | patterm-server | todo |  |
 | `WebServer.ts` |  | /api/upload | M3 | patterm-server | todo |  |
@@ -263,7 +263,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `AcpIntegratedHost.ts` | 1267 | Antigravity ACP host process: drives agy acp over JSON-RPC | M4 | patterm-host + patterm-harness | todo | Harness role and Antigravity adapter; M0.4 passed for agy acp. |
 | `AntigravityPromptReceipt.ts` | 185 | Watches agy transcript/inbox to confirm a prompt was received | M4 | patterm-harness | todo | M0.4 ported the inbox receipt. |
 | `AntigravitySubagents.ts` | 1030 | Tracks Antigravity subagents and workflow logs | M4 | patterm-harness | todo |  |
-| `ApplicationLock.ts` | 17 | Runtime lock via exclusive SQLite transaction on runtime.lock.db | M1 | patterm-server | todo | Same runtime.lock.db protocol. |
+| `ApplicationLock.ts` | 17 | Runtime lock via exclusive SQLite transaction on runtime.lock.db | M1 | patterm-server | done | Same runtime.lock.db protocol. `runtime_lock.rs`, same `runtime.lock.db` protocol. |
 | `ClaudeIntegratedHost.ts` | 1727 | Claude host process: drives claude -p stream-json, control requests | M4 | patterm-host + patterm-harness | todo | Harness role and Claude adapter; M0.4 passed. |
 | `CodexIntegratedHost.ts` | 290 | Codex host process: runs codex app-server, bridges its socket | M4 | patterm-host + patterm-harness | todo | Harness role; M0.7 covers app-server over a Unix socket. |
 | `HostEnvironment.ts` | 13 | Loads host environment from a private file, then deletes it | M4 | patterm-host | todo | Used only by the Integrated host entry points. |
@@ -296,7 +296,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `BotRelay.ts` | 696 | Bot notification digests, agent messages and focus flush | M7 | patterm-server | todo |  |
 | `BotRelay.ts` |  | Bot voice calls over Codex realtime | M7 | patterm-server | todo | PLAN M7: Codex realtime voice; shell carries mic audio over the WebSocket (Decisions) |
 | `BotService.ts` | 542 | Bot session lifecycle: launch, resume, handoff, restart | M7 | patterm-server | todo | Working dirs derive from data dir (PLAN: keeps data directory path) |
-| `ChangeTopics.ts` | 14 | Data-change topic names for client event subscriptions | M1 | patterm-protocol | todo | WebSocket events skeleton |
+| `ChangeTopics.ts` | 14 | Data-change topic names for client event subscriptions | M1 | patterm-protocol | done | WebSocket events skeleton `patterm_protocol::changes::ChangeTopic`; dispatched as the `DataChanged` event. Delivery to clients comes with the WebSocket. |
 | `ClaudeGoal.ts` | 116 | Reads Claude /goal status from the session transcript | M4 | patterm-harness | todo | PLAN M4: goals |
 | `ClaudeQuietReplies.ts` | 33 | Claude NO_REPLY quiet replies to digests, recorded per message | M7 | patterm-harness | todo | Serves bot/routine digests; also read by M6 history visibility; harness/claude/quiet-replies/ in importer manifest |
 | `ClaudeStreamService.ts` | 627 | Claude stream-json adapter over supervised host | M4 | patterm-harness | todo |  |
@@ -309,8 +309,8 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `ConversationOutputService.ts` | 313 | get_conversation_output paging over live, native, archive and history | M4 | patterm-server | todo | Backs a core tool registered in createMcpRegistry; falls back to history reads (M6) |
 | `ConversationText.ts` | 125 | Render conversation snapshots and history messages as text rows | M4 | patterm-core | todo | Also used by TimerService and AutoSummary (M7) |
 | `CrossHostService.ts` | 337 | Cross-host reads, remote process lists, peer messages, remote routines | M7 | patterm-server | todo | Pairing/peer v3; backs host_read, remote send_message and host routine tools |
-| `DatabaseBackupService.ts` | 294 | Pre-migration VACUUM INTO backups of app.db and history.db | M1 | patterm-db | todo |  |
-| `DatabaseService.ts` | 79 | Open app.db with pragmas and run migrations | M1 | patterm-db | todo |  |
+| `DatabaseBackupService.ts` | 294 | Pre-migration VACUUM INTO backups of app.db and history.db | M1 | patterm-db | partial | `backup.rs` for `app.db`, same manifest v2, marker and retry rules. `history.db`'s copy (`completeHistoryBackup`) arrives with history.db. |
+| `DatabaseService.ts` | 79 | Open app.db with pragmas and run migrations | M1 | patterm-db | done | `database.rs`: same pragmas; one writer and read-only readers. |
 | `DebugLogService.ts` | 70 | Size-capped JSON-lines debug.log writer | M1 | patterm-server | todo | PLAN silent on logging; debug.log is recreated not imported; probably tracing in Rust |
 | `DiffService.ts` | 627 | Branch/uncommitted diff summaries and per-file contents via git | M3 | patterm-server | todo | Backs diff_current/diff_file |
 | `FigureTemplateService.ts` | 223 | Versioned html_render templates with JSON Schema validation | M5 | patterm-server | todo | Backs template_* tools |
@@ -326,7 +326,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `HistoryDatabaseService.ts` | 113 | Open history.db read/write with pragmas and history migrations | M6 | patterm-history | todo | Also read by usage and quota attribution (M7) |
 | `HostService.ts` | 236 | Host identity, peer list, pairing codes, peer protocol v2 | M7 | patterm-server | todo | Redesign: peer protocol v3; paired_hosts.credential sealed by vault |
 | `HtmlFigure.ts` | 502 | html_render inputs, theme guides, figure fonts, stored figure parsing | M5 | patterm-core | todo | html_preview input also here (M7) |
-| `HtmlFigure.ts` |  | figure-frame HTML, sandbox and CSP | M1 | patterm-server | todo | Served at /figure-frame |
+| `HtmlFigure.ts` |  | figure-frame HTML, sandbox and CSP | M1 | patterm-server | done | Served at /figure-frame `http/frontend.rs`, HTML byte-identical. |
 | `IdleCompactionService.ts` | 376 | Compact idle Integrated conversations after per-harness delays | M4 | patterm-server | todo | Tools registered in registerIdleCompactionTools |
 | `IntegratedAgentService.ts` | 2033 | Integrated session orchestration: prompt ledger, hibernation, permissions, questions, reconcile | M4 | patterm-server | todo | Also hooks memory push (M5) and routine notification digest (M7) |
 | `IntegratedAsking.ts` | 37 | Summarise pending question or permission as asking text | M4 | patterm-core | todo | Also imported by the Vue client |
@@ -380,7 +380,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `SearchService.ts` | 582 | App-record keyword FTS index and search, merged with history results | M5 | patterm-db + patterm-server | todo | Merged history keyword results depend on M6 |
 | `SearchService.ts` |  | Indexing legacy app.db conversation/conversation_message rows | dropped | — | todo | PLAN importer manifest: empty legacy conversation* tables in app.db are dropped |
 | `SessionContextService.ts` | 75 | Session inheritance on resume; todo lease release/reconcile | M5 | patterm-core | todo | inherit() is called from session registration (M4) |
-| `SettingsService.ts` | 502 | Settings store facade: appearance, sidebar, workspace layout, changed-settings list | M1 | patterm-core + patterm-db | todo |  |
+| `SettingsService.ts` | 502 | Settings store facade: appearance, sidebar, workspace layout, changed-settings list | M1 | patterm-core + patterm-db | partial | Appearance, workspace layout and sidebar done (`settings.rs`). Other settings move with their milestones. |
 | `SettingsService.ts` |  | Harness presets, model catalogue, idle compaction settings | M4 | patterm-core | todo |  |
 | `SettingsService.ts` |  | Notification, onboarding, figures-enabled, status label, tab layout settings | M5 | patterm-core | todo |  |
 | `SettingsService.ts` |  | Semantic search settings | M6 | patterm-core | todo |  |
@@ -502,7 +502,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `main.ts` | 99 | Headless server entry: env config, runtime lock, start/stop, exit 75 restart | M1 | patterm-server | todo | Also stops for recovery when the terminal sidecar exits (M2 behaviour). |
+| `main.ts` | 99 | Headless server entry: env config, runtime lock, start/stop, exit 75 restart | M1 | patterm-server | done | Also stops for recovery when the terminal sidecar exits (M2 behaviour). `patterm-server` binary: env config, lock, ordered start and stop, exit 75. Stopping when the sidecar exits is M2. |
 | `main.ts` |  | Boot-time remote access plan and Tailscale route; peer route wiring | M7 | patterm-server | todo | remote access, Tailscale, pairing (servePeerRoutes) |
 
 ## `desktop/main/`
@@ -537,7 +537,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `application.ts` | 351 | Route registrar, BROWSER_TOOLS gate, bootstrap, mcp call/help, debug log | M1 | patterm-server | todo | PLAN: typed client API replaces channel names and UI mcp:call; control gate in one place |
 | `application.ts` |  | observedRoutes: per-channel telemetry counts | M7 | patterm-server | todo | telemetry |
 | `application.ts` |  | Workbench snapshot/record and terminal input/resize/subscribe/select/search/mouse routes | M2 | patterm-server | todo | Includes the PTY id cache |
-| `application.ts` |  | Appearance, workspace layout, sidebar state settings | M1 | patterm-server | todo |  |
+| `application.ts` |  | Appearance, workspace layout, sidebar state settings | M1 | patterm-server | done | `GET`/`PUT /api/settings/{appearance,layout,sidebar}`; contract-tested. |
 | `application.ts` |  | timers:set route | M3 | patterm-server | todo |  |
 | `application.ts` |  | Harness presets and model catalogue routes | M4 | patterm-server | todo |  |
 | `application.ts` |  | Notification state/list/read/resolve | M4 | patterm-server | todo | basic notifications |
@@ -562,7 +562,7 @@ The milestone column follows the code. These are reported to Harry, not edited i
 | `patterm.sh` |  | Launcher: --headless --tailscale-serve | M7 | patterm-server | todo | Tailscale |
 | `render-icons.mjs` | 31 | Regenerate app icons from public/icon.svg | M1 | resources/js | todo | Dev asset tool; .ico output only matters for Windows |
 | `start-tailscale-service.mjs` | 130 | Configure Tailscale Serve and switch remote access to Tailscale | M7 | patterm-server | todo | Tailscale; Node-only today |
-| `third-party-notices.mjs` | 338 | Generate THIRD_PARTY_NOTICES.md from npm, Electron, crates, copied source | M1 | patterm-server | todo | PLAN M1: extend to every workspace crate (or a Rust replacement) incl. shell engine; Electron, node-llama-cpp, patchright, web-push, MCP SDK entries go at M8 |
+| `third-party-notices.mjs` | 338 | Generate THIRD_PARTY_NOTICES.md from npm, Electron, crates, copied source | M1 | patterm-server | done | PLAN M1: extend to every workspace crate (or a Rust replacement) incl. shell engine; Electron, node-llama-cpp, patchright, web-push, MCP SDK entries go at M8 Walks every workspace crate and reads REUSE `LICENSES/` directories. Electron and other Node-only entries go at M8. |
 
 ## `scripts/benchmarks/`
 
@@ -582,11 +582,11 @@ The milestone column follows the code. These are reported to Harry, not edited i
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `databasePath.ts` | 33 | DB CLI helper: data dir, runtime lock, destructive guard | M1 | patterm-server | todo | Becomes console commands (Laravel Rust); same runtime.lock.db protocol |
-| `migrate.ts` | 9 | CLI: back up then run migrations | M1 | patterm-server | todo | pre-migration backups |
-| `refresh.ts` | 8 | CLI: roll back and re-run all migrations (dev dirs) | M1 | patterm-server | todo |  |
-| `rollback.ts` | 7 | CLI: roll back last migration batch (dev dirs) | M1 | patterm-server | todo |  |
-| `status.ts` | 7 | CLI: print migration status | M1 | patterm-server | todo |  |
+| `databasePath.ts` | 33 | DB CLI helper: data dir, runtime lock, destructive guard | M1 | patterm-server | partial | Becomes console commands (Laravel Rust); same runtime.lock.db protocol `patterm-server migrate` takes the runtime lock; `migrate:status` reads read-only. No destructive commands exist to guard. |
+| `migrate.ts` | 9 | CLI: back up then run migrations | M1 | patterm-server | done | pre-migration backups `patterm-server migrate`: backup, then migrations. |
+| `refresh.ts` | 8 | CLI: roll back and re-run all migrations (dev dirs) | M1 | patterm-server | dropped | Migrations are forward-only; delete a dev data directory instead. |
+| `rollback.ts` | 7 | CLI: roll back last migration batch (dev dirs) | M1 | patterm-server | dropped | Migrations are forward-only; add a migration that undoes the change. |
+| `status.ts` | 7 | CLI: print migration status | M1 | patterm-server | done | `patterm-server migrate:status`. |
 
 ## `scripts/release/`
 

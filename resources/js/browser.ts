@@ -1,4 +1,6 @@
 import { pickServerDirectory } from './lib/directoryPicker';
+import { ApiRequestError, errorMessage, settingsApi } from './api/client';
+import type { AppearanceSettings } from './api/generated/settings';
 
 type ConnectionState = 'connecting' | 'connected' | 'disconnected';
 type ControlState = { processId: string; controlling: boolean };
@@ -46,8 +48,18 @@ async function reloadIfSignedOut(): Promise<boolean> {
 async function postJson(url: string, body: unknown): Promise<unknown> {
   const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
   const payload = await response.json() as { error?: string };
-  if (!response.ok || payload.error) throw new Error(payload.error ?? `Request failed (${response.status})`);
+  if (!response.ok || payload.error) throw new Error(errorMessage(payload, response.status));
   return payload;
+}
+
+// A request to the typed API. A 401 means the session ended.
+async function api<T>(request: Promise<T>): Promise<T> {
+  try {
+    return await request;
+  } catch (error) {
+    if (error instanceof ApiRequestError && error.status === 401) void reloadIfSignedOut();
+    throw error;
+  }
 }
 
 if (window.patterm.runtime === 'browser' && import.meta.env.PROD && 'serviceWorker' in navigator) {
@@ -211,7 +223,7 @@ function createBrowserApi(): Window['patterm'] {
     });
     if (response.status === 401) void reloadIfSignedOut();
     const payload = await response.json() as { result?: unknown; error?: string };
-    if (!response.ok || payload.error) throw new Error(payload.error ?? `Request failed (${response.status})`);
+    if (!response.ok || payload.error) throw new Error(errorMessage(payload, response.status));
     return payload.result;
   }
 
@@ -285,16 +297,16 @@ function createBrowserApi(): Window['patterm'] {
     workbenchRecord: (args) => rpc('patterm:workbench:record', args),
     sidebarStateUpdate: (value) => localWrite('sidebar', value),
     timerSet: (args) => rpc('patterm:timers:set', args),
-    appearanceSettings: () => rpc('patterm:settings:appearance:get'),
+    appearanceSettings: () => api(settingsApi.appearance()),
     autoSummarySettings: () => rpc('patterm:settings:summaries:get'),
     autoSummarySettingsUpdate: (value) => rpc('patterm:settings:summaries:update', value),
     autoSummaryTest: (value) => rpc('patterm:settings:summaries:test', value),
-    appearanceSettingsUpdate: (value) => rpc('patterm:settings:appearance:update', value),
+    appearanceSettingsUpdate: (value) => api(settingsApi.updateAppearance(value as AppearanceSettings)),
     harnessPresets: () => rpc('patterm:settings:harness-presets:get'),
     harnessPresetsUpdate: (value) => rpc('patterm:settings:harness-presets:update', value),
     harnessModels: () => rpc('patterm:harness:models:get'),
     harnessModelsRefresh: () => rpc('patterm:harness:models:refresh'),
-    workspaceLayout: async () => localRead('layout') ?? await rpc('patterm:settings:workspace-layout:get'),
+    workspaceLayout: async () => localRead('layout') ?? await api(settingsApi.layout()),
     workspaceLayoutUpdate: (value) => localWrite('layout', value),
     commandsList: (context) => rpc('patterm:commands:list', context),
     commandsRun: async (payload) => {

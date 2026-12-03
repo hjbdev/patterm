@@ -1,0 +1,71 @@
+//! Patterm's server on Laravel Rust: HTTP, sign-in, app data, and the
+//! startup that guards them.
+
+pub mod access;
+pub mod backup;
+pub mod config;
+pub mod database;
+pub mod events;
+pub mod http;
+pub mod lifecycle;
+pub mod peer;
+pub mod runtime_lock;
+pub mod settings;
+pub mod time;
+
+use laravel::Application;
+use laravel::config::Env;
+use laravel::foundation::ApplicationBuilder;
+use laravel::http::middleware::{
+    ConvertEmptyStringsToNull, HandleCors, SpoofMethods, TrimStrings, TrustHosts,
+};
+
+use crate::access::ServerAccess;
+use crate::config::ServerConfig;
+use crate::lifecycle::Lifecycle;
+
+/// Laravel reads only these variables, never the process's environment or a
+/// `.env` file. Logging variables pass through.
+fn laravel_env(config: &ServerConfig) -> Env {
+    let fixed = [
+        ("APP_NAME", "Patterm".to_owned()),
+        ("APP_ENV", "production".to_owned()),
+        ("APP_DEBUG", "false".to_owned()),
+        // Laravel serves `<base>/public` before routing; the data directory has none.
+        (
+            "APP_BASE_PATH",
+            config.data_dir.to_string_lossy().into_owned(),
+        ),
+        ("LOG_CHANNEL", "stderr".to_owned()),
+    ];
+    let logging = ["RUST_LOG", "LOG_LEVEL", "LOG_FORMAT"]
+        .into_iter()
+        .filter_map(|name| Some((name, std::env::var(name).ok()?)));
+    fixed.into_iter().chain(logging).collect()
+}
+
+pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuilder {
+    let database = config.app_database();
+    Application::configure()
+        .replace_env(laravel_env(&config))
+        .with_config(move |laravel, _env| database::configure_connections(laravel, &database))
+        .with_services(move |app| {
+            app.instance(config);
+            app.instance(access);
+            app.instance(Lifecycle::default());
+        })
+        .with_middleware(|middleware, _| {
+            // The API takes JSON as sent: no trimming, no "" -> null.
+            middleware.remove::<TrimStrings>();
+            middleware.remove::<ConvertEmptyStringsToNull>();
+            // Patterm checks Host and Origin itself, first.
+            middleware.remove::<TrustHosts>();
+            middleware.remove::<HandleCors>();
+            middleware.remove::<SpoofMethods>();
+            middleware.prepend(http::guard);
+        })
+        .with_routing(|routing, _| {
+            routing.routes(http::routes);
+            routing.api(http::api_routes);
+        })
+}

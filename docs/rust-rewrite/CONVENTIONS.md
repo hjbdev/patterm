@@ -1,0 +1,212 @@
+# Rust conventions
+
+How the Rust server is put together, written from the code M1 built. Read it
+with `WORKING.md`, which has the rules for working on the rewrite; this file
+says how the code itself is shaped. When the code and this file disagree, fix
+whichever is wrong in the same change.
+
+## Crates
+
+| Crate | Holds | Depends on |
+|---|---|---|
+| `patterm-protocol` | Client API types: requests, responses, settings, change topics. serde plus `ts-rs`, nothing else. | — |
+| `patterm-server` | The `patterm-server` binary and its library: config, runtime lock, `app.db`, migrations, backups, sign-in, HTTP, settings. | Laravel Rust, `patterm-protocol` |
+| `patterm-terminal` | Today's terminal sidecar and `patterm-mcp` shim, unchanged. | — |
+
+PLAN's `patterm-core` (domain, no I/O) and `patterm-db` (SQLx, repositories)
+don't exist yet. App data goes through Laravel's database layer, which needs
+the task-local application context, so repositories live in `patterm-server`
+beside the actions that call them. Split a crate out when a second binary
+(the host, the shell) needs the same code, not before.
+
+New crates take the workspace's edition, licence and lints:
+
+```toml
+[lints]
+workspace = true
+```
+
+## The flow
+
+AGENTS.md's `UI -> command -> action -> services/models -> events/listeners`
+maps onto Laravel Rust like this:
+
+| AGENTS.md | Rust | Example |
+|---|---|---|
+| Controller | A handler in `src/http/`, registered in `routes` or `api_routes` | `http::settings::update` |
+| Request | A `patterm-protocol` type read by `ApiJson<T>` | `AppearanceSettings` |
+| Action | A function that does one use case, called by handlers (and later by MCP tools) | `settings::update` |
+| Model, repository | SQL through `laravel::db::connection(..)` in the action's module | the `settings` queries |
+| Policy | Middleware or a check at the top of the action | `http::require_sign_in` |
+| Event | A `#[derive(laravel::event::Event)]` struct in `src/events.rs` | `DataChanged` |
+| Listener | A `#[laravel::event::listener]` function | the WebSocket broadcaster (M1, second half) |
+| Migration | A file in `crates/patterm-server/database/migrations/` | `..._create_settings_table.rs` |
+| Job | A task spawned with `laravel::task::spawn`, started from `main.rs`'s ordered startup | — |
+
+Handlers stay thin: read the input, call the action, return its result. An
+action never sees HTTP types, so the MCP facade can call the same function.
+
+Laravel's queues and scheduler aren't used: they need a separate worker and
+cron. Long-lived services start from the explicit, ordered list in `main.rs`
+and stop in reverse.
+
+## Laravel Rust
+
+- `configure()` in `lib.rs` builds the application. Laravel reads a fixed
+  environment from `laravel_env()`, never the process's environment or a
+  `.env` file, so a stray `APP_DEBUG` can't change the server. Patterm's own
+  settings are `PATTERM_*` variables, read once into `ServerConfig`.
+- `APP_BASE_PATH` is the data directory. Laravel serves `<base>/public`
+  before routing, and the data directory has none.
+- Removed middleware: `TrimStrings` and `ConvertEmptyStringsToNull` (the API
+  takes JSON as sent), `TrustHosts`, `HandleCors` and `SpoofMethods`.
+  `http::guard` runs first instead: Host, Origin, fetch metadata and
+  Tailscale headers, then Patterm's security headers on every response.
+- Laravel listens on one address, so `main.rs` takes `into_router()` and runs
+  one `axum::serve` per address with a shared stop signal. `CheckedListener`
+  checks the loopback uid off the accept path.
+- `laravel::db` panics outside the application's context, such as in a
+  WebSocket's `on_upgrade` (laravel/rust-framework#462). Code that runs
+  there gets its `Connection` handles passed in. `laravel::task::spawn`
+  carries the context into spawned tasks; `tokio::spawn` does not.
+- Laravel's transactions are always `BEGIN DEFERRED` (#466). With one writer
+  connection that is harmless; don't add a second writer.
+- Laravel's `migrations!` macro compiles the migration files in; there is no
+  `down`. The migrator itself comes from `laravel_database`, which `laravel`
+  doesn't re-export.
+
+## Databases
+
+- `app.db` has two named connections: `database::APP`, one writer, and
+  `database::APP_READ`, read-only readers with `query_only`. Reads use the
+  readers; anything that writes uses the writer. Laravel's own read/write
+  split is not used: it shares one `max_connections` between both.
+- Pragmas match the TypeScript server's: WAL, `synchronous = NORMAL`, foreign
+  keys, a 5 s busy timeout, and the same cache, mmap and temp-store sizes.
+- Tables are `STRICT`. Times are text (see below), IDs are text, JSON values
+  are text.
+- Startup: the runtime lock, then `server-access.json`, then
+  `backup::before_migrations` (which also refuses a database with unknown
+  migrations, such as one the TypeScript server migrated), then Laravel boots
+  and migrates. Nothing opens `app.db` before the lock is held.
+- Migrations are named `YYYY_MM_DD_NNNNNN_what_it_does.rs` and are
+  forward-only. Never edit one that has shipped; add another.
+
+### Revision guards
+
+Two kinds, both kept from the TypeScript schema by behaviour, not shape:
+
+- **Row revisions.** A table that clients edit concurrently (todos,
+  scratchpads, references) has `revision integer not null default 0`. An
+  update or delete takes the revision the caller read and runs as one
+  statement, `update .. set .., revision = revision + 1 where id = ? and
+  revision = ?`. No row changed means a conflict: answer 409 with "Revision
+  conflict: latest revision is N; reload and preserve your draft before
+  retrying". Don't read, compare and then write in separate statements.
+- **Project context revision.** `projects.context_revision` counts writes to
+  a project's todos, scratchpads, references, worktrees and their
+  attachments; clients key cached context reads by it. Each table's own
+  migration creates `after insert`, `after update` and `after delete`
+  triggers that bump the owning project's counter, so every write path bumps
+  it in the write's own transaction. A child table finds its project through
+  its parent (`todo_dependencies` through `todos`). The TypeScript schema has
+  38 such triggers on 13 tables; recreate them as each table arrives, not in
+  one migration.
+
+M1 has no table that needs either yet.
+
+## Errors
+
+- Library code returns typed `thiserror` enums (`AccessError`,
+  `MigrationError`, `BackupError`, `ConfigError`). `anyhow` appears only in
+  `main.rs`.
+- Handlers and actions return `laravel::Result`. A failure the client caused
+  is `laravel::abort_with(status, message)`, and the message is shown. Map
+  each library error to its status in one place (`http::session::refused` is
+  the model). Anything else converts with `?`, becomes a 500, and Laravel
+  logs it; the response says only "Server Error".
+- Every API error body is `ApiError`, `{ "message": "..." }`: `/api` routes
+  render Laravel's errors that way, and `http::error` builds the same shape
+  outside them. Statuses: 401 sign-in, 403 origin, 404, 409 conflict, 413,
+  415, 422 invalid input, 429 too many attempts.
+- `unwrap` and `expect` only in tests, or for startup invariants whose
+  `expect` message says why they hold.
+
+## Input
+
+- Request bodies are `ApiJson<T>`: JSON only (415 otherwise), at most 1 MiB
+  (413), and a body that doesn't fit `T` is a 422 whose message names the
+  problem.
+- Validation happens while deserialising, in `patterm-protocol`: a type that
+  can only hold valid values (`Bounded<MIN, MAX>`, `FontFamily`) has its own
+  `Deserialize`. Missing fields take defaults with `#[serde(default)]`;
+  unknown fields are ignored. Numbers must be JSON numbers.
+- A stored value that no longer reads gives the type's defaults and a
+  warning in the log, never an error.
+
+## IDs, time and serialisation
+
+- IDs keep the TypeScript formats, so imported data and clients carry over:
+  `<kind>_<uuid v4>` for records (`project_<uuid>`, `todo_<uuid>`) and
+  `process_<n>` for processes. They are strings everywhere, including in
+  `patterm-protocol`.
+- Times are UTC text as JavaScript's `toISOString` writes them,
+  `2026-12-03T21:33:19.019Z`: `time::now_iso()`. Durations and epochs that
+  the TypeScript server kept in milliseconds stay milliseconds.
+- API JSON field names follow the TypeScript API they replace: camelCase for
+  settings and most client types (`#[serde(rename_all = "camelCase")]`),
+  snake_case where the old API used it (`password_set`). Enums are
+  kebab-case strings.
+
+## Config and logging
+
+- `ServerConfig::from_process()` reads `PATTERM_DATA_DIR` (default
+  `~/.local/share/patterm-server`), `PATTERM_PORT` (8787),
+  `PATTERM_PUBLIC_ORIGIN`, `PATTERM_OWNER_LOGIN` and `PATTERM_RENDERER_DIR`
+  (default `<root>/dist/renderer`, where the binary runs from
+  `<root>/target/<profile>/`). Add new settings there, validated, not as
+  scattered `std::env::var` calls.
+- Log with `tracing` through Laravel's logger, to stderr (journald under
+  systemd). `RUST_LOG`, `LOG_LEVEL` and `LOG_FORMAT` pass through. Fields, not
+  formatted strings: `tracing::warn!(key = S::KEY, %error, "..")`. Never log
+  passwords, cookies, secrets, headers, environment values or conversation
+  text.
+
+## Adding an endpoint
+
+1. Put the request and response types in `patterm-protocol`, deriving
+   `Serialize`, `Deserialize` and `TS` with `#[ts(export, export_to =
+   "<area>.ts")]`. A field whose Rust type has its own serde form, such as
+   `Bounded`, needs `#[ts(type = "number")]`.
+2. Write the action in `patterm-server`, returning `laravel::Result`. Dispatch
+   `DataChanged` with the topics a change makes stale.
+3. Add the handler under `src/http/` and register it in `api_routes` (behind
+   `require_sign_in` unless sign-in itself needs it). Writes use `PUT` for a
+   whole value, `POST` for an operation.
+4. Run `mbx test -p patterm-protocol`. ts-rs writes the bindings to
+   `resources/js/api/generated/` (`.cargo/config.toml` sets
+   `TS_RS_EXPORT_DIR`). Commit them.
+5. Call it from the client through `resources/js/api/client.ts`
+   (`apiRequest<T>`), importing the generated types.
+
+ts-rs was chosen over specta: ts-rs 12 is stable, MIT, follows serde's
+attributes, and exports through `cargo test` with no build step; specta 2 has
+been a release candidate for a long time and needs an export binary.
+
+## Contract tests
+
+Only contract tests are approved (`WORKING.md`): golden JSON from the
+TypeScript server and API round trips. They live in
+`crates/patterm-server/tests/contract.rs`.
+
+- Each test builds its own server on a `tempfile` data directory with
+  `configure(..)`, boots it and runs the real migrations, then drives it with
+  Laravel's request helpers (`app.get(..)`, `assert_exact_json`). No mocks of
+  Patterm's own code.
+- Send the `host` header (and `origin` for writes) as a browser would; the
+  guard refuses anything else.
+- Wrap a test in `app.scope(..)` when it touches `laravel::db` or
+  `laravel::event::fake()` directly.
+- Goldens come from the TypeScript code itself, run against synthetic data on
+  a scratch directory, never from the live server. Say in the test's doc
+  comment how each golden was made.

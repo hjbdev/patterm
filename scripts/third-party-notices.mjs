@@ -25,7 +25,9 @@ const overrides = {
   'simple-git': { license: 'MIT', file: 'simple-git.LICENSE' },
   '@simple-git/argv-parser': { license: 'MIT', file: 'simple-git.LICENSE' },
   'vaul-vue': { license: 'MIT', file: 'vaul-vue.LICENSE' },
-  'patchright-core': { license: 'Apache-2.0', file: 'patchright-core.LICENSE' }
+  'patchright-core': { license: 'Apache-2.0', file: 'patchright-core.LICENSE' },
+  'alloc-stdlib': { license: 'BSD-3-Clause', file: 'alloc-stdlib.LICENSE' },
+  'ts-rs': { license: 'MIT', file: 'ts-rs.LICENSE' }
 };
 // JavaScript dependencies bundled into the renderer or MCP shim. Keep their
 // complete dependency graphs in the notices even though release installs omit them.
@@ -157,10 +159,14 @@ const compareText = new Intl.Collator('en').compare;
 const compareVersion = new Intl.Collator('en', { numeric: true }).compare;
 
 function licenceTexts(dir) {
-  return readdirSync(dir)
+  const texts = readdirSync(dir)
     .filter((name) => licenceFile.test(name))
     .sort()
     .map((name) => readText(path.join(dir, name)));
+  // REUSE-style packages keep one file per licence in LICENSES/.
+  const reuse = path.join(dir, 'LICENSES');
+  if (texts.length || !existsSync(reuse)) return texts;
+  return readdirSync(reuse).sort().map((name) => readText(path.join(reuse, name)));
 }
 
 function npmPackages() {

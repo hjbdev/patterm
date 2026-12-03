@@ -1,0 +1,159 @@
+//! The server's own settings, read once from `PATTERM_*` variables at startup.
+//!
+//! Laravel's configuration is not read from the process: [`crate::configure`]
+//! gives it a fixed environment, so a stray `.env` or `APP_DEBUG` in the
+//! service's environment changes nothing.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+
+use axum::http::Uri;
+
+const DEFAULT_PORT: u16 = 8787;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("PATTERM_PORT must be between 1 and 65535")]
+    Port,
+    #[error("PATTERM_PUBLIC_ORIGIN must be an HTTP(S) origin without a path")]
+    Origin,
+    #[error("{0} must be valid UTF-8")]
+    NotUnicode(&'static str),
+    #[error("set PATTERM_DATA_DIR or HOME")]
+    NoDataDirectory,
+    #[error("PATTERM_RENDERER_DIR is unset and the server's own path is unknown")]
+    NoRendererDirectory(#[source] std::io::Error),
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub data_dir: PathBuf,
+    pub port: u16,
+    /// The address browsers use, such as a Tailscale Serve name, besides the
+    /// loopback ones.
+    pub public_origin: String,
+    /// The tailnet login allowed through the public origin, if any.
+    pub owner_login: Option<String>,
+    /// The Vue client's build.
+    pub renderer_dir: PathBuf,
+    /// Addresses to listen on. Loopback always comes first.
+    pub listen: Vec<IpAddr>,
+}
+
+impl ServerConfig {
+    pub fn from_process() -> Result<Self, ConfigError> {
+        let data_dir = match var("PATTERM_DATA_DIR")? {
+            Some(dir) => absolute(Path::new(&dir)),
+            None => std::env::home_dir()
+                .ok_or(ConfigError::NoDataDirectory)?
+                .join(".local/share/patterm-server"),
+        };
+        let port = match var("PATTERM_PORT")? {
+            Some(port) => port
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or(ConfigError::Port)?,
+            None => DEFAULT_PORT,
+        };
+        let public_origin = match var("PATTERM_PUBLIC_ORIGIN")? {
+            Some(origin) => checked_origin(origin)?,
+            None => format!("http://127.0.0.1:{port}"),
+        };
+        let renderer_dir = match var("PATTERM_RENDERER_DIR")? {
+            Some(dir) => absolute(Path::new(&dir)),
+            None => install_root()?.join("dist/renderer"),
+        };
+        Ok(Self {
+            data_dir,
+            port,
+            public_origin,
+            owner_login: var("PATTERM_OWNER_LOGIN")?.filter(|login| !login.is_empty()),
+            renderer_dir,
+            listen: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        })
+    }
+
+    /// Origins a browser may send: the public one, and the loopback ones a
+    /// browser on this machine uses.
+    pub fn allowed_origins(&self) -> [String; 3] {
+        [
+            self.public_origin.clone(),
+            format!("http://127.0.0.1:{}", self.port),
+            format!("http://localhost:{}", self.port),
+        ]
+    }
+
+    /// The public origin's `host[:port]`.
+    pub fn public_host(&self) -> &str {
+        host_of(&self.public_origin)
+    }
+
+    /// Whether browsers reach the server as a Tailscale name.
+    pub fn tailnet(&self) -> bool {
+        hostname(self.public_host()).ends_with(".ts.net")
+    }
+
+    /// Cookies over HTTPS are marked `Secure`.
+    pub fn secure(&self) -> bool {
+        self.public_origin.starts_with("https://")
+    }
+
+    pub fn app_database(&self) -> PathBuf {
+        self.data_dir.join("app.db")
+    }
+}
+
+/// The `host[:port]` part of an origin.
+pub fn host_of(origin: &str) -> &str {
+    origin.split_once("://").map_or(origin, |(_, host)| host)
+}
+
+/// A `host[:port]` without its port.
+pub fn hostname(host: &str) -> &str {
+    if host.starts_with('[') {
+        return host.split_once(']').map_or(host, |(name, _)| &name[1..]);
+    }
+    host.rsplit_once(':').map_or(host, |(name, _)| name)
+}
+
+fn var(name: &'static str) -> Result<Option<String>, ConfigError> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::NotUnicode(name)),
+    }
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// An origin as a browser writes it: a lower-case scheme and host, no path,
+/// query or credentials.
+fn checked_origin(origin: String) -> Result<String, ConfigError> {
+    let uri: Uri = origin.parse().map_err(|_| ConfigError::Origin)?;
+    let scheme_ok = matches!(uri.scheme_str(), Some("http" | "https"));
+    let authority_ok = uri
+        .authority()
+        .is_some_and(|authority| !authority.as_str().contains('@'));
+    let plain = !origin.ends_with('/') && origin == origin.to_ascii_lowercase();
+    if scheme_ok && authority_ok && plain && uri.path() == "/" && uri.query().is_none() {
+        Ok(origin)
+    } else {
+        Err(ConfigError::Origin)
+    }
+}
+
+/// The checkout or install root: the binary runs from `<root>/target/<profile>/`.
+fn install_root() -> Result<PathBuf, ConfigError> {
+    let exe = std::env::current_exe().map_err(ConfigError::NoRendererDirectory)?;
+    exe.ancestors()
+        .nth(3)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            ConfigError::NoRendererDirectory(std::io::Error::other(
+                "the binary is not in target/<profile>/",
+            ))
+        })
+}

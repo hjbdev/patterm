@@ -1,0 +1,200 @@
+//! `patterm-server`: serves Patterm until stopped.
+//!
+//! - `patterm-server` serves.
+//! - `patterm-server migrate` backs up `app.db` and runs its pending migrations.
+//! - `patterm-server migrate:status` lists what has run and what is pending.
+
+use std::net::SocketAddr;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use axum::serve::ListenerExt as _;
+use laravel::Application;
+use laravel::foundation::LogGuard;
+use patterm_server::access::ServerAccess;
+use patterm_server::config::ServerConfig;
+use patterm_server::lifecycle::Lifecycle;
+use patterm_server::peer::CheckedListener;
+use patterm_server::runtime_lock::RuntimeLock;
+use patterm_server::{backup, configure, database};
+
+/// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
+const RESTART_EXIT_CODE: u8 = 75;
+/// How long requests in flight get to finish once the server stops.
+const DRAIN: Duration = Duration::from_secs(10);
+
+fn main() -> ExitCode {
+    // Files the server creates are this user's alone.
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Patterm could not start its runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let command = std::env::args().nth(1);
+    let result = runtime.block_on(async {
+        match command.as_deref() {
+            None | Some("serve") => serve().await,
+            Some("migrate") => migrate().await.map(|()| 0),
+            Some("migrate:status") => migration_status().await.map(|()| 0),
+            Some(other) => Err(anyhow::anyhow!(
+                "unknown command `{other}`; use serve, migrate or migrate:status"
+            )),
+        }
+    });
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("{error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Everything before serving: the lock, then the files it guards, then the
+/// database, backed up before any migration runs.
+async fn start() -> anyhow::Result<(ServerConfig, RuntimeLock, Application, LogGuard)> {
+    let config = ServerConfig::from_process()?;
+    // The service installer writes server-access.json under this lock.
+    let lock = RuntimeLock::acquire(&config.data_dir).await?;
+    let access = ServerAccess::load(&config.data_dir)?;
+    let migrations = database::migrations();
+    backup::before_migrations(&config.data_dir, &migrations).await?;
+    let application = configure(config.clone(), access).create();
+    let logging = application
+        .init_logging()
+        .context("Laravel's logger could not start")?;
+    application
+        .boot()
+        .await
+        .map_err(failed("Laravel could not boot"))?;
+    let ran = application
+        .scope(async || database::migrate(&migrations).await)
+        .await
+        .map_err(failed("migrating app.db failed"))?;
+    if ran > 0 {
+        tracing::info!(migrations = ran, "migrated app.db");
+    }
+    Ok((config, lock, application, logging))
+}
+
+async fn serve() -> anyhow::Result<u8> {
+    let (config, lock, application, _logging) = start().await?;
+    let lifecycle = application.resolve::<Lifecycle>().await;
+
+    let router = application
+        .clone()
+        .into_router()
+        .layer(tower_http::compression::CompressionLayer::new());
+    let (stop, _) = tokio::sync::watch::channel(false);
+    let mut servers = Vec::new();
+    for address in &config.listen {
+        let address = SocketAddr::new(*address, config.port);
+        let listener = CheckedListener::bind(address)
+            .await
+            .with_context(|| format!("listening on {address} failed"))?;
+        let mut stopped = stop.subscribe();
+        let service = router
+            .clone()
+            .into_make_service_with_connect_info::<SocketAddr>();
+        servers.push(tokio::spawn(async move {
+            // Through `tap_io`, axum knows the peer address of a custom listener.
+            axum::serve(listener.tap_io(|_| ()), service)
+                .with_graceful_shutdown(async move {
+                    // An error means the sender is gone, which also means stop.
+                    let _ = stopped.wait_for(|stop| *stop).await;
+                })
+                .await
+        }));
+    }
+    tracing::info!(
+        listen = ?config.listen,
+        port = config.port,
+        origin = %config.public_origin,
+        owner_login = config.owner_login.is_some(),
+        data = %config.data_dir.display(),
+        "Patterm is listening"
+    );
+
+    let code = tokio::select! {
+        () = lifecycle.restart_requested() => RESTART_EXIT_CODE,
+        signal = stop_signal() => {
+            signal?;
+            0
+        }
+    };
+
+    // Stop in the reverse of starting: listeners, the database, then the lock.
+    lifecycle.begin_stopping();
+    stop.send_replace(true);
+    let drained = tokio::time::timeout(DRAIN, async {
+        for server in servers {
+            match server.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "a listener failed while stopping"),
+                Err(error) => tracing::warn!(%error, "a listener task failed"),
+            }
+        }
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!("requests were still running after {DRAIN:?}; stopping anyway");
+    }
+    application
+        .resolve::<laravel::db::DatabaseManager>()
+        .await
+        .shutdown()
+        .await;
+    lock.release().await;
+    tracing::info!(exit = code, "Patterm stopped");
+    Ok(code)
+}
+
+/// Laravel's errors aren't `std::error::Error`, so they convert by message.
+fn failed(context: &'static str) -> impl FnOnce(laravel::Error) -> anyhow::Error {
+    move |error| anyhow::anyhow!("{context}: {error:#}")
+}
+
+async fn stop_signal() -> anyhow::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = terminate.recv() => {}
+    }
+    Ok(())
+}
+
+async fn migrate() -> anyhow::Result<()> {
+    let (_config, lock, application, _logging) = start().await?;
+    application
+        .resolve::<laravel::db::DatabaseManager>()
+        .await
+        .shutdown()
+        .await;
+    lock.release().await;
+    println!("app.db is up to date");
+    Ok(())
+}
+
+async fn migration_status() -> anyhow::Result<()> {
+    let config = ServerConfig::from_process()?;
+    let migrations = database::migrations();
+    let file = config.app_database();
+    match database::migration_state(&file, &migrations).await? {
+        None => println!("{} doesn't exist yet", file.display()),
+        Some(state) => {
+            for name in &state.applied {
+                println!("ran      {name}");
+            }
+            for name in &state.pending {
+                println!("pending  {name}");
+            }
+        }
+    }
+    Ok(())
+}
