@@ -476,17 +476,11 @@ impl AcpDriver {
             })
         });
         let weak = Arc::downgrade(&state);
-        let child = Child::spawn(
-            command,
-            true,
-            MAX_FRAME,
-            launch.capture.as_ref(),
-            move |output| {
-                if let Some(state) = weak.upgrade() {
-                    lock(&state).output(output);
-                }
-            },
-        )
+        let child = Child::spawn(command, MAX_FRAME, launch.capture.as_ref(), move |output| {
+            if let Some(state) = weak.upgrade() {
+                lock(&state).output(output);
+            }
+        })
         .map_err(AcpError::Spawn)?;
         lock(&state).child = Some(child);
         let starting = state.clone();
@@ -639,7 +633,7 @@ impl AcpDriver {
     }
 
     pub async fn configure(&self, setting: AcpSetting) -> Result<(), AcpError> {
-        let reply = {
+        let applied = {
             let mut state = lock(&self.state);
             state.ready()?;
             if state.busy() {
@@ -668,36 +662,26 @@ impl AcpDriver {
             }
             state.configuring = true;
             let params = json!({ "sessionId": state.session_id, "configId": id, "value": value });
-            (
-                state.request("session/set_config_option", params, Some(CONFIGURE_TIMEOUT)),
-                id,
-                value,
-            )
+            // The reply is applied as it arrives, so a caller that gives up
+            // waiting cannot leave the session locked against prompts.
+            let (sender, receiver) = oneshot::channel();
+            let apply = move |state: &mut State, result: Result<Value, RpcFailure>| {
+                let _ = sender.send(state.configured(&id, value, result));
+            };
+            state.send_request(
+                "session/set_config_option",
+                &params,
+                Some(CONFIGURE_TIMEOUT),
+                Waiter::Apply(Box::new(apply)),
+            );
+            receiver
         };
-        let (receiver, id, value) = reply;
-        let result = receiver
+        applied
             .await
-            .unwrap_or_else(|_| Err(RpcFailure::transport("ACP host stopped")));
-        let mut state = lock(&self.state);
-        state.configuring = false;
-        let result = result.map_err(|error| AcpError::Rejected(error.message))?;
-        if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
-            state.options.clone_from(options);
-        }
-        if id == "model" {
-            state.model = Some(value);
-        }
-        state.emit(AcpEvent::Controls);
-        let policy = state.mcp_policy;
-        if let Err(error) = state.remember_settings(policy) {
-            state.warn_settings(&error);
-            return Err(AcpError::SettingNotSaved);
-        }
-        Ok(())
+            .unwrap_or_else(|_| Err(AcpError::Rejected("ACP host stopped".into())))
     }
 
-    /// Closes the session if agy supports it, then ends the CLI and its
-    /// helpers.
+    /// Closes the session if agy supports it, then ends the CLI.
     pub async fn stop(&self) {
         let closing = lock(&self.state).begin_stop();
         if let Some(closing) = closing {
@@ -2239,6 +2223,27 @@ impl State {
             }
         });
         agents.chain(commands).collect()
+    }
+
+    fn configured(
+        &mut self,
+        id: &str,
+        value: String,
+        result: Result<Value, RpcFailure>,
+    ) -> Result<(), AcpError> {
+        self.configuring = false;
+        let result = result.map_err(|error| AcpError::Rejected(error.message))?;
+        self.take_options(&result);
+        if id == "model" {
+            self.model = Some(value);
+        }
+        self.emit(AcpEvent::Controls);
+        let policy = self.mcp_policy;
+        if let Err(error) = self.remember_settings(policy) {
+            self.warn_settings(&error);
+            return Err(AcpError::SettingNotSaved);
+        }
+        Ok(())
     }
 
     fn remember_settings(&mut self, policy: McpPolicy) -> std::io::Result<()> {

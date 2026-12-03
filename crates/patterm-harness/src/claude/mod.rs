@@ -644,7 +644,6 @@ impl State {
         let weak = self.weak.clone();
         let child = Child::spawn(
             command,
-            false,
             MAX_LINE,
             self.launch.capture.as_ref(),
             move |output| {

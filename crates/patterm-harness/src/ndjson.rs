@@ -28,8 +28,6 @@ pub(crate) enum Output {
 
 pub(crate) struct Child {
     pid: Option<u32>,
-    #[cfg(unix)]
-    group: bool,
     writer: mpsc::UnboundedSender<String>,
     exited: Arc<AtomicBool>,
     capture: Option<Arc<Mutex<File>>>,
@@ -39,12 +37,9 @@ pub(crate) struct Child {
 
 impl Child {
     /// Spawns `command` with piped stdio. `sink` sees every output event;
-    /// it runs on the reader tasks, so it must not block. With `group`, the
-    /// CLI leads its own process group and [`Child::terminate`] signals the
-    /// whole group, for CLIs whose helpers must not outlive them.
+    /// it runs on the reader tasks, so it must not block.
     pub fn spawn(
         mut command: Command,
-        group: bool,
         max_line: usize,
         capture: Option<&Capture>,
         sink: impl Fn(Output) + Send + Sync + 'static,
@@ -53,13 +48,6 @@ impl Child {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Windows ends only the CLI itself, not its tree: a known gap.
-        #[cfg(not(unix))]
-        let _ = group;
-        #[cfg(unix)]
-        if group {
-            command.process_group(0);
-        }
         let capture = capture.map(open_capture).transpose()?;
         let mut child = command.spawn()?;
         let pid = child.id();
@@ -71,6 +59,8 @@ impl Child {
         let sink = Arc::new(sink);
         let exited = Arc::new(AtomicBool::new(false));
 
+        // Unbounded: Patterm writes a prompt or a control reply at a time,
+        // never a stream, so the queue stays as short as the CLI's backlog.
         let (writer, mut lines) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
             let mut stdin = stdin;
@@ -117,8 +107,6 @@ impl Child {
 
         Ok(Self {
             pid,
-            #[cfg(unix)]
-            group,
             writer,
             exited,
             capture,
@@ -140,7 +128,8 @@ impl Child {
     }
 
     /// Asks the CLI to exit. Its own children are its to end: on POSIX only
-    /// the CLI process is signalled, as today.
+    /// the CLI process is signalled, as today. Windows ends only the CLI too,
+    /// where today's host ends its whole tree: a known gap.
     pub fn terminate(&self) {
         if self.exited.load(Ordering::SeqCst) {
             return;
@@ -150,7 +139,7 @@ impl Child {
             // SAFETY: kill(2) touches no memory. The pid is our child's; it is
             // reaped just before `exited` is set, a window too short for reuse.
             unsafe {
-                libc::kill(if self.group { -pid } else { pid }, libc::SIGTERM);
+                libc::kill(pid, libc::SIGTERM);
             }
         }
         #[cfg(not(unix))]
