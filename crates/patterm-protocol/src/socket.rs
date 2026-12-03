@@ -47,6 +47,8 @@ pub enum ServerEvent {
     DataChanged {
         topics: Vec<ChangeTopic>,
     },
+    /// Quit stopped Patterm; clients stop reconnecting.
+    ApplicationStopped,
     /// One workbench change, for every client.
     WorkbenchPatch(Box<crate::workbench::WorkbenchPatch>),
     /// Whether this client controls a process it subscribes to.

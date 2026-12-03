@@ -1,0 +1,559 @@
+//! The command palette's core: the commands it lists where the client is,
+//! and running them. Agents, worktrees and timers add theirs in M3 and M4.
+
+use laravel::http::StatusCode;
+use patterm_protocol::palette::{
+    Command, CommandContext, CommandGroup, CommandInput, CommandKind, CommandList, CommandResult,
+    CommandTarget, Navigate, RendererAction, RunCommand,
+};
+use patterm_protocol::processes::{CreateProcess, Process, ProcessStatus};
+use patterm_protocol::workbench::{ProjectWorkbench, WorkbenchSnapshot};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use serde_json::Value;
+
+use crate::database::APP_READ;
+use crate::hosts::Supervisor;
+use crate::lifecycle::Lifecycle;
+use crate::socket::Sockets;
+use crate::terminals::Terminals;
+use crate::workbench::Workbench;
+use crate::{processes, quit};
+
+pub async fn list(workbench: &Workbench, context: &CommandContext) -> laravel::Result<CommandList> {
+    let snapshot = workbench.current().await?;
+    let active = active_project(&snapshot, context);
+    let current = active.and_then(|project| current_process(project, context));
+    let mut commands = Vec::new();
+    if let (Some(project), Some(process)) = (active, current) {
+        commands.extend(process_actions(&project.project.project.id, process, true));
+    }
+    // Rows from the open project come first.
+    let projects = active.into_iter().chain(
+        snapshot
+            .projects
+            .iter()
+            .filter(|project| !is(active, project)),
+    );
+    for project in projects {
+        commands.extend(process_rows(project, active, current));
+    }
+    if active.is_some() {
+        commands.extend(create_commands());
+    }
+    commands.push(Command {
+        hint: Some("Register a local project directory".to_owned()),
+        result: Some(renderer(RendererAction::PickProjectDirectory)),
+        ..command(
+            "renderer:project-create",
+            "New project",
+            CommandGroup::Create,
+            CommandKind::Renderer,
+        )
+    });
+    commands.extend(project_rows(&snapshot, active));
+    commands.push(Command {
+        hint: Some("Agents, conversations, and history".to_owned()),
+        ..command(
+            "renderer:workspace-search",
+            "Search workspace content…",
+            CommandGroup::Navigation,
+            CommandKind::Renderer,
+        )
+    });
+    commands.push(command(
+        "renderer:settings",
+        "Settings",
+        CommandGroup::Navigation,
+        CommandKind::Renderer,
+    ));
+    commands.push(Command {
+        hint: Some("Stop agents, commands, and timers on this machine".to_owned()),
+        confirmation: quit_confirmation().await?,
+        confirm_verb: Some("quit and stop all".to_owned()),
+        ..command(
+            "renderer:quit",
+            "Quit Patterm",
+            CommandGroup::App,
+            CommandKind::Renderer,
+        )
+    });
+    Ok(CommandList { commands })
+}
+
+/// Runs a command. Each reports its own changes, so `refresh` only tells
+/// the client to reload what it shows.
+pub async fn run(
+    terminals: &Terminals,
+    supervisor: &Supervisor,
+    lifecycle: &Lifecycle,
+    sockets: &Sockets,
+    request: RunCommand,
+) -> laravel::Result<CommandResult> {
+    let id = request.id.as_str();
+    let confirmed = request.input.get("confirmed") == Some(&Value::Bool(true));
+    if lifecycle.stopping() && id != "renderer:quit" {
+        return Err(refused("Patterm is shutting down"));
+    }
+    if let Some(navigation) = id.strip_prefix("navigate:") {
+        return navigate(navigation).map(navigated);
+    }
+    let action = match id {
+        "renderer:settings" => Some(RendererAction::Settings),
+        "renderer:workspace-search" => Some(RendererAction::WorkspaceSearch),
+        "renderer:terminal-search" => Some(RendererAction::TerminalSearch),
+        "renderer:project-create" => Some(RendererAction::PickProjectDirectory),
+        _ => None,
+    };
+    if let Some(action) = action {
+        return Ok(renderer(action));
+    }
+    if id == "renderer:quit" {
+        if !confirmed && quit_confirmation().await?.is_some() {
+            return Err(refused("Confirm Quit and stop all before shutting down"));
+        }
+        quit::quit(terminals, supervisor, lifecycle, sockets).await?;
+        return Ok(renderer(RendererAction::Quit));
+    }
+    if let Some(rest) = id.strip_prefix("process:") {
+        return run_process_command(terminals, rest, &request.input, confirmed).await;
+    }
+    let spawn = match id {
+        "spawn:terminal" => Some(CreateProcess::default()),
+        "spawn:process" => {
+            let command =
+                text(&request.input, "command").ok_or_else(|| refused("Command is required"))?;
+            Some(CreateProcess {
+                name: text(&request.input, "name"),
+                command: Some(command),
+                auto_restart: Some(request.input.get("auto_restart") == Some(&Value::Bool(true))),
+                ..CreateProcess::default()
+            })
+        }
+        _ => None,
+    };
+    if let Some(input) = spawn {
+        let project_id = request
+            .context
+            .active_project_id
+            .ok_or_else(|| refused("No active project"))?;
+        let created = processes::create(
+            terminals,
+            CreateProcess {
+                project_id: project_id.clone(),
+                ..input
+            },
+        )
+        .await?;
+        return Ok(CommandResult {
+            navigate: Some(Navigate {
+                project_id,
+                terminal_process_id: Some(created.pty_process_id),
+                ..Navigate::default()
+            }),
+            refresh: true,
+            ..CommandResult::default()
+        });
+    }
+    Err(refused(&format!("unknown command {id}")))
+}
+
+async fn run_process_command(
+    terminals: &Terminals,
+    command: &str,
+    input: &serde_json::Map<String, Value>,
+    confirmed: bool,
+) -> laravel::Result<CommandResult> {
+    let (action, process_id) = command
+        .split_once(':')
+        .filter(|(_, process_id)| !process_id.is_empty())
+        .ok_or_else(|| refused("Process id is required"))?;
+    match action {
+        "rename" => {
+            let name = text(input, "name")
+                .or_else(|| text(input, "value"))
+                .ok_or_else(|| refused("Name is required"))?;
+            processes::rename(process_id, &name).await?;
+        }
+        "close" if !confirmed => return Err(refused("Confirm closing it first")),
+        "close" => {
+            processes::close(terminals, process_id).await?;
+        }
+        "stop" => {
+            processes::stop(terminals, process_id).await?;
+        }
+        "restart" => {
+            processes::restart(terminals, process_id).await?;
+        }
+        _ => {
+            return Err(refused(&format!(
+                "unknown process command process:{command}"
+            )));
+        }
+    }
+    Ok(CommandResult {
+        refresh: true,
+        ..CommandResult::default()
+    })
+}
+
+/// What Quit stops, when it stops anything. Agents join in M4, timers in M3.
+async fn quit_confirmation() -> laravel::Result<Option<String>> {
+    let (agents, commands): (i64, i64) = laravel::db::connection(APP_READ)?
+        .query(
+            "select coalesce(sum(kind = 'agent'), 0), coalesce(sum(kind != 'agent'), 0)
+             from processes where status = 'running'",
+        )
+        .select_one_as()
+        .await?
+        .unwrap_or_default();
+    if agents == 0 && commands == 0 {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "This stops {} and {} across all projects on this machine, including running sleeps and all Patterm timers. Saved conversations remain available to resume.",
+        count(agents, "agent"),
+        count(commands, "command"),
+    )))
+}
+
+fn process_actions(project_id: &str, process: &Process, current: bool) -> Vec<Command> {
+    let group = if current {
+        CommandGroup::Current
+    } else {
+        CommandGroup::Process
+    };
+    let running = process.status == ProcessStatus::Running;
+    let action = |id: &str, label: &str| Command {
+        hint: Some(process.name.clone()),
+        inline: true,
+        ..command(
+            &format!("{id}:{}", process.id),
+            label,
+            group,
+            CommandKind::Backend,
+        )
+    };
+    let mut actions = Vec::new();
+    if !current && running {
+        actions.push(Command {
+            hint: Some(process.name.clone()),
+            result: Some(navigated(open_process(project_id, &process.id))),
+            ..command(
+                &format!(
+                    "navigate:process:{}:{}",
+                    encode(project_id),
+                    encode(&process.id)
+                ),
+                "Switch to process",
+                group,
+                CommandKind::Navigate,
+            )
+        });
+    }
+    actions.push(action("process:restart", "Restart process"));
+    if running {
+        actions.push(action("process:stop", "Stop process"));
+    }
+    actions.push(Command {
+        input: Some(CommandInput {
+            kind: "text".to_owned(),
+            title: "Rename process".to_owned(),
+            placeholder: Some("Process name".to_owned()),
+            value: Some(process.name.clone()),
+        }),
+        ..action("process:rename", "Rename process…")
+    });
+    actions.push(Command {
+        hint: Some(process.id.clone()),
+        inline: true,
+        result: Some(CommandResult {
+            text: Some(process.id.clone()),
+            ..renderer(RendererAction::Copy)
+        }),
+        ..command(
+            &format!("renderer:copy:{}", process.id),
+            "Copy process ID",
+            group,
+            CommandKind::Renderer,
+        )
+    });
+    actions.push(Command {
+        confirmation: Some("This stops the process.".to_owned()),
+        confirm_verb: Some("close it".to_owned()),
+        ..action("process:close", "Close process")
+    });
+    actions
+}
+
+/// Running processes switch to their terminal. Ended ones restart, since
+/// their tabs are gone and nothing else brings them back.
+fn process_rows(
+    project: &ProjectWorkbench,
+    active: Option<&ProjectWorkbench>,
+    current: Option<&Process>,
+) -> Vec<Command> {
+    let project_id = &project.project.project.id;
+    project
+        .processes
+        .iter()
+        .filter(|process| process.status != ProcessStatus::Closed)
+        .filter(|process| current.is_none_or(|current| current.id != process.id))
+        .filter(|process| {
+            process.status != ProcessStatus::Running || process.pty_process_id.is_some()
+        })
+        .map(|process| {
+            let running = process.status == ProcessStatus::Running;
+            let status = match process.status {
+                ProcessStatus::Running => "",
+                ProcessStatus::Stopped => "Stopped",
+                ProcessStatus::Exited => "Exited",
+                ProcessStatus::Failed => "Failed",
+                ProcessStatus::Closed => "Ended",
+            };
+            let other_project = if is(active, project) {
+                ""
+            } else {
+                project.project.project.name.as_str()
+            };
+            let hint = [status, other_project]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let (id, kind, primary, result) = if running {
+                (
+                    format!(
+                        "navigate:process:{}:{}",
+                        encode(project_id),
+                        encode(&process.id)
+                    ),
+                    CommandKind::Navigate,
+                    "Switch",
+                    Some(navigated(open_process(project_id, &process.id))),
+                )
+            } else {
+                (
+                    format!("process:restart:{}", process.id),
+                    CommandKind::Backend,
+                    "Restart",
+                    None,
+                )
+            };
+            Command {
+                hint: Some(hint).filter(|hint| !hint.is_empty()),
+                primary: Some(primary.to_owned()),
+                result,
+                target: Some(CommandTarget {
+                    kind: "process".to_owned(),
+                    project_id: project_id.clone(),
+                    process_id: Some(process.id.clone()),
+                }),
+                actions: process_actions(project_id, process, false),
+                ..command(&id, &process.name, CommandGroup::Process, kind)
+            }
+        })
+        .collect()
+}
+
+fn create_commands() -> [Command; 2] {
+    [
+        command(
+            "spawn:terminal",
+            "New terminal",
+            CommandGroup::Create,
+            CommandKind::Backend,
+        ),
+        Command {
+            hint: Some("Run a command in this project".to_owned()),
+            input: Some(CommandInput {
+                kind: "process-form".to_owned(),
+                title: "New process".to_owned(),
+                placeholder: None,
+                value: None,
+            }),
+            ..command(
+                "spawn:process",
+                "New process…",
+                CommandGroup::Create,
+                CommandKind::Backend,
+            )
+        },
+    ]
+}
+
+fn project_rows(snapshot: &WorkbenchSnapshot, active: Option<&ProjectWorkbench>) -> Vec<Command> {
+    snapshot
+        .projects
+        .iter()
+        .filter(|project| !is(active, project))
+        .map(|project| {
+            let project = &project.project.project;
+            Command {
+                hint: Some(project.path.clone()),
+                primary: Some("Open".to_owned()),
+                result: Some(navigated(Navigate {
+                    project_id: project.id.clone(),
+                    ..Navigate::default()
+                })),
+                target: Some(CommandTarget {
+                    kind: "project".to_owned(),
+                    project_id: project.id.clone(),
+                    process_id: None,
+                }),
+                ..command(
+                    &format!("navigate:project:{}", encode(&project.id)),
+                    &project.name,
+                    CommandGroup::Project,
+                    CommandKind::Navigate,
+                )
+            }
+        })
+        .collect()
+}
+
+/// `navigate:<kind>:<project>[:<tail>]`, each part URL-encoded, because a
+/// paired host's IDs hold a colon.
+fn navigate(navigation: &str) -> laravel::Result<Navigate> {
+    let unknown = || refused(&format!("unknown navigation command navigate:{navigation}"));
+    let mut parts = navigation.split(':').map(decode);
+    let (Some(kind), Some(project_id)) = (parts.next(), parts.next()) else {
+        return Err(unknown());
+    };
+    let (kind, project_id, tail) = (kind?, project_id?, parts.next().transpose()?);
+    if project_id.is_empty() {
+        return Err(unknown());
+    }
+    let mut target = Navigate {
+        project_id,
+        ..Navigate::default()
+    };
+    match (kind.as_str(), tail) {
+        ("project", _) => {}
+        ("project-tab", Some(tab)) => target.tab = Some(tab),
+        ("terminal", Some(terminal)) => target.terminal_process_id = Some(terminal),
+        ("agent", Some(session)) => target.session_id = Some(session),
+        ("process", Some(process)) => target.process_id = Some(process),
+        _ => return Err(unknown()),
+    }
+    Ok(target)
+}
+
+fn active_project<'a>(
+    snapshot: &'a WorkbenchSnapshot,
+    context: &CommandContext,
+) -> Option<&'a ProjectWorkbench> {
+    let active = context.active_project_id.as_deref()?;
+    snapshot
+        .projects
+        .iter()
+        .find(|project| project.project.project.id == active)
+}
+
+/// The routed process, or the one behind the active terminal.
+fn current_process<'a>(
+    project: &'a ProjectWorkbench,
+    context: &CommandContext,
+) -> Option<&'a Process> {
+    let open = |process: &&Process| process.status != ProcessStatus::Closed;
+    if let Some(id) = &context.active_process_id
+        && let Some(process) = project
+            .processes
+            .iter()
+            .filter(open)
+            .find(|process| &process.id == id)
+    {
+        return Some(process);
+    }
+    let terminal = context.active_terminal_id.as_deref()?;
+    let mut matches = project.processes.iter().filter(|process| {
+        process.pty_process_id.as_deref() == Some(terminal) || process.id == terminal
+    });
+    let first = matches.clone().next();
+    matches
+        .find(|process| process.status == ProcessStatus::Running)
+        .or(first)
+}
+
+fn is(active: Option<&ProjectWorkbench>, project: &ProjectWorkbench) -> bool {
+    active.is_some_and(|active| std::ptr::eq(active, project))
+}
+
+fn open_process(project_id: &str, process_id: &str) -> Navigate {
+    Navigate {
+        project_id: project_id.to_owned(),
+        process_id: Some(process_id.to_owned()),
+        ..Navigate::default()
+    }
+}
+
+fn navigated(navigate: Navigate) -> CommandResult {
+    CommandResult {
+        navigate: Some(navigate),
+        ..CommandResult::default()
+    }
+}
+
+fn renderer(action: RendererAction) -> CommandResult {
+    CommandResult {
+        renderer_action: Some(action),
+        ..CommandResult::default()
+    }
+}
+
+fn command(id: &str, label: &str, group: CommandGroup, kind: CommandKind) -> Command {
+    Command {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        hint: None,
+        confirmation: None,
+        confirm_verb: None,
+        group,
+        kind,
+        input: None,
+        target: None,
+        primary: None,
+        actions: Vec::new(),
+        inline: false,
+        result: None,
+    }
+}
+
+fn text(input: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn count(count: i64, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
+}
+
+/// What JavaScript's `encodeURIComponent` escapes.
+const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
+
+fn encode(part: &str) -> String {
+    utf8_percent_encode(part, URI_COMPONENT).to_string()
+}
+
+fn decode(part: &str) -> laravel::Result<String> {
+    percent_decode_str(part)
+        .decode_utf8()
+        .map(Into::into)
+        .map_err(|_| refused("A command ID is not URL-encoded"))
+}
+
+fn refused(message: &str) -> laravel::Error {
+    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.to_owned())
+}

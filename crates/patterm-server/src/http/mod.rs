@@ -7,6 +7,7 @@
 mod body;
 mod events;
 mod frontend;
+mod palette;
 mod processes;
 mod projects;
 mod session;
@@ -54,6 +55,7 @@ pub fn api_routes(route: &mut Router) {
         projects::routes(route);
         processes::routes(route);
         workbench::routes(route);
+        palette::routes(route);
     });
 }
 

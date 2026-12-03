@@ -2,16 +2,19 @@
 //! Closing a client never does this.
 
 use laravel::http::StatusCode;
+use patterm_protocol::socket::ServerEvent;
 
 use crate::hosts::Supervisor;
 use crate::lifecycle::Lifecycle;
 use crate::processes;
+use crate::socket::Sockets;
 use crate::terminals::Terminals;
 
 pub async fn quit(
     terminals: &Terminals,
     supervisor: &Supervisor,
     lifecycle: &Lifecycle,
+    sockets: &Sockets,
 ) -> laravel::Result<()> {
     terminals.begin_stopping();
     supervisor.stop_all().await.map_err(|error| {
@@ -22,6 +25,9 @@ pub async fn quit(
         )
     })?;
     processes::mark_all_stopped().await?;
+    // Clients that hear this stop reconnecting.
+    sockets.broadcast(&ServerEvent::ApplicationStopped);
+    sockets.close_all(1001, "Patterm quit");
     lifecycle.request_quit();
     Ok(())
 }

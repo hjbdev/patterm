@@ -10,6 +10,7 @@ pub mod events;
 pub mod hosts;
 pub mod http;
 pub mod lifecycle;
+pub mod palette;
 pub mod paths;
 pub mod peer;
 pub mod processes;

@@ -92,10 +92,19 @@ impl Connection {
             tokio::select! {
                 biased;
                 changed = inbox.shutdown.changed() => {
-                    return match changed {
+                    let how = match changed {
                         Ok(()) => *inbox.shutdown.borrow(),
                         Err(_) => Some(Shutdown::Terminate),
                     };
+                    // A close is graceful: what was queued before it goes first.
+                    if matches!(how, Some(Shutdown::Close(..))) {
+                        while let Ok(message) = inbox.messages.try_recv() {
+                            if socket.send(message).await.is_err() {
+                                return None;
+                            }
+                        }
+                    }
+                    return how;
                 }
                 Some(message) = inbox.messages.recv() => {
                     let size = message_size(&message);

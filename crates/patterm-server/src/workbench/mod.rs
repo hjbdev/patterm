@@ -111,16 +111,24 @@ impl Workbench {
             }
         }
         let Some((snapshot, _)) = state.current.clone() else {
-            return Err(laravel::abort_with(
-                laravel::http::StatusCode::SERVICE_UNAVAILABLE,
-                "The workbench is not built yet",
-            ));
+            return Err(not_built());
         };
         Ok(WorkbenchRead::Snapshot {
             snapshot,
             epoch,
             version,
         })
+    }
+
+    /// The workbench as clients have it, once pending changes publish.
+    pub async fn current(&self) -> laravel::Result<WorkbenchSnapshot> {
+        self.flush().await?;
+        let state = self.state.lock().await;
+        state
+            .current
+            .as_ref()
+            .map(|(snapshot, _)| snapshot.clone())
+            .ok_or_else(not_built)
     }
 
     /// Rebuilds when a change is pending or nothing was built yet, and
@@ -205,4 +213,11 @@ pub async fn invalidate_on_change(event: Event<DataChanged>, workbench: Inject<W
     {
         workbench.invalidate().await;
     }
+}
+
+fn not_built() -> laravel::Error {
+    laravel::abort_with(
+        laravel::http::StatusCode::SERVICE_UNAVAILABLE,
+        "The workbench is not built yet",
+    )
 }
