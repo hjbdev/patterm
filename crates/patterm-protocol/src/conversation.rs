@@ -163,6 +163,7 @@ impl Tool {
 pub struct ImageRef {
     pub sha256: String,
     pub mime: String,
+    #[ts(as = "f64")]
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -196,16 +197,16 @@ pub enum DeliveryStatus {
 pub struct Usage {
     /// Tokens in the model's context for the latest request, and its window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional, as = "Option<f64>")]
     pub context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional, as = "Option<f64>")]
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional, as = "Option<f64>")]
     pub input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional, as = "Option<f64>")]
     pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -533,13 +534,13 @@ pub struct Goal {
     #[ts(optional)]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional, as = "Option<f64>")]
     pub tokens_used: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional, as = "Option<f64>")]
     pub token_budget: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional, as = "Option<f64>")]
     pub time_used_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -613,6 +614,7 @@ pub struct Controls {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "conversation.ts")]
 pub struct Snapshot {
+    #[ts(as = "f64")]
     pub revision: u64,
     pub status: DeliveryStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,6 +659,7 @@ pub struct OlderPage {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "conversation.ts")]
 pub struct Event {
+    #[ts(as = "f64")]
     pub revision: u64,
     #[serde(flatten)]
     pub change: Change,

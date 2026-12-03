@@ -83,8 +83,13 @@ pub struct Start {
     pub launch: Launch,
 }
 
-/// What to run. Everything private travels here, over the host's private
-/// socket, never in a process's arguments.
+/// What to run, as the server assembled it. Everything private travels
+/// here, over the host's private socket, never in a process's arguments.
+///
+/// MCP servers arrive already in each harness's form: the server applies
+/// each one's delivery (code mode or direct) and credentials stay behind
+/// Patterm's shims. The host writes the context and memory hook files
+/// itself, owner-only, in the session's private directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "harness", rename_all = "lowercase")]
 pub enum Launch {
@@ -169,6 +174,33 @@ pub struct OpenCodeLaunch {
     /// The user's MCP servers as OpenCode configs, by name. Their
     /// credentials stay behind Patterm's shims.
     pub mcp_servers: Vec<(String, Value)>,
+    /// Accepted prompts the transcript hadn't shown when last saved; see
+    /// [`Command::Tracked`].
+    #[serde(default)]
+    pub tracked: Vec<TrackedPrompt>,
+}
+
+/// An OpenCode prompt that was sent but not yet seen in the transcript.
+/// The server saves these, so a restart still settles them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedPrompt {
+    /// The native ID, `msg_…`.
+    pub message_id: String,
+    pub text: String,
+    pub files: u32,
+    pub state: TrackedState,
+    /// ISO 8601.
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackedState {
+    /// The send's reply was lost; only positive evidence settles it.
+    Uncertain,
+    Pending,
+    /// It left the inbox without reaching the transcript.
+    Dropped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +324,9 @@ pub enum Command {
         objective: Option<String>,
     },
     Compact,
+    /// OpenCode: the prompts it's tracking now, as [`TrackedPrompt`]s, to
+    /// save for the next launch.
+    Tracked,
     /// A native slash command.
     Command {
         name: String,

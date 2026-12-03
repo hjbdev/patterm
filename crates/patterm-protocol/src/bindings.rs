@@ -29,6 +29,9 @@ fn export_bindings() {
         &config,
         [
             changes::ChangeTopic,
+            conversation::Snapshot,
+            conversation::OlderPage,
+            conversation::Event,
             directories::DirectoryQuery,
             directories::DirectoryListing,
             directories::DirectoryEntry,
