@@ -1,0 +1,18 @@
+[package]
+name = "patterm-cef-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = []
+sandbox = ["cef/sandbox"]
+linux-x11 = []
+
+[dependencies]
+cef = "=158.0.0"
+
+[profile.release]
+strip = true

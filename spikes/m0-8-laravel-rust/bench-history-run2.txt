@@ -1,0 +1,9 @@
+params: project=<44 chars> conversation=<36 chars> websocket hits(top30)=30
+| query | rows | laravel db (ms p50 / p95) | native sqlx (ms p50 / p95) | rusqlite (ms p50 / p95) |
+|---|---|---|---|---|
+| fts rank 'websocket' top30 | 30 | 4.23 / 8.56 | 4.49 / 10.26 | 3.89 / 9.34 |
+| fts rank 'error' top30 (common) | 30 | 118.10 / 147.74 | 113.10 / 187.28 | 115.43 / 141.75 |
+| fts row lookup x30 | 30 | 0.26 / 0.27 | 0.29 / 0.42 | 0.07 / 0.10 |
+| fts snippet x10 | 10 | 1.34 / 1.41 | 1.40 / 1.59 | 1.22 / 1.25 |
+| conversation list page (25) | 25 | 2.78 / 3.14 | 2.87 / 5.52 | 2.72 / 3.54 |
+| message page (80) | 80 | 0.40 / 0.43 | 0.35 / 0.60 | 0.13 / 0.14 |

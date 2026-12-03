@@ -1,0 +1,10 @@
+[package]
+name = "m0-5-importer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+rusqlite = { version = "0.38", features = ["bundled", "hooks"] }
