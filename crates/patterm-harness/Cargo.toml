@@ -68,3 +68,7 @@ harness = false
 [[test]]
 name = "codex_projection"
 harness = false
+
+[[test]]
+name = "opencode_projection"
+harness = false

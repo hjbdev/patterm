@@ -115,8 +115,16 @@ impl Daemon {
                 .collect();
             return Reply::Json(200, json!({ "data": listed }));
         }
-        self.stubs
-            .get(&format!("{method} {path}"))
+        // A page read can be scripted per cursor.
+        let cursor = target.split_once('?').and_then(|(_, query)| {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("cursor="))
+        });
+        let paged =
+            cursor.and_then(|cursor| self.stubs.get(&format!("{method} {path}#cursor={cursor}")));
+        paged
+            .or_else(|| self.stubs.get(&format!("{method} {path}")))
             .cloned()
             .unwrap_or(ok)
     }
@@ -301,7 +309,12 @@ impl Fake {
     }
 
     pub fn emit(&self, kind: &str, data: Value) {
-        let frame = format!("data: {}\n\n", json!({ "type": kind, "data": data }));
+        self.emit_envelope(&json!({ "type": kind, "data": data }));
+    }
+
+    /// An event as the daemon frames it, with its own `id` or `created`.
+    pub fn emit_envelope(&self, envelope: &Value) {
+        let frame = format!("data: {envelope}\n\n");
         self.daemon
             .lock()
             .unwrap()

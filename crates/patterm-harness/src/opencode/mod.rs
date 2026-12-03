@@ -18,6 +18,7 @@ mod activity;
 mod controls;
 mod launch;
 mod mcp;
+mod projection;
 mod prompt;
 mod requests;
 mod snapshot;
@@ -43,6 +44,7 @@ pub use controls::{
 };
 pub use launch::OpenCodeLaunch;
 pub use mcp::{McpInstall, McpSource, bridge_name};
+pub use projection::OpenCodeProjection;
 pub use prompt::{
     Admission, AdmitGuard, MemoryUpdate, Prompt, PromptFile, PromptOutcome, QueueAction,
     TrackedPrompt, TrackedState,
