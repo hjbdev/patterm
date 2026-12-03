@@ -1,0 +1,184 @@
+//! Agent sessions as the workbench lists them, from the TypeScript
+//! `WorkbenchRepository` (`SESSION_COLUMNS`, `mapSessions`,
+//! `mapCloseRequest`). Summaries, snoozes and status labels are null until
+//! their columns arrive.
+
+use std::collections::HashMap;
+
+use laravel::db;
+use patterm_protocol::workbench::{CloseRequestDto, SessionDto};
+
+use crate::database::APP_READ;
+
+/// A session with its process's columns. The process is joined only when it
+/// sits in the session's project, as the TypeScript snapshot read them.
+macro_rules! select_sessions {
+    ($rest:literal) => {
+        concat!(
+            "select sessions.id, sessions.process_id, sessions.worktree_id, sessions.harness,
+                sessions.session_role, sessions.bot_id, owner.bot_id as owner_bot_id,
+                sessions.resume_status, sessions.last_title, sessions.display_name, sessions.title,
+                sessions.model, sessions.reasoning, sessions.started_at, sessions.exited_at,
+                processes.id as joined_process_id, processes.parent_process_id,
+                processes.status as process_status, processes.activity, processes.background_tasks,
+                processes.goal_status, processes.updated_at as activity_at, processes.asking,
+                processes.close_requested_at, processes.close_request_summary
+             from sessions
+             left join processes on processes.id = sessions.process_id
+               and processes.project_id = sessions.project_id
+             left join sessions owner on owner.id = sessions.created_by_actor ",
+            $rest
+        )
+    };
+}
+
+#[derive(db::FromRow)]
+struct Row {
+    id: String,
+    process_id: Option<String>,
+    worktree_id: Option<String>,
+    harness: Option<String>,
+    session_role: String,
+    bot_id: Option<String>,
+    owner_bot_id: Option<String>,
+    resume_status: String,
+    last_title: Option<String>,
+    display_name: Option<String>,
+    title: Option<String>,
+    model: Option<String>,
+    reasoning: Option<String>,
+    started_at: String,
+    exited_at: Option<String>,
+    joined_process_id: Option<String>,
+    parent_process_id: Option<String>,
+    process_status: Option<String>,
+    activity: Option<String>,
+    background_tasks: Option<i64>,
+    goal_status: Option<String>,
+    activity_at: Option<String>,
+    asking: Option<String>,
+    close_requested_at: Option<String>,
+    close_request_summary: Option<String>,
+}
+
+/// A project's sessions: running, ended since `since`, or the agent behind
+/// a running process, oldest first.
+pub async fn for_workbench(project_id: &str, since: &str) -> laravel::Result<Vec<SessionDto>> {
+    let rows = db::connection(APP_READ)?
+        .query(concat!(
+            "with recursive ancestors(id) as (
+               select parent_process_id from processes
+                 where project_id = ? and status = 'running' and parent_process_id is not null
+               union
+               select p.parent_process_id from processes p join ancestors a on a.id = p.id
+                 where p.project_id = ? and p.parent_process_id is not null
+             ) ",
+            select_sessions!(
+                "where sessions.project_id = ? and (sessions.exited_at is null or sessions.exited_at >= ?
+                   or sessions.process_id in (select id from ancestors))
+                 order by sessions.started_at asc"
+            )
+        ))
+        .bind(project_id)
+        .bind(project_id)
+        .bind(project_id)
+        .bind(since)
+        .select_as::<Row>()
+        .await?;
+    Ok(map(rows))
+}
+
+/// One session, whether or not the snapshot still lists it. An agent's
+/// process ID alone reads its latest session.
+pub async fn record(
+    project_id: &str,
+    session_id: Option<&str>,
+    process_id: Option<&str>,
+) -> laravel::Result<Option<SessionDto>> {
+    let connection = db::connection(APP_READ)?;
+    let row = match (session_id, process_id) {
+        (Some(session_id), _) => {
+            connection
+                .query(select_sessions!(
+                    "where sessions.project_id = ? and sessions.id = ?"
+                ))
+                .bind(project_id)
+                .bind(session_id)
+                .select_one_as::<Row>()
+                .await?
+        }
+        (None, Some(process_id)) => {
+            connection
+                .query(select_sessions!(
+                    "where sessions.project_id = ? and sessions.process_id = ?
+                       and processes.kind = 'agent'
+                     order by sessions.started_at desc limit 1"
+                ))
+                .bind(project_id)
+                .bind(process_id)
+                .select_one_as::<Row>()
+                .await?
+        }
+        (None, None) => None,
+    };
+    Ok(row
+        .map(|row| map(vec![row]))
+        .and_then(|mut sessions| sessions.pop()))
+}
+
+/// Each session's parent session comes through the process tree: session,
+/// its process, the parent process, then the latest session owning that.
+fn map(rows: Vec<Row>) -> Vec<SessionDto> {
+    let session_by_process: HashMap<String, String> = rows
+        .iter()
+        .filter_map(|row| Some((row.process_id.clone()?, row.id.clone())))
+        .collect();
+    rows.into_iter()
+        .map(|row| {
+            let joined = row.joined_process_id.is_some();
+            let parent_process_id = row.parent_process_id.filter(|_| joined);
+            let close_request = match (&row.close_requested_at, row.process_status.as_deref()) {
+                (Some(requested_at), Some("running"))
+                    if !matches!(row.activity.as_deref(), Some("working" | "thinking")) =>
+                {
+                    Some(CloseRequestDto {
+                        summary: row.close_request_summary.clone().unwrap_or_default(),
+                        requested_at: requested_at.clone(),
+                    })
+                }
+                _ => None,
+            };
+            SessionDto {
+                summary: None,
+                close_request,
+                snooze: None,
+                parent_id: parent_process_id
+                    .as_ref()
+                    .and_then(|parent| session_by_process.get(parent).cloned()),
+                parent_process_id,
+                process_status: row.process_status,
+                worktree_id: row.worktree_id,
+                harness: row.harness,
+                session_role: row.session_role,
+                bot_id: row.bot_id,
+                owner_bot_id: row.owner_bot_id,
+                resume_status: row.resume_status,
+                activity: row.activity.unwrap_or_else(|| "idle".to_owned()),
+                background_tasks: row.background_tasks.unwrap_or(0),
+                goal_status: row.goal_status,
+                activity_at: row.activity_at,
+                asking: row.asking,
+                status_label: None,
+                last_title: row.last_title,
+                display_name: row.display_name,
+                title: row.title,
+                model: row.model,
+                reasoning: row.reasoning,
+                started_at: row.started_at,
+                exited_at: row.exited_at,
+                id: row.id,
+                process_id: row.process_id,
+            }
+        })
+        .collect()
+}

@@ -7,6 +7,11 @@ import type { Timer } from "./timers";
 import type { Worktree } from "./worktrees";
 
 /**
+ * Shown once the turn that asked has finished.
+ */
+export type CloseRequestDto = { summary: string, requestedAt: string, };
+
+/**
  * Changes to one list keyed by `id`. `upsert` holds new and changed items
  * in their final order, each placed after the key in `after`, or first
  * when null. `order` lists every key, sent only when kept items moved.
@@ -23,10 +28,14 @@ export type Placed = { item: unknown, after: string | null, };
 export type ProjectPatch = { id: string, project?: unknown, projectSessions?: KeyedPatch, processes?: KeyedPatch, worktrees?: KeyedPatch, timers?: KeyedPatch, };
 
 /**
- * A project and what clients show inside it. `projectSessions` stays
- * empty until M4.
+ * A project and what clients show inside it.
  */
-export type ProjectWorkbench = { project: WorkbenchProject, projectSessions: unknown[],
+export type ProjectWorkbench = { project: WorkbenchProject,
+/**
+ * Agent sessions running, ended within the last day, or behind a
+ * running agent, oldest first.
+ */
+projectSessions: Array<SessionDto>,
 /**
  * Shells and commands running, or ended within the last day.
  */
@@ -37,6 +46,56 @@ processes: Array<Process>, worktrees: Array<Worktree>,
 timers: Array<Timer>, };
 
 export type ProjectsPatch = { remove?: Array<string>, add?: Array<Placed>, change?: Array<ProjectPatch>, order?: Array<string>, };
+
+/**
+ * An agent session as the workbench shows it, with what its process is
+ * doing. Field names are the TypeScript `SessionDto`'s.
+ */
+export type SessionDto = {
+/**
+ * The process's automatic summary. Always null until summaries arrive.
+ */
+summary: null,
+/**
+ * The agent asked to be closed and is waiting for the user's answer.
+ */
+closeRequest: CloseRequestDto | null,
+/**
+ * Snoozed until its next message. Always null until snoozes arrive.
+ */
+snooze: null, id: string,
+/**
+ * The session of the agent that spawned this one.
+ */
+parentId: string | null,
+/**
+ * The parent agent's process, which may sit in another project.
+ */
+parentProcessId: string | null, processId: string | null, processStatus: string | null, worktreeId: string | null, harness: string | null, sessionRole: string, botId: string | null,
+/**
+ * The bot whose session started this one.
+ */
+ownerBotId: string | null, resumeStatus: string, activity: string, backgroundTasks: number,
+/**
+ * The status of the agent's open native goal.
+ */
+goalStatus: string | null,
+/**
+ * When the process last changed activity, status or name.
+ */
+activityAt: string | null,
+/**
+ * What an agent waiting on the user asks, in one line.
+ */
+asking: string | null,
+/**
+ * A pinned status label. Always null until status labels arrive.
+ */
+statusLabel: null, lastTitle: string | null, displayName: string | null,
+/**
+ * The name to show: chosen, then generated, then native.
+ */
+title: string | null, model: string | null, reasoning: string | null, startedAt: string, exitedAt: string | null, };
 
 /**
  * New projects arrive whole; changed ones carry list patches only.
@@ -78,11 +137,7 @@ harnesses: Array<HarnessInstallation>, sidebarState: SidebarState,
  */
 terminalAvailable: boolean, };
 
-export type WorkbenchRecord = {
-/**
- * Always null until M4.
- */
-session: null, process: Process | null, };
+export type WorkbenchRecord = { session: SessionDto | null, process: Process | null, };
 
 /**
  * `GET /api/workbench/record`: a process the snapshot may no longer list.

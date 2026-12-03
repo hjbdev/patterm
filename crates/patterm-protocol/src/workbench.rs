@@ -24,15 +24,15 @@ pub struct WorkbenchSnapshot {
     pub terminal_available: bool,
 }
 
-/// A project and what clients show inside it. `projectSessions` stays
-/// empty until M4.
+/// A project and what clients show inside it.
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "workbench.ts")]
 pub struct ProjectWorkbench {
     pub project: WorkbenchProject,
-    #[ts(type = "unknown[]")]
-    pub project_sessions: Vec<Value>,
+    /// Agent sessions running, ended within the last day, or behind a
+    /// running agent, oldest first.
+    pub project_sessions: Vec<SessionDto>,
     /// Shells and commands running, or ended within the last day.
     pub processes: Vec<Process>,
     pub worktrees: Vec<Worktree>,
@@ -209,8 +209,65 @@ pub struct WorkbenchRecordQuery {
 #[derive(Clone, Debug, Serialize, TS)]
 #[ts(export_to = "workbench.ts")]
 pub struct WorkbenchRecord {
-    /// Always null until M4.
-    #[ts(type = "null")]
-    pub session: Option<Value>,
+    pub session: Option<SessionDto>,
     pub process: Option<Process>,
+}
+
+/// An agent session as the workbench shows it, with what its process is
+/// doing. Field names are the TypeScript `SessionDto`'s.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "workbench.ts")]
+pub struct SessionDto {
+    /// The process's automatic summary. Always null until summaries arrive.
+    #[ts(type = "null")]
+    pub summary: Option<Value>,
+    /// The agent asked to be closed and is waiting for the user's answer.
+    pub close_request: Option<CloseRequestDto>,
+    /// Snoozed until its next message. Always null until snoozes arrive.
+    #[ts(type = "null")]
+    pub snooze: Option<Value>,
+    pub id: String,
+    /// The session of the agent that spawned this one.
+    pub parent_id: Option<String>,
+    /// The parent agent's process, which may sit in another project.
+    pub parent_process_id: Option<String>,
+    pub process_id: Option<String>,
+    pub process_status: Option<String>,
+    pub worktree_id: Option<String>,
+    pub harness: Option<String>,
+    pub session_role: String,
+    pub bot_id: Option<String>,
+    /// The bot whose session started this one.
+    pub owner_bot_id: Option<String>,
+    pub resume_status: String,
+    pub activity: String,
+    #[ts(type = "number")]
+    pub background_tasks: i64,
+    /// The status of the agent's open native goal.
+    pub goal_status: Option<String>,
+    /// When the process last changed activity, status or name.
+    pub activity_at: Option<String>,
+    /// What an agent waiting on the user asks, in one line.
+    pub asking: Option<String>,
+    /// A pinned status label. Always null until status labels arrive.
+    #[ts(type = "null")]
+    pub status_label: Option<Value>,
+    pub last_title: Option<String>,
+    pub display_name: Option<String>,
+    /// The name to show: chosen, then generated, then native.
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub started_at: String,
+    pub exited_at: Option<String>,
+}
+
+/// Shown once the turn that asked has finished.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "workbench.ts")]
+pub struct CloseRequestDto {
+    pub summary: String,
+    pub requested_at: String,
 }

@@ -3,6 +3,7 @@
 //! change nobody announced still reaches clients with the next one.
 
 mod patch;
+mod sessions;
 
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
@@ -201,6 +202,7 @@ impl Workbench {
         }
         let mut workbench = Vec::new();
         for project in projects::list().await? {
+            let project_sessions = sessions::for_workbench(&project.id, &since).await?;
             workbench.push(ProjectWorkbench {
                 worktrees: worktrees.remove(&project.id).unwrap_or_default(),
                 timers: timers.remove(&project.id).unwrap_or_default(),
@@ -209,7 +211,7 @@ impl Workbench {
                     context_revision: revisions.get(&project.id).copied().unwrap_or_default(),
                     project,
                 },
-                project_sessions: Vec::new(),
+                project_sessions,
             });
         }
         Ok(WorkbenchSnapshot {
@@ -227,10 +229,13 @@ pub async fn record(query: WorkbenchRecordQuery) -> laravel::Result<WorkbenchRec
         Some(process_id) => processes::in_project(&query.project_id, process_id).await?,
         None => None,
     };
-    Ok(WorkbenchRecord {
-        session: None,
-        process,
-    })
+    let session = sessions::record(
+        &query.project_id,
+        query.session_id.as_deref(),
+        query.process_id.as_deref(),
+    )
+    .await?;
+    Ok(WorkbenchRecord { session, process })
 }
 
 /// Context writes bump a project's revision, which clients read from the

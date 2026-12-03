@@ -202,6 +202,8 @@ fn export_bindings() {
             workbench::Placed,
             workbench::WorkbenchRecordQuery,
             workbench::WorkbenchRecord,
+            workbench::SessionDto,
+            workbench::CloseRequestDto,
             worktrees::Worktree,
             worktrees::CreateWorktree,
             worktrees::LinkWorktree,
