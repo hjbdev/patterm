@@ -1,6 +1,15 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Everything but patterm-shell, which links the system WebKitGTK and GTK and
+# so builds only where their development packages are installed:
+# `mbx build -p patterm-shell`. Add each new crate here.
+default-members = [
+    "crates/patterm-history",
+    "crates/patterm-protocol",
+    "crates/patterm-server",
+    "crates/patterm-terminal",
+]
 # Vendored upstream code: built through [patch.crates-io], never formatted or
 # linted as Patterm's own.
 exclude = ["crates/patterm-terminal/vendor"]

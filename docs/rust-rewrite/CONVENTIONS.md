@@ -12,6 +12,7 @@ whichever is wrong in the same change.
 | `patterm-protocol` | Client API types: requests, responses, settings, change topics. serde plus `ts-rs`, nothing else. | — |
 | `patterm-server` | The `patterm-server` binary and its library: config, runtime lock, `app.db`, migrations, backups, sign-in, HTTP, settings. | Laravel Rust, `patterm-protocol` |
 | `patterm-terminal` | Today's terminal sidecar and `patterm-mcp` shim, unchanged. | — |
+| `patterm-history` | `history.db`: compressed storage, keyword search, reads, and the importer from the TS `history.db`. Plain SQLx. | SQLx, zstd |
 | `patterm-shell` | The Linux desktop shell: one tao + wry window onto a server URL, and the `window.pattermShell` bridge. Owns nothing on the server. | tao, wry, the system WebKitGTK |
 
 PLAN's `patterm-core` (domain, no I/O) and `patterm-db` (SQLx, repositories)
@@ -19,6 +20,10 @@ don't exist yet. App data goes through Laravel's database layer, which needs
 the task-local application context, so repositories live in `patterm-server`
 beside the actions that call them. Split a crate out when a second binary
 (the host, the shell) needs the same code, not before.
+
+Add each new crate to `default-members` in the root `Cargo.toml`. Plain
+`mbx build` and `mbx test` build those; `patterm-shell` is left out because it
+needs the WebKitGTK and GTK development packages, which devbox doesn't have.
 
 New crates take the workspace's edition, licence and lints:
 
