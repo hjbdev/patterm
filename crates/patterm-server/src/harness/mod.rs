@@ -1,0 +1,404 @@
+//! The server's side of the harness hosts, where Integrated agent sessions
+//! run: starting sessions, routing requests to the generation that holds
+//! each, and following their revisioned events.
+//!
+//! The current generation starts with the first session. At boot the
+//! server reconnects to every generation still running and tells the older
+//! ones to drain: they keep their sessions, take no new ones, and exit with
+//! the last. As with terminals, losing a host connection restarts the
+//! server, which reconnects and resubscribes; nothing is replayed.
+//!
+//! Part 2's integrated session service owns what sessions exist, their
+//! launch specs and resume; this module only moves them to and from hosts.
+
+mod stream;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use patterm_protocol::conversation::{Event, OlderPage};
+use patterm_protocol::harness_host::{
+    Command, CommandRequest, EventBatch, FRAME_EVENTS, FRAME_SESSION, OlderRequest, SessionInfo,
+    SessionRef, Sessions, Start, Subscribed,
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
+
+pub use stream::Stream;
+
+use crate::hosts::{Frame, HostConnection, HostError, Role, Supervisor, child_environment};
+
+/// Starting an agent can mean starting its CLI, a daemon, and MCP servers.
+const START_TIMEOUT: Duration = Duration::from_secs(120);
+/// A prompt returns once the agent took it, which can wait on the CLI.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What the hosts sent, for the session service.
+#[derive(Debug)]
+pub enum Update {
+    /// Events to apply, in order, past what the session already had.
+    Events {
+        session_id: String,
+        events: Vec<Event>,
+    },
+    /// Events were missed: subscribe again for a fresh snapshot.
+    Resync { session_id: String },
+    /// A session ended or failed by itself.
+    Session(SessionInfo),
+}
+
+struct Host {
+    connection: Arc<HostConnection>,
+}
+
+#[derive(Default)]
+struct State {
+    current: Option<String>,
+    hosts: HashMap<String, Host>,
+}
+
+pub struct Harnesses {
+    state: tokio::sync::Mutex<State>,
+    /// Which generation holds each session.
+    routes: Mutex<HashMap<String, String>>,
+    streams: Mutex<HashMap<String, Stream>>,
+    frames: mpsc::Sender<Frame>,
+    received: Mutex<Option<mpsc::Receiver<Frame>>>,
+    stopping: AtomicBool,
+    lost: Arc<Notify>,
+}
+
+impl Default for Harnesses {
+    fn default() -> Self {
+        let (frames, received) = mpsc::channel(1024);
+        Self {
+            state: tokio::sync::Mutex::default(),
+            routes: Mutex::default(),
+            streams: Mutex::default(),
+            frames,
+            received: Mutex::new(Some(received)),
+            stopping: AtomicBool::new(false),
+            lost: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl std::fmt::Debug for Harnesses {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Harnesses").finish_non_exhaustive()
+    }
+}
+
+impl Harnesses {
+    /// Boot: connects to every harness generation still running, drains the
+    /// older ones, and returns the sessions they hold. Starts nothing.
+    pub async fn reconnect(&self, supervisor: &Supervisor) -> Result<Vec<SessionInfo>, HostError> {
+        let current = supervisor.current(Role::Harness).await?;
+        let mut state = self.state.lock().await;
+        let mut sessions = Vec::new();
+        for generation in supervisor.registered(Role::Harness).await? {
+            if !supervisor.is_active(&generation).await? {
+                if generation != current {
+                    supervisor.remove(&generation).await?;
+                }
+                continue;
+            }
+            let connection = self.connect(supervisor, &generation).await?;
+            if generation != current {
+                connection.request("harness.drain", json!({})).await?;
+            }
+            let listed: Sessions = decode(connection.request("harness.list", json!({})).await?)?;
+            let mut routes = lock(&self.routes);
+            for session in listed.sessions {
+                routes.insert(session.session_id.clone(), generation.id.clone());
+                sessions.push(session);
+            }
+            drop(routes);
+            if generation == current {
+                state.current = Some(generation.id.clone());
+            }
+            state
+                .hosts
+                .insert(generation.id.clone(), Host { connection });
+        }
+        tracing::info!(sessions = sessions.len(), "connected to the harness hosts");
+        Ok(sessions)
+    }
+
+    /// The frames every connected host sends. Taken once, by the consumer
+    /// that passes them to [`Harnesses::accept`].
+    pub fn take_frames(&self) -> Option<mpsc::Receiver<Frame>> {
+        lock(&self.received).take()
+    }
+
+    /// Starts a session on the current generation, starting that first if
+    /// it isn't running.
+    pub async fn start(
+        &self,
+        supervisor: &Supervisor,
+        start: Start,
+    ) -> Result<SessionInfo, HostError> {
+        if self.stopping() {
+            return Err(HostError::Refused("Patterm is shutting down".to_owned()));
+        }
+        let (generation, connection) = self.current(supervisor).await?;
+        let session_id = start.session_id.clone();
+        let info: SessionInfo = decode(
+            connection
+                .request_within(
+                    "harness.start",
+                    serde_json::to_value(&start)?,
+                    START_TIMEOUT,
+                )
+                .await?,
+        )?;
+        lock(&self.routes).insert(session_id, generation);
+        Ok(info)
+    }
+
+    /// Every session the connected hosts hold.
+    pub async fn sessions(&self) -> Result<Vec<SessionInfo>, HostError> {
+        let connections: Vec<_> = {
+            let state = self.state.lock().await;
+            state
+                .hosts
+                .values()
+                .map(|host| host.connection.clone())
+                .collect()
+        };
+        let mut sessions = Vec::new();
+        for connection in connections {
+            let listed: Sessions = decode(connection.request("harness.list", json!({})).await?)?;
+            sessions.extend(listed.sessions);
+        }
+        Ok(sessions)
+    }
+
+    /// Follows a session: a snapshot, and from then on its events through
+    /// [`Harnesses::accept`]. Events that raced the reply are returned with
+    /// the snapshot, to apply after it.
+    pub async fn subscribe(&self, session_id: &str) -> Result<(Subscribed, Vec<Event>), HostError> {
+        lock(&self.streams).insert(session_id.to_owned(), Stream::pending());
+        let subscribed = self
+            .session_request(session_id, "harness.subscribe", None)
+            .await;
+        let mut streams = lock(&self.streams);
+        match subscribed.and_then(decode::<Subscribed>) {
+            Ok(subscribed) => {
+                let early = streams
+                    .get_mut(session_id)
+                    .map(|stream| stream.settle(&subscribed))
+                    .unwrap_or_default();
+                Ok((subscribed, early))
+            }
+            Err(error) => {
+                streams.remove(session_id);
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn unsubscribe(&self, session_id: &str) -> Result<(), HostError> {
+        lock(&self.streams).remove(session_id);
+        self.session_request(session_id, "harness.unsubscribe", None)
+            .await
+            .map(drop)
+    }
+
+    pub async fn snapshot(&self, session_id: &str) -> Result<Subscribed, HostError> {
+        decode(
+            self.session_request(session_id, "harness.snapshot", None)
+                .await?,
+        )
+    }
+
+    pub async fn older(&self, session_id: &str, cursor: &str) -> Result<OlderPage, HostError> {
+        let request = OlderRequest {
+            session_id: session_id.to_owned(),
+            cursor: cursor.to_owned(),
+        };
+        let connection = self.route(session_id).await?;
+        decode(
+            connection
+                .request("harness.older", serde_json::to_value(&request)?)
+                .await?,
+        )
+    }
+
+    /// One driver call. Never retried: a lost connection may or may not
+    /// have delivered it.
+    pub async fn command(&self, session_id: &str, command: Command) -> Result<Value, HostError> {
+        if self.stopping() && matches!(command, Command::Prompt(_)) {
+            return Err(HostError::Refused("Patterm is shutting down".to_owned()));
+        }
+        let request = CommandRequest {
+            session_id: session_id.to_owned(),
+            command,
+        };
+        let connection = self.route(session_id).await?;
+        connection
+            .request_within(
+                "harness.command",
+                serde_json::to_value(&request)?,
+                COMMAND_TIMEOUT,
+            )
+            .await
+    }
+
+    /// Stops a session's agent and forgets it.
+    pub async fn stop(&self, session_id: &str) -> Result<(), HostError> {
+        self.session_request(session_id, "harness.stop", Some(COMMAND_TIMEOUT))
+            .await?;
+        lock(&self.routes).remove(session_id);
+        lock(&self.streams).remove(session_id);
+        Ok(())
+    }
+
+    /// Reads one frame from a host into what the session service applies.
+    pub fn accept(&self, frame: &Frame) -> Option<Update> {
+        match frame.kind {
+            FRAME_EVENTS => {
+                let batch: EventBatch = match serde_json::from_slice(&frame.payload) {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        tracing::warn!(%error, "a harness host sent unreadable events");
+                        return None;
+                    }
+                };
+                let mut streams = lock(&self.streams);
+                let stream = streams.get_mut(&batch.session_id)?;
+                match stream.accept(&batch.epoch, batch.events) {
+                    stream::Accepted::Apply(events) if events.is_empty() => None,
+                    stream::Accepted::Apply(events) => Some(Update::Events {
+                        session_id: batch.session_id,
+                        events,
+                    }),
+                    stream::Accepted::Held => None,
+                    stream::Accepted::Gap => {
+                        streams.remove(&batch.session_id);
+                        Some(Update::Resync {
+                            session_id: batch.session_id,
+                        })
+                    }
+                }
+            }
+            FRAME_SESSION => match serde_json::from_slice(&frame.payload) {
+                Ok(info) => Some(Update::Session(info)),
+                Err(error) => {
+                    tracing::warn!(%error, "a harness host sent an unreadable session");
+                    None
+                }
+            },
+            kind => {
+                tracing::warn!(kind, "a harness host sent an unknown frame");
+                None
+            }
+        }
+    }
+
+    /// Resolves when a host connection ends while the server isn't stopping.
+    pub async fn lost(&self) {
+        loop {
+            self.lost.notified().await;
+            if !self.stopping() {
+                return;
+            }
+        }
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
+    }
+
+    /// Quit: refuses new sessions and prompts from now on.
+    pub fn begin_stopping(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+    }
+
+    async fn current(
+        &self,
+        supervisor: &Supervisor,
+    ) -> Result<(String, Arc<HostConnection>), HostError> {
+        let mut state = self.state.lock().await;
+        if let Some(id) = &state.current
+            && let Some(host) = state.hosts.get(id)
+        {
+            return Ok((id.clone(), host.connection.clone()));
+        }
+        let generation = supervisor.current(Role::Harness).await?;
+        supervisor.start(&generation, &child_environment()).await?;
+        let connection = self.connect(supervisor, &generation).await?;
+        state.current = Some(generation.id.clone());
+        state.hosts.insert(
+            generation.id.clone(),
+            Host {
+                connection: connection.clone(),
+            },
+        );
+        Ok((generation.id, connection))
+    }
+
+    async fn connect(
+        &self,
+        supervisor: &Supervisor,
+        generation: &crate::hosts::Generation,
+    ) -> Result<Arc<HostConnection>, HostError> {
+        let (connection, frames) = supervisor.connect(generation).await?;
+        tokio::spawn(forward(frames, self.frames.clone(), self.lost.clone()));
+        Ok(Arc::new(connection))
+    }
+
+    async fn route(&self, session_id: &str) -> Result<Arc<HostConnection>, HostError> {
+        let generation = lock(&self.routes)
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| HostError::Refused(format!("session not found: {session_id}")))?;
+        let state = self.state.lock().await;
+        state
+            .hosts
+            .get(&generation)
+            .map(|host| host.connection.clone())
+            .ok_or_else(|| {
+                HostError::Refused("the harness host for this session is unavailable".to_owned())
+            })
+    }
+
+    async fn session_request(
+        &self,
+        session_id: &str,
+        method: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Value, HostError> {
+        let params = serde_json::to_value(SessionRef {
+            session_id: session_id.to_owned(),
+        })?;
+        let connection = self.route(session_id).await?;
+        match timeout {
+            Some(timeout) => connection.request_within(method, params, timeout).await,
+            None => connection.request(method, params).await,
+        }
+    }
+}
+
+async fn forward(mut from: mpsc::Receiver<Frame>, to: mpsc::Sender<Frame>, lost: Arc<Notify>) {
+    while let Some(frame) = from.recv().await {
+        if to.send(frame).await.is_err() {
+            return;
+        }
+    }
+    lost.notify_one();
+}
+
+fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> {
+    serde_json::from_value(value).map_err(|error| HostError::Protocol(error.to_string()))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // The maps hold no invariant a panicking holder could break.
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

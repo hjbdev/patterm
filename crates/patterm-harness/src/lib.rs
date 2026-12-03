@@ -15,7 +15,6 @@ pub mod codex;
 mod ndjson;
 pub mod opencode;
 pub mod projection;
-pub mod wire;
 
 pub use ndjson::Capture;
 
@@ -152,4 +151,26 @@ fn replace_private(
         let _ = std::fs::remove_file(&temporary);
     }
     written.map(|()| destination)
+}
+
+impl From<patterm_protocol::harness_host::PermissionReply> for PermissionReply {
+    fn from(reply: patterm_protocol::harness_host::PermissionReply) -> Self {
+        use patterm_protocol::harness_host::PermissionReply as Wire;
+        match reply {
+            Wire::Once => Self::Once,
+            Wire::Always => Self::Always,
+            Wire::Reject { message } => Self::Reject(message),
+        }
+    }
+}
+
+impl From<patterm_protocol::harness_host::FormAction> for FormAction {
+    fn from(action: patterm_protocol::harness_host::FormAction) -> Self {
+        use patterm_protocol::harness_host::FormAction as Wire;
+        match action {
+            Wire::Accept => Self::Accept,
+            Wire::Decline => Self::Decline,
+            Wire::Cancel => Self::Cancel,
+        }
+    }
 }

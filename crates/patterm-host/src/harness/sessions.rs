@@ -8,9 +8,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use patterm_harness::projection::{APPEND_FLUSH, DeliveryStatus, Event};
-use patterm_harness::wire::{
-    Command, EventBatch, Harness, OlderPage, SessionInfo, Snapshot, Start, Subscribed,
+use patterm_harness::projection::{APPEND_FLUSH, DeliveryStatus, Event, OlderPage, Snapshot};
+use patterm_protocol::harness_host::{
+    Command, EventBatch, Harness, SessionInfo, Start, Subscribed,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -223,16 +223,16 @@ impl Registry {
         // A start that panics fails alone; its directory goes with it.
         let started = tokio::spawn(async move {
             match launch {
-                patterm_harness::wire::Launch::Claude(launch) => {
+                patterm_protocol::harness_host::Launch::Claude(launch) => {
                     super::claude::start(launch, context).await
                 }
-                patterm_harness::wire::Launch::Codex(launch) => {
+                patterm_protocol::harness_host::Launch::Codex(launch) => {
                     super::codex::start(launch, context).await
                 }
-                patterm_harness::wire::Launch::Agy(launch) => {
+                patterm_protocol::harness_host::Launch::Agy(launch) => {
                     super::acp::start(launch, context).await
                 }
-                patterm_harness::wire::Launch::OpenCode(launch) => {
+                patterm_protocol::harness_host::Launch::OpenCode(launch) => {
                     super::opencode::start(launch, context).await
                 }
             }

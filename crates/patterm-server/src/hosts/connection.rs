@@ -69,6 +69,11 @@ impl HostConnection {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Reply {
+        self.request_within(method, params, REQUEST_TIMEOUT).await
+    }
+
+    /// A request that may take longer than most, such as starting an agent.
+    pub async fn request_within(&self, method: &str, params: Value, timeout: Duration) -> Reply {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, reply) = oneshot::channel();
         lock(&self.pending)
@@ -86,7 +91,7 @@ impl HostConnection {
             forget(&self.pending, id);
             return Err(error.into());
         }
-        match tokio::time::timeout(REQUEST_TIMEOUT, reply).await {
+        match tokio::time::timeout(timeout, reply).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => Err(HostError::ConnectionLost),
             Err(_) => {

@@ -14,6 +14,7 @@ use laravel::Application;
 use laravel::foundation::LogGuard;
 use patterm_server::access::ServerAccess;
 use patterm_server::config::ServerConfig;
+use patterm_server::harness::Harnesses;
 use patterm_server::hosts::Supervisor;
 use patterm_server::lifecycle::Lifecycle;
 use patterm_server::mcp::{self, McpSocket, Tools};
@@ -112,6 +113,12 @@ async fn serve() -> anyhow::Result<u8> {
         .await
         .map_err(failed("the MCP socket could not start"))?
         .with_context(|| format!("listening on {} failed", mcp_path.display()))?;
+    let harnesses = application.resolve::<Harnesses>().await;
+    let supervisor = application.resolve::<Supervisor>().await;
+    harnesses
+        .reconnect(&supervisor)
+        .await
+        .context("reconnecting to the harness hosts failed")?;
 
     let router = application
         .clone()
@@ -152,6 +159,10 @@ async fn serve() -> anyhow::Result<u8> {
         () = lifecycle.quit_requested() => 0,
         () = terminals.lost() => {
             tracing::error!("a terminal host connection ended; restarting to reconnect");
+            RESTART_EXIT_CODE
+        }
+        () = harnesses.lost() => {
+            tracing::error!("a harness host connection ended; restarting to reconnect");
             RESTART_EXIT_CODE
         }
         signal = stop_signal() => {

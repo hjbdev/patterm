@@ -12,6 +12,7 @@ pub mod diffs;
 pub mod directories;
 pub mod error;
 pub mod mcp;
+pub mod harness_host;
 pub mod palette;
 pub mod processes;
 pub mod projects;

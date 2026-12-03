@@ -4,6 +4,7 @@
 use laravel::http::StatusCode;
 use patterm_protocol::socket::ServerEvent;
 
+use crate::harness::Harnesses;
 use crate::hosts::Supervisor;
 use crate::lifecycle::Lifecycle;
 use crate::processes;
@@ -11,14 +12,22 @@ use crate::socket::Sockets;
 use crate::terminals::Terminals;
 use crate::timers::Timers;
 
+/// Everything Quit stops.
+#[derive(Clone, Copy)]
+pub struct Hosts<'a> {
+    pub terminals: &'a Terminals,
+    pub harnesses: &'a Harnesses,
+    pub supervisor: &'a Supervisor,
+}
+
 pub async fn quit(
-    terminals: &Terminals,
-    supervisor: &Supervisor,
+    hosts: Hosts<'_>,
     lifecycle: &Lifecycle,
     sockets: &Sockets,
 ) -> laravel::Result<()> {
-    terminals.begin_stopping();
-    supervisor.stop_all().await.map_err(|error| {
+    hosts.terminals.begin_stopping();
+    hosts.harnesses.begin_stopping();
+    hosts.supervisor.stop_all().await.map_err(|error| {
         tracing::error!(%error, "Quit could not stop every host");
         terminals.end_stopping();
         laravel::abort_with(

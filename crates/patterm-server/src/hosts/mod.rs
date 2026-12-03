@@ -11,7 +11,7 @@
 //!
 //! What a role does with older generations is the role's business: terminal
 //! hosts keep theirs until Quit, because background jobs can outlive every
-//! PTY in them.
+//! PTY in them; harness hosts drain, exiting once their last session stops.
 
 mod connection;
 
@@ -79,12 +79,14 @@ impl HostError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Terminal,
+    Harness,
 }
 
 impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Terminal => "terminal",
+            Self::Harness => "harness",
         }
     }
 }

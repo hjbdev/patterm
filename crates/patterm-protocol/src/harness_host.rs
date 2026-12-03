@@ -1,5 +1,5 @@
 //! The harness host's socket protocol, shared by `patterm-host harness` and
-//! the server.
+//! the server's client for it.
 //!
 //! The framing is every `patterm-host` role's: JSON-line requests
 //! `{id, method, params}` in; length-prefixed frames out (`u32` LE length,
@@ -13,7 +13,7 @@
 //! | `harness.subscribe` | [`SessionRef`] | [`Subscribed`] |
 //! | `harness.unsubscribe` | [`SessionRef`] | `{}` |
 //! | `harness.snapshot` | [`SessionRef`] | [`Subscribed`] |
-//! | `harness.older` | [`OlderRequest`] | [`OlderPage`] |
+//! | `harness.older` | [`OlderRequest`] | [`OlderPage`](crate::conversation::OlderPage) |
 //! | `harness.command` | [`CommandRequest`] | the command's result |
 //! | `harness.stop` | [`SessionRef`] | `{}` |
 //! | `harness.drain` | — | `{}`; the host exits once its last session ends |
@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use crate::projection::{DeliveryStatus, Event, OlderPage, Snapshot};
+use crate::conversation::{DeliveryStatus, Event, Snapshot};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const ROLE: &str = "harness";
@@ -239,10 +239,15 @@ pub enum Command {
     /// whether it may have.
     Prompt(Prompt),
     /// Whether a prompt reached the transcript: `accepted` or `unknown`.
-    Delivery { client_message_id: String },
+    Delivery {
+        client_message_id: String,
+    },
     Interrupt,
     /// OpenCode: steer a queued prompt into the turn, or withdraw it.
-    UpdateQueued { message_id: String, steer: bool },
+    UpdateQueued {
+        message_id: String,
+        steer: bool,
+    },
     Permission {
         request_id: String,
         reply: PermissionReply,
@@ -257,13 +262,20 @@ pub enum Command {
         content: Map<String, Value>,
     },
     /// A composer selector, as the client names it.
-    Configure { selector: String, value: String },
-    StopTask { task_id: String },
+    Configure {
+        selector: String,
+        value: String,
+    },
+    StopTask {
+        task_id: String,
+    },
     TaskOutput {
         task_id: String,
         cursor: Option<String>,
     },
-    Title { prompt: String },
+    Title {
+        prompt: String,
+    },
     /// The saved memory: what changed, and the whole of it.
     Memory {
         changes: String,
@@ -276,7 +288,10 @@ pub enum Command {
     },
     Compact,
     /// A native slash command.
-    Command { name: String, text: String },
+    Command {
+        name: String,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,32 +315,12 @@ pub enum PermissionReply {
     Reject { message: Option<String> },
 }
 
-impl From<PermissionReply> for crate::PermissionReply {
-    fn from(reply: PermissionReply) -> Self {
-        match reply {
-            PermissionReply::Once => Self::Once,
-            PermissionReply::Always => Self::Always,
-            PermissionReply::Reject { message } => Self::Reject(message),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FormAction {
     Accept,
     Decline,
     Cancel,
-}
-
-impl From<FormAction> for crate::FormAction {
-    fn from(action: FormAction) -> Self {
-        match action {
-            FormAction::Accept => Self::Accept,
-            FormAction::Decline => Self::Decline,
-            FormAction::Cancel => Self::Cancel,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

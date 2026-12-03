@@ -4441,6 +4441,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "patterm-harness",
+ "patterm-protocol",
  "patterm-terminal",
  "serde",
  "serde_json",

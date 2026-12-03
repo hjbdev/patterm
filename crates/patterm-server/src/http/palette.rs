@@ -8,9 +8,11 @@ use patterm_protocol::palette::{CommandContext, CommandList, CommandResult, RunC
 
 use super::ApiJson;
 use super::ApiQuery;
+use crate::harness::Harnesses;
 use crate::hosts::Supervisor;
 use crate::lifecycle::Lifecycle;
 use crate::palette;
+use crate::quit;
 use crate::socket::Sockets;
 use crate::terminals::Terminals;
 use crate::workbench::Workbench;
@@ -29,12 +31,18 @@ async fn list(
 
 async fn run(
     terminals: Inject<Terminals>,
+    harnesses: Inject<Harnesses>,
     supervisor: Inject<Supervisor>,
     lifecycle: Inject<Lifecycle>,
     sockets: Inject<Sockets>,
     ApiJson(request): ApiJson<RunCommand>,
 ) -> laravel::Result<Json<CommandResult>> {
+    let hosts = quit::Hosts {
+        terminals: &terminals,
+        harnesses: &harnesses,
+        supervisor: &supervisor,
+    };
     Ok(Json(
-        palette::run(&terminals, &supervisor, &lifecycle, &sockets, request).await?,
+        palette::run(hosts, &lifecycle, &sockets, request).await?,
     ))
 }

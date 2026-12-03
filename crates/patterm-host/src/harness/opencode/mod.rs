@@ -2,12 +2,12 @@
 
 pub(super) mod shared;
 
-use patterm_harness::wire;
+use patterm_protocol::harness_host;
 
 use super::sessions::{Context, Live};
 
 pub(super) async fn start(
-    _launch: wire::OpenCodeLaunch,
+    _launch: harness_host::OpenCodeLaunch,
     _context: Context,
 ) -> Result<std::sync::Arc<dyn Live>, String> {
     Err("not yet".into())

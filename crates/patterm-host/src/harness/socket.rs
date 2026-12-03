@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result, bail};
-use patterm_harness::wire::{
+use patterm_protocol::harness_host::{
     self, Command, CommandRequest, EventBatch, FRAME_CONTROL, FRAME_EVENTS, FRAME_SESSION,
     Handshake, OlderRequest, SessionInfo, SessionRef, Sessions, Start,
 };
@@ -42,8 +42,8 @@ pub(super) async fn serve(path: &Path, host_id: &str) -> Result<()> {
     }
     let registry = Registry::new(root, incarnation.clone());
     let handshake = Arc::new(Handshake {
-        protocol_version: wire::PROTOCOL_VERSION,
-        role: wire::ROLE.into(),
+        protocol_version: harness_host::PROTOCOL_VERSION,
+        role: harness_host::ROLE.into(),
         host_id: host_id.into(),
         incarnation,
         pid: std::process::id(),

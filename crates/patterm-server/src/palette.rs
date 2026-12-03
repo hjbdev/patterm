@@ -14,7 +14,6 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use serde_json::Value;
 
 use crate::database::APP_READ;
-use crate::hosts::Supervisor;
 use crate::lifecycle::Lifecycle;
 use crate::socket::Sockets;
 use crate::terminals::Terminals;
@@ -88,12 +87,12 @@ pub async fn list(workbench: &Workbench, context: &CommandContext) -> laravel::R
 /// Runs a command. Each reports its own changes, so `refresh` only tells
 /// the client to reload what it shows.
 pub async fn run(
-    terminals: &Terminals,
-    supervisor: &Supervisor,
+    hosts: quit::Hosts<'_>,
     lifecycle: &Lifecycle,
     sockets: &Sockets,
     request: RunCommand,
 ) -> laravel::Result<CommandResult> {
+    let terminals = hosts.terminals;
     let id = request.id.as_str();
     let confirmed = request.input.get("confirmed") == Some(&Value::Bool(true));
     if lifecycle.stopping() && id != "renderer:quit" {
@@ -116,7 +115,7 @@ pub async fn run(
         if !confirmed && quit_confirmation().await?.is_some() {
             return Err(refused("Confirm Quit and stop all before shutting down"));
         }
-        quit::quit(terminals, supervisor, lifecycle, sockets).await?;
+        quit::quit(hosts, lifecycle, sockets).await?;
         return Ok(renderer(RendererAction::Quit));
     }
     if id == "project:create" {

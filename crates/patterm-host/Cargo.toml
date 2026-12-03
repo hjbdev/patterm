@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 patterm-harness = { path = "../patterm-harness" }
+patterm-protocol = { workspace = true }
 patterm-terminal = { path = "../patterm-terminal" }
 
 anyhow = { workspace = true }

@@ -1,5 +1,5 @@
 //! The harness role: Integrated agent sessions, each a driver and its
-//! projection, served over the role's socket (`patterm_harness::wire`).
+//! projection, served over the role's socket (`patterm_protocol::harness_host`).
 //!
 //! One controller at a time, as with terminals: the server. While it's
 //! connected, every session it subscribed to streams its events. A

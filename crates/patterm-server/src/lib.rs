@@ -10,6 +10,7 @@ pub mod diffs;
 pub mod directories;
 pub mod events;
 pub mod git;
+pub mod harness;
 pub mod hosts;
 pub mod http;
 pub mod lifecycle;
@@ -81,6 +82,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             ));
             app.instance(Terminals::default());
             app.instance(uploads::Uploads::new(&config.data_dir));
+            app.instance(harness::Harnesses::default());
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());
