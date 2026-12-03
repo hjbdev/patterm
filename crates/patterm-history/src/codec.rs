@@ -230,11 +230,13 @@ unsafe extern "C" fn history_text(
             .ok_or("invalid history frame")?;
         let len = usize::try_from(size).map_err(|_| "invalid history frame")?;
         // Decompressed straight into memory SQLite frees, to avoid a copy.
+        // It is zeroed first: a slice must not cover uninitialised bytes.
         let out = ffi::sqlite3_malloc64(size.max(1)).cast::<u8>();
         if out.is_null() {
             ffi::sqlite3_result_error_nomem(context);
             return Ok(());
         }
+        std::ptr::write_bytes(out, 0, len);
         let decoded = state
             .context
             .lock()
