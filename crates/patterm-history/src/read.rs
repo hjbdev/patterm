@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqlitePool};
+use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool};
 
 use crate::Result;
 
@@ -267,13 +267,22 @@ impl Reader {
     }
 
     pub async fn find_conversation(&self, id: &str) -> Result<Option<Conversation>> {
+        self.conversation_in(&mut *self.pool.acquire().await?, id)
+            .await
+    }
+
+    async fn conversation_in(
+        &self,
+        connection: &mut SqliteConnection,
+        id: &str,
+    ) -> Result<Option<Conversation>> {
         let sql = format!(
             "select {} from conversations c where c.id = ?",
             conversation_columns(self.quiet)
         );
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(connection)
             .await?)
     }
 
@@ -345,6 +354,8 @@ impl Reader {
 
     /// One conversation and a page of its visible messages, oldest first.
     pub async fn get(&self, query: &GetQuery) -> Result<ConversationPage> {
+        // One read transaction, so the page and its media match.
+        let mut snapshot = self.pool.begin().await?;
         let mut offset = query.offset;
         if let Some(anchor) = &query.anchor_message_id {
             let sql = format!(
@@ -356,13 +367,16 @@ impl Reader {
             let before: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                 .bind(anchor)
                 .bind(&query.conversation_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *snapshot)
                 .await?;
             if let Some(before) = before {
                 offset = (before - query.limit.div_euclid(2)).max(0);
             }
         }
-        let Some(conversation) = self.find_conversation(&query.conversation_id).await? else {
+        let Some(conversation) = self
+            .conversation_in(&mut snapshot, &query.conversation_id)
+            .await?
+        else {
             return Ok(ConversationPage {
                 conversation: None,
                 messages: Vec::new(),
@@ -378,9 +392,9 @@ impl Reader {
             .bind(&query.conversation_id)
             .bind(query.limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *snapshot)
             .await?;
-        self.attach_media(&query.conversation_id, &mut messages)
+        self.attach_media(&mut snapshot, &query.conversation_id, &mut messages)
             .await?;
         Ok(ConversationPage {
             conversation: Some(conversation),
@@ -390,7 +404,12 @@ impl Reader {
     }
 
     /// Each message's images, once per hash.
-    async fn attach_media(&self, conversation_id: &str, messages: &mut [Message]) -> Result<()> {
+    async fn attach_media(
+        &self,
+        connection: &mut SqliteConnection,
+        conversation_id: &str,
+        messages: &mut [Message],
+    ) -> Result<()> {
         let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
             return Ok(());
         };
@@ -401,7 +420,7 @@ impl Reader {
         .bind(conversation_id)
         .bind(first.seq)
         .bind(last.seq)
-        .fetch_all(&self.pool)
+        .fetch_all(connection)
         .await?;
         let mut by_seq: HashMap<i64, Vec<Media>> = HashMap::new();
         for media in rows {
