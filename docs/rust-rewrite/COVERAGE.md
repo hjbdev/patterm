@@ -122,7 +122,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `RenameProjectAction.ts` | 41 | Rename a project | M1 | patterm-core | done | `projects::rename`, `PUT /api/projects/{id}/name`. |
 | `RenderHtmlFigureAction.ts` | 134 | html_render: validate page, store images/videos, save figure | M5 | patterm-core | todo |  |
 | `RestartAgentSessionAction.ts` | 240 | Restart one agent session, and restart-all | M4 | patterm-core | todo | PLAN MISMATCH: PLAN puts restart-all in M2 command palette core, but it relaunches harness sessions, which need M4. |
-| `RestartOpenCodeServiceAction.ts` | 24 | Restart the shared OpenCode server | M4 | patterm-harness | todo |  |
+| `RestartOpenCodeServiceAction.ts` | 24 | Restart the shared OpenCode server | M4 | patterm-harness | partial | `OpenCodeDaemon::restart_service`; the action and tool wiring are server-side. |
 | `ResumeConversationAgentAction.ts` | 154 | Resume a history conversation as a live agent | M4 | patterm-core | todo | Needs history read service (M6) to resolve conversations. |
 | `SearchArtifactsAction.ts` | 12 | Keyword search over app records (artifact FTS) | M5 | patterm-core | todo |  |
 | `SecretActions.ts` | 275 | Secret request/list/run/write/fill and UI save/remove | M7 | patterm-core | todo | Registers agent-facing MCP tools plus hidden UI tools. |
@@ -176,7 +176,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 |---|---:|---|---|---|---|---|
 | `HarnessPresets.ts` | 233 | Preset schema, seeding, lookup, launch selection | M4 | patterm-core | todo |  |
 | `HarnessProvider.ts` | 56 | Harness provider interface, sign-in check types | M4 | patterm-harness | todo |  |
-| `McpDelivery.ts` | 239 | Per-launch MCP config for Claude, Codex, OpenCode | M4 | patterm-harness | todo | Identity-in-argv sites change to PATTERM_MCP_IDENTITY_FILE (PLAN); external server delivery needs M7 hub. |
+| `McpDelivery.ts` | 239 | Per-launch MCP config for Claude, Codex, OpenCode | M4 | patterm-harness | todo | Identity-in-argv sites change to PATTERM_MCP_IDENTITY_FILE (PLAN); external server delivery needs M7 hub. OpenCode configs are rendered by the caller and passed through `opencode::McpSource`; `openCodeMcpConfigs` still to port, keeping secrets out of `command` arrays. |
 | `ModelCatalog.ts` | 201 | Model catalogue schema and per-harness parsers | M4 | patterm-harness | todo |  |
 | `ProfileLook.ts` | 30 | Face/avatar look enums for presets and bots | M4 | patterm-core | todo |  |
 | `providers.ts` | 93 | Claude/Codex/OpenCode/agy discovery and sign-in probes | M4 | patterm-harness | todo |  |
@@ -369,8 +369,8 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `NotificationSettings.ts` | 43 | Notification delivery levels and urgency settings schema | M5 | patterm-core | todo | Also read by settings and the Vue client |
 | `NotificationTriage.ts` | 213 | Turn digests and quiet-probability triage of turn notices | M5 | patterm-core | todo |  |
 | `NotificationTriageWeights.ts` | 28 | Trained word weights for notification triage model | M5 | patterm-core | todo | Data table; carry as-is |
-| `OpenCodeServerService.ts` | 3100 | OpenCode adapter: server, sessions, prompts, permissions, transcript, models | M4 | patterm-harness | todo | Includes OpenCode bridge token (opencode-bridge-token) and memory updates hook (M5 memory push) |
-| `OpenCodeServiceErrors.ts` | 8 | OpenCode version-mismatch error constant and matcher | M4 | patterm-harness + resources/js | todo | Also imported by the Vue client |
+| `OpenCodeServerService.ts` | 3100 | OpenCode adapter: server, sessions, prompts, permissions, transcript, models | M4 | patterm-harness | partial | Protocol driver and shared daemon client in `patterm-harness::opencode` (discovery, HTTP rules, MCP install and restore, launch/resume, prompts and tracked prompts, inbox, shared SSE stream, activity, requests, snapshot reads, controls, commands, goals, memory entries, tasks, generate, version check and service replacement). Request bodies never go through the CLI argv. Left: transcript projection, pending-prompt persistence and `resolveIdentity` (server), view strings, Windows paths. M5: catalogue requests carry no identity, so role-gated tools (memory) are never listed; send the bridge token with `catalog`. |
+| `OpenCodeServiceErrors.ts` | 8 | OpenCode version-mismatch error constant and matcher | M4 | patterm-harness + resources/js | partial | Wording is `OpenCodeError::VersionMismatch`; the client matcher stays in resources/js. |
 | `ParentRequestService.ts` | 470 | Routes subagent permission/question requests to parent agents | M4 | patterm-core | todo |  |
 | `PeerLinkService.ts` | 444 | Paired-host peer WebSocket link: requests, events, binary frames | M7 | patterm-server | todo | PLAN: peer protocol v2 becomes v3 |
 | `PersonalProject.ts` | 23 | Ensures the Personal project and its data-directory path | M1 | patterm-core | partial | `projects::ensure_personal_project` at startup; listed when turned on or alone. Left (M2): also listed while a process runs there. |
@@ -776,7 +776,7 @@ Tables gone before today are listed for completeness.
 | app.db | `harness_rate_limit_readings` | 2026_10_16_000051_add_harness_rate_limit_readings | yes | M7 | carried: Keep historical quota observations. | Usage. |
 | app.db | `session_secrets` | 2026_10_30_000058_add_session_secrets | yes | M7 | carried: Keep ciphertext, exact ID/AAD, scope, expiry and vault key. Verify Electron key unwrap separately. | 064 expires_at. Secrets vault. |
 | app.db | `memory_review_marks` | 2026_11_02_000061_share_memory | yes | M5 | carried: Keep reviewed objects, timestamps and marks. | MemoryReviewService. |
-| app.db | `opencode_pending_prompts` | 2026_11_04_000063_add_opencode_pending_prompts | yes | M4 | transformed: Keep prompt/native correlation, fingerprint and retry state; reconcile prior requests before replay. |  |
+| app.db | `opencode_pending_prompts` | 2026_11_04_000063_add_opencode_pending_prompts | yes | M4 | transformed: Keep prompt/native correlation, fingerprint and retry state; reconcile prior requests before replay. | Driver keeps tracked prompts in memory; `SessionSpec.tracked` and `OpenCodeEvent::Tracked` are the persistence seam. |
 | app.db | `figure_templates` | 2026_11_10_000066_add_figure_templates | yes | M5 | carried: Keep template IDs and HTML/settings. | HTML figures. |
 | app.db | `decisions` | 2026_11_16_000067_add_decisions | yes | M5 | carried: Keep IDs, project, revision and references. | Has own context_revision triggers. |
 | app.db | `app_artifacts_fts_rows` | 2026_11_20_000068_add_missing_performance_indexes | yes | M5 | dropped (rebuilt: regenerated, not copied): Generate alongside the new FTS rowids. | Trigger-free FTS rowid map maintained by SearchService. |

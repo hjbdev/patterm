@@ -13,6 +13,7 @@ pub mod acp;
 pub mod claude;
 pub mod codex;
 mod ndjson;
+pub mod opencode;
 
 pub use ndjson::Capture;
 

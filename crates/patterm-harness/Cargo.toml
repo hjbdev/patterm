@@ -10,6 +10,12 @@ publish.workspace = true
 # Types only: Patterm runs its own JSON-RPC loop over agy's stdio (M0.4).
 agent-client-protocol-schema = { version = "=1.22.0", default-features = false }
 base64 = { workspace = true }
+# OpenCode's daemon speaks plain HTTP on loopback or the tailnet, one
+# connection per request, so no pool or TLS is wanted.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+percent-encoding = { workspace = true }
 # agy's private transcript and workflow files are free text.
 regex = { workspace = true }
 serde = { workspace = true }
@@ -40,4 +46,8 @@ harness = false
 
 [[test]]
 name = "acp_driver"
+harness = false
+
+[[test]]
+name = "opencode_driver"
 harness = false
