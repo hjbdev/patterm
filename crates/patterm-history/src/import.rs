@@ -65,6 +65,8 @@ pub struct ImportReport {
     /// Rows written per table, each checked against the target's count, and
     /// with [`Selection::All`] against the source's too.
     pub rows: BTreeMap<&'static str, u64>,
+    /// Batches the source still marked running, carried as interrupted.
+    pub interrupted_batches: u64,
     pub dictionary_bytes: usize,
     /// Message payloads before and after compression.
     pub payload_bytes: u64,
@@ -309,6 +311,14 @@ impl Import<'_> {
         ] {
             self.copy_table(table).await?;
         }
+        // The TypeScript server is quit before the import, so a batch still
+        // marked running was cut short.
+        self.report.interrupted_batches = sqlx::query(
+            "update conversation_import_batches set status = 'interrupted' where status = 'running'",
+        )
+        .execute(&mut *self.target)
+        .await?
+        .rows_affected();
         let mut vectors = HashSet::new();
         let mut after = i64::MIN;
         loop {
@@ -594,6 +604,16 @@ impl Import<'_> {
                     "{table}: wrote {written}, target has {target}, expected {expected}"
                 )));
             }
+        }
+        let running: i64 = sqlx::query_scalar(
+            "select count(*) from conversation_import_batches where status = 'running'",
+        )
+        .fetch_one(&mut *self.target)
+        .await?;
+        if running != 0 {
+            return Err(Error::Verification(format!(
+                "{running} import batches still marked running"
+            )));
         }
         let documents: i64 = sqlx::query_scalar(
             "select (select count(*) from conversations) + (select count(*) from conversation_messages)",
