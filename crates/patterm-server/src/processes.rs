@@ -468,8 +468,11 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
         .map(|process| process.id.clone())
         .collect::<Vec<_>>();
     let now = now_iso();
-    db::connection(APP)?
+    // A restart can swap in a fresh terminal until the row is closed; read
+    // each row's terminal as it closes, so a newer one goes too.
+    let current = db::connection(APP)?
         .transaction(async |tx| {
+            let mut current = Vec::new();
             for id in &ids {
                 tx.query(
                     "update processes set status = 'closed', exited_at = coalesce(exited_at, ?),
@@ -480,13 +483,27 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
                 .bind(id)
                 .statement()
                 .await?;
+                let pty: Option<String> = tx
+                    .query("select pty_process_id from processes where id = ?")
+                    .bind(id)
+                    .scalar()
+                    .await?;
+                current.push(pty);
             }
-            Ok(())
+            Ok(current)
         })
         .await?;
     changed(&[ChangeTopic::Workbench, ChangeTopic::Context]).await?;
-    for process in family.iter().filter(|process| process.status != "closed") {
-        if let Some(pty) = &process.pty_process_id {
+    for (process, pty) in family.iter().zip(current) {
+        if let Some(pty) = pty.filter(|pty| process.pty_process_id.as_ref() != Some(pty)) {
+            if let Err(error) = terminals.stop(&pty).await {
+                tracing::warn!(process_id = process.id, %error, "a restarted terminal would not stop");
+            }
+            terminals.close(&pty).await;
+        }
+        if process.status != "closed"
+            && let Some(pty) = &process.pty_process_id
+        {
             terminals.close(pty).await;
         }
     }
