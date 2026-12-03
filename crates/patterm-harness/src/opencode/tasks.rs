@@ -192,9 +192,7 @@ pub(super) fn tasks(
     running_shells: &HashSet<String>,
 ) -> Vec<OpenCodeTask> {
     let mut tasks: Vec<OpenCodeTask> = Vec::new();
-    let mut parts: Vec<_> = tool_parts(rows).collect();
-    parts.reverse();
-    for (_, part) in parts {
+    for (_, part) in tool_parts(rows.iter().rev()) {
         let state = &part["state"];
         let input = &state["input"];
         let label = |key: &str| input[key].as_str().map(str::to_owned);

@@ -201,7 +201,7 @@ impl OpenCodeSession {
         let session = self.held(&mut state)?;
         // Later tool events carry only the id, and a subagent tool is known
         // by its name.
-        for (id, name) in tool_parts(&page.rows)
+        for (id, name) in tool_parts(page.rows.iter())
             .filter_map(|(_, part)| Some((part["id"].as_str()?, part["name"].as_str()?)))
         {
             session.tools.insert(id, name.to_owned());
@@ -309,9 +309,7 @@ impl OpenCodeSession {
         // Rows arrive newest first; walking them oldest first keeps the
         // newest subagents.
         let mut found: Vec<Subagent> = Vec::new();
-        let mut parts: Vec<_> = tool_parts(rows).collect();
-        parts.reverse();
-        for (message, part) in parts {
+        for (message, part) in tool_parts(rows.iter().rev()) {
             let (Some(message_id), Some(tool)) = (message["id"].as_str(), part["id"].as_str())
             else {
                 continue;
@@ -484,10 +482,11 @@ impl Shared {
     }
 }
 
-// Each assistant message's tool parts, with the message.
-pub(super) fn tool_parts(rows: &[Value]) -> impl Iterator<Item = (&Value, &Value)> {
-    rows.iter()
-        .filter(|message| message["type"] == "assistant")
+// Each assistant message's tool parts in order, with the message.
+pub(super) fn tool_parts<'a>(
+    rows: impl Iterator<Item = &'a Value>,
+) -> impl Iterator<Item = (&'a Value, &'a Value)> {
+    rows.filter(|message| message["type"] == "assistant")
         .flat_map(|message| {
             message["content"]
                 .as_array()
