@@ -68,7 +68,14 @@ pub struct Harnesses {
     frames: mpsc::Sender<Frame>,
     received: Mutex<Option<mpsc::Receiver<Frame>>>,
     stopping: AtomicBool,
-    lost: Arc<Notify>,
+    lost: Arc<Loss>,
+}
+
+/// Whether a host connection has ended, and a wake-up when one does.
+#[derive(Default)]
+struct Loss {
+    happened: AtomicBool,
+    changed: Notify,
 }
 
 impl Default for Harnesses {
@@ -81,7 +88,7 @@ impl Default for Harnesses {
             frames,
             received: Mutex::new(Some(received)),
             stopping: AtomicBool::new(false),
-            lost: Arc::new(Notify::new()),
+            lost: Arc::default(),
         }
     }
 }
@@ -302,10 +309,11 @@ impl Harnesses {
     /// Resolves when a host connection ends while the server isn't stopping.
     pub async fn lost(&self) {
         loop {
-            self.lost.notified().await;
-            if !self.stopping() {
+            let changed = self.lost.changed.notified();
+            if self.lost.happened.load(Ordering::SeqCst) && !self.stopping() {
                 return;
             }
+            changed.await;
         }
     }
 
@@ -316,6 +324,13 @@ impl Harnesses {
     /// Quit: refuses new sessions and prompts from now on.
     pub fn begin_stopping(&self) {
         self.stopping.store(true, Ordering::Relaxed);
+    }
+
+    /// A Quit that failed: takes sessions and prompts again. A host
+    /// connection lost meanwhile restarts the server, as it would have.
+    pub fn end_stopping(&self) {
+        self.stopping.store(false, Ordering::Relaxed);
+        self.lost.changed.notify_waiters();
     }
 
     async fn current(
@@ -383,13 +398,14 @@ impl Harnesses {
     }
 }
 
-async fn forward(mut from: mpsc::Receiver<Frame>, to: mpsc::Sender<Frame>, lost: Arc<Notify>) {
+async fn forward(mut from: mpsc::Receiver<Frame>, to: mpsc::Sender<Frame>, lost: Arc<Loss>) {
     while let Some(frame) = from.recv().await {
         if to.send(frame).await.is_err() {
             return;
         }
     }
-    lost.notify_one();
+    lost.happened.store(true, Ordering::SeqCst);
+    lost.changed.notify_waiters();
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> {
