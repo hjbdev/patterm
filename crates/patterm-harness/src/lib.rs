@@ -11,6 +11,7 @@
 
 pub mod acp;
 pub mod claude;
+pub mod codex;
 mod ndjson;
 
 pub use ndjson::Capture;
@@ -27,6 +28,15 @@ pub struct Event<T> {
 pub enum Delivery {
     Accepted,
     Unknown,
+}
+
+/// One account quota window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitReading {
+    pub used_percent: f64,
+    pub resets_at: Option<std::time::SystemTime>,
+    /// Dates the reading, so an idle session's old quota cannot pass for new.
+    pub observed_at: std::time::SystemTime,
 }
 
 /// How the user answered an elicitation form.
@@ -103,4 +113,27 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)?.write_all(bytes)
+}
+
+/// Creates an owner-only `directory` if needed, then replaces `name` inside
+/// it with an owner-only file in one rename, so no reader sees it half
+/// written.
+fn replace_private(
+    directory: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(directory)?;
+    let destination = directory.join(name);
+    let temporary = directory.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let written =
+        write_private(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, &destination));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.map(|()| destination)
 }

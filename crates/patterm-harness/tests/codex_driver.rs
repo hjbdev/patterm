@@ -1,0 +1,572 @@
+//! The Codex driver against a scripted fake app-server on a Unix socket.
+
+#![cfg(unix)]
+#![expect(clippy::unwrap_used, reason = "a fake that misbehaves fails its test")]
+
+mod support;
+
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use patterm_harness::codex::{
+    CodexDriver, CodexError, CodexEvent, CodexLaunch, CodexPrompt, CodexSettings, CodexStatus,
+    RequestKind, identity_file,
+};
+use patterm_harness::{Delivery, Event, PermissionReply};
+use serde_json::{Value, json};
+use support::Scratch;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+const IDENTITY: &str = "fake-identity-canary";
+
+fn main() -> ExitCode {
+    support::main(
+        fake::run,
+        &[
+            ("starts_and_keeps_identity_off_argv", || {
+                Box::pin(starts_and_keeps_identity_off_argv())
+            }),
+            ("refuses_identity_in_config", || {
+                Box::pin(refuses_identity_in_config())
+            }),
+            ("prompt_runs_a_turn", || Box::pin(prompt_runs_a_turn())),
+            ("completed_turn_is_not_revived", || {
+                Box::pin(completed_turn_is_not_revived())
+            }),
+            ("interrupt_waits_for_turn_started", || {
+                Box::pin(interrupt_waits_for_turn_started())
+            }),
+            (
+                "approval_answer_shape",
+                || Box::pin(approval_answer_shape()),
+            ),
+            ("turn_end_closes_unanswered_requests", || {
+                Box::pin(turn_end_closes_unanswered_requests())
+            }),
+            ("unknown_requests_are_declined", || {
+                Box::pin(unknown_requests_are_declined())
+            }),
+            ("subagent_keeps_agent_working", || {
+                Box::pin(subagent_keeps_agent_working())
+            }),
+            ("compaction_marks_memory_stale", || {
+                Box::pin(compaction_marks_memory_stale())
+            }),
+        ],
+    )
+}
+
+type Events = UnboundedReceiver<Event<CodexEvent>>;
+
+async fn start(scratch: &Scratch) -> (CodexDriver, Events) {
+    CodexDriver::start(launch(scratch)).await.unwrap()
+}
+
+fn launch(scratch: &Scratch) -> CodexLaunch {
+    let runtime = scratch.0.join("run");
+    CodexLaunch {
+        executable: support::executable(),
+        cwd: scratch.0.clone(),
+        env: vec![(support::FAKE.into(), "codex".into())],
+        config: vec![format!(
+            "mcp_servers.patterm.env.PATTERM_MCP_IDENTITY_FILE={}",
+            json!(identity_file(&runtime))
+        )],
+        runtime_dir: runtime,
+        identity: Some(IDENTITY.into()),
+        resume_id: None,
+        context: "Be brief.".into(),
+        settings: CodexSettings::default(),
+        capture: None,
+    }
+}
+
+async fn next(events: &mut Events, matches: impl Fn(&CodexEvent) -> bool) -> CodexEvent {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("event in time")
+            .expect("driver open")
+            .event;
+        if matches(&event) {
+            return event;
+        }
+    }
+}
+
+fn notification<'a>(event: &'a CodexEvent, name: &str) -> Option<&'a Value> {
+    match event {
+        CodexEvent::Notification { method, params } if method == name => Some(params),
+        _ => None,
+    }
+}
+
+async fn turn_completed(events: &mut Events) -> Value {
+    let event = next(events, |event| {
+        notification(event, "turn/completed").is_some()
+    })
+    .await;
+    notification(&event, "turn/completed").unwrap().clone()
+}
+
+fn prompt(text: &str) -> CodexPrompt {
+    CodexPrompt {
+        text: text.into(),
+        ..CodexPrompt::default()
+    }
+}
+
+async fn starts_and_keeps_identity_off_argv() {
+    let scratch = Scratch::new("codex-start");
+    let (driver, mut events) = start(&scratch).await;
+    assert_eq!(driver.thread_id(), "thread-1");
+    let file = identity_file(&scratch.0.join("run"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), IDENTITY);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let argv = std::fs::read_to_string(scratch.0.join("argv.json")).unwrap();
+    assert!(!argv.contains(IDENTITY), "{argv}");
+    assert!(argv.contains("PATTERM_MCP_IDENTITY_FILE"), "{argv}");
+    // The goal is read once at start.
+    let goal = next(&mut events, |event| matches!(event, CodexEvent::Goal(_))).await;
+    assert!(matches!(goal, CodexEvent::Goal(Some(goal)) if goal.objective == "ship it"));
+    driver.stop().await;
+    assert!(!file.exists());
+}
+
+async fn refuses_identity_in_config() {
+    let scratch = Scratch::new("codex-leak");
+    let mut launch = launch(&scratch);
+    launch
+        .config
+        .push(format!("mcp_servers.x.env.TOKEN=\"{IDENTITY}\""));
+    let error = CodexDriver::start(launch).await.err().unwrap();
+    assert!(matches!(error, CodexError::IdentityInArgv));
+}
+
+async fn prompt_runs_a_turn() {
+    let scratch = Scratch::new("codex-prompt");
+    let (driver, mut events) = start(&scratch).await;
+    let turn = driver
+        .prompt(CodexPrompt {
+            text: "hello".into(),
+            images: vec![],
+            client_message_id: Some("client-1".into()),
+        })
+        .await
+        .unwrap();
+    // An accepted turn is working at once, before its turn/started.
+    assert_eq!(driver.snapshot().status, CodexStatus::Working);
+    assert_eq!(turn_completed(&mut events).await["turn"]["id"], turn);
+    next(&mut events, |event| {
+        matches!(
+            event,
+            CodexEvent::Status {
+                status: CodexStatus::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    let snapshot = driver.snapshot();
+    assert_eq!(snapshot.usage.context_tokens, Some(1200));
+    assert_eq!(snapshot.active_turn, None);
+    assert_eq!(
+        driver.delivery("client-1").await.unwrap(),
+        Delivery::Accepted
+    );
+    assert_eq!(
+        driver.delivery("client-2").await.unwrap(),
+        Delivery::Unknown
+    );
+}
+
+async fn completed_turn_is_not_revived() {
+    let scratch = Scratch::new("codex-race");
+    let (driver, _events) = start(&scratch).await;
+    // The fake finishes the turn before it answers turn/start.
+    driver.prompt(prompt("race")).await.unwrap();
+    let snapshot = driver.snapshot();
+    assert_eq!(snapshot.active_turn, None);
+    assert_eq!(snapshot.status, CodexStatus::Idle);
+}
+
+async fn interrupt_waits_for_turn_started() {
+    let scratch = Scratch::new("codex-interrupt");
+    let (driver, mut events) = start(&scratch).await;
+    // The fake announces this turn late, and refuses an interrupt sent
+    // before it does, as Codex does.
+    driver.prompt(prompt("late start")).await.unwrap();
+    driver.interrupt().await.unwrap();
+    assert_eq!(
+        turn_completed(&mut events).await["turn"]["status"],
+        "interrupted"
+    );
+    let status = next(&mut events, |event| {
+        matches!(event, CodexEvent::Status { .. })
+    })
+    .await;
+    assert_eq!(
+        status,
+        CodexEvent::Status {
+            status: CodexStatus::Idle,
+            detail: Some("Interrupted".into())
+        }
+    );
+}
+
+async fn approval_answer_shape() {
+    let scratch = Scratch::new("codex-approval");
+    let (driver, mut events) = start(&scratch).await;
+    driver.prompt(prompt("approve")).await.unwrap();
+    let CodexEvent::Opened(request) =
+        next(&mut events, |event| matches!(event, CodexEvent::Opened(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(request.kind, RequestKind::Approval);
+    assert_eq!(request.id, "900");
+    assert_eq!(driver.snapshot().status, CodexStatus::Permission);
+    driver
+        .answer_permission(&request.id, &PermissionReply::Always)
+        .unwrap();
+    let answered = next(&mut events, |event| {
+        notification(event, "fake/answered").is_some()
+    })
+    .await;
+    assert_eq!(
+        notification(&answered, "fake/answered").unwrap()["result"],
+        json!({ "decision": "acceptForSession" })
+    );
+    turn_completed(&mut events).await;
+    assert!(driver.snapshot().pending.is_empty());
+    assert!(matches!(
+        driver.answer_permission(&request.id, &PermissionReply::Once),
+        Err(CodexError::NotPending)
+    ));
+}
+
+async fn turn_end_closes_unanswered_requests() {
+    let scratch = Scratch::new("codex-abandon");
+    let (driver, mut events) = start(&scratch).await;
+    driver.prompt(prompt("abandon")).await.unwrap();
+    next(&mut events, |event| matches!(event, CodexEvent::Opened(_))).await;
+    // Closed follows the turn/completed that settled it.
+    turn_completed(&mut events).await;
+    let closed = next(&mut events, |event| {
+        matches!(event, CodexEvent::Closed { .. })
+    })
+    .await;
+    assert_eq!(
+        closed,
+        CodexEvent::Closed {
+            request_id: "901".into()
+        }
+    );
+    let snapshot = driver.snapshot();
+    assert!(snapshot.pending.is_empty());
+    assert_eq!(snapshot.status, CodexStatus::Idle);
+}
+
+async fn unknown_requests_are_declined() {
+    let scratch = Scratch::new("codex-unknown");
+    let (driver, mut events) = start(&scratch).await;
+    driver.prompt(prompt("unknown request")).await.unwrap();
+    let declined = next(&mut events, |event| {
+        notification(event, "fake/declined").is_some()
+    })
+    .await;
+    assert_eq!(
+        notification(&declined, "fake/declined").unwrap()["code"],
+        -32601
+    );
+    assert!(driver.snapshot().pending.is_empty());
+}
+
+async fn subagent_keeps_agent_working() {
+    let scratch = Scratch::new("codex-subagent");
+    let (driver, mut events) = start(&scratch).await;
+    driver.prompt(prompt("subagent")).await.unwrap();
+    // The agent's own turn ends while its subagent still runs: the end is
+    // announced, and the agent stays working.
+    turn_completed(&mut events).await;
+    let status = next(&mut events, |event| {
+        matches!(event, CodexEvent::Status { .. })
+    })
+    .await;
+    assert!(matches!(
+        status,
+        CodexEvent::Status {
+            status: CodexStatus::Working,
+            ..
+        }
+    ));
+    let subagents = driver.snapshot().subagents;
+    assert_eq!(subagents.len(), 1);
+    assert_eq!(subagents[0].thread_id, "child-1");
+    next(&mut events, |event| {
+        matches!(
+            event,
+            CodexEvent::Status {
+                status: CodexStatus::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        driver.snapshot().subagents[0].last_turn.as_deref(),
+        Some("completed")
+    );
+}
+
+async fn compaction_marks_memory_stale() {
+    let scratch = Scratch::new("codex-compact");
+    let (driver, mut events) = start(&scratch).await;
+    driver.prompt(prompt("compact")).await.unwrap();
+    next(&mut events, |event| *event == CodexEvent::MemoryStale).await;
+    assert!(driver.snapshot().memory_stale);
+    // Changes alone do not settle it; the whole memory does.
+    driver.inject("changes", false).await.unwrap();
+    assert!(driver.snapshot().memory_stale);
+    driver.inject("everything", true).await.unwrap();
+    assert!(!driver.snapshot().memory_stale);
+}
+
+/// The fake app-server.
+mod fake {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::Path;
+
+    type Out = mpsc::UnboundedSender<Value>;
+
+    pub fn run() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        std::fs::write("argv.json", serde_json::to_string(&args).unwrap()).unwrap();
+        let listen = args
+            .iter()
+            .position(|arg| arg == "--listen")
+            .and_then(|index| args.get(index + 1))
+            .and_then(|value| value.strip_prefix("unix://"))
+            .unwrap()
+            .to_owned();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(serve(Path::new(&listen)));
+    }
+
+    async fn serve(socket: &Path) {
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut stream) = socket.split();
+        let (out, mut lines) = mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            while let Some(value) = lines.recv().await {
+                if sink
+                    .send(Message::Text(value.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let state = Arc::new(Mutex::new(Fake::default()));
+        while let Some(Ok(message)) = stream.next().await {
+            if let Message::Text(text) = message {
+                let message: Value = serde_json::from_str(&text).unwrap();
+                handle(&state, &out, message);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        turns: u32,
+        client_ids: Vec<String>,
+        // Turns announced late, and whether they have started yet.
+        late: HashMap<String, bool>,
+    }
+
+    fn notify(out: &Out, method: &str, params: Value) {
+        let _ = out.send(json!({ "method": method, "params": params }));
+    }
+
+    fn started(out: &Out, thread: &str, turn: &str) {
+        notify(
+            out,
+            "turn/started",
+            json!({ "threadId": thread, "turn": { "id": turn } }),
+        );
+    }
+
+    fn completed(out: &Out, thread: &str, turn: &str, status: &str) {
+        notify(
+            out,
+            "turn/completed",
+            json!({ "threadId": thread, "turn": { "id": turn, "status": status } }),
+        );
+    }
+
+    fn handle(state: &Arc<Mutex<Fake>>, out: &Out, message: Value) {
+        let id = message["id"].clone();
+        let reply = |result: Value| {
+            let _ = out.send(json!({ "id": id, "result": result }));
+        };
+        let Some(method) = message["method"].as_str() else {
+            // A response to one of the fake's requests.
+            if id == 902 {
+                notify(
+                    out,
+                    "fake/declined",
+                    json!({ "code": message["error"]["code"] }),
+                );
+            } else {
+                notify(out, "fake/answered", json!({ "result": message["result"] }));
+                if id == 900 {
+                    completed(out, "thread-1", "turn-approve", "completed");
+                }
+            }
+            return;
+        };
+        let params = &message["params"];
+        match method {
+            "initialize" | "thread/inject_items" => reply(json!({})),
+            "thread/start" => reply(json!({ "thread": { "id": "thread-1" } })),
+            "thread/goal/get" => {
+                reply(json!({ "goal": { "objective": "ship it", "status": "active" } }))
+            }
+            "thread/items/list" => {
+                let ids = state.lock().unwrap().client_ids.clone();
+                let data: Vec<Value> = ids
+                    .iter()
+                    .map(|id| json!({ "item": { "type": "userMessage", "clientId": id } }))
+                    .collect();
+                reply(json!({ "data": data, "nextCursor": null }));
+            }
+            "turn/interrupt" => {
+                let turn = params["turnId"].as_str().unwrap().to_owned();
+                if state.lock().unwrap().late.get(&turn) == Some(&false) {
+                    let _ = out.send(json!({ "id": id, "error": { "code": -32600, "message": "no active turn to interrupt" } }));
+                    return;
+                }
+                reply(json!({}));
+                completed(out, "thread-1", &turn, "interrupted");
+            }
+            "turn/start" => {
+                let text = params["input"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let turn = {
+                    let mut fake = state.lock().unwrap();
+                    fake.turns += 1;
+                    if let Some(client) = params["clientUserMessageId"].as_str() {
+                        fake.client_ids.push(client.to_owned());
+                    }
+                    if text == "approve" || text == "abandon" {
+                        format!("turn-{text}")
+                    } else {
+                        format!("turn-{}", fake.turns)
+                    }
+                };
+                turn_start(state, out, &text, &turn, &id);
+            }
+            _ => {
+                let _ = out.send(json!({ "id": id, "error": { "code": -32601, "message": format!("unknown {method}") } }));
+            }
+        }
+    }
+
+    fn turn_start(state: &Arc<Mutex<Fake>>, out: &Out, text: &str, turn: &str, id: &Value) {
+        let reply = || {
+            let _ = out.send(json!({ "id": id, "result": { "turn": { "id": turn } } }));
+        };
+        let thread = "thread-1";
+        match text {
+            "race" => {
+                started(out, thread, turn);
+                completed(out, thread, turn, "completed");
+                reply();
+            }
+            "late start" => {
+                state.lock().unwrap().late.insert(turn.to_owned(), false);
+                reply();
+                let (state, out, turn) = (state.clone(), out.clone(), turn.to_owned());
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    state.lock().unwrap().late.insert(turn.clone(), true);
+                    started(&out, thread, &turn);
+                });
+            }
+            "approve" | "abandon" | "unknown request" => {
+                reply();
+                started(out, thread, turn);
+                let (request, method) = match text {
+                    "approve" => (900, "item/commandExecution/requestApproval"),
+                    "abandon" => (901, "item/fileChange/requestApproval"),
+                    _ => (902, "account/chatgptAuthTokens/refresh"),
+                };
+                let _ = out.send(json!({ "id": request, "method": method, "params": { "threadId": thread, "command": "ls" } }));
+                if text == "abandon" {
+                    completed(out, thread, turn, "completed");
+                }
+            }
+            "subagent" => {
+                reply();
+                started(out, thread, turn);
+                notify(
+                    out,
+                    "thread/started",
+                    json!({ "thread": { "id": "child-1", "parentThreadId": thread } }),
+                );
+                started(out, "child-1", "child-turn");
+                completed(out, thread, turn, "completed");
+                let out = out.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    completed(&out, "child-1", "child-turn", "completed");
+                });
+            }
+            "compact" => {
+                reply();
+                started(out, thread, turn);
+                notify(out, "thread/compacted", json!({ "threadId": thread }));
+                completed(out, thread, turn, "completed");
+            }
+            _ => {
+                reply();
+                // Announced a moment after the reply, as a model call takes.
+                let (out, turn) = (out.clone(), turn.to_owned());
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    started(&out, thread, &turn);
+                    notify(
+                        &out,
+                        "item/completed",
+                        json!({ "threadId": thread, "item": { "type": "agentMessage", "text": "hi" } }),
+                    );
+                    notify(
+                        &out,
+                        "thread/tokenUsage/updated",
+                        json!({ "threadId": thread, "tokenUsage": { "last": { "totalTokens": 1200 }, "total": { "inputTokens": 1000, "outputTokens": 200 } } }),
+                    );
+                    completed(&out, thread, &turn, "completed");
+                });
+            }
+        }
+    }
+}

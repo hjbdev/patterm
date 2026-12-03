@@ -123,6 +123,13 @@ impl Child {
         self.writer.send(line).is_ok()
     }
 
+    /// Records a frame that travelled another way, such as over a socket.
+    pub fn record(&self, direction: char, line: &str) {
+        if let Some(file) = &self.capture {
+            record(file, direction, line);
+        }
+    }
+
     pub fn writable(&self) -> bool {
         !self.writer.is_closed() && !self.exited.load(Ordering::SeqCst)
     }

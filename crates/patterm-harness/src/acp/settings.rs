@@ -61,26 +61,16 @@ pub(crate) fn write(
     session_id: &str,
     controls: &SavedControls,
 ) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(directory)?;
-    let destination = path(directory, session_id);
-    let temporary = destination.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let written = crate::write_private(
-        &temporary,
-        &serde_json::to_vec(controls).map_err(std::io::Error::other)?,
-    )
-    .and_then(|()| std::fs::rename(&temporary, &destination));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    written
+    let bytes = serde_json::to_vec(controls).map_err(std::io::Error::other)?;
+    crate::replace_private(directory, &name(session_id), &bytes).map(drop)
 }
 
 fn path(directory: &Path, session_id: &str) -> PathBuf {
+    directory.join(name(session_id))
+}
+
+fn name(session_id: &str) -> String {
     let digest = Sha256::digest(session_id.as_bytes());
-    let name: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    directory.join(format!("{name}.json"))
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{hex}.json")
 }

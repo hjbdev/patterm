@@ -21,7 +21,23 @@ tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 libc = "0.2"
+# Codex app-server's WebSocket on a Unix socket.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 
 [lints]
 workspace = true
+
+# Each driver test binary also plays its fake CLI, so it has its own main.
+[[test]]
+name = "codex_driver"
+harness = false
+
+[[test]]
+name = "claude_driver"
+harness = false
+
+[[test]]
+name = "acp_driver"
+harness = false

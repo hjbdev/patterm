@@ -3923,6 +3923,7 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol-schema",
  "base64 0.22.1",
+ "futures-util",
  "libc",
  "regex",
  "serde",
@@ -3930,6 +3931,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "uuid",
 ]

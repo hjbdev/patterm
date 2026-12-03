@@ -22,7 +22,8 @@ use reports::native_mode;
 
 use crate::ndjson::{Child, Output};
 use crate::{
-    BoundedSet, Capture, Delivery, Event, FormAction, PermissionReply, lock, write_private,
+    BoundedSet, Capture, Delivery, Event, FormAction, LimitReading, PermissionReply, lock,
+    write_private,
 };
 
 const INITIALIZE_REQUEST_ID: &str = "patterm_initialize";
@@ -142,14 +143,6 @@ pub struct ClaudeUsage {
     pub last_model_activity_at: Option<SystemTime>,
     /// Account quota windows by Claude's window type, such as `five_hour`.
     pub limits: BTreeMap<String, LimitReading>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct LimitReading {
-    pub used_percent: f64,
-    pub resets_at: Option<SystemTime>,
-    /// Dates the reading, so an idle session's old quota cannot pass for new.
-    pub observed_at: SystemTime,
 }
 
 #[derive(Debug, Clone, PartialEq)]
