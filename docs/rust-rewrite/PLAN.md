@@ -461,6 +461,7 @@ rebuilt, or dropped if empty. `COVERAGE.md` maps each table to its milestone.
 | `browser/chrome/`, `browser/profiles/` | Chrome install; agents' browser logins |
 | `models/` | Embedding model (296 MB) |
 | `harness/claude/quiet-replies/`, `harness/acp/settings/` | Harness state |
+| `archives/` | Task-removal archives written by TS migration 000017; kept as data |
 
 Not copied: `runtime.lock.db` (recreated), sockets, `terminal-hosts/`,
 `runtime/`, per-session `harness/*` files, `debug.log`, `backups/`, and the
