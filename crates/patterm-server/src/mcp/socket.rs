@@ -1,0 +1,400 @@
+//! The local socket agents' `patterm-mcp` helpers connect to.
+//!
+//! Each line is one JSON request, `{version: 2, id, ...}`, answered by one
+//! line with the same `id` and a `result` or an `error`:
+//!
+//! - `{op: "catalog", identity?}` lists the tools the caller may use. Without
+//!   an identity (OpenCode's shared helper) it lists those on for no caller.
+//! - `{op: "catalog-subscribe"}` adds `{event: "catalog_changed"}` lines
+//!   when the catalogue changes.
+//! - `{tool, args, identity}` calls a tool as that agent.
+//! - `{op: "cancel", cancelId}` drops the call with that `id`.
+//!
+//! Requests run concurrently; a connection that closes drops its calls.
+
+use std::collections::HashMap;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::AbortHandle;
+
+use super::{Call, Caller, Tools};
+
+/// The longest request line: a large `execute` program or scratchpad body
+/// fits well within it. A longer line closes the connection.
+const MAX_LINE: usize = 4 * 1024 * 1024;
+/// Replies waiting for a slow reader before its calls wait too.
+const REPLY_QUEUE: usize = 64;
+/// Calls one connection may run at once; past this, it's refused.
+const MAX_CALLS: usize = 64;
+const VERSION: u64 = 2;
+/// Ops for external MCP servers' credentials and processes, which arrive
+/// with the MCP server settings.
+const MCP_SERVER_OPS: [&str; 4] = [
+    "mcp-headers",
+    "mcp-proxy-headers",
+    "mcp-endpoint",
+    "mcp-exec",
+];
+
+/// The listening socket. Dropping it doesn't stop it; call [`stop`].
+///
+/// [`stop`]: McpSocket::stop
+#[derive(Clone)]
+pub struct McpSocket {
+    path: PathBuf,
+    stop: watch::Sender<bool>,
+    catalog: broadcast::Sender<()>,
+}
+
+impl McpSocket {
+    /// Listens on `path`, replacing a socket left by an earlier run (the
+    /// runtime lock means none is live), readable only by this user. Must
+    /// run in the application's context, which calls inherit.
+    pub fn start(path: &Path, tools: Tools) -> std::io::Result<Self> {
+        remove_stale(path)?;
+        let listener = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let (stop, stopped) = watch::channel(false);
+        let (catalog, _) = broadcast::channel(4);
+        let socket = Self {
+            path: path.to_owned(),
+            stop,
+            catalog: catalog.clone(),
+        };
+        laravel::task::spawn(accept(listener, tools, catalog, stopped));
+        Ok(socket)
+    }
+
+    /// Tells subscribed helpers to list their tools again.
+    pub fn catalog_changed(&self) {
+        // No subscribers is fine.
+        let _ = self.catalog.send(());
+    }
+
+    /// Stops listening, closes every connection, dropping its calls, and
+    /// removes the socket file.
+    pub fn stop(&self) {
+        self.stop.send_replace(true);
+        if let Err(error) = remove_stale(&self.path) {
+            tracing::warn!(%error, "the MCP socket could not be removed");
+        }
+    }
+}
+
+/// Waits for [`McpSocket::stop`]. A dropped sender also means stop.
+async fn stopping(stopped: &mut watch::Receiver<bool>) {
+    let _ = stopped.wait_for(|stop| *stop).await;
+}
+
+fn remove_stale(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path),
+        Ok(_) => Err(std::io::Error::other(format!(
+            "{} exists and is not a socket",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+async fn accept(
+    listener: UnixListener,
+    tools: Tools,
+    catalog: broadcast::Sender<()>,
+    mut stopped: watch::Receiver<bool>,
+) {
+    loop {
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    // Such as running out of file descriptors; don't spin.
+                    tracing::warn!(%error, "accepting an MCP connection failed");
+                    laravel::task::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+            () = stopping(&mut stopped) => return,
+        };
+        laravel::task::spawn(serve(
+            stream,
+            tools.clone(),
+            catalog.subscribe(),
+            stopped.clone(),
+        ));
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Request {
+    #[serde(default)]
+    id: Value,
+    #[serde(default)]
+    version: Option<u64>,
+    #[serde(default)]
+    op: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    args: Value,
+    #[serde(default)]
+    identity: Option<String>,
+    #[serde(default)]
+    cancel_id: Value,
+    #[serde(default)]
+    opencode_bridge: Option<Value>,
+    #[serde(default)]
+    opencode_session_id: Option<Value>,
+}
+
+impl Request {
+    fn identity(&self) -> Option<&str> {
+        self.identity
+            .as_deref()
+            .filter(|identity| !identity.is_empty())
+    }
+}
+
+/// Calls running on one connection, by request `id`.
+type Calls = Arc<Mutex<HashMap<String, AbortHandle>>>;
+
+async fn serve(
+    stream: UnixStream,
+    tools: Tools,
+    mut catalog: broadcast::Receiver<()>,
+    mut stopped: watch::Receiver<bool>,
+) {
+    let (read, mut write) = stream.into_split();
+    let (replies, mut queued) = mpsc::channel::<Value>(REPLY_QUEUE);
+    let writer = tokio::spawn(async move {
+        while let Some(reply) = queued.recv().await {
+            let mut line = reply.to_string();
+            line.push('\n');
+            if write.write_all(line.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    });
+    let calls: Calls = Arc::default();
+    let mut subscribed = false;
+    let mut lines = BufReader::new(read);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = tokio::select! {
+            read = read_line(&mut lines, &mut line) => read,
+            changed = catalog.recv(), if subscribed => {
+                if !matches!(changed, Err(broadcast::error::RecvError::Closed)) {
+                    let _ = replies.send(json!({ "event": "catalog_changed" })).await;
+                }
+                continue;
+            }
+            () = stopping(&mut stopped) => break,
+        };
+        match read {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                tracing::debug!(%error, "an MCP connection closed");
+                break;
+            }
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let request: Request = match serde_json::from_slice(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                let reply =
+                    json!({ "id": Value::Null, "error": format!("invalid MCP request: {error}") });
+                let _ = replies.send(reply).await;
+                continue;
+            }
+        };
+        let id = request.id.clone();
+        if request.version != Some(VERSION) {
+            let _ = replies
+                .send(failed(&id, "unsupported MCP shim version"))
+                .await;
+            continue;
+        }
+        match request.op.as_deref() {
+            Some("cancel") => {
+                if let Some(call) =
+                    key(&request.cancel_id).and_then(|key| lock(&calls).remove(&key))
+                {
+                    call.abort();
+                }
+            }
+            Some("catalog") => {
+                let replies = replies.clone();
+                let tools = tools.clone();
+                laravel::task::spawn(async move {
+                    let reply = match catalogue(&tools, request.identity()).await {
+                        Ok(result) => json!({ "id": id, "result": result, "push": true }),
+                        Err(error) => failed(&id, &shown(error)),
+                    };
+                    let _ = replies.send(reply).await;
+                });
+            }
+            Some("catalog-subscribe") => {
+                subscribed = true;
+                let _ = replies
+                    .send(json!({ "id": id, "result": { "subscribed": true } }))
+                    .await;
+            }
+            Some(op) if MCP_SERVER_OPS.contains(&op) => {
+                let _ = replies
+                    .send(failed(&id, "MCP servers are unavailable"))
+                    .await;
+            }
+            Some(op) => {
+                let _ = replies
+                    .send(failed(&id, &format!("unknown MCP op {op}")))
+                    .await;
+            }
+            None => start_call(request, &tools, &calls, &replies),
+        }
+    }
+    // Closing drops the connection's calls.
+    for (_, call) in lock(&calls).drain() {
+        call.abort();
+    }
+    drop(replies);
+    let _ = writer.await;
+}
+
+/// Starts a tool call, replying when it ends unless it's cancelled.
+fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Sender<Value>) {
+    let id = request.id.clone();
+    let refuse = |message: &str| {
+        let reply = failed(&id, message);
+        let replies = replies.clone();
+        laravel::task::spawn(async move { replies.send(reply).await });
+    };
+    let Some(tool) = request.tool.clone() else {
+        return refuse("request is missing a \"tool\" name");
+    };
+    if request.opencode_bridge.is_some() || request.opencode_session_id.is_some() {
+        // OpenCode's per-session bridge arrives with the harness drivers.
+        return refuse("OpenCode bridge is unavailable");
+    }
+    let Some(identity) = request.identity().map(str::to_owned) else {
+        return refuse("MCP call has no Patterm agent identity. Start the agent from Patterm.");
+    };
+    let key = key(&id);
+    let mut running = lock(calls);
+    if running.len() >= MAX_CALLS {
+        drop(running);
+        return refuse("too many MCP calls are running on this connection");
+    }
+    let tools = tools.clone();
+    let replies = replies.clone();
+    let finished = Arc::clone(calls);
+    let finished_key = key.clone();
+    let task = laravel::task::spawn(async move {
+        let result = async {
+            let caller = Arc::new(Caller::resolve(&identity).await?);
+            let call = Call {
+                caller,
+                tools: tools.clone(),
+            };
+            tools.call_public(&tool, request.args, call).await
+        }
+        .await;
+        if let Some(key) = finished_key {
+            lock(&finished).remove(&key);
+        }
+        let reply = match result {
+            Ok(result) => json!({ "id": id, "result": result }),
+            Err(error) => failed(&id, &shown(error)),
+        };
+        let _ = replies.send(reply).await;
+    });
+    if let Some(key) = key {
+        // A reused id replaces the earlier call's handle; that call still
+        // runs and replies.
+        running.insert(key, task.abort_handle());
+    }
+}
+
+async fn catalogue(tools: &Tools, identity: Option<&str>) -> laravel::Result<Value> {
+    // An identity that no longer resolves lists the tools on for no caller.
+    let caller = match identity {
+        Some(identity) => Caller::resolve(identity).await.ok(),
+        None => None,
+    };
+    let listed: Vec<_> = tools
+        .listed(caller.as_ref())
+        .map(|tool| tool.descriptor())
+        .collect();
+    Ok(serde_json::to_value(listed)?)
+}
+
+fn failed(id: &Value, message: &str) -> Value {
+    json!({ "id": id, "error": message })
+}
+
+/// What the agent sees of a failed request: the message of one it caused,
+/// or "Server Error" for a fault, which is reported.
+fn shown(error: laravel::Error) -> String {
+    if error.status().is_client_error() {
+        error.to_string()
+    } else {
+        laravel::report(error);
+        "Server Error".to_owned()
+    }
+}
+
+/// A request `id` as the cancel map keys it, as the TypeScript server's
+/// `String(id)` did.
+fn key(id: &Value) -> Option<String> {
+    match id {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+fn lock(calls: &Calls) -> std::sync::MutexGuard<'_, HashMap<String, AbortHandle>> {
+    // A panic while holding the map can't leave it inconsistent.
+    calls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Reads one line into `line`, without its newline. `Ok(false)` at the end
+/// of the stream; an error for a line over [`MAX_LINE`].
+async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let (taken, done) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(end) => (end + 1, true),
+            None => (available.len(), false),
+        };
+        let content = if done { taken - 1 } else { taken };
+        if line.len() + content > MAX_LINE {
+            return Err(std::io::Error::other("an MCP request line is too long"));
+        }
+        line.extend_from_slice(&available[..content]);
+        reader.consume(taken);
+        if done {
+            return Ok(true);
+        }
+    }
+}

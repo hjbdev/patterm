@@ -8,12 +8,14 @@
 pub mod callers;
 pub mod registry;
 pub mod schema;
+pub mod socket;
 pub mod tools;
 
 use std::sync::Arc;
 
 pub use callers::Caller;
 pub use registry::{Effect, Registry, Tools, refused};
+pub use socket::McpSocket;
 
 /// One agent's call to a tool.
 #[derive(Clone)]

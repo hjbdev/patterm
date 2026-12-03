@@ -16,6 +16,7 @@ use patterm_server::access::ServerAccess;
 use patterm_server::config::ServerConfig;
 use patterm_server::hosts::Supervisor;
 use patterm_server::lifecycle::Lifecycle;
+use patterm_server::mcp::{self, McpSocket, Tools};
 use patterm_server::peer::CheckedListener;
 use patterm_server::runtime_lock::RuntimeLock;
 use patterm_server::socket::Sockets;
@@ -96,6 +97,13 @@ async fn serve() -> anyhow::Result<u8> {
     let sockets = application.resolve::<Sockets>().await;
     let terminals = application.resolve::<Terminals>().await;
     start_terminals(&application, &terminals, &sockets).await?;
+    let tools = application.resolve::<mcp::Tools>().await;
+    let mcp_path = config.data_dir.join("mcp.sock");
+    let mcp_socket = application
+        .scope(async || Ok::<_, laravel::Error>(McpSocket::start(&mcp_path, Tools::clone(&tools))))
+        .await
+        .map_err(failed("the MCP socket could not start"))?
+        .with_context(|| format!("listening on {} failed", mcp_path.display()))?;
 
     let router = application
         .clone()
@@ -148,6 +156,7 @@ async fn serve() -> anyhow::Result<u8> {
     // then the lock. Upgraded sockets outlive axum's graceful shutdown, so
     // they're dropped first.
     lifecycle.begin_stopping();
+    mcp_socket.stop();
     stop.send_replace(true);
     let drained = tokio::time::timeout(DRAIN, async {
         sockets.stop().await;
