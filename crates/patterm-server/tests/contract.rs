@@ -153,6 +153,28 @@ async fn a_node_password_signs_in_and_its_cookie_matches_node() {
         .assert_exact_json(json!({ "password_set": true, "signed_in": false, "tailnet": false }));
 }
 
+#[test]
+fn an_access_file_without_a_password_field_is_refused() {
+    let data = tempfile::tempdir().expect("data directory");
+    let file = data.path().join("server-access.json");
+    let write = |access: serde_json::Value| {
+        std::fs::write(&file, access.to_string()).expect("server-access.json");
+    };
+
+    write(json!({ "version": 1, "secret": NODE_SECRET }));
+    assert!(ServerAccess::load(data.path()).is_err());
+
+    // An explicit null is deliberate passwordless mode, as in TypeScript.
+    write(json!({ "version": 1, "password": null, "secret": NODE_SECRET }));
+    let access = ServerAccess::load(data.path()).expect("passwordless");
+    assert!(!access.password_set());
+    assert!(access.allows(None));
+
+    write(node_access());
+    let access = ServerAccess::load(data.path()).expect("with a password");
+    assert!(!access.allows(None));
+}
+
 #[tokio::test]
 async fn settings_round_trip() {
     let server = server(None).await;

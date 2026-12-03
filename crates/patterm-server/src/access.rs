@@ -67,11 +67,21 @@ pub enum AccessError {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Stored {
     version: u8,
+    /// Required, as in the TypeScript server: an explicit `null` turns the
+    /// password off, but a file without the field is refused rather than
+    /// read as open.
+    #[serde(deserialize_with = "present")]
     password: Option<String>,
     secret: String,
     /// The Remote access setting, which M7 applies. Kept as it was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote: Option<serde_json::Value>,
+}
+
+/// Reads an `Option` that must be in the file. Serde reads a missing
+/// `Option` field as `None` unless the field has its own deserialiser.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(deserializer)
 }
 
 #[derive(Default)]
