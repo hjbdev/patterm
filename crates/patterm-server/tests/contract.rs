@@ -623,7 +623,9 @@ async fn projects_round_trip() {
     let workbench: serde_json::Value = get("/api/workbench".into()).await.assert_ok().json();
     let version = workbench["version"].as_u64().expect("version");
     assert!(workbench["epoch"].is_string());
-    assert_eq!(workbench["projects"][0]["project"], listed[0]);
+    let mut shown = listed[0].clone();
+    shown["contextRevision"] = json!(0);
+    assert_eq!(workbench["projects"][0]["project"], shown);
     assert_eq!(
         workbench["sidebarState"],
         json!({ "projects": [], "sections": [], "knownProjects": [], "knownSections": [] })
