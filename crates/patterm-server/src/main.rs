@@ -17,6 +17,7 @@ use patterm_server::config::ServerConfig;
 use patterm_server::lifecycle::Lifecycle;
 use patterm_server::peer::CheckedListener;
 use patterm_server::runtime_lock::RuntimeLock;
+use patterm_server::socket::Sockets;
 use patterm_server::{backup, configure, database};
 
 /// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
@@ -85,6 +86,7 @@ async fn start() -> anyhow::Result<(ServerConfig, RuntimeLock, Application, LogG
 async fn serve() -> anyhow::Result<u8> {
     let (config, lock, application, _logging) = start().await?;
     let lifecycle = application.resolve::<Lifecycle>().await;
+    let sockets = application.resolve::<Sockets>().await;
 
     let router = application
         .clone()
@@ -128,10 +130,13 @@ async fn serve() -> anyhow::Result<u8> {
         }
     };
 
-    // Stop in the reverse of starting: listeners, the database, then the lock.
+    // Stop in the reverse of starting: sockets and listeners, the database,
+    // then the lock. Upgraded sockets outlive axum's graceful shutdown, so
+    // they're dropped first.
     lifecycle.begin_stopping();
     stop.send_replace(true);
     let drained = tokio::time::timeout(DRAIN, async {
+        sockets.stop().await;
         for server in servers {
             match server.await {
                 Ok(Ok(())) => {}

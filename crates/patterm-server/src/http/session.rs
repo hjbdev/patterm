@@ -10,6 +10,7 @@ use super::ApiJson;
 use crate::access::{self, AccessError, ServerAccess};
 use crate::config::ServerConfig;
 use crate::events::DataChanged;
+use crate::socket::{PASSWORD_CHANGED, Sockets};
 
 pub async fn show(
     access: Inject<ServerAccess>,
@@ -61,10 +62,12 @@ pub async fn logout(config: Inject<ServerConfig>) -> Response {
 }
 
 /// Changing the password signs out every browser, so this one gets a new
-/// cookie to stay signed in.
+/// cookie to stay signed in. Open sockets used the old cookie, so they close;
+/// they reconnect and sign in again.
 pub async fn change_password(
     access: Inject<ServerAccess>,
     config: Inject<ServerConfig>,
+    sockets: Inject<Sockets>,
     ApiJson(input): ApiJson<PasswordChange>,
 ) -> laravel::Result<Response> {
     let token = access
@@ -75,6 +78,7 @@ pub async fn change_password(
         Some(token) => access::session_cookie(token, config.secure()),
         None => access::cleared_cookie(config.secure()),
     };
+    sockets.close_all(PASSWORD_CHANGED, "Password changed");
     DataChanged {
         topics: vec![ChangeTopic::Settings],
     }

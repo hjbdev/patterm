@@ -7,5 +7,6 @@ pub mod changes;
 pub mod error;
 pub mod session;
 pub mod settings;
+pub mod socket;
 
 pub use bounded::Bounded;

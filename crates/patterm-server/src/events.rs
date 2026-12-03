@@ -1,5 +1,4 @@
-//! Domain events. Listeners that tell clients about them arrive with the
-//! `/api/events` WebSocket.
+//! Domain events. `http::send_data_changes` sends them to clients.
 
 use laravel::event::Event;
 use patterm_protocol::changes::ChangeTopic;

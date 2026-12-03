@@ -11,6 +11,7 @@ pub mod lifecycle;
 pub mod peer;
 pub mod runtime_lock;
 pub mod settings;
+pub mod socket;
 pub mod time;
 
 use laravel::Application;
@@ -23,6 +24,7 @@ use laravel::http::middleware::{
 use crate::access::ServerAccess;
 use crate::config::ServerConfig;
 use crate::lifecycle::Lifecycle;
+use crate::socket::{Operations, Sockets};
 
 /// Laravel reads only these variables, never the process's environment or a
 /// `.env` file. Logging variables pass through.
@@ -53,6 +55,12 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());
+            app.instance(http::InFlight::default());
+            // Each milestone's socket operations are added here.
+            app.instance(Sockets::new(Operations::default()));
+        })
+        .with_events(|events, _| {
+            events.listen(http::send_data_changes);
         })
         .with_middleware(|middleware, _| {
             // The API takes JSON as sent: no trimming, no "" -> null.
@@ -63,6 +71,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             middleware.remove::<HandleCors>();
             middleware.remove::<SpoofMethods>();
             middleware.prepend(http::guard);
+            middleware.prepend(http::limit);
         })
         .with_routing(|routing, _| {
             routing.routes(http::routes);

@@ -72,9 +72,11 @@ and stop in reverse.
   one `axum::serve` per address with a shared stop signal. `CheckedListener`
   checks the loopback uid off the accept path.
 - `laravel::db` panics outside the application's context, such as in a
-  WebSocket's `on_upgrade` (laravel/rust-framework#462). Code that runs
-  there gets its `Connection` handles passed in. `laravel::task::spawn`
-  carries the context into spawned tasks; `tokio::spawn` does not.
+  WebSocket's `on_upgrade` (laravel/rust-framework#462). The `/api/events`
+  handler takes the upgrade request's `Context` and runs the socket inside
+  it with `Context::scope`, so socket operations use `laravel::db` like any
+  handler. `laravel::task::spawn` carries the context into spawned tasks;
+  `tokio::spawn` does not, so wrap its future in `Context::scope`.
 - Laravel's transactions are always `BEGIN DEFERRED` (#466). With one writer
   connection that is harmless; don't add a second writer.
 - Laravel's `migrations!` macro compiles the migration files in; there is no
@@ -177,6 +179,41 @@ M1 has no table that needs either yet.
   formatted strings: `tracing::warn!(key = S::KEY, %error, "..")`. Never log
   passwords, cookies, secrets, headers, environment values or conversation
   text.
+
+## The socket
+
+`/api/events` carries events to every client and the requests that need
+ordering or control ownership. Everything else, and every large read, is
+HTTP. Messages are `patterm_protocol::socket` types: requests
+`{ id, channel, args }`, replies `{ id, result }` or `{ id, error }`, events
+`{ event, payload }`, and binary terminal frames.
+
+- **Events.** Add a `ServerEvent` variant. Domain events reach it through a
+  listener registered in `configure()`'s `with_events`, like
+  `http::send_data_changes`; `Sockets::broadcast` sends to everyone and
+  `Sockets::send` to one client.
+- **Operations.** Add them to the `Operations` built in `configure()`, with
+  `Operations::add(channel, lane, access, handler)`. A handler is
+  `async fn(Caller, Args) -> laravel::Result<impl Serialize>`; `Args` that
+  don't parse are refused before it runs, and its errors follow the HTTP
+  rule (a 4xx shows its message, anything else is reported and shows "Server
+  Error").
+- **Lanes.** `Ordered` runs one at a time in arrival order. `Interruptible`
+  (an agent's Send) can be overtaken by an `Interrupt` (Stop) for the same
+  process when nothing else waits behind it, and waits for that interrupt
+  before the next request. `Concurrent` runs up to four at a time beside the
+  ordered lane, then falls back to it. `Unordered` (presence) queues without
+  holding back an interrupt.
+- **Control.** `Access::Controller` is the one control gate: the request's
+  `process_id` must be one the caller controls, checked when it runs. Every
+  write to a terminal or agent session registers that way. The first
+  subscriber of an uncontrolled process controls it
+  (`Sockets::subscribe`); `take_control` moves it; leaving releases it.
+  Subscribers hear `terminal-control` changes.
+- **Bounds.** A client may have 128 requests or 4 MiB pending, and 4 MiB or
+  1,024 messages queued to it; past either it's dropped and reconnects. A
+  reply over 2 MiB is refused. Requests still queued when a client leaves
+  never run, because the client has already said they weren't sent.
 
 ## Adding an endpoint
 

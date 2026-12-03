@@ -5,9 +5,12 @@
 //! `/figure-frame` and the client's files) carry no group.
 
 mod body;
+mod events;
 mod frontend;
 mod session;
 mod settings;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use laravel::container::Inject;
@@ -19,8 +22,15 @@ use crate::access::ServerAccess;
 use crate::config::ServerConfig;
 
 pub use body::ApiJson;
+pub use events::send_data_changes;
 
 /// The client's own policy. The figure frame sets a looser one of its own.
+/// Requests handled at once. A page load fetches about 40 script chunks
+/// together, so files get their own, larger bound; sharing one turned a cold
+/// first load into 503s.
+const MAX_API_REQUESTS: usize = 32;
+const MAX_FILE_REQUESTS: usize = 128;
+
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 pub fn routes(route: &mut Router) {
@@ -35,9 +45,59 @@ pub fn api_routes(route: &mut Router) {
     route.post("/login", session::login);
     route.post("/logout", session::logout);
     route.middleware(require_sign_in).group(|route| {
+        route.get("/events", events::connect);
         route.post("/access/password", session::change_password);
         settings::routes(route);
     });
+}
+
+/// Requests in flight, against [`MAX_API_REQUESTS`] and [`MAX_FILE_REQUESTS`].
+#[derive(Debug, Default)]
+pub struct InFlight {
+    api: AtomicUsize,
+    files: AtomicUsize,
+}
+
+/// Answers 503 past the bounds, before any other work. It runs first.
+#[middleware]
+pub async fn limit(
+    in_flight: Inject<InFlight>,
+    request: Request,
+    next: Next,
+) -> laravel::Result<Response> {
+    let path = request.uri().path();
+    let (count, max) = if path.starts_with("/api/") || path.starts_with("/oauth/") {
+        (&in_flight.api, MAX_API_REQUESTS)
+    } else {
+        (&in_flight.files, MAX_FILE_REQUESTS)
+    };
+    // Given back on drop, so a client that leaves mid-request frees its place.
+    let Some(_slot) = Slot::take(count, max) else {
+        return Ok(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Patterm is busy; try again",
+        ));
+    };
+    Ok(next.run(request).await)
+}
+
+struct Slot<'a>(&'a AtomicUsize);
+
+impl<'a> Slot<'a> {
+    fn take(count: &'a AtomicUsize, max: usize) -> Option<Self> {
+        count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
+                (taken < max).then_some(taken + 1)
+            })
+            .ok()
+            .map(|_| Self(count))
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Refuses requests from other sites and hosts, and adds Patterm's security
@@ -86,7 +146,9 @@ pub async fn require_sign_in(
 fn allowed(config: &ServerConfig, request: &Request) -> bool {
     let origins = config.allowed_origins();
     let origin = request.header(header::ORIGIN);
-    let writes = !matches!(*request.method(), Method::GET | Method::HEAD);
+    // A WebSocket upgrade is a GET, but its requests write.
+    let writes = !matches!(*request.method(), Method::GET | Method::HEAD)
+        || request.header(header::UPGRADE).is_some();
     let origin_ok = match origin {
         Some(origin) => origins.iter().any(|allowed| allowed == origin),
         None => !writes,

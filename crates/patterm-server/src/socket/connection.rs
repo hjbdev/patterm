@@ -1,0 +1,331 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket};
+use laravel::context::Context;
+use patterm_protocol::socket::{SocketReply, SocketRequest};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+use super::operations::{Access, Caller, Lane, Operation};
+use super::{ClientId, Inbox, MAX_QUEUED_BYTES, Shutdown, Sockets, lock, message_size};
+
+/// Requests one client may have waiting or running.
+const MAX_PENDING: usize = 128;
+/// [`Lane::Concurrent`] requests that run at once for one client.
+const MAX_CONCURRENT: usize = 4;
+/// A client that doesn't answer a ping by the next one is dropped.
+const HEARTBEAT: Duration = Duration::from_secs(15);
+
+type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Serves one client until it leaves or the server drops it. `context` is the
+/// upgrade request's, so operations can use `laravel::db` (#462).
+pub async fn serve(mut socket: WebSocket, sockets: Sockets, context: Context) {
+    let Some((client, mut inbox)) = sockets.connect() else {
+        return;
+    };
+    let (lane, queue) = mpsc::unbounded_channel();
+    let ordered = tokio::spawn(run_lane(queue, context.clone()));
+    let mut connection = Connection {
+        client,
+        sockets: sockets.clone(),
+        context,
+        load: Arc::default(),
+        lane,
+        tasks: JoinSet::new(),
+    };
+    let ended = connection.pump(&mut socket, &mut inbox).await;
+    if let Some(frame) = ended.and_then(Shutdown::close_frame) {
+        let _ = socket.send(frame).await;
+    }
+    drop(socket);
+
+    // Requests still queued are dropped; the client has already said they
+    // weren't sent. Those running finish before the client is forgotten.
+    connection.load.closed.store(true, Ordering::Relaxed);
+    let Connection {
+        lane, mut tasks, ..
+    } = connection;
+    drop(lane);
+    let _ = ordered.await;
+    while tasks.join_next().await.is_some() {}
+    sockets.disconnect(client);
+}
+
+struct Connection {
+    client: ClientId,
+    sockets: Sockets,
+    context: Context,
+    load: Arc<Load>,
+    lane: mpsc::UnboundedSender<Job>,
+    tasks: JoinSet<()>,
+}
+
+#[derive(Default)]
+struct Load {
+    pending: AtomicUsize,
+    pending_bytes: AtomicUsize,
+    /// Requests counted in the ordered lane, waiting or running.
+    ordered: AtomicUsize,
+    concurrent: AtomicUsize,
+    /// The process of the [`Lane::Interruptible`] request running, if any.
+    interruptible: Mutex<Option<String>>,
+    /// Held by an interrupt while it runs.
+    interrupt: Arc<tokio::sync::Mutex<()>>,
+    closed: AtomicBool,
+}
+
+impl Connection {
+    /// Moves messages both ways until the connection ends. Returns how the
+    /// server ended it, or `None` when the client did.
+    async fn pump(&mut self, socket: &mut WebSocket, inbox: &mut Inbox) -> Option<Shutdown> {
+        let mut heartbeat = tokio::time::interval(HEARTBEAT);
+        heartbeat.reset();
+        let mut answered = true;
+        loop {
+            tokio::select! {
+                biased;
+                changed = inbox.shutdown.changed() => {
+                    return match changed {
+                        Ok(()) => *inbox.shutdown.borrow(),
+                        Err(_) => Some(Shutdown::Terminate),
+                    };
+                }
+                Some(message) = inbox.messages.recv() => {
+                    let size = message_size(&message);
+                    let sent = socket.send(message).await;
+                    inbox.queued_bytes.fetch_sub(size, Ordering::Relaxed);
+                    if sent.is_err() {
+                        return None;
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if !answered || socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                        return Some(Shutdown::Terminate);
+                    }
+                    answered = false;
+                }
+                incoming = socket.recv() => match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if !self.receive(text) {
+                            return Some(Shutdown::Terminate);
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => answered = true,
+                    // axum answers pings itself.
+                    Some(Ok(Message::Ping(_))) => {}
+                    // Binary messages, a close, an error or the end.
+                    _ => return None,
+                },
+            }
+        }
+    }
+
+    /// Takes one request. Returns false when the client has sent more than it
+    /// may have pending, and must be dropped.
+    fn receive(&mut self, text: Utf8Bytes) -> bool {
+        while self.tasks.try_join_next().is_some() {}
+        let pending = Pending::new(&self.load, text.len());
+        if self.load.pending.load(Ordering::Relaxed) > MAX_PENDING
+            || self.load.pending_bytes.load(Ordering::Relaxed) > MAX_QUEUED_BYTES
+        {
+            return false;
+        }
+        let request: SocketRequest = match serde_json::from_str(&text) {
+            Ok(request) => request,
+            Err(error) => {
+                self.refuse(None, error.to_string());
+                return true;
+            }
+        };
+        let Some(operation) = self.sockets.operations().get(&request.channel).cloned() else {
+            self.refuse(Some(request.id), "Unknown operation".to_owned());
+            return true;
+        };
+        let process_id = request
+            .args
+            .get("process_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if operation.access == Access::Controller && process_id.is_none() {
+            self.refuse(Some(request.id), "process_id is required".to_owned());
+            return true;
+        }
+        let lane = operation.lane;
+        let id = request.id;
+        let job = self.job(operation, request, process_id.clone(), pending);
+        self.schedule(lane, id, process_id, job);
+        true
+    }
+
+    fn job(
+        &self,
+        operation: Operation,
+        request: SocketRequest,
+        process_id: Option<String>,
+        pending: Pending,
+    ) -> Job {
+        let (client, sockets, load) = (self.client, self.sockets.clone(), Arc::clone(&self.load));
+        Box::pin(async move {
+            let _pending = pending;
+            if load.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            let interruptible = operation.lane == Lane::Interruptible;
+            if interruptible {
+                lock(&load.interruptible).clone_from(&process_id);
+            }
+            let result = async {
+                if operation.access == Access::Controller {
+                    sockets.check_control(client, process_id.as_deref().unwrap_or_default())?;
+                }
+                let caller = Caller {
+                    client,
+                    sockets: sockets.clone(),
+                };
+                (operation.handler)(caller, request.args).await
+            }
+            .await;
+            if interruptible {
+                *lock(&load.interruptible) = None;
+                // An interrupt that overtook this request ends before the next
+                // request starts, so it can't stop a later turn.
+                drop(load.interrupt.lock().await);
+            }
+            let reply = match result {
+                Ok(result) => SocketReply::Result {
+                    id: request.id,
+                    result,
+                },
+                Err(error) => SocketReply::Error {
+                    id: Some(request.id),
+                    error: shown(error),
+                },
+            };
+            sockets.reply(client, &reply);
+        })
+    }
+
+    fn schedule(&mut self, lane: Lane, id: u64, process_id: Option<String>, job: Job) {
+        let load = &self.load;
+        // Once stopping, everything waits in the ordered lane, which stopping
+        // drains.
+        if !self.sockets.stopping() {
+            match lane {
+                Lane::Interrupt => {
+                    let running = lock(&load.interruptible);
+                    if load.ordered.load(Ordering::Relaxed) == 1
+                        && running.is_some()
+                        && *running == process_id
+                    {
+                        match Arc::clone(&load.interrupt).try_lock_owned() {
+                            Ok(held) => {
+                                self.tasks.spawn(self.context.clone().scope(async move {
+                                    job.await;
+                                    drop(held);
+                                }));
+                            }
+                            Err(_) => {
+                                drop(running);
+                                self.refuse(Some(id), "Stop is already in progress".to_owned());
+                            }
+                        }
+                        return;
+                    }
+                }
+                Lane::Concurrent if load.concurrent.load(Ordering::Relaxed) < MAX_CONCURRENT => {
+                    let held = Held::new(load, |load| &load.concurrent);
+                    self.tasks.spawn(self.context.clone().scope(async move {
+                        job.await;
+                        drop(held);
+                    }));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let held = (lane != Lane::Unordered).then(|| Held::new(load, |load| &load.ordered));
+        // The lane outlives the sender, so this can't fail.
+        let _ = self.lane.send(Box::pin(async move {
+            job.await;
+            drop(held);
+        }));
+    }
+
+    fn refuse(&self, id: Option<u64>, error: String) {
+        self.sockets
+            .reply(self.client, &SocketReply::Error { id, error });
+    }
+}
+
+async fn run_lane(mut queue: mpsc::UnboundedReceiver<Job>, context: Context) {
+    while let Some(job) = queue.recv().await {
+        // Each in its own task, so a request that panics doesn't end the lane.
+        let _ = tokio::spawn(context.clone().scope(job)).await;
+    }
+}
+
+/// What the client sees of a failed request: the message of one it caused,
+/// or "Server Error" for a fault, which is reported.
+fn shown(error: laravel::Error) -> String {
+    if error.status().is_client_error() {
+        error.to_string()
+    } else {
+        laravel::report(error);
+        "Server Error".to_owned()
+    }
+}
+
+/// One received request, counted until it has run or been dropped.
+struct Pending {
+    load: Arc<Load>,
+    bytes: usize,
+}
+
+impl Pending {
+    fn new(load: &Arc<Load>, bytes: usize) -> Self {
+        load.pending.fetch_add(1, Ordering::Relaxed);
+        load.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
+        Self {
+            load: Arc::clone(load),
+            bytes,
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.load.pending.fetch_sub(1, Ordering::Relaxed);
+        self.load
+            .pending_bytes
+            .fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// One count in a lane, given back when dropped.
+struct Held {
+    load: Arc<Load>,
+    counter: fn(&Load) -> &AtomicUsize,
+}
+
+impl Held {
+    fn new(load: &Arc<Load>, counter: fn(&Load) -> &AtomicUsize) -> Self {
+        counter(load).fetch_add(1, Ordering::Relaxed);
+        Self {
+            load: Arc::clone(load),
+            counter,
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        (self.counter)(&self.load).fetch_sub(1, Ordering::Relaxed);
+    }
+}

@@ -172,15 +172,15 @@ The milestone column follows the code. These are reported to Harry, not edited i
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `BrowserTerminalSessions.ts` | 230 | Per-socket terminal subscriptions, control ownership, ordered writes | M2 | patterm-server | todo |  |
-| `BrowserTools.ts` | 52 | Allow-lists of UI-callable tools and control-gated operations | M1 | patterm-server | todo | PLAN replaces /api/rpc tool calls with a typed client API; control gating centralised. Tool names catalogued separately. |
+| `BrowserTerminalSessions.ts` | 230 | Per-socket terminal subscriptions, control ownership, ordered writes | M2 | patterm-server | partial | M1: subscriptions, control ownership and the gate in `socket/mod.rs`. Left (M2): resolving terminals and sessions, sidecar subscription sync, resize sequences; paired-host control (M7). |
+| `BrowserTools.ts` | 52 | Allow-lists of UI-callable tools and control-gated operations | M1 | patterm-server | partial | PLAN replaces /api/rpc tool calls with a typed client API; control gating centralised. Tool names catalogued separately. Control gating: `socket::Access::Controller`; each milestone registers its control operations there. `BROWSER_TOOLS` goes as each caller moves to the typed API. |
 | `ClientConversationSubscriptions.ts` | 98 | Per-client conversation subscriptions with snapshots | M4 | patterm-server | todo |  |
 | `RemoteAccessPlan.ts` | 90 | Plan listen addresses for local/Tailscale/network modes | M7 | patterm-server | todo |  |
 | `ResponseCompression.ts` | 61 | Brotli/gzip for static files and replies | M1 | patterm-server | done | tower-http `CompressionLayer` (Brotli, gzip) on the whole router; no compressed-file cache. |
 | `ServerAccess.ts` | 275 | Password scrypt, HMAC cookie, server-access.json, loopback uid | M1 | patterm-server | done | `access.rs` and `peer.rs`; contract test against a Node-minted hash and cookie. Remote access mode settings are M7. |
 | `UploadService.ts` | 107 | Upload store and MIME sniffing | M3 | patterm-server | todo |  |
-| `WebServer.ts` | 762 | HTTP server: Host/Origin, sign-in routes, /health, static with session meta, /figure-frame, /api/rpc | M1 | patterm-server | partial | Done: Host/Origin/fetch-metadata/Tailscale checks, sign-in routes, password change, `/health`, static files with session meta, `/figure-frame`, security headers. Left: the 32/128 request bounds (503), `/api/upload`, `/api/figure-video`, OAuth callback, peer pairing, and `/api/rpc` until each caller moves to the typed API. |
-| `WebServer.ts` |  | WebSocket /api/events: events, bounded buffers, ordered lane, presence | M1 | patterm-server | todo |  |
+| `WebServer.ts` | 762 | HTTP server: Host/Origin, sign-in routes, /health, static with session meta, /figure-frame, /api/rpc | M1 | patterm-server | partial | Done: Host/Origin/fetch-metadata/Tailscale checks, sign-in routes, password change, `/health`, static files with session meta, `/figure-frame`, security headers. The 32/128 request bounds (503), as `http::limit`. Left: `/api/upload`, `/api/figure-video`, OAuth callback, peer pairing, and `/api/rpc` until each caller moves to the typed API. |
+| `WebServer.ts` |  | WebSocket /api/events: events, bounded buffers, ordered lane, presence | M1 | patterm-server | done | `socket/`: data-change events, bounded outboxes, the four lanes, heartbeat, 4001 on password change, drained on stop. No permessage-deflate (axum has none); terminal snapshots go uncompressed until M2 decides. Presence registers with notifications (M4). |
 | `WebServer.ts` |  | Terminal frames and control-gated terminal operations on socket | M2 | patterm-server | todo |  |
 | `WebServer.ts` |  | /api/upload | M3 | patterm-server | todo |  |
 | `WebServer.ts` |  | Conversation subscriptions and integrated writes on socket | M4 | patterm-server | todo |  |
