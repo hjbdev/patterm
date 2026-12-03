@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 
 use crate::link::{Link, LinkContext, Linker, OPENCODE_BACKING_REASON, RESUME_REASON};
@@ -13,7 +14,7 @@ use crate::read::Provider;
 use crate::redact::{MESSAGE_TEXT_CAP, TOOL_INPUT_CAP, TOOL_OUTPUT_CAP};
 use crate::sources::{
     Adapter, Fingerprint, ParseOptions, ParsedConversation, ParsedMessage, Source, field,
-    is_object, sha256_hex, stat_digest, stat_fingerprint,
+    is_object, stat_digest, stat_fingerprint,
 };
 use crate::write::MessageWrite;
 use crate::{History, NewConversation, NewMessage, Result, js, prose};
@@ -153,8 +154,11 @@ impl Prefixes {
     }
 }
 
+/// Streamed into the hash, so a long transcript is never serialised whole.
 fn raw_hash(messages: &[ParsedMessage]) -> String {
-    sha256_hex(&serde_json::to_vec(messages).unwrap_or_default())
+    let mut hasher = Sha256::new();
+    let _ = serde_json::to_writer(&mut hasher, messages);
+    hex::encode(hasher.finalize())
 }
 
 #[derive(Debug, Clone, FromRow)]
