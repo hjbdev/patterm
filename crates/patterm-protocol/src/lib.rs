@@ -6,6 +6,7 @@
 mod bindings;
 mod bounded;
 pub mod changes;
+pub mod diffs;
 pub mod directories;
 pub mod error;
 pub mod mcp;

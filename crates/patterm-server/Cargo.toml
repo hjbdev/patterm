@@ -20,6 +20,7 @@ patterm-protocol = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
+futures-util = { workspace = true }
 hmac = { workspace = true }
 laravel = { workspace = true }
 laravel_database = { workspace = true }

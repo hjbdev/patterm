@@ -110,6 +110,15 @@ fn export_bindings() {
             worktrees::CreatedWorktree,
             worktrees::WorktreeList,
             worktrees::AbandonedWorktree,
+            diffs::DiffScope,
+            diffs::DiffFileStatus,
+            diffs::DiffQuery,
+            diffs::DiffFileQuery,
+            diffs::DiffFile,
+            diffs::DiffBase,
+            diffs::DiffTotals,
+            diffs::DiffSummary,
+            diffs::DiffFileContents,
         ]
     );
 

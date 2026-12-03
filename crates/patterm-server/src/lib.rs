@@ -5,6 +5,7 @@ pub mod access;
 pub mod backup;
 pub mod config;
 pub mod database;
+pub mod diffs;
 pub mod directories;
 pub mod events;
 pub mod git;
@@ -78,6 +79,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(http::InFlight::default());
             app.instance(projects::LaunchFence::default());
             app.instance(workbench::Workbench::default());
+            app.instance(diffs::Diffs::default());
             // Each milestone's socket operations are added here.
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);
