@@ -347,8 +347,17 @@ impl ClaudeDriver {
                 memory_refresh: false,
             })
         });
-        lock(&state).start_process(false)?;
-        Ok((Self { state }, receiver))
+        // Until the driver exists to clean up on drop, a failed start must
+        // remove the context file itself: the spawn can succeed and the
+        // first write still fail when the CLI exits at once.
+        let guard = StartGuard(Some(state));
+        lock(guard.state()).start_process(false)?;
+        Ok((
+            Self {
+                state: guard.disarm(),
+            },
+            receiver,
+        ))
     }
 
     pub fn snapshot(&self) -> ClaudeSnapshot {
@@ -624,6 +633,31 @@ impl ClaudeDriver {
     /// Ends the CLI and removes the files the driver wrote.
     pub fn stop(self) {
         lock(&self.state).stop();
+    }
+}
+
+/// Stops a driver whose start did not finish, removing its files.
+struct StartGuard(Option<Arc<Mutex<State>>>);
+
+impl StartGuard {
+    fn state(&self) -> &Arc<Mutex<State>> {
+        self.0
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("disarmed only on success"))
+    }
+
+    fn disarm(mut self) -> Arc<Mutex<State>> {
+        self.0
+            .take()
+            .unwrap_or_else(|| unreachable!("disarmed once"))
+    }
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if let Some(state) = &self.0 {
+            lock(state).stop();
+        }
     }
 }
 

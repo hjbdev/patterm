@@ -15,6 +15,7 @@ use support::Scratch;
 use tokio::sync::mpsc::UnboundedReceiver;
 use uuid::Uuid;
 
+const EXIT_AT_ONCE: &str = "FAKE_CLAUDE_EXIT_AT_ONCE";
 const CONTEXT: &str = "Private context canary.";
 
 fn main() -> ExitCode {
@@ -37,6 +38,9 @@ fn main() -> ExitCode {
             ("interrupt_settles_as_interrupted", || {
                 Box::pin(interrupt_settles_as_interrupted())
             }),
+            ("failed_start_removes_the_context", || {
+                Box::pin(failed_start_removes_the_context())
+            }),
             ("exit_then_prompt_resumes", || {
                 Box::pin(exit_then_prompt_resumes())
             }),
@@ -47,7 +51,11 @@ fn main() -> ExitCode {
 type Events = UnboundedReceiver<Event<ClaudeEvent>>;
 
 fn start(scratch: &Scratch) -> (ClaudeDriver, Events) {
-    ClaudeDriver::start(ClaudeLaunch {
+    ClaudeDriver::start(launch(scratch)).unwrap()
+}
+
+fn launch(scratch: &Scratch) -> ClaudeLaunch {
+    ClaudeLaunch {
         executable: support::executable(),
         cwd: scratch.0.clone(),
         env: vec![(support::FAKE.into(), "claude".into())],
@@ -61,8 +69,7 @@ fn start(scratch: &Scratch) -> (ClaudeDriver, Events) {
         model: None,
         effort: None,
         capture: None,
-    })
-    .unwrap()
+    }
 }
 
 async fn next(events: &mut Events, matches: impl Fn(&ClaudeEvent) -> bool) -> ClaudeEvent {
@@ -224,6 +231,33 @@ async fn interrupt_settles_as_interrupted() {
     driver.stop();
 }
 
+async fn failed_start_removes_the_context() {
+    // A CLI that exits at once fails the start when its exit is reaped
+    // before the first write, and otherwise leaves a driver whose drop
+    // cleans up. The reaper runs on another worker, so the failing order
+    // cannot be forced from outside; both orders must leave no file.
+    let (mut failed, mut started) = (0, 0);
+    for _ in 0..20 {
+        let scratch = Scratch::new("claude-exit");
+        let mut launch = launch(&scratch);
+        launch.env.push((EXIT_AT_ONCE.into(), "1".into()));
+        let file = launch.context_file.clone();
+        match ClaudeDriver::start(launch) {
+            Err(_) => failed += 1,
+            Ok((driver, mut events)) => {
+                started += 1;
+                next(&mut events, |event| {
+                    matches!(event, ClaudeEvent::Exited { .. })
+                })
+                .await;
+                drop(driver);
+            }
+        }
+        assert!(!file.exists());
+    }
+    println!("  exit-at-once: {failed} failed starts, {started} started");
+}
+
 async fn exit_then_prompt_resumes() {
     let scratch = Scratch::new("claude-resume");
     let (driver, mut events) = start(&scratch);
@@ -244,6 +278,9 @@ async fn exit_then_prompt_resumes() {
 
 /// The fake CLI: stream-json on stdio, scripted by prompt text.
 fn fake() {
+    if std::env::var_os(EXIT_AT_ONCE).is_some() {
+        std::process::exit(1);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     std::fs::write("argv.json", serde_json::to_string(&args).unwrap()).unwrap();
     let mut out = std::io::stdout();
