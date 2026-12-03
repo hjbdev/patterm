@@ -1,0 +1,6 @@
+probe stop sqlite
+guard free_KiB 56780804 scratch_B 360492471
+probe recovered sqlite pending 500 replayed 500 final_count 51379 remaining_outbox 0
+probe stop tantivy
+guard free_KiB 56777860 scratch_B 360971165
+probe recovered tantivy pending 500 replayed 0 final_count 51379 remaining_outbox 0

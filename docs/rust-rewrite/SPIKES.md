@@ -12,6 +12,7 @@ folded into `PLAN.md` once every spike has reported.
 | M0.5 Importer | **PASS** (extrapolated) | Full history import projects to 13–18 minutes (plan for a 25-minute window); new `history.db` about 13 GB; cutover needs ~43–50 GB free. Per-table disposition in `spikes/m0-5-importer/DISPOSITION.md`. |
 | M0.6 Shell engine | **PARTIAL** (decision: Harry) | tao + wry on WebKitGTK runs the Vue client headless: WebGL terminal, diffs, H.264 video, clipboard, notifications, links, single instance. No WebRTC (assistant voice breaks) and no WebGPU. Stock CEF has WebRTC but no H.264. Real-desktop checklist for pc-cachy pending. |
 | M0.7 Codex, proxy and keyring | **PASS** | Rust drove the real Codex app-server (approval, interrupt, resume); identity file kept every token out of argv; proxy credentials keep no TTL; vault key stays a 0600 file. |
+| M0.9 History storage and search | **PASS, compressed SQLite adopted** (Harry, 3 Dec) | Compression plus FTS5 reading the compressed messages: 16.8 → 6.4–6.9 GB with identical results and snippets. Tantivy: 5.8–6.4 GB, 5× faster p95 search, but different ranking and snippets and a sync worker. Dropping raw tool output saves ~0.5 GB more and loses error-message searches. |
 | M0.8 Laravel Rust | **PASS, adopted** (Harry, 3 Dec; own WebSocket on Axum, no Reverb) | Every criterion passed, mostly by routing around the framework. The spike recommends plain Axum + rusqlite: 117 vs 460 crates, 4 vs 28 MB binary, 6× less build CPU, and SQLx adds ~7 µs per statement. |
 
 ## M0.1 Code mode
@@ -233,6 +234,45 @@ bubblewrap overlay of 80 pinned Arch packages (`sysroot/fetch.sh`).
   LGPL WebKitGTK, GTK and GStreamer.
 - **Pending:** Harry runs `spikes/m0-6-shell-engine/RUN-ON-PC-CACHY.md` on
   pc-cachy (real GPU, Wayland and X11, mic, resize, fractional scaling, IME).
+
+## M0.9 History storage and search
+
+Two samples (about 10% and 4% of messages), SQLx 0.9.1 with bundled SQLite
+3.54.1, Tantivy 0.27.0 (MIT), zstd with a 112 KiB trained dictionary. Search
+contract ported from `AgentHistoryReadService` and `HistoryFtsMatches`; 59
+query cases. Full write-up and per-query diagnoses in
+`spikes/m0-9-history-search/`.
+
+| Layout | Full history (inferred) | Search p95 | Top-20 match with today | Snippets identical |
+|---|---:|---:|---:|---:|
+| Today, rebuilt fresh | 12.5–12.9 GB (live file 16.8) | 42 ms | 100% | 100% |
+| SQLite: compressed + FTS5 reads them | 6.4–6.9 GB | 43 ms | 100% | 100% |
+| SQLite, tool output capped | 5.9–6.3 GB | 28 ms | 58% | 91% |
+| SQLite, no word positions | 5.5–6.1 GB | 1.9 s | phrases and paths fail | — |
+| Tantivy, full | 5.8–6.4 GB | 8 ms | 75% | 10% |
+| Tantivy, no raw tool output | 5.3–5.8 GB | 6 ms | 36% | 10% |
+
+- **SQLite, compressed + external content:** identical ranks and snippets on
+  every query in both samples and all 190,464 scoped matches. The decompress
+  function registers through SQLx (`lock_handle` → `as_raw_handle` →
+  `sqlite3_create_function_v2`) and must be installed on every connection.
+  Store dictionaries by immutable ID and keep old ones while rows use them;
+  protect them like the database, as they contain corpus text.
+- **Tantivy:** finds everything today finds (+13 extra matches), but ranks
+  differently (field-level BM25, no FTS5 whole-document normalisation) and picks
+  different snippets. Needs a SQLite outbox and one sync worker; SIGKILL at both
+  commit boundaries recovered with no duplicates. Each commit costs ~186 ms, so
+  batch appends. It saves only ~0.5 GB more than the SQLite layout; most of
+  the saving in every layout comes from compression and dropping the
+  duplicate text.
+- **Leaving raw tool output out:** saves another ~0.5 GB, but 481 winning
+  results stopped matching: `command not found` lost all 20, `undefined
+  reference` and `permission denied` lost 19 each. Today's adapters put largely
+  verbatim output in `tool_output_summary`, so "summaries only" is not yet a
+  real split.
+- **Decision (Harry, 3 Dec 2026): compressed SQLite** with full-detail
+  external-content FTS5, keeping today's results and snippets, raw tool output
+  included. Tantivy is not used. Build notes are in `PLAN.md` M6 and M8.
 
 ## M0.7 Codex, proxy and keyring
 

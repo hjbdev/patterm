@@ -1,0 +1,2 @@
+guard free_KiB 57155744 scratch_B 4
+sample bucket 0 roots_seen 8857 conversations 435 messages 50444 seconds 13.449 longest_source_page_ms 32.694 raw_B 166199296

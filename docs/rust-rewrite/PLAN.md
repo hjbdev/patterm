@@ -33,7 +33,9 @@ survives only in `resources/js` (the Vue client) until Rune replaces it.
 | Paired hosts | Cut over together: devbox and pc-cachy. The `windows` host is not in use; it is unpaired at cutover. |
 | pc-cachy | Runs the desktop app today, with the runtime embedded in Electron. After cutover it runs the Rust server as a systemd unit plus the shell, keeping its existing Electron data directory (`~/.config/<app name>`) as the server's data directory so native resume survives. |
 | Server framework | Laravel Rust (`laravel-rust`, pinned exactly while in beta), after M0.8 passed. Patterm runs its own WebSocket through Axum's `WebSocketUpgrade` inside a Laravel route; Reverb and broadcasting are not used. Decided by Harry, 3 Dec 2026. |
-| Database driver | SQLx through Laravel. The history crate may use rusqlite, though one package is preferred (Harry, 3 Dec 2026). |
+| Database driver | SQLx everywhere: Laravel's database layer for app data, plain SQLx in the history crate (Laravel's layer needs its task context). No rusqlite. Measured cost: ~7 µs more per statement, roughly 40 s over a full cutover import (Harry, 3 Dec 2026). |
+| History storage and search | Compressed SQLite (Harry, 3 Dec 2026, after M0.9): message payloads compressed with zstd and a trained dictionary, and a full-detail external-content FTS5 index over the same six columns, reading the compressed rows through a decompress function. Search results and snippets match today's, so raw tool output stays indexed. Projected 6.4–6.9 GB for today's 16.8 GB. Tantivy is not used; it stays the option if search speed or a deliberate ranking redesign ever matters. |
+| Turso | Not now. Single-process, no custom SQL functions, no SQLx driver beyond a third-party alpha, pre-1.0. Revisit at its 1.0 (Harry, 3 Dec 2026). |
 | Desktop shell engine | tao + wry on the system WebKitGTK; CEF not used (Harry, 3 Dec 2026, after M0.6). |
 | Assistant voice in the shell | Microphone audio over Patterm's WebSocket through the server, since WebKitGTK has no WebRTC (Harry, 3 Dec 2026). |
 | Network remote-access mode | Kept: the server listens on 127.0.0.1 plus the chosen address (Harry, 3 Dec 2026). |
@@ -106,7 +108,7 @@ survives only in `resources/js` (the Vue client) until Rune replaces it.
 Cargo.toml                    workspace, including [patch.crates-io] for vendored alacritty_terminal
 crates/
   patterm-core/               domain: models, actions, policies, events (no I/O)
-  patterm-db/                 rusqlite, migrations, repositories, importer
+  patterm-db/                 SQLx, migrations, repositories, importer
   patterm-protocol/           client API types (serde + TS bindings), frame codec
   patterm-terminal/           today's native/terminal-core (PTYs, alacritty, damage)
   patterm-harness/            Claude, Codex, OpenCode, Antigravity adapters
@@ -124,7 +126,7 @@ and call actions in `patterm-core`; services and repositories sit below;
 events drive listeners.
 
 Stack: tokio, Laravel Rust on axum (own WebSocket on `WebSocketUpgrade`),
-SQLx through Laravel (whether `history.db` uses rusqlite instead is open), serde, schemars, specta or ts-rs,
+SQLx everywhere (Laravel's layer for app data, plain SQLx in the history crate), serde, schemars, specta or ts-rs,
 rmcp, `psychoscript` (Rust crate), a CDP client, `web-push`, `minisign-verify`,
 `chrono-tz`. Shell engine and keyring per M0.6 and M0.7.
 
@@ -201,6 +203,18 @@ real on a separate data directory and port beside the TS one.
    terminal frames). The framework is confined to the server app; the
    terminal, host, shim, harness and history engines stay plain crates.
 
+9. **History storage and search** (added 3 Dec 2026). On the M0.5 sample,
+   compare today's layout with two candidates, both through SQLx:
+   (1) SQLite with zstd-compressed messages (trained dictionary) and a leaner
+   FTS5 index that no longer keeps its own copy of the text; (2) Tantivy for
+   keyword search beside SQLite. Measure size, build and incremental write
+   cost, search latency and result parity with today's search. Turso is out of
+   scope. A side probe found 4–4.4× on real messages and that the FTS5 content
+   copy (3.26 GB) duplicates the text (`SPIKES.md`). Harry leaned towards
+   Tantivy without raw tool output, so the spike added that variant.
+   **Passed; compressed SQLite adopted** (identical results, 6.4–6.9 GB). See
+   `SPIKES.md`.
+
 **M1. Skeleton.**
 - Workspace, licences and notices: carry the vendored `alacritty_terminal`
   patch and its NOTICE; extend `scripts/third-party-notices.mjs` (or a Rust
@@ -268,6 +282,24 @@ restart-all).
 
 **M6. History.** The four history adapters, watchers, import with
 `SecretRedactor`, keyword search, semantic search, conversation media.
+- Storage as decided after M0.9: message text, metadata and tool payloads
+  compressed with zstd and a trained dictionary; full-detail external-content
+  FTS5 over today's six columns, reading through a view that decompresses.
+- The decompress function is registered on every reader, writer and
+  maintenance connection (SQLx `lock_handle` → `as_raw_handle` →
+  `sqlite3_create_function_v2`, deterministic and innocuous).
+- Dictionaries have immutable IDs and a decoder cache keyed by ID. Rotation
+  keeps an old dictionary until no row uses it. Dictionaries contain corpus
+  text, so they get the history database's permissions.
+- Each index change (FTS delete with the old projection, row update, FTS
+  insert) is one transaction. This covers title edits that change child rows,
+  conversation moves, deletes and tombstone replay. Artifact IDs are stable
+  integers that are never recycled.
+- Keep today's query conversion, bm25 weights and title precedence. Port the
+  quiet and resumable visibility overlays. Check project, provider and kind
+  filters, title edits, tombstones, phrase, path and prefix matches, and
+  snippets against goldens captured from the TS server, starting from the
+  M0.9 query set.
 
 **M7. The rest.**
 - External MCP: hub, OAuth (with CIMD), permissions, HTTP proxy, native
@@ -283,15 +315,24 @@ restart-all).
 
 **M8. Cutover (devbox and pc-cachy together).** For each host:
 
-1. **Pre-flight:** free disk space of at least 3× `history.db`; any desktop
-   data directory with an Electron-wrapped `secrets.key` is exported while
-   Electron still exists.
+1. **Pre-flight:** free disk space of at least 3× `history.db` (about 50 GB
+   on devbox), with a per-filesystem calculation alongside it. Compressed
+   staging (6.4–6.9 GB instead of 12.5–12.9) should bring the real need to
+   about 37 GB with an 8 GiB reserve, but the 3× floor stays until a rehearsal
+   on both hosts measures it. Any desktop data directory with an
+   Electron-wrapped `secrets.key` is exported while Electron still exists.
 2. **Quit** the TS server; all agents stop.
 3. **Back up** with the SQLite online backup (`VACUUM INTO`, as today), with
    checksums.
 4. **Import** into a sibling staging directory: both databases (every table,
    including `conversation_deletions` tombstones) and every file in the manifest
    below. Verify row counts per table and checksums for copied files.
+   History goes straight into the compressed layout: train the dictionary on
+   the source, write it with its rows, and build the FTS index from the staged
+   rows in bounded transactions. Before the swap, check that every payload
+   decompresses to its source bytes, that the FTS index passes its integrity
+   check against the view, that the WAL stayed bounded, and that the search
+   goldens match.
 5. **Swap:** move `~/.local/share/patterm-server` to
    `~/.local/share/patterm-server.ts-backup-<date>`, then move staging into
    place. The live path never changes.
@@ -418,4 +459,5 @@ missing memory tools is a bug.
   breaks the running server's writes. M0 spikes read the live databases with
   `mode=ro` and short transactions instead of copying them, and M0.5 measures a
   sample and extrapolates. The M8 pre-flight (3× `history.db`, about 50 GB)
-  fails today; space must be freed before cutover.
+  failed then. Update, later on 3 Dec: 55 GB free after clean-up, which meets
+  the floor. Compressed staging should lower the real need to about 37 GB.

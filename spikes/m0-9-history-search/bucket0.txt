@@ -1,0 +1,912 @@
+engine sqlite 3.54.1 sqlx 0.9.1 tantivy 0.27.0 zstd_sys 1.6.0
+dictionary samples 6266 bytes 114688 seconds 0.353
+guard free_KiB 56988592 scratch_B 166232068
+zip seconds 9.006 main_B 73854976 peak_wal_B 5150032
+lossless_check matched all four payload columns, NULL versus empty and stable rowids
+payload messages 50444 tool_results 14823 text_B 53944282 metadata_B 6578321 tool_input_B 10835533 tool_output_B 47853283
+guard free_KiB 56911960 scratch_B 240087044
+build baseline docs 50879 insert_ms 12257.009 bounded_merge_checkpoint_ms 197.058 peak_wal_B 10349472
+size baseline main_B 372944896 wal_B 0 other_B 168402944 fts_content_B 139141120 fts_postings_B 57147392 mapping_B 8253440
+pages baseline warmed_p50_ms 0.255 warmed_p95_ms 0.292 first_p50_ms 0.264 first_p95_ms 0.322 pages 125 mean_payload_B 184098
+search baseline warmed_p50_ms 4.188 warmed_p95_ms 17.503 first_p50_ms 4.144 first_p95_ms 17.582 conversation_p50_ms 3.452 conversation_p95_ms 7.993 artifacts_p50_ms 4.513 artifacts_p95_ms 17.720 samples 295
+parity	baseline	Q01	artifact	PVK-	function	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q02	artifact	----	file	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q03	artifact	----	test	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q04	artifact	----	error	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q05	artifact	----	project	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q06	artifact	----	user	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q07	artifact	P---	import	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q08	artifact	----	server	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q09	artifact	----	tool	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q10	artifact	----	conversation	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q11	artifact	----	tokio	10	10	10	10	10	10	0	0	10	0	0
+parity	baseline	Q12	artifact	-V--	alacritty_terminal	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q13	artifact	P---	sqlite3	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q14	artifact	--K-	node:sqlite	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q15	artifact	----	zstd	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q16	artifact	----	use_railway	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q17	artifact	----	mbx	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q18	artifact	----	patterm_mcp	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q19	artifact	P---	package.json	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q20	artifact	----	src/main.rs	10	10	10	19	19	19	0	0	19	0	0
+parity	baseline	Q21	artifact	----	Cargo.toml	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q22	artifact	----	app/Services	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q23	artifact	-V--	history.db	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q24	artifact	----	PLAN.md	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q25	artifact	P---	AGENTS.md	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q26	artifact	----	pnpm-lock.yaml	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q27	artifact	--K-	permission denied	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q28	artifact	----	No such file or directory	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q29	artifact	----	failed to compile	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q30	artifact	----	connection refused	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q31	artifact	P---	exit code	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q32	artifact	----	syntax error	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q33	artifact	----	undefined reference	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q34	artifact	-V--	database is locked	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q35	artifact	----	"cargo check"	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q36	artifact	----	"pull request"	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q37	artifact	P---	"read only"	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q38	artifact	----	"working directory"	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q39	conversation	P---	rust rewrite	0	0	0	0	0	0	0	0	0	0	0
+parity	baseline	Q40	conversation	P---	test failures	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q41	conversation	P---	github actions	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q42	conversation	P---	configur	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q43	conversation	P---	authen	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q44	conversation	P---	checkp	10	10	10	10	10	10	0	0	10	0	0
+parity	baseline	Q45	conversation	PV--	migrat	10	10	10	20	20	20	0	0	20	1	0
+parity	baseline	Q46	conversation	P---	decomp	10	10	10	13	13	13	0	0	13	0	0
+parity	baseline	Q47	conversation	P---	websock	9	9	9	9	9	9	0	0	9	0	0
+parity	baseline	Q48	conversation	P---	fs	10	10	10	15	15	15	0	0	15	0	0
+parity	baseline	Q49	conversation	P---	npm	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q50	artifact	----	SQLite WAL	10	10	10	18	18	18	0	0	18	0	0
+parity	baseline	Q51	artifact	----	PostgreSQL	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q52	artifact	----	Überprüfung	0	0	0	0	0	0	0	0	0	0	0
+parity	baseline	Q53	artifact	--K-	sélection	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	Q54	artifact	----	command not found	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	OWNER	artifact	--KO	sqlite	1	1	1	1	1	1	0	0	1	0	0
+parity	baseline	KIND	artifact	--K-	conversation	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	P1	MATCH phrase	----	permission denied	10	10	10	20	20	20	0	0	20	0	0
+parity	baseline	P2	MATCH phrase	----	cargo check	10	10	10	11	11	11	0	0	11	0	0
+parity	baseline	P3	MATCH phrase	----	working directory	10	10	10	20	20	20	0	0	20	0	0
+increment baseline batches 10 rows_per_batch 500 add_total_p50_ms 71.032 add_total_p95_ms 285.767 add_p50_us_per_msg 142.064 delete_total_p50_ms 35.732 delete_total_p95_ms 92.346 peak_wal_B 16566552
+guard free_KiB 56899308 scratch_B 240087044
+build sqlite_full docs 50879 insert_ms 5193.777 bounded_merge_checkpoint_ms 182.894 peak_wal_B 8277112
+size sqlite_full main_B 141459456 wal_B 0 other_B 76058624 fts_content_B 0 fts_postings_B 57147392 mapping_B 8253440
+pages sqlite_full warmed_p50_ms 0.481 warmed_p95_ms 0.715 first_p50_ms 0.463 first_p95_ms 0.635 pages 125 mean_payload_B 184098
+search sqlite_full warmed_p50_ms 4.526 warmed_p95_ms 18.347 first_p50_ms 4.508 first_p95_ms 18.260 conversation_p50_ms 3.098 conversation_p95_ms 8.810 artifacts_p50_ms 4.725 artifacts_p95_ms 18.739 samples 295
+parity	sqlite_full	Q01	artifact	PVK-	function	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q02	artifact	----	file	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q03	artifact	----	test	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q04	artifact	----	error	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q05	artifact	----	project	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q06	artifact	----	user	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q07	artifact	P---	import	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q08	artifact	----	server	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q09	artifact	----	tool	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q10	artifact	----	conversation	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q11	artifact	----	tokio	10	10	10	10	10	10	0	0	10	0	0
+parity	sqlite_full	Q12	artifact	-V--	alacritty_terminal	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q13	artifact	P---	sqlite3	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q14	artifact	--K-	node:sqlite	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q15	artifact	----	zstd	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q16	artifact	----	use_railway	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q17	artifact	----	mbx	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q18	artifact	----	patterm_mcp	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q19	artifact	P---	package.json	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q20	artifact	----	src/main.rs	10	10	10	19	19	19	0	0	19	0	0
+parity	sqlite_full	Q21	artifact	----	Cargo.toml	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q22	artifact	----	app/Services	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q23	artifact	-V--	history.db	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q24	artifact	----	PLAN.md	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q25	artifact	P---	AGENTS.md	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q26	artifact	----	pnpm-lock.yaml	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q27	artifact	--K-	permission denied	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q28	artifact	----	No such file or directory	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q29	artifact	----	failed to compile	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q30	artifact	----	connection refused	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q31	artifact	P---	exit code	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q32	artifact	----	syntax error	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q33	artifact	----	undefined reference	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q34	artifact	-V--	database is locked	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q35	artifact	----	"cargo check"	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q36	artifact	----	"pull request"	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q37	artifact	P---	"read only"	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q38	artifact	----	"working directory"	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q39	conversation	P---	rust rewrite	0	0	0	0	0	0	0	0	0	0	0
+parity	sqlite_full	Q40	conversation	P---	test failures	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q41	conversation	P---	github actions	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q42	conversation	P---	configur	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q43	conversation	P---	authen	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q44	conversation	P---	checkp	10	10	10	10	10	10	0	0	10	0	0
+parity	sqlite_full	Q45	conversation	PV--	migrat	10	10	10	20	20	20	0	0	20	1	0
+parity	sqlite_full	Q46	conversation	P---	decomp	10	10	10	13	13	13	0	0	13	0	0
+parity	sqlite_full	Q47	conversation	P---	websock	9	9	9	9	9	9	0	0	9	0	0
+parity	sqlite_full	Q48	conversation	P---	fs	10	10	10	15	15	15	0	0	15	0	0
+parity	sqlite_full	Q49	conversation	P---	npm	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q50	artifact	----	SQLite WAL	10	10	10	18	18	18	0	0	18	0	0
+parity	sqlite_full	Q51	artifact	----	PostgreSQL	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q52	artifact	----	Überprüfung	0	0	0	0	0	0	0	0	0	0	0
+parity	sqlite_full	Q53	artifact	--K-	sélection	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	Q54	artifact	----	command not found	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	OWNER	artifact	--KO	sqlite	1	1	1	1	1	1	0	0	1	0	0
+parity	sqlite_full	KIND	artifact	--K-	conversation	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	P1	MATCH phrase	----	permission denied	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_full	P2	MATCH phrase	----	cargo check	10	10	10	11	11	11	0	0	11	0	0
+parity	sqlite_full	P3	MATCH phrase	----	working directory	10	10	10	20	20	20	0	0	20	0	0
+increment sqlite_full batches 10 rows_per_batch 500 add_total_p50_ms 62.850 add_total_p95_ms 132.172 add_p50_us_per_msg 125.700 delete_total_p50_ms 34.485 delete_total_p95_ms 68.833 peak_wal_B 7642632
+guard free_KiB 56903676 scratch_B 240087044
+build sqlite_cap docs 50879 insert_ms 4318.150 bounded_merge_checkpoint_ms 34.241 peak_wal_B 8989872
+size sqlite_cap main_B 123879424 wal_B 0 other_B 75366400 fts_content_B 0 fts_postings_B 40259584 mapping_B 8253440
+pages sqlite_cap warmed_p50_ms 0.463 warmed_p95_ms 0.659 first_p50_ms 0.469 first_p95_ms 0.646 pages 125 mean_payload_B 184098
+search sqlite_cap warmed_p50_ms 3.403 warmed_p95_ms 15.492 first_p50_ms 3.298 first_p95_ms 15.572 conversation_p50_ms 2.376 conversation_p95_ms 6.246 artifacts_p50_ms 4.129 artifacts_p95_ms 15.523 samples 295
+parity	sqlite_cap	Q01	artifact	PVK-	function	10	10	6	20	20	13	12	48	13	0	0
+parity	sqlite_cap	Q02	artifact	----	file	10	10	7	20	20	11	10	38	7	0	0
+parity	sqlite_cap	Q03	artifact	----	test	10	10	4	20	20	8	6	45	6	0	0
+parity	sqlite_cap	Q04	artifact	----	error	10	10	6	20	20	9	8	36	8	0	0
+parity	sqlite_cap	Q05	artifact	----	project	10	10	0	20	20	1	1	14	1	0	0
+parity	sqlite_cap	Q06	artifact	----	user	10	10	3	20	20	9	8	57	9	0	0
+parity	sqlite_cap	Q07	artifact	P---	import	10	10	2	20	20	10	9	76	10	0	0
+parity	sqlite_cap	Q08	artifact	----	server	10	10	5	20	20	8	8	56	8	0	0
+parity	sqlite_cap	Q09	artifact	----	tool	10	10	7	20	20	17	15	38	17	0	0
+parity	sqlite_cap	Q10	artifact	----	conversation	10	10	5	20	20	12	11	70	12	0	0
+parity	sqlite_cap	Q11	artifact	----	tokio	10	6	6	10	6	6	5	8	6	0	0
+parity	sqlite_cap	Q12	artifact	-V--	alacritty_terminal	10	10	4	20	10	8	7	50	6	0	0
+parity	sqlite_cap	Q13	artifact	P---	sqlite3	10	10	8	20	20	19	13	58	19	0	0
+parity	sqlite_cap	Q14	artifact	--K-	node:sqlite	10	10	5	20	20	12	12	64	12	0	0
+parity	sqlite_cap	Q15	artifact	----	zstd	10	10	4	20	20	11	11	75	11	0	0
+parity	sqlite_cap	Q16	artifact	----	use_railway	10	10	8	20	20	16	10	60	16	0	0
+parity	sqlite_cap	Q17	artifact	----	mbx	10	10	10	20	20	20	15	22	20	0	0
+parity	sqlite_cap	Q18	artifact	----	patterm_mcp	10	10	9	20	20	17	13	25	16	0	0
+parity	sqlite_cap	Q19	artifact	P---	package.json	10	10	8	20	20	15	11	39	15	0	0
+parity	sqlite_cap	Q20	artifact	----	src/main.rs	10	10	7	19	15	15	12	40	15	0	0
+parity	sqlite_cap	Q21	artifact	----	Cargo.toml	10	10	6	20	20	14	12	43	11	0	0
+parity	sqlite_cap	Q22	artifact	----	app/Services	10	10	3	20	20	5	4	13	5	0	0
+parity	sqlite_cap	Q23	artifact	-V--	history.db	10	10	7	20	20	12	10	41	11	0	0
+parity	sqlite_cap	Q24	artifact	----	PLAN.md	10	10	6	20	20	16	13	59	15	0	0
+parity	sqlite_cap	Q25	artifact	P---	AGENTS.md	10	10	10	20	20	15	11	35	15	0	0
+parity	sqlite_cap	Q26	artifact	----	pnpm-lock.yaml	10	10	8	20	20	16	8	28	15	0	0
+parity	sqlite_cap	Q27	artifact	--K-	permission denied	10	10	7	20	20	16	2	5	16	0	0
+parity	sqlite_cap	Q28	artifact	----	No such file or directory	10	10	7	20	20	15	13	45	13	0	0
+parity	sqlite_cap	Q29	artifact	----	failed to compile	10	10	9	20	20	16	15	42	15	0	0
+parity	sqlite_cap	Q30	artifact	----	connection refused	10	10	7	20	20	13	12	83	13	0	0
+parity	sqlite_cap	Q31	artifact	P---	exit code	10	10	4	20	20	13	12	82	13	0	0
+parity	sqlite_cap	Q32	artifact	----	syntax error	10	10	5	20	20	12	12	47	12	0	0
+parity	sqlite_cap	Q33	artifact	----	undefined reference	10	10	4	20	20	6	4	33	5	0	0
+parity	sqlite_cap	Q34	artifact	-V--	database is locked	10	10	6	20	20	10	9	40	10	0	0
+parity	sqlite_cap	Q35	artifact	----	"cargo check"	10	10	6	20	20	8	7	33	7	0	0
+parity	sqlite_cap	Q36	artifact	----	"pull request"	10	10	8	20	20	14	12	26	13	0	0
+parity	sqlite_cap	Q37	artifact	P---	"read only"	10	10	5	20	20	15	13	41	15	0	0
+parity	sqlite_cap	Q38	artifact	----	"working directory"	10	10	7	20	20	15	12	48	15	0	0
+parity	sqlite_cap	Q39	conversation	P---	rust rewrite	0	0	0	0	0	0	0	0	0	0	0
+parity	sqlite_cap	Q40	conversation	P---	test failures	10	10	9	20	20	18	13	36	14	0	4
+parity	sqlite_cap	Q41	conversation	P---	github actions	10	10	5	20	20	14	14	60	9	0	5
+parity	sqlite_cap	Q42	conversation	P---	configur	10	10	5	20	20	16	15	80	10	0	7
+parity	sqlite_cap	Q43	conversation	P---	authen	10	10	4	20	16	14	13	76	6	0	8
+parity	sqlite_cap	Q44	conversation	P---	checkp	10	2	2	10	2	2	2	10	2	0	0
+parity	sqlite_cap	Q45	conversation	PV--	migrat	10	10	9	20	17	17	14	47	11	1	6
+parity	sqlite_cap	Q46	conversation	P---	decomp	10	5	5	13	5	5	5	10	4	0	1
+parity	sqlite_cap	Q47	conversation	P---	websock	9	7	7	9	7	7	4	9	7	0	0
+parity	sqlite_cap	Q48	conversation	P---	fs	10	9	9	15	9	9	4	9	9	0	0
+parity	sqlite_cap	Q49	conversation	P---	npm	10	10	7	20	11	10	10	41	8	0	2
+parity	sqlite_cap	Q50	artifact	----	SQLite WAL	10	8	3	18	8	8	8	69	8	0	0
+parity	sqlite_cap	Q51	artifact	----	PostgreSQL	10	10	8	20	20	14	8	19	13	0	0
+parity	sqlite_cap	Q52	artifact	----	Überprüfung	0	0	0	0	0	0	0	0	0	0	0
+parity	sqlite_cap	Q53	artifact	--K-	sélection	10	10	5	20	20	11	9	45	11	0	0
+parity	sqlite_cap	Q54	artifact	----	command not found	10	10	8	20	20	18	16	79	13	0	0
+parity	sqlite_cap	OWNER	artifact	--KO	sqlite	1	1	1	1	1	1	0	0	0	0	0
+parity	sqlite_cap	KIND	artifact	--K-	conversation	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_cap	P1	MATCH phrase	----	permission denied	10	10	6	20	20	14	14	43	13	0	0
+parity	sqlite_cap	P2	MATCH phrase	----	cargo check	10	5	5	11	5	5	3	4	5	0	0
+parity	sqlite_cap	P3	MATCH phrase	----	working directory	10	10	7	20	20	14	7	33	14	0	0
+parity	sqlite_cap_vs_full	Q01	artifact	PVK-	function	10	10	6	20	20	13	12	48	13	0	0
+pruning	sqlite_cap	Q01	function	7	3
+parity	sqlite_cap_vs_full	Q02	artifact	----	file	10	10	7	20	20	11	10	38	7	0	0
+pruning	sqlite_cap	Q02	file	9	7
+parity	sqlite_cap_vs_full	Q03	artifact	----	test	10	10	4	20	20	8	6	45	6	0	0
+pruning	sqlite_cap	Q03	test	12	6
+parity	sqlite_cap_vs_full	Q04	artifact	----	error	10	10	6	20	20	9	8	36	8	0	0
+pruning	sqlite_cap	Q04	error	11	7
+parity	sqlite_cap_vs_full	Q05	artifact	----	project	10	10	0	20	20	1	1	14	1	0	0
+pruning	sqlite_cap	Q05	project	19	16
+parity	sqlite_cap_vs_full	Q06	artifact	----	user	10	10	3	20	20	9	8	57	9	0	0
+pruning	sqlite_cap	Q06	user	11	10
+parity	sqlite_cap_vs_full	Q07	artifact	P---	import	10	10	2	20	20	10	9	76	10	0	0
+pruning	sqlite_cap	Q07	import	10	8
+parity	sqlite_cap_vs_full	Q08	artifact	----	server	10	10	5	20	20	8	8	56	8	0	0
+pruning	sqlite_cap	Q08	server	12	10
+parity	sqlite_cap_vs_full	Q09	artifact	----	tool	10	10	7	20	20	17	15	38	17	0	0
+pruning	sqlite_cap	Q09	tool	3	3
+parity	sqlite_cap_vs_full	Q10	artifact	----	conversation	10	10	5	20	20	12	11	70	12	0	0
+pruning	sqlite_cap	Q10	conversation	8	8
+parity	sqlite_cap_vs_full	Q11	artifact	----	tokio	10	6	6	10	6	6	5	8	6	0	0
+pruning	sqlite_cap	Q11	tokio	4	0
+parity	sqlite_cap_vs_full	Q12	artifact	-V--	alacritty_terminal	10	10	4	20	10	8	7	50	6	0	0
+pruning	sqlite_cap	Q12	alacritty_terminal	12	0
+parity	sqlite_cap_vs_full	Q13	artifact	P---	sqlite3	10	10	8	20	20	19	13	58	19	0	0
+pruning	sqlite_cap	Q13	sqlite3	1	0
+parity	sqlite_cap_vs_full	Q14	artifact	--K-	node:sqlite	10	10	5	20	20	12	12	64	12	0	0
+pruning	sqlite_cap	Q14	node:sqlite	8	8
+parity	sqlite_cap_vs_full	Q15	artifact	----	zstd	10	10	4	20	20	11	11	75	11	0	0
+pruning	sqlite_cap	Q15	zstd	9	0
+parity	sqlite_cap_vs_full	Q16	artifact	----	use_railway	10	10	8	20	20	16	10	60	16	0	0
+pruning	sqlite_cap	Q16	use_railway	4	4
+parity	sqlite_cap_vs_full	Q17	artifact	----	mbx	10	10	10	20	20	20	15	22	20	0	0
+parity	sqlite_cap_vs_full	Q18	artifact	----	patterm_mcp	10	10	9	20	20	17	13	25	16	0	0
+pruning	sqlite_cap	Q18	patterm_mcp	3	3
+parity	sqlite_cap_vs_full	Q19	artifact	P---	package.json	10	10	8	20	20	15	11	39	15	0	0
+pruning	sqlite_cap	Q19	package.json	5	5
+parity	sqlite_cap_vs_full	Q20	artifact	----	src/main.rs	10	10	7	19	15	15	12	40	15	0	0
+pruning	sqlite_cap	Q20	src/main.rs	4	0
+parity	sqlite_cap_vs_full	Q21	artifact	----	Cargo.toml	10	10	6	20	20	14	12	43	11	0	0
+pruning	sqlite_cap	Q21	Cargo.toml	6	0
+parity	sqlite_cap_vs_full	Q22	artifact	----	app/Services	10	10	3	20	20	5	4	13	5	0	0
+pruning	sqlite_cap	Q22	app/Services	15	13
+parity	sqlite_cap_vs_full	Q23	artifact	-V--	history.db	10	10	7	20	20	12	10	41	11	0	0
+pruning	sqlite_cap	Q23	history.db	8	0
+parity	sqlite_cap_vs_full	Q24	artifact	----	PLAN.md	10	10	6	20	20	16	13	59	15	0	0
+pruning	sqlite_cap	Q24	PLAN.md	4	4
+parity	sqlite_cap_vs_full	Q25	artifact	P---	AGENTS.md	10	10	10	20	20	15	11	35	15	0	0
+pruning	sqlite_cap	Q25	AGENTS.md	5	5
+parity	sqlite_cap_vs_full	Q26	artifact	----	pnpm-lock.yaml	10	10	8	20	20	16	8	28	15	0	0
+pruning	sqlite_cap	Q26	pnpm-lock.yaml	4	3
+parity	sqlite_cap_vs_full	Q27	artifact	--K-	permission denied	10	10	7	20	20	16	2	5	16	0	0
+pruning	sqlite_cap	Q27	permission denied	4	4
+parity	sqlite_cap_vs_full	Q28	artifact	----	No such file or directory	10	10	7	20	20	15	13	45	13	0	0
+pruning	sqlite_cap	Q28	No such file or directory	5	4
+parity	sqlite_cap_vs_full	Q29	artifact	----	failed to compile	10	10	9	20	20	16	15	42	15	0	0
+pruning	sqlite_cap	Q29	failed to compile	4	0
+parity	sqlite_cap_vs_full	Q30	artifact	----	connection refused	10	10	7	20	20	13	12	83	13	0	0
+pruning	sqlite_cap	Q30	connection refused	7	0
+parity	sqlite_cap_vs_full	Q31	artifact	P---	exit code	10	10	4	20	20	13	12	82	13	0	0
+pruning	sqlite_cap	Q31	exit code	7	7
+parity	sqlite_cap_vs_full	Q32	artifact	----	syntax error	10	10	5	20	20	12	12	47	12	0	0
+pruning	sqlite_cap	Q32	syntax error	8	1
+parity	sqlite_cap_vs_full	Q33	artifact	----	undefined reference	10	10	4	20	20	6	4	33	5	0	0
+pruning	sqlite_cap	Q33	undefined reference	14	0
+parity	sqlite_cap_vs_full	Q34	artifact	-V--	database is locked	10	10	6	20	20	10	9	40	10	0	0
+pruning	sqlite_cap	Q34	database is locked	10	0
+parity	sqlite_cap_vs_full	Q35	artifact	----	"cargo check"	10	10	6	20	20	8	7	33	7	0	0
+pruning	sqlite_cap	Q35	"cargo check"	12	0
+parity	sqlite_cap_vs_full	Q36	artifact	----	"pull request"	10	10	8	20	20	14	12	26	13	0	0
+pruning	sqlite_cap	Q36	"pull request"	6	6
+parity	sqlite_cap_vs_full	Q37	artifact	P---	"read only"	10	10	5	20	20	15	13	41	15	0	0
+pruning	sqlite_cap	Q37	"read only"	5	2
+parity	sqlite_cap_vs_full	Q38	artifact	----	"working directory"	10	10	7	20	20	15	12	48	15	0	0
+pruning	sqlite_cap	Q38	"working directory"	5	2
+parity	sqlite_cap_vs_full	Q39	conversation	P---	rust rewrite	0	0	0	0	0	0	0	0	0	0	0
+parity	sqlite_cap_vs_full	Q40	conversation	P---	test failures	10	10	9	20	20	18	13	36	14	0	4
+pruning	sqlite_cap	Q40	test failures	2	0
+parity	sqlite_cap_vs_full	Q41	conversation	P---	github actions	10	10	5	20	20	14	14	60	9	0	5
+pruning	sqlite_cap	Q41	github actions	6	0
+parity	sqlite_cap_vs_full	Q42	conversation	P---	configur	10	10	5	20	20	16	15	80	10	0	7
+pruning	sqlite_cap	Q42	configur	4	1
+parity	sqlite_cap_vs_full	Q43	conversation	P---	authen	10	10	4	20	16	14	13	76	6	0	8
+pruning	sqlite_cap	Q43	authen	6	0
+parity	sqlite_cap_vs_full	Q44	conversation	P---	checkp	10	2	2	10	2	2	2	10	2	0	0
+pruning	sqlite_cap	Q44	checkp	8	0
+parity	sqlite_cap_vs_full	Q45	conversation	PV--	migrat	10	10	9	20	17	17	14	47	11	1	6
+pruning	sqlite_cap	Q45	migrat	3	0
+parity	sqlite_cap_vs_full	Q46	conversation	P---	decomp	10	5	5	13	5	5	5	10	4	0	1
+pruning	sqlite_cap	Q46	decomp	8	0
+parity	sqlite_cap_vs_full	Q47	conversation	P---	websock	9	7	7	9	7	7	4	9	7	0	0
+pruning	sqlite_cap	Q47	websock	2	0
+parity	sqlite_cap_vs_full	Q48	conversation	P---	fs	10	9	9	15	9	9	4	9	9	0	0
+pruning	sqlite_cap	Q48	fs	6	0
+parity	sqlite_cap_vs_full	Q49	conversation	P---	npm	10	10	7	20	11	10	10	41	8	0	2
+pruning	sqlite_cap	Q49	npm	10	0
+parity	sqlite_cap_vs_full	Q50	artifact	----	SQLite WAL	10	8	3	18	8	8	8	69	8	0	0
+pruning	sqlite_cap	Q50	SQLite WAL	10	0
+parity	sqlite_cap_vs_full	Q51	artifact	----	PostgreSQL	10	10	8	20	20	14	8	19	13	0	0
+pruning	sqlite_cap	Q51	PostgreSQL	6	3
+parity	sqlite_cap_vs_full	Q52	artifact	----	Überprüfung	0	0	0	0	0	0	0	0	0	0	0
+parity	sqlite_cap_vs_full	Q53	artifact	--K-	sélection	10	10	5	20	20	11	9	45	11	0	0
+pruning	sqlite_cap	Q53	sélection	9	8
+parity	sqlite_cap_vs_full	Q54	artifact	----	command not found	10	10	8	20	20	18	16	79	13	0	0
+pruning	sqlite_cap	Q54	command not found	2	2
+parity	sqlite_cap_vs_full	OWNER	artifact	--KO	sqlite	1	1	1	1	1	1	0	0	0	0	0
+parity	sqlite_cap_vs_full	KIND	artifact	--K-	conversation	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_cap_vs_full	P1	MATCH phrase	----	permission denied	10	10	6	20	20	14	14	43	13	0	0
+pruning	sqlite_cap	P1	permission denied	6	0
+parity	sqlite_cap_vs_full	P2	MATCH phrase	----	cargo check	10	5	5	11	5	5	3	4	5	0	0
+pruning	sqlite_cap	P2	cargo check	6	0
+parity	sqlite_cap_vs_full	P3	MATCH phrase	----	working directory	10	10	7	20	20	14	7	33	14	0	0
+pruning	sqlite_cap	P3	working directory	6	6
+increment sqlite_cap batches 10 rows_per_batch 500 add_total_p50_ms 52.311 add_total_p95_ms 97.922 add_p50_us_per_msg 104.622 delete_total_p50_ms 29.640 delete_total_p95_ms 44.020 peak_wal_B 6863952
+guard free_KiB 56896212 scratch_B 240087044
+build sqlite_column docs 50879 insert_ms 4489.855 bounded_merge_checkpoint_ms 11.540 peak_wal_B 6439592
+size sqlite_column main_B 110125056 wal_B 0 other_B 74563584 fts_content_B 0 fts_postings_B 27308032 mapping_B 8253440
+pages sqlite_column warmed_p50_ms 0.471 warmed_p95_ms 0.654 first_p50_ms 0.512 first_p95_ms 0.674 pages 125 mean_payload_B 184098
+search sqlite_column warmed_p50_ms 62.093 warmed_p95_ms 785.225 first_p50_ms 49.173 first_p95_ms 776.178 conversation_p50_ms 6.313 conversation_p95_ms 47.266 artifacts_p50_ms 97.926 artifacts_p95_ms 1171.514 samples 220
+parity	sqlite_column	Q01	artifact	PVK-	function	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q02	artifact	----	file	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q03	artifact	----	test	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q04	artifact	----	error	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q05	artifact	----	project	10	10	10	20	20	16	10	17	16	0	0
+parity	sqlite_column	Q06	artifact	----	user	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q07	artifact	P---	import	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q08	artifact	----	server	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q09	artifact	----	tool	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q10	artifact	----	conversation	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q11	artifact	----	tokio	10	10	10	10	10	10	0	0	10	0	0
+parity_error	sqlite_column	Q12	artifact	-V--	alacritty_terminal	20	phrase unsupported by detail=column
+parity	sqlite_column	Q13	artifact	P---	sqlite3	10	10	10	20	20	20	0	0	20	0	0
+parity_error	sqlite_column	Q14	artifact	--K-	node:sqlite	20	phrase unsupported by detail=column
+parity	sqlite_column	Q15	artifact	----	zstd	10	10	10	20	20	20	0	0	20	0	0
+parity_error	sqlite_column	Q16	artifact	----	use_railway	20	phrase unsupported by detail=column
+parity	sqlite_column	Q17	artifact	----	mbx	10	10	10	20	20	20	0	0	20	0	0
+parity_error	sqlite_column	Q18	artifact	----	patterm_mcp	20	phrase unsupported by detail=column
+parity_error	sqlite_column	Q19	artifact	P---	package.json	20	phrase unsupported by detail=column
+parity_error	sqlite_column	Q20	artifact	----	src/main.rs	19	phrase unsupported by detail=column
+parity_error	sqlite_column	Q21	artifact	----	Cargo.toml	20	phrase unsupported by detail=column
+parity_error	sqlite_column	Q22	artifact	----	app/Services	20	phrase unsupported by detail=column
+parity_error	sqlite_column	Q23	artifact	-V--	history.db	20	phrase unsupported by detail=column
+parity_error	sqlite_column	Q24	artifact	----	PLAN.md	20	phrase unsupported by detail=column
+parity_error	sqlite_column	Q25	artifact	P---	AGENTS.md	20	phrase unsupported by detail=column
+parity_error	sqlite_column	Q26	artifact	----	pnpm-lock.yaml	20	phrase unsupported by detail=column
+parity	sqlite_column	Q27	artifact	--K-	permission denied	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q28	artifact	----	No such file or directory	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q29	artifact	----	failed to compile	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q30	artifact	----	connection refused	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q31	artifact	P---	exit code	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q32	artifact	----	syntax error	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q33	artifact	----	undefined reference	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q34	artifact	-V--	database is locked	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q35	artifact	----	"cargo check"	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q36	artifact	----	"pull request"	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q37	artifact	P---	"read only"	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q38	artifact	----	"working directory"	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q39	conversation	P---	rust rewrite	0	0	0	0	0	0	0	0	0	0	0
+parity	sqlite_column	Q40	conversation	P---	test failures	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q41	conversation	P---	github actions	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q42	conversation	P---	configur	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q43	conversation	P---	authen	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q44	conversation	P---	checkp	10	10	10	10	10	10	0	0	10	0	0
+parity	sqlite_column	Q45	conversation	PV--	migrat	10	10	10	20	20	20	0	0	20	1	0
+parity	sqlite_column	Q46	conversation	P---	decomp	10	10	10	13	13	13	0	0	13	0	0
+parity	sqlite_column	Q47	conversation	P---	websock	9	9	9	9	9	9	0	0	9	0	0
+parity	sqlite_column	Q48	conversation	P---	fs	10	10	10	15	15	15	0	0	15	0	0
+parity	sqlite_column	Q49	conversation	P---	npm	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q50	artifact	----	SQLite WAL	10	10	10	18	18	18	0	0	18	0	0
+parity	sqlite_column	Q51	artifact	----	PostgreSQL	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q52	artifact	----	Überprüfung	0	0	0	0	0	0	0	0	0	0	0
+parity	sqlite_column	Q53	artifact	--K-	sélection	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	Q54	artifact	----	command not found	10	10	10	20	20	20	0	0	20	0	0
+parity	sqlite_column	OWNER	artifact	--KO	sqlite	1	1	1	1	1	1	0	0	1	0	0
+parity	sqlite_column	KIND	artifact	--K-	conversation	10	10	10	20	20	20	0	0	20	0	0
+parity_error	sqlite_column	P1	MATCH phrase	----	permission denied	20	phrase unsupported by detail=column
+parity_error	sqlite_column	P2	MATCH phrase	----	cargo check	11	phrase unsupported by detail=column
+parity_error	sqlite_column	P3	MATCH phrase	----	working directory	20	phrase unsupported by detail=column
+increment sqlite_column batches 10 rows_per_batch 500 add_total_p50_ms 53.797 add_total_p95_ms 159.322 add_p50_us_per_msg 107.594 delete_total_p50_ms 35.255 delete_total_p95_ms 64.632 peak_wal_B 6999912
+guard free_KiB 56877484 scratch_B 240087044
+tantivy_build tantivy_full docs 50879 insert_ms 2437.330 commit_ms 874.111 merge_reopen_ms 1.496 index_B 45068976
+size tantivy_full main_B 73965568 wal_B 0 other_B 73965568 fts_content_B 0 fts_postings_B 0 mapping_B 0
+pages tantivy_full warmed_p50_ms 1.005 warmed_p95_ms 3.077 first_p50_ms 1.226 first_p95_ms 3.662 pages 125 mean_payload_B 184098
+search tantivy_full warmed_p50_ms 3.392 warmed_p95_ms 8.327 first_p50_ms 6.176 first_p95_ms 19.808 conversation_p50_ms 2.930 conversation_p95_ms 6.799 artifacts_p50_ms 3.470 artifacts_p95_ms 8.491 samples 295
+parity	tantivy_full	Q01	artifact	PVK-	function	10	10	10	20	20	19	12	15	0	0	0
+pruning	tantivy_full	Q01	function	1	1
+parity	tantivy_full	Q02	artifact	----	file	10	10	0	20	20	0	0	0	0	0	0
+pruning	tantivy_full	Q02	file	20	20
+parity	tantivy_full	Q03	artifact	----	test	10	10	0	20	20	1	1	16	0	0	0
+pruning	tantivy_full	Q03	test	19	19
+parity	tantivy_full	Q04	artifact	----	error	10	10	1	20	20	6	6	74	0	13	0
+pruning	tantivy_full	Q04	error	14	14
+parity	tantivy_full	Q05	artifact	----	project	10	10	8	20	20	17	17	36	0	1	0
+pruning	tantivy_full	Q05	project	3	3
+parity	tantivy_full	Q06	artifact	----	user	10	10	0	20	20	1	1	18	0	0	0
+pruning	tantivy_full	Q06	user	19	19
+parity	tantivy_full	Q07	artifact	P---	import	10	10	10	20	20	20	6	10	0	0	0
+parity	tantivy_full	Q08	artifact	----	server	10	10	0	20	20	0	0	0	0	0	0
+pruning	tantivy_full	Q08	server	20	20
+parity	tantivy_full	Q09	artifact	----	tool	10	10	1	20	20	2	2	10	0	0	0
+pruning	tantivy_full	Q09	tool	18	18
+parity	tantivy_full	Q10	artifact	----	conversation	10	10	0	20	20	0	0	0	0	0	0
+pruning	tantivy_full	Q10	conversation	20	20
+parity	tantivy_full	Q11	artifact	----	tokio	10	10	10	10	10	10	2	2	0	0	0
+parity	tantivy_full	Q12	artifact	-V--	alacritty_terminal	10	10	10	20	20	20	2	2	0	0	0
+parity	tantivy_full	Q13	artifact	P---	sqlite3	10	10	10	20	20	20	2	2	0	0	0
+parity	tantivy_full	Q14	artifact	--K-	node:sqlite	10	10	9	20	20	19	8	12	0	0	0
+pruning	tantivy_full	Q14	node:sqlite	1	1
+parity	tantivy_full	Q15	artifact	----	zstd	10	10	10	20	20	20	5	6	0	0	0
+parity	tantivy_full	Q16	artifact	----	use_railway	10	10	10	20	20	19	13	24	0	0	0
+pruning	tantivy_full	Q16	use_railway	1	1
+parity	tantivy_full	Q17	artifact	----	mbx	10	10	10	20	20	19	7	8	0	0	0
+pruning	tantivy_full	Q17	mbx	1	1
+parity	tantivy_full	Q18	artifact	----	patterm_mcp	10	10	0	20	20	2	2	35	0	18	0
+pruning	tantivy_full	Q18	patterm_mcp	18	18
+parity	tantivy_full	Q19	artifact	P---	package.json	10	10	10	20	20	19	11	13	0	0	0
+pruning	tantivy_full	Q19	package.json	1	1
+parity	tantivy_full	Q20	artifact	----	src/main.rs	10	10	10	19	19	19	5	6	0	0	0
+parity	tantivy_full	Q21	artifact	----	Cargo.toml	10	10	10	20	20	20	8	10	0	0	0
+parity	tantivy_full	Q22	artifact	----	app/Services	10	10	10	20	20	19	9	13	0	0	0
+pruning	tantivy_full	Q22	app/Services	1	1
+parity	tantivy_full	Q23	artifact	-V--	history.db	10	10	10	20	20	20	2	2	0	0	0
+parity	tantivy_full	Q24	artifact	----	PLAN.md	10	10	10	20	20	18	7	15	0	0	0
+pruning	tantivy_full	Q24	PLAN.md	2	2
+parity	tantivy_full	Q25	artifact	P---	AGENTS.md	10	10	10	20	20	19	10	12	0	0	0
+pruning	tantivy_full	Q25	AGENTS.md	1	1
+parity	tantivy_full	Q26	artifact	----	pnpm-lock.yaml	10	10	10	20	20	20	8	14	0	0	0
+parity	tantivy_full	Q27	artifact	--K-	permission denied	10	10	9	20	20	12	11	44	0	0	0
+pruning	tantivy_full	Q27	permission denied	8	8
+parity	tantivy_full	Q28	artifact	----	No such file or directory	10	10	10	20	20	20	9	12	3	0	0
+parity	tantivy_full	Q29	artifact	----	failed to compile	10	10	10	20	20	19	16	32	0	0	0
+pruning	tantivy_full	Q29	failed to compile	1	1
+parity	tantivy_full	Q30	artifact	----	connection refused	10	10	10	20	20	20	11	14	0	0	0
+parity	tantivy_full	Q31	artifact	P---	exit code	10	10	9	20	20	18	10	13	0	0	0
+pruning	tantivy_full	Q31	exit code	2	2
+parity	tantivy_full	Q32	artifact	----	syntax error	10	10	10	20	20	20	13	16	0	0	0
+parity	tantivy_full	Q33	artifact	----	undefined reference	10	10	9	20	20	19	9	9	0	0	0
+pruning	tantivy_full	Q33	undefined reference	1	1
+parity	tantivy_full	Q34	artifact	-V--	database is locked	10	10	9	20	20	16	12	29	0	0	0
+pruning	tantivy_full	Q34	database is locked	4	4
+parity	tantivy_full	Q35	artifact	----	"cargo check"	10	10	10	20	20	19	11	20	0	0	0
+pruning	tantivy_full	Q35	"cargo check"	1	1
+parity	tantivy_full	Q36	artifact	----	"pull request"	10	10	4	20	20	11	11	66	0	0	0
+pruning	tantivy_full	Q36	"pull request"	9	9
+parity	tantivy_full	Q37	artifact	P---	"read only"	10	10	0	20	20	1	1	9	0	4	0
+pruning	tantivy_full	Q37	"read only"	19	19
+parity	tantivy_full	Q38	artifact	----	"working directory"	10	10	5	20	20	17	17	75	0	0	0
+pruning	tantivy_full	Q38	"working directory"	3	3
+parity	tantivy_full	Q39	conversation	P---	rust rewrite	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_full	Q40	conversation	P---	test failures	10	10	6	20	20	12	9	60	0	0	12
+pruning	tantivy_full	Q40	test failures	8	8
+parity	tantivy_full	Q41	conversation	P---	github actions	10	10	9	20	20	19	19	50	17	0	2
+pruning	tantivy_full	Q41	github actions	1	1
+parity	tantivy_full	Q42	conversation	P---	configur	10	10	4	20	20	8	8	25	2	0	6
+pruning	tantivy_full	Q42	configur	12	12
+parity	tantivy_full	Q43	conversation	P---	authen	10	10	2	20	20	8	8	57	0	0	8
+pruning	tantivy_full	Q43	authen	12	12
+parity	tantivy_full	Q44	conversation	P---	checkp	10	10	10	10	10	10	10	42	10	0	0
+parity	tantivy_full	Q45	conversation	PV--	migrat	10	10	4	20	20	18	16	102	3	1	15
+pruning	tantivy_full	Q45	migrat	2	2
+parity	tantivy_full	Q46	conversation	P---	decomp	10	10	9	13	13	13	11	46	9	0	5
+parity	tantivy_full	Q47	conversation	P---	websock	9	9	9	9	9	9	9	36	5	0	4
+parity	tantivy_full	Q48	conversation	P---	fs	10	10	10	15	15	15	2	2	15	0	0
+parity	tantivy_full	Q49	conversation	P---	npm	10	10	6	20	20	16	14	91	8	0	8
+pruning	tantivy_full	Q49	npm	4	4
+parity	tantivy_full	Q50	artifact	----	SQLite WAL	10	10	10	18	18	18	0	0	0	0	0
+parity	tantivy_full	Q51	artifact	----	PostgreSQL	10	10	10	20	20	19	12	18	0	0	0
+pruning	tantivy_full	Q51	PostgreSQL	1	1
+parity	tantivy_full	Q52	artifact	----	Überprüfung	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_full	Q53	artifact	--K-	sélection	10	10	9	20	20	19	13	16	0	0	0
+pruning	tantivy_full	Q53	sélection	1	1
+parity	tantivy_full	Q54	artifact	----	command not found	10	10	10	20	20	18	5	8	2	0	0
+pruning	tantivy_full	Q54	command not found	2	2
+parity	tantivy_full	OWNER	artifact	--KO	sqlite	1	1	1	1	1	1	0	0	0	0	0
+parity	tantivy_full	KIND	artifact	--K-	conversation	10	10	4	20	20	16	15	98	0	20	0
+pruning	tantivy_full	KIND	conversation	4	4
+parity	tantivy_full	P1	MATCH phrase	----	permission denied	10	10	10	20	20	20	4	6	0	0	0
+parity	tantivy_full	P2	MATCH phrase	----	cargo check	10	10	10	11	11	11	0	0	0	0	0
+parity	tantivy_full	P3	MATCH phrase	----	working directory	10	10	10	20	20	20	8	10	0	0	0
+increment tantivy_full batches 10 rows_per_batch 500 add_total_p50_ms 220.086 add_total_p95_ms 267.302 add_p50_us_per_msg 440.171 delete_total_p50_ms 64.668 delete_total_p95_ms 87.770 peak_wal_B 5191232
+sidecar_increment tantivy_full add_replay_p50_ms 5.484 add_replay_p95_ms 9.103 add_commit_p50_ms 186.535 add_commit_p95_ms 229.699 delete_replay_p50_ms 0.846 delete_replay_p95_ms 0.956 delete_commit_p50_ms 50.775 delete_commit_p95_ms 56.249
+tantivy_after_increment tantivy_full index_B 45068980
+guard free_KiB 56853652 scratch_B 240087044
+tantivy_build tantivy_stored docs 50879 insert_ms 2410.666 commit_ms 661.543 merge_reopen_ms 1.869 index_B 81421963
+size tantivy_stored main_B 73965568 wal_B 0 other_B 73965568 fts_content_B 0 fts_postings_B 0 mapping_B 0
+pages tantivy_stored warmed_p50_ms 0.458 warmed_p95_ms 0.641 first_p50_ms 0.491 first_p95_ms 0.651 pages 125 mean_payload_B 184098
+search tantivy_stored warmed_p50_ms 1.799 warmed_p95_ms 4.861 first_p50_ms 1.743 first_p95_ms 4.412 conversation_p50_ms 1.963 conversation_p95_ms 5.130 artifacts_p50_ms 1.690 artifacts_p95_ms 4.481 samples 295
+parity	tantivy_stored	Q01	artifact	PVK-	function	10	10	10	20	20	19	14	17	0	0	0
+parity	tantivy_stored	Q02	artifact	----	file	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_stored	Q03	artifact	----	test	10	10	0	20	20	1	1	16	0	0	0
+parity	tantivy_stored	Q04	artifact	----	error	10	10	1	20	20	6	6	74	0	13	0
+parity	tantivy_stored	Q05	artifact	----	project	10	10	8	20	20	17	17	36	0	1	0
+parity	tantivy_stored	Q06	artifact	----	user	10	10	0	20	20	1	1	18	0	0	0
+parity	tantivy_stored	Q07	artifact	P---	import	10	10	10	20	20	20	6	10	0	0	0
+parity	tantivy_stored	Q08	artifact	----	server	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_stored	Q09	artifact	----	tool	10	10	1	20	20	2	2	10	0	0	0
+parity	tantivy_stored	Q10	artifact	----	conversation	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_stored	Q11	artifact	----	tokio	10	10	10	10	10	10	2	2	0	0	0
+parity	tantivy_stored	Q12	artifact	-V--	alacritty_terminal	10	10	10	20	20	20	3	4	0	0	0
+parity	tantivy_stored	Q13	artifact	P---	sqlite3	10	10	10	20	20	20	4	4	0	0	0
+parity	tantivy_stored	Q14	artifact	--K-	node:sqlite	10	10	9	20	20	19	9	12	0	0	0
+parity	tantivy_stored	Q15	artifact	----	zstd	10	10	10	20	20	20	4	4	0	0	0
+parity	tantivy_stored	Q16	artifact	----	use_railway	10	10	10	20	20	19	13	24	0	0	0
+parity	tantivy_stored	Q17	artifact	----	mbx	10	10	10	20	20	19	6	8	0	0	0
+parity	tantivy_stored	Q18	artifact	----	patterm_mcp	10	10	0	20	20	2	2	35	0	18	0
+parity	tantivy_stored	Q19	artifact	P---	package.json	10	10	10	20	20	18	12	14	0	0	0
+parity	tantivy_stored	Q20	artifact	----	src/main.rs	10	10	10	19	19	19	0	0	0	0	0
+parity	tantivy_stored	Q21	artifact	----	Cargo.toml	10	10	10	20	20	20	7	10	0	0	0
+parity	tantivy_stored	Q22	artifact	----	app/Services	10	10	10	20	20	19	9	13	0	0	0
+parity	tantivy_stored	Q23	artifact	-V--	history.db	10	10	10	20	20	20	2	2	0	0	0
+parity	tantivy_stored	Q24	artifact	----	PLAN.md	10	10	10	20	20	18	7	12	0	0	0
+parity	tantivy_stored	Q25	artifact	P---	AGENTS.md	10	10	10	20	20	19	10	13	0	0	0
+parity	tantivy_stored	Q26	artifact	----	pnpm-lock.yaml	10	10	10	20	20	20	8	14	0	0	0
+parity	tantivy_stored	Q27	artifact	--K-	permission denied	10	10	9	20	20	13	12	52	0	0	0
+parity	tantivy_stored	Q28	artifact	----	No such file or directory	10	10	10	20	20	20	9	12	3	0	0
+parity	tantivy_stored	Q29	artifact	----	failed to compile	10	10	10	20	20	19	16	32	0	0	0
+parity	tantivy_stored	Q30	artifact	----	connection refused	10	10	10	20	20	20	11	14	0	0	0
+parity	tantivy_stored	Q31	artifact	P---	exit code	10	10	9	20	20	18	10	13	0	0	0
+parity	tantivy_stored	Q32	artifact	----	syntax error	10	10	10	20	20	20	13	16	0	0	0
+parity	tantivy_stored	Q33	artifact	----	undefined reference	10	10	9	20	20	19	9	9	0	0	0
+parity	tantivy_stored	Q34	artifact	-V--	database is locked	10	10	9	20	20	16	12	29	0	0	0
+parity	tantivy_stored	Q35	artifact	----	"cargo check"	10	10	10	20	20	19	11	20	0	0	0
+parity	tantivy_stored	Q36	artifact	----	"pull request"	10	10	4	20	20	11	11	65	0	0	0
+parity	tantivy_stored	Q37	artifact	P---	"read only"	10	10	0	20	20	1	1	9	0	4	0
+parity	tantivy_stored	Q38	artifact	----	"working directory"	10	10	5	20	20	17	17	75	0	0	0
+parity	tantivy_stored	Q39	conversation	P---	rust rewrite	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_stored	Q40	conversation	P---	test failures	10	10	6	20	20	12	9	60	0	0	12
+parity	tantivy_stored	Q41	conversation	P---	github actions	10	10	9	20	20	19	19	50	17	0	2
+parity	tantivy_stored	Q42	conversation	P---	configur	10	10	4	20	20	7	5	19	0	0	7
+parity	tantivy_stored	Q43	conversation	P---	authen	10	10	2	20	20	9	9	58	1	0	8
+parity	tantivy_stored	Q44	conversation	P---	checkp	10	10	10	10	10	10	10	42	9	0	1
+parity	tantivy_stored	Q45	conversation	PV--	migrat	10	10	4	20	20	18	16	100	4	1	14
+parity	tantivy_stored	Q46	conversation	P---	decomp	10	10	9	13	13	13	13	48	10	0	4
+parity	tantivy_stored	Q47	conversation	P---	websock	9	9	9	9	9	9	9	38	5	0	5
+parity	tantivy_stored	Q48	conversation	P---	fs	10	10	10	15	15	15	2	2	15	0	0
+parity	tantivy_stored	Q49	conversation	P---	npm	10	10	7	20	20	16	15	64	9	0	7
+parity	tantivy_stored	Q50	artifact	----	SQLite WAL	10	10	10	18	18	18	2	2	0	0	0
+parity	tantivy_stored	Q51	artifact	----	PostgreSQL	10	10	10	20	20	19	13	18	0	0	0
+parity	tantivy_stored	Q52	artifact	----	Überprüfung	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_stored	Q53	artifact	--K-	sélection	10	10	9	20	20	19	13	16	0	0	0
+parity	tantivy_stored	Q54	artifact	----	command not found	10	10	10	20	20	18	5	8	2	0	0
+parity	tantivy_stored	OWNER	artifact	--KO	sqlite	1	1	1	1	1	1	0	0	0	0	0
+parity	tantivy_stored	KIND	artifact	--K-	conversation	10	10	4	20	20	16	15	98	0	20	0
+parity	tantivy_stored	P1	MATCH phrase	----	permission denied	10	10	10	20	20	20	8	10	0	0	0
+parity	tantivy_stored	P2	MATCH phrase	----	cargo check	10	10	10	11	11	11	2	2	0	0	0
+parity	tantivy_stored	P3	MATCH phrase	----	working directory	10	10	10	20	20	20	8	10	0	0	0
+increment tantivy_stored batches 10 rows_per_batch 500 add_total_p50_ms 208.203 add_total_p95_ms 351.254 add_p50_us_per_msg 416.406 delete_total_p50_ms 55.488 delete_total_p95_ms 70.248 peak_wal_B 5191232
+sidecar_increment tantivy_stored add_replay_p50_ms 5.867 add_replay_p95_ms 14.298 add_commit_p50_ms 176.864 add_commit_p95_ms 276.915 delete_replay_p50_ms 0.894 delete_replay_p95_ms 1.153 delete_commit_p50_ms 41.008 delete_commit_p95_ms 56.505
+tantivy_after_increment tantivy_stored index_B 81421967
+guard free_KiB 56853760 scratch_B 240087044
+tantivy_build tantivy_cap docs 50879 insert_ms 1288.945 commit_ms 626.617 merge_reopen_ms 0.339 index_B 31466624
+size tantivy_cap main_B 73965568 wal_B 0 other_B 73965568 fts_content_B 0 fts_postings_B 0 mapping_B 0
+pages tantivy_cap warmed_p50_ms 0.453 warmed_p95_ms 0.644 first_p50_ms 0.475 first_p95_ms 0.677 pages 125 mean_payload_B 184098
+search tantivy_cap warmed_p50_ms 1.710 warmed_p95_ms 5.497 first_p50_ms 1.693 first_p95_ms 5.331 conversation_p50_ms 0.932 conversation_p95_ms 4.274 artifacts_p50_ms 1.710 artifacts_p95_ms 5.615 samples 295
+parity	tantivy_cap	Q01	artifact	PVK-	function	10	10	6	20	20	13	13	46	0	0	0
+parity	tantivy_cap	Q02	artifact	----	file	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_cap	Q03	artifact	----	test	10	10	0	20	20	1	1	16	0	0	0
+parity	tantivy_cap	Q04	artifact	----	error	10	10	1	20	20	5	5	41	0	13	0
+parity	tantivy_cap	Q05	artifact	----	project	10	10	0	20	20	1	1	15	0	1	0
+parity	tantivy_cap	Q06	artifact	----	user	10	10	0	20	20	1	1	18	0	0	0
+parity	tantivy_cap	Q07	artifact	P---	import	10	10	2	20	20	10	10	75	0	0	0
+parity	tantivy_cap	Q08	artifact	----	server	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_cap	Q09	artifact	----	tool	10	10	1	20	20	3	3	24	0	0	0
+parity	tantivy_cap	Q10	artifact	----	conversation	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_cap	Q11	artifact	----	tokio	10	6	6	10	6	6	5	8	0	0	0
+parity	tantivy_cap	Q12	artifact	-V--	alacritty_terminal	10	10	4	20	10	8	8	50	0	0	0
+parity	tantivy_cap	Q13	artifact	P---	sqlite3	10	10	8	20	20	19	14	60	0	0	0
+parity	tantivy_cap	Q14	artifact	--K-	node:sqlite	10	10	5	20	20	12	12	59	0	0	0
+parity	tantivy_cap	Q15	artifact	----	zstd	10	10	4	20	20	11	11	75	0	0	0
+parity	tantivy_cap	Q16	artifact	----	use_railway	10	10	8	20	20	16	14	68	0	0	0
+parity	tantivy_cap	Q17	artifact	----	mbx	10	10	10	20	20	19	15	24	0	0	0
+parity	tantivy_cap	Q18	artifact	----	patterm_mcp	10	10	0	20	20	2	2	35	0	18	0
+parity	tantivy_cap	Q19	artifact	P---	package.json	10	10	9	20	20	14	10	35	0	0	0
+parity	tantivy_cap	Q20	artifact	----	src/main.rs	10	10	7	19	15	15	11	40	0	0	0
+parity	tantivy_cap	Q21	artifact	----	Cargo.toml	10	10	6	20	20	14	12	46	0	0	0
+parity	tantivy_cap	Q22	artifact	----	app/Services	10	10	3	20	20	5	4	15	0	0	0
+parity	tantivy_cap	Q23	artifact	-V--	history.db	10	10	7	20	20	12	10	41	0	0	0
+parity	tantivy_cap	Q24	artifact	----	PLAN.md	10	10	6	20	20	15	15	46	0	0	0
+parity	tantivy_cap	Q25	artifact	P---	AGENTS.md	10	10	10	20	20	16	14	46	0	0	0
+parity	tantivy_cap	Q26	artifact	----	pnpm-lock.yaml	10	10	8	20	20	16	10	29	0	0	0
+parity	tantivy_cap	Q27	artifact	--K-	permission denied	10	10	6	20	20	10	9	23	0	0	0
+parity	tantivy_cap	Q28	artifact	----	No such file or directory	10	10	7	20	20	15	11	30	3	0	0
+parity	tantivy_cap	Q29	artifact	----	failed to compile	10	10	9	20	20	15	15	37	0	0	0
+parity	tantivy_cap	Q30	artifact	----	connection refused	10	10	7	20	20	13	13	83	0	0	0
+parity	tantivy_cap	Q31	artifact	P---	exit code	10	10	4	20	20	13	12	90	0	0	0
+parity	tantivy_cap	Q32	artifact	----	syntax error	10	10	5	20	20	12	12	48	0	0	0
+parity	tantivy_cap	Q33	artifact	----	undefined reference	10	10	4	20	20	6	4	33	0	0	0
+parity	tantivy_cap	Q34	artifact	-V--	database is locked	10	10	6	20	20	10	9	42	0	0	0
+parity	tantivy_cap	Q35	artifact	----	"cargo check"	10	10	6	20	20	8	6	31	0	0	0
+parity	tantivy_cap	Q36	artifact	----	"pull request"	10	10	6	20	20	13	13	51	0	0	0
+parity	tantivy_cap	Q37	artifact	P---	"read only"	10	10	0	20	20	1	1	9	0	6	0
+parity	tantivy_cap	Q38	artifact	----	"working directory"	10	10	4	20	20	15	15	70	0	0	0
+parity	tantivy_cap	Q39	conversation	P---	rust rewrite	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_cap	Q40	conversation	P---	test failures	10	10	7	20	20	14	13	71	2	0	12
+parity	tantivy_cap	Q41	conversation	P---	github actions	10	10	5	20	20	14	14	60	9	0	5
+parity	tantivy_cap	Q42	conversation	P---	configur	10	10	2	20	20	13	11	81	4	0	9
+parity	tantivy_cap	Q43	conversation	P---	authen	10	10	4	20	16	14	14	99	7	0	7
+parity	tantivy_cap	Q44	conversation	P---	checkp	10	2	2	10	2	2	2	10	2	0	0
+parity	tantivy_cap	Q45	conversation	PV--	migrat	10	10	6	20	17	17	17	93	8	1	9
+parity	tantivy_cap	Q46	conversation	P---	decomp	10	5	5	13	5	5	4	10	2	0	3
+parity	tantivy_cap	Q47	conversation	P---	websock	9	7	7	9	7	7	7	23	6	0	1
+parity	tantivy_cap	Q48	conversation	P---	fs	10	9	9	15	9	9	4	11	9	0	0
+parity	tantivy_cap	Q49	conversation	P---	npm	10	10	7	20	11	10	9	37	8	0	2
+parity	tantivy_cap	Q50	artifact	----	SQLite WAL	10	8	3	18	8	8	8	69	0	0	0
+parity	tantivy_cap	Q51	artifact	----	PostgreSQL	10	10	7	20	20	14	12	41	0	0	0
+parity	tantivy_cap	Q52	artifact	----	Überprüfung	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_cap	Q53	artifact	--K-	sélection	10	10	5	20	20	12	10	52	0	0	0
+parity	tantivy_cap	Q54	artifact	----	command not found	10	10	8	20	20	17	17	86	2	0	0
+parity	tantivy_cap	OWNER	artifact	--KO	sqlite	1	1	1	1	1	1	0	0	0	0	0
+parity	tantivy_cap	KIND	artifact	--K-	conversation	10	10	4	20	20	16	15	98	0	20	0
+parity	tantivy_cap	P1	MATCH phrase	----	permission denied	10	10	6	20	20	14	13	47	0	0	0
+parity	tantivy_cap	P2	MATCH phrase	----	cargo check	10	5	5	11	5	5	2	4	0	0	0
+parity	tantivy_cap	P3	MATCH phrase	----	working directory	10	10	7	20	20	14	10	37	0	0	0
+parity	tantivy_cap_vs_full	Q01	artifact	PVK-	function	10	10	6	20	20	12	11	30	12	0	0
+pruning	tantivy_cap	Q01	function	8	3
+parity	tantivy_cap_vs_full	Q02	artifact	----	file	10	10	7	20	20	18	17	55	18	0	0
+pruning	tantivy_cap	Q02	file	2	2
+parity	tantivy_cap_vs_full	Q03	artifact	----	test	10	10	6	20	20	12	10	40	11	0	0
+pruning	tantivy_cap	Q03	test	8	8
+parity	tantivy_cap_vs_full	Q04	artifact	----	error	10	10	8	20	20	16	13	33	16	13	0
+pruning	tantivy_cap	Q04	error	4	3
+parity	tantivy_cap_vs_full	Q05	artifact	----	project	10	10	2	20	20	4	2	20	3	1	0
+pruning	tantivy_cap	Q05	project	16	13
+parity	tantivy_cap_vs_full	Q06	artifact	----	user	10	10	2	20	20	13	12	85	13	0	0
+pruning	tantivy_cap	Q06	user	7	7
+parity	tantivy_cap_vs_full	Q07	artifact	P---	import	10	10	2	20	20	10	10	76	9	0	0
+pruning	tantivy_cap	Q07	import	10	8
+parity	tantivy_cap_vs_full	Q08	artifact	----	server	10	10	2	20	20	12	12	106	11	0	0
+pruning	tantivy_cap	Q08	server	8	8
+parity	tantivy_cap_vs_full	Q09	artifact	----	tool	10	10	5	20	20	12	10	40	12	0	0
+pruning	tantivy_cap	Q09	tool	8	8
+parity	tantivy_cap_vs_full	Q10	artifact	----	conversation	10	10	9	20	20	15	12	15	15	0	0
+pruning	tantivy_cap	Q10	conversation	5	5
+parity	tantivy_cap_vs_full	Q11	artifact	----	tokio	10	6	6	10	6	6	5	8	5	0	0
+pruning	tantivy_cap	Q11	tokio	4	0
+parity	tantivy_cap_vs_full	Q12	artifact	-V--	alacritty_terminal	10	10	4	20	10	8	8	50	7	0	0
+pruning	tantivy_cap	Q12	alacritty_terminal	12	0
+parity	tantivy_cap_vs_full	Q13	artifact	P---	sqlite3	10	10	8	20	20	19	15	62	19	0	0
+pruning	tantivy_cap	Q13	sqlite3	1	0
+parity	tantivy_cap_vs_full	Q14	artifact	--K-	node:sqlite	10	10	5	20	20	12	12	59	12	0	0
+pruning	tantivy_cap	Q14	node:sqlite	8	8
+parity	tantivy_cap_vs_full	Q15	artifact	----	zstd	10	10	4	20	20	11	11	74	11	0	0
+pruning	tantivy_cap	Q15	zstd	9	0
+parity	tantivy_cap_vs_full	Q16	artifact	----	use_railway	10	10	8	20	20	16	13	67	16	0	0
+pruning	tantivy_cap	Q16	use_railway	4	4
+parity	tantivy_cap_vs_full	Q17	artifact	----	mbx	10	10	10	20	20	19	15	22	18	0	0
+pruning	tantivy_cap	Q17	mbx	1	1
+parity	tantivy_cap_vs_full	Q18	artifact	----	patterm_mcp	10	10	7	20	20	15	11	55	15	18	0
+pruning	tantivy_cap	Q18	patterm_mcp	5	5
+parity	tantivy_cap_vs_full	Q19	artifact	P---	package.json	10	10	9	20	20	15	11	37	15	0	0
+pruning	tantivy_cap	Q19	package.json	5	5
+parity	tantivy_cap_vs_full	Q20	artifact	----	src/main.rs	10	10	7	19	15	15	11	42	15	0	0
+pruning	tantivy_cap	Q20	src/main.rs	4	0
+parity	tantivy_cap_vs_full	Q21	artifact	----	Cargo.toml	10	10	6	20	20	14	9	41	13	0	0
+pruning	tantivy_cap	Q21	Cargo.toml	6	0
+parity	tantivy_cap_vs_full	Q22	artifact	----	app/Services	10	10	3	20	20	6	5	32	2	0	0
+pruning	tantivy_cap	Q22	app/Services	14	12
+parity	tantivy_cap_vs_full	Q23	artifact	-V--	history.db	10	10	7	20	20	12	10	40	11	0	0
+pruning	tantivy_cap	Q23	history.db	8	0
+parity	tantivy_cap_vs_full	Q24	artifact	----	PLAN.md	10	10	6	20	20	15	15	51	15	0	0
+pruning	tantivy_cap	Q24	PLAN.md	5	5
+parity	tantivy_cap_vs_full	Q25	artifact	P---	AGENTS.md	10	10	10	20	20	16	12	36	16	0	0
+pruning	tantivy_cap	Q25	AGENTS.md	4	4
+parity	tantivy_cap_vs_full	Q26	artifact	----	pnpm-lock.yaml	10	10	8	20	20	16	9	26	15	0	0
+pruning	tantivy_cap	Q26	pnpm-lock.yaml	4	3
+parity	tantivy_cap_vs_full	Q27	artifact	--K-	permission denied	10	10	7	20	20	11	10	28	11	0	0
+pruning	tantivy_cap	Q27	permission denied	9	9
+parity	tantivy_cap_vs_full	Q28	artifact	----	No such file or directory	10	10	7	20	20	15	13	30	15	0	0
+pruning	tantivy_cap	Q28	No such file or directory	5	4
+parity	tantivy_cap_vs_full	Q29	artifact	----	failed to compile	10	10	9	20	20	16	13	30	16	0	0
+pruning	tantivy_cap	Q29	failed to compile	4	0
+parity	tantivy_cap_vs_full	Q30	artifact	----	connection refused	10	10	7	20	20	13	13	79	11	0	0
+pruning	tantivy_cap	Q30	connection refused	7	0
+parity	tantivy_cap_vs_full	Q31	artifact	P---	exit code	10	10	5	20	20	13	12	84	8	0	0
+pruning	tantivy_cap	Q31	exit code	7	7
+parity	tantivy_cap_vs_full	Q32	artifact	----	syntax error	10	10	5	20	20	12	10	43	12	0	0
+pruning	tantivy_cap	Q32	syntax error	8	1
+parity	tantivy_cap_vs_full	Q33	artifact	----	undefined reference	10	10	3	20	20	7	5	45	6	0	0
+pruning	tantivy_cap	Q33	undefined reference	13	0
+parity	tantivy_cap_vs_full	Q34	artifact	-V--	database is locked	10	10	6	20	20	12	10	45	11	0	0
+pruning	tantivy_cap	Q34	database is locked	8	0
+parity	tantivy_cap_vs_full	Q35	artifact	----	"cargo check"	10	10	6	20	20	8	6	23	7	0	0
+pruning	tantivy_cap	Q35	"cargo check"	12	0
+parity	tantivy_cap_vs_full	Q36	artifact	----	"pull request"	10	10	6	20	20	11	9	34	9	0	0
+pruning	tantivy_cap	Q36	"pull request"	9	9
+parity	tantivy_cap_vs_full	Q37	artifact	P---	"read only"	10	10	8	20	20	17	13	26	17	6	0
+pruning	tantivy_cap	Q37	"read only"	3	1
+parity	tantivy_cap_vs_full	Q38	artifact	----	"working directory"	10	10	9	20	20	18	12	29	18	0	0
+pruning	tantivy_cap	Q38	"working directory"	2	1
+parity	tantivy_cap_vs_full	Q39	conversation	P---	rust rewrite	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_cap_vs_full	Q40	conversation	P---	test failures	10	10	6	20	20	13	10	57	6	0	7
+pruning	tantivy_cap	Q40	test failures	7	0
+parity	tantivy_cap_vs_full	Q41	conversation	P---	github actions	10	10	4	20	20	14	14	68	10	0	4
+pruning	tantivy_cap	Q41	github actions	6	0
+parity	tantivy_cap_vs_full	Q42	conversation	P---	configur	10	10	5	20	20	9	8	31	0	0	9
+pruning	tantivy_cap	Q42	configur	11	1
+parity	tantivy_cap_vs_full	Q43	conversation	P---	authen	10	10	1	20	16	9	9	65	1	0	8
+pruning	tantivy_cap	Q43	authen	11	0
+parity	tantivy_cap_vs_full	Q44	conversation	P---	checkp	10	2	2	10	2	2	2	8	2	0	0
+pruning	tantivy_cap	Q44	checkp	8	0
+parity	tantivy_cap_vs_full	Q45	conversation	PV--	migrat	10	10	5	20	17	15	14	73	1	1	14
+pruning	tantivy_cap	Q45	migrat	5	0
+parity	tantivy_cap_vs_full	Q46	conversation	P---	decomp	10	5	5	13	5	5	4	19	1	0	4
+pruning	tantivy_cap	Q46	decomp	8	0
+parity	tantivy_cap_vs_full	Q47	conversation	P---	websock	9	7	7	9	7	7	6	15	6	0	1
+pruning	tantivy_cap	Q47	websock	2	0
+parity	tantivy_cap_vs_full	Q48	conversation	P---	fs	10	9	9	15	9	9	4	10	9	0	0
+pruning	tantivy_cap	Q48	fs	6	0
+parity	tantivy_cap_vs_full	Q49	conversation	P---	npm	10	10	5	20	11	9	9	52	5	0	4
+pruning	tantivy_cap	Q49	npm	11	0
+parity	tantivy_cap_vs_full	Q50	artifact	----	SQLite WAL	10	8	3	18	8	8	8	69	8	0	0
+pruning	tantivy_cap	Q50	SQLite WAL	10	0
+parity	tantivy_cap_vs_full	Q51	artifact	----	PostgreSQL	10	10	7	20	20	14	14	36	13	0	0
+pruning	tantivy_cap	Q51	PostgreSQL	6	3
+parity	tantivy_cap_vs_full	Q52	artifact	----	Überprüfung	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_cap_vs_full	Q53	artifact	--K-	sélection	10	10	4	20	20	12	11	61	11	0	0
+pruning	tantivy_cap	Q53	sélection	8	7
+parity	tantivy_cap_vs_full	Q54	artifact	----	command not found	10	10	8	20	20	18	18	87	13	0	0
+pruning	tantivy_cap	Q54	command not found	2	2
+parity	tantivy_cap_vs_full	OWNER	artifact	--KO	sqlite	1	1	1	1	1	1	0	0	0	0	0
+parity	tantivy_cap_vs_full	KIND	artifact	--K-	conversation	10	10	10	20	20	20	0	0	20	20	0
+parity	tantivy_cap_vs_full	P1	MATCH phrase	----	permission denied	10	10	6	20	20	14	11	45	14	0	0
+pruning	tantivy_cap	P1	permission denied	6	0
+parity	tantivy_cap_vs_full	P2	MATCH phrase	----	cargo check	10	5	5	11	5	5	2	4	5	0	0
+pruning	tantivy_cap	P2	cargo check	6	0
+parity	tantivy_cap_vs_full	P3	MATCH phrase	----	working directory	10	10	7	20	20	14	7	33	13	0	0
+pruning	tantivy_cap	P3	working directory	6	6
+increment tantivy_cap batches 10 rows_per_batch 500 add_total_p50_ms 197.387 add_total_p95_ms 254.603 add_p50_us_per_msg 394.775 delete_total_p50_ms 55.719 delete_total_p95_ms 69.958 peak_wal_B 5191232
+sidecar_increment tantivy_cap add_replay_p50_ms 4.908 add_replay_p95_ms 11.725 add_commit_p50_ms 164.974 add_commit_p95_ms 201.993 delete_replay_p50_ms 0.879 delete_replay_p95_ms 1.089 delete_commit_p50_ms 41.106 delete_commit_p95_ms 46.913
+tantivy_after_increment tantivy_cap index_B 31466628
+guard free_KiB 56846004 scratch_B 240087044
+tantivy_build tantivy_no_raw docs 50879 insert_ms 1322.559 commit_ms 564.371 merge_reopen_ms 0.297 index_B 29427266
+size tantivy_no_raw main_B 73965568 wal_B 0 other_B 73965568 fts_content_B 0 fts_postings_B 0 mapping_B 0
+pages tantivy_no_raw warmed_p50_ms 0.460 warmed_p95_ms 0.672 first_p50_ms 0.485 first_p95_ms 0.644 pages 125 mean_payload_B 184098
+search tantivy_no_raw warmed_p50_ms 1.776 warmed_p95_ms 10.302 first_p50_ms 2.348 first_p95_ms 11.509 conversation_p50_ms 0.494 conversation_p95_ms 4.086 artifacts_p50_ms 1.851 artifacts_p95_ms 10.332 samples 295
+parity	tantivy_no_raw	Q01	artifact	PVK-	function	10	10	3	20	20	9	9	64	0	0	0
+parity	tantivy_no_raw	Q02	artifact	----	file	10	10	0	20	20	1	1	18	0	0	0
+parity	tantivy_no_raw	Q03	artifact	----	test	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_no_raw	Q04	artifact	----	error	10	10	1	20	20	3	3	22	0	13	0
+parity	tantivy_no_raw	Q05	artifact	----	project	10	10	0	20	20	0	0	0	0	1	0
+parity	tantivy_no_raw	Q06	artifact	----	user	10	10	0	20	20	1	1	18	0	0	0
+parity	tantivy_no_raw	Q07	artifact	P---	import	10	10	1	20	20	6	6	52	0	0	0
+parity	tantivy_no_raw	Q08	artifact	----	server	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_no_raw	Q09	artifact	----	tool	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_no_raw	Q10	artifact	----	conversation	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_no_raw	Q11	artifact	----	tokio	10	5	5	10	5	5	4	10	0	0	0
+parity	tantivy_no_raw	Q12	artifact	-V--	alacritty_terminal	10	6	1	20	6	4	4	44	0	0	0
+parity	tantivy_no_raw	Q13	artifact	P---	sqlite3	10	10	7	20	20	19	18	67	0	0	0
+parity	tantivy_no_raw	Q14	artifact	--K-	node:sqlite	10	10	9	20	20	19	11	15	0	0	0
+parity	tantivy_no_raw	Q15	artifact	----	zstd	10	10	4	20	20	11	11	75	0	0	0
+parity	tantivy_no_raw	Q16	artifact	----	use_railway	10	10	9	20	20	15	13	38	0	0	0
+parity	tantivy_no_raw	Q17	artifact	----	mbx	10	10	8	20	20	17	13	50	0	0	0
+parity	tantivy_no_raw	Q18	artifact	----	patterm_mcp	10	10	0	20	20	2	2	35	0	18	0
+parity	tantivy_no_raw	Q19	artifact	P---	package.json	10	10	3	20	20	7	7	43	0	0	0
+parity	tantivy_no_raw	Q20	artifact	----	src/main.rs	10	10	5	19	12	12	10	44	0	0	0
+parity	tantivy_no_raw	Q21	artifact	----	Cargo.toml	10	10	3	20	19	5	4	28	0	0	0
+parity	tantivy_no_raw	Q22	artifact	----	app/Services	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_no_raw	Q23	artifact	-V--	history.db	10	10	6	20	20	11	10	49	0	0	0
+parity	tantivy_no_raw	Q24	artifact	----	PLAN.md	10	10	4	20	20	12	12	41	0	0	0
+parity	tantivy_no_raw	Q25	artifact	P---	AGENTS.md	10	10	9	20	20	19	19	51	0	0	0
+parity	tantivy_no_raw	Q26	artifact	----	pnpm-lock.yaml	10	10	10	20	20	16	9	17	0	0	0
+parity	tantivy_no_raw	Q27	artifact	--K-	permission denied	10	10	5	20	20	8	8	36	0	0	0
+parity	tantivy_no_raw	Q28	artifact	----	No such file or directory	10	10	0	20	20	0	0	0	0	0	0
+parity	tantivy_no_raw	Q29	artifact	----	failed to compile	10	10	6	20	20	13	11	38	0	0	0
+parity	tantivy_no_raw	Q30	artifact	----	connection refused	10	10	4	20	20	7	7	49	0	0	0
+parity	tantivy_no_raw	Q31	artifact	P---	exit code	10	10	3	20	20	3	2	3	0	0	0
+parity	tantivy_no_raw	Q32	artifact	----	syntax error	10	10	0	20	20	1	1	17	0	0	0
+parity	tantivy_no_raw	Q33	artifact	----	undefined reference	10	10	2	20	20	4	4	41	0	0	0
+parity	tantivy_no_raw	Q34	artifact	-V--	database is locked	10	10	5	20	20	9	8	44	0	0	0
+parity	tantivy_no_raw	Q35	artifact	----	"cargo check"	10	10	0	20	20	1	1	17	0	0	0
+parity	tantivy_no_raw	Q36	artifact	----	"pull request"	10	10	1	20	20	2	1	13	0	0	0
+parity	tantivy_no_raw	Q37	artifact	P---	"read only"	10	10	0	20	20	1	1	9	0	5	0
+parity	tantivy_no_raw	Q38	artifact	----	"working directory"	10	10	5	20	20	15	15	72	0	0	0
+parity	tantivy_no_raw	Q39	conversation	P---	rust rewrite	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_no_raw	Q40	conversation	P---	test failures	10	10	6	20	20	14	13	73	3	0	11
+parity	tantivy_no_raw	Q41	conversation	P---	github actions	10	10	2	20	15	7	7	65	1	0	6
+parity	tantivy_no_raw	Q42	conversation	P---	configur	10	10	2	20	20	14	14	104	2	0	12
+parity	tantivy_no_raw	Q43	conversation	P---	authen	10	9	5	20	9	9	8	55	5	0	4
+parity	tantivy_no_raw	Q44	conversation	P---	checkp	10	1	1	10	1	1	1	6	1	0	0
+parity	tantivy_no_raw	Q45	conversation	PV--	migrat	10	10	7	20	15	15	15	73	3	1	12
+parity	tantivy_no_raw	Q46	conversation	P---	decomp	10	2	2	13	2	2	1	4	1	0	1
+parity	tantivy_no_raw	Q47	conversation	P---	websock	9	1	1	9	1	1	0	0	1	0	0
+parity	tantivy_no_raw	Q48	conversation	P---	fs	10	7	7	15	7	7	7	11	7	0	1
+parity	tantivy_no_raw	Q49	conversation	P---	npm	10	10	6	20	10	9	8	40	5	0	4
+parity	tantivy_no_raw	Q50	artifact	----	SQLite WAL	10	8	3	18	8	8	8	69	0	0	0
+parity	tantivy_no_raw	Q51	artifact	----	PostgreSQL	10	10	5	20	20	11	11	45	0	0	0
+parity	tantivy_no_raw	Q52	artifact	----	Überprüfung	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_no_raw	Q53	artifact	--K-	sélection	10	10	6	20	20	12	10	41	0	0	0
+parity	tantivy_no_raw	Q54	artifact	----	command not found	10	10	0	20	20	3	3	39	0	0	0
+parity	tantivy_no_raw	OWNER	artifact	--KO	sqlite	1	0	0	1	0	0	0	0	0	0	0
+parity	tantivy_no_raw	KIND	artifact	--K-	conversation	10	10	4	20	20	16	15	98	0	20	0
+parity	tantivy_no_raw	P1	MATCH phrase	----	permission denied	10	10	1	20	20	7	7	80	0	0	0
+parity	tantivy_no_raw	P2	MATCH phrase	----	cargo check	10	1	1	11	1	1	1	4	0	0	0
+parity	tantivy_no_raw	P3	MATCH phrase	----	working directory	10	10	8	20	20	17	13	29	0	0	0
+parity	tantivy_no_raw_vs_full	Q01	artifact	PVK-	function	10	10	3	20	20	9	9	64	9	0	0
+pruning	tantivy_no_raw	Q01	function	11	0
+parity	tantivy_no_raw_vs_full	Q02	artifact	----	file	10	10	5	20	20	14	13	63	14	0	0
+pruning	tantivy_no_raw	Q02	file	6	6
+parity	tantivy_no_raw_vs_full	Q03	artifact	----	test	10	10	5	20	20	5	5	26	3	0	0
+pruning	tantivy_no_raw	Q03	test	15	15
+parity	tantivy_no_raw_vs_full	Q04	artifact	----	error	10	10	5	20	20	16	12	62	16	13	0
+pruning	tantivy_no_raw	Q04	error	4	0
+parity	tantivy_no_raw_vs_full	Q05	artifact	----	project	10	10	2	20	20	3	1	10	3	1	0
+pruning	tantivy_no_raw	Q05	project	17	1
+parity	tantivy_no_raw_vs_full	Q06	artifact	----	user	10	10	2	20	20	12	11	78	12	0	0
+pruning	tantivy_no_raw	Q06	user	8	8
+parity	tantivy_no_raw_vs_full	Q07	artifact	P---	import	10	10	1	20	20	6	6	52	5	0	0
+pruning	tantivy_no_raw	Q07	import	14	2
+parity	tantivy_no_raw_vs_full	Q08	artifact	----	server	10	10	0	20	20	10	10	98	10	0	0
+pruning	tantivy_no_raw	Q08	server	10	10
+parity	tantivy_no_raw_vs_full	Q09	artifact	----	tool	10	10	6	20	20	11	11	51	11	0	0
+pruning	tantivy_no_raw	Q09	tool	9	9
+parity	tantivy_no_raw_vs_full	Q10	artifact	----	conversation	10	10	9	20	20	14	10	27	12	0	0
+pruning	tantivy_no_raw	Q10	conversation	6	6
+parity	tantivy_no_raw_vs_full	Q11	artifact	----	tokio	10	5	5	10	5	5	4	10	5	0	0
+pruning	tantivy_no_raw	Q11	tokio	5	0
+parity	tantivy_no_raw_vs_full	Q12	artifact	-V--	alacritty_terminal	10	6	1	20	6	4	4	44	4	0	0
+pruning	tantivy_no_raw	Q12	alacritty_terminal	16	0
+parity	tantivy_no_raw_vs_full	Q13	artifact	P---	sqlite3	10	10	7	20	20	19	18	67	19	0	0
+pruning	tantivy_no_raw	Q13	sqlite3	1	0
+parity	tantivy_no_raw_vs_full	Q14	artifact	--K-	node:sqlite	10	10	9	20	20	19	11	13	19	0	0
+pruning	tantivy_no_raw	Q14	node:sqlite	1	1
+parity	tantivy_no_raw_vs_full	Q15	artifact	----	zstd	10	10	4	20	20	11	11	74	11	0	0
+pruning	tantivy_no_raw	Q15	zstd	9	0
+parity	tantivy_no_raw_vs_full	Q16	artifact	----	use_railway	10	10	9	20	20	16	16	32	16	0	0
+pruning	tantivy_no_raw	Q16	use_railway	4	0
+parity	tantivy_no_raw_vs_full	Q17	artifact	----	mbx	10	10	8	20	20	17	14	51	15	0	0
+pruning	tantivy_no_raw	Q17	mbx	3	0
+parity	tantivy_no_raw_vs_full	Q18	artifact	----	patterm_mcp	10	10	6	20	20	15	10	56	15	18	0
+pruning	tantivy_no_raw	Q18	patterm_mcp	5	5
+parity	tantivy_no_raw_vs_full	Q19	artifact	P---	package.json	10	10	3	20	20	8	8	52	6	0	0
+pruning	tantivy_no_raw	Q19	package.json	12	0
+parity	tantivy_no_raw_vs_full	Q20	artifact	----	src/main.rs	10	10	5	19	12	12	10	44	12	0	0
+pruning	tantivy_no_raw	Q20	src/main.rs	7	0
+parity	tantivy_no_raw_vs_full	Q21	artifact	----	Cargo.toml	10	10	3	20	19	5	5	28	5	0	0
+pruning	tantivy_no_raw	Q21	Cargo.toml	15	0
+parity	tantivy_no_raw_vs_full	Q22	artifact	----	app/Services	10	10	0	20	20	0	0	0	0	0	0
+pruning	tantivy_no_raw	Q22	app/Services	20	2
+parity	tantivy_no_raw_vs_full	Q23	artifact	-V--	history.db	10	10	6	20	20	11	10	48	11	0	0
+pruning	tantivy_no_raw	Q23	history.db	9	0
+parity	tantivy_no_raw_vs_full	Q24	artifact	----	PLAN.md	10	10	4	20	20	12	12	55	12	0	0
+pruning	tantivy_no_raw	Q24	PLAN.md	8	1
+parity	tantivy_no_raw_vs_full	Q25	artifact	P---	AGENTS.md	10	10	9	20	20	19	18	46	19	0	0
+pruning	tantivy_no_raw	Q25	AGENTS.md	1	0
+parity	tantivy_no_raw_vs_full	Q26	artifact	----	pnpm-lock.yaml	10	10	10	20	20	16	7	9	16	0	0
+pruning	tantivy_no_raw	Q26	pnpm-lock.yaml	4	0
+parity	tantivy_no_raw_vs_full	Q27	artifact	--K-	permission denied	10	10	6	20	20	11	10	32	11	0	0
+pruning	tantivy_no_raw	Q27	permission denied	9	8
+parity	tantivy_no_raw_vs_full	Q28	artifact	----	No such file or directory	10	10	0	20	20	0	0	0	0	0	0
+pruning	tantivy_no_raw	Q28	No such file or directory	20	0
+parity	tantivy_no_raw_vs_full	Q29	artifact	----	failed to compile	10	10	6	20	20	13	13	48	13	0	0
+pruning	tantivy_no_raw	Q29	failed to compile	7	0
+parity	tantivy_no_raw_vs_full	Q30	artifact	----	connection refused	10	10	4	20	20	7	7	46	7	0	0
+pruning	tantivy_no_raw	Q30	connection refused	13	0
+parity	tantivy_no_raw_vs_full	Q31	artifact	P---	exit code	10	10	3	20	20	3	2	2	0	0	0
+pruning	tantivy_no_raw	Q31	exit code	17	0
+parity	tantivy_no_raw_vs_full	Q32	artifact	----	syntax error	10	10	0	20	20	1	1	18	1	0	0
+pruning	tantivy_no_raw	Q32	syntax error	19	0
+parity	tantivy_no_raw_vs_full	Q33	artifact	----	undefined reference	10	10	1	20	20	5	5	55	5	0	0
+pruning	tantivy_no_raw	Q33	undefined reference	15	0
+parity	tantivy_no_raw_vs_full	Q34	artifact	-V--	database is locked	10	10	5	20	20	11	10	44	11	0	0
+pruning	tantivy_no_raw	Q34	database is locked	9	0
+parity	tantivy_no_raw_vs_full	Q35	artifact	----	"cargo check"	10	10	0	20	20	1	1	13	1	0	0
+pruning	tantivy_no_raw	Q35	"cargo check"	19	0
+parity	tantivy_no_raw_vs_full	Q36	artifact	----	"pull request"	10	10	5	20	20	5	2	7	4	0	0
+pruning	tantivy_no_raw	Q36	"pull request"	15	6
+parity	tantivy_no_raw_vs_full	Q37	artifact	P---	"read only"	10	10	8	20	20	17	13	37	17	5	0
+pruning	tantivy_no_raw	Q37	"read only"	3	1
+parity	tantivy_no_raw_vs_full	Q38	artifact	----	"working directory"	10	10	9	20	20	18	9	31	17	0	0
+pruning	tantivy_no_raw	Q38	"working directory"	2	1
+parity	tantivy_no_raw_vs_full	Q39	conversation	P---	rust rewrite	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_no_raw_vs_full	Q40	conversation	P---	test failures	10	10	6	20	20	11	9	40	3	0	8
+pruning	tantivy_no_raw	Q40	test failures	9	0
+parity	tantivy_no_raw_vs_full	Q41	conversation	P---	github actions	10	10	3	20	15	7	7	56	2	0	5
+pruning	tantivy_no_raw	Q41	github actions	13	0
+parity	tantivy_no_raw_vs_full	Q42	conversation	P---	configur	10	10	3	20	20	7	7	41	0	0	7
+pruning	tantivy_no_raw	Q42	configur	13	0
+parity	tantivy_no_raw_vs_full	Q43	conversation	P---	authen	10	9	2	20	9	6	6	43	0	0	6
+pruning	tantivy_no_raw	Q43	authen	14	0
+parity	tantivy_no_raw_vs_full	Q44	conversation	P---	checkp	10	1	1	10	1	1	1	5	1	0	0
+pruning	tantivy_no_raw	Q44	checkp	9	0
+parity	tantivy_no_raw_vs_full	Q45	conversation	PV--	migrat	10	10	5	20	15	14	13	66	2	1	12
+pruning	tantivy_no_raw	Q45	migrat	6	0
+parity	tantivy_no_raw_vs_full	Q46	conversation	P---	decomp	10	2	2	13	2	2	2	10	0	0	2
+pruning	tantivy_no_raw	Q46	decomp	11	0
+parity	tantivy_no_raw_vs_full	Q47	conversation	P---	websock	9	1	1	9	1	1	1	4	0	0	1
+pruning	tantivy_no_raw	Q47	websock	8	0
+parity	tantivy_no_raw_vs_full	Q48	conversation	P---	fs	10	7	7	15	7	7	7	11	7	0	1
+pruning	tantivy_no_raw	Q48	fs	8	0
+parity	tantivy_no_raw_vs_full	Q49	conversation	P---	npm	10	10	5	20	10	8	8	37	5	0	3
+pruning	tantivy_no_raw	Q49	npm	12	0
+parity	tantivy_no_raw_vs_full	Q50	artifact	----	SQLite WAL	10	8	3	18	8	8	8	69	8	0	0
+pruning	tantivy_no_raw	Q50	SQLite WAL	10	0
+parity	tantivy_no_raw_vs_full	Q51	artifact	----	PostgreSQL	10	10	5	20	20	12	12	42	12	0	0
+pruning	tantivy_no_raw	Q51	PostgreSQL	8	1
+parity	tantivy_no_raw_vs_full	Q52	artifact	----	Überprüfung	0	0	0	0	0	0	0	0	0	0	0
+parity	tantivy_no_raw_vs_full	Q53	artifact	--K-	sélection	10	10	5	20	20	12	12	47	12	0	0
+pruning	tantivy_no_raw	Q53	sélection	8	0
+parity	tantivy_no_raw_vs_full	Q54	artifact	----	command not found	10	10	0	20	20	2	2	24	2	0	0
+pruning	tantivy_no_raw	Q54	command not found	18	0
+parity	tantivy_no_raw_vs_full	OWNER	artifact	--KO	sqlite	1	0	0	1	0	0	0	0	0	0	0
+pruning	tantivy_no_raw	OWNER	sqlite	1	0
+parity	tantivy_no_raw_vs_full	KIND	artifact	--K-	conversation	10	10	10	20	20	20	0	0	20	20	0
+parity	tantivy_no_raw_vs_full	P1	MATCH phrase	----	permission denied	10	10	1	20	20	7	7	80	7	0	0
+pruning	tantivy_no_raw	P1	permission denied	13	0
+parity	tantivy_no_raw_vs_full	P2	MATCH phrase	----	cargo check	10	1	1	11	1	1	1	4	1	0	0
+pruning	tantivy_no_raw	P2	cargo check	10	0
+parity	tantivy_no_raw_vs_full	P3	MATCH phrase	----	working directory	10	10	8	20	20	17	13	29	16	0	0
+pruning	tantivy_no_raw	P3	working directory	3	1
+increment tantivy_no_raw batches 10 rows_per_batch 500 add_total_p50_ms 200.193 add_total_p95_ms 254.365 add_p50_us_per_msg 400.386 delete_total_p50_ms 54.347 delete_total_p95_ms 70.689 peak_wal_B 5191232
+sidecar_increment tantivy_no_raw add_replay_p50_ms 5.536 add_replay_p95_ms 10.297 add_commit_p50_ms 160.980 add_commit_p95_ms 204.857 delete_replay_p50_ms 0.851 delete_replay_p95_ms 1.081 delete_commit_p50_ms 40.427 delete_commit_p95_ms 43.142
+tantivy_after_increment tantivy_no_raw index_B 29427270

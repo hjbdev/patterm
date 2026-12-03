@@ -15,6 +15,7 @@ never merged into the real workspace; what survives is each spike's
 | M0.6 Shell engine | `m0-6-shell-engine/` |
 | M0.7 Codex, proxy and keyring | `m0-7-codex-proxy-keyring/` |
 | M0.8 Laravel Rust | `m0-8-laravel-rust/` |
+| M0.9 History storage and search | `m0-9-history-search/` |
 
 ## Rules for every spike
 
