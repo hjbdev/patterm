@@ -269,8 +269,13 @@ pub enum Command {
     StopTask {
         task_id: String,
     },
+    /// A task's output: what's new `since` a previous read, or the page
+    /// before `cursor`.
     TaskOutput {
         task_id: String,
+        #[serde(default)]
+        since: Option<String>,
+        #[serde(default)]
         cursor: Option<String>,
     },
     Title {
@@ -294,17 +299,39 @@ pub enum Command {
     },
 }
 
+/// A prompt as the server resolved it: references and uploads already
+/// checked against the session's worktree and the upload store. Each
+/// harness turns them into its own content.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prompt {
     pub client_message_id: String,
     pub text: String,
-    /// Images, by path, for harnesses that take them.
     #[serde(default)]
-    pub images: Vec<PathBuf>,
-    /// Harness-native content beside the text: Claude's content blocks,
-    /// ACP's, or OpenCode's files.
+    pub references: Vec<PromptReference>,
     #[serde(default)]
-    pub content: Vec<Value>,
+    pub attachments: Vec<PromptAttachment>,
+}
+
+/// A project file or directory the agent reads itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptReference {
+    pub path: PathBuf,
+    pub name: String,
+    /// Relative to the worktree; ends in `/` for a directory.
+    pub relative_path: String,
+    #[serde(default)]
+    pub directory: bool,
+}
+
+/// An upload. `data` holds the validated bytes, base64, for harnesses that
+/// take content inline, so they send exactly what was checked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptAttachment {
+    pub path: PathBuf,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub data: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
