@@ -1,5 +1,6 @@
 //! Contract tests: sign-in stays byte-compatible with the TypeScript server,
-//! and settings round-trip as the client expects.
+//! settings round-trip as the client expects, and the `/api/events` socket
+//! keeps its lanes, control gate and bounds.
 //!
 //! The goldens came from the TypeScript `ServerAccess` (`app/Http/ServerAccess.ts`),
 //! bundled with esbuild and run under Node 26: `hashPassword("correct horse ﬁ")`,
@@ -13,6 +14,7 @@ use laravel::testing::prelude::*;
 use patterm_server::access::ServerAccess;
 use patterm_server::config::ServerConfig;
 use patterm_server::events::DataChanged;
+use patterm_server::socket::{Access, Caller, Lane, Operations, Sockets};
 use patterm_server::{configure, database};
 
 const PORT: u16 = 48019;
@@ -32,6 +34,15 @@ struct Server {
 /// A booted, migrated server on its own data directory, optionally with a
 /// `server-access.json` written by the TypeScript server.
 async fn server(access: Option<serde_json::Value>) -> Server {
+    server_with(PORT, access, None).await
+}
+
+/// As [`server`], on `port`, with `operations` on its socket.
+async fn server_with(
+    port: u16,
+    access: Option<serde_json::Value>,
+    operations: Option<Operations>,
+) -> Server {
     let data = tempfile::tempdir().expect("data directory");
     if let Some(access) = access {
         std::fs::write(data.path().join("server-access.json"), access.to_string())
@@ -39,14 +50,20 @@ async fn server(access: Option<serde_json::Value>) -> Server {
     }
     let config = ServerConfig {
         data_dir: data.path().to_path_buf(),
-        port: PORT,
-        public_origin: ORIGIN.to_owned(),
+        port,
+        public_origin: format!("http://127.0.0.1:{port}"),
         owner_login: None,
         renderer_dir: data.path().join("renderer"),
         listen: vec![[127, 0, 0, 1].into()],
     };
     let access = ServerAccess::load(data.path()).expect("access");
-    let app = configure(config, access).create();
+    let mut builder = configure(config, access);
+    if let Some(operations) = operations {
+        builder = builder.with_services(move |app| {
+            app.instance(Sockets::new(operations));
+        });
+    }
+    let app = builder.create();
     app.boot().await.expect("boot");
     let migrations = database::migrations();
     app.scope(async || database::migrate(&migrations).await)
@@ -230,4 +247,297 @@ async fn settings_round_trip() {
             .assert_exact_json(json!({ "message": "Request origin is not allowed" }));
     })
     .await;
+}
+
+#[derive(serde::Deserialize)]
+struct Args {
+    process_id: String,
+    #[serde(default)]
+    ms: u64,
+}
+
+/// Throwaway operations that wait `ms`, so the lanes show in reply order.
+fn lane_operations() -> Operations {
+    async fn wait(args: &Args, done: &'static str) -> laravel::Result<&'static str> {
+        tokio::time::sleep(std::time::Duration::from_millis(args.ms)).await;
+        Ok(done)
+    }
+    let mut operations = Operations::default();
+    operations
+        .add(
+            "subscribe",
+            Lane::Ordered,
+            Access::Any,
+            async |caller: Caller, args: Args| {
+                caller.sockets.subscribe(caller.client, &args.process_id)
+            },
+        )
+        .add(
+            "take",
+            Lane::Ordered,
+            Access::Any,
+            async |caller: Caller, args: Args| {
+                caller.sockets.take_control(caller.client, &args.process_id)
+            },
+        )
+        .add(
+            "write",
+            Lane::Ordered,
+            Access::Controller,
+            async |_: Caller, args: Args| wait(&args, "wrote").await,
+        )
+        .add(
+            "send",
+            Lane::Interruptible,
+            Access::Controller,
+            async |_: Caller, args: Args| wait(&args, "sent").await,
+        )
+        .add(
+            "stop",
+            Lane::Interrupt,
+            Access::Controller,
+            async |_: Caller, args: Args| wait(&args, "stopped").await,
+        )
+        .add(
+            "read",
+            Lane::Concurrent,
+            Access::Any,
+            async |_: Caller, args: Args| wait(&args, "read").await,
+        );
+    operations
+}
+
+type Stream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct Client {
+    stream: Stream,
+    next_id: u64,
+    events: Vec<serde_json::Value>,
+}
+
+impl Client {
+    async fn connect(
+        port: u16,
+        origin: Option<&str>,
+    ) -> Result<Self, tokio_tungstenite::tungstenite::Error> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        let mut request = format!("ws://127.0.0.1:{port}/api/events")
+            .into_client_request()
+            .expect("request");
+        if let Some(origin) = origin {
+            request
+                .headers_mut()
+                .insert("origin", origin.parse().expect("origin"));
+        }
+        let (stream, _) = tokio_tungstenite::connect_async(request).await?;
+        Ok(Self {
+            stream,
+            next_id: 0,
+            events: Vec::new(),
+        })
+    }
+
+    async fn send(&mut self, channel: &str, args: serde_json::Value) -> u64 {
+        use futures_util::SinkExt as _;
+        self.next_id += 1;
+        let request = json!({ "id": self.next_id, "channel": channel, "args": args });
+        self.stream
+            .send(Message::Text(request.to_string().into()))
+            .await
+            .expect("send");
+        self.next_id
+    }
+
+    /// The next message, or `None` once the server has closed the socket.
+    async fn message(&mut self) -> Option<Message> {
+        use futures_util::StreamExt as _;
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), self.stream.next())
+            .await
+            .expect("the server answers within 5 s");
+        next.and_then(Result::ok)
+    }
+
+    /// The next `count` replies in arrival order; events go to `events`.
+    async fn replies(&mut self, count: usize) -> Vec<serde_json::Value> {
+        let mut replies = Vec::new();
+        while replies.len() < count {
+            let Some(Message::Text(text)) = self.message().await else {
+                continue;
+            };
+            let message: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+            if message.get("event").is_some() {
+                self.events.push(message);
+            } else {
+                replies.push(message);
+            }
+        }
+        replies
+    }
+
+    async fn call(&mut self, channel: &str, args: serde_json::Value) -> serde_json::Value {
+        let id = self.send(channel, args).await;
+        let reply = self.replies(1).await.remove(0);
+        assert_eq!(reply["id"], id);
+        reply
+    }
+
+    /// Reads to the end. Returns the close code the server sent, if any.
+    async fn close_code(&mut self) -> Option<u16> {
+        loop {
+            match self.message().await {
+                Some(Message::Close(frame)) => return frame.map(|frame| frame.code.into()),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    }
+}
+
+use tokio_tungstenite::tungstenite::Message;
+
+fn ids(replies: &[serde_json::Value]) -> Vec<u64> {
+    replies
+        .iter()
+        .map(|reply| reply["id"].as_u64().expect("id"))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_socket_keeps_its_lanes_gate_and_bounds() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let server = server_with(port, None, Some(lane_operations())).await;
+    let app = &server.app;
+    let router = app.clone().into_router();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let p = |extra: serde_json::Value| {
+        let mut args = json!({ "process_id": "process_1" });
+        args.as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        args
+    };
+
+    // A socket's requests write, so it needs an Origin, and this one.
+    assert!(Client::connect(port, None).await.is_err());
+    assert!(
+        Client::connect(port, Some("http://evil.example"))
+            .await
+            .is_err()
+    );
+    let mut a = Client::connect(port, Some(&origin)).await.expect("a");
+    let mut b = Client::connect(port, Some(&origin)).await.expect("b");
+
+    let unknown = a.call("nope", json!({})).await;
+    assert_eq!(unknown["error"], "Unknown operation");
+    assert_eq!(
+        a.call("write", json!({})).await["error"],
+        "process_id is required"
+    );
+
+    // The first subscriber controls; others are refused until they take over.
+    assert_eq!(a.call("subscribe", p(json!({}))).await["result"], true);
+    assert_eq!(b.call("subscribe", p(json!({}))).await["result"], false);
+    assert_eq!(
+        b.call("write", p(json!({}))).await["error"],
+        "Take control of this terminal first"
+    );
+    assert_eq!(a.call("write", p(json!({}))).await["result"], "wrote");
+    b.call("take", p(json!({}))).await;
+    assert_eq!(
+        a.call("write", p(json!({}))).await["error"],
+        "Take control of this terminal first"
+    );
+    let lost = json!({ "event": "terminal-control", "payload": { "processId": "process_1", "controlling": false } });
+    assert!(a.events.contains(&lost), "{:?}", a.events);
+    assert!(b.events.contains(&lost), "the gate corrects a stale client");
+
+    // Stop overtakes its Send, and the Send waits for it.
+    let send = b.send("send", p(json!({ "ms": 500 }))).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let stop = b.send("stop", p(json!({}))).await;
+    assert_eq!(ids(&b.replies(2).await), [stop, send]);
+
+    // A second Stop while one runs is refused.
+    let send = b.send("send", p(json!({ "ms": 500 }))).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let stop = b.send("stop", p(json!({ "ms": 200 }))).await;
+    let again = b.send("stop", p(json!({}))).await;
+    let replies = b.replies(3).await;
+    assert_eq!(ids(&replies), [again, stop, send]);
+    assert_eq!(replies[0]["error"], "Stop is already in progress");
+
+    // With other work queued behind the Send, Stop waits its turn.
+    let send = b.send("send", p(json!({ "ms": 300 }))).await;
+    let write = b.send("write", p(json!({}))).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let stop = b.send("stop", p(json!({}))).await;
+    assert_eq!(ids(&b.replies(3).await), [send, write, stop]);
+
+    // Four reads run beside the ordered lane; the fifth waits in it.
+    let send = b.send("send", p(json!({ "ms": 500 }))).await;
+    let mut reads = Vec::new();
+    for _ in 0..5 {
+        reads.push(b.send("read", p(json!({ "ms": 100 }))).await);
+    }
+    let order = ids(&b.replies(6).await);
+    assert_eq!(order[4..], [send, reads[4]], "{order:?}");
+
+    // Data changes reach every client.
+    a.events.clear();
+    b.events.clear();
+    app.put("/api/settings/sidebar")
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("origin", &origin)
+        .json(json!({ "projects": ["x"] }))
+        .await
+        .assert_ok();
+    let changed = json!({ "event": "data-changed", "payload": { "topics": ["workbench"] } });
+    for client in [&mut a, &mut b] {
+        client.send("nope", json!({})).await;
+        client.replies(1).await;
+        assert_eq!(client.events, std::slice::from_ref(&changed));
+    }
+
+    // A binary message, or more than 128 pending requests, drops the client.
+    let mut binary = Client::connect(port, Some(&origin)).await.expect("binary");
+    {
+        use futures_util::SinkExt as _;
+        binary
+            .stream
+            .send(Message::Binary(vec![1, 2, 3].into()))
+            .await
+            .expect("send");
+    }
+    assert_eq!(binary.close_code().await, None);
+    let mut flood = Client::connect(port, Some(&origin)).await.expect("flood");
+    flood
+        .call("subscribe", json!({ "process_id": "process_9" }))
+        .await;
+    for _ in 0..140 {
+        flood
+            .send("send", json!({ "process_id": "process_9", "ms": 1000 }))
+            .await;
+    }
+    assert_eq!(flood.close_code().await, None);
+
+    // Setting a password closes every socket with 4001.
+    app.post("/api/access/password")
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("origin", &origin)
+        .json(json!({ "password": "correct horse battery" }))
+        .await
+        .assert_ok();
+    assert_eq!(a.close_code().await, Some(4001));
+    assert_eq!(b.close_code().await, Some(4001));
 }

@@ -38,6 +38,7 @@ patterm-protocol = { path = "crates/patterm-protocol" }
 
 anyhow = "1.0.105"
 base64 = "0.22.1"
+futures-util = { version = "0.3.32", default-features = false, features = ["sink", "std"] }
 hmac = "0.12.1"
 nix = { version = "0.31.4", default-features = false, features = ["fs", "net", "user"] }
 percent-encoding = "2.3.2"
@@ -50,6 +51,7 @@ sha2 = "0.10"
 subtle = "2.6.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+tokio-tungstenite = "0.29"
 tower-http = { version = "0.7", features = ["compression-br", "compression-gzip"] }
 tracing = "0.1.44"
 ts-rs = "12.0.1"
