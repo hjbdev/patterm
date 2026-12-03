@@ -283,10 +283,11 @@ impl Writer {
         Ok(true)
     }
 
-    /// Trains a dictionary on recent messages and writes new rows with it.
+    /// Trains a dictionary on recent messages and writes new rows with it,
+    /// returning its ID, or `None` when there is too little text to train on.
     /// Older rows keep theirs until [`Writer::prune_dictionaries`] finds it
     /// unused.
-    pub async fn train_dictionary(&self) -> Result<i64> {
+    pub async fn train_dictionary(&self) -> Result<Option<i64>> {
         let rows: Vec<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
             "select history_text(text, dict_id), history_text(tool_input_summary, dict_id),
               history_text(tool_output_summary, dict_id), history_text(metadata, dict_id)
@@ -302,7 +303,10 @@ impl Writer {
             .filter(|value| value.len() >= RAW_BELOW)
             .map(String::into_bytes)
             .collect();
-        self.install_dictionary(&train(&samples)?).await
+        match train(&samples) {
+            Some(dictionary) => Ok(Some(self.install_dictionary(&dictionary).await?)),
+            None => Ok(None),
+        }
     }
 
     /// Stores a dictionary and makes it the one new rows use.

@@ -40,10 +40,6 @@ pub enum Error {
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error("compressing a payload failed: {0}")]
     Compression(&'static str),
-    #[error("training a dictionary failed: {0}")]
-    Dictionary(String),
-    #[error("conversation {0} does not exist")]
-    MissingConversation(String),
     #[error("import check failed: {0}")]
     Verification(String),
 }
@@ -99,6 +95,11 @@ impl History {
         &self.reader
     }
 
+    /// Checks that the keyword index holds exactly what the rows project.
+    pub async fn check_index(&self) -> Result<()> {
+        check_index(&mut *self.writer.pool.acquire().await?).await
+    }
+
     /// Refreshes planner statistics, as the TypeScript service did, then
     /// closes every connection, checkpointing the WAL.
     pub async fn close(self) {
@@ -111,6 +112,17 @@ impl History {
         self.reader.pool.close().await;
         self.writer.pool.close().await;
     }
+}
+
+/// FTS5's integrity check with rank 1, which compares every token in the
+/// index with the view's rows.
+pub(crate) async fn check_index(connection: &mut sqlx::SqliteConnection) -> Result<()> {
+    sqlx::raw_sql(
+        "insert into conversation_history_fts (conversation_history_fts, rank) values ('integrity-check', 1)",
+    )
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 /// A pool whose connections all decode payloads. The writer pool has one

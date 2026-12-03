@@ -29,9 +29,13 @@ const OPENCODE_BACKING_REASON: &str = "opencode backing transcript";
 const GUARDIAN_PROMPT: &str = "The following is the Codex agent history ";
 
 /// The conversation an index row belongs to, from the rows' leading columns.
-const DOCUMENT_CONVERSATION: &str = "(case when conversation_history_fts.rowid > 4503599627370496
-    then (select id from conversations where doc_id = conversation_history_fts.rowid)
-    else (select conversation_id from conversation_messages where doc_id = conversation_history_fts.rowid) end)";
+static DOCUMENT_CONVERSATION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "(case when conversation_history_fts.rowid > {HEADER_DOCS}
+        then (select id from conversations where doc_id = conversation_history_fts.rowid)
+        else (select conversation_id from conversation_messages where doc_id = conversation_history_fts.rowid) end)"
+    )
+});
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MessageSearch {
@@ -209,7 +213,7 @@ impl Reader {
         );
         sql.push_bind(&query)
             .push(" and ")
-            .push(DOCUMENT_CONVERSATION)
+            .push(&*DOCUMENT_CONVERSATION)
             .push(" in (select id from conversations where project_id = ")
             .push_bind(&input.project_id);
         if let Some(provider) = input.provider {
@@ -263,11 +267,11 @@ impl Reader {
         );
         sql.push(CONVERSATION_WEIGHTS)
             .push(") as score, ")
-            .push(DOCUMENT_CONVERSATION)
+            .push(&*DOCUMENT_CONVERSATION)
             .push(" as conversation_id from conversation_history_fts where conversation_history_fts match ")
             .push_bind(&query)
             .push(" and ")
-            .push(DOCUMENT_CONVERSATION)
+            .push(&*DOCUMENT_CONVERSATION)
             .push(" in (select c.id from conversations c where c.project_id = ")
             .push_bind(&input.project_id);
         if let Some(provider) = input.provider {
@@ -389,7 +393,7 @@ impl Reader {
         }
         if let Some(project) = &input.project_id {
             sql.push(" and ")
-                .push(DOCUMENT_CONVERSATION)
+                .push(&*DOCUMENT_CONVERSATION)
                 .push(" in (select id from conversations where project_id = ")
                 .push_bind(project)
                 .push(")");

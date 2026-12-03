@@ -569,10 +569,7 @@ impl Import<'_> {
     }
 
     async fn verify(&mut self) -> Result<()> {
-        // rank = 1 compares every token in the index with the view.
-        sqlx::raw_sql("insert into conversation_history_fts (conversation_history_fts, rank) values ('integrity-check', 1)")
-            .execute(&mut *self.target)
-            .await?;
+        crate::check_index(&mut self.target).await?;
         let violations = sqlx::query("pragma foreign_key_check")
             .fetch_all(&mut *self.target)
             .await?;
@@ -752,7 +749,7 @@ async fn train_on(
         }
     }
     samples.retain(|sample| sample.len() >= RAW_BELOW);
-    Ok(Some(train(&samples)?))
+    Ok(train(&samples))
 }
 
 impl std::fmt::Display for ImportReport {

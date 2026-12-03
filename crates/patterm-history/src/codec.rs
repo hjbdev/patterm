@@ -89,9 +89,12 @@ impl Encoder {
 }
 
 /// Trains a dictionary on sample payloads.
-pub(crate) fn train(samples: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+/// Trains a dictionary, or returns `None` when zstd refuses the samples, as
+/// it does when there are too few. Payloads are then stored as text.
+pub(crate) fn train(samples: &[Vec<u8>]) -> Option<Vec<u8>> {
     zstd::dict::from_samples(samples, DICTIONARY_BYTES)
-        .map_err(|error| Error::Dictionary(error.to_string()))
+        .inspect_err(|error| tracing::warn!(%error, "no history dictionary trained"))
+        .ok()
 }
 
 struct TextFunction {

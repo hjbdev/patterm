@@ -299,6 +299,34 @@ async fn reads_and_searches_match_the_typescript_services() {
         }
         checked += 1;
     }
+    history.check_index().await.unwrap();
+
+    // Rotation: rows written after it use the new dictionary, older rows
+    // still read back, and the old dictionary stays while rows use it.
+    let writer = history.writer();
+    assert!(writer.train_dictionary().await.unwrap().is_some());
+    let replace = goldens["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|edit| edit["op"] == "replace")
+        .unwrap();
+    apply(&history, replace).await;
+    assert_eq!(writer.prune_dictionaries().await.unwrap(), 0);
+    let page = history
+        .reader()
+        .get(&GetQuery {
+            conversation_id: "c01".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        page.messages
+            .iter()
+            .any(|message| message.tool_output_summary.is_some())
+    );
+    history.check_index().await.unwrap();
     history.close().await;
     assert!(
         failures.is_empty(),
