@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use ts_rs::TS;
 
+use crate::link::RESUME_REASON;
 use crate::redact::Redactor;
 use crate::{Result, prose};
 
@@ -652,7 +653,10 @@ impl Reader {
 
     /// A session's imported conversation and its newest visible messages,
     /// resolved and read in one snapshot so the identity cannot change
-    /// between the lookup and the page.
+    /// between the lookup and the page. Unlike [`Reader::conversation_for_session`],
+    /// this is scoped for output: an exact native ID in the project, or a
+    /// positively proven canonical resume/session link. A cwd-derived session
+    /// mapping is not enough.
     pub async fn tail_for_session(
         &self,
         project_id: &str,
@@ -663,15 +667,23 @@ impl Reader {
         before_seq: Option<i64>,
     ) -> Result<Tail> {
         let mut snapshot = self.pool.begin().await?;
-        let id = self
-            .conversation_id_for_session_in(
-                &mut snapshot,
-                project_id,
-                session_id,
-                provider,
-                resume_id,
-            )
-            .await?;
+        let id: Option<String> = sqlx::query_scalar(
+            "select id from conversations
+             where project_id = ?1
+               and (?3 = '' or provider = ?3)
+               and (
+                 (?4 <> '' and provider_conversation_id = ?4)
+                 or (?4 = '' and session_id = ?2 and link_confidence = 1 and link_reason = ?5)
+               )
+             order by updated_at desc limit 1",
+        )
+        .bind(project_id)
+        .bind(session_id)
+        .bind(provider.unwrap_or_default())
+        .bind(resume_id.unwrap_or_default())
+        .bind(RESUME_REASON)
+        .fetch_optional(&mut *snapshot)
+        .await?;
         let Some(id) = id else {
             return Ok(Tail {
                 conversation: None,

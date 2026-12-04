@@ -145,42 +145,43 @@ impl Loader<'_> {
                             Some(key) => Some(key.parse::<i64>().map_err(|_| refused(EXPIRED))?),
                             None => None,
                         };
-                        let tail = if let Some(conversation_id) = &self.conversation_id {
-                            Some(
-                                history
-                                    .reader()
-                                    .tail(conversation_id, HISTORY_BATCH, before)
-                                    .await?,
-                            )
-                        } else if let Some(session_id) = self.session_id {
-                            Some(
-                                history
-                                    .reader()
-                                    .tail_for_session(
-                                        self.project_id,
-                                        session_id,
-                                        self.provider,
-                                        self.resume_id,
-                                        HISTORY_BATCH,
-                                        before,
-                                    )
-                                    .await?,
-                            )
-                        } else {
-                            None
-                        };
-                        if let Some(tail) = tail
-                            && let Some(conversation) = &tail.conversation
-                        {
-                            self.conversation_id = Some(conversation.id.clone());
-                            self.imported_at = Some(conversation.imported_at.clone());
-                            batch.older = tail
-                                .has_more
-                                .then(|| {
-                                    tail.messages.first().map(|message| message.seq.to_string())
-                                })
-                                .flatten();
-                            batch.rows = text::history_rows(&tail.messages);
+                        if let Some(session_id) = self.session_id {
+                            let tail = history
+                                .reader()
+                                .tail_for_session(
+                                    self.project_id,
+                                    session_id,
+                                    self.provider,
+                                    self.resume_id,
+                                    HISTORY_BATCH,
+                                    before,
+                                )
+                                .await?;
+                            let keep = match (&self.conversation_id, &tail.conversation) {
+                                (Some(pinned), Some(conversation))
+                                    if conversation.id == *pinned =>
+                                {
+                                    Some(conversation)
+                                }
+                                (None, Some(conversation)) => {
+                                    self.conversation_id = Some(conversation.id.clone());
+                                    Some(conversation)
+                                }
+                                (Some(_), _) => return Err(refused(EXPIRED)),
+                                (None, None) => None,
+                            };
+                            if let Some(conversation) = keep {
+                                self.imported_at = Some(conversation.imported_at.clone());
+                                batch.older = tail
+                                    .has_more
+                                    .then(|| {
+                                        tail.messages.first().map(|message| message.seq.to_string())
+                                    })
+                                    .flatten();
+                                batch.rows = text::history_rows(&tail.messages);
+                            }
+                        } else if self.conversation_id.is_some() {
+                            return Err(refused(EXPIRED));
                         }
                     }
                     batch
