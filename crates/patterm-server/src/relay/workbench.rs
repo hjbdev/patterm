@@ -109,7 +109,13 @@ async fn read(peers: &Peers, host_id: &str) -> Result<bool, crate::pairing::Peer
     let workbench = workbench?;
     let mut changed = match apply(peers, host_id, generation, &workbench) {
         Applied::Resync => {
-            peers.relay().lock().workbenches.hosts.remove(host_id);
+            {
+                let state = peers.relay();
+                let mut inner = state.lock();
+                if inner.current(host_id, generation) {
+                    inner.workbenches.hosts.remove(host_id);
+                }
+            }
             let full = peers
                 .request_via(
                     host_id,
@@ -131,7 +137,7 @@ async fn read(peers: &Peers, host_id: &str) -> Result<bool, crate::pairing::Peer
     let bots_changed = {
         let state = peers.relay();
         let mut inner = state.lock();
-        if peers.generation(host_id) != Some(generation) {
+        if !inner.current(host_id, generation) {
             return Ok(changed);
         }
         let previous = inner
@@ -171,9 +177,9 @@ fn apply(peers: &Peers, host_id: &str, generation: u64, read: &Value) -> Applied
     };
     let state = peers.relay();
     let mut inner = state.lock();
-    // Under the lock `forget` takes, so a closed generation's reply can't
-    // land after its records were removed.
-    if peers.generation(host_id) != Some(generation) {
+    // Under the lock that a closing generation changes before `forget`
+    // removes its records, so its late reply can't put them back.
+    if !inner.current(host_id, generation) {
         return Applied::Unchanged;
     }
     let hosts = &mut inner.workbenches.hosts;

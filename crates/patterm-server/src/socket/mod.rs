@@ -117,6 +117,19 @@ impl Inbox {
     }
 }
 
+/// What [`Sockets::grant_remote`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteGrant {
+    /// The client controls it now, or already did.
+    Granted,
+    /// The client no longer watches it.
+    NotSubscribed,
+    /// Another client here controls it.
+    Taken,
+    /// The link that granted it has closed.
+    Closed,
+}
+
 impl Sockets {
     pub fn new(operations: Operations) -> Self {
         Self(Arc::new(Shared {
@@ -288,9 +301,18 @@ impl Sockets {
     }
 
     /// Gives a subscribed client control of a paired host's process, which
-    /// that host granted, and tells the subscribers. False when the client
-    /// no longer watches it.
-    pub fn grant_remote(&self, client: ClientId, process_id: &str) -> bool {
+    /// that host granted, and tells the subscribers only if the owner
+    /// changed. With `free`, only when no client here controls it.
+    /// `current` says the link that granted it is still the host's; it is
+    /// read under the control lock, so a link that closes meanwhile revokes
+    /// after this grant rather than missing it.
+    pub fn grant_remote(
+        &self,
+        client: ClientId,
+        process_id: &str,
+        free: bool,
+        current: impl FnOnce() -> bool,
+    ) -> RemoteGrant {
         let changes = {
             let mut control = lock(&self.0.control);
             if !control
@@ -298,13 +320,42 @@ impl Sockets {
                 .get(&client)
                 .is_some_and(|subscriptions| subscriptions.contains(process_id))
             {
-                return false;
+                return RemoteGrant::NotSubscribed;
+            }
+            match control.owners.get(process_id) {
+                Some(owner) if *owner == client => return RemoteGrant::Granted,
+                Some(_) if free => return RemoteGrant::Taken,
+                _ => {}
+            }
+            if !current() {
+                return RemoteGrant::Closed;
             }
             control.owners.insert(process_id.to_owned(), client);
             control.changes(process_id)
         };
         self.deliver(changes);
-        true
+        RemoteGrant::Granted
+    }
+
+    /// A browser here takes control of a paired host's process that host
+    /// just handed over, as [`Self::take_control`] does for this host's.
+    pub fn take_remote_control(
+        &self,
+        client: ClientId,
+        process_id: &str,
+        current: impl FnOnce() -> bool,
+    ) -> laravel::Result<()> {
+        match self.grant_remote(client, process_id, false, current) {
+            RemoteGrant::Granted => self.fenced(client, process_id),
+            RemoteGrant::NotSubscribed => Err(laravel::abort_with(
+                StatusCode::CONFLICT,
+                "Subscribe before taking terminal control",
+            )),
+            RemoteGrant::Taken | RemoteGrant::Closed => Err(laravel::abort_with(
+                StatusCode::CONFLICT,
+                "The link closed.",
+            )),
+        }
     }
 
     /// The paired host that runs a process gave its control to someone

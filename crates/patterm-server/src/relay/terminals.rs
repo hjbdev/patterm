@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::serve::{FRAME_MAGIC, MAX_FRAME_ID};
 use super::{RELAY_TIMEOUT, names};
 use crate::pairing::Peers;
+use crate::socket::RemoteGrant;
 
 /// Where a damage frame keeps its fields (`patterm-terminal`'s encoder):
 /// version u16, kind u8, frame_seq u32, epoch u32, resize_seq u32, then
@@ -355,12 +356,15 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
                 // Control goes back to the browser that had it, or, if it
                 // has left, to one still watching.
                 let previous = peers.relay().lock().regrant.remove(&qualified);
-                if reply["controlling"] == Value::Bool(true)
-                    && peers.generation(host_id) == Some(generation)
-                    && !sockets.controlled(&qualified)
-                    && !previous.is_some_and(|previous| sockets.grant_remote(previous, &qualified))
-                {
-                    sockets.grant_remote(client, &qualified);
+                if reply["controlling"] == Value::Bool(true) {
+                    let current = || super::current(peers, host_id, generation);
+                    let regranted = previous.is_some_and(|previous| {
+                        sockets.grant_remote(previous, &qualified, true, current)
+                            == RemoteGrant::Granted
+                    });
+                    if !regranted {
+                        sockets.grant_remote(client, &qualified, true, current);
+                    }
                 }
             }
             Err(error) => {

@@ -27,7 +27,7 @@ use super::{
     NOT_AVAILABLE, NOT_RELAYED, Names, RELAY_TIMEOUT, UPLOAD_TIMEOUT, names, terminals, view,
 };
 use crate::pairing::{PeerError, Peers};
-use crate::socket::Caller;
+use crate::socket::{Caller, RemoteGrant};
 
 /// A request body the typed API reads: at most 1 MiB, as `ApiJson`.
 const MAX_BODY: usize = 1024 * 1024;
@@ -279,7 +279,7 @@ impl Relay<'_> {
     /// Whether the generation that answered is still the host's link: once
     /// it closes, the other host has forgotten what it granted on it.
     fn current(&self, generation: u64) -> bool {
-        self.peers.generation(self.host_id) == Some(generation)
+        super::current(self.peers, self.host_id, generation)
     }
 
     /// The other host says whether this host may control its process; this
@@ -326,10 +326,13 @@ impl Relay<'_> {
         };
         // A reply from a link that has since closed grants nothing; the
         // reconnect subscribes again.
+        // Granted only if no browser here took control meanwhile, and only
+        // on the link that answered.
         let granted = wants_control
             && reply["controlling"] == Value::Bool(true)
-            && self.current(generation)
-            && sockets.grant_remote(caller.client, &process_id);
+            && sockets.grant_remote(caller.client, &process_id, true, || {
+                self.current(generation)
+            }) == RemoteGrant::Granted;
         let resized = granted && reply["resized"] == Value::Bool(true);
         Ok(json!({
             "ok": true,
@@ -358,7 +361,7 @@ impl Relay<'_> {
         }
         caller
             .sockets
-            .take_control(caller.client, &process_id)
+            .take_remote_control(caller.client, &process_id, || self.current(generation))
             .map_err(|error| error.to_string())?;
         Ok(json!({ "ok": true }))
     }

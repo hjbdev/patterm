@@ -98,6 +98,16 @@ pub fn start(peers: &Peers, sockets: Sockets, router: axum::Router) {
     let _ = state.router.set(router);
 }
 
+impl Inner {
+    /// Whether `generation` is still the link this host last connected to
+    /// `host_id`.
+    fn current(&self, host_id: &str, generation: u64) -> bool {
+        self.connected
+            .get(host_id)
+            .is_some_and(|(_, current)| *current == generation)
+    }
+}
+
 impl State {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
@@ -143,6 +153,13 @@ pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
     if let Some(name) = name {
         terminals::disconnected(peers, &name);
     }
+}
+
+/// Whether `generation` is still the link this host last connected to
+/// `host_id`. It changes, under the relay lock, before a closing link's
+/// control and records are dropped.
+pub(crate) fn current(peers: &Peers, host_id: &str, generation: u64) -> bool {
+    peers.relay().lock().current(host_id, generation)
 }
 
 /// A connected host's name.
