@@ -205,7 +205,7 @@ fn absolute(path: &Path) -> PathBuf {
 
 /// An origin as a browser writes it: a lower-case scheme and host, no path,
 /// query or credentials.
-fn checked_origin(origin: String) -> Result<String, ConfigError> {
+pub(crate) fn checked_origin(origin: String) -> Result<String, ConfigError> {
     let uri: Uri = origin.parse().map_err(|_| ConfigError::Origin)?;
     let scheme_ok = matches!(uri.scheme_str(), Some("http" | "https"));
     let authority_ok = uri

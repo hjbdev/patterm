@@ -13,7 +13,7 @@
 //! its own transient systemd unit from `<data>/hosts`, so restarting the
 //! server leaves them running.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -149,13 +149,23 @@ pub fn install(args: Vec<String>) -> Result<(), ServiceError> {
         None => crate::config::ServerConfig::data_dir_from_process()
             .map_err(|error| ServiceError::Invalid(error.to_string()))?,
     };
-    let port = port.unwrap_or(8787);
+    let port = match port {
+        Some(port) => port,
+        None => environment_port()?,
+    };
+    let origin = origin
+        .or_else(|| {
+            std::env::var("PATTERM_PUBLIC_ORIGIN")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
     let options = Options {
         output_dir,
         app_root,
         data_dir,
         port,
-        public_origin: origin.unwrap_or_else(|| format!("http://127.0.0.1:{port}")),
+        public_origin: origin,
     };
     let written = write(&options, &Environment::from_process()?)?;
     println!(
@@ -171,6 +181,23 @@ fn value(args: &[String], index: &mut usize, flag: &str) -> Result<String, Servi
     args.get(*index)
         .cloned()
         .ok_or_else(|| ServiceError::Invalid(format!("{flag} needs a value")))
+}
+
+fn environment_port() -> Result<u16, ServiceError> {
+    let value = match std::env::var("PATTERM_PORT") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(8787),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(ServiceError::Invalid(
+                "PATTERM_PORT is not valid UTF-8".to_owned(),
+            ));
+        }
+    };
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| ServiceError::Invalid("PATTERM_PORT must be between 1 and 65535".to_owned()))
 }
 
 /// The install root of this binary, named through `current` when it is a
@@ -204,16 +231,23 @@ fn stable_root(root: &Path) -> PathBuf {
 
 pub fn render(options: &Options, environment: &Environment) -> Result<Rendered, ServiceError> {
     validate(options)?;
-    let app_root = unit_path(&options.app_root, "the application root")?;
-    let env_file = unit_path(
+    let root = stable_root(&options.app_root);
+    check_data_dir(&root, &options.data_dir)?;
+    let app_root = directive_path(&root, "the application root", false)?;
+    let env_file = directive_path(
         &options.output_dir.join("patterm.env"),
         "the environment file",
+        true,
     )?;
-    let server = exec_argument(&options.app_root.join("target/release/patterm-server"))?;
-    let unit = include_str!("../../../deploy/patterm-server.service")
-        .replace("@APP_ROOT@", &app_root)
-        .replace("@ENV_FILE@", &env_file)
-        .replace("@SERVER@", &server);
+    let server = exec_path(&root.join("target/release/patterm-server"))?;
+    let unit = fill(
+        include_str!("../../../deploy/patterm-server.service"),
+        &[
+            ("@APP_ROOT@", app_root.as_str()),
+            ("@ENV_FILE@", env_file.as_str()),
+            ("@SERVER@", server.as_str()),
+        ],
+    );
     let data_dir = options
         .data_dir
         .to_str()
@@ -237,6 +271,26 @@ pub fn render(options: &Options, environment: &Environment) -> Result<Rendered, 
     Ok(Rendered { unit, config })
 }
 
+/// Fills template tokens once, so text in a value is never read as another
+/// token.
+fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(index) = rest.find('@') {
+        out.push_str(&rest[..index]);
+        rest = &rest[index..];
+        if let Some(entry) = values.iter().find(|entry| rest.starts_with(entry.0)) {
+            out.push_str(entry.1);
+            rest = &rest[entry.0.len()..];
+        } else {
+            out.push('@');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn write(options: &Options, environment: &Environment) -> Result<Written, ServiceError> {
     let rendered = render(options, environment)?;
     std::fs::create_dir_all(&options.output_dir)?;
@@ -256,8 +310,7 @@ fn validate(options: &Options) -> Result<(), ServiceError> {
             "PATTERM_PORT must be between 1 and 65535".to_owned(),
         ));
     }
-    check_origin(&options.public_origin)?;
-    check_data_dir(&options.app_root, &options.data_dir)
+    check_origin(&options.public_origin, options.port)
 }
 
 fn absolute(path: &Path, name: &str) -> Result<(), ServiceError> {
@@ -270,28 +323,32 @@ fn absolute(path: &Path, name: &str) -> Result<(), ServiceError> {
     }
 }
 
-fn check_origin(value: &str) -> Result<(), ServiceError> {
-    let parsed = Url::parse(value).map_err(|_| {
-        ServiceError::Invalid(
-            "PATTERM_PUBLIC_ORIGIN must be an HTTP(S) origin without a path".to_owned(),
-        )
-    })?;
-    let plain = !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || value != parsed.origin().ascii_serialization();
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() || plain {
+fn check_origin(value: &str, port: u16) -> Result<(), ServiceError> {
+    let origin = crate::config::checked_origin(value.to_owned())
+        .map_err(|error| ServiceError::Invalid(error.to_string()))?;
+    let parsed = Url::parse(&origin).map_err(|error| ServiceError::Invalid(error.to_string()))?;
+    let local = match parsed.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        _ => false,
+    };
+    if local && parsed.port_or_known_default() != Some(port) {
         return Err(ServiceError::Invalid(
-            "PATTERM_PUBLIC_ORIGIN must be an HTTP(S) origin without a path".to_owned(),
+            "The localhost origin port must match PATTERM_PORT".to_owned(),
         ));
     }
     Ok(())
 }
 
-/// Data lives across releases, never inside one or beside them.
+/// Data lives across releases, never inside one or beside them. Resolve
+/// `..` and every existing ancestor, including a link whose target does not
+/// exist yet, before comparing.
 fn check_data_dir(app_root: &Path, data: &Path) -> Result<(), ServiceError> {
-    let real_root = std::fs::canonicalize(app_root).unwrap_or_else(|_| app_root.to_path_buf());
-    let mut roots = vec![app_root.to_path_buf(), real_root.clone()];
-    if let Some(versions) = real_root.parent()
+    let data = resolve_path(data);
+    let root = resolve_path(app_root);
+    let mut roots = vec![root.clone(), crate::paths::normalise(app_root)];
+    if let Some(versions) = root.parent()
         && versions.file_name() == Some(OsStr::new("versions"))
         && let Some(home) = versions.parent()
     {
@@ -299,7 +356,7 @@ fn check_data_dir(app_root: &Path, data: &Path) -> Result<(), ServiceError> {
     }
     if roots
         .iter()
-        .any(|root| data == root || data.starts_with(root))
+        .any(|root| data.as_path() == root.as_path() || data.starts_with(root))
     {
         return Err(ServiceError::Invalid(
             "PATTERM_DATA_DIR must be outside the application installation so updates cannot replace its databases or terminal hosts"
@@ -309,7 +366,57 @@ fn check_data_dir(app_root: &Path, data: &Path) -> Result<(), ServiceError> {
     Ok(())
 }
 
-fn unit_path(path: &Path, name: &str) -> Result<String, ServiceError> {
+/// An absolute path with `..` resolved by name and every existing symlink
+/// followed, including a link whose target is missing. The deepest existing
+/// prefix is canonicalised; the missing tail stays as named.
+fn resolve_path(path: &Path) -> PathBuf {
+    let normal = crate::paths::normalise(path);
+    let mut parts: VecDeque<_> = normal
+        .components()
+        .map(|component| component.as_os_str().to_owned())
+        .collect();
+    let mut current = PathBuf::new();
+    let mut followed = 0;
+    while let Some(name) = parts.pop_front() {
+        if name == OsStr::new("/") {
+            current.push(Path::new("/"));
+            continue;
+        }
+        let candidate = current.join(&name);
+        let Ok(metadata) = std::fs::symlink_metadata(&candidate) else {
+            current = candidate;
+            continue;
+        };
+        if !metadata.file_type().is_symlink() {
+            current = candidate;
+            continue;
+        }
+        followed += 1;
+        if followed > 64 {
+            return normal;
+        }
+        let Ok(target) = std::fs::read_link(&candidate) else {
+            current = candidate;
+            continue;
+        };
+        let target = if target.is_absolute() {
+            target
+        } else {
+            current.join(target)
+        };
+        let target = crate::paths::normalise(&target);
+        let mut target_parts: VecDeque<_> = target
+            .components()
+            .map(|component| component.as_os_str().to_owned())
+            .collect();
+        target_parts.extend(parts);
+        parts = target_parts;
+        current = PathBuf::new();
+    }
+    std::fs::canonicalize(&current).unwrap_or(current)
+}
+
+fn directive_path(path: &Path, name: &str, glob: bool) -> Result<String, ServiceError> {
     let value = path
         .to_str()
         .ok_or_else(|| ServiceError::Invalid(format!("{name} is not valid UTF-8")))?;
@@ -319,10 +426,23 @@ fn unit_path(path: &Path, name: &str) -> Result<String, ServiceError> {
             "{name} must be an absolute path without surrounding whitespace or a trailing backslash"
         )));
     }
+    let mut value = value.to_owned();
+    if glob {
+        // EnvironmentFile is expanded as a glob by systemd, so a literal
+        // `[`, `]`, `*` or `?` in the path must not select a sibling.
+        value = value
+            .replace('\\', "\\\\")
+            .replace('[', "\\[")
+            .replace(']', "\\]")
+            .replace('*', "\\*")
+            .replace('?', "\\?");
+    }
     Ok(value.replace('%', "%%"))
 }
 
-fn exec_argument(path: &Path) -> Result<String, ServiceError> {
+/// The first ExecStart token is argv[0], not a shell word: `$` is literal
+/// there, while `%` is still a systemd specifier.
+fn exec_path(path: &Path) -> Result<String, ServiceError> {
     let value = path
         .to_str()
         .ok_or_else(|| ServiceError::Invalid("the server binary is not valid UTF-8".to_owned()))?;
@@ -338,7 +458,6 @@ fn exec_argument(path: &Path) -> Result<String, ServiceError> {
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
             .replace('%', "%%")
-            .replace('$', "$$")
     ))
 }
 
@@ -433,7 +552,7 @@ mod tests {
         );
         assert!(
             rendered.unit.contains(
-                "ExecStart=\"/tmp/project with %%n and $$HOME/target/release/patterm-server\"\n"
+                "ExecStart=\"/tmp/project with %%n and $HOME/target/release/patterm-server\"\n"
             ),
             "{}",
             rendered.unit
@@ -451,6 +570,40 @@ mod tests {
                 .contains("PATTERM_PUBLIC_ORIGIN=\"http://127.0.0.1:8787\"\n"),
             "{}",
             rendered.config
+        );
+    }
+
+    #[test]
+    fn tokens_fill_once_and_environment_file_escapes_globs() {
+        let rendered = render(
+            &options(
+                PathBuf::from("/tmp/preview [old] * ?"),
+                PathBuf::from("/tmp/project @ENV_FILE@ @SERVER@"),
+                PathBuf::from("/tmp/data"),
+            ),
+            &environment(),
+        )
+        .expect("the unit renders");
+        assert!(
+            rendered
+                .unit
+                .contains("WorkingDirectory=/tmp/project @ENV_FILE@ @SERVER@\n"),
+            "{}",
+            rendered.unit
+        );
+        assert!(
+            rendered
+                .unit
+                .contains("EnvironmentFile=/tmp/preview \\[old\\] \\* \\?/patterm.env\n"),
+            "{}",
+            rendered.unit
+        );
+        assert!(
+            rendered.unit.contains(
+                "ExecStart=\"/tmp/project @ENV_FILE@ @SERVER@/target/release/patterm-server\"\n"
+            ),
+            "{}",
+            rendered.unit
         );
     }
 
@@ -492,6 +645,36 @@ mod tests {
     }
 
     #[test]
+    fn data_aliases_into_the_install_are_refused() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let version = directory.path().join("patterm/versions/1.2.0");
+        std::fs::create_dir_all(&version).expect("the version directory");
+        let link = directory.path().join("state-link");
+        symlink(version.join("state"), &link).expect("the state link");
+        let error = render(
+            &options(directory.path().join("preview"), version.clone(), link),
+            &environment(),
+        )
+        .expect_err("a symlink alias is refused");
+        assert!(
+            error.to_string().contains("outside the application"),
+            "{error}"
+        );
+        let alias = directory
+            .path()
+            .join("other/../patterm/versions/1.2.0/state");
+        let error = render(
+            &options(directory.path().join("preview"), version, alias),
+            &environment(),
+        )
+        .expect_err("a dot-dot alias is refused");
+        assert!(
+            error.to_string().contains("outside the application"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_release_keeps_data_outside_its_versions() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let home = directory.path().join("patterm");
@@ -499,6 +682,23 @@ mod tests {
         std::fs::create_dir_all(&version).expect("the version directory");
         symlink("versions/1.2.0", home.join("current")).expect("the current symlink");
         assert_eq!(stable_root(&version), home.join("current"));
+        let explicit = render(
+            &options(
+                directory.path().join("explicit"),
+                version.clone(),
+                directory.path().join("data"),
+            ),
+            &environment(),
+        )
+        .expect("an explicit release renders through current");
+        assert!(
+            explicit.unit.contains(&format!(
+                "WorkingDirectory={}\n",
+                home.join("current").display()
+            )),
+            "{}",
+            explicit.unit
+        );
         let error = render(
             &options(
                 directory.path().join("preview"),
@@ -585,6 +785,16 @@ mod tests {
             assert!(render(&options, &environment()).is_err(), "{origin}");
         }
         options.public_origin = "https://patterm.example.com".to_owned();
+        assert!(render(&options, &environment()).is_ok());
+        options.public_origin = "http://127.0.0.1:9876".to_owned();
+        assert!(
+            render(&options, &environment()).is_err(),
+            "a local origin must name the listening port"
+        );
+        options.port = 80;
+        options.public_origin = "http://127.0.0.1:80".to_owned();
+        assert!(render(&options, &environment()).is_ok());
+        options.public_origin = "http://localhost".to_owned();
         assert!(render(&options, &environment()).is_ok());
         options.public_origin = "http://127.0.0.1:8787".to_owned();
         options.port = 0;

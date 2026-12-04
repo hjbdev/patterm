@@ -45,6 +45,19 @@ const RESTART_EXIT_CODE: u8 = 75;
 /// How long requests in flight get to finish once the server stops.
 const DRAIN: Duration = Duration::from_secs(10);
 
+/// Arguments are paths and flags the installer validates as text. Refuse an
+/// unrepresentable one instead of letting `std::env::args` panic.
+fn utf8_args() -> anyhow::Result<Vec<String>> {
+    std::env::args_os()
+        .enumerate()
+        .map(|(index, argument)| {
+            argument
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("argument {} is not valid UTF-8", index + 1))
+        })
+        .collect()
+}
+
 fn main() -> ExitCode {
     // Files the server creates are this user's alone.
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
@@ -55,15 +68,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let command = std::env::args().nth(1);
+    let args = match utf8_args() {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("{error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let command = args.get(1).map(String::as_str);
     let result = runtime.block_on(async {
-        match command.as_deref() {
+        match command {
             None | Some("serve") => serve().await,
             Some("migrate") => migrate().await.map(|()| 0),
             Some("migrate:status") => migration_status().await.map(|()| 0),
-            Some("import") => import(std::env::args().skip(2).collect()).await.map(|()| 0),
+            Some("import") => import(args[2..].to_vec()).await.map(|()| 0),
             Some("install-service") => {
-                patterm_server::service::install(std::env::args().skip(2).collect())
+                patterm_server::service::install(args[2..].to_vec())
                     .map(|()| 0)
                     .map_err(Into::into)
             }
