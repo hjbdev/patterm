@@ -18195,8 +18195,8 @@
     "priority": "high",
     "revision": 2,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:06:31.134Z",
-    "completed_at": "2026-12-04T00:06:31.134Z",
+    "updated_at": "2026-12-04T00:07:25.194Z",
+    "completed_at": "2026-12-04T00:07:25.194Z",
     "created_by_actor": "user",
     "assignments": [
      "session_orch",
@@ -18233,10 +18233,10 @@
   },
   "reply": {
    "result": {
-    "token": "abfde0c2-c171-4104-9c53-a7084857ef48",
+    "token": "88f6b34e-65fb-4e80-8f51-56b4c561a18b",
     "holder_actor": "session_orch",
     "holder_session_id": "session_orch",
-    "expires_at": 1796342851135
+    "expires_at": 1796342905197
    }
   }
  },
@@ -18250,7 +18250,7 @@
    }
   },
   "reply": {
-   "error": "Lease conflict: held by session_orch until 2026-12-04T00:07:31.135Z"
+   "error": "Lease conflict: held by session_orch until 2026-12-04T00:08:25.197Z"
   }
  },
  {
@@ -18335,15 +18335,15 @@
   },
   "reply": {
    "result": {
-    "id": "todo_f1bd6ad3-2fee-4432-8ea0-06258bc11047",
+    "id": "todo_a5837ac9-1df4-4529-8758-901418c8061b",
     "project_id": "project_alpha",
     "title": "New",
     "notes": "n",
     "status": "open",
     "priority": "high",
     "revision": 2,
-    "created_at": "2026-12-04T00:06:31.139Z",
-    "updated_at": "2026-12-04T00:06:31.140Z",
+    "created_at": "2026-12-04T00:07:25.208Z",
+    "updated_at": "2026-12-04T00:07:25.208Z",
     "completed_at": null,
     "created_by_actor": "session_orch",
     "assignments": [
@@ -18374,7 +18374,7 @@
     "priority": "medium",
     "revision": 4,
     "created_at": "2026-12-01T02:00:01.000Z",
-    "updated_at": "2026-12-04T00:06:31.141Z",
+    "updated_at": "2026-12-04T00:07:25.211Z",
     "completed_at": null,
     "created_by_actor": "session_orch",
     "assignments": [
@@ -18390,7 +18390,7 @@
     "lease": {
      "holder_actor": "session_orch",
      "holder_session_id": "session_orch",
-     "expires_at": 1796342851135
+     "expires_at": 1796342905197
     },
     "blocked": false
    }
@@ -18416,7 +18416,7 @@
     "priority": "medium",
     "revision": 4,
     "created_at": "2026-12-01T02:00:01.000Z",
-    "updated_at": "2026-12-04T00:06:31.141Z",
+    "updated_at": "2026-12-04T00:07:25.211Z",
     "completed_at": null,
     "created_by_actor": "session_orch",
     "assignments": [
@@ -18432,7 +18432,7 @@
     "lease": {
      "holder_actor": "session_orch",
      "holder_session_id": "session_orch",
-     "expires_at": 1796342851135
+     "expires_at": 1796342905197
     },
     "blocked": false
    }
@@ -18451,14 +18451,14 @@
    "result": {
     "items": [
      {
-      "id": "todo_f1bd6ad3-2fee-4432-8ea0-06258bc11047",
+      "id": "todo_a5837ac9-1df4-4529-8758-901418c8061b",
       "project_id": "project_alpha",
       "title": "New",
       "status": "open",
       "priority": "high",
       "revision": 2,
-      "created_at": "2026-12-04T00:06:31.139Z",
-      "updated_at": "2026-12-04T00:06:31.140Z",
+      "created_at": "2026-12-04T00:07:25.208Z",
+      "updated_at": "2026-12-04T00:07:25.208Z",
       "completed_at": null,
       "assignments": [
        "user"
@@ -18475,8 +18475,8 @@
       "priority": "high",
       "revision": 2,
       "created_at": "2026-12-01T02:00:00.000Z",
-      "updated_at": "2026-12-04T00:06:31.134Z",
-      "completed_at": "2026-12-04T00:06:31.134Z",
+      "updated_at": "2026-12-04T00:07:25.194Z",
+      "completed_at": "2026-12-04T00:07:25.194Z",
       "assignments": [
        "session_orch",
        "user"
@@ -18493,7 +18493,7 @@
       "priority": "medium",
       "revision": 4,
       "created_at": "2026-12-01T02:00:01.000Z",
-      "updated_at": "2026-12-04T00:06:31.141Z",
+      "updated_at": "2026-12-04T00:07:25.211Z",
       "completed_at": null,
       "assignments": [
        "session_orch"
@@ -18508,7 +18508,7 @@
       "lease": {
        "holder_actor": "session_orch",
        "holder_session_id": "session_orch",
-       "expires_at": 1796342851135
+       "expires_at": 1796342905197
       },
       "blocked": false
      },
@@ -18695,7 +18695,7 @@
     "status": "active",
     "revision": 3,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:06:31.148Z",
+    "updated_at": "2026-12-04T00:07:25.238Z",
     "created_by_actor": "user"
    }
   }
@@ -18736,7 +18736,7 @@
     "status": "archived",
     "revision": 4,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:06:31.150Z",
+    "updated_at": "2026-12-04T00:07:25.241Z",
     "created_by_actor": "user"
    }
   }
@@ -18829,7 +18829,7 @@
   },
   "reply": {
    "result": {
-    "id": "reference_bc1efcac-1fe6-4079-b55c-45fb1fe7f158",
+    "id": "reference_9fb58c0f-2c59-40d8-994b-5d794aa2d4aa",
     "project_id": "project_alpha",
     "url": "https://example.com/b?q=1#frag",
     "provider": "generic",
@@ -18838,8 +18838,8 @@
     "identifier": null,
     "title": "Preview",
     "revision": 1,
-    "created_at": "2026-12-04T00:06:31.155Z",
-    "updated_at": "2026-12-04T00:06:31.155Z"
+    "created_at": "2026-12-04T00:07:25.255Z",
+    "updated_at": "2026-12-04T00:07:25.255Z"
    }
   }
  },
@@ -18857,7 +18857,7 @@
   },
   "reply": {
    "result": {
-    "id": "reference_bc1efcac-1fe6-4079-b55c-45fb1fe7f158",
+    "id": "reference_9fb58c0f-2c59-40d8-994b-5d794aa2d4aa",
     "project_id": "project_alpha",
     "url": "https://example.com/b?q=1#frag",
     "provider": "generic",
@@ -18866,8 +18866,8 @@
     "identifier": null,
     "title": "Preview",
     "revision": 1,
-    "created_at": "2026-12-04T00:06:31.155Z",
-    "updated_at": "2026-12-04T00:06:31.155Z"
+    "created_at": "2026-12-04T00:07:25.255Z",
+    "updated_at": "2026-12-04T00:07:25.255Z"
    }
   }
  },
@@ -18953,7 +18953,7 @@
       "updated_at": "2026-12-01T02:00:00.000Z"
      },
      {
-      "id": "reference_bc1efcac-1fe6-4079-b55c-45fb1fe7f158",
+      "id": "reference_9fb58c0f-2c59-40d8-994b-5d794aa2d4aa",
       "project_id": "project_alpha",
       "url": "https://example.com/b?q=1#frag",
       "provider": "generic",
@@ -18962,8 +18962,8 @@
       "identifier": null,
       "title": "Preview",
       "revision": 1,
-      "created_at": "2026-12-04T00:06:31.155Z",
-      "updated_at": "2026-12-04T00:06:31.155Z"
+      "created_at": "2026-12-04T00:07:25.255Z",
+      "updated_at": "2026-12-04T00:07:25.255Z"
      }
     ],
     "total": 2
@@ -19009,7 +19009,7 @@
     "title": "Renamed",
     "revision": 2,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:06:31.160Z"
+    "updated_at": "2026-12-04T00:07:25.268Z"
    }
   }
  },
@@ -19051,8 +19051,8 @@
        "priority": "high",
        "revision": 2,
        "created_at": "2026-12-01T02:00:00.000Z",
-       "updated_at": "2026-12-04T00:06:31.134Z",
-       "completed_at": "2026-12-04T00:06:31.134Z",
+       "updated_at": "2026-12-04T00:07:25.194Z",
+       "completed_at": "2026-12-04T00:07:25.194Z",
        "assignments": [
         "session_orch",
         "user"
@@ -19071,7 +19071,7 @@
     "references": {
      "items": [
       {
-       "id": "reference_bc1efcac-1fe6-4079-b55c-45fb1fe7f158",
+       "id": "reference_9fb58c0f-2c59-40d8-994b-5d794aa2d4aa",
        "project_id": "project_alpha",
        "url": "https://example.com/b?q=1#frag",
        "provider": "generic",
@@ -19080,8 +19080,8 @@
        "identifier": null,
        "title": "Preview",
        "revision": 1,
-       "created_at": "2026-12-04T00:06:31.155Z",
-       "updated_at": "2026-12-04T00:06:31.155Z"
+       "created_at": "2026-12-04T00:07:25.255Z",
+       "updated_at": "2026-12-04T00:07:25.255Z"
       }
      ],
      "total": 1
@@ -19148,8 +19148,8 @@
   },
   "reply": {
    "result": {
-    "id": "decision_5a89f03f-da4c-4d3b-aaa4-dd588f0e2b58",
-    "created_at": "2026-12-04T00:06:31.168Z"
+    "id": "decision_0bd97492-b644-4936-89f2-7a5419331992",
+    "created_at": "2026-12-04T00:07:25.413Z"
    }
   }
  },
@@ -19195,7 +19195,7 @@
       "created_at": "2026-12-01T02:00:00.000Z"
      },
      {
-      "id": "decision_5a89f03f-da4c-4d3b-aaa4-dd588f0e2b58",
+      "id": "decision_0bd97492-b644-4936-89f2-7a5419331992",
       "project_id": "project_alpha",
       "session_id": "session_orch",
       "created_by_actor": "session_orch",
@@ -19205,7 +19205,7 @@
       "evidence": "commit abc1234",
       "result": "kept",
       "supersedes_id": "decision_a",
-      "created_at": "2026-12-04T00:06:31.168Z"
+      "created_at": "2026-12-04T00:07:25.413Z"
      }
     ],
     "total": 2
@@ -25568,7 +25568,7 @@
       "project_id": "project_alpha",
       "title": "worktree.created",
       "preview": "agent\n[parser].rs [parser] [parser]",
-      "score": -1.593220338983051e-06,
+      "score": -0.000001593220338983051,
       "target": {
        "project_id": "project_alpha",
        "tab": "timeline",
@@ -25581,7 +25581,7 @@
       "project_id": "project_alpha",
       "title": "claude child",
       "preview": "claude\nchild\nreview the [parser]",
-      "score": -1.0648815653964983e-06,
+      "score": -0.0000010648815653964983,
       "target": {
        "project_id": "project_alpha",
        "tab": "agents",
@@ -25594,7 +25594,7 @@
       "project_id": "project_alpha",
       "title": "agent.status_set",
       "preview": "agent\nlabel_id\nblocked\nname\nBlocked on the [parser]",
-      "score": -8.711036225779276e-07,
+      "score": -8.711036225779276e-7,
       "target": {
        "project_id": "project_alpha",
        "tab": "timeline",
@@ -25610,7 +25610,7 @@
        "project_id": "project_alpha",
        "title": "worktree.created",
        "preview": "agent\n[parser].rs [parser] [parser]",
-       "score": -1.593220338983051e-06,
+       "score": -0.000001593220338983051,
        "target": {
         "project_id": "project_alpha",
         "tab": "timeline",
@@ -25623,7 +25623,7 @@
        "project_id": "project_alpha",
        "title": "agent.status_set",
        "preview": "agent\nlabel_id\nblocked\nname\nBlocked on the [parser]",
-       "score": -8.711036225779276e-07,
+       "score": -8.711036225779276e-7,
        "target": {
         "project_id": "project_alpha",
         "tab": "timeline",
@@ -25638,7 +25638,7 @@
        "project_id": "project_alpha",
        "title": "claude child",
        "preview": "claude\nchild\nreview the [parser]",
-       "score": -1.0648815653964983e-06,
+       "score": -0.0000010648815653964983,
        "target": {
         "project_id": "project_alpha",
         "tab": "agents",
@@ -25672,7 +25672,7 @@
       "project_id": "project_alpha",
       "title": "claude child",
       "preview": "claude\nchild\nreview the [parser]",
-      "score": -1.0648815653964983e-06,
+      "score": -0.0000010648815653964983,
       "target": {
        "project_id": "project_alpha",
        "tab": "agents",
@@ -25688,7 +25688,7 @@
        "project_id": "project_alpha",
        "title": "claude child",
        "preview": "claude\nchild\nreview the [parser]",
-       "score": -1.0648815653964983e-06,
+       "score": -0.0000010648815653964983,
        "target": {
         "project_id": "project_alpha",
         "tab": "agents",
