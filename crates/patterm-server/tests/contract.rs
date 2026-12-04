@@ -1079,6 +1079,18 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         .await
         .expect("fixture")
         .expect("MCP socket");
+    // The memory review reads history; the TypeScript server had an empty one.
+    let history = patterm_history::History::open(
+        &server._data.path().join("history.db"),
+        patterm_history::Options::default(),
+    )
+    .await
+    .expect("history.db");
+    server
+        .app
+        .resolve::<patterm_server::memory::review::MemoryReview>()
+        .await
+        .set_history(Some(std::sync::Arc::new(history)));
     let registered: Vec<String> = tools.offered().map(str::to_owned).collect();
 
     let cases: Vec<serde_json::Value> = serde_json::from_str(MCP_GOLDENS).expect("goldens");

@@ -1228,5 +1228,445 @@
     "project_id": "project_beta"
    }
   }
+ },
+ {
+  "name": "assistant_memory_read empty",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "setup": "insert into settings (key, value, updated_at) values ('assistant.memory.revision.v1', '1', '2026-12-01T00:00:00.000Z') on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at"
+ },
+ {
+  "name": "catalog for the assistant",
+  "request": {
+   "op": "catalog",
+   "identity": "identity-assistant"
+  },
+  "setup": "\ninsert or ignore into projects (id, name, path, created_at, updated_at, kind) values\n  ('project_assistant', 'Assistant', '/tmp/patterm-goldens-assistant', '2026-12-01T00:00:02.000Z', '2026-12-01T00:00:02.000Z', 'assistant');\ninsert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity, display_name) values\n  ('session_assistant', 'project_assistant', null, 'codex', 'assistant', '2026-12-01T01:00:04.000Z', '/tmp/patterm-goldens-assistant', 'identity-assistant', 'Assistant'),\n  ('session_nobot', 'project_alpha', null, 'codex', 'bot', '2026-12-01T01:00:05.000Z', '/tmp/patterm-goldens-assistant', 'identity-nobot', 'No bot');\ninsert into assistant_memory (id, text, importance, project_id, fact_at, recorded_at, revision, status, replaced_by, bot_id, author_role, author_name, author_session_id, author_harness, evidence) values\n  ('memory_a', 'Alpha uses pnpm for installs', 'medium', 'project_alpha', '2026-11-01T09:00:00.000Z', '2026-11-01T09:00:00.000Z', 1, 'active', null, null, 'agent', 'Orchestrator', 'session_orch', 'codex', null),\n  ('memory_d', 'Alpha used npm', 'medium', 'project_alpha', '2026-10-20T09:00:00.000Z', '2026-10-20T09:00:00.000Z', 1, 'replaced', 'memory_a', null, 'agent', 'Orchestrator', 'session_orch', 'codex', null),\n  ('memory_b', 'The owner prefers British English', 'high', null, '2026-10-01T09:00:00.000Z', '2026-10-01T09:00:00.000Z', 2, 'active', null, null, 'assistant', null, null, 'claude', 'conversation_1'),\n  ('memory_c', 'Beta deploys on \"Fridays\"', 'low', 'project_beta', '2026-11-15T09:00:00.000Z', '2026-11-15T09:00:00.000Z', 3, 'active', null, 'helper', 'bot', 'helper', null, 'opencode', null);\ninsert into settings (key, value, updated_at) values ('assistant.memory.revision.v1', '3', '2026-11-15T09:00:00.000Z')\n  on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at\n"
+ },
+ {
+  "name": "assistant_memory_read orchestrator",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "assistant_memory_read assistant",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-assistant",
+   "args": {}
+  }
+ },
+ {
+  "name": "assistant_memory_read since a revision",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {
+    "since_revision": 1
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_read future revision",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {
+    "since_revision": 99
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_read bad revision",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {
+    "since_revision": -1
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_read bot without a bot",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-nobot",
+   "args": {}
+  }
+ },
+ {
+  "name": "assistant_memory_search words",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "query": "Alpha pnpm"
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_search with history",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "query": "alpha",
+    "history": true
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_search short words",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "query": "a"
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_search ids",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "ids": [
+     "memory_c",
+     "memory_d"
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_search workspace notes",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "query": "owner english beta",
+    "project_id": null
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_search one project",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "query": "beta fridays",
+    "project_id": "project_beta",
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write duplicate note",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "lines": [
+     {
+      "text": "  Alpha uses pnpm for installs ",
+      "importance": "medium",
+      "project_id": "project_alpha"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write unknown project",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "lines": [
+     {
+      "text": "Nope",
+      "importance": "low",
+      "project_id": "project_nope"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write assistant project",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "lines": [
+     {
+      "text": "Nope",
+      "importance": "low",
+      "project_id": "project_assistant"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write stale replacement",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "mode": "supersede",
+    "lines": [],
+    "replaces": [
+     "memory_d"
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write mixed group",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "mode": "compress",
+    "lines": [],
+    "replaces": [
+     "memory_a",
+     "memory_b"
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write changes scope",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "mode": "supersede",
+    "lines": [
+     {
+      "text": "Beta deploys on Thursdays",
+      "importance": "high",
+      "project_id": null
+     }
+    ],
+    "replaces": [
+     "memory_c"
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write too many lines",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "lines": [
+     {
+      "text": "n0",
+      "importance": "low"
+     },
+     {
+      "text": "n1",
+      "importance": "low"
+     },
+     {
+      "text": "n2",
+      "importance": "low"
+     },
+     {
+      "text": "n3",
+      "importance": "low"
+     },
+     {
+      "text": "n4",
+      "importance": "low"
+     },
+     {
+      "text": "n5",
+      "importance": "low"
+     },
+     {
+      "text": "n6",
+      "importance": "low"
+     },
+     {
+      "text": "n7",
+      "importance": "low"
+     },
+     {
+      "text": "n8",
+      "importance": "low"
+     },
+     {
+      "text": "n9",
+      "importance": "low"
+     },
+     {
+      "text": "n10",
+      "importance": "low"
+     },
+     {
+      "text": "n11",
+      "importance": "low"
+     },
+     {
+      "text": "n12",
+      "importance": "low"
+     },
+     {
+      "text": "n13",
+      "importance": "low"
+     },
+     {
+      "text": "n14",
+      "importance": "low"
+     },
+     {
+      "text": "n15",
+      "importance": "low"
+     },
+     {
+      "text": "n16",
+      "importance": "low"
+     },
+     {
+      "text": "n17",
+      "importance": "low"
+     },
+     {
+      "text": "n18",
+      "importance": "low"
+     },
+     {
+      "text": "n19",
+      "importance": "low"
+     },
+     {
+      "text": "n20",
+      "importance": "low"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write forget",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "mode": "supersede",
+    "lines": [],
+    "replaces": [
+     "memory_c"
+    ],
+    "evidence": "conversation_2"
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_read after forgetting",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {
+    "since_revision": 4
+   }
+  }
+ },
+ {
+  "name": "memory_review_activity orchestrator",
+  "request": {
+   "tool": "memory_review_activity",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "memory_review_checkpoint before activity",
+  "request": {
+   "tool": "memory_review_checkpoint",
+   "identity": "identity-assistant",
+   "args": {}
+  }
+ },
+ {
+  "name": "memory_review_activity bad max_bytes",
+  "request": {
+   "tool": "memory_review_activity",
+   "identity": "identity-assistant",
+   "args": {
+    "max_bytes": 10
+   }
+  }
+ },
+ {
+  "name": "memory_review_activity assistant",
+  "request": {
+   "tool": "memory_review_activity",
+   "identity": "identity-assistant",
+   "args": {}
+  }
+ },
+ {
+  "name": "memory_review_checkpoint assistant",
+  "request": {
+   "tool": "memory_review_checkpoint",
+   "identity": "identity-assistant",
+   "args": {}
+  }
+ },
+ {
+  "name": "memory_review_checkpoint twice",
+  "request": {
+   "tool": "memory_review_checkpoint",
+   "identity": "identity-assistant",
+   "args": {}
+  }
+ },
+ {
+  "name": "assistant_memory_read disabled",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "setup": "insert into settings (key, value, updated_at) values ('bots.v1', '{\"bots\": [{\"id\": \"assistant\", \"name\": \"Assistant\", \"harness\": \"codex\", \"avatar\": {\"kind\": \"mark\", \"look\": {\"color\": \"graphite\", \"shape\": \"circle\", \"finish\": \"soft\", \"marking\": \"none\", \"eyes\": \"sparkle\", \"mouth\": \"smile\", \"cheeks\": false, \"hat\": \"none\", \"accent\": \"violet\", \"idle\": \"blink\"}}, \"purview\": {\"kind\": \"all\"}, \"memory\": false}], \"userName\": null}', '2026-12-01T00:00:00.000Z') on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at"
+ },
+ {
+  "name": "assistant_memory_write disabled",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "lines": [
+     {
+      "text": "Off",
+      "importance": "low"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_read enabled again",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {
+    "since_revision": 5
+   }
+  },
+  "setup": "delete from settings where key = 'bots.v1'"
  }
 ]
