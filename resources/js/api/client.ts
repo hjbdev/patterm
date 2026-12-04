@@ -146,6 +146,17 @@ export const notificationsApi = {
   updateSettings: (value: NotificationSettings, host?: Host) => apiRequest<NotificationSettings>('PUT', on('/api/settings/notifications', host), value)
 };
 
+// A paired host's notification settings: typed routes only on a renderer
+// that advertises them; TypeScript and Electron keep the MCP tool call.
+export const pairedNotificationSettings = {
+  get: (host: string, typedApi: boolean): Promise<unknown> =>
+    typedApi ? notificationsApi.settings(host) : window.patterm.call('settings_notifications_get', {}, host),
+  save: (value: NotificationSettings, host: string, typedApi: boolean): Promise<unknown> =>
+    typedApi ? notificationsApi.updateSettings(value, host) : window.patterm.call('settings_notifications_update', value, host),
+  test: (host: string, typedApi: boolean): Promise<unknown> =>
+    typedApi ? notificationsApi.test(host) : window.patterm.call('notifications_test', {}, host)
+};
+
 // Web Push to the owner's devices.
 export const pushApi = {
   key: () => apiRequest<PushPublicKey>('GET', '/api/push/key'),

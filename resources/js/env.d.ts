@@ -32,6 +32,8 @@ declare global {
     };
     patterm: {
       runtime?: 'browser' | 'desktop';
+      // The Rust server's page advertises the typed API; absent elsewhere.
+      typedApi?: boolean;
       connectionState?(): 'connecting' | 'connected' | 'disconnected';
       onConnectionChanged?(handler: (state: 'connecting' | 'connected' | 'disconnected') => void): () => void;
       onTerminalControl?(handler: (state: { processId: string; controlling: boolean }) => void): () => void;

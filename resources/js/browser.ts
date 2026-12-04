@@ -19,6 +19,11 @@ type ServerSession = { password_set: boolean; signed_in: boolean; tailnet: boole
 // served without it, such as the dev server's, asks.
 export const browserSession: Promise<ServerSession | null> = window.patterm ? Promise.resolve(null) : embeddedSession() ?? readSession();
 
+// The Rust server advertises its typed API in the page it serves. A
+// TypeScript-served page and Electron have no marker, so they keep the MCP
+// tool calls. Read once, before any request chooses a transport.
+const typedApi = document.querySelector<HTMLMetaElement>('meta[name="patterm-typed-api"]')?.content === '1';
+
 if (!window.patterm) window.patterm = createBrowserApi();
 
 function embeddedSession(): Promise<ServerSession> | null {
@@ -262,6 +267,7 @@ function createBrowserApi(): Window['patterm'] {
 
   return {
     runtime: 'browser',
+    typedApi,
     connectionState: () => state,
     onConnectionChanged: (handler) => { handler(state); return listen(connections, handler); },
     onTerminalControl: (handler) => {

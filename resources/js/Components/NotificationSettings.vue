@@ -51,7 +51,7 @@
 import { computed, onMounted, ref } from 'vue';
 import { toast } from 'vue-sonner';
 import { notificationSettingsInput, type NotificationCategory } from '../../../app/Services/NotificationSettings';
-import { notificationsApi } from '../api/client';
+import { pairedNotificationSettings } from '../api/client';
 import { setNotificationToasts } from '../Composables/useNotifications';
 import { autosave } from '../Composables/useSettingsAutosave';
 import { Button } from './ui/button';
@@ -86,9 +86,9 @@ const URGENCY: Array<{ value: 'low' | 'normal' | 'high'; label: string; short: s
 ];
 
 const host = useSettingsHost().value;
-// The Rust browser reaches a paired host's settings through the typed route.
-// Electron keeps its MCP call, which the desktop app's IPC serves.
-const rustBrowser = window.patterm.runtime === 'browser';
+// The Rust server's page advertises the typed API before any request; TS and
+// Electron have no marker and keep the MCP call.
+const typedApi = window.patterm.typedApi === true;
 const draft = ref(notificationSettingsInput.parse({}));
 const loading = ref(true);
 const busy = ref(false);
@@ -96,7 +96,7 @@ const error = ref('');
 const devices = ref<Device[]>([]);
 const currentEndpoint = ref<string | null>(null);
 // The shell shows native notifications itself, as the desktop app did.
-const isBrowser = rustBrowser && !window.pattermShell;
+const isBrowser = window.patterm.runtime === 'browser' && !window.pattermShell;
 const pushSupported = isBrowser && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 const subscribed = computed(() => Boolean(currentEndpoint.value && devices.value.some((device) => device.endpoint === currentEndpoint.value)));
 const standalone = window.matchMedia?.('(display-mode: standalone)').matches;
@@ -113,9 +113,7 @@ const deviceHint = computed(() => {
 onMounted(async () => {
   try {
     draft.value = notificationSettingsInput.parse(await (host
-      ? rustBrowser
-        ? notificationsApi.settings(host)
-        : window.patterm.call('settings_notifications_get', {}, host)
+      ? pairedNotificationSettings.get(host, typedApi)
       : window.patterm.notificationSettings()));
     if (!host && isBrowser) await loadDevices();
   } catch { error.value = 'Could not load notification settings. Close and reopen Settings to retry.'; }
@@ -129,9 +127,7 @@ function save(key: string): void {
   void autosave(key, async () => {
     const payload = notificationSettingsInput.parse(draft.value);
     const saved = notificationSettingsInput.parse(await (host
-      ? rustBrowser
-        ? notificationsApi.updateSettings(payload, host)
-        : window.patterm.call('settings_notifications_update', payload, host)
+      ? pairedNotificationSettings.save(payload, host, typedApi)
       : window.patterm.notificationSettingsUpdate(payload)));
     if (current !== revision) return;
     draft.value = saved;
@@ -143,9 +139,7 @@ async function sendTest(): Promise<void> {
   error.value = '';
   try {
     await (host
-      ? rustBrowser
-        ? notificationsApi.test(host)
-        : window.patterm.call('notifications_test', {}, host)
+      ? pairedNotificationSettings.test(host, typedApi)
       : window.patterm.notificationTest());
     toast('Test notification sent', { description: 'Switch away from Patterm within five seconds to see a desktop or push notification.' });
   } catch (caught) { error.value = caught instanceof Error ? caught.message : 'The test notification was not sent.'; }

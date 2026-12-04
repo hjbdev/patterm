@@ -129,11 +129,14 @@ fn with_session(index: &str, session: &str) -> String {
         .replace('"', "&quot;")
         .replace('<', "&lt;");
     let meta = format!(r#"<meta name="patterm-session" content="{escaped}" />"#);
+    // The rendered client uses typed routes only where this Rust server
+    // serves it; a TypeScript-served or Electron page has no such marker.
+    let typed_api = r#"<meta name="patterm-typed-api" content="1" />"#;
     // The build links its files relatively, as Electron's file protocol needs.
     index
         .replace(r#"src="./"#, r#"src="/"#)
         .replace(r#"href="./"#, r#"href="/"#)
-        .replacen("</head>", &format!("{meta}</head>"), 1)
+        .replacen("</head>", &format!("{typed_api}{meta}</head>"), 1)
 }
 
 fn content_type(file: &Path) -> &'static str {
@@ -156,4 +159,25 @@ fn no_store(mut response: Response) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rust_page_advertises_the_typed_api_beside_its_session() {
+        let page = with_session(
+            "<html><head></head><body></body></html>",
+            r#"{"password_set":false,"signed_in":true,"tailnet":false}"#,
+        );
+        assert!(
+            page.contains(r#"<meta name="patterm-typed-api" content="1" />"#),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"<meta name="patterm-session" content="{"#),
+            "{page}"
+        );
+    }
 }
