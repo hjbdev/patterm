@@ -13,6 +13,7 @@ pub mod close_requests;
 pub mod listeners;
 pub mod text;
 
+use futures_util::future::BoxFuture;
 use laravel::db;
 use laravel::event::Event;
 use laravel::time::{SignedDuration, Timestamp};
@@ -170,6 +171,19 @@ async fn process_context(process_id: &str) -> laravel::Result<Option<ProcessCont
 /// Raises a notice: records it for the user, folds it into an open one, or
 /// routes a child agent's request to its parent.
 pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Result<Raised> {
+    raise_admitted(messages, input, || Box::pin(async { Ok(true) })).await
+}
+
+/// [`raise`] with a guard evaluated in its writer transaction. A retry,
+/// project or setting check here cannot race the insert it admits.
+pub(crate) async fn raise_admitted<F>(
+    messages: &AgentMessages,
+    input: Raise<'_>,
+    admit: F,
+) -> laravel::Result<Raised>
+where
+    F: FnOnce() -> BoxFuture<'static, laravel::Result<bool>> + Send,
+{
     let process = match input.process_id {
         Some(id) => match process_context(id).await? {
             Some(process) => Some(process),
@@ -322,6 +336,9 @@ pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Resul
     let at = iso(now);
 
     let outcome = db::transaction(async |_| {
+        if !admit().await? {
+            return Ok(Outcome::Suppressed);
+        }
         let connection = db::connection(APP)?;
         let held = may_hold
             && match project_id.as_deref() {
@@ -443,6 +460,7 @@ pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Resul
     .await?;
 
     match outcome {
+        Outcome::Suppressed => Ok(Raised::Suppressed),
         Outcome::Updated { id, changed } => {
             let notification = changed_record(&id, false).await?;
             if let Some(process) = process.as_ref().filter(|_| child)
@@ -468,6 +486,7 @@ pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Resul
 }
 
 enum Outcome {
+    Suppressed,
     Updated {
         id: String,
         changed: bool,

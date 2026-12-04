@@ -156,6 +156,14 @@ fn now_ms() -> i64 {
     laravel::time::Timestamp::now().as_millisecond()
 }
 
+/// A deletion changes history rows without moving the usage marker, so the
+/// usage and alert attribution caches must not outlive it.
+async fn forget_usage_history() {
+    if let Ok(usage) = laravel::resolve::<crate::usage::Usage>().await {
+        usage.invalidate_history();
+    }
+}
+
 fn parse_ms(iso: &str) -> i64 {
     iso.parse::<laravel::time::Timestamp>()
         .map_or(0, |timestamp| timestamp.as_millisecond())
@@ -418,6 +426,7 @@ impl ImportQueue {
                     .reset_imports()
                     .await
                     .map_err(|e| message(&e))?;
+                forget_usage_history().await;
                 if !reimport {
                     return Ok(json!({ "deletedConversations": deleted }));
                 }
@@ -438,6 +447,7 @@ impl ImportQueue {
                     .delete_conversation(id)
                     .await
                     .map_err(|e| message(&e))?;
+                forget_usage_history().await;
                 Ok(json!({ "deleted": deleted }))
             }
             Action::DeleteProjectHistory(project_id) => {
@@ -446,6 +456,7 @@ impl ImportQueue {
                     .delete_project_history(project_id)
                     .await
                     .map_err(|e| message(&e))?;
+                forget_usage_history().await;
                 Ok(json!({ "deletedConversations": deleted }))
             }
         }

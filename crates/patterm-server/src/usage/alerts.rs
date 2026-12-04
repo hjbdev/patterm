@@ -1,16 +1,20 @@
 //! Runaway quota alerts, from TypeScript `UsageAlertService`: tells the owner
 //! once per thread and weekly window when one thread burns a quota fast.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use laravel::db;
+use patterm_history::History;
 use patterm_protocol::notifications::{NotificationKind, NotificationSource, NotificationUrgency};
 use patterm_protocol::usage::{QuotaThread, UsageLimit, UsagePlanSettings};
 
 use super::time::{now_ms, parse_ms};
 use crate::agent_messages::AgentMessages;
-use crate::database::APP_READ;
+use crate::database::APP;
+use crate::history::HistoryService;
 use crate::notifications::{self, Dedupe, Raise, Raised};
 use crate::settings;
 
@@ -61,34 +65,49 @@ async fn check_once() -> laravel::Result<usize> {
     if !settings::read::<UsagePlanSettings>().await?.runaway_alerts {
         return Ok(0);
     }
+    let history = match laravel::resolve::<HistoryService>().await {
+        Ok(service) => service.get().ok().map(|running| running.history.clone()),
+        Err(_) => None,
+    };
+    // Attribution lives in history; without it there is nothing to qualify.
+    let Some(history) = history else {
+        return Ok(0);
+    };
     let usage = laravel::resolve::<crate::usage::Usage>().await?;
     let now = now_ms();
     let limits = usage.current_limits(now).await?;
-    check_limits(&limits, now).await
+    check_limits(&limits, now, history).await
 }
 
-async fn check_limits(limits: &[UsageLimit], now: i64) -> laravel::Result<usize> {
+async fn check_limits(
+    limits: &[UsageLimit],
+    now: i64,
+    history: Arc<History>,
+) -> laravel::Result<usize> {
     let messages = laravel::resolve::<AgentMessages>().await?;
     let mut raised = 0;
     for limit in limits {
-        let Some(history) = limit.history.as_ref() else {
+        let Some(history_window) = limit.history.as_ref() else {
             continue;
         };
-        if history.length_minutes < MIN_WINDOW_MINUTES {
+        if history_window.length_minutes < MIN_WINDOW_MINUTES {
             continue;
         }
-        let Some(attribution) = history.attribution.as_ref() else {
+        let Some(attribution) = history_window.attribution.as_ref() else {
             continue;
         };
         for thread in &attribution.threads {
             let Some(reason) = runaway(thread, now) else {
                 continue;
             };
-            let key = dedupe_key(limit, &history.start, thread);
-            if notification_exists(&key).await? {
-                continue;
-            }
-            let project_id = project(thread.project_id.as_deref()).await?;
+            let key = dedupe_key(limit, &history_window.start, thread);
+            let project_id = thread.project_id.clone();
+            let admitted = admission(
+                history.clone(),
+                project_id.clone(),
+                thread.conversation_id.clone(),
+                key.clone(),
+            );
             let title = title(limit, thread);
             let body = describe(limit, thread, reason, now);
             let mut input = Raise::new(NotificationSource::System, NotificationKind::Attention);
@@ -97,16 +116,65 @@ async fn check_limits(limits: &[UsageLimit], now: i64) -> laravel::Result<usize>
             input.title = Some(&title);
             input.body = Some(&body);
             input.dedupe = Dedupe::Key(key);
-            if matches!(
-                notifications::raise(&messages, input).await?,
-                Raised::Suppressed | Raised::RoutedToParent { .. }
-            ) {
+            let admit = move || Box::pin(admitted) as BoxFuture<'static, laravel::Result<bool>>;
+            let outcome = match notifications::raise_admitted(&messages, input, admit).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    // A project deleted after commit can cascade the record
+                    // before it is read back; other candidates still run.
+                    tracing::debug!(%error, harness = %limit.harness, "a runaway usage alert could not be raised");
+                    continue;
+                }
+            };
+            if matches!(outcome, Raised::Suppressed | Raised::RoutedToParent { .. }) {
                 continue;
             }
             raised += 1;
         }
     }
     Ok(raised)
+}
+
+/// The alert's tenant, dedupe and opt-in, checked on the writer transaction
+/// that inserts it. A cache can still name a deleted conversation or project;
+/// that candidate is skipped rather than becoming a global notice.
+async fn admission(
+    history: Arc<History>,
+    project: Option<String>,
+    conversation: String,
+    key: String,
+) -> laravel::Result<bool> {
+    if !settings::read_on::<UsagePlanSettings>(APP)
+        .await?
+        .runaway_alerts
+    {
+        return Ok(false);
+    }
+    if let Some(project) = project.as_deref() {
+        let found: Option<i64> = db::connection(APP)?
+            .query("select 1 from projects where id = ?")
+            .bind(project)
+            .scalar()
+            .await?;
+        if found.is_none() {
+            return Ok(false);
+        }
+    }
+    let found: Option<i64> = db::connection(APP)?
+        .query("select 1 from notifications where dedupe_key = ? limit 1")
+        .bind(&key)
+        .scalar()
+        .await?;
+    if found.is_some() {
+        return Ok(false);
+    }
+    // A project-less conversation can be valid; only skip when history no
+    // longer has the conversation at all.
+    Ok(history
+        .reader()
+        .find_conversation(&conversation)
+        .await?
+        .is_some())
 }
 
 fn runaway(thread: &QuotaThread, now: i64) -> Option<Reason> {
@@ -126,27 +194,6 @@ fn dedupe_key(limit: &UsageLimit, start: &str, thread: &QuotaThread) -> String {
         "usage-runaway:{}:{}:{start}:{}",
         limit.harness, limit.label, thread.conversation_id
     )
-}
-
-async fn notification_exists(key: &str) -> laravel::Result<bool> {
-    let found: Option<i64> = db::connection(APP_READ)?
-        .query("select 1 from notifications where dedupe_key = ? limit 1")
-        .bind(key)
-        .scalar()
-        .await?;
-    Ok(found.is_some())
-}
-
-async fn project(id: Option<&str>) -> laravel::Result<Option<String>> {
-    let Some(id) = id else {
-        return Ok(None);
-    };
-    let found: Option<i64> = db::connection(APP_READ)?
-        .query("select 1 from projects where id = ?")
-        .bind(id)
-        .scalar()
-        .await?;
-    Ok(found.map(|_| id.to_owned()))
 }
 
 fn provider_name(harness: &str) -> &str {

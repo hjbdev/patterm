@@ -408,6 +408,14 @@ impl Usage {
         self.build(range, Some(reader), groups, now, detail).await
     }
 
+    /// Forgets cached history-derived figures after a deletion changes rows
+    /// without moving the usage marker.
+    pub fn invalidate_history(&self) {
+        let mut state = self.state();
+        state.cache = None;
+        state.window_histories.clear();
+    }
+
     /// Every quota window with its history and threads, for background
     /// checks.
     pub async fn current_limits(&self, now: i64) -> laravel::Result<Vec<UsageLimit>> {
