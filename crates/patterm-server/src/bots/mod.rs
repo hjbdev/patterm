@@ -14,6 +14,7 @@
 //! and its state says Focus isn't allowed and voice isn't available.
 
 mod handoff;
+pub mod relay;
 pub mod settings;
 pub mod socket;
 

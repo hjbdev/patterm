@@ -3392,6 +3392,130 @@ async fn bots_round_trip() {
         }));
 }
 
+/// The assistant's message path refuses before any native work while Focus
+/// is active or the message is outside its limits; stay_quiet records its
+/// mark and resolves only its own finished notice.
+#[tokio::test]
+async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
+    let server = server_with(PORT, None, None).await;
+    let root = server._data.path().join("fixture");
+    let root = root.to_str().expect("UTF-8 path").to_owned();
+    let socket = server._data.path().join("mcp-assistant.sock");
+    let tools = server.app.resolve::<patterm_server::mcp::Tools>().await;
+    let _mcp = server
+        .app
+        .scope(async || {
+            run_sql(&mcp_fixture(&root)).await?;
+            run_sql(&format!(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_assistant', 'Assistant', '{root}/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+                 insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, created_at, updated_at) values
+                   ('process_assistant', 'project_assistant', null, 'agent', 'Assistant', 'running', '{root}/assistant', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, display_name) values
+                   ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T01:00:00.000Z', '{root}/assistant', 'identity-assistant', 'Assistant');
+                 insert into settings (key, value, updated_at) values
+                   ('bot.focus.v1:assistant', '{{\"enabled\":true}}', '2026-12-01T01:00:00.000Z');"
+            ))
+            .await?;
+            Ok::<_, laravel::Error>(patterm_server::mcp::McpSocket::start(
+                &socket,
+                patterm_server::mcp::Tools::clone(&tools),
+            ))
+        })
+        .await
+        .expect("fixture")
+        .expect("MCP socket");
+
+    let send = |message: &str, identity: &'static str| {
+        let message = message.to_owned();
+        let request = json!({
+            "tool": "send_message",
+            "identity": identity,
+            "args": { "target_process_id": "assistant", "message": message },
+        });
+        let socket = socket.clone();
+        async move { mcp_request(&socket, &request).await }
+    };
+
+    // Focus is already on, so a direct message refuses before rate, timer or
+    // native work.
+    let refused = send("hello", "identity-orch").await;
+    assert_eq!(
+        refused["error"],
+        json!(
+            "send_message: the assistant is in Focus mode, and held message delivery is not available yet. Turn Focus off and try again."
+        )
+    );
+
+    server
+        .app
+        .scope(async || {
+            run_sql("delete from settings where key = 'bot.focus.v1:assistant'").await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("clear focus");
+    let too_long = "x".repeat(8 * 1024 + 1);
+    let refused = send(&too_long, "identity-orch").await;
+    assert_eq!(
+        refused["error"],
+        json!(
+            "send_message: messages to the assistant are limited to 8 KB; put details in a scratchpad and link it"
+        )
+    );
+
+    // The assistant cannot message itself.
+    let refused = send("hello", "identity-assistant").await;
+    assert_eq!(
+        refused["error"],
+        json!("send_message: the assistant cannot message itself")
+    );
+
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "update processes set turn_started_at = '2026-12-01T01:30:00.000Z' where id = 'process_10';
+                 insert into notifications
+                   (id, project_id, process_id, source, kind, urgency, delivery, audience, title,
+                    body, created_at, updated_at, dedupe_key)
+                 values
+                   ('notification_quiet', 'project_alpha', 'process_10', 'integrated', 'turn_finished',
+                    'normal', 'in_app', 'user', 'Finished its turn', '',
+                    '2026-12-01T01:40:00.000Z', '2026-12-01T01:40:00.000Z',
+                    'integrated:turn_finished')",
+            )
+            .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("notification");
+
+    let quiet = mcp_request(
+        &socket,
+        &json!({ "tool": "stay_quiet", "identity": "identity-orch", "args": { "reason": "nothing to add" } }),
+    )
+    .await;
+    assert_eq!(quiet["result"], json!({ "ok": true, "quiet": true }));
+    let (resolved, marked): (Option<String>, Option<String>) = server
+        .app
+        .scope(async || {
+            let resolved = laravel::db::connection(database::APP)?
+                .query("select resolved_at from notifications where id = 'notification_quiet'")
+                .scalar()
+                .await?;
+            let marked = laravel::db::connection(database::APP)?
+                .query("select metadata from timeline_events where event_type = 'bot.stayed_quiet' and process_id = 'process_10' order by created_at desc limit 1")
+                .scalar()
+                .await?;
+            Ok::<_, laravel::Error>((resolved, marked))
+        })
+        .await
+        .expect("quiet effects");
+    assert!(resolved.is_some(), "the turn's notice was resolved");
+    assert_eq!(marked.as_deref(), Some(r#"{"reason":"nothing to add"}"#));
+}
+
 /// Status labels as Settings and an agent's menu use them, and keyword
 /// search over the timeline events they write and the sessions a rebuild
 /// indexes.

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The assistant accepts `send_message` from local agents, with 8 KB and six-per-sender-per-minute limits, a non-user heading, the sender's report-timer callbacks, and a durable sent record. A direct message is refused while an imported Focus setting is still on, until held delivery arrives.
+- `stay_quiet` lets any local agent end its turn without a finished notice; it resolves only that turn's notice and leaves other notifications alone.
 - Sidebar view options now include **Hide working**, hiding actively working agent families from the sidebar and rail until they finish or need your attention.
 - Right-clicking a project, in the sidebar, the project switcher or the Projects page, opens a menu to start a conversation, show or hide it in Threads, rename it, change its logo, snooze or wake it, copy its path, or remove it.
 

@@ -161,6 +161,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(push::Push::new(&config.data_dir, &config.public_origin));
             app.instance(push::presence::Presence::default());
             app.instance(bots::Bots::new(&config.data_dir));
+            app.instance(bots::relay::Relay::default());
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());

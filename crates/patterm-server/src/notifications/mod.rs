@@ -1107,6 +1107,43 @@ pub async fn reported(process_id: &str) -> laravel::Result<u64> {
     .await
 }
 
+/// A quiet reply resolves only this turn's finished notice, and falls back
+/// to every open one when no turn is tracked. It never touches another
+/// process's notices or another kind. The cutoff is part of the guarded
+/// update, and its IDs reach clients only after the write commits.
+pub async fn quiet(process_id: &str) -> laravel::Result<u64> {
+    let at = now_iso();
+    let ids: Vec<String> = db::connection(APP)?
+        .query(
+            "update notifications
+             set resolved_at = ?, read_at = coalesce(read_at, ?)
+             where process_id = ? and kind = 'turn_finished' and resolved_at is null
+               and updated_at >= coalesce(
+                 (select turn_started_at from processes where id = ?), ''
+               )
+             returning id",
+        )
+        .bind(&at)
+        .bind(&at)
+        .bind(process_id)
+        .bind(process_id)
+        .update_returning_all_as::<Id>()
+        .await?
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let updated = ids.len() as u64;
+    NotificationsChanged {
+        change: NotificationChange::Resolved { ids },
+    }
+    .dispatch()
+    .await?;
+    Ok(updated)
+}
+
 /// Unread turn-finished replies of a bot's replaced sessions follow it to
 /// `to`, its new session, where it reads them. Runs in the caller's
 /// transaction; `to`'s session is resolved by the update itself. The
