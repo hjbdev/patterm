@@ -11,6 +11,7 @@
 pub mod asking;
 pub mod context;
 pub mod delivery;
+pub mod files;
 pub mod launch;
 pub mod prompts;
 pub mod socket;

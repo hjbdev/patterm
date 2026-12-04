@@ -257,21 +257,22 @@ impl Agents {
         })
     }
 
-    /// A browser's prompt. File references and uploads join it with the
-    /// worktree file service.
+    /// A browser's prompt. File references and uploads are checked against
+    /// the agent's working directory and the upload store first.
     pub async fn send_input(self: &Arc<Self>, request: AgentSend) -> laravel::Result<AgentSent> {
-        if !request.references.is_empty() || !request.attachments.is_empty() {
-            return Err(laravel::abort_with(
-                laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
-                "Integrated file references are unavailable",
-            ));
-        }
+        let (references, attachments) = super::files::resolve(
+            &request.process_id,
+            &request.references,
+            &request.attachments,
+        )
+        .await?;
         self.send(
             &request.process_id,
             Resolved {
                 text: request.text,
                 message_id: Some(request.message_id),
-                ..Resolved::default()
+                references,
+                attachments,
             },
         )
         .await

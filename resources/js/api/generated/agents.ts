@@ -94,6 +94,20 @@ export type DeliveryQuery = { message_id: string, };
  */
 export type DeliveryState = "accepted" | "unknown";
 
+/**
+ * `GET /api/agents/{process}/files`: the @ picker's search in the agent's
+ * working directory. An empty query lists recently modified files.
+ */
+export type FilesQuery = {
+/**
+ * At most 200 characters.
+ */
+query?: string,
+/**
+ * 1 to 50; 20 when absent.
+ */
+limit?: number, };
+
 export type FormChoice = "accept" | "decline" | "cancel";
 
 export type GoalChoice = "set" | "pause" | "resume" | "clear";
@@ -111,3 +125,12 @@ export type QueueAction = "steer" | "cancel";
  * `GET /api/agents/{process_id}/tasks/{task_id}/output`.
  */
 export type TaskOutputQuery = { since?: string, cursor?: string, };
+
+/**
+ * A file or directory the picker found. Directory paths end in `/`.
+ */
+export type WorktreeFile = { path: string, name: string,
+/**
+ * UTF-16 indices into `path` of the characters the query matched.
+ */
+matches?: Array<number>, };

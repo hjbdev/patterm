@@ -136,6 +136,33 @@ pub struct AgentDelivery {
     pub state: DeliveryState,
 }
 
+/// `GET /api/agents/{process}/files`: the @ picker's search in the agent's
+/// working directory. An empty query lists recently modified files.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct FilesQuery {
+    /// At most 200 characters.
+    #[serde(default)]
+    #[ts(optional)]
+    pub query: Option<String>,
+    /// 1 to 50; 20 when absent.
+    #[serde(default)]
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+/// A file or directory the picker found. Directory paths end in `/`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct WorktreeFile {
+    pub path: String,
+    pub name: String,
+    /// UTF-16 indices into `path` of the characters the query matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub matches: Option<Vec<u32>>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "agents.ts")]
 pub struct DeliveryQuery {

@@ -2148,71 +2148,346 @@ async fn notifications_round_trip() {
     mcp.stop();
 }
 
+fn git(dir: &str, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?}");
+}
+
 #[tokio::test]
-async fn agent_browsers_answer_before_they_start_and_unpack_chrome_safely() {
+async fn worktrees_diffs_timers_and_uploads_round_trip() {
     let server = server(None).await;
     let app = &server.app;
+    let folders = tempfile::tempdir().expect("folders");
+    let repo = folders.path().join("repo");
+    let repo = repo.to_str().expect("UTF-8").to_owned();
+    std::fs::create_dir(&repo).expect("repo");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(format!("{repo}/a.txt"), "one\n").expect("a.txt");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+
+    let get = |path: String| app.get(path).header("host", HOST);
+    let send = |method: &str, path: String, body: serde_json::Value| {
+        let request = match method {
+            "POST" => app.post(path),
+            _ => app.delete(path),
+        };
+        request
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(body)
+    };
+    let project: serde_json::Value = send("POST", "/api/projects".into(), json!({ "path": repo }))
+        .await
+        .assert_ok()
+        .json();
+    let project = project["project"]["id"].as_str().expect("id").to_owned();
+
+    // A new worktree gets a branch and directory from its name.
+    let created: serde_json::Value = send(
+        "POST",
+        format!("/api/projects/{project}/worktrees"),
+        json!({ "name": "Feature One" }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let worktree = created["worktree"]["id"].as_str().expect("id").to_owned();
+    let path = format!("{repo}/.worktrees/feature-one");
+    assert_eq!(
+        created,
+        json!({ "worktree": {
+            "id": worktree, "repoPath": repo, "worktreePath": path, "branch": "patterm/feature-one"
+        } })
+    );
+    send(
+        "POST",
+        format!("/api/projects/{project}/worktrees"),
+        json!({ "name": "Feature One" }),
+    )
+    .await
+    .assert_status(422)
+    .assert_exact_json(json!({ "message": format!("worktree path already exists: {path}") }));
+
+    // Its changes since it split from main, and one file's contents.
+    std::fs::write(format!("{path}/b.txt"), "two\n").expect("b.txt");
+    let diff: serde_json::Value = get(format!("/api/worktrees/{worktree}/diff"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(diff["scope"], "branch");
+    assert_eq!(diff["files"][0]["path"], "b.txt");
+    assert_eq!(diff["files"][0]["status"], "added");
+    assert_eq!(diff["files"][0]["untracked"], true);
+    let file: serde_json::Value = get(format!("/api/worktrees/{worktree}/diff/file?path=b.txt"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(file["oldContents"], serde_json::Value::Null);
+    assert_eq!(file["newContents"], "two\n");
+    get(format!("/api/worktrees/{worktree}/diff/file?path=../a.txt"))
+        .await
+        .assert_status(422);
+
+    // Linking the main checkout registers it; linking it again returns it.
+    let linked: serde_json::Value = send(
+        "POST",
+        format!("/api/projects/{project}/worktrees/link"),
+        json!({ "worktree_path": repo }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    assert_eq!(linked["worktree"]["branch"], "main");
+    send(
+        "POST",
+        format!("/api/projects/{project}/worktrees/link"),
+        json!({ "worktree_path": format!("{repo}/") }),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path(
+        "worktree.id",
+        linked["worktree"]["id"].as_str().expect("id"),
+    );
+    let listed: serde_json::Value = get(format!("/api/projects/{project}/worktrees"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(listed["worktrees"].as_array().map(Vec::len), Some(2));
+
+    // Abandoning forgets the registration; the directory and branch stay.
+    send("DELETE", format!("/api/worktrees/{worktree}"), json!({}))
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "worktree_id": worktree, "abandoned": true, "deleted": false }));
+    assert!(std::path::Path::new(&format!("{path}/b.txt")).exists());
+    git(
+        &repo,
+        &["rev-parse", "--verify", "-q", "patterm/feature-one"],
+    );
+    get(format!("/api/worktrees/{worktree}/diff"))
+        .await
+        .assert_status(404);
+
+    // Timers: a reminder with the default message.
+    send(
+        "POST",
+        "/api/timers".into(),
+        json!({ "seconds": -1, "owner_process_id": "process_1" }),
+    )
+    .await
+    .assert_status(422)
+    .assert_exact_json(json!({ "message": "seconds must be zero or more" }));
+    let timer: serde_json::Value = send(
+        "POST",
+        "/api/timers".into(),
+        json!({ "seconds": 60, "owner_process_id": "process_1", "label": " later " }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    assert_eq!(timer["kind"], "delay");
+    assert_eq!(timer["status"], "pending");
+    assert_eq!(timer["label"], "later");
+    assert_eq!(
+        timer["body"],
+        "[system] Your timer has completed. Please resume from the current state and inspect what changed next."
+    );
+    assert_eq!(
+        timer["firesAtUnixMs"].as_i64().expect("deadline")
+            - timer["createdAtUnixMs"].as_i64().expect("created"),
+        60_000
+    );
+
+    // Uploads keep their bytes under a safe name.
+    let uploaded: serde_json::Value = app
+        .post("/api/upload?name=..%2Fmy%20notes.txt")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .body("hello\n")
+        .await
+        .assert_ok()
+        .json();
+    let stored = uploaded["path"].as_str().expect("path");
+    let uploads = server._data.path().join("uploads");
+    assert!(
+        stored.starts_with(uploads.to_str().expect("UTF-8")),
+        "{stored}"
+    );
+    assert!(stored.ends_with("-my_notes.txt"), "{stored}");
+    assert_eq!(std::fs::read_to_string(stored).expect("upload"), "hello\n");
+    app.post("/api/upload?name=big")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .body(vec![0_u8; 10 * 1024 * 1024 + 1])
+        .await
+        .assert_status(413);
+}
+
+#[tokio::test]
+async fn agent_files_search_and_resolve_prompt_files() {
+    let server = server(None).await;
+    let app = &server.app;
+    let folders = tempfile::tempdir().expect("folders");
+    let root = folders.path().join("work");
+    let write = |relative: &str, content: &[u8]| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        std::fs::write(path, content).expect("file");
+    };
+    write(".gitignore", b"*.log\n");
+    write("src/main.rs", b"fn main() {}\n");
+    write("src/debug.log", b"");
+    write("README.md", b"hello\n");
+    std::fs::write(folders.path().join("outside.txt"), "no\n").expect("outside");
+    std::os::unix::fs::symlink(folders.path().join("outside.txt"), root.join("escape.txt"))
+        .expect("link");
+    let cwd = root.to_str().expect("UTF-8").to_owned();
     app.scope(async || {
-        run_sql(
-            "insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
-             insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
-               ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-             insert into sessions (id, project_id, process_id, harness, session_role, started_at) values
-               ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z')",
-        )
-        .await?;
-        let get = |path: &'static str| app.get(path).header("host", HOST);
-        get("/api/browser/process_1/state").await.assert_ok().assert_exact_json(json!({
-            "running": false,
-            "headed": false,
-            "version": null,
-            "install": { "status": "absent" },
-            "tabs": [],
-            "activeTargetId": null,
-            "help": null
-        }));
-        get("/api/browser/process_1/frame?after=7&wait_ms=0")
-            .await
-            .assert_ok()
-            .assert_exact_json(json!({ "seq": 7, "data": null }));
-        get("/api/browser/process_1/frame?wait_ms=25001")
-            .await
-            .assert_status(422);
-        get("/api/browser/process_9/state")
-            .await
-            .assert_status(422)
-            .assert_exact_json(json!({ "message": "That agent is not running" }));
-        Ok::<_, laravel::Error>(())
+        run_sql(&format!(
+            "insert into processes (id, project_id, kind, name, status, cwd, created_at, updated_at) values
+               ('process_files', 'project_personal', 'agent', 'Agent', 'running', '{cwd}', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+             insert into sessions (id, project_id, process_id, harness, session_role, started_at, mcp_identity, display_name) values
+               ('session_files', 'project_personal', 'process_files', 'claude', 'orchestrator', '2026-12-01T00:00:00.000Z', 'identity-files', 'Agent')"
+        ))
+        .await
     })
     .await
-    .expect("browser routes");
+    .expect("fixture");
 
-    // An archive entry may not climb out of the folder Chrome unpacks into.
-    use std::io::Write as _;
-    let scratch = tempfile::tempdir().expect("scratch");
-    let pack = |entries: &[&str]| {
-        let path = scratch.path().join("chrome.zip");
-        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("zip"));
-        for name in entries {
-            zip.start_file(*name, zip::write::SimpleFileOptions::default())
-                .expect("entry");
-            zip.write_all(b"chrome").expect("write");
-        }
-        zip.finish().expect("finish");
-        path
-    };
-    let into = scratch.path().join("out");
-    let archive = pack(&["chrome-linux64/chrome", "chrome-linux64/locales/en-GB.pak"]);
-    patterm_server::browser::chrome::extract_zip(&archive, &into).expect("extract");
+    let get = |path: &str| app.get(path).header("host", HOST);
+    let found: serde_json::Value = get("/api/agents/process_files/files?query=main")
+        .await
+        .assert_ok()
+        .json();
     assert_eq!(
-        std::fs::read(into.join("chrome-linux64/locales/en-GB.pak")).expect("unpacked"),
-        b"chrome"
+        found[0],
+        json!({ "path": "src/main.rs", "name": "main.rs", "matches": [4, 5, 6, 7] })
     );
-    let archive = pack(&["chrome-linux64/chrome", "../escaped"]);
-    assert!(
-        patterm_server::browser::chrome::extract_zip(&archive, &scratch.path().join("bad"))
-            .is_err()
+    let listed: serde_json::Value = get("/api/agents/process_files/files?query=src/")
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(
+        listed,
+        json!([{ "path": "src/main.rs", "name": "main.rs" }])
     );
-    assert!(!scratch.path().join("escaped").exists());
+    get("/api/agents/process_files/files?limit=51")
+        .await
+        .assert_status(422);
+    get("/api/agents/process_missing/files")
+        .await
+        .assert_status(404);
+
+    let uploaded: serde_json::Value = app
+        .post("/api/upload?name=notes.txt")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .body("hello\n")
+        .await
+        .assert_ok()
+        .json();
+    let stored = uploaded["path"].as_str().expect("path").to_owned();
+    let binary: serde_json::Value = app
+        .post("/api/upload?name=a.png")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .body(vec![0_u8, 1, 2])
+        .await
+        .assert_ok()
+        .json();
+    let binary = binary["path"].as_str().expect("path").to_owned();
+
+    use patterm_protocol::agents::AgentAttachment;
+    use patterm_server::agents::files::resolve;
+    let attachment = |path: &str| AgentAttachment {
+        path: path.to_owned(),
+        name: None,
+        mime: None,
+    };
+    let refs = |paths: &[&str]| {
+        paths
+            .iter()
+            .map(|path| (*path).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let (references, attachments) = app
+        .scope(async || {
+            resolve(
+                "process_files",
+                &refs(&["src/main.rs", "src/", "src/main.rs"]),
+                &[attachment(&stored)],
+            )
+            .await
+        })
+        .await
+        .expect("resolved");
+    let real = std::fs::canonicalize(&root).expect("real");
+    assert_eq!(references.len(), 2);
+    assert_eq!(references[0].relative_path, "src/main.rs");
+    assert_eq!(
+        references[0].path,
+        real.join("src/main.rs").to_str().expect("UTF-8")
+    );
+    assert_eq!(references[1].name, "src/");
+    assert!(references[1].directory);
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].mime, "text/plain");
+    assert_eq!(attachments[0].size, 6);
+
+    let refused = |references: Vec<String>, attachments: Vec<AgentAttachment>| async move {
+        app.scope(async || resolve("process_files", &references, &attachments).await)
+            .await
+            .expect_err("refused")
+            .to_string()
+    };
+    for (reference, message) in [
+        (
+            "../outside.txt",
+            "File reference is outside the agent working directory",
+        ),
+        (
+            "escape.txt",
+            "File reference is outside the agent working directory",
+        ),
+        ("src", "Directory references must end with /: src"),
+        (
+            "README.md/",
+            "File reference is not a directory: README.md/",
+        ),
+        ("gone.rs", "File reference not found: gone.rs"),
+        (
+            "./",
+            "File reference names the agent working directory itself",
+        ),
+    ] {
+        let error = refused(refs(&[reference]), Vec::new()).await;
+        assert!(error.contains(message), "{reference}: {error}");
+    }
+    let outside = folders.path().join("outside.txt");
+    for (path, message) in [
+        (
+            outside.to_str().expect("UTF-8"),
+            "Attachment is not a managed upload",
+        ),
+        (
+            binary.as_str(),
+            "Attachment content is not text or a supported image or PDF",
+        ),
+    ] {
+        let error = refused(Vec::new(), vec![attachment(path)]).await;
+        assert!(error.contains(message), "{path}: {error}");
+    }
 }

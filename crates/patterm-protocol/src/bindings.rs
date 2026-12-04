@@ -40,6 +40,8 @@ fn export_bindings() {
             agents::DeliveryState,
             agents::AgentDelivery,
             agents::DeliveryQuery,
+            agents::FilesQuery,
+            agents::WorktreeFile,
             agents::PermissionChoice,
             agents::AgentPermissionReply,
             agents::AgentQuestionReply,
