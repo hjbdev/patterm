@@ -962,6 +962,27 @@ mod tests {
     }
 
     #[test]
+    fn a_replied_to_message_tells_absent_from_deleted() {
+        let mut message = json!({
+            "id": "100000000000000001",
+            "channel_id": "channel-1",
+            "author": {"id": "user-1", "username": "Ada"},
+            "content": "hello"
+        });
+        let absent: DiscordMessage = serde_json::from_value(message.clone()).expect("message");
+        assert!(
+            absent.referenced_message.is_none(),
+            "absent fetches the original"
+        );
+        message["referenced_message"] = Value::Null;
+        let deleted: DiscordMessage = serde_json::from_value(message).expect("message");
+        assert!(
+            matches!(deleted.referenced_message, Some(None)),
+            "null means the original was deleted"
+        );
+    }
+
+    #[test]
     fn a_display_name_cannot_break_the_quote() {
         assert_eq!(
             display_name(Some(&DiscordUser {
