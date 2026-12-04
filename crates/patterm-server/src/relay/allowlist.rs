@@ -173,6 +173,14 @@ pub const ROUTES: &[Route] = &[
         "/api/settings/idle-compaction",
         "settings_idle_compaction_update",
     ),
+    // BROWSER_TOOLS: DISCORD_TOOLS. A paired host's bot saves and reads its
+    // own token there; the token never crosses.
+    route("GET", "/api/bots/{bot}/discord", "bot_discord_status"),
+    route(
+        "PUT",
+        "/api/bots/{bot}/discord/token",
+        "bot_discord_token_set",
+    ),
     // BROWSER_TOOLS: routines, reached by `?host=`.
     route("GET", "/api/routines", "routine_list"),
     route("POST", "/api/routines", "routine_create"),
@@ -606,8 +614,12 @@ pub const TOOLS: &[Tool] = &[
         "/api/processes/{process}/secrets",
     ),
     // BROWSER_TOOLS: DISCORD_TOOLS.
-    later("bot_discord_status", "M7"),
-    later("bot_discord_token_set", "M7"),
+    api("bot_discord_status", "GET", "/api/bots/{bot}/discord"),
+    api(
+        "bot_discord_token_set",
+        "PUT",
+        "/api/bots/{bot}/discord/token",
+    ),
     // BROWSER_TOOLS: processes.
     api("process_create", "POST", "/api/processes"),
     api(
@@ -870,6 +882,29 @@ mod tests {
         assert!(route_for("GET", "/api/projects//history").is_none());
         assert!(route_for("GET", "/api/history/conversations/").is_none());
         assert!(route_for("GET", "/api/projects/project_a/media/").is_none());
+    }
+
+    #[test]
+    fn discord_owner_tools_use_the_typed_routes() {
+        for (name, method, path) in [
+            ("bot_discord_status", "GET", "/api/bots/{bot}/discord"),
+            (
+                "bot_discord_token_set",
+                "PUT",
+                "/api/bots/{bot}/discord/token",
+            ),
+        ] {
+            let entry = tool(name).expect("the tool is relayed");
+            assert!(
+                matches!(entry.replacement, Replacement::Route(actual_method, actual_path)
+                    if actual_method == method && actual_path == path),
+                "{name}"
+            );
+        }
+        assert!(route_for("GET", "/api/bots/assistant/discord").is_some());
+        assert!(route_for("PUT", "/api/bots/assistant/discord/token").is_some());
+        assert!(route_for("GET", "/api/bots/assistant/discord/token").is_none());
+        assert!(route_for("POST", "/api/bots/assistant/discord/token").is_none());
     }
 
     #[test]

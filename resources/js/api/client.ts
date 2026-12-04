@@ -34,7 +34,7 @@ import type {
   McpCallbackPaste, McpCallbackUrl, McpImportResult, McpServerDeleted, McpServerList, McpServerView, McpSignedIn, McpSignInStart,
   McpTestResult, McpToolPermissions, SaveMcpServer, SetMcpToolPermission, StartMcpSignIn
 } from './generated/mcpServers';
-import type { BotRelayState, BotSettings, BotStart, BotState, BotStates, BotsOverview, SavedBots } from './generated/bots';
+import type { BotRelayState, BotSettings, BotStart, BotState, BotStates, BotsOverview, DiscordBotStatus, SavedBots } from './generated/bots';
 import type { RoutineChanges, RoutineDeleted, RoutineList, RoutineLogQuery, RoutineRecord, RoutineRunRecord, RoutineRuns } from './generated/routines';
 import type { SetTimer, Timer } from './generated/timers';
 import type { TelemetryAccepted, TelemetryFeedback, TelemetryRecord, TelemetrySettings, TelemetrySettingsUpdate } from './generated/telemetry';
@@ -275,6 +275,8 @@ export const botsApi = {
   states: () => apiRequest<BotStates>('GET', '/api/bots/state'),
   state: (botId: string) => apiRequest<BotRelayState>('GET', `/api/bots/${id(botId)}/state`),
   start: (botId: string, input: BotStart) => apiRequest<BotState>('POST', `/api/bots/${id(botId)}/start`, input),
+  discordStatus: (botId: string) => apiRequest<DiscordBotStatus>('GET', `/api/bots/${id(botId)}/discord`),
+  setDiscordToken: (botId: string, token: string | null) => apiRequest<DiscordBotStatus>('PUT', `/api/bots/${id(botId)}/discord/token`, { token }),
 };
 
 export const routinesApi = {

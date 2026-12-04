@@ -386,6 +386,7 @@ pub async fn tool(peers: &Peers, caller: &PeerCaller, params: Value) -> laravel:
                     "process" => "process_id",
                     "project" => "project_id",
                     "worktree" => "worktree_id",
+                    "bot" => "bot_id",
                     "sha256" => "sha256",
                     "server" | "label" => "id",
                     "routine" => "routine_id",

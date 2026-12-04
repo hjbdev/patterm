@@ -154,6 +154,33 @@ revision: string, bots: Array<Bot>,
 userName: string | null, };
 
 /**
+ * A bot's Discord connection, as Settings › Bots shows it. The token is
+ * never part of it.
+ */
+export type DiscordBotStatus = { bot_id: string, enabled: boolean, token_saved: boolean, state: DiscordState,
+/**
+ * Why Discord is off, while it is.
+ */
+reason?: string | null,
+/**
+ * The bot's Discord account, once connected.
+ */
+user?: DiscordUserStatus | null,
+/**
+ * Adds the bot to a server, once connected.
+ */
+invite_url?: string | null, error?: string | null, };
+
+export type DiscordState = "off" | "connecting" | "connected" | "error";
+
+/**
+ * Saves a Discord bot token, or removes it when null.
+ */
+export type DiscordTokenUpdate = { token: string | null, };
+
+export type DiscordUserStatus = { id: string, username: string, };
+
+/**
  * The bots as saved, with the revision the next save sends.
  */
 export type SavedBots = { revision: string, bots: Array<Bot>,
