@@ -666,7 +666,13 @@ impl Peers {
 
     /// Sends an event on one generation only: events are never sent on a
     /// generation they were not published for.
-    pub fn emit_on(&self, host_id: &str, generation: u64, event: &str, payload: Option<Value>) -> bool {
+    pub fn emit_on(
+        &self,
+        host_id: &str,
+        generation: u64,
+        event: &str,
+        payload: Option<Value>,
+    ) -> bool {
         let Some(link) = lock(&self.inner.state).links.get(host_id).cloned() else {
             return false;
         };
@@ -704,7 +710,11 @@ impl Peers {
 
     /// Resolves when `generation` of the host's link closes, or at once
     /// when it is no longer current.
-    pub fn generation_closed(&self, host_id: &str, generation: u64) -> impl Future<Output = ()> + Send + 'static {
+    pub fn generation_closed(
+        &self,
+        host_id: &str,
+        generation: u64,
+    ) -> impl Future<Output = ()> + Send + 'static {
         let closed = lock(&self.inner.state)
             .links
             .get(host_id)
@@ -1333,10 +1343,8 @@ impl Peers {
             .flatten()
             .map(|process_id| {
                 let (done, next) = oneshot::channel::<()>();
-                let previous = lock(&self.inner.lanes).insert(
-                    (link.host_id.clone(), link.generation, process_id),
-                    next,
-                );
+                let previous = lock(&self.inner.lanes)
+                    .insert((link.host_id.clone(), link.generation, process_id), next);
                 (previous, done)
             });
         let peers = self.clone();

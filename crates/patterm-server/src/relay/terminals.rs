@@ -195,7 +195,11 @@ pub fn resync(peers: &Peers, host_id: &str, id: &str, qualified: &str) {
             )
             .await;
         if let Err(error) = asked {
-            tracing::debug!(process_id = qualified, ?error, "a paired host's terminal could not be refreshed");
+            tracing::debug!(
+                process_id = qualified,
+                ?error,
+                "a paired host's terminal could not be refreshed"
+            );
             if let Some(stream) = peers.relay().lock().terminals.0.get_mut(&qualified) {
                 stream.refreshing = None;
             }
@@ -251,7 +255,8 @@ pub fn lifecycle(peers: &Peers, host_id: &str, payload: Option<Value>) {
     if payload["event"] != "mouse_mode" {
         return;
     }
-    let mouse: MouseReporting = serde_json::from_value(payload["mouse"].clone()).unwrap_or_default();
+    let mouse: MouseReporting =
+        serde_json::from_value(payload["mouse"].clone()).unwrap_or_default();
     let qualified = format!("{name}:{process_id}");
     sockets.send_to_subscribers(
         &qualified,
@@ -272,7 +277,8 @@ pub fn client_request(peers: &Peers, host_id: &str, payload: Option<Value>) {
     let Some(name) = super::name_of(peers, host_id) else {
         return;
     };
-    let (Some(process_id), Some(text)) = (payload["processId"].as_str(), payload["text"].as_str()) else {
+    let (Some(process_id), Some(text)) = (payload["processId"].as_str(), payload["text"].as_str())
+    else {
         return;
     };
     if payload["kind"] != "clipboard" || text.len() > 1024 * 1024 {
@@ -358,7 +364,11 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
                 }
             }
             Err(error) => {
-                tracing::debug!(process_id = qualified, ?error, "a paired host's terminal could not be watched again");
+                tracing::debug!(
+                    process_id = qualified,
+                    ?error,
+                    "a paired host's terminal could not be watched again"
+                );
             }
         }
     }
@@ -395,13 +405,21 @@ pub fn released(peers: &Peers, released: Vec<String>) {
                 continue;
             };
             if let Err(error) = unsubscribe(&peers, host_id, id).await {
-                tracing::debug!(process_id = qualified, ?error, "a paired host's terminal could not be released");
+                tracing::debug!(
+                    process_id = qualified,
+                    ?error,
+                    "a paired host's terminal could not be released"
+                );
             }
         }
     });
 }
 
-pub async fn unsubscribe(peers: &Peers, host_id: &str, id: &str) -> Result<Value, crate::pairing::PeerError> {
+pub async fn unsubscribe(
+    peers: &Peers,
+    host_id: &str,
+    id: &str,
+) -> Result<Value, crate::pairing::PeerError> {
     peers
         .request(
             host_id,

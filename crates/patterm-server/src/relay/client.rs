@@ -23,7 +23,9 @@ use serde_json::{Map, Value, json};
 use super::allowlist;
 use super::ids::{self, View};
 use super::serve::percent_decode;
-use super::{NOT_AVAILABLE, NOT_RELAYED, RELAY_TIMEOUT, UPLOAD_TIMEOUT, Names, names, terminals, view};
+use super::{
+    NOT_AVAILABLE, NOT_RELAYED, Names, RELAY_TIMEOUT, UPLOAD_TIMEOUT, names, terminals, view,
+};
 use crate::pairing::{PeerError, Peers};
 use crate::socket::Caller;
 
@@ -32,7 +34,11 @@ const MAX_BODY: usize = 1024 * 1024;
 
 /// The paired host a request names, if any: by its records' qualified IDs
 /// or by `host`. A request naming two hosts is refused.
-fn target<'n>(names: &'n Names, found: &[String], host: Option<&str>) -> laravel::Result<Option<(&'n str, &'n str)>> {
+fn target<'n>(
+    names: &'n Names,
+    found: &[String],
+    host: Option<&str>,
+) -> laravel::Result<Option<(&'n str, &'n str)>> {
     let mut chosen: Option<(&str, &str)> = None;
     let mut pick = |name: &str| -> laravel::Result<()> {
         if name == names.me {
@@ -69,7 +75,11 @@ fn target<'n>(names: &'n Names, found: &[String], host: Option<&str>) -> laravel
 
 /// Runs an allowed typed route on the paired host it names. Others pass.
 #[middleware]
-pub async fn routes(peers: Inject<Peers>, request: Request, next: Next) -> laravel::Result<Response> {
+pub async fn routes(
+    peers: Inject<Peers>,
+    request: Request,
+    next: Next,
+) -> laravel::Result<Response> {
     let method = request.method().as_str().to_owned();
     let path = request.path().to_owned();
     let Some((route, segments)) = allowlist::route_for(&method, &path) else {
@@ -94,15 +104,14 @@ pub async fn routes(peers: Inject<Peers>, request: Request, next: Next) -> larav
         }
     }
     ids::prefixes(&Value::Object(query.clone()), &mut found);
-    let host = query
-        .get("host")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let host = query.get("host").and_then(Value::as_str).map(str::to_owned);
     // Only a request that names a paired host needs its body here.
     let mut http = request.into_http();
     let bytes = axum::body::to_bytes(std::mem::take(http.body_mut()), MAX_BODY)
         .await
-        .map_err(|_| laravel::abort_with(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large"))?;
+        .map_err(|_| {
+            laravel::abort_with(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large")
+        })?;
     let body: Option<Value> = if bytes.is_empty() {
         None
     } else {
@@ -286,7 +295,9 @@ impl Relay<'_> {
             if !sockets.subscribed(&process_id) {
                 terminals::released(self.peers, vec![process_id.clone()]);
             }
-            return Ok(json!({ "ok": true, "process_id": process_id, "controlling": false, "resized": false }));
+            return Ok(
+                json!({ "ok": true, "process_id": process_id, "controlling": false, "resized": false }),
+            );
         }
         let added = sockets
             .subscribe_remote(caller.client, &process_id)
@@ -373,7 +384,12 @@ fn fault(error: laravel::Error) -> String {
 /// Saves an attachment on the paired host that runs the agent it's for,
 /// so the path the agent gets is on its own machine. `None` when the
 /// process is this host's.
-pub async fn upload(peers: &Peers, process_id: &str, name: &str, bytes: &[u8]) -> laravel::Result<Option<String>> {
+pub async fn upload(
+    peers: &Peers,
+    process_id: &str,
+    name: &str,
+    bytes: &[u8],
+) -> laravel::Result<Option<String>> {
     let Some((host, _)) = process_id.split_once(':') else {
         return Ok(None);
     };

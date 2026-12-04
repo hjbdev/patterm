@@ -234,11 +234,19 @@ impl Workbench {
             && held_epoch == self.epoch
         {
             if held == version {
-                return Ok(serde_json::json!({ "epoch": epoch, "version": version, "current": true }));
+                return Ok(
+                    serde_json::json!({ "epoch": epoch, "version": version, "current": true }),
+                );
             }
-            if let Some(first) = state.local_history.iter().position(|patch| patch.from == held) {
+            if let Some(first) = state
+                .local_history
+                .iter()
+                .position(|patch| patch.from == held)
+            {
                 let patches: Vec<&WorkbenchPatch> = state.local_history.range(first..).collect();
-                return Ok(serde_json::json!({ "epoch": epoch, "version": version, "patches": patches }));
+                return Ok(
+                    serde_json::json!({ "epoch": epoch, "version": version, "patches": patches }),
+                );
             }
         }
         let Some(local) = &state.local else {

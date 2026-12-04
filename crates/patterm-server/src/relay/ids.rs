@@ -123,7 +123,10 @@ impl View {
         self.links
             .iter()
             .find(|(_, remote)| remote == value)
-            .map_or_else(|| format!("{}:{value}", self.peer), |(local, _)| local.clone())
+            .map_or_else(
+                || format!("{}:{value}", self.peer),
+                |(local, _)| local.clone(),
+            )
     }
 
     /// One of this host's IDs as the peer knows it: its own without the

@@ -266,7 +266,10 @@ impl Sockets {
         if released && let Some(hook) = self.0.released.get() {
             hook(vec![process_id.to_owned()]);
         }
-        Err(laravel::abort_with(StatusCode::CONFLICT, "The link closed."))
+        Err(laravel::abort_with(
+            StatusCode::CONFLICT,
+            "The link closed.",
+        ))
     }
 
     /// Whether any client controls a process.
@@ -347,9 +350,17 @@ impl Sockets {
 
     /// Runs a socket operation as `client`, through the same control gate
     /// as a browser's request.
-    pub async fn run(&self, client: ClientId, channel: &str, args: serde_json::Value) -> laravel::Result<serde_json::Value> {
+    pub async fn run(
+        &self,
+        client: ClientId,
+        channel: &str,
+        args: serde_json::Value,
+    ) -> laravel::Result<serde_json::Value> {
         let Some(operation) = self.operations().get(channel).cloned() else {
-            return Err(laravel::abort_with(StatusCode::FORBIDDEN, "Unknown operation"));
+            return Err(laravel::abort_with(
+                StatusCode::FORBIDDEN,
+                "Unknown operation",
+            ));
         };
         if operation.access == Access::Controller {
             let process_id = args
@@ -599,7 +610,11 @@ impl Outbox {
     fn push(&self, message: Message) {
         let size = message_size(&message);
         let queued = self.queued_bytes.fetch_add(size, Ordering::Relaxed) + size;
-        let bound = if self.peer { MAX_PEER_QUEUED_BYTES } else { MAX_QUEUED_BYTES };
+        let bound = if self.peer {
+            MAX_PEER_QUEUED_BYTES
+        } else {
+            MAX_QUEUED_BYTES
+        };
         if queued > bound || self.messages.try_send(message).is_err() {
             self.end(Shutdown::Terminate);
         }

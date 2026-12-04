@@ -61,7 +61,11 @@ pub async fn refresh(peers: &Peers, host_id: &str) {
         match read(peers, host_id).await {
             Ok(read) => changed |= read,
             Err(error) => {
-                tracing::debug!(host = host_id, ?error, "a paired host's workbench could not be read");
+                tracing::debug!(
+                    host = host_id,
+                    ?error,
+                    "a paired host's workbench could not be read"
+                );
             }
         }
         let state = peers.relay();
@@ -87,14 +91,19 @@ async fn read(peers: &Peers, host_id: &str) -> Result<bool, crate::pairing::Peer
     let since = {
         let state = peers.relay();
         let inner = state.lock();
-        inner
-            .workbenches
-            .hosts
-            .get(host_id)
-            .map_or(Value::Null, |remote| json!({ "epoch": remote.epoch, "version": remote.version }))
+        inner.workbenches.hosts.get(host_id).map_or(
+            Value::Null,
+            |remote| json!({ "epoch": remote.epoch, "version": remote.version }),
+        )
     };
     let (workbench, bots) = tokio::join!(
-        peers.request_via(host_id, generation, "workbench.read", Some(json!({ "bots": true, "since": since })), READ_TIMEOUT),
+        peers.request_via(
+            host_id,
+            generation,
+            "workbench.read",
+            Some(json!({ "bots": true, "since": since })),
+            READ_TIMEOUT
+        ),
         peers.request_via(host_id, generation, "bots.read", None, READ_TIMEOUT),
     );
     let workbench = workbench?;
@@ -125,11 +134,19 @@ async fn read(peers: &Peers, host_id: &str) -> Result<bool, crate::pairing::Peer
         if peers.generation(host_id) != Some(generation) {
             return Ok(changed);
         }
-        let previous = inner.workbenches.bots.get(host_id).cloned().unwrap_or_default();
+        let previous = inner
+            .workbenches
+            .bots
+            .get(host_id)
+            .cloned()
+            .unwrap_or_default();
         if bots.is_empty() {
             inner.workbenches.bots.remove(host_id);
         } else {
-            inner.workbenches.bots.insert(host_id.to_owned(), bots.clone());
+            inner
+                .workbenches
+                .bots
+                .insert(host_id.to_owned(), bots.clone());
         }
         previous != bots
     };
@@ -290,7 +307,10 @@ fn apply_keyed(items: Vec<Value>, patch: &Value) -> Option<Vec<Value>> {
     for upsert in patch["upsert"].as_array().into_iter().flatten() {
         let item = upsert["item"].clone();
         let id = key(&item)?;
-        if let Some(index) = next.iter().position(|existing| key(existing).as_deref() == Some(&id)) {
+        if let Some(index) = next
+            .iter()
+            .position(|existing| key(existing).as_deref() == Some(&id))
+        {
             next[index] = item;
             continue;
         }
@@ -317,7 +337,11 @@ fn apply_keyed(items: Vec<Value>, patch: &Value) -> Option<Vec<Value>> {
 }
 
 fn strings(value: &Value) -> impl Iterator<Item = &str> {
-    value.as_array().into_iter().flatten().filter_map(Value::as_str)
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
 }
 
 /// The host's link closed: its records and bots leave.
@@ -344,7 +368,10 @@ async fn invalidate() {
 
 /// This host's workbench with the connected paired hosts' records whose
 /// agents show here.
-pub async fn merge(peers: &Peers, mut snapshot: WorkbenchSnapshot) -> laravel::Result<WorkbenchSnapshot> {
+pub async fn merge(
+    peers: &Peers,
+    mut snapshot: WorkbenchSnapshot,
+) -> laravel::Result<WorkbenchSnapshot> {
     let remotes: Vec<(String, Vec<Value>)> = {
         let state = peers.relay();
         let inner = state.lock();
@@ -472,7 +499,10 @@ fn qualify_project(view: &View, project: &Value) -> Result<ProjectWorkbench, ser
 /// `workbench.read {bots, since}`: this host's own records. The Rust
 /// server has no bot or assistant projects, so `bots` changes nothing.
 pub async fn serve_read(params: Value) -> laravel::Result<Value> {
-    let since = match (params["since"]["epoch"].as_str(), params["since"]["version"].as_u64()) {
+    let since = match (
+        params["since"]["epoch"].as_str(),
+        params["since"]["version"].as_u64(),
+    ) {
         (Some(epoch), Some(version)) => Some((epoch.to_owned(), version)),
         _ => None,
     };
@@ -494,7 +524,11 @@ pub async fn announce_topics(event: Event<DataChanged>, peers: laravel::containe
         return;
     }
     for host_id in peers.connected_hosts() {
-        peers.emit(&host_id, "data.changed", Some(json!({ "topics": ["context"] })));
+        peers.emit(
+            &host_id,
+            "data.changed",
+            Some(json!({ "topics": ["context"] })),
+        );
     }
 }
 

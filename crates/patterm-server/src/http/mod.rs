@@ -199,7 +199,9 @@ pub async fn require_sign_in(
     next: Next,
 ) -> laravel::Result<Response> {
     // `client.api` from a paired host, which its link authenticated.
-    let relayed = request.extension::<crate::relay::serve::Relayed>().is_some();
+    let relayed = request
+        .extension::<crate::relay::serve::Relayed>()
+        .is_some();
     if !relayed && !access.allows(request.header(header::COOKIE)) {
         return Err(laravel::abort_with(
             StatusCode::UNAUTHORIZED,

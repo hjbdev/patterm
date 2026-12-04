@@ -233,7 +233,11 @@ pub async fn sync(
 
 /// Stops the host streaming terminals no client watches any more. A paired
 /// host's terminal (a qualified ID) is released there (`relay`).
-pub fn release_on_leave(terminals: Inject<Terminals>, sockets: &Sockets, peers: crate::pairing::Peers) {
+pub fn release_on_leave(
+    terminals: Inject<Terminals>,
+    sockets: &Sockets,
+    peers: crate::pairing::Peers,
+) {
     let watcher = sockets.clone();
     sockets.on_released(move |released| {
         let (remote, released): (Vec<String>, Vec<String>) =
