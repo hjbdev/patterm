@@ -22,6 +22,10 @@ pub enum Table {
     DropIfEmpty,
     /// Waits for the named owner's schema.
     Seam(&'static str),
+    /// The Rust schema has landed, but the owner's transform has not. An
+    /// empty table can proceed; rows fail a real run and are reported by a
+    /// rehearsal.
+    Deferred(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +37,8 @@ pub enum Transform {
     /// The secret columns are sealed by the vault.
     SealMcpServers,
     SealMcpCredentials,
+    /// The Web Push authentication secret is sealed by the vault.
+    SealPushAuth,
     /// A `held_<uuid>` prompt that was never sent gets a stable native
     /// UUID; an ambiguous one stays unconfirmed.
     SettleHeldPrompts,
@@ -41,8 +47,6 @@ pub enum Transform {
 const PAIRING: &str = "pairing (patterm/rr-m7-pairing)";
 const USAGE: &str = "usage (patterm/rr-m7-usage)";
 const BOTS_A2: &str = "bots A2 (patterm/rr-m7-bots-a2)";
-const AUTO_SUMMARIES: &str = "auto summaries (process_4677, after terminal bounds)";
-const ATTENTION: &str = "attention batch: Web Push (migration 000660)";
 
 /// Every `app.db` table the TypeScript schema has, by name.
 pub const TABLES: &[(&str, Table)] = &[
@@ -55,8 +59,8 @@ pub const TABLES: &[(&str, Table)] = &[
     ("app_artifacts_fts_rows", Table::Rebuild),
     ("assistant_inbox", Table::Seam(BOTS_A2)),
     ("assistant_memory", Table::Carry),
-    ("auto_summary_enrollments", Table::Seam(AUTO_SUMMARIES)),
-    ("auto_summary_memory", Table::Seam(AUTO_SUMMARIES)),
+    ("auto_summary_enrollments", Table::Carry),
+    ("auto_summary_memory", Table::Carry),
     ("auto_summary_usage", Table::Seam(USAGE)),
     ("conversation_deletions", Table::DropIfEmpty),
     ("conversation_import_batches", Table::DropIfEmpty),
@@ -73,7 +77,7 @@ pub const TABLES: &[(&str, Table)] = &[
     ("harness_installations", Table::Rebuild),
     ("harness_rate_limit_readings", Table::Seam(USAGE)),
     ("harness_rate_limits", Table::Seam(USAGE)),
-    ("host_identity", Table::Seam(PAIRING)),
+    ("host_identity", Table::Deferred(PAIRING)),
     (
         "integrated_held_prompts",
         Table::Transform(Transform::SettleHeldPrompts),
@@ -93,13 +97,16 @@ pub const TABLES: &[(&str, Table)] = &[
     // Handed back to OpenCode's host on resume, which settles them against
     // the transcript; nothing is resent.
     ("opencode_pending_prompts", Table::Carry),
-    ("paired_hosts", Table::Seam(PAIRING)),
-    ("peer_grants", Table::Seam(PAIRING)),
-    ("peer_messages", Table::Seam(PAIRING)),
+    ("paired_hosts", Table::Deferred(PAIRING)),
+    ("peer_grants", Table::Deferred(PAIRING)),
+    ("peer_messages", Table::Deferred(PAIRING)),
     ("processes", Table::Transform(Transform::ExitProcesses)),
-    ("project_links", Table::Seam(PAIRING)),
+    ("project_links", Table::Deferred(PAIRING)),
     ("projects", Table::Carry),
-    ("push_subscriptions", Table::Seam(ATTENTION)),
+    (
+        "push_subscriptions",
+        Table::Transform(Transform::SealPushAuth),
+    ),
     ("rendered_figures", Table::Carry),
     ("revisions", Table::DropIfEmpty),
     ("routine_runs", Table::Carry),
@@ -132,18 +139,7 @@ pub const TABLES: &[(&str, Table)] = &[
 
 /// Source columns the Rust schema doesn't have yet, by table. Each is a
 /// seam: empty (null, or its declared default) everywhere is fine.
-pub const SEAM_COLUMNS: &[(&str, &[&str], &str)] = &[(
-    "processes",
-    &[
-        "auto_status",
-        "auto_summary",
-        "auto_summary_at",
-        "auto_summary_coverage",
-        "auto_summary_model",
-        "auto_summary_provider",
-    ],
-    AUTO_SUMMARIES,
-)];
+pub const SEAM_COLUMNS: &[(&str, &[&str], &str)] = &[];
 
 /// Rows a rebuild rewrites, by table, key column and key: they are left out
 /// of both sides of the table's digest and count.

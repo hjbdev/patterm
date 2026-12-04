@@ -137,14 +137,20 @@ tables instead of failing.
 
 | Disposition | Tables |
 |---|---|
-| **Carry, as is** (both schemas match column for column today) | assistant_memory, decisions, external_references, figure_templates, mcp_tool_permissions, memory_review_marks, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees, notifications, integrated_submissions (uncertain stays uncertain), opencode_pending_prompts (handed back to OpenCode's host on resume, which settles them against the transcript), routines, routine_runs (the routines sweep fails an interrupted run once the server starts) |
-| **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, integrated_held_prompts, todo_leases (all below) |
+| **Carry, as is** (both schemas match column for column today) | assistant_memory, auto_summary_enrollments, auto_summary_memory, decisions, external_references, figure_templates, mcp_tool_permissions, memory_review_marks, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees, notifications, integrated_submissions (uncertain stays uncertain), opencode_pending_prompts (handed back to OpenCode's host on resume, which settles them against the transcript), routines, routine_runs (the routines sweep fails an interrupted run once the server starts) |
+| **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, push_subscriptions, integrated_held_prompts, todo_leases (all below) |
 | **Rebuild** | app_artifacts_fts and its row map (from content, in bounded commits), migrations (the source ledger is recorded in the report), sqlite_sequence, sqlite_stat1, harness_installations (rediscovered on the host) |
 | **Drop if empty, otherwise refuse** | the legacy history tables (conversation_deletions, conversation_import_batches, conversation_import_files, conversation_import_watermarks, conversation_messages, conversations), diff_snapshots, revisions |
-| **Seam: rows exist, owner unmerged** | Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages. Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. Bots A2 (000600): assistant_inbox. Bots B (000610): `discord-tokens.json`, sealed into bot_discord_tokens. Auto summaries (process_4677): auto_summary_enrollments, auto_summary_memory, and the processes auto_summary* and auto_status columns. Attention batch (000660): push_subscriptions |
+| **Deferred: schema merged, transform pending** | Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages |
+| **Seam: rows exist, owner unmerged** | Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. Bots A2 (000600): assistant_inbox. Bots B (000610): `discord-tokens.json`, sealed into bot_discord_tokens. |
 
-Each seam is filled in as its migrations land. It takes the PLAN treatment
-from DISPOSITION and is verified the same way as every other table.
+A deferred table can proceed when it is empty; rows fail a real run and are
+reported by a rehearsal until its transform lands. A seam whose schema has
+since merged is refused, so it must become a carry, transform or deferred
+entry. Each seam is filled in as its owner lands. It takes the PLAN treatment
+from DISPOSITION and is verified the same way as every other table. The
+processes `auto_summary*` and `auto_status` columns and the auto-summary
+tables are carried now that their schema has merged.
 
 ## Transforms
 
@@ -199,6 +205,11 @@ from DISPOSITION and is verified the same way as every other table.
   The report lists each row by ID and outcome. Verification asserts that no
   row is left `queued` in either direction. The live copy has none queued
   today.
+- **Web Push subscriptions.** `push_subscriptions` is carried with its
+  endpoint, `p256dh`, label and delivery state. `auth`, the secret that lets
+  the server push to the device, is sealed as a BLOB under
+  `push_subscriptions/<id>/auth`; the source's plaintext never reaches SQL.
+  `push-vapid.json` stays a copied file, so existing devices keep working.
 - **Settled, never replayed:**
   - `integrated_submissions` and `opencode_pending_prompts` stay `uncertain`
     or `dropped`;
@@ -215,8 +226,9 @@ written with mode 0600.
 
 | Source | Sealed as |
 |---|---|
-| `mcp_server_credentials.tokens`, `.client_information`, `.discovery_state` | BLOB, AAD `<server_id>/<column>` |
-| `mcp_servers.env`, `.headers`, `.oauth_client_secret` | BLOB, AAD `<server_id>/<column>` |
+| `mcp_server_credentials.tokens`, `.client_information`, `.discovery_state` | BLOB, AAD `mcp_server_credentials/<server_id>/<column>` |
+| `mcp_servers.env`, `.headers`, `.oauth_client_secret` | BLOB, AAD `mcp_servers/<id>/<column>` |
+| `push_subscriptions.auth` | BLOB, AAD `push_subscriptions/<id>/auth` |
 | `paired_hosts.credential` | BLOB, AAD `host_id` (PEER-V3) |
 | `discord-tokens.json` (keyed by bot) | a vault row per bot. The file is not copied. |
 
@@ -226,10 +238,10 @@ importer would copy them as they are. This branch adds a migration that
 retypes the columns to BLOB, and moves the adapters to seal and open. That
 keeps the Rust server's own writes sealed as well.
 
-**Decision for you: the AAD.** PLAN says the AAD is the record ID. For rows
-with several sealed columns, I'm proposing `<id>/<column>`, so one column's
-ciphertext can't be pasted into another column of the same row.
-`paired_hosts` keeps `host_id`, as PEER-V3 fixes it.
+**The AAD.** As CONVENTIONS fixes it, sealed columns use
+`<table>/<id>/<column>`, so ciphertext can't be pasted into another column,
+row or table. `session_secrets` keeps TypeScript's bare record ID, and
+pairing's credential design stays with its own slice.
 
 **`telemetry.v1.apiKey`** is a PostHog project ingestion key, which is
 public by design, so it's carried unsealed. `server-access.json`,
@@ -277,7 +289,11 @@ Built on `patterm/rr-m8-app-import`: the command, the phases and swap, the
 - **history.db** joins when the history importer merges: it calls
   `patterm_history::import` with `TARGET.partial/history.db`, then the
   cross-database link checks run.
-- **`peer_messages` settling and `paired_hosts` sealing** land with pairing.
+- **Usage** keeps `auto_summary_usage`, `conversation_import_sources` and
+  the harness rate-limit tables as seams until its slice lands.
+- **The five pairing tables** are deferred rather than seams: their Rust
+  schema has merged, but `peer_messages` settling and `paired_hosts` sealing
+  wait for pairing. Empty tables import; nonempty ones block a real run.
 - **`discord-tokens.json`** waits for bots B: each `{bot_id: token}` entry
   becomes a `bot_discord_tokens` row sealed under
   `bot_discord_tokens/<bot_id>/token`, checked to open and added to the
@@ -324,5 +340,20 @@ they were, the 3 agents marked exited, and projects and processes matched
 their digests. Like TypeScript's reboot reconcile, the import leaves an
 exited agent's snooze alone; the workbench shows `snoozedAt` only while it
 runs.
+
+**Web Push and auto summaries carried** (4 Dec, rebased on integration
+c071c9b4): a scratch source was built from the checked-in TypeScript
+migrations and seeded with 300 push subscriptions, 3 enrolments, 2 memory
+rows, 2 usage rows and 3 processes with the auto-summary columns. A
+rehearsal copied push_subscriptions 300/300 and both auto-summary tables
+3/3 and 2/2 with matching digests. All 300 `auth` values were sealed and
+opened back by the shared vault (`vault::field`); the report's plaintext
+scan passed, 26 WAL samples taken while the staging WAL was populated
+(23 MB) held no auth plaintext, and the final WAL was absent after the
+checkpoint. `push-vapid.json` was copied byte for byte with mode 0600. The
+seed also held rows in `auto_summary_usage`, `paired_hosts` and
+`peer_messages`: the rehearsal reported them as deferred/seam and left them
+out, and a non-rehearsal run refused them. With those three tables emptied,
+the non-rehearsal run published with no seams.
 
 A mismatch between an expected and actual count fails verification.

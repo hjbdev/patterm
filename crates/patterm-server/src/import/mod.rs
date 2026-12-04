@@ -489,7 +489,7 @@ async fn stage(
     seams.extend(files::seams(&planned));
     if !seams.is_empty() && !options.rehearsal {
         bail!(
-            "data waits for schema that hasn't merged, so it can't be imported yet:\n- {}\n\
+            "data waits for an owner's import transform, so it can't be imported yet:\n- {}\n\
              Run with --rehearsal to report it and import the rest.",
             seams
                 .iter()

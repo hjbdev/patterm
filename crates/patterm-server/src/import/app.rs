@@ -18,6 +18,7 @@ use super::legacy;
 use super::manifest::{self, Table, Transform};
 use super::report::{Expectation, Report, Sealed, Seam, TableOutcome};
 use crate::mcp::external::{credentials, servers};
+use crate::push;
 use crate::secrets::vault::Vault;
 
 /// Rows and bytes per write transaction.
@@ -186,6 +187,21 @@ pub async fn preflight(
                     });
                 }
                 outcome.verified = "seam".into();
+            }
+            Table::Deferred(owner) => {
+                if !target_tables.contains_key(table) {
+                    problems.push(format!(
+                        "{table} is marked deferred but is missing from the Rust schema"
+                    ));
+                }
+                if rows > 0 {
+                    plan.seams.push(Seam {
+                        what: table.clone(),
+                        owner: owner.into(),
+                        count: rows,
+                    });
+                }
+                outcome.verified = "deferred".into();
             }
             Table::Carry | Table::Transform(_) => {
                 if !target_tables.contains_key(table) {
@@ -748,6 +764,20 @@ impl<'a> Import<'a> {
                     };
                 }
             }
+            Some(Transform::SealPushAuth) => {
+                let id =
+                    text(values, "id").ok_or_else(|| anyhow!("a push subscription has no ID"))?;
+                let auth = match index("auth").map(|i| &values[i]) {
+                    Some(Cell::Text(value)) => value.clone(),
+                    _ => bail!("push_subscriptions.auth isn't text for {id}"),
+                };
+                let sealed = self
+                    .vault
+                    .seal_field(push::TABLE, &id, push::SEALED_COLUMN, &auth)
+                    .map_err(|error| anyhow!("sealing push auth: {error}"))?;
+                self.remember(push::TABLE, &id, push::SEALED_COLUMN, auth);
+                set(values, index("auth"), Cell::Blob(sealed));
+            }
         }
         Ok(())
     }
@@ -810,10 +840,10 @@ impl<'a> Import<'a> {
         }
         let mut opened: BTreeMap<(&str, &str), u64> = BTreeMap::new();
         for value in &self.sealed {
-            let key = if value.table == servers::TABLE {
-                "id"
-            } else {
+            let key = if value.table == credentials::TABLE {
                 "server_id"
+            } else {
+                "id"
             };
             let blob: Option<Vec<u8>> = sqlx::query_scalar(sql(format!(
                 "select {} from {} where {key} = ?",
