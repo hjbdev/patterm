@@ -34,11 +34,15 @@ struct Target {
 pub async fn unread(peers: &Peers) -> laravel::Result<Vec<NotificationUnread>> {
     let mut rows = crate::notifications::unread().await?;
     let names = names(peers).await?;
-    for (name, host_id) in visible(peers, &names) {
-        let Ok(value) = peers
-            .request(host_id, "notifications.state", None, READ_TIMEOUT)
-            .await
-        else {
+    let visible = visible(peers, &names);
+    let states = futures_util::future::join_all(
+        visible
+            .iter()
+            .map(|(_, host_id)| peers.request(host_id, "notifications.state", None, READ_TIMEOUT)),
+    )
+    .await;
+    for ((name, host_id), value) in visible.into_iter().zip(states) {
+        let Ok(value) = value else {
             continue;
         };
         let Ok(state) = serde_json::from_value::<NotificationState>(value) else {
@@ -168,7 +172,11 @@ pub async fn read(peers: &Peers, input: &NotificationRead) -> laravel::Result<u6
         if let Some((_, host_id, raw)) = split(&names, id) {
             return Ok(peer_read(peers, host_id, json!({ "process_id": raw })).await);
         }
-        return crate::notifications::mark_read(read_selection(input, &[])).await;
+        return crate::notifications::mark_read(read_selection(
+            input,
+            input.ids.as_deref().unwrap_or_default(),
+        ))
+        .await;
     }
     if let Some(id) = input.session_id.as_deref()
         && let Some((_, host_id, raw)) = split(&names, id)
@@ -197,7 +205,11 @@ pub async fn resolve(peers: &Peers, input: &NotificationResolve) -> laravel::Res
         if let Some((_, host_id, raw)) = split(&names, id) {
             return Ok(peer_resolve(peers, host_id, json!({ "process_id": raw })).await);
         }
-        return crate::notifications::resolve(resolve_selection(input, &[])).await;
+        return crate::notifications::resolve(resolve_selection(
+            input,
+            input.ids.as_deref().unwrap_or_default(),
+        ))
+        .await;
     }
     let Some(ids) = input.ids.as_deref() else {
         return crate::notifications::resolve(resolve_selection(input, &[])).await;
@@ -326,6 +338,7 @@ pub async fn changed(
             ids: ids.into_iter().map(|id| view.qualify_id(&id)).collect(),
         },
         NotificationChange::Counts => NotificationChange::Counts,
+        NotificationChange::Reset => NotificationChange::Reset,
     };
     if let Some(sockets) = peers.relay().sockets() {
         sockets.broadcast(
@@ -348,13 +361,13 @@ pub async fn forward(
     }
 }
 
-/// Paired visibility or a link changed: browsers read the merged state
-/// again. A local-only notice, never sent to another host.
-pub fn counts_changed(peers: &Peers) {
+/// Paired visibility or a link changed: open lists read again. A local-only
+/// notice, never sent to another host.
+pub fn reset(peers: &Peers) {
     if let Some(sockets) = peers.relay().sockets() {
         sockets.broadcast(
             &patterm_protocol::socket::ServerEvent::NotificationsChanged(Box::new(
-                NotificationChange::Counts,
+                NotificationChange::Reset,
             )),
         );
     }
@@ -637,18 +650,16 @@ fn qualify_url(
         if let Some((_, report)) = parsed.query_pairs().find(|(key, _)| key == "report") {
             query.insert("report".to_owned(), Value::String(report.into_owned()));
         }
-        let run = process_id.map(str::to_owned).or_else(|| {
-            parsed
-                .query_pairs()
-                .find(|(key, _)| key == "run")
-                .map(|(_, run)| {
-                    if run.contains(':') {
-                        run.into_owned()
-                    } else {
-                        format!("{peer}:{run}")
-                    }
-                })
-        });
+        let run = parsed
+            .query_pairs()
+            .find(|(key, _)| key == "run")
+            .map(|(_, run)| {
+                if run.contains(':') {
+                    run.into_owned()
+                } else {
+                    format!("{peer}:{run}")
+                }
+            });
         if let Some(run) = run {
             query.insert("run".to_owned(), Value::String(run));
         }
@@ -773,6 +784,16 @@ mod tests {
     fn routine_and_bot_links_name_the_paired_host() {
         assert_eq!(
             qualify_url("/routines?report=run_1", "workstation", None, None, None),
+            "/routines?host=workstation&report=run_1"
+        );
+        assert_eq!(
+            qualify_url(
+                "/routines?report=run_1",
+                "workstation",
+                None,
+                None,
+                Some("workstation:process_7")
+            ),
             "/routines?host=workstation&report=run_1"
         );
         assert_eq!(

@@ -220,6 +220,9 @@ pub enum NotificationChange {
     },
     /// Unread totals changed, such as when a project was snoozed or woke.
     Counts,
+    /// Cached notification views are stale: a paired host connected, left,
+    /// was renamed, or its visibility changed. Read the list again.
+    Reset,
 }
 
 /// Off, in the app only, or in the app plus desktop and push.

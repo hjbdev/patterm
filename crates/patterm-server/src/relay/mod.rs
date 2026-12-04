@@ -143,7 +143,7 @@ pub fn connected(peers: &Peers, host_id: &str, name: &str, generation: u64) {
     }
     let peers = peers.clone();
     let host_id = host_id.to_owned();
-    notifications::counts_changed(&peers);
+    notifications::reset(&peers);
     laravel::task::spawn(async move {
         workbench::refresh(&peers, &host_id).await;
         terminals::reconnected(&peers, &host_id, generation).await;
@@ -183,7 +183,7 @@ pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
         workbench::forget(peers, host_id);
         terminals::disconnected(peers, &name);
     }
-    notifications::counts_changed(peers);
+    notifications::reset(peers);
 }
 
 /// Whether `generation` is still the link this host last connected to
@@ -219,6 +219,7 @@ pub fn renamed(peers: &Peers, host_id: &str, generation: u64, name: String) {
         (old_name, ids)
     };
     terminals::renamed(peers, host_id, generation, &old_name, ids);
+    notifications::reset(peers);
 }
 
 /// A binary frame from a connected generation, in arrival order.
@@ -269,7 +270,7 @@ pub async fn names(peers: &Peers) -> laravel::Result<Names> {
 /// Forgets routing names and visibility after a pairing setting changes.
 pub fn names_changed(peers: &Peers) {
     peers.relay().lock().invalidate_names();
-    notifications::counts_changed(peers);
+    notifications::reset(peers);
 }
 
 /// How requests and replies are rewritten for one paired host.
