@@ -24,7 +24,8 @@ const MARKER_LIMIT: u64 = 4096;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 const READ_CHUNK: usize = 64 * 1024;
 
-type Callback = Arc<dyn Fn() + Send + Sync>;
+#[cfg(test)]
+type InstalledProbe = Arc<dyn Fn() + Send + Sync>;
 type InstallResult = Result<(), InstallError>;
 
 /// What the installer is doing. Only `Installed` means the bytes were checked.
@@ -69,11 +70,12 @@ impl Manifest {
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
-pub enum InstallError {
+enum InstallError {
     #[error("the model download was cancelled")]
     Cancelled,
     #[error("the model install stopped before it finished")]
     Aborted,
+    #[cfg(test)]
     #[error("the model installer is closed")]
     Closed,
     #[error("the model download failed: {0}")]
@@ -117,7 +119,6 @@ struct Marker {
 struct Operation {
     cancel: watch::Sender<bool>,
     done: watch::Sender<Option<InstallResult>>,
-    callbacks: Arc<Mutex<Vec<Callback>>>,
 }
 
 #[derive(Default)]
@@ -137,7 +138,7 @@ struct Inner {
     /// A test pause inside the bounded installed probe, so the ordering
     /// between a probe and the guarded slot transition can be observed.
     #[cfg(test)]
-    probe: Mutex<Option<Callback>>,
+    probe: Mutex<Option<InstalledProbe>>,
 }
 
 pub struct Installer {
@@ -193,32 +194,15 @@ impl Installer {
         &self.inner.path
     }
 
-    /// Downloads unless a valid install is present or one is already running.
-    /// `changed` runs as the state moves, including progress. The install is
-    /// owned by a task of its own, so dropping this call does not stop it;
-    /// duplicate callers share one result, and only a later call retries.
-    ///
-    /// Must run inside the application, which owns the HTTP client and the
-    /// spawned task.
-    pub async fn install(&self, changed: impl Fn() + Send + Sync + 'static) -> InstallResult {
-        if self.installed() {
-            return Ok(());
-        }
-        let Some(operation) = self.begin(Arc::new(changed)) else {
-            return Err(InstallError::Closed);
-        };
-        Self::follow(operation.done.subscribe()).await
-    }
-
     /// Starts an install without waiting for it, for the owner's route. A
     /// valid install is left alone, and the work is owned by a Laravel task.
     /// Returns whether an operation was begun (or joined); a closed installer
     /// refuses even when the caller already holds this instance.
-    pub fn start(&self, changed: impl Fn() + Send + Sync + 'static) -> bool {
+    pub fn start(&self) -> bool {
         if self.installed() {
             return false;
         }
-        self.begin(Arc::new(changed)).is_some()
+        self.begin().is_some()
     }
 
     /// Waits until the install that is running now settles. Used when
@@ -273,7 +257,7 @@ impl Installer {
         }
     }
 
-    fn begin(&self, changed: Callback) -> Option<Arc<Operation>> {
+    fn begin(&self) -> Option<Arc<Operation>> {
         let mut slot = self
             .inner
             .operation
@@ -283,32 +267,20 @@ impl Installer {
             return None;
         }
         if let Some(operation) = slot.operation.as_ref() {
-            operation
-                .callbacks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(changed);
             return Some(Arc::clone(operation));
         }
         let (cancel, _) = watch::channel(false);
         let (done, _) = watch::channel::<Option<InstallResult>>(None);
-        let operation = Arc::new(Operation {
-            cancel,
-            done,
-            callbacks: Arc::new(Mutex::new(vec![changed])),
-        });
+        let operation = Arc::new(Operation { cancel, done });
         slot.operation = Some(Arc::clone(&operation));
         drop(slot);
         // Report the download the caller just started before the worker
         // polls, as the TypeScript installer does, so a polling client keeps
         // reading progress.
-        self.inner.set(
-            InstallState::Downloading {
-                received_bytes: 0,
-                total_bytes: self.inner.manifest.bytes,
-            },
-            &operation,
-        );
+        self.inner.set(InstallState::Downloading {
+            received_bytes: 0,
+            total_bytes: self.inner.manifest.bytes,
+        });
         let guard = OperationGuard {
             inner: Arc::clone(&self.inner),
             operation: Arc::clone(&operation),
@@ -320,17 +292,6 @@ impl Installer {
             inner.run(worker, guard).await;
         }));
         Some(operation)
-    }
-
-    async fn follow(mut done: watch::Receiver<Option<InstallResult>>) -> InstallResult {
-        loop {
-            if let Some(result) = done.borrow().clone() {
-                return result;
-            }
-            if done.changed().await.is_err() {
-                return Err(InstallError::Aborted);
-            }
-        }
     }
 }
 
@@ -350,7 +311,7 @@ impl Inner {
 
     async fn run(self: Arc<Self>, operation: Arc<Operation>, guard: OperationGuard) {
         let mut cancelled = operation.cancel.subscribe();
-        let result = self.perform(&mut cancelled, &operation).await;
+        let result = self.perform(&mut cancelled).await;
         let state = match &result {
             Ok(()) => InstallState::Installed,
             Err(InstallError::Cancelled) => InstallState::Absent,
@@ -358,18 +319,14 @@ impl Inner {
                 error: error.to_string(),
             },
         };
-        self.set(state, &operation);
+        self.set(state);
         self.finish(&operation, result);
         // Only normal completion disarms; an abort before this point settles
         // as Aborted and leaves no stuck operation.
         guard.disarm();
     }
 
-    async fn perform(
-        self: &Arc<Self>,
-        cancelled: &mut watch::Receiver<bool>,
-        operation: &Arc<Operation>,
-    ) -> InstallResult {
+    async fn perform(self: &Arc<Self>, cancelled: &mut watch::Receiver<bool>) -> InstallResult {
         if self.installed() {
             return Ok(());
         }
@@ -380,10 +337,10 @@ impl Inner {
         if cancelled_now(cancelled) {
             return Err(InstallError::Cancelled);
         }
-        if self.adopt_existing(cancelled, operation).await? {
+        if self.adopt_existing(cancelled).await? {
             return Ok(());
         }
-        self.download(cancelled, operation).await
+        self.download(cancelled).await
     }
 
     async fn private_directory(&self) -> std::io::Result<()> {
@@ -404,7 +361,6 @@ impl Inner {
     async fn adopt_existing(
         self: &Arc<Self>,
         cancelled: &mut watch::Receiver<bool>,
-        operation: &Arc<Operation>,
     ) -> Result<bool, InstallError> {
         let file = match open_regular(&self.path).await {
             Ok(file) => file,
@@ -418,7 +374,7 @@ impl Inner {
         if cancelled_now(cancelled) {
             return Err(InstallError::Cancelled);
         }
-        self.set(InstallState::Verifying, operation);
+        self.set(InstallState::Verifying);
         let mut file = file;
         let mut buffer = vec![0u8; READ_CHUNK];
         let mut hash = Sha256::new();
@@ -457,11 +413,7 @@ impl Inner {
         Ok(true)
     }
 
-    async fn download(
-        self: &Arc<Self>,
-        cancelled: &mut watch::Receiver<bool>,
-        operation: &Arc<Operation>,
-    ) -> InstallResult {
+    async fn download(self: &Arc<Self>, cancelled: &mut watch::Receiver<bool>) -> InstallResult {
         let _ = tokio::fs::remove_file(self.directory.join(MARKER)).await;
         let partial = self.directory.join(format!(
             ".{}.{}.partial",
@@ -471,10 +423,9 @@ impl Inner {
         let mut guard = PartialFile {
             path: partial.clone(),
             inner: Arc::clone(self),
-            operation: Arc::clone(operation),
             armed: true,
         };
-        let result = self.fetch(&partial, cancelled, operation).await;
+        let result = self.fetch(&partial, cancelled).await;
         if result.is_ok() {
             guard.disarm();
         }
@@ -486,15 +437,11 @@ impl Inner {
         self: &Arc<Self>,
         partial: &Path,
         cancelled: &mut watch::Receiver<bool>,
-        operation: &Arc<Operation>,
     ) -> InstallResult {
-        self.set(
-            InstallState::Downloading {
-                received_bytes: 0,
-                total_bytes: self.manifest.bytes,
-            },
-            operation,
-        );
+        self.set(InstallState::Downloading {
+            received_bytes: 0,
+            total_bytes: self.manifest.bytes,
+        });
         let response = tokio::select! {
             _ = wait_cancelled(cancelled) => return Err(InstallError::Cancelled),
             response = client::get(&self.manifest.url).stream() => {
@@ -552,19 +499,16 @@ impl Inner {
             file.write_all(&chunk).await?;
             if reported.elapsed() >= PROGRESS_INTERVAL {
                 reported = Instant::now();
-                self.set(
-                    InstallState::Downloading {
-                        received_bytes: received,
-                        total_bytes: self.manifest.bytes,
-                    },
-                    operation,
-                );
+                self.set(InstallState::Downloading {
+                    received_bytes: received,
+                    total_bytes: self.manifest.bytes,
+                });
             }
         }
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
-        self.set(InstallState::Verifying, operation);
+        self.set(InstallState::Verifying);
         if received != self.manifest.bytes {
             return Err(InstallError::Short {
                 received,
@@ -612,7 +556,7 @@ impl Inner {
         Ok(())
     }
 
-    fn set(&self, state: InstallState, operation: &Operation) {
+    fn set(&self, state: InstallState) {
         // Progress ticks keep the same variant; only a status change wakes
         // clients. The panel polls progress while an install is active.
         let changed = {
@@ -627,30 +571,21 @@ impl Inner {
         if changed {
             crate::history::announce_semantic_search();
         }
-        let callbacks = operation
-            .callbacks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        for callback in callbacks {
-            // A UI callback must not take the shared worker down with it.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
-        }
     }
 
     /// Settles an operation whose worker was dropped before it could finish,
     /// including one that was never polled. The bounded disk probe runs first,
     /// while this operation still owns the slot; the terminal state and the
     /// release then happen together under one identity check, so a retry
-    /// cannot start and be overwritten by a stale abort. Callbacks run after
-    /// the lock, and the abort is stored for current and late followers.
+    /// cannot start and be overwritten by a stale abort. The abort is stored
+    /// for current and late followers.
     fn abort(&self, operation: &Arc<Operation>) {
         let state = if self.installed() {
             InstallState::Installed
         } else {
             InstallState::Absent
         };
-        let owned = {
+        {
             let mut slot = self
                 .operation
                 .lock()
@@ -665,20 +600,6 @@ impl Inner {
                     .current
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
-                true
-            } else {
-                false
-            }
-        };
-        if owned {
-            let callbacks = operation
-                .callbacks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            for callback in callbacks {
-                // A UI callback must not take the shared worker down with it.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
             }
         }
         operation
@@ -752,7 +673,6 @@ impl Drop for MarkerTemp {
 struct PartialFile {
     path: PathBuf,
     inner: Arc<Inner>,
-    operation: Arc<Operation>,
     armed: bool,
 }
 
@@ -768,7 +688,7 @@ impl Drop for PartialFile {
             return;
         }
         let _ = std::fs::remove_file(&self.path);
-        self.inner.set(InstallState::Absent, &self.operation);
+        self.inner.set(InstallState::Absent);
     }
 }
 
@@ -871,6 +791,27 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
+
+    impl Installer {
+        async fn install(&self) -> InstallResult {
+            if self.installed() {
+                return Ok(());
+            }
+            let operation = self.begin().ok_or(InstallError::Closed)?;
+            Self::follow(operation.done.subscribe()).await
+        }
+
+        async fn follow(mut done: watch::Receiver<Option<InstallResult>>) -> InstallResult {
+            loop {
+                if let Some(result) = done.borrow().clone() {
+                    return result;
+                }
+                if done.changed().await.is_err() {
+                    return Err(InstallError::Aborted);
+                }
+            }
+        }
+    }
 
     fn manifest(url: String, body: &[u8]) -> Manifest {
         Manifest {
@@ -1004,11 +945,7 @@ mod tests {
     fn operation() -> Arc<Operation> {
         let (cancel, _) = watch::channel(false);
         let (done, _) = watch::channel::<Option<InstallResult>>(None);
-        Arc::new(Operation {
-            cancel,
-            done,
-            callbacks: Arc::new(Mutex::new(Vec::new())),
-        })
+        Arc::new(Operation { cancel, done })
     }
 
     /// The HTTP client needs the application it belongs to, as the server
@@ -1019,7 +956,7 @@ mod tests {
 
     async fn install(installer: &Installer) -> InstallResult {
         application()
-            .scope(async || installer.install(|| {}).await)
+            .scope(async || installer.install().await)
             .await
     }
 
@@ -1205,7 +1142,7 @@ mod tests {
         .await;
         let installer = installer(directory.path(), manifest(url, &body));
         let app = application();
-        let install = app.scope(async || installer.install(|| {}).await);
+        let install = app.scope(async || installer.install().await);
         let cancel = async {
             // Cancel while the server holds the stream open after its first
             // chunk, so the installer is genuinely mid-download.
@@ -1237,7 +1174,7 @@ mod tests {
         let (url, task) = stalled_server(hits.clone()).await;
         let installer = installer(directory.path(), manifest(url, &body));
         let app = application();
-        let install = app.scope(async || installer.install(|| {}).await);
+        let install = app.scope(async || installer.install().await);
         let cancel = async {
             wait_hits(&hits, 1).await;
             installer.cancel();
@@ -1255,24 +1192,23 @@ mod tests {
         let directory = tempfile::tempdir().expect("directory");
         let body = b"existing-model-bytes".to_vec();
         std::fs::write(directory.path().join("model.gguf"), &body).expect("model");
-        let installer = Arc::new(installer(
+        let installer = installer(
             directory.path(),
             manifest("http://127.0.0.1:9/model.gguf".to_owned(), &body),
-        ));
-        let cancelling = Arc::clone(&installer);
-        let result = application()
-            .scope(async || {
-                installer
-                    .install(move || {
-                        if cancelling.state() == InstallState::Verifying {
-                            cancelling.cancel();
-                        }
-                    })
-                    .await
-            })
-            .await;
+        );
+        let operation = operation();
+        let mut cancelled = operation.cancel.subscribe();
+        let adoption = installer.inner.adopt_existing(&mut cancelled);
+        tokio::pin!(adoption);
+        let result = std::future::poll_fn(|context| {
+            let poll = adoption.as_mut().poll(context);
+            if poll.is_pending() && installer.state() == InstallState::Verifying {
+                operation.cancel.send_replace(true);
+            }
+            poll
+        })
+        .await;
         assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
-        assert_eq!(installer.state(), InstallState::Absent);
         assert_eq!(
             std::fs::read(directory.path().join("model.gguf")).expect("model"),
             body
@@ -1289,7 +1225,7 @@ mod tests {
         let installer = installer(directory.path(), manifest(url, &body));
         let app = application();
         let (first, second) = app
-            .scope(async || tokio::join!(installer.install(|| {}), installer.install(|| {})))
+            .scope(async || tokio::join!(installer.install(), installer.install()))
             .await;
         task.await.expect("server");
         first.expect("first");
@@ -1309,7 +1245,7 @@ mod tests {
         let installer = installer(directory.path(), expected);
         let app = application();
         let (first, second) = app
-            .scope(async || tokio::join!(installer.install(|| {}), installer.install(|| {})))
+            .scope(async || tokio::join!(installer.install(), installer.install()))
             .await;
         task.await.expect("server");
         assert!(matches!(first, Err(InstallError::Digest)), "{first:?}");
@@ -1326,8 +1262,7 @@ mod tests {
         let (url, task) = stalled_server(hits.clone()).await;
         let installer = installer(directory.path(), manifest(url, &body));
         let app = application();
-        let installs =
-            app.scope(async || tokio::join!(installer.install(|| {}), installer.install(|| {})));
+        let installs = app.scope(async || tokio::join!(installer.install(), installer.install()));
         let cancel = async {
             wait_hits(&hits, 1).await;
             installer.cancel();
@@ -1366,13 +1301,11 @@ mod tests {
             directory.path(),
             manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
         );
-        let operation = operation();
         let path = directory.path().join(".model.partial");
         std::fs::write(&path, b"partial").expect("partial");
         drop(PartialFile {
             path: path.clone(),
             inner: Arc::clone(&installer.inner),
-            operation,
             armed: true,
         });
         assert!(!path.exists());
@@ -1388,7 +1321,7 @@ mod tests {
         let installer = installer(directory.path(), manifest(url, &body));
         let app = application();
         {
-            let mut install = Box::pin(app.scope(async || installer.install(|| {}).await));
+            let mut install = Box::pin(app.scope(async || installer.install().await));
             tokio::select! {
                 result = &mut install => panic!("the install returned early: {result:?}"),
                 () = wait_hits(&hits, 1) => {}
@@ -1419,7 +1352,7 @@ mod tests {
             .scope(async || {
                 // The worker is spawned but cannot run until this task
                 // yields, so the cancel lands with no receiver yet.
-                let operation = installer.begin(Arc::new(|| {})).expect("operation");
+                let operation = installer.begin().expect("operation");
                 installer.cancel();
                 tokio::time::timeout(
                     Duration::from_secs(2),
@@ -1446,7 +1379,7 @@ mod tests {
         );
         application()
             .scope(async || {
-                let operation = installer.begin(Arc::new(|| {})).expect("operation");
+                let operation = installer.begin().expect("operation");
                 wait_state(&installer, InstallState::Installed).await;
                 // The worker has finished and left its result in the watch;
                 // subscribing now must still receive it.
@@ -1538,7 +1471,7 @@ mod tests {
             .build()
             .expect("runtime");
         let operation = runtime
-            .block_on(app.scope(async || installer.begin(Arc::new(|| {}))))
+            .block_on(app.scope(async || installer.begin()))
             .expect("operation");
         // The worker was spawned but never polled; dropping the runtime drops
         // the future and its operation guard.
@@ -1570,7 +1503,7 @@ mod tests {
         // No implicit retry: the abort released the slot, so a new explicit
         // request starts its own attempt.
         let retry = runtime.block_on(app.scope(async || {
-            tokio::time::timeout(Duration::from_secs(2), installer.install(|| {})).await
+            tokio::time::timeout(Duration::from_secs(2), installer.install()).await
         }));
         assert!(matches!(retry, Ok(Err(InstallError::Http(_)))), "{retry:?}");
     }
@@ -1627,7 +1560,7 @@ mod tests {
         assert!(matches!(result, Err(InstallError::Aborted)), "{result:?}");
         tokio::time::timeout(
             Duration::from_secs(5),
-            app.scope(async || installer.install(|| {}).await),
+            app.scope(async || installer.install().await),
         )
         .await
         .expect("the retry starts")
@@ -1668,7 +1601,7 @@ mod tests {
             // The slot must still name the aborting operation, so a request
             // arriving during the probe joins it instead of creating a retry
             // that the old ordering could overwrite after releasing the slot.
-            let shared = installer.begin(Arc::new(|| {})).expect("joined");
+            let shared = installer.begin().expect("joined");
             assert!(
                 Arc::ptr_eq(&shared, &aborted),
                 "a retry must not start before the aborted state settles"
@@ -1696,7 +1629,7 @@ mod tests {
             *installer.inner.probe.lock().expect("probe") = None;
             // With the slot settled, a new explicit request starts its own
             // operation rather than reusing the abort.
-            let retry = installer.begin(Arc::new(|| {})).expect("retry");
+            let retry = installer.begin().expect("retry");
             assert!(!Arc::ptr_eq(&retry, &aborted));
             retry.cancel.send_replace(true);
             let result = tokio::time::timeout(
@@ -1720,7 +1653,7 @@ mod tests {
         installer.close();
         // A caller delayed past the close still holds this instance.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!installer.start(|| {}));
+        assert!(!installer.start());
         assert_eq!(hits.load(Ordering::SeqCst), 0, "no request may start");
         assert_eq!(installer.state(), InstallState::Absent);
         assert!(
@@ -1752,7 +1685,7 @@ mod tests {
         .await;
         let installer = installer(directory.path(), manifest(url, &body));
         let app = application();
-        let install = app.scope(async || installer.install(|| {}).await);
+        let install = app.scope(async || installer.install().await);
         tokio::pin!(install);
         tokio::select! {
             result = &mut install => panic!("the install returned early: {result:?}"),
@@ -1775,7 +1708,7 @@ mod tests {
         );
         application()
             .scope(async || {
-                installer.start(|| {});
+                installer.start();
                 assert!(
                     matches!(
                         installer.state(),
@@ -1802,18 +1735,14 @@ mod tests {
             directory.path(),
             manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
         );
-        let operation = operation();
         let app = application();
         app.scope(async || {
             let events = laravel::event::fake();
             const TOPIC: usize = 1;
-            installer.inner.set(
-                InstallState::Downloading {
-                    received_bytes: 0,
-                    total_bytes: 2,
-                },
-                &operation,
-            );
+            installer.inner.set(InstallState::Downloading {
+                received_bytes: 0,
+                total_bytes: 2,
+            });
             tokio::time::timeout(Duration::from_secs(2), async {
                 while events.dispatched::<crate::events::DataChanged>().len() < TOPIC {
                     tokio::task::yield_now().await;
@@ -1821,17 +1750,14 @@ mod tests {
             })
             .await
             .expect("the install announced");
-            installer.inner.set(
-                InstallState::Downloading {
-                    received_bytes: 1,
-                    total_bytes: 2,
-                },
-                &operation,
-            );
+            installer.inner.set(InstallState::Downloading {
+                received_bytes: 1,
+                total_bytes: 2,
+            });
             tokio::time::sleep(Duration::from_millis(50)).await;
             events.assert_dispatched_times::<crate::events::DataChanged>(TOPIC);
 
-            installer.inner.set(InstallState::Verifying, &operation);
+            installer.inner.set(InstallState::Verifying);
             tokio::time::timeout(Duration::from_secs(2), async {
                 while events.dispatched::<crate::events::DataChanged>().len() < TOPIC + 1 {
                     tokio::task::yield_now().await;

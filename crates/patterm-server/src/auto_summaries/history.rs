@@ -475,55 +475,6 @@ impl<'a> AutoSummaryHistory<'a> {
         Ok(())
     }
 
-    /// Moves the app-side cursor only when its observed revision is unchanged
-    /// and the thread is neither stale nor paused. It does not re-read
-    /// history: callers revalidate the source and consumed cursor with
-    /// [`SummarySnapshot::revalidate`] after the provider returns, so an
-    /// append-only import keeps its paid prefix valid.
-    pub async fn save(
-        &self,
-        batch: &SummaryBatch,
-        memory: &SummaryMemory,
-        mask: &SummaryMask,
-        now: &str,
-    ) -> laravel::Result<bool> {
-        let cursor = &batch.cursor;
-        let thread = &batch.thread;
-        let state = thread.state();
-        let memory = SummaryMemory {
-            goal: mask.shape(&memory.goal, MEMORY_FIELD_BYTES),
-            decisions: mask.shape(&memory.decisions, MEMORY_FIELD_BYTES),
-            completed: mask.shape(&memory.completed, MEMORY_FIELD_BYTES),
-            unresolved: mask.shape(&memory.unresolved, MEMORY_FIELD_BYTES),
-        };
-        let recap = serde_json::to_string(&memory)
-            .map_err(|_| laravel::Error::msg("Summary memory could not be stored."))?;
-        Ok(db::connection(APP)?
-            .query(
-                "update auto_summary_memory set position = ?, byte_offset = ?, prefix_hash = ?,
-                  message_hash = ?, recap = ?, revision = revision + 1, updated_at = ?,
-                  rebuild_end = case when ? >= rebuild_end and ? = 0 then null else rebuild_end end
-                 where project_id = ? and provider = ? and native_id = ? and revision = ?
-                  and stale = 0 and paused = 0",
-            )
-            .bind(cursor.position)
-            .bind(cursor.byte_offset)
-            .bind(&cursor.prefix_hash)
-            .bind(&cursor.message_hash)
-            .bind(&recap)
-            .bind(now)
-            .bind(cursor.position)
-            .bind(cursor.byte_offset)
-            .bind(thread.project_id())
-            .bind(&thread.source.provider)
-            .bind(&thread.source.native_id)
-            .bind(state.revision)
-            .statement()
-            .await?
-            .rows_affected()
-            > 0)
-    }
-
     pub async fn resume(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
         self.set_paused(identity, false).await
     }
@@ -662,8 +613,8 @@ impl SummarySnapshot<'_> {
     /// Re-resolves the thread's source and checks the consumed cursor against
     /// that same conversation. An append while the provider ran remains
     /// valid; a changed consumed prefix, a different conversation or a missing
-    /// projection returns None. Callers use this after a provider result and
-    /// before [`AutoSummaryHistory::save`].
+    /// projection returns None. Result admission checks this while ordered
+    /// with history mutations.
     pub async fn revalidate(
         &mut self,
         identity: &SummaryIdentity<'_>,

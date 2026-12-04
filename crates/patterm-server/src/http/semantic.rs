@@ -43,7 +43,7 @@ async fn install(
     ApiJson(_): ApiJson<SemanticModelRequest>,
 ) -> laravel::Result<Json<SemanticSearchStatus>> {
     let running = running().await?;
-    let _ = running.semantic.installer().start(|| {});
+    let _ = running.semantic.installer().start();
     Ok(Json(status(&running).await?))
 }
 

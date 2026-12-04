@@ -2016,11 +2016,10 @@ fn mcp_fixture(root: &str) -> String {
 
 /// Auto-summary history: unambiguously identifies the native conversation,
 /// seeds and invalidates the rolling cursor, builds a bounded runner context,
-/// guards the cursor write by revision, and recovers a stale thread by
-/// rebuild. Synthetic history and app rows only.
+/// and recovers a stale thread by rebuild. Synthetic history and app rows only.
 #[tokio::test]
 async fn auto_summary_history_round_trip() {
-    use patterm_harness::auto_summary::{SummaryContext, SummaryMemory};
+    use patterm_harness::auto_summary::SummaryContext;
     use patterm_server::auto_summaries::history::{AutoSummaryHistory, Coverage, SummaryIdentity};
 
     let server = server(None).await;
@@ -2134,26 +2133,25 @@ async fn auto_summary_history_round_trip() {
             Some("")
         );
         assert_eq!(batch.coverage(), Coverage::Complete);
-        let memory = SummaryMemory {
-            goal: "g".into(),
-            decisions: "d".into(),
-            completed: "c".into(),
-            unresolved: "u".into(),
-        };
-        assert!(
-            summary
-                .save(&batch, &memory, &no_mask(), "2024-01-01T00:00:01Z")
-                .await
-                .expect("save")
-        );
-        assert!(
-            !summary
-                .save(&batch, &memory, &no_mask(), "2024-01-01T00:00:02Z")
-                .await
-                .expect("guarded")
-        );
-
+        // Seed the consumed cursor for the reader's stale and rebuild cases.
+        // The admission contracts exercise the guarded writer itself.
         drop(snapshot);
+        laravel::db::connection(database::APP)
+            .expect("APP")
+            .query(
+                "update auto_summary_memory set position = ?, byte_offset = ?, prefix_hash = ?,
+                  message_hash = ?, revision = 1, updated_at = '2024-01-01T00:00:01Z'
+                 where project_id = 'summary_project' and provider = 'claude'
+                   and native_id = 'native-summary'",
+            )
+            .bind(batch.cursor().position)
+            .bind(batch.cursor().byte_offset)
+            .bind(&batch.cursor().prefix_hash)
+            .bind(&batch.cursor().message_hash)
+            .statement()
+            .await
+            .expect("consumed cursor");
+
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let saved_thread = snapshot
             .load(&identity)
@@ -2217,12 +2215,6 @@ async fn auto_summary_history_round_trip() {
         let paused = paused_thread.state().clone();
         assert!(paused.paused);
         assert_eq!(Coverage::of(&source, &paused), Coverage::Paused);
-        assert!(
-            !summary
-                .save(&batch, &memory, &no_mask(), "2024-01-01T00:00:03Z")
-                .await
-                .expect("guarded")
-        );
         summary.resume(&identity).await.expect("resume");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
@@ -2299,17 +2291,6 @@ async fn auto_summary_history_round_trip() {
             .expect("append keeps the prefix");
         assert_eq!(current.message_count, 2);
         assert_eq!(coverage, Coverage::CatchingUp);
-        assert!(
-            summary
-                .save(
-                    &revalidate_batch,
-                    &memory,
-                    &no_mask(),
-                    "2024-01-01T00:00:04Z"
-                )
-                .await
-                .expect("save")
-        );
         drop(snapshot);
         change_summary_prefix(&database, "revalidate-conversation", 0, "changed").await;
         assert!(
@@ -2835,8 +2816,6 @@ async fn auto_summary_prepare_redacts_after_shaping() {
         let raw_pattern = format!("{prefix}\u{7}FixtureVaultSegmentSyntheticRemainderXYZ");
         let secret_mask = SummaryMask::new(&["synthetic-secret".into()]);
         let pattern_mask = SummaryMask::new(&["FixtureVaultSegment".into()]);
-        let save_mask =
-            SummaryMask::new(&["synthetic-secret".into(), "FixtureVaultSegment".into()]);
         let context = SummaryContext {
             thread_name: Some(Some("Thread synthetic-\u{7}secret name".into())),
             previous_summary: Some(Some("Recap synthetic-\u{7}secret".into())),
@@ -2981,34 +2960,7 @@ async fn auto_summary_prepare_redacts_after_shaping() {
             .expect_err("empty summary");
         assert_eq!(error.to_string(), "Summary result was empty.");
 
-        // Typed save masks memory itself, and malformed carried memory yields
-        // a fixed error that never quotes the stored value.
-        let memory = SummaryMemory {
-            goal: "synthetic-\u{7}secret goal".into(),
-            decisions: raw_pattern.clone(),
-            completed: "synthetic-\u{7}secret completed".into(),
-            unresolved: "synthetic-\u{7}secret unresolved".into(),
-        };
-        assert!(
-            summary
-                .save(&batch, &memory, &save_mask, "2024-01-01T00:00:05Z")
-                .await
-                .expect("save")
-        );
-        let saved: String = laravel::db::connection(database::APP)
-            .expect("app")
-            .query(
-                "select recap from auto_summary_memory
-                 where project_id = 'summary_project' and provider = 'claude'
-                   and native_id = 'native-redaction'",
-            )
-            .scalar::<String>()
-            .await
-            .expect("recap")
-            .unwrap_or_default();
-        assert!(!saved.contains("synthetic-secret"), "{saved}");
-        assert!(!saved.contains("SyntheticRemainderXYZ"), "{saved}");
-
+        // Malformed carried memory reports a fixed error.
         run_sql(
             "update auto_summary_memory set recap = '\"synthetic-secret\"'
              where project_id = 'summary_project' and provider = 'claude'
@@ -4249,7 +4201,16 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
     .expect("stale");
     refuse_summary_admission(&queue, admission()).await;
     app.scope(async || {
-        run_sql("update auto_summary_memory set stale = 0 where native_id = 'native-refuse'").await
+        run_sql(
+            "update auto_summary_memory set stale = 0, paused = 1 where native_id = 'native-refuse'",
+        )
+        .await
+    })
+    .await
+    .expect("paused");
+    refuse_summary_admission(&queue, admission()).await;
+    app.scope(async || {
+        run_sql("update auto_summary_memory set paused = 0 where native_id = 'native-refuse'").await
     })
     .await
     .expect("fresh again");
@@ -9335,7 +9296,7 @@ async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
     running.close_install();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(
-        !running.semantic.installer().start(|| {}),
+        !running.semantic.installer().start(),
         "the transition-closed installer refuses a delayed start"
     );
     assert_eq!(
@@ -9354,7 +9315,7 @@ async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
     // The eventual stop still closes, cancels and settles.
     app.scope(async || running.stop().await).await;
     assert!(
-        !running.semantic.installer().start(|| {}),
+        !running.semantic.installer().start(),
         "the stopped installer refuses a start"
     );
 
