@@ -133,7 +133,24 @@ pub async fn resume(input: Conversation) -> laravel::Result<HistoryResumed> {
     })
     .await?;
     let replaced_process_id = match &replace {
-        Some(process_id) => close_if_still_empty(process_id, &decided_at).await,
+        Some(process_id) => {
+            let process_id = process_id.clone();
+            let since = decided_at.clone();
+            // Service-owned: a browser disconnect must not strand the old tab
+            // between the host's stop and its rows. Dropping the await
+            // detaches the task, which keeps the admission chain to the end.
+            match laravel::task::spawn(
+                async move { close_if_still_empty(&process_id, &since).await },
+            )
+            .await
+            {
+                Ok(replaced) => replaced,
+                Err(error) => {
+                    tracing::warn!(%error, "the replaced agent's close task failed");
+                    None
+                }
+            }
+        }
         None => None,
     };
     Ok(HistoryResumed {
@@ -273,6 +290,11 @@ async fn replaceable(process_id: &str, project_id: &str, since: &str) -> laravel
 /// Whether the tab has gained work since `since`, or can't be verified as
 /// empty. Any doubt keeps both tabs.
 async fn still_empty(agents: &Agents, process_id: &str, since: &str) -> bool {
+    // A hibernated tab's snapshot may be a restored placeholder with no
+    // transcript; waking it is not something a replacement may decide.
+    if agents.is_hibernated(process_id) {
+        return false;
+    }
     if !matches!(agents.prompt_pending(process_id).await, Ok(false)) {
         return false;
     }
@@ -321,4 +343,17 @@ async fn still_empty(agents: &Agents, process_id: &str, since: &str) -> bool {
 
 fn refused(message: impl Into<String>) -> laravel::Error {
     laravel::abort_with(StatusCode::CONFLICT, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_restored_hibernated_tab_is_never_treated_as_empty() {
+        let agents = Agents::default();
+        agents.restore_hibernated("session_old", "process_old", "codex");
+        assert!(agents.is_hibernated("process_old"));
+        assert!(!still_empty(&agents, "process_old", "2099-01-01T00:00:00.000Z").await);
+    }
 }
