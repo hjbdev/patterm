@@ -69,8 +69,11 @@ commit, search the staged diff for `/home/`, `harry`, `@`, `ts.net`, `sk-` and
 
 - Use `mbx` in place of `cargo` (`mbx build`, `mbx test`, `mbx clippy`). It
   shares compiled work across worktrees.
-- Several agents share 12 cores and one disk. Build with `CARGO_BUILD_JOBS=4`
-  and `CARGO_INCREMENTAL=0`.
+- Several agents share 12 cores and one disk. Build with `CARGO_BUILD_JOBS=4`,
+  `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
+  `CARGO_PROFILE_TEST_DEBUG=line-tables-only`. A worktree's `target/` is not
+  shared through mbx's store: one grew to 29 GB of its own files. Delete it
+  between build phases, whenever no build or test is running in it.
 - Run `df -h /` before any large build, download or write. Below 20 GB free,
   run `mbx gc`, which keeps active builds' state. If that leaves less than
   15 GB, stop and report `blocked`: the live server writes to the same disk.
