@@ -7,7 +7,7 @@ pub mod plans;
 pub mod prices;
 pub mod time;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use laravel::db;
@@ -17,6 +17,7 @@ use patterm_protocol::usage::{
     UsageSkill, UsageSummary, UsageTokens,
 };
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 use crate::database::{APP, APP_READ};
 use crate::history::HistoryService;
@@ -26,6 +27,14 @@ use time::{DayRange, day_range, iso_ms, now_ms, parse_ms};
 
 /// How long quota readings are kept, matching history's retention.
 pub const READING_RETENTION_MS: i64 = 35 * 24 * 60 * 60_000;
+/// Snapshots waiting for the quota writer. Live snapshots repeat their
+/// windows, so a short queue loses nothing that the next snapshot won't
+/// bring; it keeps a busy writer off the agent and conversation paths.
+const LIMIT_QUEUE: usize = 64;
+/// Completed observations remembered per window for repeat suppression. A
+/// snapshot from an old session can repeat far more than this; evicted ones
+/// are processed again, and the database guards still keep the newest.
+const SEEN_PER_WINDOW: usize = 64;
 const STALE_LIMIT_MS: i64 = 7 * 24 * 60 * 60_000;
 /// Claude's extra-usage allowance, which is not a plan limit.
 const HIDDEN_LIMITS: &[(&str, &str)] = &[("claude", "seven_day_overage_included")];
@@ -62,18 +71,48 @@ type CachedWindow = (String, i64, Option<QuotaWindowHistory>);
 
 #[derive(Debug, Default)]
 struct State {
-    /// The observation last stored per window, to skip repeats.
-    written: HashMap<(String, String), String>,
+    /// Completed observations per window, so a repeated snapshot skips the
+    /// writer. Late unseen observations are still queued.
+    seen: HashMap<(String, String), BTreeSet<String>>,
     cache: Option<Arc<Cache>>,
     refreshing: bool,
     /// Each window's history changes only with new readings or usage rows.
     window_histories: HashMap<(String, String, bool), CachedWindow>,
 }
 
+/// One quota window, parsed from a snapshot or a caller's JSON.
+#[derive(Clone, Debug)]
+struct Window {
+    label: String,
+    used_percent: f64,
+    resets_at: Option<String>,
+    observed_at: String,
+}
+
+/// One snapshot's unseen quota windows, waiting for the writer.
+#[derive(Debug)]
+struct Limits {
+    harness: String,
+    windows: Vec<Window>,
+}
+
 /// The usage service, one per server.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Usage {
     state: Mutex<State>,
+    limits: mpsc::Sender<Limits>,
+    received: Mutex<Option<mpsc::Receiver<Limits>>>,
+}
+
+impl Default for Usage {
+    fn default() -> Self {
+        let (limits, received) = mpsc::channel(LIMIT_QUEUE);
+        Self {
+            state: Mutex::default(),
+            limits,
+            received: Mutex::new(Some(received)),
+        }
+    }
 }
 
 /// A quota window as last observed.
@@ -133,6 +172,19 @@ fn failed(error: patterm_history::Error) -> laravel::Error {
     laravel::Error::msg(error.to_string())
 }
 
+/// A window's fields as the usage store reads them. Hosts started before
+/// observation times existed cannot date their windows.
+fn parse_window(window: &Value) -> Option<Window> {
+    Some(Window {
+        label: window["label"].as_str()?.to_owned(),
+        used_percent: window["usedPercent"]
+            .as_f64()
+            .filter(|value| value.is_finite())?,
+        resets_at: window["resetsAt"].as_str().map(str::to_owned),
+        observed_at: iso_ms(window["observedAt"].as_str().and_then(parse_ms)?),
+    })
+}
+
 /// The open history, if any.
 async fn history() -> Option<Arc<crate::history::Running>> {
     laravel::resolve::<HistoryService>()
@@ -172,69 +224,124 @@ impl Usage {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Stores a session's quota windows. Every snapshot repeats the
-    /// session's latest windows, including an idle session's old ones; each
-    /// carries when the provider reported it, and only a newer report
+    /// Queues a session's quota windows for the writer. Every snapshot repeats
+    /// the session's latest windows, including an idle session's old ones;
+    /// each carries when the provider reported it, and only a newer report
     /// replaces the stored one. A changed figure is also kept as a reading.
+    /// The critical paths only parse and filter here; a full queue drops
+    /// optional observations and the next snapshot repeats them.
     pub async fn record_limits(&self, harness: &str, limits: &Value) -> laravel::Result<()> {
         let Some(limits) = limits.as_array() else {
             return Ok(());
         };
-        let connection = db::connection(APP)?;
-        for limit in limits {
-            let (Some(label), Some(used_percent), Some(observed_at)) = (
-                limit["label"].as_str(),
-                limit["usedPercent"]
-                    .as_f64()
-                    .filter(|value| value.is_finite()),
-                // Hosts started before observation times existed cannot date
-                // their windows.
-                limit["observedAt"].as_str().and_then(parse_ms),
-            ) else {
-                continue;
-            };
-            let observed = iso_ms(observed_at);
-            let resets = limit["resetsAt"].as_str();
-            let key = (harness.to_owned(), label.to_owned());
-            if self.state().written.get(&key) == Some(&observed) {
-                continue;
+        let windows: Vec<Window> = limits
+            .iter()
+            .filter_map(parse_window)
+            .filter(|window| !self.completed(harness, window))
+            .collect();
+        if windows.is_empty() {
+            return Ok(());
+        }
+        match self.limits.try_send(Limits {
+            harness: harness.to_owned(),
+            windows,
+        }) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!(harness, "the live quota queue is full; skipping a snapshot");
             }
-            connection
-                .query(
-                    "insert into harness_rate_limits (harness, label, used_percent, resets_at, observed_at)
-                     values (?, ?, ?, ?, ?)
-                     on conflict(harness, label) do update set used_percent = excluded.used_percent,
-                       resets_at = excluded.resets_at, observed_at = excluded.observed_at
-                     where excluded.observed_at > harness_rate_limits.observed_at",
-                )
-                .bind(harness)
-                .bind(label)
-                .bind(used_percent)
-                .bind(resets)
-                .bind(&observed)
-                .statement()
-                .await?;
-            self.state().written.insert(key, observed.clone());
-            // Sessions report independently and out of order, so a late
-            // observation is still kept when it differs from the one before.
-            connection
-                .query(
-                    "insert or ignore into harness_rate_limit_readings (harness, label, used_percent, observed_at)
-                     select ?1, ?2, ?3, ?4 where (select used_percent from harness_rate_limit_readings
-                       where harness = ?1 and label = ?2 and observed_at <= ?4
-                       order by observed_at desc limit 1) is not ?3",
-                )
-                .bind(harness)
-                .bind(label)
-                .bind(used_percent)
-                .bind(&observed)
-                .statement()
-                .await?;
+        }
+        Ok(())
+    }
+
+    /// Writes queued windows until the server stops. One worker keeps quota
+    /// I/O off the agent event and conversation response paths.
+    pub async fn drain_limits(&self) {
+        let Some(mut limits) = self
+            .received
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        while let Some(batch) = limits.recv().await {
+            if let Err(error) = self.store_limits(&batch.harness, &batch.windows).await {
+                tracing::debug!(%error, harness = %batch.harness, "live quota windows were not recorded");
+            }
+        }
+    }
+
+    fn completed(&self, harness: &str, window: &Window) -> bool {
+        self.state()
+            .seen
+            .get(&(harness.to_owned(), window.label.clone()))
+            .is_some_and(|seen| seen.contains(&window.observed_at))
+    }
+
+    /// Writes one snapshot's windows and their history points in one writer
+    /// transaction. `seen` changes only after the commit, so a transient
+    /// failure leaves the observation eligible for the next identical replay.
+    async fn store_limits(&self, harness: &str, windows: &[Window]) -> laravel::Result<()> {
+        let pending: Vec<&Window> = windows
+            .iter()
+            .filter(|window| !self.completed(harness, window))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let connection = db::connection(APP)?;
+        db::transaction(async |_| {
+            for window in &pending {
+                connection
+                    .query(
+                        "insert into harness_rate_limits (harness, label, used_percent, resets_at, observed_at)
+                         values (?, ?, ?, ?, ?)
+                         on conflict(harness, label) do update set used_percent = excluded.used_percent,
+                           resets_at = excluded.resets_at, observed_at = excluded.observed_at
+                         where excluded.observed_at > harness_rate_limits.observed_at",
+                    )
+                    .bind(harness)
+                    .bind(&window.label)
+                    .bind(window.used_percent)
+                    .bind(window.resets_at.as_deref())
+                    .bind(&window.observed_at)
+                    .statement()
+                    .await?;
+                // Sessions report independently and out of order, so a late
+                // observation is still kept when it differs from the one before.
+                connection
+                    .query(
+                        "insert or ignore into harness_rate_limit_readings (harness, label, used_percent, observed_at)
+                         select ?1, ?2, ?3, ?4 where (select used_percent from harness_rate_limit_readings
+                           where harness = ?1 and label = ?2 and observed_at <= ?4
+                           order by observed_at desc limit 1) is not ?3",
+                    )
+                    .bind(harness)
+                    .bind(&window.label)
+                    .bind(window.used_percent)
+                    .bind(&window.observed_at)
+                    .statement()
+                    .await?;
+            }
             connection
                 .query("delete from harness_rate_limit_readings where observed_at < ?")
                 .bind(iso_ms(now_ms() - READING_RETENTION_MS))
                 .statement()
                 .await?;
+            Ok(())
+        })
+        .await?;
+        let mut state = self.state();
+        for window in pending {
+            let seen = state
+                .seen
+                .entry((harness.to_owned(), window.label.clone()))
+                .or_default();
+            seen.insert(window.observed_at.clone());
+            if seen.len() > SEEN_PER_WINDOW {
+                seen.pop_first();
+            }
         }
         Ok(())
     }
@@ -696,6 +803,12 @@ impl Usage {
 /// Keeps model prices current, and sums transcript usage once, shortly
 /// after startup, so the first visit to the Usage page needn't wait for it.
 pub async fn run() {
+    let writer = async {
+        match laravel::resolve::<Usage>().await {
+            Ok(usage) => usage.drain_limits().await,
+            Err(error) => tracing::debug!(%error, "usage is not available"),
+        }
+    };
     let warm = async {
         tokio::time::sleep(WARM_AFTER).await;
         match laravel::resolve::<Usage>().await {
@@ -707,7 +820,7 @@ pub async fn run() {
             Err(error) => tracing::debug!(%error, "usage is not available"),
         }
     };
-    tokio::join!(prices::run(), warm);
+    tokio::join!(prices::run(), writer, warm);
 }
 
 async fn collect(reader: &Reader, since: &str, now: i64) -> laravel::Result<Cache> {
