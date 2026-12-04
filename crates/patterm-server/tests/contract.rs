@@ -2997,6 +2997,109 @@ async fn auto_summary_prepare_redacts_after_shaping() {
     .await;
 }
 
+/// A final label mask can grow a page that was exactly at the escaped limit.
+/// The boundary must fail closed without advancing the stored cursor.
+#[tokio::test]
+async fn auto_summary_prepare_rejects_post_mask_label_overflow() {
+    use patterm_harness::auto_summary::SummaryContext;
+    use patterm_history::{SummaryCursor, SummarySource};
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary-overflow', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let text = "x".repeat(9_000);
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(&database, patterm_history::Options::default())
+        .await
+        .expect("history");
+    seed_summary_history(
+        &history,
+        "overflow-conversation",
+        "overflow-session",
+        Some("native-overflow"),
+        &[("user", &text)],
+    )
+    .await;
+    publish_summary_prose(&database, "overflow-conversation", &[("User", &text)]).await;
+
+    let source = SummarySource {
+        conversation_id: "overflow-conversation".into(),
+        provider: "claude".into(),
+        native_id: "native-overflow".into(),
+        revision: 1,
+        message_count: 1,
+        total_bytes: text.len() as i64,
+    };
+    let mut snapshot = history.reader().summary_snapshot().await.expect("snapshot");
+    let page = snapshot
+        .page(
+            &source,
+            &SummaryCursor {
+                position: 0,
+                byte_offset: 0,
+                prefix_hash: String::new(),
+                message_hash: String::new(),
+            },
+            1,
+            8192,
+            &SummaryMask::new(&[]),
+        )
+        .await
+        .expect("page")
+        .expect("page text");
+    assert_eq!(
+        serde_json::to_string(&page.text).expect("json").len() - 2,
+        8192
+    );
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "overflow-session",
+            resume_id: Some("native-overflow"),
+        };
+        let error = match summary
+            .prepare(
+                &identity,
+                SummaryContext::default(),
+                &SummaryMask::new(&["User".into()]),
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("post-mask overflow prepared"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "Summary text exceeded the limit after redaction."
+        );
+
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("thread");
+        assert_eq!(thread.state().position, 0);
+        assert_eq!(thread.state().byte_offset, 0);
+        assert_eq!(thread.state().revision, 0);
+    })
+    .await;
+}
+
 /// A history snapshot older than an append must not invalidate the newer
 /// cursor it reads from app.db. The one-reader pool proves the fresh check
 /// releases the superseded snapshot before acquiring another.

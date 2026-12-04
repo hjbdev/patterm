@@ -378,8 +378,9 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   the same conservative safe-character withholding.
 - After final masking, check the full runner envelope, system prompt and
   escaped page budget. Over-budget output fails closed with no batch or save
-  and no cursor advancement. A stable over-budget slice needs admission-side
-  budget reduction or retry, which is not implemented.
+  and no cursor advancement; a label-mask fixture covers the exact 8192-byte
+  boundary. A stable over-budget slice needs admission-side budget reduction
+  or retry, which is not implemented.
 - Run the shared pattern predicate on untouched raw and cleaned value/row text
   before any known-value substitution, then run it again on the rendered value.
   Apply the same precheck in the scoped owner-goal reader. Any hit withholds
