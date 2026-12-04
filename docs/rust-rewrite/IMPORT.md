@@ -275,11 +275,14 @@ An entry the manifest doesn't list fails every run, rehearsal included.
 Missing optional files, such as `discord-tokens.json` or `models/`, are
 reported, not treated as errors.
 
-`history.db` is never copied or applied: it names the history seam. Its
-`history.db-wal` and `history.db-shm` sidecars are skipped with it when it is
-present, so a complete directory reports one history seam, not three. On
-their own, without `history.db`, either sidecar is an orphan and names that
-same history seam, so an app-only run cannot publish a split snapshot.
+`history.db` is a database entry: the combined stage imports it into the owned
+staging and never copies it as a file. With it present, the file copier skips
+its `history.db-wal` and `history.db-shm` entries so neither can be published
+as a file; the history importer opens the source read-only and SQLite replays
+a complete WAL into the staged database. A `-shm` holds coordination state,
+not history. On their own, without `history.db`, either sidecar is an orphan
+and names the history seam, so an app-only run cannot publish a split
+snapshot.
 
 ## Verification, before `verified` is written
 
@@ -292,22 +295,37 @@ same history seam, so an app-only run cannot publish a split snapshot.
 - **Sealed values:** each one opens to its source bytes.
 - **Database checks:** `foreign_key_check` passes, `integrity_check` passes,
   and the FTS index passes its integrity check against the content.
-- **Cross-database links:** session ↔ conversation and import-source IDs are
-  validated against the staged `history.db`.
-- **Report:** JSON with times, peak disk and WAL, the outcome of every table
-  and file, and the source schema ledger. It contains no values.
+- **Cross-database links:** six source-versus-staged joins are audited by
+  identity, using read-only attached databases and aggregate queries:
+  `conversation.session_id`, `session.(harness, resume_id)`,
+  `conversation.source_file_id`, and batch/file/watermark `source_id` into
+  `app.conversation_import_sources`. IDs and nulls are copied unchanged; a
+  source reference that already pointed nowhere is reported as
+  `source_missing` and does not fail. An identity that joined before but not
+  after is `lost`, which fails the import before publication.
+- **Report:** JSON with times, outcomes, the source ledger and checks. The
+  top-level `app_peak_staging_bytes` and `app_peak_wal_bytes` describe app.db
+  and its WAL only; `history.peak_wal_bytes`, `history.peak_disk_bytes` and
+  `history.database_bytes` describe the history phase only. They are recorded
+  as separate scopes, never summed into a whole-import claim. Older reports
+  keep their `peak_staging_bytes`/`peak_wal_bytes` names through serde aliases
+  and omit history counters that were not measured; a measured zero is
+  recorded as 0. It contains no values.
 
 ## Status
 
 Built on `patterm/rr-m8-app-import`: the command, the phases and swap, the
 `app.db` half, the files, and the MCP sealing (migration
-`2026_12_08_000001`; `vault::field` in CONVENTIONS). Waiting on seams:
+`2026_12_08_000001`; `vault::field` in CONVENTIONS). The combined wiring
+stages `history.db` and carries the usage tables. Current dispositions:
 
-- **history.db** joins when the history importer merges: it calls
-  `patterm_history::import` with `TARGET.partial/history.db`, then the
-  cross-database link checks run. An orphaned `history.db-wal` or
-  `history.db-shm` names the same seam; a complete directory's sidecars are
-  skipped with `history.db`.
+- **history.db** is staged by the combined wiring: the parent calls
+  `patterm_history::import_with_known_values` on the source under its runtime
+  lock, with readable known values from the already-staged app vault, into
+  `TARGET.partial/history.db`. A complete `-wal` is replayed by the read-only
+  importer; the `-wal`/`-shm` files themselves are skipped by the file
+  copier. An orphaned `history.db-wal` or `history.db-shm` names the same
+  seam.
 - **Usage** tables are carried: `conversation_import_sources` and the
   `harness_rate_limits`, `harness_rate_limit_readings` and
   `auto_summary_usage` tables match the TypeScript schema column for column
@@ -324,6 +342,79 @@ Built on `patterm/rr-m8-app-import`: the command, the phases and swap, the
 The five paired-host tables are carried: identity, grants and project links
 as they are; the outbound credential sealed; queued messages settled once
 with their outcomes in the report. None is a seam any more.
+
+**Combined staging** (reviewed importer `e9129ce3` on integration
+`7404218a`; the vault-aware history API from `81d02113` is ported onto the
+integration's current shared title planner): after the app tables and
+files are staged and verified, the parent reads the readable known values
+from the staged `session_secrets` through the staged vault, in process only,
+and calls `patterm_history::import_with_known_values` on the source
+`history.db` under the source runtime lock, into `TARGET.partial/history.db`.
+Titles and the title search documents are redacted; the body parity check
+covers the messages. Then the six cross-database joins are audited. An
+orphaned `history.db-wal` or `history.db-shm` remains a named history seam;
+beside a complete `history.db`, the file copier skips them and the read-only
+importer replays a complete WAL through SQLite.
+
+The source pin covers the main databases and non-empty WAL bytes. Beside its
+main database, SHM and any zero-length WAL are coordination files and are
+excluded from the pin; a non-empty WAL is pinned. A sidecar without its main
+database is an orphan, a named history seam, and is pinned as one. An empty
+`-wal` therefore cannot fail an unchanged source when a read-only open
+materialises one. With that, a conversation committed only to
+`history.db-wal` (absent from a main-file-only copy) was carried into the
+staged database without warming the source. A marker saved before empty WALs
+were ignored can still be reused: when the normalised digest mismatches for
+the same directory and a regular zero-length WAL is present beside its
+database, the saved-pin check retries the exact legacy digest. Non-empty,
+malformed, removed or orphan sidecars do not use that fallback.
+
+A published output's pin ignores only a deliberate empty coordination pair: a
+regular zero-byte WAL and a regular 32 KiB WAL-index shared-memory file with
+both headers initialised, `mxFrame = 0`, an at-rest checkpoint area and no
+page-map bytes, beside a regular, singly linked database and no rollback
+journal. The SHM is opened without following symlinks, read under its opened
+descriptor and its pathname is rechecked while that descriptor is open. Before
+either the normal or legacy digest is accepted, every present SQLite main and
+WAL/SHM leaf must also be a regular file owned by this process, singly linked
+and not a symlink; `runtime.lock.db` is deliberately separate. A read-only
+inspection that creates or updates the pair therefore cannot invalidate reuse.
+A changed main database, a non-empty WAL, an orphan, a symlink, a hard link or
+a fabricated/non-regular artifact still fails. An older output pin that
+included the pair still matches its exact legacy digest; once the pair's bytes
+change, neither digest matches, so the pin fails closed. The staged join audit
+opens a checkpointed staged database `immutable=1`; the source history keeps a
+normal read-only WAL open.
+
+Absent optional links stay as they are: `conversations.session_id` and the
+batch/file `source_id` columns are nullable, and TypeScript's
+`ResumeIdCaptureService` models a missing resume ID. A stored non-null ID
+that points nowhere is kept with the history row and reported as
+`source_missing`; dropping the row or nulling the ID would invent a
+different history. Only a reference that joined before staging and not after
+fails the run.
+
+A synthetic TypeScript fixture (75 source migrations, 3 sessions, 3
+conversations, 2 messages, 1 sealed secret, 2 import sources and joined/dangling/
+null batch, file and watermark rows) imported strictly with `lost = 0` on all
+six edges and `source_missing = 1` on each edge's deliberately dangling row.
+The staged secret opened to its source bytes, the redacted title and the
+search index contained no secret, and the report recorded all 75 source
+migrations. A strict rerun reused the Published report with the target bytes
+and inode unchanged. A rehearsal whose saved report carried usage and history
+omissions was reused positively by another rehearsal; a non-rehearsal run
+refused it as a stored seam, and the same report in a Verified marker was
+refused before the partial could be renamed to the target. A rehearsal output
+cannot be swapped in. A read-only inspection created the empty coordination
+pair on both staged databases and two further inspections still reused the
+Published output; changed main databases, a non-empty WAL, an orphan,
+a fabricated 32 KiB SHM, hard-linked mains, hard-linked or symlinked SHMs and
+an empty rollback journal all refused. A genuine `47f1fd3e` Published report
+with the older peak names and no history counters reused unchanged, and
+changing that output's SHM made it fail closed; hard-linking that legacy
+output's main or its sidecar also refused. The new report records app.db and
+history peaks in their separate scopes, including history WAL, disk and final
+database bytes.
 
 **Rehearsal boots.** A server started on a rehearsal's output reads the
 copied `server-access.json`, including remote access, and tries to set up

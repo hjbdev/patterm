@@ -24,13 +24,25 @@ pub struct Report {
     /// reports predate this field.
     #[serde(default)]
     pub peer_settlements: Vec<PeerSettlement>,
+    /// The bounded history import result, when history.db was staged.
+    #[serde(default)]
+    pub history: Option<HistoryImport>,
+    /// Aggregated source-versus-staged reference joins. Older reports predate
+    /// this field.
+    #[serde(default)]
+    pub history_joins: Vec<JoinAudit>,
     pub sealed: Vec<Sealed>,
     pub files: Files,
     pub checks: Checks,
     /// The source's TypeScript migration ledger, newest last.
     pub source_migrations: Vec<String>,
-    pub peak_staging_bytes: u64,
-    pub peak_wal_bytes: u64,
+    /// The most app.db and its WAL took on disk together. App phase only;
+    /// the history counters below are separate.
+    #[serde(alias = "peak_staging_bytes")]
+    pub app_peak_staging_bytes: u64,
+    /// The most app.db's WAL took. App phase only.
+    #[serde(alias = "peak_wal_bytes")]
+    pub app_peak_wal_bytes: u64,
     pub discarded_staging: bool,
 }
 
@@ -66,6 +78,45 @@ pub struct PeerSettlement {
     pub attempts: i64,
     /// The status the row now has: `bounced` or `uncertain`.
     pub status: String,
+}
+
+/// The bounded result of the history crate's staged import. Counters describe
+/// the history.db phase only; app.db's peaks are separate in [`Report`]. A
+/// field absent in an older report means it was not measured, not zero.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct HistoryImport {
+    pub conversations: u64,
+    pub messages: u64,
+    pub titles_redacted: u64,
+    pub search_queries: u64,
+    pub search_matches: u64,
+    pub search_ranked: bool,
+    pub search_mismatches: u64,
+    pub title_documents_excluded: bool,
+    pub discarded_staging: bool,
+    /// The history staging's peak WAL bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_wal_bytes: Option<u64>,
+    /// The most the history staging and its WAL took on disk together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_disk_bytes: Option<u64>,
+    /// The published history database's final size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_bytes: Option<u64>,
+}
+
+/// Counts one source/staged logical join. `lost` is the identity-set
+/// difference, so equal totals cannot hide a detached and a newly attached
+/// reference. Missing source references that already pointed nowhere are
+/// report-only; a reference that joined before and not after is a failure.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinAudit {
+    pub reference: String,
+    pub source_joined: u64,
+    pub source_missing: u64,
+    pub staged_joined: u64,
+    pub staged_missing: u64,
+    pub lost: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

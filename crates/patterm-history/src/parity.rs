@@ -80,7 +80,10 @@ pub struct SearchParity {
     pub matches: u64,
     /// Whether ranked lists were compared: only when everything was imported.
     pub ranked: bool,
-    /// One line per query that differed.
+    /// Title-bearing documents were excluded because titles were redacted.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub title_documents_excluded: bool,
+    /// One line per query that differed. It names IDs and counts, never text.
     pub mismatches: Vec<String>,
 }
 
@@ -205,6 +208,112 @@ pub async fn check_search(
         }
     }
     Ok(parity)
+}
+
+/// Compares the redacted import's search evidence without exposing source
+/// title text: message bodies are compared through the `body` column only,
+/// and the title documents are checked as a projection of the redacted
+/// stored titles. Diagnostics name counts and IDs, never a preview.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+pub async fn check_search_redacted(
+    source: &mut SqliteConnection,
+    history: &History,
+) -> Result<SearchParity> {
+    let projects: Vec<String> = sqlx::query_scalar(
+        "select project_id from conversations where project_id is not null
+        group by project_id order by count(*) desc, project_id limit ?",
+    )
+    .bind(PROJECTS)
+    .fetch_all(&mut *source)
+    .await?;
+    let mut parity = SearchParity {
+        ranked: false,
+        title_documents_excluded: true,
+        ..SearchParity::default()
+    };
+    for (index, text) in QUERIES.iter().enumerate() {
+        let project = (index % 3 == 2)
+            .then(|| projects.get(index / 3 % projects.len().max(1)).cloned())
+            .flatten();
+        let label = match &project {
+            Some(project) => format!("{text:?} in {project}"),
+            None => format!("{text:?}"),
+        };
+        let query = format!("body : ({})", fts_query(&terms(text), false));
+        parity.queries += 1;
+        let expected = source_body_matches(source, &query, project.as_deref()).await;
+        let actual = target_body_matches(history, &query, project.as_deref()).await;
+        match (expected, actual) {
+            (Ok(expected), Ok(actual)) => {
+                parity.matches += expected.len() as u64;
+                if expected != actual {
+                    parity.mismatches.push(format!(
+                        "{label}: {} source IDs missing and {} unexpected of {}",
+                        expected.difference(&actual).count(),
+                        actual.difference(&expected).count(),
+                        expected.len()
+                    ));
+                }
+            }
+            (Err(_), Err(_)) => {}
+            (expected, actual) => parity.mismatches.push(format!(
+                "{label}: source {} and import {}",
+                outcome(&expected),
+                outcome(&actual)
+            )),
+        }
+    }
+    // The title documents' tokens are covered by `check_index` against the
+    // redacted view, and the stored titles by the transformed digest.
+    Ok(parity)
+}
+
+async fn source_body_matches(
+    source: &mut SqliteConnection,
+    query: &str,
+    project: Option<&str>,
+) -> std::result::Result<BTreeSet<String>, sqlx::Error> {
+    let mut sql = String::from(
+        "select f.owner_id from conversation_history_fts f
+         join conversation_history_rows r on r.fts_rowid = f.rowid
+         where conversation_history_fts match ?1 and f.kind = 'conversation_message'",
+    );
+    let scope = project;
+    if scope.is_some() {
+        sql.push_str(
+            " and r.conversation_id in (select id from conversations where project_id = ?2)",
+        );
+    }
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(query);
+    if let Some(project) = scope {
+        query = query.bind(project);
+    }
+    let rows = query.fetch_all(&mut *source).await?;
+    rows.iter().map(|row| row.try_get::<String, _>(0)).collect()
+}
+
+async fn target_body_matches(
+    history: &History,
+    query: &str,
+    project: Option<&str>,
+) -> std::result::Result<BTreeSet<String>, sqlx::Error> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "with hits(doc) as
+           (select rowid from conversation_history_fts
+            where conversation_history_fts match ?1 and rowid <= ?2)
+         select m.id from hits join conversation_messages m on m.doc_id = hits.doc
+         join conversations c on c.id = m.conversation_id
+         where (?3 is null or c.project_id = ?3)",
+    )
+    .bind(query)
+    .bind(crate::HEADER_DOCS)
+    .bind(project)
+    .fetch_all(&history.reader().pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 fn outcome<T>(result: &std::result::Result<T, sqlx::Error>) -> &'static str {
