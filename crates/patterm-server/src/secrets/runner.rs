@@ -152,6 +152,8 @@ impl Drop for Group {
 }
 
 async fn run(input: &RunInput, abort: &Notify) -> laravel::Result<RunResult> {
+    // The owner's login-shell environment, as a terminal has it.
+    let base = crate::shell_environment::resolved().await;
     let mut command = tokio::process::Command::new("sh");
     command
         .arg("-c")
@@ -159,10 +161,7 @@ async fn run(input: &RunInput, abort: &Notify) -> laravel::Result<RunResult> {
         .current_dir(&input.cwd)
         .env_clear()
         // The command must not reach Patterm as the agent.
-        .envs(
-            std::env::vars_os()
-                .filter(|(key, _)| !key.to_str().is_some_and(|key| key.starts_with("PATTERM_"))),
-        )
+        .envs(base.iter().filter(|(key, _)| !key.starts_with("PATTERM_")))
         .envs(input.env.iter().map(|entry| (&entry.name, &entry.value)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
