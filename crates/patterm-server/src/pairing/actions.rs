@@ -295,8 +295,10 @@ async fn forget(
     reason: &str,
     generation: Option<u64>,
 ) -> laravel::Result<()> {
-    let peer = hosts::peer(host_id).await?;
-    {
+    let name = hosts::peer(host_id)
+        .await?
+        .map_or_else(|| "That host".to_owned(), |peer| peer.name);
+    let unpaired = {
         let _fence = match generation {
             Some(generation) => match peers.commit(host_id, generation).await {
                 Some(fence) => fence,
@@ -304,12 +306,17 @@ async fn forget(
             },
             None => peers.fence().await,
         };
-        hosts::remove_peer(host_id).await?;
+        // Revoking, deleting the links and settling the queue commit
+        // together, so no message is queued for a pairing that is gone.
+        let unpaired = laravel::db::transaction(async |_| {
+            hosts::remove_peer(host_id).await?;
+            crate::cross_host::settle_unpaired(host_id, &name).await
+        })
+        .await?;
         peers.retire(host_id, CLOSE_UNPAIRED, reason);
-    }
-    if let Some(peer) = peer {
-        crate::cross_host::settle_unpaired(&peer.host_id, &peer.name).await?;
-    }
+        unpaired
+    };
+    crate::cross_host::tell_unpaired(peers, unpaired).await;
     peers.refresh().await;
     workbench_changed().await;
     Ok(())

@@ -429,11 +429,24 @@ pub async fn send(
             "send_message: messages to other hosts are limited to 64 KB; put details in a scratchpad and point to it",
         ));
     }
+    // Fails early with the usual refusal; the enqueue checks again.
     remote_project(&target.host_id, &sender.project_id).await?;
     let message_id = format!("pmsg_{}", laravel::str::uuid());
     let stamp = now_iso();
-    let full = db::transaction(async |_| {
+    // The link is checked in the same writer transaction as the insert, so
+    // an unpair either settles this message or comes first and refuses it.
+    let enqueued = db::transaction(async |_| {
         let connection = db::connection(APP)?;
+        let linked = connection
+            .query("select 1 from project_links where host_id = ? and project_id = ?")
+            .bind(&target.host_id)
+            .bind(&sender.project_id)
+            .scalar::<i64>()
+            .await?
+            .is_some();
+        if !linked {
+            return Ok(Enqueued::Unlinked);
+        }
         #[derive(db::FromRow)]
         struct Waiting {
             rows: i64,
@@ -454,7 +467,7 @@ pub async fn send(
         if waiting.rows >= QUEUE_ROWS
             || waiting.bytes.unwrap_or(0) + body.len() as i64 > QUEUE_BYTES
         {
-            return Ok(true);
+            return Ok(Enqueued::Full);
         }
         connection
             .query(
@@ -491,14 +504,23 @@ pub async fn send(
         }
         .append()
         .await?;
-        Ok(false)
+        Ok(Enqueued::Queued)
     })
     .await?;
-    if full {
-        return Err(refused(format!(
-            "send_message: too many messages are waiting for {}; wait until it reconnects.",
-            target.name
-        )));
+    match enqueued {
+        Enqueued::Queued => {}
+        Enqueued::Full => {
+            return Err(refused(format!(
+                "send_message: too many messages are waiting for {}; wait until it reconnects.",
+                target.name
+            )));
+        }
+        Enqueued::Unlinked => {
+            return Err(refused(format!(
+                "This project is not linked with {}. Link it in Settings → Hosts.",
+                target.name
+            )));
+        }
     }
     let worker = worker(peers, &target.host_id);
     let mut progress = worker.progress.subscribe();
@@ -543,6 +565,12 @@ pub async fn send(
         peer_message_id: message_id,
         detail,
     })
+}
+
+enum Enqueued {
+    Queued,
+    Full,
+    Unlinked,
 }
 
 async fn out_state(message_id: &str) -> laravel::Result<(MessageStatus, Option<String>, i64)> {
@@ -681,9 +709,15 @@ struct MessageReply {
     error: Option<String>,
 }
 
-/// One try of the head. True when it settled, false to retry it.
+/// One try of the head. True when it settled or changed under it, false
+/// to retry it.
 async fn attempt(peers: &Peers, row: &OutRow) -> laravel::Result<bool> {
     let earlier = row.attempts;
+    // The try goes out on this generation or not at all, so a message an
+    // unpair settled never reaches the pairing that replaced it.
+    let Some(generation) = peers.generation(&row.host_id) else {
+        return Ok(false);
+    };
     let remote = match row.project_id.as_deref() {
         Some(project_id) => projects::remote_project(&row.host_id, project_id).await?,
         None => None,
@@ -698,18 +732,29 @@ async fn attempt(peers: &Peers, row: &OutRow) -> laravel::Result<bool> {
         settle(peers, row, status, Some(reason), None).await?;
         return Ok(true);
     };
-    db::connection(APP)?
+    // Counted only while it is still queued and linked: an unpair settles
+    // queued messages and deletes the links in one transaction.
+    let counted = db::connection(APP)?
         .query(
             "update peer_messages set attempts = attempts + 1, updated_at = ?
-             where id = ? and direction = 'out' and status = 'queued'",
+             where id = ? and direction = 'out' and status = 'queued'
+               and exists (select 1 from project_links where host_id = ? and project_id = ?)",
         )
         .bind(now_iso())
         .bind(&row.id)
+        .bind(&row.host_id)
+        .bind(row.project_id.as_deref())
         .statement()
-        .await?;
+        .await?
+        .rows_affected();
+    if counted != 1 {
+        // Settled or unlinked meanwhile; the next look at the head sees it.
+        return Ok(true);
+    }
     let reply = peers
-        .request(
+        .request_via(
             &row.host_id,
+            generation,
             "agents.message",
             Some(json!({
                 "peer_message_id": row.id,
@@ -790,33 +835,52 @@ async fn settle(
             .statement()
             .await?
             .rows_affected();
-        if changed == 1
-            && status == MessageStatus::Bounced
-            && let Some(project_id) = row.project_id.as_deref()
-        {
-            TimelineEvent {
-                event_type: "message.bounced",
-                project_id: Some(project_id),
-                session_id: None,
-                process_id: Some(&row.from_process_id),
-                actor: &Actor {
-                    kind: ActorKind::System,
-                    id: None,
-                },
-                metadata: json!({
-                    "to_host_id": row.host_id,
-                    "to_process_id": row.to_process_id,
-                    "peer_message_id": row.id,
-                    "reason": reason,
-                }),
-            }
-            .append()
-            .await?;
+        if changed == 1 {
+            record_outcome(row, status, reason).await?;
         }
         Ok(changed == 1)
     })
     .await?;
     if settled && status == MessageStatus::Bounced {
+        tell_bounced(peers, row, &name, reason).await;
+    }
+    Ok(())
+}
+
+/// The timeline row for a message that settled without being delivered.
+/// Run in the transaction that settled it.
+async fn record_outcome(row: &OutRow, status: MessageStatus, reason: &str) -> laravel::Result<()> {
+    if status != MessageStatus::Bounced {
+        return Ok(());
+    }
+    let Some(project_id) = row.project_id.as_deref() else {
+        return Ok(());
+    };
+    TimelineEvent {
+        event_type: "message.bounced",
+        project_id: Some(project_id),
+        session_id: None,
+        process_id: Some(&row.from_process_id),
+        actor: &Actor {
+            kind: ActorKind::System,
+            id: None,
+        },
+        metadata: json!({
+            "to_host_id": row.host_id,
+            "to_process_id": row.to_process_id,
+            "peer_message_id": row.id,
+            "reason": reason,
+        }),
+    }
+    .append()
+    .await
+    .map(drop)
+}
+
+/// Tells the sender and the owner a message bounced, after the bounce
+/// committed.
+async fn tell_bounced(peers: &Peers, row: &OutRow, name: &str, reason: &str) {
+    {
         let address = format!("{name}:{}", row.to_process_id);
         if let Some(deliver) = peers.messaging().deliver.get() {
             let text = format!("[delivery failed: your message to {address} bounced]\n{reason}");
@@ -833,32 +897,75 @@ async fn settle(
             laravel::report(error);
         }
     }
-    Ok(())
 }
 
-/// A host was unpaired: its queued messages settle at once, `bounced` if
-/// never sent and `uncertain` if a try may have arrived.
-pub async fn settle_unpaired(host_id: &str, name: &str) -> laravel::Result<()> {
-    let peers = laravel::resolve::<Peers>().await?;
-    let rows = db::connection(APP)?
-        .query(
-            "select id, host_id, project_id, from_process_id, to_process_id, body, attempts
-             from peer_messages where direction = 'out' and host_id = ? and status = 'queued'
-             order by created_at, rowid",
-        )
-        .bind(host_id)
-        .select_as::<OutRow>()
-        .await?;
+/// Messages an unpair settled, to tell their senders once it commits.
+pub struct Unpaired {
+    name: String,
+    reason: String,
+    bounced: Vec<OutRow>,
+}
+
+/// A host is being unpaired: its queued messages settle by their current
+/// attempt counts, `bounced` if never tried and `uncertain` if a try may
+/// have arrived. Run in the transaction that deletes the pairing, then
+/// call [`tell_unpaired`] after it commits.
+pub async fn settle_unpaired(host_id: &str, name: &str) -> laravel::Result<Unpaired> {
     let reason = format!("{name} was unpaired before the message was delivered.");
-    for row in rows {
-        let status = if row.attempts == 0 {
-            MessageStatus::Bounced
-        } else {
-            MessageStatus::Uncertain
-        };
-        settle(&peers, &row, status, Some(&reason), Some(name)).await?;
+    #[derive(db::FromRow)]
+    struct Settled {
+        id: String,
+        host_id: String,
+        project_id: Option<String>,
+        from_process_id: String,
+        to_process_id: String,
+        body: String,
+        attempts: i64,
+        status: String,
     }
-    Ok(())
+    let settled = db::connection(APP)?
+        .query(
+            "update peer_messages
+               set status = case when attempts = 0 then 'bounced' else 'uncertain' end,
+                   error = ?, updated_at = ?
+             where direction = 'out' and host_id = ? and status = 'queued'
+             returning id, host_id, project_id, from_process_id, to_process_id, body, attempts,
+                       status",
+        )
+        .bind(&reason)
+        .bind(now_iso())
+        .bind(host_id)
+        .select_as::<Settled>()
+        .await?;
+    let mut bounced = Vec::new();
+    for settled in settled {
+        let status = MessageStatus::parse(&settled.status);
+        let row = OutRow {
+            id: settled.id,
+            host_id: settled.host_id,
+            project_id: settled.project_id,
+            from_process_id: settled.from_process_id,
+            to_process_id: settled.to_process_id,
+            body: settled.body,
+            attempts: settled.attempts,
+        };
+        record_outcome(&row, status, &reason).await?;
+        if status == MessageStatus::Bounced {
+            bounced.push(row);
+        }
+    }
+    Ok(Unpaired {
+        name: name.to_owned(),
+        reason,
+        bounced,
+    })
+}
+
+/// Tells the senders of the messages an unpair bounced.
+pub async fn tell_unpaired(peers: &Peers, unpaired: Unpaired) {
+    for row in &unpaired.bounced {
+        tell_bounced(peers, row, &unpaired.name, &unpaired.reason).await;
+    }
 }
 
 /// A message from a local agent bounced. The notifications port raises the

@@ -543,9 +543,47 @@ impl Peers {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<(Value, u64), PeerError> {
+        self.request_inner(host_id, None, method, params, timeout)
+            .await
+    }
+
+    /// [`Peers::request`] on generation `generation` only: if the host's
+    /// link was replaced since, the request isn't sent.
+    pub async fn request_via(
+        &self,
+        host_id: &str,
+        generation: u64,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Reply {
+        self.request_inner(host_id, Some(generation), method, params, timeout)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// The generation of the host's open link, if it has one.
+    pub fn generation(&self, host_id: &str) -> Option<u64> {
+        lock(&self.inner.state)
+            .links
+            .get(host_id)
+            .map(|link| link.generation)
+    }
+
+    async fn request_inner(
+        &self,
+        host_id: &str,
+        generation: Option<u64>,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<(Value, u64), PeerError> {
         let Some(link) = lock(&self.inner.state).links.get(host_id).cloned() else {
             return Err(PeerError::NotConnected);
         };
+        if generation.is_some_and(|generation| generation != link.generation) {
+            return Err(PeerError::Closed);
+        }
         let id = link.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (sender, receiver) = oneshot::channel();
         {
