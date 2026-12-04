@@ -272,6 +272,7 @@ mod tests {
             app_root: PathBuf::from("/tmp/app"),
             browser_idle_retire: None,
             service_data_dir: false,
+            history_home: crate::history::HistoryHome::Isolated(PathBuf::from("/tmp/history-home")),
         }
     }
 
