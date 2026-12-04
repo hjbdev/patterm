@@ -19,6 +19,7 @@ use patterm_protocol::updates::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
 use crate::events::DataChanged;
@@ -292,6 +293,161 @@ fn is_package_key(key: &str) -> bool {
         && arch
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+/// A locally verified release package. `archive` is the exact byte sequence
+/// that was hashed and checked; the installer must keep and consume this
+/// value rather than reopening the path it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRelease {
+    pub version: String,
+    pub platform: String,
+    pub arch: String,
+    pub file: String,
+    pub sha256: String,
+    pub archive: Vec<u8>,
+}
+
+/// The already-read inputs to [`verify_local_release`].
+#[derive(Clone, Debug)]
+pub struct LocalRelease<'a> {
+    pub manifest: &'a [u8],
+    pub signature: &'a str,
+    /// The owner-approved SHA-256, fixed independently of the candidate
+    /// manifest.
+    pub approved_sha256: &'a str,
+    pub archive_name: &'a str,
+    pub archive: Vec<u8>,
+    pub expected_version: &'a str,
+    pub platform: &'a str,
+    pub arch: &'a str,
+}
+
+/// The signed package metadata, checked before any archive bytes are read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedManifest {
+    pub version: String,
+    pub platform: String,
+    pub arch: String,
+    pub file: String,
+    pub sha256: String,
+}
+
+/// Verifies the small manifest/signature/approval tuple without reading an
+/// archive. The owner-approved digest must equal the signed package digest
+/// and the package name must be the canonical version/platform/arch name.
+pub fn verify_signed_manifest(
+    public_key: &str,
+    manifest: &[u8],
+    signature: &str,
+    expected_version: &str,
+    approved_sha256: &str,
+    platform: &str,
+    arch: &str,
+) -> Result<VerifiedManifest, String> {
+    let manifest = parse_manifest(public_key, manifest, signature, Some(expected_version))?;
+    let key = format!("{platform}-{arch}");
+    let package = manifest
+        .packages
+        .get(&key)
+        .ok_or_else(|| format!("The release has no {key} package"))?;
+    let file = canonical_package(expected_version, platform, arch)?;
+    if package.file != file {
+        return Err(format!(
+            "The signed {key} package {} is not the canonical {file}",
+            package.file
+        ));
+    }
+    if !is_sha256(approved_sha256) {
+        return Err("the approved SHA-256 is malformed".to_owned());
+    }
+    if package.sha256 != approved_sha256 {
+        return Err("The signed package digest does not match the approved SHA-256".to_owned());
+    }
+    Ok(VerifiedManifest {
+        version: manifest.version,
+        platform: platform.to_owned(),
+        arch: arch.to_owned(),
+        file,
+        sha256: package.sha256.clone(),
+    })
+}
+
+/// Verifies a locally read manifest, signature and archive without fetching
+/// anything. The inputs are already in memory, so a replaced or re-fetched
+/// file cannot change them between checks. The archive's basename must be
+/// the canonical platform/arch name, its signed digest must equal the
+/// independently approved digest, and the bytes must hash to that digest.
+/// Returns the verified archive bytes for the installer to consume from
+/// memory or a private copy, never by reopening the source path.
+pub fn verify_local_release(
+    public_key: &str,
+    release: LocalRelease<'_>,
+) -> Result<VerifiedRelease, String> {
+    let LocalRelease {
+        manifest,
+        signature,
+        approved_sha256,
+        archive_name,
+        archive,
+        expected_version,
+        platform,
+        arch,
+    } = release;
+    let manifest = verify_signed_manifest(
+        public_key,
+        manifest,
+        signature,
+        expected_version,
+        approved_sha256,
+        platform,
+        arch,
+    )?;
+    if manifest.file != archive_name {
+        return Err(format!(
+            "The archive {archive_name} is not the signed {}-{} package {}",
+            platform, arch, manifest.file
+        ));
+    }
+    let digest = hex_lower(&Sha256::digest(&archive));
+    if digest != manifest.sha256 {
+        return Err("The archive's SHA-256 does not match the approved release digest".to_owned());
+    }
+    Ok(VerifiedRelease {
+        version: manifest.version,
+        platform: manifest.platform,
+        arch: manifest.arch,
+        file: manifest.file,
+        sha256: manifest.sha256,
+        archive,
+    })
+}
+
+fn canonical_package(version: &str, platform: &str, arch: &str) -> Result<String, String> {
+    let extension = match platform {
+        "linux" => "tar.gz",
+        "macos" | "windows" => "zip",
+        _ => return Err(format!("unsupported platform {platform}")),
+    };
+    if arch.is_empty()
+        || !arch
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    {
+        return Err(format!("invalid architecture {arch}"));
+    }
+    Ok(format!("patterm-{version}-{platform}-{arch}.{extension}"))
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// How the server runs the release installer: in its own transient systemd
@@ -992,5 +1148,278 @@ async fn watch_installer(unit: &str, log: &str) -> Result<Watched, String> {
             "the installer ended with {}; see {log}",
             if result.is_empty() { active } else { result }
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Signs like minisign before 0.11 (unhashed "Ed"), with a key made for
+    /// this test.
+    struct Signer {
+        key: ring::signature::Ed25519KeyPair,
+        id: [u8; 8],
+    }
+
+    impl Signer {
+        fn new() -> Self {
+            let pkcs8 =
+                ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                    .expect("key");
+            Self {
+                key: ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("key"),
+                id: *b"verify!!",
+            }
+        }
+
+        fn public_key(&self) -> String {
+            use base64::Engine as _;
+            use ring::signature::KeyPair as _;
+            base64::engine::general_purpose::STANDARD
+                .encode([b"Ed".as_slice(), &self.id, self.key.public_key().as_ref()].concat())
+        }
+
+        fn sign(&self, contents: &[u8], trusted: &str) -> String {
+            use base64::Engine as _;
+            let base64 = base64::engine::general_purpose::STANDARD;
+            let signature = self.key.sign(contents);
+            let global = self
+                .key
+                .sign(&[signature.as_ref(), trusted.as_bytes()].concat());
+            format!(
+                "untrusted comment: test\n{}\ntrusted comment: {trusted}\n{}\n",
+                base64.encode([b"Ed".as_slice(), &self.id, signature.as_ref()].concat()),
+                base64.encode(global.as_ref())
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify(
+        signer: &Signer,
+        manifest: &[u8],
+        signature: &str,
+        approved_sha256: &str,
+        archive_name: &str,
+        archive: Vec<u8>,
+        version: &str,
+        platform: &str,
+        arch: &str,
+    ) -> Result<VerifiedRelease, String> {
+        verify_local_release(
+            &signer.public_key(),
+            LocalRelease {
+                manifest,
+                signature,
+                approved_sha256,
+                archive_name,
+                archive,
+                expected_version: version,
+                platform,
+                arch,
+            },
+        )
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        hex_lower(&Sha256::digest(bytes))
+    }
+
+    fn release(
+        signer: &Signer,
+        version: &str,
+        platform: &str,
+        file: &str,
+        archive: &[u8],
+    ) -> (Vec<u8>, String) {
+        let mut body = json!({
+            "version": version,
+            "prerelease": version.contains('-'),
+            "commit": "0".repeat(40),
+            "published_at": "2026-10-14T00:00:00Z"
+        });
+        body[platform] = json!(file);
+        body[format!("{platform}-sha256")] = json!(hex_lower(&Sha256::digest(archive)));
+        let body = serde_json::to_vec_pretty(&body).expect("manifest");
+        let signature = signer.sign(&body, &format!("patterm {version}"));
+        (body, signature)
+    }
+
+    #[test]
+    fn local_release_checks_the_signed_package_and_returns_its_bytes() {
+        let signer = Signer::new();
+        let archive = b"the archive bytes";
+        let file = "patterm-1.2.3-linux-x64.tar.gz";
+        let (manifest, signature) = release(&signer, "1.2.3", "linux-x64", file, archive);
+        let verified = verify(
+            &signer,
+            &manifest,
+            &signature,
+            &sha(archive),
+            file,
+            archive.to_vec(),
+            "1.2.3",
+            "linux",
+            "x64",
+        )
+        .expect("the package verifies");
+        assert_eq!(verified.version, "1.2.3");
+        assert_eq!(verified.file, file);
+        assert_eq!(verified.archive, archive);
+        assert_eq!(verified.sha256, hex_lower(&Sha256::digest(archive)));
+    }
+
+    #[test]
+    fn an_authentic_same_version_reissue_needs_the_approved_digest() {
+        let signer = Signer::new();
+        let file = "patterm-1.2.3-linux-x64.tar.gz";
+        let approved = b"archive A";
+        let reissued = b"archive B";
+        let (manifest, signature) = release(&signer, "1.2.3", "linux-x64", file, reissued);
+        assert_eq!(
+            verify(
+                &signer,
+                &manifest,
+                &signature,
+                &sha(approved),
+                file,
+                reissued.to_vec(),
+                "1.2.3",
+                "linux",
+                "x64",
+            )
+            .expect_err("a different signed reissue is refused"),
+            "The signed package digest does not match the approved SHA-256"
+        );
+        verify(
+            &signer,
+            &manifest,
+            &signature,
+            &sha(reissued),
+            file,
+            reissued.to_vec(),
+            "1.2.3",
+            "linux",
+            "x64",
+        )
+        .expect("the approved reissue verifies");
+    }
+
+    #[test]
+    fn the_signed_file_must_be_the_canonical_release_name() {
+        let signer = Signer::new();
+        let archive = b"archive";
+        let wrong = "patterm-9.9.9-linux-arm64.tar.gz";
+        let (manifest, signature) = release(&signer, "1.2.3", "linux-x64", wrong, archive);
+        assert_eq!(
+            verify(
+                &signer,
+                &manifest,
+                &signature,
+                &sha(archive),
+                wrong,
+                archive.to_vec(),
+                "1.2.3",
+                "linux",
+                "x64",
+            )
+            .expect_err("a non-canonical signed name is refused"),
+            "The signed linux-x64 package patterm-9.9.9-linux-arm64.tar.gz is not the canonical patterm-1.2.3-linux-x64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn local_release_fails_closed_on_replaced_bytes() {
+        let signer = Signer::new();
+        let archive = b"archive";
+        let file = "patterm-1.2.3-linux-x64.tar.gz";
+        let (manifest, signature) = release(&signer, "1.2.3", "linux-x64", file, archive);
+        let mut replaced = manifest.clone();
+        replaced.push(b' ');
+        assert_eq!(
+            verify(
+                &signer,
+                &replaced,
+                &signature,
+                &sha(archive),
+                file,
+                archive.to_vec(),
+                "1.2.3",
+                "linux",
+                "x64",
+            )
+            .expect_err("a replaced manifest is refused"),
+            "Signature verification failed"
+        );
+        assert_eq!(
+            verify(
+                &signer,
+                &manifest,
+                &signature,
+                &sha(archive),
+                file,
+                archive.to_vec(),
+                "9.9.9",
+                "linux",
+                "x64",
+            )
+            .expect_err("a different owner version is refused"),
+            "The manifest is for 1.2.3, not 9.9.9"
+        );
+    }
+
+    #[test]
+    fn local_release_refuses_wrong_package_and_sha() {
+        let signer = Signer::new();
+        let archive = b"archive";
+        let file = "patterm-1.2.3-linux-x64.tar.gz";
+        let (manifest, signature) = release(&signer, "1.2.3", "linux-x64", file, archive);
+        assert_eq!(
+            verify(
+                &signer,
+                &manifest,
+                &signature,
+                &sha(archive),
+                file,
+                archive.to_vec(),
+                "1.2.3",
+                "linux",
+                "arm64",
+            )
+            .expect_err("a missing arch is refused"),
+            "The release has no linux-arm64 package"
+        );
+        assert_eq!(
+            verify(
+                &signer,
+                &manifest,
+                &signature,
+                &sha(archive),
+                "patterm-1.2.3-linux-x64-other.tar.gz",
+                archive.to_vec(),
+                "1.2.3",
+                "linux",
+                "x64",
+            )
+            .expect_err("a different filename is refused"),
+            "The archive patterm-1.2.3-linux-x64-other.tar.gz is not the signed linux-x64 package patterm-1.2.3-linux-x64.tar.gz"
+        );
+        assert_eq!(
+            verify(
+                &signer,
+                &manifest,
+                &signature,
+                &sha(archive),
+                file,
+                b"tampered".to_vec(),
+                "1.2.3",
+                "linux",
+                "x64",
+            )
+            .expect_err("a different archive is refused"),
+            "The archive's SHA-256 does not match the approved release digest"
+        );
     }
 }

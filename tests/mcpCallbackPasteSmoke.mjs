@@ -40,30 +40,61 @@ test('only single loopback callback addresses with a code and state match', asyn
 test('handled pastes toast; unhandled or failed pastes fall back to a normal paste', async () => {
   const { interceptMcpCallbackPaste } = await load();
   const url = 'http://127.0.0.1:33418/callback?code=abc&state=xyz';
-  const calls = [];
-  let reply = async () => ({ handled: true, kind: 'patterm', name: 'linear' });
-  globalThis.toasts = [];
-  globalThis.window = { patterm: { call: async (tool, args) => { calls.push([tool, args]); return reply(); } } };
-
   const fallback = [];
+  const fallbacks = () => [...fallback];
+
+  // A TypeScript-served page or Electron has no typed route: the signed-in
+  // TypeScript server's hidden action handles the paste.
+  const legacyCalls = [];
+  let legacyReply = async () => ({ handled: true, kind: 'patterm', name: 'linear' });
+  let typedCalls = 0;
+  globalThis.toasts = [];
+  globalThis.window = { patterm: { typedApi: false, call: async (tool, args) => { legacyCalls.push([tool, args]); return legacyReply(); } } };
+  globalThis.fetch = async () => { typedCalls++; throw new Error('the typed route must not run'); };
+
   assert.equal(interceptMcpCallbackPaste('plain text', (text) => fallback.push(text)), false);
-  assert.equal(calls.length, 0);
+  assert.equal(legacyCalls.length, 0);
 
   assert.equal(interceptMcpCallbackPaste(` ${url} `, (text) => fallback.push(text)), true);
   await flush();
-  assert.deepEqual(calls[0], ['mcp_callback_paste', { url }]);
+  assert.deepEqual(legacyCalls[0], ['mcp_callback_paste', { url }], 'the legacy shape uses the hidden action');
+  assert.deepEqual(globalThis.toasts, ['Signed in to linear']);
+  assert.equal(typedCalls, 0, 'an unmarked page never touches the typed route');
+
+  legacyReply = async () => ({ handled: false });
+  interceptMcpCallbackPaste(url, (text) => fallback.push(text));
+  await flush();
+  legacyReply = async () => { throw new Error('offline'); };
+  interceptMcpCallbackPaste(url, (text) => fallback.push(text));
+  await flush();
+  assert.deepEqual(fallbacks(), [url, url], 'an unhandled or failed legacy call pastes normally');
+  assert.equal(legacyCalls.length, 3, 'every legacy paste uses the hidden action once');
+  assert.equal(typedCalls, 0, 'a failed legacy call never retries through the typed route');
+
+  // A Rust page advertises the typed route and answers with handled/name.
+  const rustCalls = [];
+  let rustReply = { handled: true, name: 'linear' };
+  let request = null;
+  globalThis.toasts = [];
+  fallback.length = 0;
+  globalThis.window = { patterm: { typedApi: true, call: async (tool, args) => { rustCalls.push([tool, args]); throw new Error('the hidden action must not run'); } } };
+  globalThis.fetch = async (path, init) => { request = { path, init }; return { ok: true, status: 200, json: async () => rustReply }; };
+
+  interceptMcpCallbackPaste(url, (text) => fallback.push(text));
+  await flush();
+  assert.equal(rustCalls.length, 0, 'a Rust page never calls the hidden action');
+  assert.equal(request.path, '/api/mcp-sign-in/paste');
+  assert.deepEqual(JSON.parse(request.init.body), { url }, 'the typed route sends the pasted address');
   assert.deepEqual(globalThis.toasts, ['Signed in to linear']);
 
-  reply = async () => ({ handled: true, kind: 'agent' });
+  rustReply = { handled: false, name: null };
   interceptMcpCallbackPaste(url, (text) => fallback.push(text));
   await flush();
-  assert.equal(globalThis.toasts[1], "Finished the agent's sign-in");
+  assert.deepEqual(fallbacks(), [url], 'an unhandled Rust reply pastes normally');
 
-  reply = async () => ({ handled: false });
+  globalThis.fetch = async () => ({ ok: false, status: 503, json: async () => ({ message: 'offline' }) });
   interceptMcpCallbackPaste(url, (text) => fallback.push(text));
   await flush();
-  reply = async () => { throw new Error('offline'); };
-  interceptMcpCallbackPaste(url, (text) => fallback.push(text));
-  await flush();
-  assert.deepEqual(fallback, [url, url]);
+  assert.deepEqual(fallbacks(), [url, url], 'a failed typed call pastes normally');
+  assert.equal(rustCalls.length, 0, 'a failed typed call never retries through the hidden action');
 });

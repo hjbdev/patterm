@@ -4605,8 +4605,6 @@ async fn imported_conversations_resume_in_their_project_only() {
     running.stop().await;
 }
 
-/// A turn that settles flushes its provider immediately; without the
-/// checkpoint the watcher would wait out its debounce.
 #[tokio::test]
 async fn a_settled_turn_flushes_its_provider_into_history() {
     let server = server(None).await;
@@ -4698,6 +4696,277 @@ async fn a_settled_turn_flushes_its_provider_into_history() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(imported, "a settled turn should flush its provider");
+    running.stop().await;
+}
+
+/// A relayed resumable history read terminates at the receiving owner's own
+/// history handler, even with a bilateral link that the old fallback would
+/// have used to relay it onward. The owner path stays local.
+#[tokio::test]
+async fn a_relayed_history_request_terminates_at_the_receiving_router() {
+    let server = server(None).await;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-paired-history-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    for project in ["alpha", "beta"] {
+        std::fs::create_dir_all(std::path::Path::new(&root).join(project))
+            .expect("project directory");
+    }
+    server
+        .app
+        .scope(async || run_sql(&mcp_fixture(&root)).await)
+        .await
+        .expect("fixture");
+    // Both hosts keep the link. Without the Relayed guard the receiving host
+    // would pick this peer for the unqualified resumable read.
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into paired_hosts
+                   (host_id, name, url, credential, show_agents, created_at, updated_at)
+                 values
+                   ('host_a', 'workstation', 'http://127.0.0.1:9', x'00', 1,
+                    '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into project_links
+                   (host_id, project_id, remote_project_id, remote_project_name, created_at)
+                 values
+                   ('host_a', 'project_alpha', 'project_local', 'Local', '2026-12-01T00:00:00.000Z');",
+            )
+            .await
+        })
+        .await
+        .expect("linked state");
+    let home = std::path::Path::new(&root).join("home");
+    copy_home(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
+        &home,
+        &root,
+    );
+    // One pasted image, so the media list and bytes round trip through the
+    // receiving handlers.
+    {
+        use std::io::Write as _;
+        let transcript =
+            home.join(".claude/projects/-fixture-alpha/aaaaaaaa-0000-4000-8000-000000000001.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .expect("alpha transcript");
+        writeln!(
+            file,
+            r#"{{"sessionId":"aaaaaaaa-0000-4000-8000-000000000001","cwd":"{root}/alpha","version":"2.1.0","gitBranch":"main","userType":"external","type":"user","uuid":"a5","parentUuid":"a4","promptId":"p2","timestamp":"2099-01-03T09:04:00.000Z","message":{{"role":"user","content":[{{"type":"text","text":"Here is the screenshot"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}}}}]}}}}"#
+        )
+        .expect("append image");
+    }
+    let data_dir = server._data.path().to_path_buf();
+    let history = server
+        .app
+        .resolve::<patterm_server::history::HistoryService>()
+        .await;
+    let running = server
+        .app
+        .scope(async || {
+            history
+                .start(
+                    &data_dir,
+                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
+                    false,
+                )
+                .await
+        })
+        .await
+        .expect("history");
+    server
+        .app
+        .scope(async || {
+            running
+                .queue
+                .run_now(patterm_server::history::Action::Import(Default::default()))
+                .await
+                .map_err(laravel::Error::msg)
+        })
+        .await
+        .expect("import");
+    let routes = server.app.clone().into_router();
+    let sockets = server
+        .app
+        .resolve::<patterm_server::socket::Sockets>()
+        .await;
+    let peers = server.app.resolve::<patterm_server::pairing::Peers>().await;
+    patterm_server::relay::start(
+        &peers,
+        patterm_server::socket::Sockets::clone(&sockets),
+        routes,
+    );
+    let caller = patterm_server::pairing::PeerCaller {
+        host_id: "host_a".to_owned(),
+        name: "workstation".to_owned(),
+        generation: 1,
+    };
+    let list = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": "/api/projects/project_alpha/history",
+                    "query": { "provider": "codex", "resumable": "true", "limit": "30", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local list runs");
+    assert!(
+        list["conversations"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{list}"
+    );
+    let search = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": "/api/projects/project_alpha/history/search",
+                    "query": { "query": "invoices", "provider": "codex", "resumable": "true", "limit": "30" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local search runs");
+    assert!(search["conversations"].is_array(), "{search}");
+    let families = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": "/api/projects/project_alpha/history/families",
+                    "query": { "provider": "codex", "limit": "40", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local families run");
+    assert!(
+        families["conversations"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{families}"
+    );
+    let conversation_id = list["conversations"][0]["id"]
+        .as_str()
+        .expect("a conversation id");
+    let conversation = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": format!("/api/history/conversations/{conversation_id}"),
+                    "query": { "limit": "20", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local conversation runs");
+    assert_eq!(conversation["conversation"]["id"], conversation_id);
+    assert!(conversation["messages"].is_array(), "{conversation}");
+    let media = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": "/api/projects/project_alpha/media",
+                    "query": { "limit": "48", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local media list runs");
+    assert!(
+        !media["items"].as_array().expect("media items").is_empty(),
+        "{media}"
+    );
+    let media_hash = media["items"][0]["sha256"].as_str().expect("a media hash");
+    let media_data = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": format!("/api/projects/project_alpha/media/{media_hash}")
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local media bytes run");
+    assert_eq!(media_data["mime"], "image/png");
+    assert!(!media_data["data"].as_str().unwrap_or_default().is_empty());
+    let anchor = conversation["messages"][0]["id"]
+        .as_str()
+        .expect("a message id");
+    let anchored = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": format!("/api/history/conversations/{conversation_id}"),
+                    "query": { "anchor_message_id": anchor, "limit": "20", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving anchored conversation runs");
+    assert!(
+        anchored["messages"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == anchor)),
+        "{anchored}"
+    );
+    // An ordinary owner request has no Relayed marker and still reaches the
+    // same local handler.
+    let owner: serde_json::Value = server
+        .app
+        .get("/api/projects/project_alpha/history?resumable=true&limit=30")
+        .header("host", HOST)
+        .await
+        .assert_ok()
+        .json();
+    assert!(
+        owner["conversations"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{owner}"
+    );
     running.stop().await;
 }
 
@@ -5916,6 +6185,249 @@ async fn bots_round_trip() {
             "voice": { "available": false, "active": false },
             "focus": { "enabled": false, "since": null, "pending": 0, "allowed": false },
         }));
+}
+
+/// The assistant's message path refuses before any native work while Focus
+/// is active or the message is outside its limits; stay_quiet records its
+/// mark and resolves only its own finished notice.
+#[tokio::test]
+async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
+    let server = server_with(PORT, None, None).await;
+    let root = server._data.path().join("fixture");
+    let root = root.to_str().expect("UTF-8 path").to_owned();
+    let socket = server._data.path().join("mcp-assistant.sock");
+    let tools = server.app.resolve::<patterm_server::mcp::Tools>().await;
+    let _mcp = server
+        .app
+        .scope(async || {
+            run_sql(&mcp_fixture(&root)).await?;
+            run_sql(&format!(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_assistant', 'Assistant', '{root}/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+                 insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, created_at, updated_at) values
+                   ('process_assistant', 'project_assistant', null, 'agent', 'Assistant', 'running', '{root}/assistant', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, display_name) values
+                   ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T01:00:00.000Z', '{root}/assistant', 'identity-assistant', 'Assistant');
+                 insert into settings (key, value, updated_at) values
+                   ('bot.focus.v1:assistant', '{{\"enabled\":true}}', '2026-12-01T01:00:00.000Z');"
+            ))
+            .await?;
+            Ok::<_, laravel::Error>(patterm_server::mcp::McpSocket::start(
+                &socket,
+                patterm_server::mcp::Tools::clone(&tools),
+            ))
+        })
+        .await
+        .expect("fixture")
+        .expect("MCP socket");
+
+    let send = |message: &str, identity: &'static str| {
+        let message = message.to_owned();
+        let request = json!({
+            "tool": "send_message",
+            "identity": identity,
+            "args": { "target_process_id": "assistant", "message": message },
+        });
+        let socket = socket.clone();
+        async move { mcp_request(&socket, &request).await }
+    };
+
+    // Focus is already on, so a direct message refuses before rate, timer or
+    // native work.
+    let refused = send("hello", "identity-orch").await;
+    assert_eq!(
+        refused["error"],
+        json!(
+            "send_message: the assistant is in Focus mode, and held message delivery is not available yet. Turn Focus off and try again."
+        )
+    );
+
+    // A local process written with this host's own prefix is normalised
+    // before the assistant/bot lookup, so it reaches the same guard.
+    let host = server
+        .app
+        .scope(async || patterm_server::pairing::hosts::identity().await)
+        .await
+        .expect("host identity")
+        .name;
+    let refused = mcp_request(
+        &socket,
+        &json!({
+            "tool": "send_message",
+            "identity": "identity-orch",
+            "args": {
+                "target_process_id": format!("{host}:process_assistant"),
+                "message": "hello",
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        refused["error"],
+        json!(
+            "send_message: the assistant is in Focus mode, and held message delivery is not available yet. Turn Focus off and try again."
+        )
+    );
+
+    server
+        .app
+        .scope(async || {
+            run_sql("delete from settings where key = 'bot.focus.v1:assistant'").await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("clear focus");
+    let too_long = "x".repeat(8 * 1024 + 1);
+    let refused = send(&too_long, "identity-orch").await;
+    assert_eq!(
+        refused["error"],
+        json!(
+            "send_message: messages to the assistant are limited to 8 KB; put details in a scratchpad and link it"
+        )
+    );
+
+    // The assistant cannot message itself.
+    let refused = send("hello", "identity-assistant").await;
+    assert_eq!(
+        refused["error"],
+        json!("send_message: the assistant cannot message itself")
+    );
+
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "update processes set turn_started_at = '2026-12-01T01:30:00.000Z' where id = 'process_10';
+                 insert into notifications
+                   (id, project_id, process_id, source, kind, urgency, delivery, audience, title,
+                    body, created_at, updated_at, dedupe_key)
+                 values
+                   ('notification_quiet', 'project_alpha', 'process_10', 'integrated', 'turn_finished',
+                    'normal', 'in_app', 'user', 'Finished its turn', '',
+                    '2026-12-01T01:40:00.000Z', '2026-12-01T01:40:00.000Z',
+                    'integrated:turn_finished')",
+            )
+            .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("notification");
+
+    let quiet = mcp_request(
+        &socket,
+        &json!({ "tool": "stay_quiet", "identity": "identity-orch", "args": { "reason": "nothing to add" } }),
+    )
+    .await;
+    assert_eq!(quiet["result"], json!({ "ok": true, "quiet": true }));
+    let (resolved, marked): (Option<String>, Option<String>) = server
+        .app
+        .scope(async || {
+            let resolved = laravel::db::connection(database::APP)?
+                .query("select resolved_at from notifications where id = 'notification_quiet'")
+                .scalar()
+                .await?;
+            let marked = laravel::db::connection(database::APP)?
+                .query("select metadata from timeline_events where event_type = 'bot.stayed_quiet' and process_id = 'process_10' order by created_at desc limit 1")
+                .scalar()
+                .await?;
+            Ok::<_, laravel::Error>((resolved, marked))
+        })
+        .await
+        .expect("quiet effects");
+    assert!(resolved.is_some(), "the turn's notice was resolved");
+    assert_eq!(marked.as_deref(), Some(r#"{"reason":"nothing to add"}"#));
+}
+
+/// Held prompts follow only an acknowledged replacement of the same native
+/// thread, and never a distinct thread or a session the host hasn't
+/// acknowledged.
+#[tokio::test]
+async fn held_prompts_follow_only_the_acknowledged_same_thread() {
+    let server = server(None).await;
+    let root = server._data.path().join("held");
+    let root = root.to_str().expect("UTF-8 path").to_owned();
+    server
+        .app
+        .scope(async || {
+            run_sql(&format!(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_held', 'Held', '{root}', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+                 insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, created_at, updated_at) values
+                   ('p_old', 'project_held', null, 'agent', 'Old', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z'),
+                   ('p_new', 'project_held', null, 'agent', 'New', 'running', '{root}', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z'),
+                   ('p_dist', 'project_held', null, 'agent', 'Distinct', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z'),
+                   ('p_pre', 'project_held', null, 'agent', 'Prestart', 'running', '{root}', '2026-12-01T03:00:00.000Z', '2026-12-01T03:00:00.000Z'),
+                   ('p_old_pre', 'project_held', null, 'agent', 'Old prestart', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, interface_mode, session_role, bot_id,
+                   started_at, cwd, resume_id, exited_at, runtime_state) values
+                   ('s_old', 'project_held', 'p_old', 'codex', 'integrated', 'assistant', 'assistant',
+                    '2026-12-01T01:00:00.000Z', '{root}', 'thread_a', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}'),
+                   ('s_new', 'project_held', 'p_new', 'codex', 'integrated', 'assistant', 'assistant',
+                    '2026-12-01T02:00:00.000Z', '{root}', 'thread_a', null, '{{\"hostKind\":\"harness\"}}'),
+                   ('s_dist', 'project_held', 'p_dist', 'codex', 'integrated', 'assistant', 'assistant',
+                    '2026-12-01T01:00:00.000Z', '{root}', 'thread_b', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}'),
+                   ('s_pre', 'project_held', 'p_pre', 'codex', 'integrated', 'assistant', 'assistant',
+                    '2026-12-01T03:00:00.000Z', '{root}', 'thread_c', null, '{{}}'),
+                   ('s_old_pre', 'project_held', 'p_old_pre', 'codex', 'integrated', 'assistant', 'assistant',
+                    '2026-12-01T01:00:00.000Z', '{root}', 'thread_c', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}');
+                 insert into integrated_held_prompts
+                   (process_id, message_id, payload, payload_hash, turn_kind, state, created_at) values
+                   ('p_old', 'msg_held', '{{\"text\":\"held\"}}', 'h1', 'review', 'held', '2026-12-01T01:05:00.000Z'),
+                   ('p_dist', 'msg_dist', '{{\"text\":\"distinct\"}}', 'h2', 'review', 'held', '2026-12-01T01:05:00.000Z'),
+                   ('p_old_pre', 'msg_pre', '{{\"text\":\"prestart\"}}', 'h3', 'review', 'held', '2026-12-01T01:05:00.000Z');
+                 insert into integrated_submissions
+                   (process_id, message_id, payload_hash, state, created_at) values
+                   ('p_old', 'msg_held', 'h1', 'accepted', '2026-12-01T01:05:00.000Z');"
+            ))
+            .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("fixture");
+    let agents = server.app.resolve::<patterm_server::agents::Agents>().await;
+    server
+        .app
+        .scope(async || {
+            agents.adopt_held("s_new", "p_new").await?;
+            agents.adopt_held("s_pre", "p_pre").await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("adopt");
+    let owners: Vec<(String, String)> = server
+        .app
+        .scope(async || {
+            laravel::db::connection(database::APP_READ)?
+                .query(
+                    "select message_id, process_id from integrated_held_prompts
+                     where message_id in ('msg_held', 'msg_dist', 'msg_pre') order by message_id",
+                )
+                .select_as()
+                .await
+        })
+        .await
+        .expect("held owners");
+    assert_eq!(
+        owners,
+        vec![
+            ("msg_dist".to_owned(), "p_dist".to_owned()),
+            ("msg_held".to_owned(), "p_new".to_owned()),
+            ("msg_pre".to_owned(), "p_old_pre".to_owned()),
+        ]
+    );
+    let submission_owner: Option<String> = server
+        .app
+        .scope(async || {
+            laravel::db::connection(database::APP_READ)?
+                .query(
+                    "select process_id from integrated_submissions where message_id = 'msg_held'",
+                )
+                .scalar()
+                .await
+        })
+        .await
+        .expect("submission owner");
+    assert_eq!(submission_owner.as_deref(), Some("p_new"));
 }
 
 /// Status labels as Settings and an agent's menu use them, and keyword

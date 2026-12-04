@@ -1040,10 +1040,11 @@ impl Run<'_, '_> {
         .fetch_optional(self.pool())
         .await?;
         let Some(row) = row else { return Ok(false) };
-        let title = self
-            .history
-            .redactor
-            .title(conversation.title.as_deref(), conversation.title_truncated);
+        let title = self.history.redactor.stored_title(
+            conversation.title.as_deref(),
+            conversation.title_truncated,
+            usize::from(conversation.title_truncated.is_some()),
+        );
         let count = conversation.messages.len() as i64;
         let same = row.project_id == link.project_id
             && row.session_id == link.session_id
@@ -1112,10 +1113,11 @@ impl Run<'_, '_> {
         } else {
             MessageWrite::Replace(&rows)
         };
-        let title = self
-            .history
-            .redactor
-            .title(conversation.title.as_deref(), conversation.title_truncated);
+        let title = self.history.redactor.stored_title(
+            conversation.title.as_deref(),
+            conversation.title_truncated,
+            usize::from(conversation.title_truncated.is_some()),
+        );
         let row = NewConversation {
             id: id.clone(),
             provider: conversation.provider.as_str().to_owned(),

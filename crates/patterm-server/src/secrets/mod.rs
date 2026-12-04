@@ -676,19 +676,7 @@ impl Secrets {
             )
             .select_as::<(String, Vec<u8>)>()
             .await?;
-        let mut values: Vec<String> = Vec::new();
-        for (id, ciphertext) in rows {
-            // An unreadable secret can't leak either.
-            let Ok(opened) = self.open_values(&id, &ciphertext) else {
-                continue;
-            };
-            for value in opened.into_values() {
-                if value.encode_utf16().count() >= MASK_MIN_LENGTH && !values.contains(&value) {
-                    values.push(value);
-                }
-            }
-        }
-        Ok(values)
+        Ok(known_values_from(&self.vault, rows))
     }
 
     async fn changed(&self) -> laravel::Result<()> {
@@ -704,14 +692,43 @@ impl Secrets {
         record_id: &str,
         sealed: &[u8],
     ) -> laravel::Result<BTreeMap<String, String>> {
-        let text = self.vault.open(record_id, sealed).map_err(vault_error)?;
-        let parsed: BTreeMap<String, Value> =
-            serde_json::from_str(&text).map_err(|_| vault_error(VaultError::Unreadable))?;
-        Ok(parsed
-            .into_iter()
-            .filter_map(|(key, value)| Some((key, value.as_str()?.to_owned())))
-            .collect())
+        open_values(&self.vault, record_id, sealed)
     }
+}
+
+/// The masking policy shared by the live secret store and the importer: open
+/// every stored value, keep the string fields long enough to be a credential,
+/// and deduplicate in first-seen order. An unreadable secret can't leak either.
+pub(crate) fn known_values_from(
+    vault: &Vault,
+    rows: impl IntoIterator<Item = (String, Vec<u8>)>,
+) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    for (id, ciphertext) in rows {
+        let Ok(opened) = open_values(vault, &id, &ciphertext) else {
+            continue;
+        };
+        for value in opened.into_values() {
+            if value.encode_utf16().count() >= MASK_MIN_LENGTH && !values.contains(&value) {
+                values.push(value);
+            }
+        }
+    }
+    values
+}
+
+fn open_values(
+    vault: &Vault,
+    record_id: &str,
+    sealed: &[u8],
+) -> laravel::Result<BTreeMap<String, String>> {
+    let text = vault.open(record_id, sealed).map_err(vault_error)?;
+    let parsed: BTreeMap<String, Value> =
+        serde_json::from_str(&text).map_err(|_| vault_error(VaultError::Unreadable))?;
+    Ok(parsed
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value.as_str()?.to_owned())))
+        .collect())
 }
 
 /// Expires secrets every minute, starting now. A secret expires on time

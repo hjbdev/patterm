@@ -14,6 +14,7 @@ pub mod listeners;
 pub mod text;
 pub mod triage;
 
+use futures_util::future::BoxFuture;
 use laravel::db::{self, AnyTransaction};
 use laravel::event::Event;
 use laravel::time::{SignedDuration, Timestamp};
@@ -171,6 +172,19 @@ async fn process_context(process_id: &str) -> laravel::Result<Option<ProcessCont
 /// Raises a notice: records it for the user, folds it into an open one, or
 /// routes a child agent's request to its parent.
 pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Result<Raised> {
+    raise_admitted(messages, input, || Box::pin(async { Ok(true) })).await
+}
+
+/// [`raise`] with a guard evaluated in its writer transaction. A retry,
+/// project or setting check here cannot race the insert it admits.
+pub(crate) async fn raise_admitted<F>(
+    messages: &AgentMessages,
+    input: Raise<'_>,
+    admit: F,
+) -> laravel::Result<Raised>
+where
+    F: FnOnce() -> BoxFuture<'static, laravel::Result<bool>> + Send,
+{
     let process = match input.process_id {
         Some(id) => match process_context(id).await? {
             Some(process) => Some(process),
@@ -323,6 +337,9 @@ pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Resul
     let at = iso(now);
 
     let outcome = db::transaction(async |_| {
+        if !admit().await? {
+            return Ok(Outcome::Suppressed);
+        }
         let connection = db::connection(APP)?;
         let held = may_hold
             && match project_id.as_deref() {
@@ -444,6 +461,7 @@ pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Resul
     .await?;
 
     match outcome {
+        Outcome::Suppressed => Ok(Raised::Suppressed),
         Outcome::Updated { id, changed } => {
             let notification = changed_record(&id, false).await?;
             if let Some(process) = process.as_ref().filter(|_| child)
@@ -469,6 +487,7 @@ pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Resul
 }
 
 enum Outcome {
+    Suppressed,
     Updated {
         id: String,
         changed: bool,
@@ -1105,6 +1124,43 @@ pub async fn reported(process_id: &str) -> laravel::Result<u64> {
         ..Selection::default()
     })
     .await
+}
+
+/// A quiet reply resolves only this turn's finished notice, and falls back
+/// to every open one when no turn is tracked. It never touches another
+/// process's notices or another kind. The cutoff is part of the guarded
+/// update, and its IDs reach clients only after the write commits.
+pub async fn quiet(process_id: &str) -> laravel::Result<u64> {
+    let at = now_iso();
+    let ids: Vec<String> = db::connection(APP)?
+        .query(
+            "update notifications
+             set resolved_at = ?, read_at = coalesce(read_at, ?)
+             where process_id = ? and kind = 'turn_finished' and resolved_at is null
+               and updated_at >= coalesce(
+                 (select turn_started_at from processes where id = ?), ''
+               )
+             returning id",
+        )
+        .bind(&at)
+        .bind(&at)
+        .bind(process_id)
+        .bind(process_id)
+        .update_returning_all_as::<Id>()
+        .await?
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let updated = ids.len() as u64;
+    NotificationsChanged {
+        change: NotificationChange::Resolved { ids },
+    }
+    .dispatch()
+    .await?;
+    Ok(updated)
 }
 
 /// Unread turn-finished replies of a bot's replaced sessions follow it to

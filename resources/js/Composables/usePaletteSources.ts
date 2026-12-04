@@ -1,9 +1,9 @@
 import { computed, onBeforeUnmount, reactive, ref, watch, type Ref } from 'vue';
 import { useWorkbench } from './useWorkbench';
-import { searchApi } from '../api/client';
+import { historyApi, searchApi, typedApi } from '../api/client';
+import { historyRead } from '../lib/historyProject';
 import { launchableHarnesses } from '../lib/harnesses';
 import { harnessPresets, latestQueryData, topicCall, topicRead } from '../lib/serverQuery';
-import { historyApi } from '../api/client';
 import {
   conversationRows,
   paletteTimers,
@@ -26,16 +26,44 @@ interface PresetSettings {
   defaultPresetIdByHarness: Record<string, string | null | undefined>;
 }
 
+interface ConversationRead {
+  projectId: string;
+  readProjectId: string;
+}
+
 // What the palette reads while it is open: launch choices, recent
 // conversations, timers, and workspace search results.
-export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<string | null>; query: Ref<string>; searchEnabled: Ref<boolean> }) {
+export function usePaletteSources(options: {
+  open: Ref<boolean>;
+  projectId: Ref<string | null>;
+  // The explicit host on the page, such as the history page's `?host=`.
+  host?: Ref<string | null>;
+  // The routed agent or process; a qualified ID names its host.
+  processId?: Ref<string | null>;
+  query: Ref<string>;
+  searchEnabled: Ref<boolean>;
+}) {
   const { projects, harnesses } = useWorkbench();
   const presetSettings = ref<PresetSettings>(latestQueryData<PresetSettings>(['harness_presets']) ?? { presets: [], defaultPresetIdByHarness: {} });
   const launch = reactive<LaunchChoice>({ harness: '', presetId: null, worktreeId: null, prompt: '' });
   const launchHarnesses = computed(() => launchableHarnesses(harnesses.value));
   const launchPresets = computed(() => presetsFor(launch.harness));
+  // A history list reads a linked project when an explicit host names one;
+  // otherwise the active project stays local.
+  const history = computed(() => historyRead(projects.value, options.projectId.value, options.host?.value, options.processId?.value));
+  const readProjectId = computed(() => history.value?.readProjectId ?? null);
+  const contextKey = (context: ConversationRead) => `${context.projectId}\0${context.readProjectId}`;
+  const currentContext = computed<ConversationRead | null>(() => {
+    const projectId = options.projectId.value;
+    const read = readProjectId.value;
+    return projectId && read ? { projectId, readProjectId: read } : null;
+  });
+  const readContextKey = computed(() => currentContext.value ? contextKey(currentContext.value) : null);
   const launchWorktrees = computed(() => projects.value.find((project) => project.project.id === options.projectId.value)?.worktrees ?? []);
   const conversations = ref<ConversationRecord[]>([]);
+  // The read context the stored rows came from. Rows are shown and labelled
+  // from this, never from a newer context while their own read is in flight.
+  const conversationsContext = ref<ConversationRead | null>(null);
   const searchResults = ref<WorkspaceSearchResult[]>([]);
   const searching = ref(false);
   const now = ref(Date.now());
@@ -68,7 +96,13 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
       stopClock();
     }
   }, { immediate: true });
-  watch(options.projectId, () => {
+  watch([options.projectId, readProjectId], () => {
+    // A different project or host makes the stored rows unusable immediately,
+    // even before the next read answers.
+    if (conversationsContext.value && contextKey(conversationsContext.value) !== readContextKey.value) {
+      conversations.value = [];
+      conversationsContext.value = null;
+    }
     if (options.open.value) void loadConversations();
   });
   watch([options.query, options.searchEnabled, options.open], () => {
@@ -147,22 +181,35 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
 
   async function loadConversations(): Promise<void> {
     const token = ++conversationToken;
-    const projectId = options.projectId.value;
-    if (!projectId) {
+    const context = currentContext.value;
+    if (!context) {
       conversations.value = [];
+      conversationsContext.value = null;
       return;
     }
-    const cached = latestQueryData<{ conversations?: ConversationRecord[] }>(['history_list', { project_id: projectId, limit: RECENT_CONVERSATIONS }]);
-    if (cached?.conversations) conversations.value = cached.conversations;
+    const key = contextKey(context);
+    const cached = latestQueryData<{ conversations?: ConversationRecord[] }>(['history_list', { project_id: context.readProjectId, limit: RECENT_CONVERSATIONS }]);
+    if (cached?.conversations && readContextKey.value === key) {
+      conversations.value = cached.conversations;
+      conversationsContext.value = context;
+    }
     try {
-      const args = { project_id: projectId, limit: RECENT_CONVERSATIONS };
-      const result: { conversations?: ConversationRecord[] } = projectId.includes(':')
+      const args = { project_id: context.readProjectId, limit: RECENT_CONVERSATIONS };
+      // A paired host's rows come from its tools only where the page has no
+      // typed route; a Rust page relays them through the owner route.
+      const result: { conversations?: ConversationRecord[] } = context.readProjectId.includes(':') && !typedApi()
         ? await topicCall('history', 'history_list', args)
-        : await topicRead('history', ['history_list', args], () => historyApi.list(projectId, { limit: RECENT_CONVERSATIONS }));
-      if (token === conversationToken) conversations.value = result.conversations ?? [];
+        : await topicRead('history', ['history_list', args], () => historyApi.list(context.readProjectId, { limit: RECENT_CONVERSATIONS }));
+      if (token === conversationToken && readContextKey.value === key) {
+        conversations.value = result.conversations ?? [];
+        conversationsContext.value = context;
+      }
     } catch {
       // The palette still works without recent conversations.
-      if (token === conversationToken && !cached?.conversations) conversations.value = [];
+      if (token === conversationToken && readContextKey.value === key && !cached?.conversations) {
+        conversations.value = [];
+        conversationsContext.value = context;
+      }
     }
   }
 
@@ -189,13 +236,22 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
     }
   }
 
-  const conversationCommands = computed(() => options.open.value ? conversationRows(resumableConversations(conversations.value, options.projectId.value), now.value) : []);
+  const conversationCommands = computed(() => {
+    if (!options.open.value) return [];
+    const context = conversationsContext.value;
+    if (!context || readContextKey.value !== contextKey(context)) return [];
+    return conversationRows(resumableConversations(conversations.value, context.projectId), now.value, {
+      projectId: context.projectId,
+      readProjectId: context.readProjectId,
+      key: contextKey(context)
+    });
+  });
   const timerCommands = computed(() => options.open.value ? timerRows(timers.value, now.value, options.projectId.value) : []);
   // Live agents are already listed, so search adds only what the list lacks.
   const liveSessionIds = computed(() => options.open.value ? new Set(projects.value.flatMap((project) => project.projectSessions.filter((session) => !session.exitedAt).map((session) => session.id))) : new Set<string>());
   const searchCommands = computed(() => options.open.value ? searchRows(searchResults.value.filter((result) => !(result.kind === 'session' && liveSessionIds.value.has(result.owner_id)))) : []);
 
-  return { launch, launchHarnesses, launchPresets, launchWorktrees, presetSettings, chooseHarness, rememberHarness, presetsFor, conversationCommands, timers, timerCommands, searchCommands, searching, now };
+  return { launch, launchHarnesses, launchPresets, launchWorktrees, presetSettings, chooseHarness, rememberHarness, presetsFor, readProjectId, readContextKey, conversationCommands, timers, timerCommands, searchCommands, searching, now };
 }
 
 export type PaletteSources = ReturnType<typeof usePaletteSources>;

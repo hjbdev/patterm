@@ -8,8 +8,8 @@
 //! sending can lose that one callback instead.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use laravel::container::Inject;
@@ -79,7 +79,7 @@ struct State {
 pub struct Timers {
     state: Mutex<State>,
     /// Serialises timer mutations through their durable write and in-memory update.
-    writes: tokio::sync::Mutex<()>,
+    writes: Arc<tokio::sync::Mutex<()>>,
     wake: Notify,
     active: AtomicBool,
     started_at: i64,
@@ -89,7 +89,7 @@ impl Default for Timers {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
-            writes: tokio::sync::Mutex::const_new(()),
+            writes: Arc::new(tokio::sync::Mutex::const_new(())),
             wake: Notify::new(),
             active: AtomicBool::new(false),
             started_at: now_ms(),
@@ -454,8 +454,8 @@ impl Timers {
 
     /// Holds timer mutations while a project's owner timers are deleted in
     /// the caller's APP transaction and then cleared from memory.
-    pub(crate) async fn lock_removal(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.writes.lock().await
+    pub(crate) async fn lock_removal(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.writes).lock_owned().await
     }
 
     /// Deletes the durable timers those processes own inside the caller's APP

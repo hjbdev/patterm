@@ -14,6 +14,7 @@
 //! and its state says Focus isn't allowed and voice isn't available.
 
 mod handoff;
+pub mod relay;
 pub mod settings;
 pub mod socket;
 
@@ -440,7 +441,7 @@ impl Bots {
     }
 
     /// Runs `task` in `bot_id`'s queue.
-    async fn serial<T>(
+    pub(crate) async fn serial<T>(
         &self,
         bot_id: &str,
         task: impl Future<Output = laravel::Result<T>>,
@@ -473,6 +474,8 @@ impl Bots {
             let result = async {
                 held.extend(hold_previous_timers(&timers, bot_id, &running.process_id).await?);
                 adopt_previous(bot_id, &running.session_id, &running.process_id).await?;
+                self.adopt_held(bot_id, &running.session_id, &running.process_id)
+                    .await?;
                 state(bot_id).await
             }
             .await;
@@ -718,8 +721,38 @@ impl Bots {
         launched: agents::launch::Launched,
     ) -> laravel::Result<BotState> {
         adopt_previous(bot_id, &launched.session_id, &launched.process_id).await?;
+        self.adopt_held(bot_id, &launched.session_id, &launched.process_id)
+            .await?;
         emit(bot_id).await;
         state(bot_id).await
+    }
+
+    /// Moves held prompts to a replacement once its host has acknowledged
+    /// the same native thread, then sends them if it is idle. Predecessor
+    /// prompt chains stay held across the writer transaction, so a drain in
+    /// its native gap cannot re-insert a row behind the move.
+    pub(crate) async fn adopt_held(
+        &self,
+        bot_id: &str,
+        session_id: &str,
+        process_id: &str,
+    ) -> laravel::Result<()> {
+        let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
+        let mut chains = Vec::new();
+        for previous in sessions(bot_id, Some(process_id)).await? {
+            chains.push(agents.hold_send_chain(&previous).await);
+        }
+        agents.adopt_held(session_id, process_id).await?;
+        let activity: Option<String> = db::connection(APP_READ)?
+            .query("select activity from processes where id = ?")
+            .bind(process_id)
+            .scalar()
+            .await?;
+        if matches!(activity.as_deref(), Some("idle" | "error")) {
+            agents.flush_held(process_id, false);
+        }
+        drop(chains);
+        Ok(())
     }
 
     /// The bot's hidden project and folder, kept where the TypeScript server

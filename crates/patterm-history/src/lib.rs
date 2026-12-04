@@ -41,7 +41,7 @@ use codec::Dictionaries;
 pub use families::{
     Families, FamiliesQuery, FamilyConversation, FamilyHit, FamilyRoot, FamilySearch, ParentLink,
 };
-pub use import::{ImportReport, Selection, import};
+pub use import::{ImportReport, Selection, import, import_with_known_values};
 pub use ingest::{
     ImportInputs, ImportOutcome, ImportRequest, Progress, ResumeMark, Totals, Trigger,
 };

@@ -100,6 +100,28 @@ pub const ROUTES: &[Route] = &[
     route("DELETE", "/api/worktrees/{worktree}", "worktree_abandon"),
     route("GET", "/api/worktrees/{worktree}/diff", "diff_current"),
     route("GET", "/api/worktrees/{worktree}/diff/file", "diff_file"),
+    // Owner history: a linked project's picker rows and resume. Imports,
+    // resets, deletes, sources and settings stay local.
+    route("GET", "/api/projects/{project}/history", "history_list"),
+    route(
+        "GET",
+        "/api/projects/{project}/history/search",
+        "history_search",
+    ),
+    route("POST", "/api/history/resume", "history_resume"),
+    // The history page's read-only paths.
+    route(
+        "GET",
+        "/api/projects/{project}/history/families",
+        "history_families",
+    ),
+    route(
+        "GET",
+        "/api/history/conversations/{conversation}",
+        "history_get",
+    ),
+    route("GET", "/api/projects/{project}/media", "media_list"),
+    route("GET", "/api/projects/{project}/media/{sha256}", "media_get"),
     // BROWSER_TOOLS: search.
     route("GET", "/api/search", "search"),
     // BROWSER_TOOLS: figures.
@@ -605,10 +627,9 @@ pub const TOOLS: &[Tool] = &[
     later("agent_snooze", "M5"),
     later("agent_unsnooze", "M5"),
     later("agent_snooze_reminder_dismiss", "M5"),
-    // BROWSER_TOOLS: history and media. The Rust browser has no `/api/rpc`,
-    // so a linked project needs typed history routes that accept
-    // host-qualified IDs under the linked project's scope before any of these
-    // can leave `later`; a generic `/api/rpc` relay would widen this table.
+    // BROWSER_TOOLS: history and media. The picker and history page use the
+    // typed routes above; these remaining tools stay later, and a generic
+    // `/api/rpc` relay would widen this table.
     later("history_import", "M6"),
     later("history_import_status", "M6"),
     later("history_reset_imports", "M6"),
@@ -813,6 +834,42 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn history_picker_relay_is_list_search_and_resume_only() {
+        for (method, path) in [
+            ("GET", "/api/projects/project_a/history"),
+            ("GET", "/api/projects/project_a/history/search"),
+            ("POST", "/api/history/resume"),
+            ("GET", "/api/projects/project_a/history/families"),
+            ("GET", "/api/history/conversations/conversation_1"),
+            ("GET", "/api/projects/project_a/media"),
+            (
+                "GET",
+                "/api/projects/project_a/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        ] {
+            assert!(
+                route_for(method, path).is_some(),
+                "{method} {path} should be relayed"
+            );
+        }
+        for (method, path) in [
+            ("POST", "/api/history/import"),
+            ("POST", "/api/history/reset-imports"),
+            ("POST", "/api/history/delete"),
+            ("PUT", "/api/settings/history"),
+            ("POST", "/api/rpc"),
+        ] {
+            assert!(
+                route_for(method, path).is_none(),
+                "{method} {path} must stay local"
+            );
+        }
+        assert!(route_for("GET", "/api/projects//history").is_none());
+        assert!(route_for("GET", "/api/history/conversations/").is_none());
+        assert!(route_for("GET", "/api/projects/project_a/media/").is_none());
     }
 
     #[test]

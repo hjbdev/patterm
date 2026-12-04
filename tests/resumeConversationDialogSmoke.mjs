@@ -21,13 +21,31 @@ const flush = async () => { await new Promise((resolve) => setImmediate(resolve)
 const apiOutput = path.resolve('dist/tests/history-api-transport-fixture.cjs');
 await build({ entryPoints: ['resources/js/api/client.ts'], outfile: apiOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error' });
 const api = createRequire(import.meta.url)(apiOutput);
-test.after(() => fs.unlinkSync(apiOutput));
+const projectOutput = path.resolve('dist/tests/history-project-fixture.cjs');
+await build({
+  stdin: { contents: "export { historyRead, historyReadProjectId, historyReplaceProcessId } from './resources/js/lib/historyProject';", resolveDir: process.cwd() },
+  outfile: projectOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error'
+});
+const { historyRead, historyReadProjectId, historyReplaceProcessId } = createRequire(import.meta.url)(projectOutput);
+const mediaOutput = path.resolve('dist/tests/history-media-fixture.cjs');
+await build({
+  stdin: { contents: "export { mediaGallery } from './resources/js/lib/media';", resolveDir: process.cwd() },
+  outfile: mediaOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error'
+});
+const { mediaGallery } = createRequire(import.meta.url)(mediaOutput);
+const paletteOutput = path.resolve('dist/tests/history-palette-fixture.cjs');
+await build({
+  entryPoints: ['resources/js/lib/paletteSources.ts'],
+  outfile: paletteOutput, bundle: true, platform: 'node', format: 'cjs', loader: { '.svg': 'text' }, logLevel: 'error'
+});
+const { conversationRows } = createRequire(import.meta.url)(paletteOutput);
+test.after(() => { for (const output of [apiOutput, projectOutput, mediaOutput, paletteOutput]) fs.unlinkSync(output); });
 
-function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi = true } = {}) {
+function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi = true, projectId = 'project_a', processId = 'process_self' } = {}) {
   const calls = [];
   const timers = [];
   const open = ref(false);
-  const props = { projectId: 'project_a', processId: 'process_self', provider: 'claude', providerLabel: 'Claude', initialQuery, onLaunched, currentEnded };
+  const props = { projectId, processId, provider: 'claude', providerLabel: 'Claude', initialQuery, onLaunched, currentEnded };
   const bindings = {
     computed, nextTick, ref, watch, useId: () => 'list', onBeforeUnmount: () => {},
     defineProps: () => props,
@@ -64,7 +82,13 @@ function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi =
   bindings.agentWrite = (operation, args) => operation === 'restart'
     ? bindings.window.patterm.integratedCall('integrated_restart', args)
     : Promise.reject(new Error(`unsupported agent write: ${operation}`));
-  bindings.useWorkbench = () => ({ lifecycleRevision: ref(0) });
+  bindings.useWorkbench = () => ({
+    lifecycleRevision: ref(0),
+    projects: ref([{ project: { id: 'project_a', name: 'Project', path: '/project', remotes: [
+      { host: 'workstation', projectId: 'workstation:project_remote' },
+      { host: 'server', projectId: 'server:project_remote' }
+    ] } }])
+  });
   const setup = new Function(...Object.keys(bindings), `${outputText}\nreturn { query, results, visible, hasMore, loading, reload, loadMore, onScroll, searching, resume };`);
   const dialog = setup(...Object.values(bindings));
   const runTimers = async () => { await flush(); while (timers.length) timers.shift()(); await flush(); };
@@ -149,6 +173,107 @@ test('the API client keeps one transport per backend and never replays', async (
   }
 });
 
+test('a history page names a linked peer only from an explicit host', () => {
+  const projects = [{ project: { id: 'project_local', remotes: [
+    { host: 'workstation', projectId: 'workstation:project_remote' },
+    { host: 'server', projectId: 'server:project_other' }
+  ] } }];
+  assert.equal(historyReadProjectId(projects, 'workstation:project_direct', 'server'), 'workstation:project_direct');
+  assert.equal(historyReadProjectId(projects, 'project_local', null), 'project_local');
+  assert.equal(historyReadProjectId(projects, 'project_local', 'workstation'), 'workstation:project_remote');
+  assert.equal(historyReadProjectId(projects, 'project_local', 'server'), 'server:project_other');
+  assert.equal(historyReadProjectId(projects, 'project_local', 'other'), null);
+});
+
+test('a palette names only an explicit peer for a history read', () => {
+  const projects = [{ project: { id: 'project_local', remotes: [
+    { host: 'workstation', projectId: 'workstation:project_remote' },
+    { host: 'server', projectId: 'server:project_other' }
+  ] } }];
+  assert.deepEqual(historyRead(projects, 'project_local', null, null), { projectId: 'project_local', readProjectId: 'project_local', host: null }, 'a local page with links stays local');
+  assert.deepEqual(historyRead(projects, 'project_local', 'workstation', null), { projectId: 'project_local', readProjectId: 'workstation:project_remote', host: 'workstation' }, 'the page host selects its linked project');
+  assert.deepEqual(historyRead(projects, 'project_local', null, 'server:process_1'), { projectId: 'project_local', readProjectId: 'server:project_other', host: 'server' }, 'the routed tab names its host');
+  assert.deepEqual(historyRead(projects, 'workstation:project_direct', 'server', 'server:process_1'), { projectId: 'workstation:project_direct', readProjectId: 'workstation:project_direct', host: 'workstation' }, 'a directly qualified project keeps its own host');
+  assert.deepEqual(historyRead(projects, 'project_local', 'missing', null), { projectId: 'project_local', readProjectId: null, host: 'missing' }, 'an unlinked explicit host reads nothing rather than guessing');
+});
+
+test('a palette resume never replaces a tab on another host', () => {
+  assert.equal(historyReplaceProcessId('project_local', 'process_1'), 'process_1', 'a local tab is replaceable');
+  assert.equal(historyReplaceProcessId('workstation:project_remote', 'workstation:process_1'), 'workstation:process_1', 'the same host keeps its replacement');
+  assert.equal(historyReplaceProcessId('workstation:project_remote', 'process_1'), null, 'a local tab never replaces a remote read');
+  assert.equal(historyReplaceProcessId('project_local', 'workstation:process_1'), null, 'a remote tab never replaces a local read');
+  assert.equal(historyReplaceProcessId('workstation:project_remote', 'server:process_1'), null, 'another host is never replaced');
+});
+
+test('palette conversation rows carry the read project and its host', () => {
+  const now = Date.parse('2026-12-04T12:00:00Z');
+  const conversation = (id, projectId) => ({ id, provider: 'claude', projectId, providerConversationId: 'native', title: 'Conversation', messageCount: 2, updatedAt: '2026-12-04T11:55:00Z', importedAt: '2026-12-04T11:00:00Z' });
+  const [remote] = conversationRows([conversation('workstation:conversation_1', 'project_local')], now, { projectId: 'project_local', readProjectId: 'workstation:project_remote' });
+  assert.deepEqual(remote.params, { project_id: 'workstation:project_remote', navigation_project_id: 'project_local', read_context_key: 'project_local\0workstation:project_remote' }, 'resume names the host project and its navigation context');
+  assert.deepEqual(remote.actions[0].params, remote.params, 'the action carries it too');
+  assert.deepEqual(remote.actions[1].result.target, { project_id: 'project_local', tab: 'history', terminal_process_id: null, conversation_id: 'workstation:conversation_1', host: 'workstation' }, 'opening history keeps the local project and explicit host');
+  assert.equal(remote.actions[1].result.read_context_key, 'project_local\0workstation:project_remote', 'opening history carries its read context');
+  const [local] = conversationRows([conversation('conversation_1', 'project_local')], now, { projectId: 'project_local', readProjectId: 'project_local' });
+  assert.deepEqual(local.params, { project_id: 'project_local', navigation_project_id: 'project_local', read_context_key: 'project_local\0project_local' });
+  assert.equal(local.actions[1].result.read_context_key, 'project_local\0project_local', 'a local open is bound too');
+  assert.equal(local.actions[1].result.target.host, undefined, 'a local row names no host');
+});
+
+test('media gallery scopes a raw legacy conversation from the qualified read', () => {
+  const raw = { conversationId: 'conversation_1', messageId: 'message_1', sha256: 'b'.repeat(64), name: 'shot.png', conversationTitle: 'Remote title' };
+  const remote = mediaGallery([raw], 'project_local', 'workstation', 'workstation:project_remote');
+  assert.equal(remote[0].to.params.projectId, 'project_local', 'the local navigation project stays');
+  assert.equal(remote[0].to.query.conversation, 'workstation:conversation_1', 'the read host scopes a raw legacy ID');
+  assert.equal(remote[0].to.query.message, 'message_1', 'a message anchor stays conversation-local');
+  assert.equal(remote[0].to.query.host, 'workstation', 'the explicit navigation host stays');
+  assert.equal(remote[0].name, 'shot.png');
+  const prequalified = mediaGallery([{ ...raw, conversationId: 'workstation:conversation_1' }], 'project_local', 'workstation', 'workstation:project_remote');
+  assert.equal(prequalified[0].to.query.conversation, 'workstation:conversation_1', 'a prequalified conversation is preserved');
+  const local = mediaGallery([raw], 'project_local', null, 'project_local');
+  assert.equal(local[0].to.query.conversation, 'conversation_1', 'a local read stays local');
+  assert.equal(local[0].to.query.host, undefined);
+});
+
+test('history page reads choose typed or host tools by backend', async () => {
+  const original = { window: globalThis.window, fetch: globalThis.fetch };
+  const calls = [];
+  const urls = [];
+  const sha = 'a'.repeat(64);
+  try {
+    globalThis.window = { patterm: {
+      typedApi: false,
+      call: async (tool, args) => { calls.push({ tool, args }); return { conversations: [], conversation: null, messages: [], items: [] }; }
+    } };
+    globalThis.fetch = async (url) => { urls.push(String(url)); return { ok: false, status: 404, json: async () => ({ message: 'Not found' }) }; };
+    await api.historyApi.families('workstation:project_a', { limit: 1 });
+    await api.historyApi.conversation('workstation:conversation_1', { anchor_message_id: 'message_1' });
+    await api.historyApi.media('workstation:project_a', { limit: 1 });
+    await api.historyApi.mediaData('workstation:project_a', sha);
+    await api.historyApi.resume({ conversation_id: 'workstation:conversation_1', project_id: 'workstation:project_a' });
+    assert.deepEqual(calls.map((call) => call.tool), ['history_families', 'history_get', 'media_list', 'media_get', 'history_resume']);
+    assert.deepEqual(urls, [], 'a TypeScript page must not touch typed page reads');
+    calls.length = 0;
+    urls.length = 0;
+    globalThis.window.patterm.typedApi = true;
+    globalThis.fetch = async (url) => { urls.push(String(url)); return { ok: true, status: 200, json: async () => ({}) }; };
+    await api.historyApi.families('workstation:project_a', { limit: 1 });
+    await api.historyApi.conversation('workstation:conversation_1', { anchor_message_id: 'message_1' });
+    await api.historyApi.media('workstation:project_a', { limit: 1 });
+    await api.historyApi.mediaData('workstation:project_a', sha);
+    await api.historyApi.resume({ conversation_id: 'workstation:conversation_1', project_id: 'workstation:project_a' });
+    assert.deepEqual(calls, [], 'a Rust page must not use the host tools');
+    assert.equal(urls.length, 5);
+    assert.ok(urls.some((url) => url.includes('/api/projects/workstation%3Aproject_a/history/families')));
+    assert.ok(urls.some((url) => url.includes('/api/history/conversations/workstation%3Aconversation_1')));
+    assert.ok(urls.some((url) => url.includes('/api/projects/workstation%3Aproject_a/media?')));
+    assert.ok(urls.some((url) => url.includes(`/api/projects/workstation%3Aproject_a/media/${sha}`)));
+    assert.ok(urls.includes('/api/history/resume'));
+  } finally {
+    globalThis.window = original.window;
+    globalThis.fetch = original.fetch;
+  }
+});
+
 test('without a query the picker pages through recent conversations', async () => {
   const { dialog, calls, open } = mount();
   open.value = true;
@@ -216,6 +341,79 @@ test('a TypeScript-backed picker uses the legacy reads and resume', async () => 
   resume.resolve({ session_id: 'session_ts' });
   await resuming;
   assert.equal(calls.some((call) => call.channel === 'typed'), false, 'no typed URL was tried');
+});
+
+test('a Rust picker relays a qualified project through the typed route', async () => {
+  const { dialog, calls, open } = mount({ projectId: 'workstation:project_a' });
+  open.value = true;
+  await flush();
+  const list = calls.at(-1);
+  assert.equal(list.channel, 'typed');
+  assert.equal(list.args.project_id, 'workstation:project_a');
+  list.resolve({ conversations: [conversation('workstation:conversation_1', { projectId: 'workstation:project_a', providerConversationId: 'native_remote' })] });
+  await flush();
+  const resuming = dialog.resume(dialog.visible.value[0]);
+  const resume = calls.at(-1);
+  assert.equal(resume.channel, 'typed');
+  assert.equal(resume.args.project_id, 'workstation:project_a');
+  assert.equal(resume.args.conversation_id, 'workstation:conversation_1');
+  resume.resolve({ session_id: 'session_new' });
+  await resuming;
+});
+
+test('a TypeScript picker keeps a qualified project on its host tools', async () => {
+  const { dialog, calls, open } = mount({ projectId: 'workstation:project_a', typedApi: false });
+  open.value = true;
+  await flush();
+  const list = calls.at(-1);
+  assert.equal(list.channel, undefined);
+  assert.equal(list.args.project_id, 'workstation:project_a');
+  list.resolve({ conversations: [conversation('workstation:conversation_1', { projectId: 'workstation:project_a', providerConversationId: 'native_remote' })] });
+  await flush();
+  const resuming = dialog.resume(dialog.visible.value[0]);
+  const resume = calls.at(-1);
+  assert.equal(resume.tool, 'history_resume');
+  assert.equal(resume.channel, undefined);
+  resume.resolve({ session_id: 'session_new' });
+  await resuming;
+});
+
+test('a remote tab names its host explicitly and keeps its replacement', async () => {
+  const { dialog, calls, open } = mount({ processId: 'workstation:process_1' });
+  open.value = true;
+  await flush();
+  const list = calls.at(-1);
+  assert.equal(list.channel, 'typed');
+  assert.equal(list.args.project_id, 'workstation:project_remote', 'the process host selects its linked project');
+  list.resolve({ conversations: [conversation('workstation:conversation_1', { projectId: 'project_a', providerConversationId: 'native_remote' })] });
+  await flush();
+  const resuming = dialog.resume(dialog.visible.value[0]);
+  const resume = calls.at(-1);
+  assert.equal(resume.channel, 'typed');
+  assert.equal(resume.args.project_id, 'workstation:project_remote');
+  assert.equal(resume.args.replace_process_id, 'workstation:process_1');
+  resume.resolve({ session_id: 'session_new' });
+  await resuming;
+});
+
+test('a local tab stays local and a foreign-host replacement is omitted', async () => {
+  const local = mount();
+  local.open.value = true;
+  await flush();
+  assert.equal(local.calls.at(-1).args.project_id, 'project_a');
+  local.calls.at(-1).resolve({ conversations: [] });
+
+  const foreign = mount({ projectId: 'workstation:project_a', processId: 'server:process_1' });
+  foreign.open.value = true;
+  await flush();
+  assert.equal(foreign.calls.at(-1).args.project_id, 'workstation:project_a', 'a directly qualified project is preserved');
+  foreign.calls.at(-1).resolve({ conversations: [conversation('workstation:conversation_1', { projectId: 'workstation:project_a', providerConversationId: 'native_remote' })] });
+  await flush();
+  const resuming = foreign.dialog.resume(foreign.dialog.visible.value[0]);
+  const resume = foreign.calls.at(-1);
+  assert.equal(resume.args.replace_process_id, undefined, 'a process on another host is never replaced');
+  resume.resolve({ session_id: 'session_new' });
+  await resuming;
 });
 
 test('a resume that replaces the tab still opens the new session', async () => {

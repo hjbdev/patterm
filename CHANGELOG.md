@@ -9,8 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The assistant accepts `send_message` from local agents, with 8 KB and six-per-sender-per-minute limits, a non-user heading, the sender's report-timer callbacks, and a durable sent record. A direct message is refused while an imported Focus setting is still on, until held delivery arrives.
+- `stay_quiet` lets any local agent end its turn without a finished notice; it resolves only that turn's notice and leaves other notifications alone.
 - Sidebar view options now include **Hide working**, hiding actively working agent families from the sidebar and rail until they finish or need your attention.
 - Right-clicking a project, in the sidebar, the project switcher or the Projects page, opens a menu to start a conversation, show or hide it in Threads, rename it, change its logo, snooze or wake it, copy its path, or remove it.
+- The command palette lists and resumes a paired host's conversations when the page or the routed tab names that host explicitly, including an agent route that carries only a session ID. Resuming uses the host's owner route, opens the new agent under the linked local project, and never replaces an empty tab on another host. Rows stay bound to the project and host they were read from, so switching peers hides them and closes their saved-conversation pages without disturbing unrelated forms, and a late reply cannot relabel or resume an old row.
 
 ### Changed
 
@@ -20,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pasting an MCP sign-in redirect works again on TypeScript-served pages and Electron, which use the TypeScript server's hidden callback action instead of the Rust typed route. Unhandled or failed pastes still paste normally.
+- A queued assistant message and its folded report callback now follow a restart that resumes the same native thread, and flush once the replacement is idle; boot reattachment stores the host's acknowledged native ID even when no instruction digest exists.
+- `send_message` accepts a local process ID written with this host's own prefix, while still routing paired-host addresses remotely.
 - In the Rust server, bots retain their instructions when waking and inherit earlier sessions’ timers when reattached after a server restart. Concurrent bot settings saves reject stale bot lists. Resumed Codex bots apply changed instructions before their next prompt. A Codex thread that was never saved starts fresh instead of blocking every restart or hibernated wake, and a failed bot restart keeps its pending output watches until a retry or an explicit stop. A Start refused during harness discovery leaves restored timers held, and explicitly stopping or closing a bot process discards its output watches, including paused ones. Turning a bot off does the same when its native process had already exited by itself.
 
 - Remote MCP servers that use OAuth Client ID Metadata Documents (CIMD) without dynamic client registration (such as tldraw/Clerk) can now sign in and refresh tokens through Patterm, including automatic loopback fallback when running on a remote browser origin.

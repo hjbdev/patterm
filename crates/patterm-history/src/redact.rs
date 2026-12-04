@@ -14,10 +14,6 @@ pub(crate) const TOOL_OUTPUT_CAP: usize = 16_384;
 pub(crate) const MESSAGE_TEXT_CAP: usize = 128_000;
 
 pub(crate) const REDACTED: &str = "[REDACTED]";
-/// TypeScript clips a provider's learned session title at this many UTF-16
-/// units, then normalises it before storing the result.
-pub(crate) const LEARNED_TITLE_CAP: usize = 500;
-
 /// JavaScript's `\s`, which differs from Unicode White_Space at U+0085 and
 /// U+FEFF.
 const SPACE: &str =
@@ -152,25 +148,15 @@ impl Redactor {
 
     /// Whether any match still carries a secret that is not already the fixed
     /// placeholder. A prefix-preserving pattern keeps its structural groups,
-    /// so a masked match has the placeholder between them, not in group 1.
-    /// A match whose secret is exactly `[REDACTED]` is an ordinary masked
-    /// credential, not a residual.
+    /// so a masked match has the placeholder between them. A slice that is
+    /// exactly `[REDACTED]` is an ordinary masked credential, not a residual.
     fn patterns_match_unmasked(&self, text: &str) -> bool {
-        for (pattern, keeps) in PATTERNS.iter() {
-            for captures in pattern.captures_iter(text) {
-                let Ok(captures) = captures else {
-                    return true;
-                };
-                let Some(whole) = captures.get(0) else {
-                    continue;
-                };
-                let (start, end) = secret_bounds(&captures, *keeps, whole.start(), whole.end());
-                if text[start..end].trim() != REDACTED {
-                    return true;
-                }
-            }
-        }
-        false
+        let Ok(spans) = pattern_spans(text) else {
+            return true;
+        };
+        spans
+            .into_iter()
+            .any(|(start, end)| text[start..end].trim() != REDACTED)
     }
 
     fn known(&self) -> std::sync::RwLockReadGuard<'_, Vec<String>> {
@@ -192,42 +178,27 @@ impl Redactor {
         }
         let mut spans = Vec::new();
         for value in known.iter() {
-            let mut at = 0;
-            while at < text.len() {
-                let Some(found) = text[at..].find(value) else {
-                    break;
-                };
-                let start = at + found;
-                spans.push((start, start + value.len()));
-                if spans.len() > 4_096 {
-                    // Too much overlap to reason about cheaply: withhold.
-                    return true;
-                }
-                at = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            spans.extend(known_spans(text, value));
+            if spans.len() > 4_096 {
+                // Too much overlap to reason about cheaply: withhold.
+                return true;
             }
         }
         if spans.is_empty() {
             return false;
         }
-        for (pattern, keeps) in PATTERNS.iter() {
-            for captures in pattern.captures_iter(text) {
-                let Ok(captures) = captures else {
-                    return true;
-                };
-                let Some(whole) = captures.get(0) else {
+        let Ok(matches) = pattern_match_spans(text) else {
+            return true;
+        };
+        for (whole_start, whole_end, secret_start, secret_end) in matches {
+            for &(start, end) in &spans {
+                if start >= whole_end || whole_start >= end {
                     continue;
-                };
-                let (secret_start, secret_end) =
-                    secret_bounds(&captures, *keeps, whole.start(), whole.end());
-                for &(start, end) in &spans {
-                    if start >= whole.end() || whole.start() >= end {
-                        continue;
-                    }
-                    if start == secret_start && end == secret_end {
-                        continue;
-                    }
-                    return true;
                 }
+                if start == secret_start && end == secret_end {
+                    continue;
+                }
+                return true;
             }
         }
         false
@@ -253,7 +224,7 @@ impl Redactor {
         }
         // Mask what raw already exposes, then clean. Anything a pattern still
         // matches was joined by control removal and was never masked.
-        let Ok((masked, _)) = self.redact_patterns(raw) else {
+        let Ok((masked, _)) = apply_patterns(raw.to_owned(), 0) else {
             return withheld();
         };
         if self.patterns_match_unmasked(&crate::prose::clean(&masked)) {
@@ -282,44 +253,13 @@ impl Redactor {
             count += text.matches(value.as_str()).count() as i64;
             text = text.replace(value.as_str(), REDACTED);
         }
-        let Ok((replaced, matched)) = self.redact_patterns(&text) else {
-            // Text that cannot be scanned is withheld whole.
-            tracing::warn!("a secret pattern failed; redacting the whole field");
-            return Redacted {
+        match apply_patterns(text, count) {
+            Ok((text, count)) => Redacted { text, count },
+            Err(count) => Redacted {
                 text: REDACTED.to_owned(),
-                count: count + 1,
-            };
-        };
-        Redacted {
-            text: replaced,
-            count: count + matched,
+                count,
+            },
         }
-    }
-
-    /// Pattern replacement without known-value substitution, so callers can
-    /// see what raw text already masks before cleanup.
-    fn redact_patterns(&self, text: &str) -> std::result::Result<(String, i64), ()> {
-        let mut text = text.to_owned();
-        let mut count = 0;
-        for (pattern, keeps) in PATTERNS.iter() {
-            let mut matched = 0;
-            let replaced = pattern.try_replacen(&text, 0, |captures: &Captures<'_>| {
-                matched += 1;
-                if !keeps {
-                    return REDACTED.to_owned();
-                }
-                let group = |n| captures.get(n).map_or("", |m| m.as_str());
-                format!("{}{REDACTED}{}", group(1), group(2))
-            });
-            let Ok(replaced) = replaced else {
-                return Err(());
-            };
-            if matched > 0 {
-                count += matched;
-                text = replaced.into_owned();
-            }
-        }
-        Ok((text, count))
     }
 
     /// Text cut to `cap` UTF-16 units after redaction.
@@ -334,39 +274,106 @@ impl Redactor {
         }
     }
 
-    /// A title with every stored value and pattern redacted. A title the
-    /// parser cut short can end with the start of a stored value, so its
-    /// remaining suffix is hidden rather than exposed.
-    pub(crate) fn title(&self, input: Option<&str>, truncated_at: Option<usize>) -> Option<String> {
-        let input = input?;
-        let mut text = self.redact(Some(input)).text;
-        if let Some(cap) = truncated_at {
-            let mut longest = 0;
-            for value in self.known().iter() {
-                let max = js::len16(&text).min(js::len16(value));
-                for length in (longest + 1..=max).rev() {
-                    if text.ends_with(js::slice16(value, 0, length).as_ref()) {
-                        longest = length;
-                        break;
-                    }
-                }
+    /// A stored native title. An exact parser cap is trusted for suffixes of
+    /// any length; an unproven native title gets ordinary masking only.
+    pub(crate) fn stored_native_title(
+        &self,
+        provider: &str,
+        input: Option<&str>,
+    ) -> Option<String> {
+        match input {
+            Some("") => Some(String::new()),
+            Some(text) => {
+                let cap = crate::titles::title_cap(provider).filter(|cap| js::len16(text) == *cap);
+                self.stored_title(Some(text), cap, if cap.is_some() { 1 } else { 0 })
             }
-            if longest > 0 {
-                let end = js::len16(&text);
-                let suffix = js::slice16(&text, end - longest, end).into_owned();
-                text.truncate(text.len() - suffix.len());
-                text.push_str("[REDACTED]");
-            }
-            text = js::slice16(&text, 0, cap).into_owned();
+            None => None,
         }
-        Some(text)
     }
 
-    /// A learned session title. The stored value may be shorter than the cap
-    /// because TypeScript normalises it after clipping, so every learned
-    /// title carries the cap guard rather than trusting its final length.
-    pub(crate) fn learned_title(&self, input: Option<&str>) -> Option<String> {
-        self.title(input, Some(LEARNED_TITLE_CAP))
+    /// A stored learned title. Exact 500-unit provenance admits a one-unit
+    /// suffix; shorter learned titles use the documented heuristic floor;
+    /// longer titles get ordinary masking only.
+    pub(crate) fn stored_learned_title(&self, input: Option<&str>) -> Option<String> {
+        let input = input?;
+        if input.is_empty() {
+            return Some(String::new());
+        }
+        if js::len16(input) > crate::titles::LEARNED_TITLE_CAP {
+            return self.stored_title(Some(input), None, 0);
+        }
+        let cap = crate::titles::learned_title_cap(Some(input));
+        let min_suffix = if cap.is_some() {
+            1
+        } else {
+            crate::titles::LEARNED_TITLE_PREFIX_MIN
+        };
+        self.stored_title(Some(input), cap, min_suffix)
+    }
+
+    /// One masking pass for a stored title before the cap. Raw known-value
+    /// spans (self-overlaps included), eligible clipped suffix spans and the
+    /// confidential interiors of applicable patterns are unioned before any
+    /// text changes. Exact-cap callers may supply a shorter suffix floor;
+    /// shorter learned titles use the documented heuristic floor.
+    pub(crate) fn stored_title(
+        &self,
+        input: Option<&str>,
+        cap: Option<usize>,
+        min_suffix: usize,
+    ) -> Option<String> {
+        let input = input?;
+        if input.is_empty() {
+            return Some(String::new());
+        }
+        let pattern_spans = match pattern_spans(input) {
+            Ok(spans) => spans,
+            Err(()) => return Some(REDACTED.to_owned()),
+        };
+        // Do not hold the known-values read guard while the planner runs.
+        let merged = {
+            let known = self.known();
+            let mut spans = pattern_spans;
+            for value in known.iter() {
+                spans.extend(known_spans(input, value));
+            }
+            if min_suffix > 0
+                && let Some(suffix) = terminal_prefix(input, &known, min_suffix)
+            {
+                spans.push(suffix);
+            }
+            spans.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (start, end) in spans {
+                if let Some(last) = merged.last_mut()
+                    && start < last.1
+                {
+                    last.1 = last.1.max(end);
+                } else {
+                    merged.push((start, end));
+                }
+            }
+            merged
+        };
+        let mut text = String::new();
+        let mut cursor = 0;
+        for (start, end) in merged {
+            text.push_str(&input[cursor..start]);
+            text.push_str(REDACTED);
+            cursor = end;
+        }
+        text.push_str(&input[cursor..]);
+        // Known values are already in the union. Run the shared pattern pass
+        // once on the rendered union so a token newly bounded by a mask is
+        // caught, then cap the scanned result.
+        let text = match apply_patterns(text, 0) {
+            Ok((text, _)) => text,
+            Err(_) => return Some(REDACTED.to_owned()),
+        };
+        Some(match cap {
+            Some(cap) => js::slice16(&text, 0, cap).into_owned(),
+            None => text,
+        })
     }
 
     /// Stored secret values anywhere in structured data. Patterns are left
@@ -378,6 +385,115 @@ impl Redactor {
         }
         mask(value, &known)
     }
+}
+
+/// The existing pattern pass, shared by ordinary redaction and stored-title
+/// rendering. It preserves capture prefixes and suffixes, and withholds the
+/// whole field on a pattern error.
+fn apply_patterns(mut text: String, mut count: i64) -> Result<(String, i64), i64> {
+    for (pattern, keeps) in PATTERNS.iter() {
+        let mut matched = 0;
+        let replaced = pattern.try_replacen(&text, 0, |captures: &Captures<'_>| {
+            matched += 1;
+            if !keeps {
+                return REDACTED.to_owned();
+            }
+            let group = |n| captures.get(n).map_or("", |m| m.as_str());
+            format!("{}{REDACTED}{}", group(1), group(2))
+        });
+        let Ok(replaced) = replaced else {
+            tracing::warn!("a secret pattern failed; redacting the whole field");
+            return Err(count + 1);
+        };
+        if matched > 0 {
+            count += matched;
+            text = replaced.into_owned();
+        }
+    }
+    Ok((text, count))
+}
+
+/// The confidential interior of every applicable pattern on the raw title.
+/// Capture groups 1 and 2 are the preserved prefix and suffix. A pattern
+/// error withholds the whole field, as the ordinary redactor does.
+fn pattern_spans(input: &str) -> Result<Vec<(usize, usize)>, ()> {
+    let mut spans = Vec::new();
+    for (pattern, keeps) in PATTERNS.iter() {
+        for captures in pattern.captures_iter(input) {
+            let captures = captures.map_err(|_| ())?;
+            let Some(whole) = captures.get(0) else {
+                continue;
+            };
+            let (start, end) = if *keeps {
+                (
+                    captures.get(1).map_or(whole.start(), |group| group.end()),
+                    captures.get(2).map_or(whole.end(), |group| group.start()),
+                )
+            } else {
+                (whole.start(), whole.end())
+            };
+            if start < end {
+                spans.push((start, end));
+            }
+        }
+    }
+    Ok(spans)
+}
+
+/// Every applicable pattern match with its full match and confidential
+/// interior, so a known value that overlaps a preserved prefix is visible.
+fn pattern_match_spans(input: &str) -> Result<Vec<(usize, usize, usize, usize)>, ()> {
+    let mut spans = Vec::new();
+    for (pattern, keeps) in PATTERNS.iter() {
+        for captures in pattern.captures_iter(input) {
+            let captures = captures.map_err(|_| ())?;
+            let Some(whole) = captures.get(0) else {
+                continue;
+            };
+            let (start, end) = secret_bounds(&captures, *keeps, whole.start(), whole.end());
+            spans.push((whole.start(), whole.end(), start, end));
+        }
+    }
+    Ok(spans)
+}
+fn terminal_prefix(input: &str, known: &[String], minimum: usize) -> Option<(usize, usize)> {
+    let length = js::len16(input);
+    let mut longest = 0;
+    for value in known {
+        let max = length.min(js::len16(value).saturating_sub(1));
+        if max < minimum {
+            continue;
+        }
+        for suffix in (minimum..=max).rev() {
+            if input.ends_with(js::slice16(value, 0, suffix).as_ref()) {
+                longest = longest.max(suffix);
+                break;
+            }
+        }
+    }
+    if longest == 0 {
+        return None;
+    }
+    let suffix = js::slice16(input, length - longest, length);
+    Some((input.len() - suffix.len(), input.len()))
+}
+
+/// Every occurrence of `value`, including self-overlapping ones.
+fn known_spans(input: &str, value: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while at <= input.len() {
+        let Some(found) = input[at..].find(value) else {
+            break;
+        };
+        let start = at + found;
+        spans.push((start, start + value.len()));
+        let Some(character) = input[start..].chars().next() else {
+            break;
+        };
+        at = start + character.len_utf8();
+    }
+    spans
 }
 
 fn mask(value: &Value, known: &[String]) -> Value {

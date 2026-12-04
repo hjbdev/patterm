@@ -426,21 +426,29 @@ async fn codex_instructions(
     Ok(Some(CodexInstructions { digest, refresh }))
 }
 
-/// A host may have applied the instructions before the previous server could record them.
+/// A host may have applied the instructions, or started a fresh thread,
+/// before the previous server could record either. The host's answer is the
+/// authority for the live session, so its native ID is persisted even when
+/// no instruction digest exists.
 pub(super) async fn record_reattached_instructions(info: &SessionInfo) -> laravel::Result<()> {
+    let mut runtime = serde_json::Map::new();
+    runtime.insert("hostKind".into(), json!("harness"));
+    runtime.insert("epoch".into(), json!(info.epoch));
     if let Some(digest) = &info.codex_instructions {
-        db::connection(APP)?
-            .query(
-                "update sessions set resume_id = ?, runtime_state =
-                   json_set(coalesce(runtime_state, '{}'), '$.codexInstructions', ?)
-                 where id = ? and exited_at is null",
-            )
-            .bind(&info.native_id)
-            .bind(digest)
-            .bind(&info.session_id)
-            .statement()
-            .await?;
+        runtime.insert("codexInstructions".into(), json!(digest));
     }
+    db::connection(APP)?
+        .query(
+            "update sessions set resume_id = ?, runtime_state =
+               json_patch(coalesce(runtime_state, '{}'), ?)
+             where id = ? and exited_at is null and process_id is not null and harness = ?",
+        )
+        .bind(&info.native_id)
+        .bind(json!(runtime).to_string())
+        .bind(&info.session_id)
+        .bind(info.harness.as_str())
+        .statement()
+        .await?;
     Ok(())
 }
 

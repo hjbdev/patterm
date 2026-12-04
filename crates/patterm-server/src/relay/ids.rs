@@ -35,7 +35,11 @@ const ID_KEYS: &[&str] = &[
     "blocker_id",
     "timer_id",
     "conversation_id",
+    "conversationId",
     "parentConversationId",
+    // A history resume's empty tab to replace, and the tab it did replace.
+    "replace_process_id",
+    "replaced_process_id",
     // A paired host's bot, and write-only session secrets.
     "bot_id",
     "secret_id",
@@ -323,4 +327,125 @@ pub fn routes_onward(value: &Value) -> bool {
     let mut names = Vec::new();
     prefixes(value, &mut names);
     !names.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn view() -> View {
+        View {
+            peer: "workstation".to_owned(),
+            me: "laptop".to_owned(),
+            links: vec![("project_local".to_owned(), "project_remote".to_owned())],
+        }
+    }
+
+    #[test]
+    fn a_history_resume_maps_linked_and_qualified_ids() {
+        let view = view();
+        let request = json!({
+            "conversation_id": "workstation:conversation_1",
+            "project_id": "project_local",
+            "replace_process_id": "workstation:process_9",
+            "anchor_message_id": "message_1"
+        });
+        assert_eq!(
+            view.unqualify(request.clone()),
+            json!({
+                "conversation_id": "conversation_1",
+                "project_id": "project_remote",
+                "replace_process_id": "process_9",
+                "anchor_message_id": "message_1"
+            })
+        );
+        let raw_anchor = json!({ "anchor_message_id": "message_1" });
+        assert_eq!(view.unqualify(raw_anchor.clone()), raw_anchor);
+        let mut names = Vec::new();
+        prefixes(&raw_anchor, &mut names);
+        assert!(
+            names.is_empty(),
+            "a conversation-local anchor names no host"
+        );
+        assert!(!routes_onward(&view.unqualify(request)));
+        assert_eq!(
+            view.qualify(json!({
+                "session_id": "session_new",
+                "process_id": "process_10",
+                "replaced_process_id": "process_9",
+                "name": "Resumed"
+            })),
+            json!({
+                "session_id": "workstation:session_new",
+                "process_id": "workstation:process_10",
+                "replaced_process_id": "workstation:process_9",
+                "name": "Resumed"
+            })
+        );
+    }
+
+    #[test]
+    fn a_history_page_reply_scopes_conversations_and_media() {
+        let view = view();
+        let page = view.qualify(json!({
+            "conversation": { "id": "conversation_1", "project_id": "project_remote" },
+            "messages": [{
+                "id": "message_1",
+                "conversation_id": "conversation_1",
+                "media": [{ "sha256": "a".repeat(64), "mime": "image/png" }]
+            }]
+        }));
+        assert_eq!(page["conversation"]["id"], "workstation:conversation_1");
+        assert_eq!(page["conversation"]["project_id"], "project_local");
+        assert_eq!(
+            page["messages"][0]["id"], "message_1",
+            "a message row is scoped by its conversation"
+        );
+        assert_eq!(
+            page["messages"][0]["conversation_id"],
+            "workstation:conversation_1"
+        );
+        assert_eq!(
+            page["messages"][0]["media"][0]["sha256"],
+            format!("workstation:{}", "a".repeat(64))
+        );
+        let media = view.qualify(json!({
+            "items": [{
+                "sha256": "b".repeat(64),
+                "conversationId": "conversation_1",
+                "sessionId": "session_2",
+                "messageId": "message_3"
+            }],
+            "total": 1
+        }));
+        assert_eq!(
+            media["items"][0]["sha256"],
+            format!("workstation:{}", "b".repeat(64))
+        );
+        assert_eq!(
+            media["items"][0]["conversationId"],
+            "workstation:conversation_1"
+        );
+        assert_eq!(media["items"][0]["sessionId"], "workstation:session_2");
+        // A message anchor is scoped by its conversation, not host-qualified.
+        assert_eq!(media["items"][0]["messageId"], "message_3");
+    }
+
+    #[test]
+    fn a_foreign_id_is_not_relayed_onward() {
+        let mut names = Vec::new();
+        prefixes(
+            &json!({
+                "conversation_id": "other:conversation_1",
+                "project_id": "workstation:project_remote"
+            }),
+            &mut names,
+        );
+        names.sort();
+        assert_eq!(names, ["other", "workstation"]);
+        assert!(routes_onward(&json!({
+            "conversation_id": "other:conversation_1"
+        })));
+    }
 }

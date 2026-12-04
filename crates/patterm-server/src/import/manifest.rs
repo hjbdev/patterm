@@ -44,7 +44,6 @@ pub enum Transform {
     SettleHeldPrompts,
 }
 
-const USAGE: &str = "usage (patterm/rr-m7-usage)";
 const BOTS_A2: &str = "bots A2 (patterm/rr-m7-bots-a2)";
 const HISTORY: &str = "the history importer (patterm/rr-m8-history-import)";
 
@@ -61,11 +60,11 @@ pub const TABLES: &[(&str, Table)] = &[
     ("assistant_memory", Table::Carry),
     ("auto_summary_enrollments", Table::Carry),
     ("auto_summary_memory", Table::Carry),
-    ("auto_summary_usage", Table::Seam(USAGE)),
+    ("auto_summary_usage", Table::Carry),
     ("conversation_deletions", Table::DropIfEmpty),
     ("conversation_import_batches", Table::DropIfEmpty),
     ("conversation_import_files", Table::DropIfEmpty),
-    ("conversation_import_sources", Table::Seam(USAGE)),
+    ("conversation_import_sources", Table::Carry),
     ("conversation_import_watermarks", Table::DropIfEmpty),
     ("conversation_messages", Table::DropIfEmpty),
     ("conversations", Table::DropIfEmpty),
@@ -75,8 +74,8 @@ pub const TABLES: &[(&str, Table)] = &[
     ("figure_templates", Table::Carry),
     // Rediscovered on the host the server runs on.
     ("harness_installations", Table::Rebuild),
-    ("harness_rate_limit_readings", Table::Seam(USAGE)),
-    ("harness_rate_limits", Table::Seam(USAGE)),
+    ("harness_rate_limit_readings", Table::Carry),
+    ("harness_rate_limits", Table::Carry),
     ("host_identity", Table::Carry),
     (
         "integrated_held_prompts",
@@ -203,7 +202,7 @@ pub const FILES: &[(&str, File)] = &[
     ("harness/acp/settings", File::Copy),
     ("archives", File::Copy),
     ("app.db", File::Database),
-    ("history.db", File::Seam(HISTORY)),
+    ("history.db", File::Database),
     // Sealed into the vault by the bots' owner; the plaintext file is never
     // copied.
     (

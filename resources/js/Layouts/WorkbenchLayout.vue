@@ -570,6 +570,7 @@ interface SearchResultTarget {
   record_id?: string;
   conversation_id?: string | null;
   conversation_message_id?: string | null;
+  host?: string | null;
 }
 
 function navigateSearchResult(target: SearchResultTarget): void {
@@ -577,7 +578,8 @@ function navigateSearchResult(target: SearchResultTarget): void {
   if (!projectId) return;
   if (target.tab === 'history') {
     void router.push({ name: 'history', params: { projectId }, query: {
-      conversation: target.conversation_id ?? undefined, message: target.conversation_message_id ?? undefined
+      conversation: target.conversation_id ?? undefined, message: target.conversation_message_id ?? undefined,
+      ...(target.host ? { host: target.host } : {})
     } });
   } else if (target.terminal_process_id) {
     if (!mobile.value) void openDesktopTerminal(projectId, target.terminal_process_id);

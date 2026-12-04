@@ -47,6 +47,27 @@ pub fn read_only(path: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new().filename(path).read_only(true)
 }
 
+/// A staged database that is ours. When it is fully checkpointed, open it
+/// immutable so a read neither replays nor materialises SQLite sidecars.
+pub fn read_only_staged(path: &Path) -> anyhow::Result<SqliteConnectOptions> {
+    let mut options = read_only(path);
+    if is_checkpointed(path)? {
+        options = options.immutable(true);
+    }
+    Ok(options)
+}
+
+/// No non-empty WAL and no journal: the database file alone is current.
+pub fn is_checkpointed(path: &Path) -> anyhow::Result<bool> {
+    let wal = patterm_staging::sidecar(path, "-wal");
+    let journal = patterm_staging::sidecar(path, "-journal");
+    let wal_clear = match super::snapshot::metadata(&wal)? {
+        None => true,
+        Some(meta) => meta.is_file() && meta.len() == 0,
+    };
+    Ok(wal_clear && super::snapshot::metadata(&journal)?.is_none())
+}
+
 /// The staging writer: private, durable, foreign keys checked at the end.
 fn writer(path: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
@@ -354,10 +375,10 @@ impl<'a> Import<'a> {
     /// writer with its WAL checkpointed away.
     pub async fn copy(&mut self, plan: &Plan) -> anyhow::Result<()> {
         self.report.source_migrations =
-            sqlx::query_scalar("select name from migrations order by id")
+            sqlx::query_scalar("select migration from migrations order by id")
                 .fetch_all(&mut *self.source)
                 .await
-                .unwrap_or_default();
+                .context("reading the source migration ledger")?;
         for copy in &plan.copies {
             self.expect(copy).await?;
             self.copy_table(copy)
@@ -617,8 +638,8 @@ impl<'a> Import<'a> {
         let wal = std::fs::metadata(patterm_staging::sidecar(&database, "-wal"))
             .map_or(0, |meta| meta.len());
         let main = std::fs::metadata(&database).map_or(0, |meta| meta.len());
-        self.report.peak_wal_bytes = self.report.peak_wal_bytes.max(wal);
-        self.report.peak_staging_bytes = self.report.peak_staging_bytes.max(main + wal);
+        self.report.app_peak_wal_bytes = self.report.app_peak_wal_bytes.max(wal);
+        self.report.app_peak_staging_bytes = self.report.app_peak_staging_bytes.max(main + wal);
         if always || wal > WAL_CHECKPOINT {
             let target = self.target().await?;
             sqlx::query("pragma wal_checkpoint(TRUNCATE)")

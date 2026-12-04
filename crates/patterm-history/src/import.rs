@@ -30,7 +30,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
 use sqlx::{Connection, Row, Sqlite, SqliteConnection, TypeInfo, ValueRef};
 
 use crate::codec::{RAW_BELOW, train};
-use crate::parity::{SearchParity, check_search};
+use crate::parity::{SearchParity, check_search, check_search_redacted};
 use crate::write::{NewConversation, NewMessage, write_conversation, write_message};
 use crate::{Error, HEADER_DOCS, History, Options, Result};
 
@@ -101,6 +101,9 @@ pub struct ImportReport {
     pub database_bytes: u64,
     /// A staging an earlier, interrupted import left behind was discarded.
     pub discarded_staging: bool,
+    /// Conversations whose native or learned title changed during redaction.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub titles_redacted: u64,
     pub search: SearchParity,
 }
 
@@ -113,13 +116,52 @@ pub async fn import(
     selection: Selection,
     min_free_bytes: u64,
 ) -> Result<ImportReport> {
+    import_with(source, target, selection, min_free_bytes, None, true).await
+}
+
+/// Imports a complete history database and masks native and learned
+/// conversation titles before they are written or indexed. The caller holds
+/// the source runtime lock and supplies `target` fresh inside its own owned
+/// staging directory; a stale `<target>.partial` is left for that owner's
+/// cleanup. The values are the readable, known secrets from the already-owned
+/// app vault, supplied in process, never from argv, environment or a log.
+pub async fn import_with_known_values(
+    source: &Path,
+    target: &Path,
+    min_free_bytes: u64,
+    known_values: &[String],
+) -> Result<ImportReport> {
+    import_with(
+        source,
+        target,
+        Selection::All,
+        min_free_bytes,
+        Some(known_values),
+        false,
+    )
+    .await
+}
+
+async fn import_with(
+    source: &Path,
+    target: &Path,
+    selection: Selection,
+    min_free_bytes: u64,
+    known_values: Option<&[String]>,
+    discard_stale: bool,
+) -> Result<ImportReport> {
     let staging = sidecar(target, ".partial");
     let _lock = lock(target)?;
     refuse_aliases(source, target, &staging)?;
     refuse_existing(target)?;
     check_free(target, min_free_bytes)?;
-    let discarded = remove_database(&staging)?;
-    let outcome = run(source, &staging, selection, min_free_bytes).await;
+    let discarded = if discard_stale {
+        remove_database(&staging)?
+    } else {
+        refuse_existing(&staging)?;
+        false
+    };
+    let outcome = run(source, &staging, selection, min_free_bytes, known_values).await;
     let outcome = match outcome {
         Ok(report) => publish(&staging, target).map(|()| report),
         Err(error) => Err(error),
@@ -270,6 +312,7 @@ async fn run(
     target: &Path,
     selection: Selection,
     min_free_bytes: u64,
+    known_values: Option<&[String]>,
 ) -> Result<ImportReport> {
     let mut source = SqliteConnection::connect_with(
         &SqliteConnectOptions::new().filename(source).read_only(true),
@@ -283,6 +326,9 @@ async fn run(
         },
     )
     .await?;
+    if let Some(values) = known_values {
+        history.redactor.use_known_values(values);
+    }
     let mut report = ImportReport {
         rows: CARRIED.iter().map(|table| (*table, 0)).collect(),
         ..Default::default()
@@ -305,6 +351,7 @@ async fn run(
         pending: Pending::default(),
         digests: BTreeMap::new(),
         max_expansion: 1.0,
+        redact_titles: known_values.is_some(),
     };
 
     let started = Instant::now();
@@ -321,7 +368,11 @@ async fn run(
     import.report.verify_seconds = started.elapsed().as_secs_f64();
 
     let started = Instant::now();
-    let parity = check_search(import.source, &history, selection).await?;
+    let parity = if import.report.titles_redacted > 0 {
+        check_search_redacted(import.source, &history).await?
+    } else {
+        check_search(import.source, &history, selection).await?
+    };
     import.report.search_seconds = started.elapsed().as_secs_f64();
     if !parity.mismatches.is_empty() {
         return Err(Error::Verification(format!(
@@ -364,6 +415,7 @@ struct Import<'a> {
     /// The most any message's payload expanded from its stored bytes, which
     /// bounds what an index window decompresses to.
     max_expansion: f64,
+    redact_titles: bool,
 }
 
 /// An order-independent digest of a table's rows: their count and the sum of
@@ -533,6 +585,17 @@ impl Import<'_> {
 
     /// Adds a source row, less any leading `rowid`, to its table's digest.
     fn digest(&mut self, table: &'static str, row: &SqliteRow) -> Result<()> {
+        self.digest_with(table, row, &[])
+    }
+
+    /// Digests a source row after named columns have been transformed, so the
+    /// pin compares the staged value with the value the transform will write.
+    fn digest_with(
+        &mut self,
+        table: &'static str,
+        row: &SqliteRow,
+        overrides: &[(&str, Cell)],
+    ) -> Result<()> {
         let columns: Vec<&str> = row
             .columns()
             .iter()
@@ -540,7 +603,12 @@ impl Import<'_> {
             .filter(|c| *c != "rowid")
             .collect();
         let skip = row.len() - columns.len();
-        let values: Vec<Cell> = cells(row)?.into_iter().skip(skip).collect();
+        let mut values: Vec<Cell> = cells(row)?.into_iter().skip(skip).collect();
+        for (name, value) in overrides {
+            if let Some(index) = columns.iter().position(|column| column == name) {
+                values[index] = value.clone();
+            }
+        }
         self.digests
             .entry(table)
             .or_default()
@@ -779,16 +847,35 @@ impl Import<'_> {
         vectors: &mut HashSet<(String, String)>,
     ) -> Result<()> {
         let id: String = row.try_get("id")?;
+        let provider: String = row.try_get("provider")?;
+        let raw_title: Option<String> = row.try_get("title")?;
+        let raw_session_title: Option<String> = row.try_get("session_title")?;
+        let (title, session_title) = if self.redact_titles {
+            let title = self
+                .history
+                .redactor
+                .stored_native_title(&provider, raw_title.as_deref());
+            let session_title = self
+                .history
+                .redactor
+                .stored_learned_title(raw_session_title.as_deref());
+            if title != raw_title || session_title != raw_session_title {
+                self.report.titles_redacted += 1;
+            }
+            (title, session_title)
+        } else {
+            (raw_title, raw_session_title)
+        };
         let conversation = NewConversation {
             id: id.clone(),
-            provider: row.try_get("provider")?,
+            provider,
             provider_conversation_id: row.try_get("provider_conversation_id")?,
             project_id: row.try_get("project_id")?,
             session_id: row.try_get("session_id")?,
             process_id: row.try_get("process_id")?,
             worktree_id: row.try_get("worktree_id")?,
             source_file_id: row.try_get("source_file_id")?,
-            title: row.try_get("title")?,
+            title,
             cwd: row.try_get("cwd")?,
             provider_version: row.try_get("provider_version")?,
             started_at: row.try_get("started_at")?,
@@ -802,14 +889,26 @@ impl Import<'_> {
             imported_at: row.try_get("imported_at")?,
         };
         write_conversation(&mut self.target, &conversation).await?;
-        let session_title: Option<String> = row.try_get("session_title")?;
         sqlx::query("update conversations set session_title = ? where id = ?")
-            .bind(session_title)
+            .bind(&session_title)
             .bind(&id)
             .execute(&mut *self.target)
             .await?;
         self.count("conversations", 1);
-        self.digest("conversations", row)?;
+        self.digest_with(
+            "conversations",
+            row,
+            &[
+                (
+                    "title",
+                    conversation.title.clone().map_or(Cell::Null, Cell::Text),
+                ),
+                (
+                    "session_title",
+                    session_title.clone().map_or(Cell::Null, Cell::Text),
+                ),
+            ],
+        )?;
 
         let mut after = i64::MIN;
         loop {
@@ -1021,6 +1120,10 @@ fn message(row: &SqliteRow) -> Result<NewMessage> {
         metadata: row.try_get("metadata")?,
         created_at: row.try_get("created_at")?,
     })
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 fn payload_bytes(message: &NewMessage) -> u64 {

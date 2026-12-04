@@ -224,8 +224,8 @@ impl Swap {
             );
         }
         if original_lock.is_none() {
-            verified.source.verify(source, true)?;
-            verified.output.verify(output, false)?;
+            verified.source.verify_saved_source(source)?;
+            verified.output.verify_saved_output(output)?;
         }
 
         if output == target {

@@ -288,3 +288,71 @@ fn error(status: StatusCode, message: &str) -> Response {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use std::net::Ipv4Addr;
+    use std::path::PathBuf;
+
+    fn config(port: u16, origin: &str) -> ServerConfig {
+        ServerConfig {
+            data_dir: PathBuf::from("/tmp/data"),
+            port,
+            public_origin: origin.to_owned(),
+            owner_login: None,
+            renderer_dir: PathBuf::from("/tmp/renderer"),
+            listen: vec![Ipv4Addr::LOCALHOST.into()],
+            host_binary: PathBuf::from("/tmp/patterm-host"),
+            mcp_binary: PathBuf::from("/tmp/patterm-mcp"),
+            origin_from_env: false,
+            supervised: false,
+            app_root: PathBuf::from("/tmp/app"),
+            browser_idle_retire: None,
+            service_data_dir: false,
+            history_home: crate::history::HistoryHome::Isolated(PathBuf::from("/tmp/history-home")),
+        }
+    }
+
+    fn request(host: &str, origin: Option<&str>) -> Request {
+        let mut builder = axum::http::Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(header::HOST, host);
+        if let Some(origin) = origin {
+            builder = builder.header(header::ORIGIN, origin);
+        }
+        Request::from_http(builder.body(Body::empty()).expect("the request"))
+    }
+
+    #[test]
+    fn port_80_accepts_browser_portless_host_and_origin() {
+        let config = config(80, "http://127.0.0.1");
+        assert!(allowed(
+            &config,
+            &request("127.0.0.1", Some("http://127.0.0.1"))
+        ));
+        assert!(allowed(
+            &config,
+            &request("localhost", Some("http://localhost"))
+        ));
+        assert!(!allowed(
+            &config,
+            &request("127.0.0.1:80", Some("http://127.0.0.1:80"))
+        ));
+    }
+
+    #[test]
+    fn other_ports_keep_the_strict_host_and_origin() {
+        let config = config(9876, "http://127.0.0.1:9876");
+        assert!(allowed(
+            &config,
+            &request("127.0.0.1:9876", Some("http://127.0.0.1:9876"))
+        ));
+        assert!(!allowed(
+            &config,
+            &request("127.0.0.1", Some("http://127.0.0.1"))
+        ));
+    }
+}

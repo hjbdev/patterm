@@ -24,6 +24,7 @@ use crate::timers::Timers;
 const ASSISTANT_BOT_ID: &str = "assistant";
 const REPLY_HINT: &str = "\n\n(Reply with send_message target_process_id \"assistant\".)";
 const UNCERTAIN_DETAIL: &str = "The agent may or may not have received this message. Do not resend it blindly; check with get_conversation_output.";
+const BOT_MESSAGE_MAX_BYTES: usize = 8 * 1024;
 
 pub fn register(registry: &mut Registry) {
     registry
@@ -61,6 +62,73 @@ pub fn register(registry: &mut Registry) {
         // timers announce their own firing.
         .changes(&[])
         .handle(report_to_parent);
+
+    registry
+        .tool(
+            "stay_quiet",
+            "cli.coordination",
+            "End this turn without a reply of your own. It only stops your own turn from raising a \"turn finished\" notice. It never hides, dismisses or delays anything else: other agents' notifications, permission prompts, questions and failures stay open and reach the user as before. Call this when an incoming notification digest, helper report, agent message, timer callback, or routine report needs no extra update from you.",
+        )
+        .changes(&[])
+        .usage(&[
+            "Call this only on unsolicited wakeups (digests, reports, agent messages, timer callbacks, routine reports) that need no user-facing update, then end your turn without prose.",
+            "Never use this to ignore a direct message from the user or to suppress important failures or decisions.",
+        ])
+        .idempotent()
+        .open_world(false)
+        .unavailable(not_local)
+        .handle(stay_quiet);
+}
+
+fn not_local(caller: Option<&Caller>) -> Option<String> {
+    // The shared OpenCode helper lists without an identity yet; its calls
+    // resolve the real session. Only a paired host's agent is known remote.
+    caller
+        .is_some_and(|caller| caller.session_role == "remote")
+        .then(|| "Only local agents can call stay_quiet".to_owned())
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct StayQuiet {
+    /// Optional brief note on why no user update is needed.
+    #[schemars(length(max = 200))]
+    reason: Option<String>,
+}
+
+async fn stay_quiet(call: Call, args: StayQuiet) -> laravel::Result<Value> {
+    let sender = &call.caller;
+    let Some(process_id) = sender.process_id.as_deref() else {
+        return Err(refused("stay_quiet: only local agents can call this"));
+    };
+    if sender.session_role == "remote" {
+        return Err(refused("stay_quiet: only local agents can call this"));
+    }
+    let reason = match args.reason {
+        Some(reason) => {
+            let reason = crate::secrets::js_trim(&reason);
+            if reason.is_empty() || reason.encode_utf16().count() > 200 {
+                return Err(refused("stay_quiet: reason must be 1–200 characters"));
+            }
+            Some(reason.to_owned())
+        }
+        None => None,
+    };
+    TimelineEvent {
+        // The stored name predates the tool; turn tracking reads it.
+        event_type: "bot.stayed_quiet",
+        project_id: Some(&sender.project_id),
+        session_id: Some(&sender.session_id),
+        process_id: Some(process_id),
+        actor: &Actor {
+            kind: ActorKind::Agent,
+            id: Some(sender.session_id.clone()),
+        },
+        metadata: reason.map_or_else(|| json!({}), |reason| json!({ "reason": reason })),
+    }
+    .append()
+    .await?;
+    notifications::quiet(process_id).await?;
+    Ok(json!({ "ok": true, "quiet": true }))
 }
 
 // Field comments are `//`: the TypeScript send_message schema had no field
@@ -100,7 +168,10 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
     }
     let assistant = live_assistant().await?;
     let sender_is_assistant = sender.is_assistant();
-    let target = args.target_process_id.as_str();
+    // A local process may carry this host's own prefix. Strip it before the
+    // aliases and bot lookup; a paired host's address was handled above.
+    let target = crate::cross_host::local_process_id(&args.target_process_id).await?;
+    let target = target.as_str();
     let target_id = if target == "assistant" {
         let Some(assistant) = assistant.clone() else {
             return Err(refused("send_message: the assistant is not running"));
@@ -124,7 +195,10 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
         };
         if let Some(bot) = bot {
             if reaches(sender, &bot).await? {
-                return to_bot(&bot);
+                if bot != ASSISTANT_BOT_ID {
+                    return Err(refused("send_message: bots are unavailable"));
+                }
+                return to_bot(sender, &args.message).await;
             }
             if target == "parent" {
                 return Err(refused(
@@ -142,7 +216,7 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
         if sender_is_assistant {
             return Err(refused("send_message: the assistant cannot message itself"));
         }
-        return to_bot(ASSISTANT_BOT_ID);
+        return to_bot(sender, &args.message).await;
     }
 
     let hint = if sender_is_assistant { REPLY_HINT } else { "" };
@@ -163,7 +237,7 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
         Typed::Uncertain => Ok(json!({
             "ok": false,
             "delivery": "uncertain",
-            "event_id": record(sender, &target_id, &args.message, true).await?,
+            "event_id": crate::bots::relay::record_message_sent(sender, &target_id, &args.message, true).await?,
             "detail": UNCERTAIN_DETAIL,
         })),
         typed => {
@@ -177,12 +251,12 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
                 Typed::Queued(detail) => Ok(json!({
                     "ok": true,
                     "delivery": "queued",
-                    "event_id": record(sender, &target_id, &args.message, false).await?,
+                    "event_id": crate::bots::relay::record_message_sent(sender, &target_id, &args.message, false).await?,
                     "detail": detail,
                 })),
                 _ if sender_is_assistant => Ok(json!({
                     "ok": true,
-                    "event_id": record(sender, &target_id, &args.message, false).await?,
+                    "event_id": crate::bots::relay::record_message_sent(sender, &target_id, &args.message, false).await?,
                 })),
                 _ => Ok(json!("ok")),
             }
@@ -190,14 +264,34 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
     }
 }
 
-/// Messages to the assistant and bots go through their relay, which
-/// arrives with bots (M7).
-fn to_bot(bot_id: &str) -> laravel::Result<Value> {
-    Err(refused(if bot_id == ASSISTANT_BOT_ID {
-        "send_message: the assistant is unavailable"
-    } else {
-        "send_message: bots are unavailable"
-    }))
+/// Messages to the assistant go through the bot relay. Other bots need the
+/// slot's source scope to survive a held prompt, so they arrive with the
+/// Focus/relay cohort.
+async fn to_bot(sender: &Caller, message: &str) -> laravel::Result<Value> {
+    if message.len() > BOT_MESSAGE_MAX_BYTES {
+        return Err(refused(
+            "send_message: messages to the assistant are limited to 8 KB; put details in a scratchpad and link it",
+        ));
+    }
+    let delivered = crate::bots::relay::deliver_agent_message(sender, message).await?;
+    match delivered.outcome {
+        crate::bots::relay::Outcome::Delivered => Ok(json!({
+            "ok": true,
+            "event_id": delivered.event_id,
+        })),
+        crate::bots::relay::Outcome::Queued(detail) => Ok(json!({
+            "ok": true,
+            "delivery": "queued",
+            "event_id": delivered.event_id,
+            "detail": detail,
+        })),
+        crate::bots::relay::Outcome::Uncertain => Ok(json!({
+            "ok": false,
+            "delivery": "uncertain",
+            "event_id": delivered.event_id,
+            "detail": "The assistant may or may not have received this message. Do not resend it unless the assistant asks.",
+        })),
+    }
 }
 
 /// The bot a process ran, live or not.
@@ -252,29 +346,6 @@ fn sender_actor(sender: &Caller) -> Actor {
         kind: ActorKind::Agent,
         id: Some(sender.session_id.clone()),
     }
-}
-
-/// Records a message as a `message.sent` timeline event.
-async fn record(
-    sender: &Caller,
-    to_process_id: &str,
-    body: &str,
-    uncertain: bool,
-) -> laravel::Result<String> {
-    let mut metadata = json!({ "to_process_id": to_process_id, "body": body });
-    if uncertain {
-        metadata["delivery"] = json!("uncertain");
-    }
-    TimelineEvent {
-        event_type: "message.sent",
-        project_id: Some(&sender.project_id),
-        session_id: Some(&sender.session_id),
-        process_id: sender.process_id.as_deref(),
-        actor: &sender_actor(sender),
-        metadata,
-    }
-    .append()
-    .await
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
