@@ -1006,10 +1006,7 @@ impl TerminalManager {
                         }),
                     )?;
                     if session.damage_subscribed {
-                        let payload = session.damage_payload(&event.process_id)?;
-                        if !payload.is_empty() {
-                            session.send_damage(writer, &event.process_id, &payload)?;
-                        }
+                        session.emit_damage(writer, &event.process_id)?;
                     }
                 }
             }
@@ -1510,26 +1507,22 @@ impl TerminalSession {
         }
 
         self.frame_dirty = false;
-        let payload = self.damage_payload(process_id)?;
-        if payload.is_empty() {
-            return Ok(());
-        }
-        self.send_damage(writer, process_id, &payload)
+        self.emit_damage(writer, process_id)
     }
 
-    /// Sends a damage frame, or, past [`MAX_DAMAGE_FRAME_BYTES`], stops
-    /// streaming this terminal and says why. Its subscribers subscribe
+    /// Sends the terminal's damage, or, when the frame is past
+    /// [`MAX_DAMAGE_FRAME_BYTES`] or has more links than the format counts,
+    /// stops streaming this terminal and says why. Its subscribers subscribe
     /// again to retry, which starts from a snapshot.
-    fn send_damage<W: Write>(
-        &mut self,
-        writer: &mut W,
-        process_id: &str,
-        payload: &[u8],
-    ) -> Result<()> {
-        if payload.len() <= MAX_DAMAGE_FRAME_BYTES {
-            write_frame(writer, FRAME_TERMINAL_DAMAGE, payload)?;
-            return Ok(());
-        }
+    fn emit_damage<W: Write>(&mut self, writer: &mut W, process_id: &str) -> Result<()> {
+        let unsendable = match self.damage_payload(process_id) {
+            Ok(payload) if payload.is_empty() => return Ok(()),
+            Ok(payload) => {
+                write_frame(writer, FRAME_TERMINAL_DAMAGE, &payload)?;
+                return Ok(());
+            }
+            Err(error) => error.downcast::<Unsendable>()?,
+        };
         self.damage_subscribed = false;
         self.frame_dirty = false;
         self.frame_deadline = None;
@@ -1539,8 +1532,9 @@ impl TerminalSession {
             serde_json::json!({
                 "process_id": process_id,
                 "event": "stream_failed",
-                "bytes": payload.len(),
+                "bytes": unsendable.bytes,
                 "limit": MAX_DAMAGE_FRAME_BYTES,
+                "too_many_links": unsendable.too_many_links,
             }),
         )
     }
@@ -1694,7 +1688,15 @@ impl TerminalSession {
             })
         });
         encode_damage_slices(
-            process_id, self.cols, self.rows, cursor, frame_kind, frame_seq, self.epoch, &runs,
+            process_id,
+            self.cols,
+            self.rows,
+            cursor,
+            frame_kind,
+            frame_seq,
+            self.epoch,
+            &runs,
+            MAX_DAMAGE_FRAME_BYTES,
         )
     }
 
@@ -1942,9 +1944,37 @@ fn encode_damage_payload(
         })
         .collect();
     encode_damage_slices(
-        process_id, cols, rows, cursor, frame_kind, frame_seq, epoch, &slices,
+        process_id,
+        cols,
+        rows,
+        cursor,
+        frame_kind,
+        frame_seq,
+        epoch,
+        &slices,
+        usize::MAX,
     )
 }
+
+/// A damage frame that can't be sent: past the byte limit, counted up to
+/// where encoding stopped, or with more link spans than a `u16` counts.
+#[derive(Debug)]
+struct Unsendable {
+    bytes: usize,
+    too_many_links: bool,
+}
+
+impl std::fmt::Display for Unsendable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "damage frame unsendable after {} bytes",
+            self.bytes
+        )
+    }
+}
+
+impl std::error::Error for Unsendable {}
 
 #[allow(clippy::too_many_arguments)]
 fn encode_damage_slices(
@@ -1956,12 +1986,31 @@ fn encode_damage_slices(
     frame_seq: u32,
     epoch: u32,
     runs: &[DamageRunSlice<'_>],
+    limit: usize,
 ) -> Result<Vec<u8>> {
     let process_id_bytes = process_id.as_bytes();
     let process_id_len = u16::try_from(process_id_bytes.len())
         .map_err(|_| anyhow::anyhow!("process id too long"))?;
     let run_count =
         u16::try_from(runs.len()).map_err(|_| anyhow::anyhow!("too many damage runs"))?;
+    // Sized before anything is allocated, so an unsendable frame costs only
+    // the count.
+    let mut payload_len = 29
+        + 2
+        + process_id_bytes.len()
+        + runs
+            .iter()
+            .map(|run| 6 + run.cells.len() * 16)
+            .sum::<usize>();
+    let unsendable = |bytes, too_many_links| {
+        anyhow::Error::new(Unsendable {
+            bytes,
+            too_many_links,
+        })
+    };
+    if payload_len > limit {
+        return Err(unsendable(payload_len, false));
+    }
     // Version 3 retains the v2 cell layout and appends hyperlink spans:
     // count:u16, then (run index, cell offset, cell count, URI byte length):u16
     // followed by UTF-8 URI bytes. Each span stores its URI once.
@@ -1981,6 +2030,13 @@ fn encode_damage_slices(
             }
             // Oversized destinations remain visible but cannot be opened.
             if let Ok(uri_len) = u16::try_from(link.uri().len()) {
+                payload_len += 8 + link.uri().len();
+                if payload_len > limit {
+                    return Err(unsendable(payload_len, false));
+                }
+                if links.len() == usize::from(u16::MAX) {
+                    return Err(unsendable(payload_len, true));
+                }
                 links.push((
                     run_index as u16,
                     start as u16,
@@ -1995,14 +2051,6 @@ fn encode_damage_slices(
     let link_count =
         u16::try_from(links.len()).map_err(|_| anyhow::anyhow!("too many hyperlink spans"))?;
 
-    let payload_len = 29
-        + 2
-        + links.iter().map(|link| 8 + link.4.len()).sum::<usize>()
-        + process_id_bytes.len()
-        + runs
-            .iter()
-            .map(|run| 6 + run.cells.len() * 16)
-            .sum::<usize>();
     let mut payload = Vec::with_capacity(payload_len);
 
     payload.extend_from_slice(&TERMINAL_FRAME_VERSION.to_le_bytes());

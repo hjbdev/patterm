@@ -36,6 +36,9 @@ struct Lifecycle {
     mouse: Option<MouseReporting>,
     text: Option<String>,
     bytes: Option<u64>,
+    limit: Option<u64>,
+    #[serde(default)]
+    too_many_links: bool,
 }
 
 /// Runs until every host connection has closed. Call it inside the
@@ -80,19 +83,27 @@ pub async fn consume(
             ),
             // Only this terminal stopped; its subscribers hear why.
             ("stream_failed", _) => {
-                let megabytes = lifecycle.bytes.unwrap_or_default() as f64 / 1_000_000.0;
                 tracing::warn!(
                     process_id = lifecycle.process_id,
-                    megabytes,
+                    // At least this many: counting stops past the limit.
+                    bytes = lifecycle.bytes,
+                    too_many_links = lifecycle.too_many_links,
                     "a terminal's screen was too large to send"
                 );
+                // The host stops counting once a frame passes its limit.
+                let reason = if lifecycle.too_many_links {
+                    "has too many links to send".to_owned()
+                } else {
+                    let limit = lifecycle.limit.unwrap_or_default() as f64 / 1_000_000.0;
+                    format!("is over {limit:.0} MB, too large to send")
+                };
                 sockets.send_to_subscribers(
                     &lifecycle.process_id,
                     &ServerEvent::TerminalStreamFailed(TerminalStreamFailed {
                         process_id: lifecycle.process_id.clone(),
                         event: lifecycle.event.clone(),
                         message: format!(
-                            "This terminal's screen ({megabytes:.1} MB) was too large to send, so it stopped updating here. Reopen the terminal to try again"
+                            "This terminal's screen {reason}, so it stopped updating here. Reopen the terminal to try again"
                         ),
                     }),
                 );

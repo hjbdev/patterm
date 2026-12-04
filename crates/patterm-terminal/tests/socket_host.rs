@@ -447,3 +447,46 @@ fn an_oversized_frame_stops_only_its_terminal() {
         true
     );
 }
+
+// More link spans than the frame format counts, though under the byte
+// limit, also stops only that terminal.
+#[cfg(unix)]
+#[test]
+fn a_frame_with_too_many_links_stops_only_its_terminal() {
+    let host = Host::start();
+    let mut controller = host.connect();
+    request(&mut controller, "terminal.host.handshake", json!({}));
+    let script = r#"awk 'BEGIN { for (i = 0; i < 80000; i++) printf "\033]8;;%s\033\\x", (i % 2 ? "a" : "b"); printf "\033]8;;\033\\" }'; sleep 30"#;
+    let id = request(
+        &mut controller,
+        "terminal.process.spawn",
+        json!({ "command": "/bin/sh", "args": ["-c", script], "cols": 400, "rows": 200 }),
+    )["process_id"]
+        .clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !request(
+        &mut controller,
+        "terminal.process.output",
+        json!({ "process_id": id, "max_lines": 1 }),
+    )["screen"]
+        .as_str()
+        .unwrap()
+        .starts_with(&"x".repeat(400))
+    {
+        assert!(Instant::now() < deadline, "the links were printed");
+        thread::sleep(Duration::from_millis(20));
+    }
+    request(
+        &mut controller,
+        "terminal.process.subscribe",
+        json!({ "process_id": id }),
+    );
+    let lifecycle = next_lifecycle(&mut controller);
+    assert_eq!(lifecycle["event"], "stream_failed", "{lifecycle}");
+    assert_eq!(lifecycle["too_many_links"], true, "{lifecycle}");
+    assert!(lifecycle["bytes"].as_u64().unwrap() <= lifecycle["limit"].as_u64().unwrap());
+    assert_eq!(
+        request(&mut controller, "terminal.ping", json!({}))["ok"],
+        true
+    );
+}

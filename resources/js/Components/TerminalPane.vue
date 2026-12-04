@@ -6,8 +6,12 @@
         <X class="h-3.5 w-3.5" aria-hidden="true" />
       </button>
     </div>
-    <div v-if="browserRuntime && (connection !== 'connected' || (hasActiveTerminal && !controlling && !controlPending) || connectionError || sizeNotice)" class="absolute left-3 right-3 top-3 z-10 flex items-center gap-3 rounded-md border bg-background/95 px-3 py-2 text-xs" role="status">
+    <div v-if="browserRuntime && (connection !== 'connected' || (hasActiveTerminal && !controlling && !controlPending) || connectionError || streamError || sizeNotice)" class="absolute left-3 right-3 top-3 z-10 flex items-center gap-3 rounded-md border bg-background/95 px-3 py-2 text-xs" role="status">
       <span v-if="connection !== 'connected'">Disconnected. Agents continue running. Reconnecting…</span>
+      <template v-else-if="streamError">
+        <span>{{ streamError }}</span>
+        <button class="ml-auto rounded border px-2 py-1" @click="streamError = ''">Dismiss</button>
+      </template>
       <template v-else-if="hasActiveTerminal && !controlling && !controlPending">
         <span>Viewing shared terminal</span>
         <button class="rounded border px-2 py-1 hover:bg-muted" @click="takeControl">Take control</button>
@@ -116,6 +120,8 @@ const connection = ref(window.patterm.connectionState?.() ?? 'connected');
 const controlling = ref(!browserRuntime);
 const connectionError = ref('');
 const sizeNotice = ref('');
+// Why the shown terminal stopped updating, until it updates again.
+const streamError = ref('');
 const canControl = () => !browserRuntime || (connection.value === 'connected' && controlling.value);
 let unsubscribeConnection: (() => void) | undefined;
 let unsubscribeControl: (() => void) | undefined;
@@ -132,7 +138,10 @@ const queuedFrames: Uint8Array[] = [];
 const frameDecoder = new TextDecoder();
 let frameFlushFrame: number | null = null;
 const MAX_QUEUED_TERMINAL_FRAMES = 12;
+// The bytes queued besides the largest frame. One frame up to the host's
+// limit always fits: its largest snapshot (120,000 cells) is about 1.9 MB.
 const MAX_QUEUED_TERMINAL_FRAME_BYTES = 750_000;
+const MAX_TERMINAL_FRAME_BYTES = 2_000_000;
 let cadenceFrame: number | null = null;
 let lastCadenceTimestamp: number | null = null;
 let lastFrameActivityAt = 0;
@@ -359,6 +368,8 @@ function detach(): void {
   stopCadenceSampler();
   invalidateCanvasRect();
   processId = null;
+  streamError.value = '';
+  sizeNotice.value = '';
   hasActiveTerminal.value = false;
   awaitingSnapshot.value = false;
   lastSentFrameIntervalMs = null;
@@ -386,6 +397,8 @@ function applyTarget(next: string): void {
   if (processId) renderer.stashGrid(processId);
   unsubscribeCurrentProcess();
   processId = next;
+  streamError.value = '';
+  sizeNotice.value = '';
   controlling.value = !browserRuntime;
   pendingInput.length = 0;
   controlPending.value = browserRuntime && connection.value === 'connected';
@@ -831,7 +844,7 @@ function handleTerminalLifecycle(payload: unknown): void {
     // The host stopped streaming this terminal; showing it again subscribes afresh.
     terminalFramesSubscribed = false;
     awaitingSnapshot.value = false;
-    connectionError.value = frame.message ?? 'This terminal stopped updating here. Reopen it to try again.';
+    streamError.value = frame.message ?? 'This terminal stopped updating here. Reopen it to try again.';
     return;
   }
   if (frame.event !== 'mouse_mode') return;
@@ -1001,7 +1014,7 @@ function enqueueTerminalFrame(payload: Uint8Array): void {
   }
 
   queuedFrames.push(payload);
-  if (queuedFrames.length > MAX_QUEUED_TERMINAL_FRAMES || queuedFrameBytes() > MAX_QUEUED_TERMINAL_FRAME_BYTES) {
+  if (queuedFrames.length > MAX_QUEUED_TERMINAL_FRAMES || overFrameBudget(frameBytes(queuedFrames), largestFrameBytes(queuedFrames))) {
     queuedFrames.length = 0;
     void window.patterm.terminalRefresh({ process_id: processId });
     return;
@@ -1071,8 +1084,8 @@ function flushTerminalFrames(): void {
     return;
   }
 
-  const { frames, byteLength } = coalesceTerminalFrames(queuedFrames.splice(0, queuedFrames.length), processId, frameDecoder);
-  if (frames.length > MAX_QUEUED_TERMINAL_FRAMES || byteLength > MAX_QUEUED_TERMINAL_FRAME_BYTES) {
+  const { frames, byteLength, largestByteLength } = coalesceTerminalFrames(queuedFrames.splice(0, queuedFrames.length), processId, frameDecoder);
+  if (frames.length > MAX_QUEUED_TERMINAL_FRAMES || overFrameBudget(byteLength, largestByteLength)) {
     if (terminalDebugEnabled()) {
       debugLog('terminal-pane', 'frame.backpressure-refresh', {
         frameCount: frames.length,
@@ -1086,7 +1099,10 @@ function flushTerminalFrames(): void {
   }
 
   const appliedProcessId = renderer.applyParsedDamageFrames(frames, processId ?? undefined);
-  if (frames.some((frame) => frame?.frameKind === 'snapshot' && frame.processId === processId)) awaitingSnapshot.value = false;
+  if (frames.some((frame) => frame?.frameKind === 'snapshot' && frame.processId === processId)) {
+    awaitingSnapshot.value = false;
+    streamError.value = '';
+  }
   if (terminalDebugEnabled()) {
     debugLog('terminal-pane', 'frame.batch-applied-result', {
       frameCount: frames.length,
@@ -1101,8 +1117,14 @@ function flushTerminalFrames(): void {
   }
 }
 
-function queuedFrameBytes(): number {
-  return frameBytes(queuedFrames);
+// Past this the pane has fallen behind, so it drops the queue and asks for
+// a snapshot instead. A lone snapshot never trips it, which would loop.
+function overFrameBudget(byteLength: number, largestByteLength: number): boolean {
+  return largestByteLength > MAX_TERMINAL_FRAME_BYTES || byteLength - largestByteLength > MAX_QUEUED_TERMINAL_FRAME_BYTES;
+}
+
+function largestFrameBytes(frames: Uint8Array[]): number {
+  return frames.reduce((largest, frame) => Math.max(largest, frame.byteLength), 0);
 }
 
 function frameBytes(frames: Uint8Array[]): number {
