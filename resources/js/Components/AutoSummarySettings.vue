@@ -81,7 +81,6 @@ const error = ref('');
 const lastError = ref<string | null>(null);
 const testPassed = ref(false);
 let saved = '';
-let revision = 0;
 type Settings = ReturnType<typeof autoSummarySettingsInput.parse>;
 
 // The fields this panel changed since its last load or save, with model and
@@ -99,6 +98,18 @@ function changedFields(before: Settings, after: Settings): Record<string, unknow
     } else if (value !== previous) changed[key] = value;
   }
   return changed;
+}
+// A server reply is authoritative for what it accepted; edits made while the
+// request ran are layered back on top, per provider for model and reasoning.
+function applyChanges(settings: Settings, changes: Record<string, unknown>): Settings {
+  const next: Record<string, unknown> = { ...settings };
+  for (const [key, value] of Object.entries(changes)) {
+    const current = next[key];
+    next[key] = value && typeof value === 'object' && current && typeof current === 'object'
+      ? { ...(current as Record<string, unknown>), ...(value as Record<string, unknown>) }
+      : value;
+  }
+  return autoSummarySettingsInput.parse(next);
 }
 const selectedProvider = computed(() => providers.value.find((item) => item.provider === draft.value.provider));
 const selectedAvailable = computed(() => selectedProvider.value?.available === true);
@@ -176,20 +187,28 @@ function onModelChange(): void {
   const level = draft.value.reasoning[provider];
   if (level && selectedModel.value && !reasoningOptions.value.includes(level)) draft.value.reasoning[provider] = null;
 }
-async function save() {
-  if (!saved || loading.value) return;
-  if (JSON.stringify(draft.value) === saved) return;
-  const payload = autoSummarySettingsInput.parse(draft.value);
-  const changed = changedFields(autoSummarySettingsInput.parse(JSON.parse(saved)), payload);
-  const current = ++revision;
-  // A paired host may replace the whole value, so it gets all of it.
-  const response = autoSummarySettingsInput.parse(await (host
-    ? window.patterm.call('settings_summaries_update', payload, host)
-    : window.patterm.autoSummarySettingsUpdate(payload, changed)));
-  // A newer change is already on its way; keep it rather than the older response.
-  if (current !== revision) return;
-  draft.value = response;
-  saved = JSON.stringify(draft.value);
+let saving: Promise<void> | null = null;
+// One save runs at a time. Edits made while it is in flight join that save,
+// and the loop rebases them onto each acknowledged reply and patches again.
+function save(): Promise<void> {
+  if (!saved || loading.value) return Promise.resolve();
+  if (saving) return saving;
+  if (JSON.stringify(draft.value) === saved) return Promise.resolve();
+  saving = flush().finally(() => { saving = null; });
+  return saving;
+}
+async function flush(): Promise<void> {
+  while (JSON.stringify(draft.value) !== saved) {
+    const payload = autoSummarySettingsInput.parse(draft.value);
+    const changed = changedFields(autoSummarySettingsInput.parse(JSON.parse(saved)), payload);
+    // A paired host may replace the whole value, so it gets all of it.
+    const response = autoSummarySettingsInput.parse(await (host
+      ? window.patterm.call('settings_summaries_update', payload, host)
+      : window.patterm.autoSummarySettingsUpdate(payload, changed)));
+    saved = JSON.stringify(response);
+    // Keep edits made while this request was in flight on top of the reply.
+    draft.value = applyChanges(response, changedFields(payload, autoSummarySettingsInput.parse(draft.value)));
+  }
 }
 function persist(key: string): void {
   void autosave(key, save);
