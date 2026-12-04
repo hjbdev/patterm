@@ -756,7 +756,10 @@ async fn projects_round_trip() {
     assert_eq!(
         created,
         json!({
-            "project": { "id": id, "name": "repo", "path": repo, "logo": null, "kind": "workspace" },
+            "project": {
+                "id": id, "name": "repo", "path": repo, "logo": null, "kind": "workspace",
+                "snoozedUntil": null
+            },
             "existed": false,
             "createdDirectory": false
         })
