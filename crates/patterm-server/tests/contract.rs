@@ -3799,7 +3799,7 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
         Ok::<_, laravel::Error>(())
     })
     .await
-    .unwrap();
+    .expect("the timer owner process");
     send(
         "POST",
         "/api/timers".into(),
