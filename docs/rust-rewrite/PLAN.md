@@ -426,7 +426,9 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   advances the internal recap only. Admission reads the vault's ready values
   on that writer transaction, shapes the parsed result again, and checks
   cleaned known literals through actual cleanup runs so an OSC-stripped copy
-  cannot vouch for a split visible one; raw-only masking stays normal. Title
+  cannot vouch for a split visible one. Crossing known spans are withheld
+  before longest-first substitution; contained, touching-adjacent and
+  straightforward exact forms keep ordinary masking. Title
   and status are checked raw, cleaned and whitespace-folded before the bounded
   shape (a stored value containing whitespace can join on folding); the
   visible summary ends with a final bounded shape, and an empty visible

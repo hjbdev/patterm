@@ -3880,6 +3880,92 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
     assert!(!recap.contains("ReviewFixtureHead"), "{recap}");
     assert!(!recap.contains("SyntheticRemainder"), "{recap}");
 
+    // Crossing exact known spans: longest-first substitution would consume
+    // the second value's prefix, so the whole field is withheld.
+    app.scope(async || {
+        let secrets = laravel::resolve::<patterm_server::secrets::Secrets>().await?;
+        let vault = secrets.vault();
+        for (id, value) in [
+            ("crossing_prefix", "SyntheticApprovalPrefix"),
+            ("crossing_tail", "PrefixPrivateTail"),
+        ] {
+            let sealed = vault
+                .seal(id, &serde_json::json!({"value": value}).to_string())
+                .expect("seal fixture");
+            laravel::db::connection(database::APP)?
+                .query(
+                    "insert into session_secrets (id, project_id, session_id, name, kind, purpose,
+                      status, allowed_hosts, uses, injection, ciphertext, expires_at, created_at,
+                      updated_at)
+                     values (?, 'summary_project', 'summary_session', ?, 'api_key', '', 'ready',
+                       '[]', '[\"env\"]', null, ?, null, '2024-01-01T00:00:00Z',
+                       '2024-01-01T00:00:00Z')",
+                )
+                .bind(id)
+                .bind(id)
+                .bind(sealed)
+                .statement()
+                .await?;
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("crossing vault values");
+
+    append_summary_prose(
+        &history,
+        &database,
+        "admission-conversation",
+        5,
+        "User",
+        "Sixth message",
+    )
+    .await;
+    let batch = app
+        .scope(async || {
+            AutoSummaryHistory::new(&history)
+                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
+                .await
+        })
+        .await
+        .expect("prepare")
+        .expect("batch");
+    let admission = SummaryAdmission::from_batch(
+        &batch,
+        target,
+        settings.clone(),
+        updated.clone(),
+        result(
+            "SyntheticApprovalPrefixPrivateTail",
+            "Plain status",
+            "Plain title",
+            "SyntheticApprovalPrefix\rPrivateTail",
+        ),
+    )
+    .expect("admission");
+    let outcome = app
+        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+        .await
+        .expect("admit");
+    assert_eq!(outcome["admitted"], json!(true), "{outcome}");
+    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    let visible_summary = visible.0.as_deref().unwrap_or_default();
+    assert!(
+        !visible_summary.contains("SyntheticApprovalPrefix"),
+        "{visible_summary}"
+    );
+    assert!(
+        !visible_summary.contains("PrivateTail"),
+        "{visible_summary}"
+    );
+    assert!(
+        visible_summary.chars().all(|c| c == '#'),
+        "{visible_summary}"
+    );
+    let (_, recap, _) = summary_memory(app, "native-admission").await;
+    assert!(!recap.contains("SyntheticApprovalPrefix"), "{recap}");
+    assert!(!recap.contains("PrivateTail"), "{recap}");
+
     queue.stop();
     worker.await.expect("queue worker");
 }

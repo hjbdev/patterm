@@ -56,6 +56,8 @@ impl SummaryMask {
         let clean = crate::prose::clean(text);
         if self.redactor.patterns_match(text)
             || self.redactor.patterns_match(&clean)
+            || self.crosses_known(text)
+            || self.crosses_known(&clean)
             || self.joins_known(text, &clean)
         {
             return self.withheld(text.len().min(max));
@@ -94,6 +96,26 @@ impl SummaryMask {
         }
         let shaped = self.shape(&folded_clean, max);
         (!shaped.is_empty()).then_some(shaped)
+    }
+
+    /// Crossing known spans cannot be covered by longest-first replacement:
+    /// the longer span consumes the shorter one's prefix and leaves its
+    /// suffix. Nested, equal and touching-adjacent spans stay ordinary.
+    fn crosses_known(&self, text: &str) -> bool {
+        let Some(mut spans) = self.known_intervals(text) else {
+            return true;
+        };
+        spans.sort_by(|(a_start, a_end), (b_start, b_end)| {
+            a_start.cmp(b_start).then(b_end.cmp(a_end))
+        });
+        let mut maximal_end = 0;
+        for (start, end) in spans {
+            if start < maximal_end && end > maximal_end {
+                return true;
+            }
+            maximal_end = maximal_end.max(end);
+        }
+        false
     }
 
     /// A known value wholly present only after cleanup would lose its raw
@@ -244,21 +266,9 @@ impl SummaryMask {
     }
 
     pub(crate) fn spans(&self, text: &str) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-        for value in &self.values {
-            let mut at = 0;
-            while at < text.len() {
-                let Some(found) = text[at..].find(value) else {
-                    break;
-                };
-                let start = at + found;
-                spans.push((start, start + value.len()));
-                if spans.len() > MASK_SPANS_LIMIT {
-                    return vec![(0, text.len())];
-                }
-                at = start + text[start..].chars().next().map_or(1, char::len_utf8);
-            }
-        }
+        let Some(mut spans) = self.known_intervals(text) else {
+            return vec![(0, text.len())];
+        };
         spans.sort_by(|(a_start, a_end), (b_start, b_end)| {
             a_start.cmp(b_start).then(b_end.cmp(a_end))
         });
@@ -272,6 +282,30 @@ impl SummaryMask {
             }
         }
         merged
+    }
+
+    /// Every known-value occurrence, self-overlaps included. None when the
+    /// bounded interval count is exhausted, so callers fail closed.
+    fn known_intervals(&self, text: &str) -> Option<Vec<(usize, usize)>> {
+        let mut spans = Vec::new();
+        for value in &self.values {
+            if value.is_empty() {
+                continue;
+            }
+            let mut at = 0;
+            while at < text.len() {
+                let Some(found) = text[at..].find(value) else {
+                    break;
+                };
+                let start = at + found;
+                spans.push((start, start + value.len()));
+                if spans.len() > MASK_SPANS_LIMIT {
+                    return None;
+                }
+                at = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        Some(spans)
     }
 }
 
@@ -1356,6 +1390,36 @@ mod tests {
         assert!(exact.contains("[REDACTED]"), "{exact}");
         let short = mask.shape("ReviewFixtureHead", 600);
         assert!(short.contains("[REDACTED]"), "{short}");
+    }
+
+    #[test]
+    fn shape_withholds_crossing_known_spans_only() {
+        let crossing =
+            SummaryMask::new(&["SyntheticApprovalPrefix".into(), "PrefixPrivateTail".into()]);
+        for text in [
+            "SyntheticApprovalPrefixPrivateTail",
+            "SyntheticApprovalPrefix\rPrivateTail",
+        ] {
+            let shaped = crossing.shape(text, 600);
+            assert!(!shaped.contains("SyntheticApprovalPrefix"), "{shaped}");
+            assert!(!shaped.contains("PrivateTail"), "{shaped}");
+            assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+        }
+
+        // A contained span is covered by its container.
+        let contained = SummaryMask::new(&[
+            "SyntheticApprovalPrefix".into(),
+            "SyntheticApprovalPrefixPrivateTail".into(),
+        ]);
+        let shaped = contained.shape("SyntheticApprovalPrefixPrivateTail", 600);
+        assert!(!shaped.contains("PrivateTail"), "{shaped}");
+        assert!(shaped.contains("[REDACTED]"), "{shaped}");
+
+        // Touching adjacent spans are separate ordinary matches.
+        let adjacent = SummaryMask::new(&["SyntheticApprovalPrefix".into(), "PrivateTail".into()]);
+        let shaped = adjacent.shape("SyntheticApprovalPrefixPrivateTail", 600);
+        assert!(!shaped.contains("PrivateTail"), "{shaped}");
+        assert!(shaped.contains("[REDACTED]"), "{shaped}");
     }
 
     #[test]
