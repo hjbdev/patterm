@@ -58,7 +58,9 @@ const server = spawn(process.execPath, [path.join(build, 'dist/server/server/mai
     PATTERM_SIDECAR: sidecar,
     PATTERM_MCP_SHIM: path.join(build, 'mcp/patterm-mcp.js')
   },
-  stdio: ['ignore', 'pipe', 'pipe']
+  stdio: ['ignore', 'pipe', 'pipe'],
+  // Its own process group, so the harness CLIs it probes stop with it.
+  detached: true
 });
 let log = '';
 server.stdout.on('data', (chunk) => { log += chunk; });
@@ -84,11 +86,24 @@ try {
   throw error;
 } finally {
   if (server.exitCode === null) {
-    server.kill('SIGTERM');
-    await new Promise((resolve) => server.once('exit', resolve));
+    const exited = new Promise((resolve) => server.once('exit', resolve));
+    signalGroup('SIGTERM');
+    await exited;
   }
-  fs.rmSync(root, { recursive: true, force: true });
+  // Harness CLIs the server started may still be writing to the scratch
+  // HOME; stop what's left of the group, then remove the directory until
+  // nothing puts it back.
+  signalGroup('SIGKILL');
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    fs.rmSync(root, { recursive: true, force: true });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    if (!fs.existsSync(root)) break;
+  }
   fs.rmSync(build, { recursive: true, force: true });
+}
+
+function signalGroup(signal) {
+  try { process.kill(-server.pid, signal); } catch { /* the group is gone */ }
 }
 
 // Two workspace projects. Alpha has an orchestrator (Codex, so Patterm's
