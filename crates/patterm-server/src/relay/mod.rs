@@ -247,9 +247,8 @@ pub fn receive_frame(peers: &Peers, host_id: &str, generation: u64, frame: Bytes
 /// reach a prompt still waiting for its native acknowledgement. Interrupts
 /// for one process still wait for each other.
 pub fn lane_key(params: &Value) -> Option<String> {
-    let args = &params["args"];
-    let process_id = args["process_id"].as_str()?;
-    if args["op"].as_str() == Some("patterm:agent:interrupt") {
+    let process_id = params["args"]["process_id"].as_str()?;
+    if params["op"].as_str() == Some("patterm:agent:interrupt") {
         Some(format!("{process_id}\u{1f}interrupt"))
     } else {
         Some(process_id.to_owned())
@@ -358,14 +357,22 @@ mod tests {
 
     #[test]
     fn interrupt_takes_its_own_lane() {
-        let send = json!({ "args": { "process_id": "process_7", "op": "patterm:agent:send" } });
-        let interrupt =
-            json!({ "args": { "process_id": "process_7", "op": "patterm:agent:interrupt" } });
-        assert_eq!(lane_key(&send).as_deref(), Some("process_7"));
+        let key = |op: &str| {
+            lane_key(&json!({
+                "op": op,
+                "args": { "process_id": "process_7" },
+            }))
+        };
+        assert_eq!(key("patterm:agent:send").as_deref(), Some("process_7"));
         assert_eq!(
-            lane_key(&interrupt).as_deref(),
+            key("patterm:agent:permission").as_deref(),
+            Some("process_7"),
+            "ordinary same-process commands keep their order"
+        );
+        assert_eq!(
+            key("patterm:agent:interrupt").as_deref(),
             Some("process_7\u{1f}interrupt")
         );
-        assert_ne!(lane_key(&send), lane_key(&interrupt));
+        assert_ne!(key("patterm:agent:send"), key("patterm:agent:interrupt"));
     }
 }
