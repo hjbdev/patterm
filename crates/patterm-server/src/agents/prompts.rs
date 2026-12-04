@@ -198,6 +198,19 @@ const HELD_SELECT: &str =
      from integrated_held_prompts";
 
 impl Agents {
+    /// A new prompt ID in the agent's harness's native form.
+    fn new_message_id(&self, process_id: &str) -> String {
+        let prefix = self
+            .harness_of(process_id)
+            .as_deref()
+            .and_then(patterm_protocol::harnesses::HarnessId::parse)
+            .and_then(|harness| {
+                patterm_protocol::harnesses::AgentCapabilities::of(harness).message_id_prefix
+            })
+            .unwrap_or_default();
+        format!("{prefix}{}", uuid::Uuid::new_v4())
+    }
+
     /// Sends a prompt, or answers a retry of one already sent.
     pub async fn send(
         self: &Arc<Self>,
@@ -212,13 +225,14 @@ impl Agents {
         let _sending = chain.lock().await;
         let hash = resolved.hash();
         let Some(message_id) = resolved.message_id.clone() else {
+            // Patterm's own IDs take the harness's native form: Claude and
+            // Antigravity want a bare UUID, OpenCode `msg_…`.
+            let message_id = self.new_message_id(process_id);
             if next_held(process_id).await?.is_some() {
-                let message_id = format!("held_{}", uuid::Uuid::new_v4());
                 return self
                     .hold(process_id, &message_id, &resolved, &hash, None)
                     .await;
             }
-            let message_id = format!("msg_{}", uuid::Uuid::new_v4());
             return self
                 .dispatch(process_id, &message_id, &resolved, None)
                 .await;
