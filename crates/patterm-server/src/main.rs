@@ -7,6 +7,8 @@
 //!   directory (PLAN M8, IMPORT.md) and prints its report.
 //! - `patterm-server install-service --output-dir DIR` renders the systemd
 //!   user unit and environment file for a Rust server install.
+//! - `patterm-server verify-release ...` verifies a local release manifest,
+//!   signature and archive for the installer without fetching anything.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -89,8 +91,9 @@ fn main() -> ExitCode {
                     .map(|()| 0)
                     .map_err(Into::into)
             }
+            Some("verify-release") => verify_release(args[2..].to_vec()).map(|()| 0),
             Some(other) => Err(anyhow::anyhow!(
-                "unknown command `{other}`; use serve, migrate, migrate:status, import, import:history or install-service"
+                "unknown command `{other}`; use serve, migrate, migrate:status, import, import:history, install-service or verify-release"
             )),
         }
     });
@@ -153,6 +156,191 @@ async fn import_history(args: Vec<String>) -> anyhow::Result<()> {
     let report = imported.context("importing history failed")?;
     println!("{report}");
     Ok(())
+}
+
+const VERIFY_RELEASE_USAGE: &str = "usage: patterm-server verify-release --manifest FILE --signature FILE --sha256 APPROVED_SHA256 --archive FILE --version VERSION --platform PLATFORM --arch ARCH --public-key FILE";
+const VERIFY_SMALL_FILE_LIMIT: u64 = 1024 * 1024;
+const VERIFY_ARCHIVE_LIMIT: u64 = 1 << 30;
+
+fn verify_release(args: Vec<String>) -> anyhow::Result<()> {
+    let mut manifest = None;
+    let mut signature = None;
+    let mut approved_sha256 = None;
+    let mut archive = None;
+    let mut version = None;
+    let mut platform = None;
+    let mut arch = None;
+    let mut public_key = None;
+    let mut index = 0;
+    while index < args.len() {
+        let slot = match args[index].as_str() {
+            "--manifest" => &mut manifest,
+            "--signature" => &mut signature,
+            "--sha256" => &mut approved_sha256,
+            "--archive" => &mut archive,
+            "--version" => &mut version,
+            "--platform" => &mut platform,
+            "--arch" => &mut arch,
+            "--public-key" => &mut public_key,
+            "-h" | "--help" => {
+                println!("{VERIFY_RELEASE_USAGE}");
+                return Ok(());
+            }
+            other => anyhow::bail!("unknown option `{other}`\n{VERIFY_RELEASE_USAGE}"),
+        };
+        index += 1;
+        *slot = Some(
+            args.get(index)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("{} needs a value", args[index - 1]))?,
+        );
+        index += 1;
+    }
+    let required = |value: Option<String>, name: &str| {
+        value.ok_or_else(|| anyhow::anyhow!("{name} is required\n{VERIFY_RELEASE_USAGE}"))
+    };
+    let manifest = required(manifest, "--manifest")?;
+    let signature = required(signature, "--signature")?;
+    let approved_sha256 = required(approved_sha256, "--sha256")?;
+    let archive = required(archive, "--archive")?;
+    let version = required(version, "--version")?;
+    let platform = required(platform, "--platform")?;
+    let arch = required(arch, "--arch")?;
+    let public_key = required(public_key, "--public-key")?;
+
+    // Validate the small signed inputs and the independently approved digest
+    // before opening or reading the archive.
+    let key = String::from_utf8(read_small(&public_key, "public key")?)
+        .with_context(|| format!("{public_key} is not UTF-8"))?
+        .trim()
+        .lines()
+        .last()
+        .map(str::to_owned)
+        .with_context(|| format!("{public_key} has no public key"))?;
+    let manifest = read_small(&manifest, "manifest")?;
+    let signature = String::from_utf8(read_small(&signature, "signature")?)
+        .with_context(|| format!("{signature} is not UTF-8"))?;
+    let verified = patterm_server::updates::verify_signed_manifest(
+        &key,
+        &manifest,
+        &signature,
+        &version,
+        &approved_sha256,
+        &platform,
+        &arch,
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    let path = std::path::PathBuf::from(&archive);
+    let name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .with_context(|| format!("{archive} has no file name"))?;
+    if name != verified.file {
+        anyhow::bail!(
+            "The archive {name} is not the signed {}-{} package {}",
+            verified.platform,
+            verified.arch,
+            verified.file
+        );
+    }
+    let digest = hash_regular_file(&path)?;
+    if digest != verified.sha256 {
+        anyhow::bail!("The archive's SHA-256 does not match the approved release digest");
+    }
+    println!(
+        "verified Patterm {} {}-{} {} sha256={}",
+        verified.version, verified.platform, verified.arch, verified.file, verified.sha256
+    );
+    Ok(())
+}
+
+/// Opens one pathname with no symlink following and no blocking on a FIFO,
+/// then checks the opened descriptor itself.
+fn open_regular(
+    path: &std::path::Path,
+    label: &str,
+) -> anyhow::Result<(std::fs::File, std::fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("reading {}", path.display()))?;
+    if !metadata.is_file() {
+        anyhow::bail!("{label} {} is not a regular file", path.display());
+    }
+    Ok((file, metadata))
+}
+
+/// Reads a small input through the same opened descriptor that was fstat'ed,
+/// with a hard read bound even if the file grows after the stat.
+fn read_small(path: &str, label: &str) -> anyhow::Result<Vec<u8>> {
+    let (mut file, metadata) = open_regular(std::path::Path::new(path), label)?;
+    if metadata.len() > VERIFY_SMALL_FILE_LIMIT {
+        anyhow::bail!("{label} {path} is larger than {VERIFY_SMALL_FILE_LIMIT} bytes");
+    }
+    read_bounded(&mut file, VERIFY_SMALL_FILE_LIMIT, label, path)
+}
+
+fn read_bounded(
+    reader: &mut impl std::io::Read,
+    limit: u64,
+    label: &str,
+    path: &str,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {path}"))?;
+    if bytes.len() as u64 > limit {
+        anyhow::bail!("{label} {path} is larger than {limit} bytes");
+    }
+    Ok(bytes)
+}
+
+/// Hashes one already-opened regular file without holding the archive in
+/// memory. The future installer should copy the same descriptor into a
+/// private 0600 stage while hashing, then hand that stage to the installer.
+fn hash_regular_file(path: &std::path::Path) -> anyhow::Result<String> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+    let (mut file, metadata) = open_regular(path, "the archive")?;
+    if metadata.len() > VERIFY_ARCHIVE_LIMIT {
+        anyhow::bail!(
+            "the archive {} is larger than {VERIFY_ARCHIVE_LIMIT} bytes",
+            path.display()
+        );
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 1024 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        if total > VERIFY_ARCHIVE_LIMIT {
+            anyhow::bail!(
+                "the archive {} is larger than {VERIFY_ARCHIVE_LIMIT} bytes",
+                path.display()
+            );
+        }
+        hash.update(&buffer[..read]);
+    }
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 /// Everything before serving: the lock, then the files it guards, then the
@@ -649,4 +837,28 @@ async fn import(args: Vec<String>) -> anyhow::Result<()> {
     let report = patterm_server::import::run(options).await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_reads_refuse_one_byte_over_the_limit() {
+        let mut exact = Cursor::new(vec![0u8; 16]);
+        assert_eq!(
+            read_bounded(&mut exact, 16, "input", "<memory>")
+                .expect("the exact limit is accepted")
+                .len(),
+            16
+        );
+        let mut over = Cursor::new(vec![0u8; 17]);
+        assert_eq!(
+            read_bounded(&mut over, 16, "input", "<memory>")
+                .expect_err("growth past the limit is refused")
+                .to_string(),
+            "input <memory> is larger than 16 bytes"
+        );
+    }
 }

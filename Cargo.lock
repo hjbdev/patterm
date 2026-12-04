@@ -4725,6 +4725,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "patterm-llama"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "cmake",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "patterm-mcp-client"
 version = "0.1.0"
 dependencies = [
@@ -4748,15 +4757,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
-]
-
-[[package]]
-name = "patterm-llama"
-version = "0.1.0"
-dependencies = [
- "cc",
- "cmake",
- "thiserror 2.0.21",
 ]
 
 [[package]]
