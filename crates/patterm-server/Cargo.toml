@@ -38,6 +38,8 @@ percent-encoding = { workspace = true }
 psychoscript = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
+# The MCP proxy's upstream client: streams, no redirects, no system proxy.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 schemars = { workspace = true }
 scrypt = { workspace = true }
 serde = { workspace = true }

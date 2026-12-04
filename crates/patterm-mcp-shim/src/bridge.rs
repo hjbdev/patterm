@@ -612,10 +612,15 @@ impl Bridge {
     }
 }
 
+/// The token in an `Authorization` value, as TypeScript's
+/// `replace(/^Bearer\s+/i, '')` took it.
 fn strip_bearer(authorization: &str) -> &str {
-    let trimmed = authorization.trim_start();
-    match trimmed.get(..6) {
-        Some(scheme) if scheme.eq_ignore_ascii_case("bearer") => trimmed[6..].trim_start(),
+    match (authorization.get(..6), authorization.get(6..)) {
+        (Some(scheme), Some(rest))
+            if scheme.eq_ignore_ascii_case("bearer") && rest.starts_with(char::is_whitespace) =>
+        {
+            rest.trim_start()
+        }
         _ => authorization,
     }
 }
