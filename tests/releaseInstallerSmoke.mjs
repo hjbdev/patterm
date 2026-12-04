@@ -256,7 +256,7 @@ test('the release installer verifies, swaps versions, updates the service, and u
   }
 });
 
-test('the Rust installer verifies, switches, updates in place, and rolls back', { skip: linuxOnly || !arch }, async () => {
+test('the Rust installer verifies, switches, updates in place, and refuses unsafe recovery', { skip: linuxOnly || !arch }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-rust-release-'));
   try {
     const key = signer();
@@ -271,7 +271,7 @@ test('the Rust installer verifies, switches, updates in place, and rolls back', 
     fs.mkdirSync(share, { recursive: true });
     const executable = (file, script) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `#!/bin/bash\n${script}\n`, { mode: 0o755 }); };
     executable(path.join(bin, 'systemctl'), 'echo "systemctl $*" >> "$CALLS"\ncase "$2" in is-active) exit "${ACTIVE:-3}" ;; is-failed) exit "${FAILED:-1}" ;; cat) exit 0 ;; esac\nexit 0');
-    executable(path.join(bin, 'curl'), 'echo "curl $*" >> "$CALLS"\nfor arg in "$@"; do [[ "$arg" == --output ]] && exec /usr/bin/curl "$@"; done\nexit 0');
+    executable(path.join(bin, 'curl'), 'echo "curl $*" >> "$CALLS"\ncase "$*" in *file://*) exec /usr/bin/curl "$@" ;; esac\n[[ -z "${HEALTH_FAIL:-}" ]] || exit 1\nexit 0');
     executable(path.join(bin, 'minisign'), `echo "minisign $*" >> "$CALLS"\nwhile (( $# )); do case "$1" in -P) key="$2"; shift ;; -m) file="$2"; shift ;; -x) sig="$2"; shift ;; esac; shift; done\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$key" "$file" "$sig" >/dev/null`);
     const keyFile = path.join(root, 'minisign.pub');
     fs.writeFileSync(keyFile, `untrusted comment: test\n${key.publicKey}\n`);
@@ -291,10 +291,11 @@ case "$1" in
     ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$(tail -n 1 "$key")" "$manifest" "$signature" >/dev/null
     ;;
   install-service)
-    while (( $# )); do case "$1" in --output-dir) out="$2"; shift ;; esac; shift; done
+    data="\${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}"
+    while (( $# )); do case "$1" in --output-dir) out="$2"; shift ;; --data-dir) data="$2"; shift ;; esac; shift; done
     mkdir -p "$out"
-    printf '[Service]\\nExecStart=%s/target/release/patterm-server\\n' "$PWD" > "$out/patterm.service"
-    printf 'PATTERM_PORT="8787"\\nPATTERM_PUBLIC_ORIGIN="http://127.0.0.1:8787"\\nPATTERM_DATA_DIR="%s/data"\\n' "$TEST_ROOT" > "$out/patterm.env"
+    printf '[Service]\\nExecStart=%s/target/release/patterm-server\\nEnvironmentFile=%s/patterm.env\\n' "$PWD" "$out" > "$out/patterm.service"
+    printf 'PATTERM_PORT="8787"\\nPATTERM_PUBLIC_ORIGIN="http://127.0.0.1:8787"\\nPATTERM_DATA_DIR="%s"\\n' "$data" > "$out/patterm.env"
     ;;
   *) echo "unexpected server command: $*" >&2; exit 1 ;;
 esac
@@ -340,14 +341,46 @@ esac
     const versions = () => fs.readdirSync(path.join(share, 'patterm/versions')).filter((name) => !name.startsWith('.')).sort();
 
     release('1.2.0');
-    let result = await runInstaller(`file://${path.join(releases, '1.2.0')}`);
+
+    // A TypeScript install and unconverted TypeScript data are refused before
+    // any unit, launcher, current or running service is touched.
+    const tsHome = path.join(root, 'ts-home');
+    const tsShare = path.join(root, 'ts-share');
+    const tsConfig = path.join(root, 'ts-config');
+    fs.mkdirSync(path.join(tsShare, 'patterm/versions/0.9.0/dist/server/server'), { recursive: true });
+    fs.writeFileSync(path.join(tsShare, 'patterm/versions/0.9.0/dist/server/server/main.js'), 'typescript');
+    fs.symlinkSync('versions/0.9.0', path.join(tsShare, 'patterm/current'));
+    fs.mkdirSync(path.join(tsHome, '.local/share/patterm-server'), { recursive: true });
+    fs.writeFileSync(path.join(tsHome, '.local/share/patterm-server/app.db'), 'typescript');
+    let result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, [], { HOME: tsHome, XDG_DATA_HOME: tsShare, XDG_CONFIG_HOME: tsConfig });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /M8 data exchange/);
+    assert.equal(fs.readlinkSync(path.join(tsShare, 'patterm/current')), 'versions/0.9.0');
+    assert.doesNotMatch(result.calls, /stop|start/);
+    assert.equal(fs.existsSync(path.join(tsShare, 'patterm/versions/1.2.0')), false);
+
+    const dataHome = path.join(root, 'data-home');
+    const dataShare = path.join(root, 'data-share');
+    fs.mkdirSync(path.join(dataHome, '.local/share/patterm-server'), { recursive: true });
+    fs.writeFileSync(path.join(dataHome, '.local/share/patterm-server/app.db'), 'typescript');
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, [], { HOME: dataHome, XDG_DATA_HOME: dataShare, XDG_CONFIG_HOME: path.join(root, 'data-config') });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /M4 data exchange|M8 data exchange/);
+    assert.equal(fs.existsSync(path.join(dataShare, 'patterm/current')), false);
+
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.calls, /^minisign -q -V -P /m, 'a first install checks the signed manifest');
     assert.equal(current(), 'versions/1.2.0');
     assert.deepEqual(versions(), ['1.2.0']);
     assert.doesNotMatch(result.calls, /stop|start/);
     assert.ok(fs.existsSync(path.join(share, 'patterm/versions/1.2.0/scripts/install-release.sh')));
-    assert.match(fs.readFileSync(path.join(configHome, 'systemd/user/patterm.service'), 'utf8'), /patterm-server/);
+    const unitText = fs.readFileSync(path.join(configHome, 'systemd/user/patterm.service'), 'utf8');
+    assert.match(unitText, /patterm-server/);
+    const environmentFile = /^EnvironmentFile=(.+)$/m.exec(unitText)?.[1];
+    assert.ok(environmentFile, unitText);
+    assert.ok(fs.existsSync(environmentFile), `the unit's mandatory EnvironmentFile ${environmentFile} exists`);
+    assert.ok(fs.existsSync(path.join(home, '.local/share/patterm-server/.patterm-rust')));
 
     const update = release('1.3.0');
     result = await runInstaller(`file://${path.join(releases, '1.3.0')}`, ['--update'], { ACTIVE: '0' });
@@ -376,12 +409,28 @@ esac
     assert.equal(current(), 'versions/1.4.0');
     assert.doesNotMatch(result.calls, /stop patterm\.service/);
 
+    // There is no automatic binary-only rollback. Previous bits stay for a
+    // manual recovery with the matching backup set.
     result = await runInstaller(`file://${path.join(releases, '1.3.0')}`, ['--rollback'], { ACTIVE: '0' });
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(current(), 'versions/1.3.0');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Usage/);
+    assert.equal(current(), 'versions/1.4.0');
+    assert.doesNotMatch(result.calls, /stop patterm\.service/);
+    assert.equal(fs.readFileSync(path.join(share, 'patterm/previous'), 'utf8').trim(), 'versions/1.3.0');
+
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--update'], { ACTIVE: '0' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /newer than 1\.2\.0/);
+    assert.doesNotMatch(result.calls, /stop patterm\.service/);
+
+    // A failed start keeps the new version but directs to a matching backup
+    // restore, never to running the old binary over migrated data.
+    result = await runInstaller(`file://${path.join(releases, '1.5.0')}`, ['--update'], { ACTIVE: '0', FAILED: '0', HEALTH_FAIL: '1' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /restore the pre-upgrade backup set/);
+    assert.doesNotMatch(result.stderr, /--rollback/);
+    assert.equal(current(), 'versions/1.5.0');
     assert.equal(fs.readFileSync(path.join(share, 'patterm/previous'), 'utf8').trim(), 'versions/1.4.0');
-    assert.match(result.calls, /stop patterm\.service/);
-    assert.match(result.calls, /start patterm\.service/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

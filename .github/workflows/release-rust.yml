@@ -33,8 +33,10 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::not a semantic version"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::not a semantic version"; exit 1; }
           test -s scripts/release/minisign.pub || { echo '::error::scripts/release/minisign.pub is missing'; exit 1; }
           scripts/release/render-installer.sh "$GITHUB_REPOSITORY" scripts/release/minisign.pub scripts/release/install-rust.sh >/dev/null
 
@@ -71,9 +73,11 @@ jobs:
       - name: Build the Rust release binaries
         run: cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-shell
       - name: Package
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           scripts/release/package-rust.sh \
-            --version "${{ inputs.version }}" \
+            --version "$VERSION" \
             --arch ${{ matrix.arch }} \
             --repo "$GITHUB_REPOSITORY" \
             --out "$RUNNER_TEMP/release"
@@ -101,9 +105,12 @@ jobs:
           path: release
           merge-multiple: true
       - name: Write the manifest
-        run: node scripts/release/manifest.mjs "${{ inputs.version }}" "$GITHUB_SHA" release/*.tar.gz.sha256 > release/manifest.json
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node scripts/release/manifest.mjs "$VERSION" "$GITHUB_SHA" release/*.tar.gz.sha256 > release/manifest.json
       - name: Sign and verify the manifest
         env:
+          VERSION: ${{ inputs.version }}
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
@@ -113,7 +120,7 @@ jobs:
           key="$(mktemp)"
           trap 'rm -f "$key"' EXIT
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
-          printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s "$key" -m release/manifest.json -t "patterm ${{ inputs.version }}"
+          printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s "$key" -m release/manifest.json -t "patterm $VERSION"
           node scripts/release/verify-minisign.mjs \
             "$(tail -n 1 scripts/release/minisign.pub)" \
             release/manifest.json release/manifest.json.minisig

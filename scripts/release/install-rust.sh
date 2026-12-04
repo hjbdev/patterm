@@ -10,8 +10,7 @@
 # before stopping patterm.service. Terminal and agent hosts are independent
 # transient units, so they keep running across the switch.
 #
-# Usage: install-rust.sh [--version VERSION] [--update] [--allow-downgrade]
-#                        [--rollback]
+# Usage: install-rust.sh [--version VERSION] [--update]
 #        install-rust.sh --version VERSION --update --package FILE
 #                        --sha256 SHA256 --manifest FILE --signature FILE
 set -euo pipefail
@@ -30,7 +29,7 @@ CURRENT="$PATTERM_HOME/current"
 HEALTH_TIMEOUT=600
 
 usage() {
-  printf 'Usage: install-rust.sh [--version VERSION] [--update] [--allow-downgrade] [--rollback]\n\n--version          Install this version, such as 1.2.0, instead of the latest stable release.\n--update          Replace the running service and restart it.\n--allow-downgrade Install a version older than the installed one.\n--rollback        Switch back to the version before the last install.\n' >&2
+  printf 'Usage: install-rust.sh [--version VERSION] [--update]\n\n--version  Install this version, such as 1.2.0, instead of the latest stable release.\n--update   Replace the running service and restart it.\n' >&2
 }
 
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -102,14 +101,12 @@ in_use() {
   return 1
 }
 
-VERSION="" UPDATE=false ALLOW_DOWNGRADE=false ROLLBACK=false
+VERSION="" UPDATE=false
 PACKAGE="" SHA256="" MANIFEST="" SIGNATURE=""
 while (( $# )); do
   case "$1" in
     --version) VERSION="${2:-}"; VERSION="${VERSION#v}"; [[ -n "$VERSION" ]] || { usage; exit 1; }; shift 2 ;;
     --update) UPDATE=true; shift ;;
-    --allow-downgrade) ALLOW_DOWNGRADE=true; shift ;;
-    --rollback) ROLLBACK=true; shift ;;
     --package) PACKAGE="${2:-}"; shift 2 ;;
     --sha256) SHA256="${2:-}"; shift 2 ;;
     --manifest) MANIFEST="${2:-}"; shift 2 ;;
@@ -145,7 +142,7 @@ SERVICE_ACTIVE=false
 if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet patterm.service; then
   SERVICE_ACTIVE=true
 fi
-if $SERVICE_ACTIVE && ! $UPDATE && ! $ROLLBACK; then
+if $SERVICE_ACTIVE && ! $UPDATE; then
   fail 'the background service is running; rerun with --update to replace and restart it'
 fi
 if $IN_APP && ! $SERVICE_ACTIVE; then
@@ -155,6 +152,22 @@ fi
 PORT="$(env_file_value PATTERM_PORT)"
 ORIGIN="$(env_file_value PATTERM_PUBLIC_ORIGIN)"
 DATA_DIR="$(env_file_value PATTERM_DATA_DIR)"
+DATA_DIR="${DATA_DIR:-${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}}"
+
+# A Rust release replaces only a Rust install and Rust data. The TypeScript
+# release uses the same paths, and its data needs the separately verified M8
+# exchange before the Rust server may open it.
+CURRENT_IS_RUST=false
+[[ -x "$CURRENT/target/release/patterm-server" ]] && CURRENT_IS_RUST=true
+if [[ -e "$CURRENT" && $CURRENT_IS_RUST == false ]]; then
+  fail "an existing TypeScript Patterm install was found in $PATTERM_HOME; run the documented M8 data exchange before installing the Rust release"
+fi
+if [[ -f "$UNIT_DIR/patterm.service" ]] && ! grep -q 'target/release/patterm-server' "$UNIT_DIR/patterm.service"; then
+  fail "the existing patterm.service unit is not a Rust release; run the documented M8 data exchange before installing the Rust release"
+fi
+if [[ -f "$DATA_DIR/app.db" && $CURRENT_IS_RUST == false && ! -f "$DATA_DIR/.patterm-rust" ]]; then
+  fail "the data in $DATA_DIR was not created by a Rust release; run the documented M8 data exchange before installing the Rust release"
+fi
 
 DOWNLOADS="$(mktemp -d)"
 STAGING=""
@@ -193,16 +206,15 @@ write_previous() {
 }
 
 render_service() {
-  local rendered="$DOWNLOADS/service"
-  local -a args=(--output-dir "$rendered")
+  local -a args=(--output-dir "$ENV_DIR")
   [[ -z "$PORT" ]] || args+=(--port "$PORT")
   [[ -z "$ORIGIN" ]] || args+=(--public-origin "$ORIGIN")
   [[ -z "$DATA_DIR" ]] || args+=(--data-dir "$DATA_DIR")
-  rm -rf "$rendered"
-  mkdir -p "$rendered" "$ENV_DIR" "$UNIT_DIR"
+  mkdir -p "$ENV_DIR" "$UNIT_DIR"
   "$CURRENT/target/release/patterm-server" install-service "${args[@]}" >/dev/null
-  install -m 0600 "$rendered/patterm.env" "$ENV_DIR/patterm.env"
-  install -m 0644 "$rendered/patterm.service" "$UNIT_DIR/patterm.service"
+  [[ -f "$ENV_DIR/patterm.env" ]] || fail 'the service renderer wrote no environment file'
+  install -m 0644 "$ENV_DIR/patterm.service" "$UNIT_DIR/patterm.service"
+  rm -f "$ENV_DIR/patterm.service"
 }
 
 install_launcher() {
@@ -234,7 +246,11 @@ wait_healthy() {
     if curl --fail --silent --max-time 2 --output /dev/null "$health"; then return 0; fi
     if (( waited >= HEALTH_TIMEOUT )) || systemctl --user is-failed --quiet patterm.service; then
       printf 'error: patterm.service is not healthy at %s. Check: journalctl --user -u patterm.service -n 100\n' "$health" >&2
-      printf 'The new version is kept because it may have migrated the databases. To roll back: %s --rollback\n' "$CURRENT/scripts/install-release.sh" >&2
+      if [[ -n "$PREVIOUS_TARGET" ]]; then
+        printf 'The new version is kept because it may have migrated the databases. To recover, restore the pre-upgrade backup set, then point %s at %s.\n' "$CURRENT" "$PREVIOUS_TARGET" >&2
+      else
+        printf 'The first start failed; check the logs before reinstalling.\n' >&2
+      fi
       return 1
     fi
     sleep 2
@@ -255,104 +271,97 @@ remove_unused_versions() {
   done
 }
 
-if $ROLLBACK; then
-  if $IN_APP; then fail '--rollback does not take an in-app package'; fi
-  [[ -f "$PATTERM_HOME/previous" ]] || fail 'there is no previous version to roll back to'
-  PREVIOUS="$(cat "$PATTERM_HOME/previous")"
-  [[ "$PREVIOUS" =~ ^versions/[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ && -d "$PATTERM_HOME/$PREVIOUS" ]] \
-    || fail "the previous version $PREVIOUS is no longer installed"
-  RELEASE_VERSION="${PREVIOUS#versions/}"
-  TARGET="$PATTERM_HOME/$PREVIOUS"
+if $IN_APP; then
+  ARCHIVE="$PACKAGE"
+  MANIFEST_FILE="$MANIFEST"
+  SIGNATURE_FILE="$SIGNATURE"
+  EXPECTED_SHA256="$SHA256"
+  RELEASE_VERSION="$VERSION"
 else
-  if $IN_APP; then
-    ARCHIVE="$PACKAGE"
-    MANIFEST_FILE="$MANIFEST"
-    SIGNATURE_FILE="$SIGNATURE"
-    EXPECTED_SHA256="$SHA256"
-    RELEASE_VERSION="$VERSION"
+  if [[ -n "${PATTERM_RELEASE_URL:-}" ]]; then
+    RELEASE_URL="${PATTERM_RELEASE_URL%/}"
+  elif [[ -n "$VERSION" ]]; then
+    RELEASE_URL="https://github.com/$REPO/releases/download/v$VERSION"
   else
-    if [[ -n "${PATTERM_RELEASE_URL:-}" ]]; then
-      RELEASE_URL="${PATTERM_RELEASE_URL%/}"
-    elif [[ -n "$VERSION" ]]; then
-      RELEASE_URL="https://github.com/$REPO/releases/download/v$VERSION"
-    else
-      RELEASE_URL="https://github.com/$REPO/releases/latest/download"
-    fi
-    download() { curl --fail --silent --show-error --location --retry 3 --output "$DOWNLOADS/$1" "$RELEASE_URL/$1"; }
-    download manifest.json
-    download manifest.json.minisig
-    MANIFEST_FILE="$DOWNLOADS/manifest.json"
-    SIGNATURE_FILE="$DOWNLOADS/manifest.json.minisig"
-    RELEASE_VERSION="$(manifest_value "$MANIFEST_FILE" version)"
-    TARBALL="$(manifest_value "$MANIFEST_FILE" "linux-$ARCH")"
-    EXPECTED_SHA256="$(manifest_value "$MANIFEST_FILE" "linux-$ARCH-sha256")"
-    [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
-      || fail 'the release manifest has no valid version'
-    [[ -z "$VERSION" || "$VERSION" == "$RELEASE_VERSION" ]] \
-      || fail "the manifest is for $RELEASE_VERSION, not $VERSION"
-    [[ "$TARBALL" == "patterm-$RELEASE_VERSION-linux-$ARCH.tar.gz" \
-      && "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] \
-      || fail "Patterm $RELEASE_VERSION has no linux-$ARCH build"
-    ARCHIVE="$DOWNLOADS/$TARBALL"
+    RELEASE_URL="https://github.com/$REPO/releases/latest/download"
   fi
-  [[ "$(basename "$ARCHIVE")" == "patterm-$RELEASE_VERSION-linux-$ARCH.tar.gz" ]] \
-    || fail "the package is not patterm-$RELEASE_VERSION-linux-$ARCH.tar.gz"
-
-  INSTALLED_VERSION=""
-  [[ -f "$CURRENT/BUILD" ]] && INSTALLED_VERSION="$(sed -n 's/^version=//p' "$CURRENT/BUILD")"
-  if [[ -n "$INSTALLED_VERSION" ]] && version_lt "$RELEASE_VERSION" "$INSTALLED_VERSION" \
-    && ! $ALLOW_DOWNGRADE && ! $IN_APP; then
-    fail "Patterm $INSTALLED_VERSION is newer than $RELEASE_VERSION. Its databases may not open in an older version; pass --allow-downgrade only to roll back with a matching backup."
-  fi
-
-  CURRENT_SERVER="$CURRENT/target/release/patterm-server"
-  if ! $IN_APP; then download "$(basename "$ARCHIVE")"; fi
-  if [[ -x "$CURRENT_SERVER" && -f "$CURRENT/scripts/minisign.pub" ]]; then
-    # The installed release's own key and verifier decide what it may replace
-    # itself with. In-app packages were already staged by this same server.
-    [[ -f "$ARCHIVE" ]] || fail "$ARCHIVE is missing"
-    "$CURRENT_SERVER" verify-release --manifest "$MANIFEST_FILE" --signature "$SIGNATURE_FILE" \
-      --sha256 "$EXPECTED_SHA256" --archive "$ARCHIVE" --version "$RELEASE_VERSION" \
-      --platform linux --arch "$ARCH" --public-key "$CURRENT/scripts/minisign.pub" >/dev/null \
-      || fail 'the release package does not verify against the installed key'
-  elif $IN_APP; then
-    fail 'this install cannot verify an in-app update; update it with install-rust.sh --update'
-  else
-    # A first install has no installed verifier; the system minisign checks
-    # the manifest, and the SHA-256 in that signed manifest checks the archive.
-    require minisign
-    minisign -q -V -P "$PUBLIC_KEY" -m "$MANIFEST_FILE" -x "$SIGNATURE_FILE" \
-      || fail 'the release manifest signature does not match'
-    printf '%s  %s\n' "$EXPECTED_SHA256" "$ARCHIVE" | sha256sum --check --quiet --strict \
-      || fail "$(basename "$ARCHIVE") does not match the release's SHA-256"
-  fi
-  mkdir -p "$PATTERM_HOME/versions"
-  STAGING="$(mktemp -d "$PATTERM_HOME/versions/.staging.XXXXXX")"
-  tar -xzf "$ARCHIVE" -C "$STAGING" --no-same-owner
-  NEW="$STAGING/patterm-$RELEASE_VERSION-linux-$ARCH"
-  [[ -d "$NEW" ]] || fail "$(basename "$ARCHIVE") has an unexpected layout"
-  [[ -x "$NEW/target/release/patterm-server" && -x "$NEW/scripts/patterm.sh" ]] \
-    || fail 'the package is not a Rust Patterm release'
-  [[ -f "$NEW/BUILD" && "$(sed -n 's/^version=//p' "$NEW/BUILD")" == "$RELEASE_VERSION" ]] \
-    || fail 'the package BUILD does not name the release version'
-  # Re-check the exact archive under the key the package itself carries.
-  "$NEW/target/release/patterm-server" verify-release --manifest "$MANIFEST_FILE" \
-    --signature "$SIGNATURE_FILE" --sha256 "$EXPECTED_SHA256" --archive "$ARCHIVE" \
-    --version "$RELEASE_VERSION" --platform linux --arch "$ARCH" \
-    --public-key "$NEW/scripts/minisign.pub" >/dev/null \
-    || fail 'the unpacked release does not verify'
-
-  TARGET="$PATTERM_HOME/versions/$RELEASE_VERSION"
-  PREVIOUS_TARGET=""
-  [[ -L "$CURRENT" ]] && PREVIOUS_TARGET="$(readlink "$CURRENT")"
-  [[ "versions/$RELEASE_VERSION" != "$PREVIOUS_TARGET" ]] || fail "$TARGET is already current"
-  if [[ -d "$TARGET" ]] && in_use "$TARGET"; then fail "$TARGET is still used by a running process"; fi
-  rm -rf "$TARGET"
-  mv "$NEW" "$TARGET"
+  download() { curl --fail --silent --show-error --location --retry 3 --output "$DOWNLOADS/$1" "$RELEASE_URL/$1"; }
+  download manifest.json
+  download manifest.json.minisig
+  MANIFEST_FILE="$DOWNLOADS/manifest.json"
+  SIGNATURE_FILE="$DOWNLOADS/manifest.json.minisig"
+  RELEASE_VERSION="$(manifest_value "$MANIFEST_FILE" version)"
+  TARBALL="$(manifest_value "$MANIFEST_FILE" "linux-$ARCH")"
+  EXPECTED_SHA256="$(manifest_value "$MANIFEST_FILE" "linux-$ARCH-sha256")"
+  [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+    || fail 'the release manifest has no valid version'
+  [[ -z "$VERSION" || "$VERSION" == "$RELEASE_VERSION" ]] \
+    || fail "the manifest is for $RELEASE_VERSION, not $VERSION"
+  [[ "$TARBALL" == "patterm-$RELEASE_VERSION-linux-$ARCH.tar.gz" \
+    && "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+    || fail "Patterm $RELEASE_VERSION has no linux-$ARCH build"
+  ARCHIVE="$DOWNLOADS/$TARBALL"
 fi
+[[ "$(basename "$ARCHIVE")" == "patterm-$RELEASE_VERSION-linux-$ARCH.tar.gz" ]] \
+  || fail "the package is not patterm-$RELEASE_VERSION-linux-$ARCH.tar.gz"
+
+INSTALLED_VERSION=""
+[[ -f "$CURRENT/BUILD" ]] && INSTALLED_VERSION="$(sed -n 's/^version=//p' "$CURRENT/BUILD")"
+if [[ -n "$INSTALLED_VERSION" ]] && version_lt "$RELEASE_VERSION" "$INSTALLED_VERSION"; then
+  fail "Patterm $INSTALLED_VERSION is newer than $RELEASE_VERSION. Restore that release's matching pre-upgrade backup set before running it."
+fi
+
+CURRENT_SERVER="$CURRENT/target/release/patterm-server"
+if ! $IN_APP; then download "$(basename "$ARCHIVE")"; fi
+if [[ -x "$CURRENT_SERVER" && -f "$CURRENT/scripts/minisign.pub" ]]; then
+  # The installed release's own key and verifier decide what it may replace
+  # itself with. In-app packages were already staged by this same server.
+  [[ -f "$ARCHIVE" ]] || fail "$ARCHIVE is missing"
+  "$CURRENT_SERVER" verify-release --manifest "$MANIFEST_FILE" --signature "$SIGNATURE_FILE" \
+    --sha256 "$EXPECTED_SHA256" --archive "$ARCHIVE" --version "$RELEASE_VERSION" \
+    --platform linux --arch "$ARCH" --public-key "$CURRENT/scripts/minisign.pub" >/dev/null \
+    || fail 'the release package does not verify against the installed key'
+elif $IN_APP; then
+  fail 'this install cannot verify an in-app update; update it with install-rust.sh --update'
+else
+  # A first install has no installed verifier; the system minisign checks
+  # the manifest, and the SHA-256 in that signed manifest checks the archive.
+  require minisign
+  minisign -q -V -P "$PUBLIC_KEY" -m "$MANIFEST_FILE" -x "$SIGNATURE_FILE" \
+    || fail 'the release manifest signature does not match'
+  printf '%s  %s\n' "$EXPECTED_SHA256" "$ARCHIVE" | sha256sum --check --quiet --strict \
+    || fail "$(basename "$ARCHIVE") does not match the release's SHA-256"
+fi
+mkdir -p "$PATTERM_HOME/versions"
+STAGING="$(mktemp -d "$PATTERM_HOME/versions/.staging.XXXXXX")"
+tar -xzf "$ARCHIVE" -C "$STAGING" --no-same-owner
+NEW="$STAGING/patterm-$RELEASE_VERSION-linux-$ARCH"
+[[ -d "$NEW" ]] || fail "$(basename "$ARCHIVE") has an unexpected layout"
+[[ -x "$NEW/target/release/patterm-server" && -x "$NEW/scripts/patterm.sh" ]] \
+  || fail 'the package is not a Rust Patterm release'
+[[ -f "$NEW/BUILD" && "$(sed -n 's/^version=//p' "$NEW/BUILD")" == "$RELEASE_VERSION" ]] \
+  || fail 'the package BUILD does not name the release version'
+# Re-check the exact archive under the key the package itself carries.
+"$NEW/target/release/patterm-server" verify-release --manifest "$MANIFEST_FILE" \
+  --signature "$SIGNATURE_FILE" --sha256 "$EXPECTED_SHA256" --archive "$ARCHIVE" \
+  --version "$RELEASE_VERSION" --platform linux --arch "$ARCH" \
+  --public-key "$NEW/scripts/minisign.pub" >/dev/null \
+  || fail 'the unpacked release does not verify'
+
+TARGET="$PATTERM_HOME/versions/$RELEASE_VERSION"
+PREVIOUS_TARGET=""
+[[ -L "$CURRENT" ]] && PREVIOUS_TARGET="$(readlink "$CURRENT")"
+[[ "versions/$RELEASE_VERSION" != "$PREVIOUS_TARGET" ]] || fail "$TARGET is already current"
+if [[ -d "$TARGET" ]] && in_use "$TARGET"; then fail "$TARGET is still used by a running process"; fi
+rm -rf "$TARGET"
+mv "$NEW" "$TARGET"
 
 [[ -n "$PREVIOUS_TARGET" ]] || { if [[ -L "$CURRENT" ]]; then PREVIOUS_TARGET="$(readlink "$CURRENT")"; fi; }
 if [[ -n "$PREVIOUS_TARGET" ]]; then write_previous "$PREVIOUS_TARGET"; fi
+mkdir -p "$DATA_DIR"
+if [[ ! -f "$DATA_DIR/.patterm-rust" ]]; then
+  (umask 077; printf 'rust-release\n' > "$DATA_DIR/.patterm-rust")
+fi
 
 mkdir -p "$DOWNLOADS/service-backup"
 for file in "$ENV_DIR/patterm.env" "$UNIT_DIR/patterm.service"; do
@@ -380,7 +389,7 @@ if $IN_APP; then
   rm -f "$ARCHIVE" "$MANIFEST_FILE" "$SIGNATURE_FILE"
   rmdir "$(dirname "$ARCHIVE")" 2>/dev/null || true
 fi
-$ROLLBACK || remove_unused_versions
+remove_unused_versions
 
 if $SERVICE_STOPPED; then
   printf 'Patterm %s is installed in %s and running.\n' "$RELEASE_VERSION" "$TARGET"
