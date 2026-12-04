@@ -17,6 +17,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+pub use memory::{memory_hook_settings, write_memory_settings};
 pub use protocol::*;
 
 use reports::native_mode;

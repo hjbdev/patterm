@@ -44,6 +44,18 @@ pub(super) async fn start(
         session: session.clone(),
         task_root: task_root(env_var(&launch.env, "CLAUDE_CODE_TMPDIR").as_deref()),
     };
+    // The memory hook rides in a settings file of the host's own, merged
+    // with any the server sent: Claude takes one --settings file.
+    let memory_hook = launch.memory_hook.then(|| context.dir.join("memory.md"));
+    let settings = match &memory_hook {
+        Some(hook) => {
+            let path = context.dir.join("settings.json");
+            claude::write_memory_settings(&path, launch.settings.as_deref(), hook)
+                .map_err(|error| format!("could not write Claude's settings: {error}"))?;
+            Some(path)
+        }
+        None => launch.settings,
+    };
     let (driver, events) = ClaudeDriver::start(claude::ClaudeLaunch {
         executable: launch.executable,
         cwd: launch.cwd,
@@ -53,8 +65,8 @@ pub(super) async fn start(
         mcp_config: launch.mcp_config,
         context: launch.context,
         context_file: context.dir.join("context.md"),
-        settings: launch.settings,
-        memory_hook: launch.memory_hook.then(|| context.dir.join("memory.md")),
+        settings,
+        memory_hook,
         model: launch.model,
         effort: launch.effort,
         capture: None,
