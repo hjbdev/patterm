@@ -42,6 +42,8 @@ declare global {
       onTerminalControl?(handler: (state: { processId: string; controlling: boolean }) => void): () => void;
       terminalTakeControl?(args: { process_id: string }): Promise<unknown>;
       integratedCall?(tool: string, args: { process_id: string } & Record<string, unknown>): Promise<unknown>;
+      // A request on the browser's socket, such as `patterm:secrets:save`.
+      socketCall?(channel: string, args: unknown): Promise<unknown>;
       // A file for one agent is stored on the host that runs it.
       uploadFile?(file: File, processId?: string): Promise<string>;
       // A figure's stored local image, by hash.

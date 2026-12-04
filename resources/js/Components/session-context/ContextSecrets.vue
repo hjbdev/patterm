@@ -77,10 +77,10 @@ async function run(action: () => Promise<unknown>, done: (ok: boolean, message?:
 }
 
 function save(secret: SessionSecret | null, draft: SecretDraft, done: (ok: boolean, message?: string) => void) {
-  void run(() => secretControl('secret_save', { process_id: props.processId, secret_id: secret?.id ?? null, ...draft }), done);
+  void run(() => secretControl('save', { process_id: props.processId, secret_id: secret?.id ?? null, ...draft }), done);
 }
 
 function remove(secret: SessionSecret, done: (ok: boolean, message?: string) => void) {
-  void run(() => secretControl('secret_remove', { process_id: props.processId, secret_id: secret.id }), done);
+  void run(() => secretControl('remove', { process_id: props.processId, secret_id: secret.id }), done);
 }
 </script>

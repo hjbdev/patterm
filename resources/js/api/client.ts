@@ -10,6 +10,7 @@ import type { CreatedProject, LogoCandidates, NewProject, Project } from './gene
 import type { AppearanceSettings, WorkspaceLayout } from './generated/settings';
 import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs';
 import type { SearchQuery, SearchResponse } from './generated/search';
+import type { SessionSecrets } from './generated/secrets';
 import type { PinnedStatusLabel, SaveStatusLabel, StatusLabelSettings } from './generated/statusLabels';
 import type { SaveTabLayout, StoredTabLayout } from './generated/tabLayouts';
 import type { SetTimer, Timer } from './generated/timers';
@@ -106,6 +107,12 @@ export const tabLayoutsApi = {
 
 export const searchApi = {
   search: (input: SearchQuery) => apiRequest<SearchResponse>('GET', `/api/search${query(input)}`)
+};
+
+// An agent's secrets, without values. The owner answers them over the
+// socket (`patterm:secrets:save` and `patterm:secrets:remove`).
+export const secretsApi = {
+  list: (processId: string) => apiRequest<SessionSecrets>('GET', `/api/processes/${id(processId)}/secrets`)
 };
 
 export const worktreesApi = {
