@@ -175,6 +175,13 @@ impl Reader {
         };
         Some(Incoming::Text(Received { text, at, hold }))
     }
+
+    /// A terminal frame (Part B), charged as an event is. Past the bounds
+    /// it is dropped, and the terminal resyncs at the gap.
+    fn binary(&self, bytes: Bytes) -> Option<Incoming> {
+        let admission = (self.charges)(bytes.len())?;
+        Some(Incoming::Binary(bytes, admission))
+    }
 }
 
 /// What a link sends.
@@ -338,10 +345,8 @@ where
                     Some(incoming) => incoming,
                     None => continue,
                 },
-                // Past the bounds a terminal frame is dropped, as an event
-                // is; the terminal resyncs at the gap.
-                Read::Binary(bytes) => match charges(bytes.len(), false) {
-                    Some(admission) => Incoming::Binary(bytes, admission),
+                Read::Binary(bytes) => match reader.binary(bytes) {
+                    Some(incoming) => incoming,
                     None => continue,
                 },
                 Read::Pong => Incoming::Pong,

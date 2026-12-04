@@ -152,14 +152,11 @@ logo: string | null, kind: ProjectKind,
 /**
  * Snoozed until this time, holding its notifications.
  */
- * Snoozed until this time, holding its notifications.
- */
-snoozedUntil: string | null, 
+snoozedUntil: string | null,
 /**
  * The paired host the project is on; absent for this host's own.
  */
 host?: string, };
-
 
 /**
  * What a client lacks: nothing, the patches it missed, or the whole
