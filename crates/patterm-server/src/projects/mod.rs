@@ -304,13 +304,18 @@ pub(crate) async fn delete_records(
     actor: &Actor,
 ) -> laravel::Result<()> {
     let timers = laravel::resolve::<crate::timers::Timers>().await?;
-    let _removal = timers.lock_removal().await;
-    let cleanup = Inject::clone(&timers);
-    db::transaction(async |tx| {
+    let removal = timers.lock_removal().await;
+    db::transaction(async move |tx| {
         // The process rows still exist here, so their durable timers can be
         // deleted in the same commit as the project and processes.
         let process_ids: Vec<String> = db::connection(APP)?
-            .query("select id from processes where project_id = ?")
+            .query(
+                "select id from processes where project_id = ?
+                 union
+                 select pty_process_id from processes
+                 where project_id = ? and pty_process_id is not null",
+            )
+            .bind(project_id)
             .bind(project_id)
             .select_as()
             .await?;
@@ -334,11 +339,13 @@ pub(crate) async fn delete_records(
         }
         .append()
         .await?;
-        // The commit task owns this transition if the caller drops while the
-        // independent APP commit is still finishing.
-        tx.after_commit(
-            move || async move { cleanup.finish_removal(&timer_ids, &process_ids).await },
-        )
+        // The commit task owns both the write guard and the memory transition
+        // if the caller drops while the independent APP commit is finishing.
+        let cleanup = Inject::clone(&timers);
+        tx.after_commit(move || async move {
+            let _removal = removal;
+            cleanup.finish_removal(&timer_ids, &process_ids).await
+        })
         .await?;
         changed().await
     })
