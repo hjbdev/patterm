@@ -8,6 +8,7 @@
 import type { AgentOperation, AgentOperations } from '../api/client';
 import type { AgentConversation, ConversationEvents } from '../api/generated/agents';
 import type { Controls } from '../api/generated/conversation';
+import type { AgentCapabilities } from '../api/generated/harnesses';
 import type { ConversationStreamEvent, IntegratedControls, IntegratedNativeCommand } from './integratedConversation';
 
 // Patterm's own commands run in the client and never reach the agent.
@@ -20,6 +21,7 @@ const PATTERM_COMMANDS: IntegratedNativeCommand[] = [
 // The tools the desktop app's IPC serves for each socket operation. It
 // compacts only through a native command.
 const LEGACY_TOOLS: Record<Exclude<AgentOperation, 'compact'>, string> = {
+  restart: 'integrated_restart',
   send: 'integrated_send',
   interrupt: 'integrated_interrupt',
   permission: 'integrated_permission_reply',
@@ -50,13 +52,14 @@ export function typedAgentApi(): boolean {
   return typeof window.patterm.agentConversation === 'function';
 }
 
-export function agentControls(controls: Controls): IntegratedControls {
+export function agentControls(controls: Controls, capabilities?: AgentCapabilities): IntegratedControls {
   const owned = new Set(PATTERM_COMMANDS.map((command) => command.name));
   return {
     selectors: controls.selectors,
     commands: [...PATTERM_COMMANDS, ...controls.commands.filter((command) => !owned.has(command.name))],
     ...(controls.revision ? { revision: controls.revision } : {}),
-    ...(controls.goals ? { goals: controls.goals } : {})
+    ...(controls.goals ? { goals: controls.goals } : {}),
+    ...(capabilities ? { capabilities } : {})
   };
 }
 
@@ -66,13 +69,14 @@ export function conversationEnvelope(conversation: AgentConversation): Record<st
   const { statusDetail, historyCursor, controls, ...rest } = snapshot;
   return {
     ...rest,
+    provider: conversation.harness,
     epoch: conversation.epoch,
     ...(statusDetail ? { status_detail: statusDetail } : {}),
     history_truncated: Boolean(historyCursor),
     ...(historyCursor ? { history_cursor: historyCursor } : {}),
     // Every harness host streams its events.
     streaming: true,
-    controls: agentControls(controls),
+    controls: agentControls(controls, conversation.capabilities),
     ...(controls.revision ? { controls_revision: controls.revision } : {})
   };
 }
@@ -95,7 +99,10 @@ export async function readDelivery(processId: string, messageId: string): Promis
 
 // The typed snapshot carries the controls, so they come with a read of it.
 export async function readControls(processId: string): Promise<Partial<IntegratedControls>> {
-  if (window.patterm.agentConversation) return agentControls((await window.patterm.agentConversation(processId)).snapshot.controls);
+  if (window.patterm.agentConversation) {
+    const conversation = await window.patterm.agentConversation(processId);
+    return agentControls(conversation.snapshot.controls, conversation.capabilities);
+  }
   return await window.patterm.call('integrated_controls', { process_id: processId }) as Partial<IntegratedControls>;
 }
 
@@ -168,6 +175,6 @@ function legacySend(args: AgentOperations['send'][0]): { process_id: string } & 
 
 // Tools the Rust server doesn't serve yet; they go over the TypeScript
 // server's RPC or the desktop app's IPC.
-export async function legacyIntegratedCall(tool: 'integrated_new' | 'integrated_restart', args: { process_id: string } & Record<string, unknown>): Promise<unknown> {
+export async function legacyIntegratedCall(tool: 'integrated_new', args: { process_id: string } & Record<string, unknown>): Promise<unknown> {
   return window.patterm.integratedCall ? window.patterm.integratedCall(tool, args) : window.patterm.call(tool, args);
 }

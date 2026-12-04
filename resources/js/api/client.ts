@@ -1,7 +1,7 @@
 // The typed client API. Request and response types come from Rust
 // (crates/patterm-protocol) through ./generated, which `mbx test -p
 // patterm-protocol` rewrites.
-import type { AgentCommand, AgentConfigure, AgentConversation, AgentDelivery, AgentFormReply, AgentGoal, AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentSend, AgentSent, AgentTask, FilesQuery, TaskOutputQuery, WorktreeFile } from './generated/agents';
+import type { AgentCommand, AgentConfigure, AgentRestart, AgentRestarted, AgentConversation, AgentDelivery, AgentFormReply, AgentGoal, AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentSend, AgentSent, AgentTask, FilesQuery, TaskOutputQuery, WorktreeFile } from './generated/agents';
 import type { OlderPage } from './generated/conversation';
 import type { ApiError } from './generated/error';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
@@ -140,6 +140,8 @@ export interface AgentOperations {
   compact: [AgentRequest, unknown];
   queue: [AgentQueueUpdate, unknown];
   'task-stop': [AgentTask, unknown];
+  // Resumes the conversation in a new process, which replaces this one.
+  restart: [AgentRestart, AgentRestarted];
 }
 export type AgentOperation = keyof AgentOperations;
 

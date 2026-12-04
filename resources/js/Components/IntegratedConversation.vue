@@ -797,9 +797,7 @@ async function applySnapshot(load: () => Promise<Record<string, unknown>>, reque
     const result = await load();
     if (token !== generation || stopped || request < appliedSequence) return;
     appliedSequence = request;
-    // Typed snapshots don't name the harness; the tab does.
     if (typeof result.provider === 'string') provider.value = result.provider;
-    else if (!provider.value && props.harness) provider.value = props.harness;
     historyTruncated.value = historyLoaded ? historyCursor.value !== null : result.history_truncated === true;
     historyUnavailable.value = result.history_unavailable === true;
     if (!historyLoaded) {
@@ -1159,7 +1157,9 @@ async function restartSession(force: boolean): Promise<void> {
       if (token === generation) restartNeedsServer.value = false;
       return;
     }
-    const result = await legacyIntegratedCall('integrated_restart', { process_id: props.processId, project_id: props.projectId, ...(force ? { force: true } : {}) }) as { session_id?: unknown };
+    const projectId = props.projectId;
+    if (!projectId) return;
+    const result = await agentWrite('restart', { process_id: props.processId, project_id: projectId, ...(force ? { force: true } : {}) });
     if (token === generation) restartNeedsServer.value = false;
     if (typeof result?.session_id === 'string') props.onLaunched?.(result.session_id);
   } catch (cause) {
