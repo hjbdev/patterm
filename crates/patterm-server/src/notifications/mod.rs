@@ -1101,3 +1101,51 @@ pub async fn notifications_changed(
         )),
     );
 }
+
+/// A message from a local agent couldn't be delivered to another host's
+/// agent, as the TypeScript server's `deliveryFailed`: the user decides
+/// what to do next.
+pub async fn peer_message_bounced(
+    event: Event<crate::cross_host::PeerMessageBounced>,
+    messages: laravel::container::Inject<AgentMessages>,
+) {
+    let raised = raise(
+        &messages,
+        Raise {
+            process_id: Some(&event.process_id),
+            urgency: Some(NotificationUrgency::Normal),
+            title: Some(&event.title),
+            body: Some(&event.body),
+            dedupe: Dedupe::Off,
+            ..Raise::new(NotificationSource::System, NotificationKind::Failure)
+        },
+    )
+    .await;
+    if let Err(error) = raised {
+        laravel::report(error);
+    }
+}
+
+/// A paired host refused this one, as the TypeScript server's
+/// `hostRefused`: the user pairs again or updates a host. One open notice
+/// per host.
+pub async fn peer_refused(
+    event: Event<crate::pairing::PeerRefused>,
+    messages: laravel::container::Inject<AgentMessages>,
+) {
+    let title = format!("Cannot connect to {}", event.name);
+    let raised = raise(
+        &messages,
+        Raise {
+            urgency: Some(NotificationUrgency::Normal),
+            title: Some(&title),
+            body: Some(&event.reason),
+            dedupe: Dedupe::Key(format!("host-refused:{}", event.name)),
+            ..Raise::new(NotificationSource::System, NotificationKind::Failure)
+        },
+    )
+    .await;
+    if let Err(error) = raised {
+        laravel::report(error);
+    }
+}

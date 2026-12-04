@@ -136,8 +136,8 @@ impl PeerError {
 }
 
 /// A paired host refused this one (its pairing was revoked, or it runs an
-/// incompatible version), once per reason until it connects again. The
-/// notifications port raises the owner's "Cannot connect to <name>", as the
+/// incompatible version), once per reason until it connects again.
+/// `notifications::peer_refused` raises the owner's notice from it, as the
 /// TypeScript server did: source `system`, kind `failure`, urgency
 /// `normal`, title `Cannot connect to <name>`, body `reason`, dedupe key
 /// `host-refused:<name>`.

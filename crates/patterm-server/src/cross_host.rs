@@ -1075,8 +1075,8 @@ pub async fn tell_unpaired(peers: &Peers, unpaired: Unpaired) {
     }
 }
 
-/// A message from a local agent bounced. The notifications port raises the
-/// owner's notification from it, as the TypeScript server's
+/// A message from a local agent bounced. `notifications::peer_message_bounced`
+/// raises the owner's notification from it, as the TypeScript server's
 /// `deliveryFailed` did: for `process_id`, with `title` and `body`.
 #[derive(Clone, Debug, Event)]
 pub struct PeerMessageBounced {

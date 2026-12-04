@@ -179,6 +179,8 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(http::send_data_changes);
             events.listen(workbench::invalidate_on_change);
             events.listen(notifications::notifications_changed);
+            events.listen(notifications::peer_message_bounced);
+            events.listen(notifications::peer_refused);
             events.listen(notifications::activity::activity_changed);
             // After the notifications, which read a compaction's notice.
             events.listen(agents::compaction::activity_changed);
