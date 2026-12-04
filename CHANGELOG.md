@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `get_conversation_output` now reads an ended or otherwise non-live agent's linked imported history, scoped to its project and an exact native ID or proven canonical resume/session link, with history paging and the same limit, byte and cursor rules as live reads. A matching working directory or cwd-derived session mapping alone is not enough.
+- `get_conversation_output` now reads an ended or otherwise non-live agent's linked imported history, read from one bounded history snapshot per request, scoped to its project and an exact native ID with a known provider or a proven canonical resume/session link, with history paging and the same limit, byte and cursor rules as live reads. A matching working directory or cwd-derived session mapping alone is not enough.
 - The assistant accepts `send_message` from local agents, with 8 KB and six-per-sender-per-minute limits, a non-user heading, the sender's report-timer callbacks, and a durable sent record. A direct message is refused while an imported Focus setting is still on, until held delivery arrives.
 - `stay_quiet` lets any local agent end its turn without a finished notice; it resolves only that turn's notice and leaves other notifications alone.
 - Sidebar view options now include **Hide working**, hiding actively working agent families from the sidebar and rail until they finish or need your attention.

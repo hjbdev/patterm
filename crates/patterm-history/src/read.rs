@@ -651,12 +651,20 @@ impl Reader {
             .await
     }
 
+    /// A bounded read transaction for one non-live output request. The
+    /// identity and every history batch are read from this same snapshot, so
+    /// a writer commit between batches cannot mix versions.
+    pub async fn tail_view(&self) -> Result<TailView<'_>> {
+        Ok(TailView {
+            reader: self,
+            transaction: self.search_snapshot().await?,
+        })
+    }
+
     /// A session's imported conversation and its newest visible messages,
-    /// resolved and read in one snapshot so the identity cannot change
-    /// between the lookup and the page. Unlike [`Reader::conversation_for_session`],
-    /// this is scoped for output: an exact native ID in the project, or a
-    /// positively proven canonical resume/session link. A cwd-derived session
-    /// mapping is not enough.
+    /// resolved and read in one snapshot. This is the convenience form; one
+    /// output request uses [`Reader::tail_view`] to keep the whole request on
+    /// one snapshot.
     pub async fn tail_for_session(
         &self,
         project_id: &str,
@@ -666,13 +674,27 @@ impl Reader {
         limit: i64,
         before_seq: Option<i64>,
     ) -> Result<Tail> {
-        let mut snapshot = self.pool.begin().await?;
-        let id: Option<String> = sqlx::query_scalar(
+        self.tail_view()
+            .await?
+            .tail_for_session(
+                project_id, session_id, provider, resume_id, limit, before_seq,
+            )
+            .await
+    }
+
+    async fn output_conversation_id_in(
+        &self,
+        connection: &mut SqliteConnection,
+        project_id: &str,
+        session_id: &str,
+        provider: Option<&str>,
+        resume_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
             "select id from conversations
              where project_id = ?1
-               and (?3 = '' or provider = ?3)
                and (
-                 (?4 <> '' and provider_conversation_id = ?4)
+                 (?4 <> '' and ?3 <> '' and provider = ?3 and provider_conversation_id = ?4)
                  or (?4 = '' and session_id = ?2 and link_confidence = 1 and link_reason = ?5)
                )
              order by updated_at desc limit 1",
@@ -682,16 +704,8 @@ impl Reader {
         .bind(provider.unwrap_or_default())
         .bind(resume_id.unwrap_or_default())
         .bind(RESUME_REASON)
-        .fetch_optional(&mut *snapshot)
-        .await?;
-        let Some(id) = id else {
-            return Ok(Tail {
-                conversation: None,
-                messages: Vec::new(),
-                has_more: false,
-            });
-        };
-        self.tail_in(&mut snapshot, &id, limit, before_seq).await
+        .fetch_optional(&mut *connection)
+        .await?)
     }
 
     async fn tail_in(
@@ -902,6 +916,59 @@ impl Reader {
         .fetch_all(&self.pool)
         .await?;
         Ok(ImportStatus { batches, files })
+    }
+}
+
+/// One bounded read transaction for a non-live output request.
+pub struct TailView<'a> {
+    reader: &'a Reader,
+    transaction: Transaction<'static, Sqlite>,
+}
+
+impl TailView<'_> {
+    /// A session's imported conversation and its newest visible messages,
+    /// scoped by exact project plus native ID, or a canonical session link.
+    pub async fn tail_for_session(
+        &mut self,
+        project_id: &str,
+        session_id: &str,
+        provider: Option<&str>,
+        resume_id: Option<&str>,
+        limit: i64,
+        before_seq: Option<i64>,
+    ) -> Result<Tail> {
+        let id = self
+            .reader
+            .output_conversation_id_in(
+                &mut self.transaction,
+                project_id,
+                session_id,
+                provider,
+                resume_id,
+            )
+            .await?;
+        let Some(id) = id else {
+            return Ok(Tail {
+                conversation: None,
+                messages: Vec::new(),
+                has_more: false,
+            });
+        };
+        self.reader
+            .tail_in(&mut self.transaction, &id, limit, before_seq)
+            .await
+    }
+
+    /// A pinned conversation's newest visible messages in this view.
+    pub async fn tail(
+        &mut self,
+        conversation_id: &str,
+        limit: i64,
+        before_seq: Option<i64>,
+    ) -> Result<Tail> {
+        self.reader
+            .tail_in(&mut self.transaction, conversation_id, limit, before_seq)
+            .await
     }
 }
 

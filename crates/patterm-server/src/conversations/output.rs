@@ -99,6 +99,7 @@ struct Loader<'a> {
     process_id: &'a str,
     live: Option<&'a Agents>,
     history: Option<&'a History>,
+    history_view: Option<patterm_history::TailView<'a>>,
     project_id: &'a str,
     session_id: Option<&'a str>,
     provider: Option<&'a str>,
@@ -145,9 +146,14 @@ impl Loader<'_> {
                             Some(key) => Some(key.parse::<i64>().map_err(|_| refused(EXPIRED))?),
                             None => None,
                         };
+                        if self.history_view.is_none() {
+                            self.history_view = Some(history.reader().tail_view().await?);
+                        }
                         if let Some(session_id) = self.session_id {
-                            let tail = history
-                                .reader()
+                            let tail = self
+                                .history_view
+                                .as_mut()
+                                .expect("the history view was opened")
                                 .tail_for_session(
                                     self.project_id,
                                     session_id,
@@ -223,6 +229,7 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
         process_id: &process.id,
         live: live.then_some(agents),
         history: input.history,
+        history_view: None,
         project_id: &process.project_id,
         session_id: process.session_id.as_deref(),
         provider: process.harness.as_deref(),
@@ -349,6 +356,9 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
         None
     };
 
+    // The history view is no longer needed once the page and latest answer
+    // are read; release the bounded snapshot before the app-side reads.
+    loader.history_view = None;
     let conversation_id = loader.conversation_id.clone();
     let imported_at = loader.imported_at.clone();
     let snapshot = loader.snapshot.as_ref();
