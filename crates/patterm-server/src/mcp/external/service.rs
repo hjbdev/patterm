@@ -89,7 +89,10 @@ impl External {
             announce(&changed_context);
         });
         let tokens = Tokens::with_options(
-            Arc::new(SqliteCredentials(context.clone())),
+            Arc::new(SqliteCredentials {
+                context: context.clone(),
+                vault: laravel::resolve::<crate::secrets::Secrets>().await?.vault(),
+            }),
             Arc::clone(&source),
             TokensOptions {
                 on_changed: Some(on_changed),

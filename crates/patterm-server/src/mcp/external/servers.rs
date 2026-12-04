@@ -2,9 +2,14 @@
 //! and the importer do, and which reach a launch or code mode. Every
 //! enabled server reaches every harness; `harnesses` is kept only so the
 //! importer copies rows unchanged.
+//!
+//! `env`, `headers` and `oauth_client_secret` are sealed by the vault for
+//! `mcp_servers/<id>/<column>` (CONVENTIONS, "Sealed values"). [`Row`] holds
+//! them opened; only [`save`] writes them, sealed before the query is built.
+//! An empty map is stored as null, so a server without secrets needs no key.
 
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use laravel::db;
 use patterm_mcp_client::{Auth, Delivery, ServerConfig, Transport};
@@ -16,6 +21,12 @@ use regex::Regex;
 
 use crate::database::{APP, APP_READ};
 use crate::mcp::refused;
+use crate::secrets::Secrets;
+use crate::secrets::vault::Vault;
+
+pub const TABLE: &str = "mcp_servers";
+/// The sealed columns.
+pub const SEALED: [&str; 3] = ["env", "headers", "oauth_client_secret"];
 
 /// Every harness, as today's rows list them.
 const HARNESSES: &str = r#"["claude","codex","opencode","agy"]"#;
@@ -27,8 +38,8 @@ static VARIABLE: LazyLock<Regex> =
 static HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$").expect("valid"));
 
-/// One `mcp_servers` row.
-#[derive(Clone, Debug, db::FromRow)]
+/// One `mcp_servers` row, its secrets opened. Its `Debug` leaves them out.
+#[derive(Clone)]
 pub struct Row {
     pub id: String,
     pub name: String,
@@ -46,6 +57,92 @@ pub struct Row {
     pub delivery: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl std::fmt::Debug for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Row")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("transport", &self.transport)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The row as stored, its secrets sealed.
+#[derive(db::FromRow)]
+struct Stored {
+    id: String,
+    name: String,
+    transport: String,
+    command: Option<String>,
+    args: String,
+    env: Option<Vec<u8>>,
+    url: Option<String>,
+    headers: Option<Vec<u8>>,
+    auth: String,
+    oauth_client_id: Option<String>,
+    oauth_client_secret: Option<Vec<u8>>,
+    oauth_scopes: Option<String>,
+    enabled: i64,
+    delivery: String,
+    created_at: String,
+    updated_at: String,
+}
+
+impl Stored {
+    fn open(self, vault: &Vault) -> Row {
+        let open = |column: &str, sealed: Option<Vec<u8>>| {
+            let sealed = sealed?;
+            vault
+                .open_field(TABLE, &self.id, column, &sealed)
+                .inspect_err(|error| {
+                    tracing::warn!(server_id = %self.id, column, %error, "could not open an MCP server's secret");
+                })
+                .ok()
+        };
+        let env = open("env", self.env.clone()).unwrap_or_else(|| "{}".into());
+        let headers = open("headers", self.headers.clone()).unwrap_or_else(|| "{}".into());
+        let oauth_client_secret = open("oauth_client_secret", self.oauth_client_secret.clone());
+        Row {
+            id: self.id,
+            name: self.name,
+            transport: self.transport,
+            command: self.command,
+            args: self.args,
+            env,
+            url: self.url,
+            headers,
+            auth: self.auth,
+            oauth_client_id: self.oauth_client_id,
+            oauth_client_secret,
+            oauth_scopes: self.oauth_scopes,
+            enabled: self.enabled,
+            delivery: self.delivery,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// Seals a column for `id`; an empty map or no value is stored as null.
+pub fn seal(
+    vault: &Vault,
+    id: &str,
+    column: &str,
+    value: Option<&str>,
+) -> laravel::Result<Option<Vec<u8>>> {
+    match value {
+        None | Some("{}") => Ok(None),
+        Some(text) => vault
+            .seal_field(TABLE, id, column, text)
+            .map(Some)
+            .map_err(|error| laravel::Error::msg(error.to_string())),
+    }
+}
+
+async fn vault() -> laravel::Result<Arc<Vault>> {
+    Ok(laravel::resolve::<Secrets>().await?.vault())
 }
 
 macro_rules! select {
@@ -153,10 +250,14 @@ fn json_or_default<T: serde::de::DeserializeOwned + Default>(text: &str) -> T {
 
 /// Every server, by name.
 pub async fn list() -> laravel::Result<Vec<Row>> {
-    db::connection(APP_READ)?
+    let vault = vault().await?;
+    Ok(db::connection(APP_READ)?
         .query(select!("order by name collate nocase"))
-        .select_as::<Row>()
-        .await
+        .select_as::<Stored>()
+        .await?
+        .into_iter()
+        .map(|stored| stored.open(&vault))
+        .collect())
 }
 
 pub async fn find(id: &str) -> laravel::Result<Option<Row>> {
@@ -165,11 +266,13 @@ pub async fn find(id: &str) -> laravel::Result<Option<Row>> {
 
 /// On `connection`: a write transaction reads its own rows on `APP`.
 async fn find_on(connection: &str, id: &str) -> laravel::Result<Option<Row>> {
-    db::connection(connection)?
+    let vault = vault().await?;
+    Ok(db::connection(connection)?
         .query(select!("where id = ?"))
         .bind(id)
-        .select_one_as::<Row>()
-        .await
+        .select_one_as::<Stored>()
+        .await?
+        .map(|stored| stored.open(&vault)))
 }
 
 pub async fn get(id: &str) -> laravel::Result<Row> {
@@ -187,11 +290,13 @@ pub async fn find_by_name(name: &str) -> laravel::Result<Option<Row>> {
 }
 
 async fn find_by_name_on(connection: &str, name: &str) -> laravel::Result<Option<Row>> {
-    db::connection(connection)?
+    let vault = vault().await?;
+    Ok(db::connection(connection)?
         .query(select!("where name = ? collate nocase"))
         .bind(name)
-        .select_one_as::<Row>()
-        .await
+        .select_one_as::<Stored>()
+        .await?
+        .map(|stored| stored.open(&vault)))
 }
 
 /// Enabled servers a harness gets natively at launch. Harnesses that use
@@ -364,6 +469,7 @@ pub async fn save(input: SaveMcpServer) -> laravel::Result<(Row, bool)> {
     }
     let id = input.id.clone();
     let checked = check(input)?;
+    let vault = vault().await?;
     db::transaction(async |_| {
         let connection = db::connection(APP)?;
         let existing = match &id {
@@ -385,6 +491,14 @@ pub async fn save(input: SaveMcpServer) -> laravel::Result<(Row, bool)> {
             || format!("mcpsrv_{}", laravel::str::uuid()),
             |row| row.id.clone(),
         );
+        let env = seal(&vault, &id, "env", Some(&checked.env))?;
+        let headers = seal(&vault, &id, "headers", Some(&checked.headers))?;
+        let client_secret = seal(
+            &vault,
+            &id,
+            "oauth_client_secret",
+            checked.oauth_client_secret.as_deref(),
+        )?;
         let query = if existing.is_some() {
             "update mcp_servers set name = ?1, transport = ?2, command = ?3, args = ?4, env = ?5,
                url = ?6, headers = ?7, auth = ?8, oauth_client_id = ?9, oauth_client_secret = ?10,
@@ -402,12 +516,12 @@ pub async fn save(input: SaveMcpServer) -> laravel::Result<(Row, bool)> {
             .bind(checked.transport)
             .bind(&checked.command)
             .bind(&checked.args)
-            .bind(&checked.env)
+            .bind(env)
             .bind(&checked.url)
-            .bind(&checked.headers)
+            .bind(headers)
             .bind(checked.auth)
             .bind(&checked.oauth_client_id)
-            .bind(&checked.oauth_client_secret)
+            .bind(client_secret)
             .bind(&checked.oauth_scopes)
             .bind(HARNESSES)
             .bind(i64::from(checked.enabled))
