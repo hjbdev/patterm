@@ -1,0 +1,164 @@
+# The M8 importer
+
+PLAN M8 step 4: one command turns a stopped TypeScript data directory into a
+Rust one. It covers `app.db`, `history.db` and the manifest files. Step 5,
+the swap, is a later phase of the same command.
+
+```sh
+patterm-server import SOURCE_DIR TARGET_DIR [--reserve-gib N] [--rehearsal]
+patterm-server import --cutover --ts-stopped --swap   # live data directory only
+```
+
+## Safety
+
+- **Source:** read only, from `mode=ro` connections. The importer holds the
+  source's `runtime.lock.db` for the whole run, by the TypeScript
+  `ApplicationLock` protocol, so a TS server that is still running makes it
+  fail and one can't start mid-import. That lock file is the only thing
+  written in the source directory.
+- **Live directory:** the command refuses if either directory resolves to the
+  configured data directory (default `~/.local/share/patterm-server`). It
+  goes ahead only with `--cutover --ts-stopped`, the flags the runbook will
+  use. A source that holds plaintext secrets is never copied anywhere except
+  the staging directory, created with mode 0700.
+- **Staging:** writes go to `TARGET_DIR.partial/`, under
+  `TARGET_DIR.import-lock`. An fsynced phase marker records each step:
+  `staging`, then `verified`, then `published`, then `swapped`. A run that
+  finds `staging` left behind discards it and starts again. At `verified` or
+  later, the run picks up from the next step.
+- **Publishing:** a rename that does not replace an existing target, followed
+  by an fsync of the parent directory. The free-disk reserve is checked
+  before every write transaction.
+
+## Shared pieces
+
+The history importer (`patterm/rr-m8-history-import`, eb2ad087) already has
+the lock, alias refusal, refusal of existing targets and stale WAL, the disk
+reserve, staged publish and table digests. These move unchanged into a small
+new crate, **`patterm-staging`**, which depends only on std and sqlx.
+- `patterm-history::import` keeps its logic and calls these helpers. When the
+  held branch rebases, it drops its copies, about 150 lines.
+- `patterm-server::import` owns the orchestration, because it needs the
+  server's migrations and its vault. It calls the history importer with
+  `TARGET_DIR.partial/history.db` as the target.
+
+## `app.db`
+
+Staging is built by the Rust migrations. Rows are then copied table by table
+in `rowid` or primary-key pages, in bounded transactions, parents before
+children. Triggers are disabled during the copy, and `context_revision` is
+copied as it is. The table list is a manifest keyed to COVERAGE's rows.
+**Every source table must have an entry.** A table with no entry, or a
+nonempty table marked *seam*, fails the run. `--rehearsal` reports those
+tables instead of failing.
+
+| Disposition | Tables |
+|---|---|
+| **Carry, as is** (both schemas match column for column today) | assistant_memory, decisions, external_references, figure_templates, mcp_tool_permissions, memory_review_marks, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees |
+| **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, todo_leases (all below) |
+| **Rebuild** | app_artifacts_fts and its row map (from content, in bounded commits), migrations (the source ledger is recorded in the report), sqlite_sequence, sqlite_stat1 |
+| **Drop if empty, otherwise refuse** | the legacy history tables (conversation_deletions, conversation_import_batches, conversation_import_files, conversation_import_watermarks, conversation_messages, conversations), diff_snapshots, revisions |
+| **Seam: rows exist, owner unmerged** | M4 part 2: harness_installations (rebuild), notifications, integrated_submissions, integrated_held_prompts, opencode_pending_prompts, sessions and processes runtime columns (900001/900002). Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages. Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. **No branch yet:** assistant_inbox, auto_summary_enrollments, auto_summary_memory, push_subscriptions, routines, routine_runs, projects.snoozed_until, and the processes auto-summary, snooze and auto_status columns |
+
+Each seam is filled in as its migrations land. It takes the PLAN treatment
+from DISPOSITION and is verified the same way as every other table.
+
+## Transforms
+
+- **Agents still running** (live copy: 102 processes, 75 open sessions) are
+  marked exited, the way TS's `ReconcileRuntimeAction` does after a reboot:
+  - `status` becomes `exited`, or `failed` when there's a nonzero exit code;
+  - `exited_at` is set to the cutover time;
+  - `pty_process_id` is cleared;
+  - the open sessions get `exited_at`.
+
+  `resume_id` and `resume_status` stay unchanged, so the agents can be
+  resumed natively.
+- **Typed state from `argv`.** This follows `resolveSessionRuntimeState`:
+  - Structured `runtime_state` wins.
+  - Otherwise, when `argv[1]` names a supervised host kind, positions 0–4
+    give the executable, host kind, socket, PID and config path, and
+    `--patterm-hibernated` marks a hibernated session.
+  - The result goes into `sessions.runtime_state`. The socket, PID and config
+    path are then cleared, because they died with the host. The executable,
+    resumability and hibernation are kept.
+  - Packed bookkeeping is removed from `processes.argv`. Real command argv is
+    left alone.
+  - Argv positions may carry identities, so they're treated as secrets and
+    never logged.
+- **`runtime_timers`** are carried with their absolute deadlines, statuses
+  and host-qualified watches (`host_<uuid>:process_id`). Watches on agents
+  that were stopped follow TS's after-reboot rules when the server starts.
+  The importer settles nothing itself: M4 owns the restart hand-over, so a
+  timer that is overdue fires once.
+- **`peer_messages`** are settled on the staging copy, never the source,
+  per PEER-V3.md:
+  - outbound, never attempted: `bounced`, "Patterm was upgraded before this
+    message was sent.";
+  - outbound, attempted: `uncertain`;
+  - inbound, still `queued`: `uncertain`.
+
+  The report lists each row by ID and outcome. Verification asserts that no
+  row is left `queued` in either direction. The live copy has none queued
+  today.
+- **Settled, never replayed:**
+  - `integrated_submissions` and `opencode_pending_prompts` stay `uncertain`
+    or `dropped`;
+  - interrupted `routine_runs` are marked failed with a recovery note;
+  - `todo_leases` held by ended owners are released.
+
+## Credentials, sealed before staging
+
+Values are sealed in memory, so plaintext never reaches the staging
+database or its WAL. If the source has no `secrets.key`, a fresh key is
+written with mode 0600.
+
+| Source | Sealed as |
+|---|---|
+| `mcp_server_credentials.tokens`, `.client_information`, `.discovery_state` | BLOB, AAD `<server_id>/<column>` |
+| `mcp_servers.env`, `.headers`, `.oauth_client_secret` | BLOB, AAD `<server_id>/<column>` |
+| `paired_hosts.credential` | BLOB, AAD `host_id` (PEER-V3) |
+| `discord-tokens.json` (keyed by bot) | a vault row per bot. The file is not copied. |
+
+**This changes M7.** The Rust MCP registry and credential store currently
+read and write these columns as plaintext text, because I assumed the
+importer would copy them as they are. This branch adds a migration that
+retypes the columns to BLOB, and moves the adapters to seal and open. That
+keeps the Rust server's own writes sealed as well.
+
+**Decision for you: the AAD.** PLAN says the AAD is the record ID. For rows
+with several sealed columns, I'm proposing `<id>/<column>`, so one column's
+ciphertext can't be pasted into another column of the same row.
+`paired_hosts` keeps `host_id`, as PEER-V3 fixes it.
+
+**`telemetry.v1.apiKey`** is a PostHog project ingestion key, which is
+public by design, so it's carried unsealed. `server-access.json`,
+`push-vapid.json` and the proxy files are copied with mode 0600, as they are
+today.
+
+## Files
+
+These are copied per PLAN's manifest:
+- each file is hashed and checked after the copy;
+- symlinks are refused;
+- permission modes are kept;
+- anything in the "not copied" list is skipped by name.
+
+Missing optional files, such as `discord-tokens.json` or `models/`, are
+reported, not treated as errors.
+
+## Verification, before `verified` is written
+
+- **Coverage:** every source table and every manifest file has an outcome.
+- **Carried tables:** row counts and per-column digests are compared with the
+  source, using `patterm-staging`'s `TableDigest`. The comparison keeps
+  storage class, null versus empty, and bytes.
+- **Transformed tables:** counts are compared. Every change is accounted for
+  by the transform's own log, such as rows marked exited or messages settled.
+- **Sealed values:** each one opens to its source bytes.
+- **Database checks:** `foreign_key_check` passes, `integrity_check` passes,
+  and the FTS index passes its integrity check against the content.
+- **Cross-database links:** session ↔ conversation and import-source IDs are
+  validated against the staged `history.db`.
+- **Report:** JSON with times, peak disk and WAL, the outcome of every table
+  and file, and the source schema ledger. It contains no values.
