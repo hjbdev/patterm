@@ -17,8 +17,10 @@ libc = "0.2"
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
 # Watches history sources for new transcripts.
 notify = { version = "8", default-features = false }
+patterm-llama = { workspace = true, optional = true }
 regex = { workspace = true }
 serde = { workspace = true }
+ts-rs = { workspace = true }
 # preserve_order: metadata is flattened for search in JSON.parse key order.
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = { workspace = true }
@@ -26,8 +28,20 @@ sqlx = { workspace = true, features = ["runtime-tokio", "migrate", "macros"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-uuid = { version = "1", features = ["v4"] }
+uuid = { workspace = true }
 zstd = { version = "0.13", default-features = false, features = ["zdict_builder"] }
+
+[features]
+# Semantic search: embeddings through llama.cpp. Off by default, so crates
+# that only parse or read history don't build llama.cpp.
+semantic = ["dep:patterm-llama"]
+
+[[test]]
+name = "semantic"
+required-features = ["semantic"]
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

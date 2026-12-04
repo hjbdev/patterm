@@ -1,6 +1,7 @@
 // The typed client API. Request and response types come from Rust
-// (crates/patterm-protocol) through ./generated, which `mbx test -p
-// patterm-protocol` rewrites.
+// (crates/patterm-protocol, and crates/patterm-history for history records)
+// through ./generated, which `mbx test -p patterm-protocol -p
+// patterm-history --lib` rewrites.
 import type { AgentCloseAnswer, AgentCommand, AgentConfigure, AgentRestart, AgentRestarted, AgentConversation, AgentDelivery, AgentFormReply, AgentGoal, AgentNew, AgentNewStarted, AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentSend, AgentSent, AgentTask, FilesQuery, TaskOutputQuery, WorktreeFile } from './generated/agents';
 import type { OlderPage } from './generated/conversation';
 import type { RemoteAccess, RemoteAccessSaved, RemoteAccessView } from './generated/remote';
@@ -13,6 +14,8 @@ import type { CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, N
 import type { PushPublicKey, PushSubscribe, PushSubscriptionSummary, PushUnsubscribe, PushUnsubscribed } from './generated/push';
 import type { HarnessList, HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted, TranscriptImage } from './generated/harnesses';
 import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
+import type { ConversationList, ConversationPage, Families, FamilySearch, MediaData, MediaList } from './generated/history';
+import type { HistoryFamiliesQuery, HistoryListQuery, HistoryPageQuery, HistoryResume, HistoryResumed, HistorySearchQuery, MediaQuery } from './generated/historyQueries';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
@@ -33,6 +36,8 @@ import type {
 import type { BotRelayState, BotSettings, BotStart, BotState, BotStates, BotsOverview, SavedBots } from './generated/bots';
 import type { RoutineChanges, RoutineDeleted, RoutineList, RoutineLogQuery, RoutineRecord, RoutineRunRecord, RoutineRuns } from './generated/routines';
 import type { SetTimer, Timer } from './generated/timers';
+import type { TelemetryAccepted, TelemetryFeedback, TelemetryRecord, TelemetrySettings, TelemetrySettingsUpdate } from './generated/telemetry';
+import type { UsagePlanSettings, UsageSummary } from './generated/usage';
 import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
 import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
 
@@ -42,6 +47,15 @@ export class ApiRequestError extends Error {
     this.name = 'ApiRequestError';
   }
 }
+
+// The Rust server's page advertises its typed API. A TypeScript-served page
+// or Electron has no marker, so its calls keep the MCP tool path.
+export const typedApi = (): boolean => window.patterm.typedApi === true;
+
+// One transport per backend: the typed route on a Rust page, the legacy MCP
+// tool elsewhere. A failed call is never retried on the other transport.
+const legacy = <T>(tool: string, args: unknown = {}): Promise<T> =>
+  window.patterm.call(tool, args) as Promise<T>;
 
 // A failed request's message: the Rust server sends `message`, the
 // TypeScript server `error`.
@@ -368,4 +382,60 @@ export const updatesApi = {
 export const browserApi = {
   state: (processId: string) => apiRequest<BrowserState>('GET', `/api/browser/${id(processId)}/state`),
   frame: (processId: string, after: number) => apiRequest<BrowserFrame>('GET', `/api/browser/${id(processId)}/frame?after=${after}`)
+
+};
+
+// This host's imported conversation history. A paired host's records keep
+// using its tools until pairing moves to the typed API; a TypeScript-served
+// page keeps the tool path for this host too.
+export const historyApi = {
+  list: (projectId: string, input: HistoryListQuery = {}) => typedApi()
+    ? apiRequest<ConversationList>('GET', `${project(projectId)}/history${query(input)}`)
+    : legacy<ConversationList>('history_list', { project_id: projectId, ...input }),
+  families: (projectId: string, input: HistoryFamiliesQuery = {}) => typedApi()
+    ? apiRequest<Families>('GET', `${project(projectId)}/history/families${query(input)}`)
+    : legacy<Families>('history_families', { project_id: projectId, ...input }),
+  search: (projectId: string, input: HistorySearchQuery) => typedApi()
+    ? apiRequest<FamilySearch>('GET', `${project(projectId)}/history/search${query(input)}`)
+    : legacy<FamilySearch>('history_search', { project_id: projectId, ...input }),
+  conversation: (conversationId: string, input: HistoryPageQuery = {}) => typedApi()
+    ? apiRequest<ConversationPage>('GET', `/api/history/conversations/${id(conversationId)}${query(input)}`)
+    : legacy<ConversationPage>('history_get', { conversation_id: conversationId, ...input }),
+  // Continues a conversation as a live agent, replacing an empty tab.
+  resume: (input: HistoryResume) => typedApi()
+    ? apiRequest<HistoryResumed>('POST', '/api/history/resume', input)
+    : legacy<HistoryResumed>('history_resume', input),
+  media: (projectId: string, input: MediaQuery = {}) => typedApi()
+    ? apiRequest<MediaList>('GET', `${project(projectId)}/media${query(input)}`)
+    : legacy<MediaList>('media_list', { project_id: projectId, ...input }),
+  mediaData: (projectId: string, sha256: string) => typedApi()
+    ? apiRequest<MediaData>('GET', `${project(projectId)}/media/${id(sha256)}`)
+    : legacy<MediaData>('media_get', { project_id: projectId, sha256 })
+};
+
+export const usageApi = {
+  summary: (days: number) => typedApi()
+    ? apiRequest<UsageSummary>('GET', `/api/usage${query({ days })}`)
+    : legacy<UsageSummary>('usage_summary', { days }),
+  plans: () => typedApi()
+    ? apiRequest<UsagePlanSettings>('GET', '/api/settings/usage-plans')
+    : legacy<UsagePlanSettings>('settings_usage_plans_get'),
+  updatePlans: (settings: UsagePlanSettings) => typedApi()
+    ? apiRequest<UsagePlanSettings>('PUT', '/api/settings/usage-plans', settings)
+    : legacy<UsagePlanSettings>('settings_usage_plans_update', settings)
+};
+
+export const telemetryApi = {
+  settings: () => typedApi()
+    ? apiRequest<TelemetrySettings>('GET', '/api/settings/telemetry')
+    : legacy<TelemetrySettings>('settings_telemetry_get'),
+  update: (settings: TelemetrySettingsUpdate) => typedApi()
+    ? apiRequest<TelemetrySettings>('PUT', '/api/settings/telemetry', settings)
+    : legacy<TelemetrySettings>('settings_telemetry_update', settings),
+  record: (report: TelemetryRecord) => typedApi()
+    ? apiRequest<TelemetryAccepted>('POST', '/api/telemetry/record', report)
+    : legacy<TelemetryAccepted>('telemetry_record', report),
+  feedback: (feedback: TelemetryFeedback) => typedApi()
+    ? apiRequest<TelemetryAccepted>('POST', '/api/telemetry/feedback', feedback)
+    : legacy<TelemetryAccepted>('telemetry_feedback', feedback)
 };

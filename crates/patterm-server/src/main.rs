@@ -19,6 +19,7 @@ use patterm_server::agents::Agents;
 use patterm_server::config::ServerConfig;
 use patterm_server::harness::Harnesses;
 use patterm_server::harnesses::models::ModelCatalog;
+use patterm_server::history::HistoryService;
 use patterm_server::hosts::Supervisor;
 use patterm_server::lifecycle::Lifecycle;
 use patterm_server::mcp::external::service::External;
@@ -60,8 +61,11 @@ fn main() -> ExitCode {
             Some("migrate") => migrate().await.map(|()| 0),
             Some("migrate:status") => migration_status().await.map(|()| 0),
             Some("import") => import(std::env::args().skip(2).collect()).await.map(|()| 0),
+            Some("import:history") => import_history(std::env::args().skip(2).collect())
+                .await
+                .map(|()| 0),
             Some(other) => Err(anyhow::anyhow!(
-                "unknown command `{other}`; use serve, migrate, migrate:status or import"
+                "unknown command `{other}`; use serve, migrate, migrate:status, import or import:history"
             )),
         }
     });
@@ -73,6 +77,57 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+const HISTORY_IMPORT_USAGE: &str =
+    "usage: patterm-server import:history SOURCE TARGET [--bucket 0-19] [--reserve-gib N]";
+
+/// `import:history`: imports a TypeScript server's `history.db` into a new
+/// database in the compressed layout and verifies it, for the cutover (PLAN
+/// M8 step 4). The source is only read. Prints the import's report as JSON.
+async fn import_history(args: Vec<String>) -> anyhow::Result<()> {
+    let mut paths = Vec::new();
+    let mut selection = patterm_history::Selection::All;
+    let mut reserve_gib: u64 = 8;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .ok_or_else(|| anyhow::anyhow!("{name} needs a value\n{HISTORY_IMPORT_USAGE}"))
+        };
+        match arg.as_str() {
+            "--bucket" => {
+                let bucket: u64 = value("--bucket")?.parse().context(HISTORY_IMPORT_USAGE)?;
+                anyhow::ensure!(bucket < 20, "{HISTORY_IMPORT_USAGE}");
+                selection = patterm_history::Selection::Bucket(bucket);
+            }
+            "--reserve-gib" => {
+                reserve_gib = value("--reserve-gib")?
+                    .parse()
+                    .context(HISTORY_IMPORT_USAGE)?;
+            }
+            flag if flag.starts_with("--") => {
+                anyhow::bail!("unknown option {flag}\n{HISTORY_IMPORT_USAGE}")
+            }
+            path => paths.push(std::path::PathBuf::from(path)),
+        }
+    }
+    let [source, target] =
+        <[_; 2]>::try_from(paths).map_err(|_| anyhow::anyhow!(HISTORY_IMPORT_USAGE))?;
+    anyhow::ensure!(source.is_file(), "{} is not a file", source.display());
+    // No Patterm server may use the target's data directory meanwhile.
+    let directory = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let lock = RuntimeLock::acquire(directory)
+        .await
+        .context("stop the Patterm server that uses the target's directory first")?;
+    let imported = patterm_history::import(&source, &target, selection, reserve_gib << 30).await;
+    lock.release().await;
+    let report = imported.context("importing history failed")?;
+    println!("{report}");
+    Ok(())
 }
 
 /// Everything before serving: the lock, then the files it guards, then the
@@ -170,6 +225,43 @@ async fn serve() -> anyhow::Result<u8> {
     let sockets = application.resolve::<Sockets>().await;
     let terminals = application.resolve::<Terminals>().await;
     start_terminals(&application, &terminals, &sockets).await?;
+    let history = application.resolve::<HistoryService>().await;
+    let history = application
+        .scope(async || {
+            history
+                .start(&config.data_dir, &config.history_home, true)
+                .await
+        })
+        .await
+        .map_err(failed("conversation history could not open"))?;
+    let usage = application
+        .scope(async || Ok::<_, laravel::Error>(laravel::task::spawn(patterm_server::usage::run())))
+        .await
+        .map_err(failed("usage could not start"))?;
+    let telemetry = application
+        .resolve::<patterm_server::telemetry::Telemetry>()
+        .await;
+    telemetry.set_channels(
+        application
+            .routes()
+            .iter()
+            .filter(|route| route.uri.starts_with("/api/"))
+            .flat_map(|route| {
+                route
+                    .methods
+                    .iter()
+                    .filter(|method| *method != "HEAD")
+                    .map(|method| format!("{method} {}", route.uri))
+            })
+            .collect(),
+    );
+    let telemetry_loop = application
+        .scope(async || {
+            let telemetry = laravel::resolve::<patterm_server::telemetry::Telemetry>().await?;
+            Ok::<_, laravel::Error>(laravel::task::spawn(async move { telemetry.run().await }))
+        })
+        .await
+        .map_err(failed("telemetry could not start"))?;
     let tools = application.resolve::<mcp::Tools>().await;
     let mcp_path = config.mcp_socket();
     let mcp_socket = application
@@ -338,6 +430,8 @@ async fn serve() -> anyhow::Result<u8> {
     if tokio::time::timeout(DRAIN, stopped).await.is_err() {
         tracing::warn!("agent browsers did not stop in time");
     }
+    history.stop().await;
+    usage.abort();
     stop.send_replace(true);
     let drained = tokio::time::timeout(DRAIN, async {
         sockets.stop().await;
@@ -353,6 +447,20 @@ async fn serve() -> anyhow::Result<u8> {
     if drained.is_err() {
         tracing::warn!("requests were still running after {DRAIN:?}; stopping anyway");
     }
+    // What was counted before the stop is sent, within the send's timeout.
+    let sent = application
+        .scope(async || {
+            telemetry.stop().await;
+            Ok::<_, laravel::Error>(())
+        })
+        .await;
+    if let Err(error) = sent {
+        tracing::debug!(%error, "telemetry did not stop cleanly");
+    }
+    if let Err(error) = telemetry_loop.await {
+        tracing::debug!(%error, "the telemetry task failed");
+    }
+    history.close().await;
     application
         .resolve::<laravel::db::DatabaseManager>()
         .await

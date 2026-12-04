@@ -6,6 +6,8 @@
 //! with a trained zstd dictionary, and the FTS5 index reads them back through
 //! the `history_text` function that every connection registers.
 
+#[cfg(test)]
+mod bindings;
 mod codec;
 mod families;
 mod import;
@@ -13,12 +15,16 @@ mod ingest;
 mod js;
 mod link;
 mod media;
+mod parity;
 mod prose;
 mod read;
 mod redact;
 mod search;
+#[cfg(feature = "semantic")]
+pub mod semantic;
 mod sources;
 mod titles;
+mod usage;
 mod watch;
 mod write;
 
@@ -31,13 +37,16 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 use codec::Dictionaries;
 
-pub use families::{Families, FamiliesQuery, FamilyConversation, FamilyRoot, ParentLink};
+pub use families::{
+    Families, FamiliesQuery, FamilyConversation, FamilyHit, FamilyRoot, FamilySearch, ParentLink,
+};
 pub use import::{ImportReport, Selection, import};
 pub use ingest::{
     ImportInputs, ImportOutcome, ImportRequest, Progress, ResumeMark, Totals, Trigger,
 };
 pub use link::{LinkContext, LinkProject, LinkSession, LinkWorktree};
 pub use media::{MediaData, MediaItem, MediaList, MediaQuery, ResumedConversation};
+pub use parity::{SearchParity, check_search};
 pub use prose::label as prose_label;
 pub use read::{
     Archive, ArchiveQuery, Conversation, ConversationList, ConversationPage, GetQuery, ImportBatch,
@@ -56,6 +65,7 @@ pub fn iso_time(text: &str) -> Option<String> {
 
 pub use sources::{ParsedMessage, Source, SourceKind, default_sources, transcript_messages};
 pub use titles::SessionTitle;
+pub use usage::{RateLimit, RateLimitReading, SkillUses, ThreadRow, UsageGroup, UsageRow};
 pub use watch::{HistoryWatcher, SourceWatch, WatchOptions, WatchStatus};
 pub use write::{NewConversation, NewMessage, Writer};
 
@@ -74,6 +84,9 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("import check failed: {0}")]
     Verification(String),
+    #[cfg(feature = "semantic")]
+    #[error(transparent)]
+    Embedding(#[from] patterm_llama::Error),
 }
 
 impl From<sqlx::Error> for Error {
@@ -88,6 +101,26 @@ impl From<sqlx::Error> for Error {
         } else {
             Self::Database(error)
         }
+    }
+}
+
+impl Error {
+    /// Contention with another writer, which the caller retries, not a
+    /// failure.
+    pub fn is_busy(&self) -> bool {
+        let Self::Database(error) = self else {
+            return false;
+        };
+        error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| {
+                matches!(
+                    code & 0xff,
+                    libsqlite3_sys::SQLITE_BUSY | libsqlite3_sys::SQLITE_LOCKED
+                )
+            })
     }
 }
 
@@ -174,7 +207,7 @@ impl History {
 
     /// Refreshes planner statistics, as the TypeScript service did, then
     /// closes every connection, checkpointing the WAL.
-    pub async fn close(self) {
+    pub async fn close(&self) {
         if let Err(error) = sqlx::raw_sql("pragma optimize")
             .execute(&self.writer.pool)
             .await

@@ -605,7 +605,10 @@ pub const TOOLS: &[Tool] = &[
     later("agent_snooze", "M5"),
     later("agent_unsnooze", "M5"),
     later("agent_snooze_reminder_dismiss", "M5"),
-    // BROWSER_TOOLS: history and media.
+    // BROWSER_TOOLS: history and media. The Rust browser has no `/api/rpc`,
+    // so a linked project needs typed history routes that accept
+    // host-qualified IDs under the linked project's scope before any of these
+    // can leave `later`; a generic `/api/rpc` relay would widen this table.
     later("history_import", "M6"),
     later("history_import_status", "M6"),
     later("history_reset_imports", "M6"),

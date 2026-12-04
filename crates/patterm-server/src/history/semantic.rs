@@ -1,0 +1,291 @@
+//! Semantic history search on this host: the owner's setting, the model,
+//! and the loop that embeds history as imports change it.
+//!
+//! It is optional throughout. While it is off, the model is missing, or
+//! it is loading or failing, searches return keyword results alone, and
+//! imports never wait on it. The loop embeds one conversation at a time
+//! from history.db's queue, so its work is bounded by that queue, and the
+//! model unloads after ten idle minutes.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use patterm_history::History;
+use patterm_history::semantic::{
+    Embedder, EmbeddingCounts, IndexStep, PassageIndex, SEMANTIC_TIMEOUT, SemanticQuery,
+};
+use patterm_protocol::changes::ChangeTopic;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
+use crate::settings::Setting;
+
+const IDLE_POLL: Duration = Duration::from_secs(15);
+const WAITING_POLL: Duration = Duration::from_secs(5);
+const BUSY_RETRY: Duration = Duration::from_secs(2);
+const UNLOAD_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Off until the owner installs the model and turns it on. The setting
+/// belongs to this host, like its history.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticSearchSettings {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl Setting for SemanticSearchSettings {
+    const KEY: &'static str = "semantic_search.v1";
+    const CHANGES: &'static [ChangeTopic] = &[ChangeTopic::SemanticSearch];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexState {
+    Off,
+    Loading,
+    Indexing,
+    Waiting,
+    Idle,
+    Error,
+}
+
+struct State {
+    index: IndexState,
+    error: Option<String>,
+    embedder: Option<Arc<Embedder>>,
+    last_use: Instant,
+}
+
+pub struct Semantic {
+    history: Arc<History>,
+    model: PathBuf,
+    threads: u16,
+    passages: PassageIndex,
+    state: Mutex<State>,
+    /// Loads the model once for every caller waiting on it.
+    loading: tokio::sync::Mutex<()>,
+    wake: Notify,
+    stopped: AtomicBool,
+}
+
+impl Semantic {
+    pub fn new(history: Arc<History>, data_dir: &std::path::Path) -> Arc<Self> {
+        let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
+        Arc::new(Self {
+            history,
+            model: patterm_history::semantic::model_path(data_dir),
+            threads: u16::try_from((parallelism / 4).clamp(1, 4)).unwrap_or(1),
+            passages: PassageIndex::default(),
+            state: Mutex::new(State {
+                index: IndexState::Off,
+                error: None,
+                embedder: None,
+                last_use: Instant::now(),
+            }),
+            loading: tokio::sync::Mutex::new(()),
+            wake: Notify::new(),
+            stopped: AtomicBool::new(false),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn installed(&self) -> bool {
+        self.model.is_file()
+    }
+
+    async fn enabled(&self) -> bool {
+        crate::settings::read::<SemanticSearchSettings>()
+            .await
+            .is_ok_and(|settings| settings.enabled)
+            && self.installed()
+    }
+
+    /// Ends the embedding loop after the conversation it is embedding.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// History changed or the setting did: look at the queue again.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    pub fn index_state(&self) -> (IndexState, Option<String>) {
+        let state = self.state();
+        (state.index, state.error.clone())
+    }
+
+    pub async fn counts(&self) -> Option<EmbeddingCounts> {
+        self.history.reader().embedding_counts().await.ok()
+    }
+
+    fn set(&self, index: IndexState, error: Option<String>) {
+        let mut state = self.state();
+        state.index = index;
+        state.error = error;
+    }
+
+    /// The model, loading it if needed. `None` when it is off or failed.
+    async fn embedder(&self) -> Option<Arc<Embedder>> {
+        if let Some(embedder) = self.state().embedder.clone() {
+            return Some(embedder);
+        }
+        let _loading = self.loading.lock().await;
+        if let Some(embedder) = self.state().embedder.clone() {
+            return Some(embedder);
+        }
+        self.set(IndexState::Loading, None);
+        let model = self.model.clone();
+        let threads = self.threads;
+        let loaded = laravel::task::spawn_blocking(move || Embedder::load(&model, threads)).await;
+        match loaded {
+            Ok(Ok(embedder)) => {
+                let mut state = self.state();
+                state.embedder = Some(embedder.clone());
+                state.last_use = Instant::now();
+                Some(embedder)
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the embedding model could not load");
+                self.set(IndexState::Error, Some(error.to_string()));
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "loading the embedding model panicked");
+                self.set(IndexState::Error, Some(error.to_string()));
+                None
+            }
+        }
+    }
+
+    fn unload(&self) {
+        self.state().embedder = None;
+    }
+
+    /// The query and passages for a hybrid search, or `None` when semantic
+    /// search is off or can't embed the query within [`SEMANTIC_TIMEOUT`].
+    /// A model still loading at the deadline keeps loading for the next
+    /// search.
+    pub async fn query(self: &Arc<Self>, text: &str) -> Option<(Vec<f32>, Instant)> {
+        if !self.enabled().await {
+            return None;
+        }
+        let deadline = Instant::now() + SEMANTIC_TIMEOUT;
+        let this = self.clone();
+        let load = laravel::task::spawn(async move { this.embedder().await });
+        let embedder = tokio::time::timeout_at(deadline, load).await.ok()?.ok()??;
+        self.state().last_use = Instant::now();
+        let vector = embedder.query_vector(text, deadline).await?;
+        Some((vector, deadline))
+    }
+
+    pub fn semantic_query<'a>(&'a self, vector: &'a [f32], deadline: Instant) -> SemanticQuery<'a> {
+        SemanticQuery {
+            index: &self.passages,
+            vector,
+            deadline,
+        }
+    }
+
+    /// Embeds history until [`Semantic::stop`].
+    pub async fn run(self: Arc<Self>) {
+        let mut reconciled = false;
+        while !self.is_stopped() {
+            if !self.enabled().await {
+                self.unload();
+                self.set(IndexState::Off, None);
+                reconciled = false;
+                self.sleep(IDLE_POLL).await;
+                continue;
+            }
+            if !reconciled {
+                match self.history.writer().reconcile_embeddings().await {
+                    Ok(_) => reconciled = true,
+                    Err(error) => {
+                        self.failed(&error).await;
+                        continue;
+                    }
+                }
+            }
+            // An unloaded model stays unloaded until there's work for it.
+            let loaded = self.state().embedder.is_some();
+            if !loaded
+                && self
+                    .counts()
+                    .await
+                    .is_some_and(|counts| counts.pending == 0)
+            {
+                self.rest(IndexState::Idle, IDLE_POLL).await;
+                continue;
+            }
+            let Some(embedder) = self.embedder().await else {
+                // Loading failed; try again later or when woken.
+                self.sleep(UNLOAD_AFTER).await;
+                continue;
+            };
+            let step = self
+                .history
+                .embed_next(&embedder, || !self.is_stopped())
+                .await;
+            drop(embedder);
+            match step {
+                Ok(IndexStep::Idle) => {
+                    if let Err(error) = self.history.writer().collect_embedding_garbage().await {
+                        tracing::debug!(%error, "collecting unused vectors failed");
+                    }
+                    self.rest(IndexState::Idle, IDLE_POLL).await;
+                }
+                Ok(IndexStep::Waiting) => self.rest(IndexState::Waiting, WAITING_POLL).await,
+                Ok(_) => {
+                    let mut state = self.state();
+                    state.last_use = Instant::now();
+                    state.index = IndexState::Indexing;
+                    state.error = None;
+                }
+                Err(error) => self.failed(&error).await,
+            }
+        }
+    }
+
+    async fn failed(&self, error: &patterm_history::Error) {
+        if error.is_busy() {
+            self.sleep(BUSY_RETRY).await;
+            return;
+        }
+        tracing::warn!(%error, "semantic indexing failed");
+        self.set(IndexState::Error, Some(error.to_string()));
+        self.sleep(IDLE_POLL).await;
+    }
+
+    /// Waits for more work, unloading the model once it has idled long
+    /// enough.
+    async fn rest(&self, index: IndexState, poll: Duration) {
+        {
+            let mut state = self.state();
+            state.index = index;
+            state.error = None;
+            if state.last_use.elapsed() >= UNLOAD_AFTER {
+                state.embedder = None;
+            }
+        }
+        self.sleep(poll).await;
+    }
+
+    async fn sleep(&self, duration: Duration) {
+        let _ = tokio::time::timeout(duration, self.wake.notified()).await;
+    }
+}

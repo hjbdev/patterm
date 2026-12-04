@@ -1,0 +1,72 @@
+//! The embedding model and the vector format stored with its key.
+
+use std::path::{Path, PathBuf};
+
+/// llama.cpp's conversion of google/embeddinggemma-2, as the TypeScript
+/// installer downloads it.
+pub const MODEL_FILE: &str = "embeddinggemma-2-Q8_0.gguf";
+pub const MODEL_SHA256: &str = "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135";
+
+/// Prompts from the model's sentence-transformers configuration. Passages use
+/// the untitled document prompt so a renamed conversation keeps its vectors.
+pub(crate) const QUERY_PROMPT: &str = "task: search result | query: ";
+pub(crate) const DOCUMENT_PROMPT: &str = "title: none | text: ";
+
+/// Matryoshka truncation of the model's 768 floats, re-normalised.
+pub(crate) const DIMENSIONS: usize = 512;
+
+/// Names the model, prompts, dimensions and chunker the stored vectors came
+/// from: the first 16 hex digits of SHA-256 over
+/// `JSON.stringify([MODEL_SHA256, QUERY_PROMPT, DOCUMENT_PROMPT, 512, 1, 'mean-pool-l2'])`.
+pub const MODEL_KEY: &str = "bee42637390f8f4c";
+
+/// Where the installer puts the model in a data directory.
+pub fn model_path(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join("models")
+        .join("embeddinggemma-2")
+        .join(MODEL_FILE)
+}
+
+/// Truncates to [`DIMENSIONS`] and L2-normalises with a Float64 norm, or
+/// `None` for a vector that is not finite or has no length.
+pub(crate) fn prepare(raw: &[f32]) -> Option<Vec<f32>> {
+    let raw = raw.get(..DIMENSIONS)?;
+    if !raw.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let norm = raw
+        .iter()
+        .map(|value| f64::from(*value) * f64::from(*value))
+        .sum::<f64>()
+        .sqrt();
+    if !norm.is_finite() || norm == 0.0 {
+        return None;
+    }
+    Some(
+        raw.iter()
+            .map(|value| (f64::from(*value) / norm) as f32)
+            .collect(),
+    )
+}
+
+/// The stored layout: native-endian float32s with no header.
+pub(crate) fn to_blob(vector: &[f32]) -> Vec<u8> {
+    vector
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect()
+}
+
+pub(crate) fn from_blob(blob: &[u8]) -> Option<Vec<f32>> {
+    if blob.len() != DIMENSIONS * 4 {
+        return None;
+    }
+    Some(
+        blob.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_ne_bytes(*bytes))
+            .collect(),
+    )
+}
