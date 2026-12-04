@@ -584,12 +584,20 @@ pub async fn verify_credential(credential: &str) -> laravel::Result<Option<Grant
 #[derive(Default)]
 pub struct Codes {
     current: Mutex<Option<Code>>,
+    shown: std::sync::atomic::AtomicU64,
 }
 
 struct Code {
+    /// Tells this code from the ones shown before and after it.
+    serial: u64,
     hash: [u8; 32],
     expires_at: i64,
     attempts: u32,
+}
+
+/// A code that matched, to spend once the request passes its other checks.
+pub struct CheckedCode {
+    serial: u64,
 }
 
 impl Codes {
@@ -601,7 +609,12 @@ impl Codes {
             .map(|_| CODE_ALPHABET[rng.random_range(0..CODE_ALPHABET.len())] as char)
             .collect();
         let expires_at = Timestamp::now().as_millisecond() + CODE_LIFETIME_MS;
+        let serial = self
+            .shown
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         *self.lock() = Some(Code {
+            serial,
             hash: Sha256::digest(raw.as_bytes()).into(),
             expires_at,
             attempts: 0,
@@ -619,8 +632,8 @@ impl Codes {
 
     /// Checks `code` against the current one without spending it, so a
     /// request refused for another reason keeps it. Each wrong guess
-    /// counts, and a few discard the code. [`Codes::cancel`] spends it.
-    pub fn check(&self, code: &str) -> laravel::Result<()> {
+    /// counts, and a few discard the code. [`Codes::consume`] spends it.
+    pub fn check(&self, code: &str) -> laravel::Result<CheckedCode> {
         let mut current = self.lock();
         let Some(stored) = current
             .as_mut()
@@ -639,6 +652,25 @@ impl Codes {
             }
             return Err(invalid("The pairing code is incorrect."));
         }
+        Ok(CheckedCode {
+            serial: stored.serial,
+        })
+    }
+
+    /// Spends the code [`Codes::check`] matched, if it is still the one
+    /// shown and hasn't expired. The owner may have cancelled it or shown
+    /// a new one while the request was checked.
+    pub fn consume(&self, checked: &CheckedCode) -> laravel::Result<()> {
+        let mut current = self.lock();
+        let live = current.as_ref().is_some_and(|stored| {
+            stored.serial == checked.serial && stored.expires_at > Timestamp::now().as_millisecond()
+        });
+        if !live {
+            return Err(invalid(
+                "No pairing code is active on this host. Create a new code and try again.",
+            ));
+        }
+        *current = None;
         Ok(())
     }
 

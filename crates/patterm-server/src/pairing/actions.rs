@@ -252,9 +252,16 @@ pub async fn accept_pairing(peers: &Peers, body: Value) -> laravel::Result<PairA
     }
     let me = hosts::identity().await?;
     let _fence = peers.fence().await;
-    peers.codes().check(&request.code)?;
+    let checked = peers.codes().check(&request.code)?;
     let name = hosts::checked_pairing_host(&request.host_id, &request.name).await?;
-    peers.codes().cancel();
+    // The password may have been removed while the request was checked.
+    if super::pairing_blocked().await?.is_some() {
+        return Err(laravel::abort_with(
+            StatusCode::FORBIDDEN,
+            "This host is not accepting pairing.",
+        ));
+    }
+    peers.codes().consume(&checked)?;
     let credential = hosts::issue_grant(&request.host_id, &name).await?;
     // Pairing again replaces the host's earlier credential and its link.
     peers.retire(&request.host_id, super::CLOSE_REPLACED, "Re-paired");

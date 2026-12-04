@@ -945,6 +945,15 @@ impl Peers {
         if self.stopping() {
             return None;
         }
+        // The password may have been removed since the upgrade was admitted.
+        match pairing_blocked().await {
+            Ok(None) => {}
+            Ok(Some(_)) => return None,
+            Err(error) => {
+                laravel::report(error);
+                return None;
+            }
+        }
         let host_id = expected.host_id().to_owned();
         let dialed_by = match expected {
             Expected::Inbound(_) => host_id.clone(),
