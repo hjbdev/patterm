@@ -1,8 +1,9 @@
 //! Owner settings stored as JSON values in `app.db`'s `settings` table.
 //!
 //! Each setting type, from `patterm-protocol`, has one key. A missing or
-//! unreadable value reads as the setting's defaults; writes replace the whole
-//! value, as the TypeScript server's did.
+//! unreadable value reads as the setting's defaults. `update` replaces the
+//! whole value, as the TypeScript server's did; `modify` merges a partial
+//! change inside the writer transaction that writes it.
 
 use laravel::db;
 use patterm_protocol::changes::ChangeTopic;
@@ -45,12 +46,38 @@ impl Setting for IdleCompactionSettings {
 }
 
 pub async fn read<S: Setting>() -> laravel::Result<S> {
-    Ok(read_raw(S::KEY).await?.map_or_else(S::default, |json| {
+    read_on(APP_READ).await
+}
+
+async fn read_on<S: Setting>(connection: &str) -> laravel::Result<S> {
+    Ok(read_raw_on(connection, S::KEY).await?.map_or_else(S::default, |json| {
         serde_json::from_str(&json).unwrap_or_else(|error| {
             tracing::warn!(key = S::KEY, %error, "a stored setting no longer reads; using its defaults");
             S::default()
         })
     }))
+}
+
+/// Changes part of a setting: reads it, applies `change` and writes it back
+/// in one writer transaction, so a change made meanwhile is never
+/// overwritten. Returns the value before and after; clients hear of it only
+/// when it changed.
+pub async fn modify<S: Setting + PartialEq>(
+    change: impl FnOnce(&S) -> S + Send,
+) -> laravel::Result<(S, S)> {
+    let (before, after) = db::transaction(async |_| {
+        let before = read_on::<S>(APP).await?;
+        let after = change(&before);
+        if after != before {
+            store(S::KEY, &serde_json::to_string(&after)?).await?;
+        }
+        Ok((before, after))
+    })
+    .await?;
+    if after != before {
+        announce(S::CHANGES).await?;
+    }
+    Ok((before, after))
 }
 
 pub async fn update<S: Setting>(setting: S) -> laravel::Result<S> {
@@ -61,7 +88,11 @@ pub async fn update<S: Setting>(setting: S) -> laravel::Result<S> {
 /// The stored JSON text for `key`, for settings whose missing and
 /// unreadable values read differently.
 pub async fn read_raw(key: &str) -> laravel::Result<Option<String>> {
-    db::connection(APP_READ)?
+    read_raw_on(APP_READ, key).await
+}
+
+async fn read_raw_on(connection: &str, key: &str) -> laravel::Result<Option<String>> {
+    db::connection(connection)?
         .query("select value from settings where key = ?")
         .bind(key)
         .scalar()
@@ -70,6 +101,11 @@ pub async fn read_raw(key: &str) -> laravel::Result<Option<String>> {
 
 /// Replaces the value for `key`, then tells clients what it made stale.
 pub async fn write_raw(key: &str, json: &str, changes: &[ChangeTopic]) -> laravel::Result<()> {
+    store(key, json).await?;
+    announce(changes).await
+}
+
+async fn store(key: &str, json: &str) -> laravel::Result<()> {
     db::connection(APP)?
         .query(
             "insert into settings (key, value, updated_at) values (?, ?, ?)
@@ -80,6 +116,11 @@ pub async fn write_raw(key: &str, json: &str, changes: &[ChangeTopic]) -> larave
         .bind(crate::time::now_iso())
         .statement()
         .await?;
+    Ok(())
+}
+
+/// Tells clients what a change made stale.
+async fn announce(changes: &[ChangeTopic]) -> laravel::Result<()> {
     if !changes.is_empty() {
         DataChanged {
             topics: changes.to_vec(),

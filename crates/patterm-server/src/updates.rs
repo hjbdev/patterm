@@ -535,8 +535,10 @@ impl Updates {
         &self,
         change: UpdateSettingsChange,
     ) -> laravel::Result<UpdateState> {
-        let before = settings::read::<UpdateSettings>().await?;
-        let saved = settings::update(change.apply(&before)).await?;
+        // Merged where it's written, so a field another host or browser
+        // changed meanwhile survives, and `before` is what was replaced.
+        let (before, saved) =
+            settings::modify::<UpdateSettings>(|stored| change.apply(stored)).await?;
         let check = {
             let mut inner = self.lock()?;
             // A changed channel makes the last result stale.
