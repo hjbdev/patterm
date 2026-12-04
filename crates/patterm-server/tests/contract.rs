@@ -1079,11 +1079,7 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         .await
         .expect("fixture")
         .expect("MCP socket");
-    let registered: Vec<String> = tools
-        .listed(None)
-        .map(|tool| tool.name.to_owned())
-        .chain(["execute".to_owned()])
-        .collect();
+    let registered: Vec<String> = tools.offered().map(str::to_owned).collect();
 
     let cases: Vec<serde_json::Value> = serde_json::from_str(MCP_GOLDENS).expect("goldens");
     for case in cases {

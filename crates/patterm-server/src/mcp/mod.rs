@@ -37,4 +37,5 @@ pub fn register(registry: &mut Registry) {
     tools::timers::register(registry);
     crate::context::operations::register(registry);
     tools::processes::register(registry);
+    tools::memory::register(registry);
 }

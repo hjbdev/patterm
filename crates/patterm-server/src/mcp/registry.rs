@@ -164,6 +164,15 @@ impl Tools {
             .filter(move |tool| !tool.hidden && tool.unavailable(caller).is_none())
     }
 
+    /// Every tool some agent may be offered, by name: those not hidden,
+    /// whoever they are on for.
+    pub fn offered(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.tools
+            .values()
+            .filter(|tool| !tool.hidden)
+            .map(|tool| tool.name)
+    }
+
     /// Runs an agent's call to a listed tool, then tells clients what it
     /// made stale.
     pub async fn call_public(
