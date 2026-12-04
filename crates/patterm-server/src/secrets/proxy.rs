@@ -47,6 +47,23 @@ const HOP_HEADERS: [&str; 11] = [
     "referer",
 ];
 
+/// When a secret stops working, in milliseconds; 0 without an expiry.
+fn deadline_of(secret: &SessionSecret) -> i64 {
+    secret
+        .expires_at
+        .as_deref()
+        .and_then(|at| at.parse::<laravel::time::Timestamp>().ok())
+        .map_or(0, |at| at.as_millisecond())
+}
+
+/// Sleeps until `deadline`.
+async fn until(deadline: i64) {
+    let left = deadline - laravel::time::Timestamp::now().as_millisecond();
+    tokio::time::sleep(Duration::from_millis(u64::try_from(left).unwrap_or(0))).await;
+}
+
+type Chunk = Result<bytes::Bytes, axum::Error>;
+
 #[derive(Default, Deserialize, Serialize)]
 struct State {
     #[serde(default)]
@@ -311,21 +328,45 @@ impl Forwarder {
                 return fail(StatusCode::FORBIDDEN, &message);
             }
         };
-        if !host_allowed(&secret.allowed_hosts, &host) {
-            return fail(
-                StatusCode::FORBIDDEN,
-                &format!(
-                    "The user allowed this secret only for {}",
-                    secret.allowed_hosts.join(", ")
-                ),
-            );
+        if let Some(refused) = refused_host(&secret, &host) {
+            return refused;
         }
-        self.send(request, &secret, &value, &host, &rest).await
+        let (parts, body) = request.into_parts();
+        // A request has a body only when it says how it is framed.
+        let has_body = parts.headers.contains_key("content-length")
+            || parts.headers.contains_key("transfer-encoding");
+        let mut data = body.into_data_stream();
+        let (first, secret, value) = if has_body {
+            // The upstream request starts with its headers, credential
+            // included, so it waits for the body to begin, and then for the
+            // grant to be checked again: a stalled upload never reaches
+            // the API with a credential that has since stopped working.
+            let first = tokio::select! {
+                chunk = data.next() => chunk,
+                () = until(deadline_of(&secret)) => {
+                    return fail(StatusCode::FORBIDDEN, "This secret expired");
+                }
+            };
+            let (secret, value) = match secrets.proxy_credential(&id).await {
+                Ok(credential) => credential,
+                Err(error) => return fail(StatusCode::FORBIDDEN, &refusal_message(&error)),
+            };
+            if let Some(refused) = refused_host(&secret, &host) {
+                return refused;
+            }
+            (first, secret, value)
+        } else {
+            (None, secret, value)
+        };
+        let upload = has_body.then(|| futures_util::stream::iter(first).chain(data));
+        self.send(parts, upload, &secret, &value, &host, &rest)
+            .await
     }
 
     async fn send(
         &self,
-        request: Request,
+        parts: axum::http::request::Parts,
+        upload: Option<impl futures_util::Stream<Item = Chunk> + Send + 'static>,
         secret: &SessionSecret,
         value: &str,
         host: &str,
@@ -347,7 +388,7 @@ impl Forwarder {
         let injection = secret.injection.clone().unwrap_or_else(default_injection);
         let credential = format!("{}{value}", injection.prefix);
         let mut headers = HeaderMap::new();
-        for (name, header) in request.headers() {
+        for (name, header) in &parts.headers {
             if !HOP_HEADERS.contains(&name.as_str()) {
                 headers.append(name.clone(), header.clone());
             }
@@ -370,37 +411,27 @@ impl Forwarder {
             }
             InjectionPlace::Query => set_query(&mut target, &injection.name, &credential),
         }
-        // Headers go with the first body chunk, credential included, so a
-        // request still uploading when the secret expires must not finish.
-        let (parts, body) = request.into_parts();
+        // A request still uploading when the secret expires must not finish.
         let finished = Arc::new(AtomicBool::new(false));
         let expired = Arc::new(Notify::new());
-        let deadline = secret
-            .expires_at
-            .as_deref()
-            .and_then(|at| at.parse::<laravel::time::Timestamp>().ok())
-            .map_or(0, |at| at.as_millisecond());
+        let deadline = deadline_of(secret);
         let watch = {
             let (finished, expired) = (Arc::clone(&finished), Arc::clone(&expired));
             tokio::spawn(async move {
-                let left = deadline - laravel::time::Timestamp::now().as_millisecond();
-                tokio::time::sleep(Duration::from_millis(u64::try_from(left).unwrap_or(0))).await;
+                until(deadline).await;
                 if !finished.load(Ordering::Acquire) {
                     expired.notify_one();
                 }
             })
         };
         let guard = AbortOnDrop(watch.abort_handle());
-        // A request has a body only when it says how it is framed.
-        let has_body = parts.headers.contains_key("content-length")
-            || parts.headers.contains_key("transfer-encoding");
-        let upload = if has_body {
+        let upload = if let Some(upload) = upload {
             let done = Arc::clone(&finished);
             let tail = futures_util::stream::once(async move {
                 done.store(true, Ordering::Release);
             })
-            .filter_map(|()| async { None::<Result<bytes::Bytes, axum::Error>> });
-            reqwest::Body::wrap_stream(body.into_data_stream().chain(tail))
+            .filter_map(|()| async { None::<Chunk> });
+            reqwest::Body::wrap_stream(upload.chain(tail))
         } else {
             finished.store(true, Ordering::Release);
             reqwest::Body::from(Vec::new())
@@ -475,6 +506,19 @@ fn error_text(error: reqwest::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+/// The refusal for a host the owner didn't allow.
+fn refused_host(secret: &SessionSecret, host: &str) -> Option<Response> {
+    (!host_allowed(&secret.allowed_hosts, host)).then(|| {
+        fail(
+            StatusCode::FORBIDDEN,
+            &format!(
+                "The user allowed this secret only for {}",
+                secret.allowed_hosts.join(", ")
+            ),
+        )
+    })
 }
 
 fn refusal_message(error: &laravel::Error) -> String {
