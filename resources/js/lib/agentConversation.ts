@@ -22,6 +22,7 @@ const PATTERM_COMMANDS: IntegratedNativeCommand[] = [
 // compacts only through a native command.
 const LEGACY_TOOLS: Record<Exclude<AgentOperation, 'compact'>, string> = {
   restart: 'integrated_restart',
+  new: 'integrated_new',
   send: 'integrated_send',
   interrupt: 'integrated_interrupt',
   permission: 'integrated_permission_reply',
@@ -171,10 +172,4 @@ function legacySend(args: AgentOperations['send'][0]): { process_id: string } & 
     ...(args.attachments.length ? { attachments: args.attachments } : {}),
     message_id: args.message_id
   };
-}
-
-// Tools the Rust server doesn't serve yet; they go over the TypeScript
-// server's RPC or the desktop app's IPC.
-export async function legacyIntegratedCall(tool: 'integrated_new', args: { process_id: string } & Record<string, unknown>): Promise<unknown> {
-  return window.patterm.integratedCall ? window.patterm.integratedCall(tool, args) : window.patterm.call(tool, args);
 }

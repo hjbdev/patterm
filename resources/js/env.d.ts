@@ -1,6 +1,7 @@
 import type { AgentOperation, AgentOperations } from './api/client';
 import type { AgentConversation, AgentDelivery, AgentSubscribe, AgentSubscribed, ConversationEvents, TaskOutputQuery } from './api/generated/agents';
 import type { OlderPage } from './api/generated/conversation';
+import type { IdleCompaction, IdleCompactionSettings } from './api/generated/settings';
 
 export {};
 
@@ -68,6 +69,9 @@ declare global {
       autoSummarySettingsUpdate(value: unknown): Promise<unknown>;
       autoSummaryTest(value: unknown): Promise<unknown>;
       appearanceSettingsUpdate(settings: unknown): Promise<unknown>;
+      // The browser runtime's typed route; the desktop app uses `call`.
+      idleCompactionSettings?(): Promise<IdleCompaction>;
+      idleCompactionSettingsUpdate?(value: IdleCompactionSettings): Promise<IdleCompactionSettings>;
       harnessPresets(): Promise<unknown>;
       harnessPresetsUpdate(value: unknown): Promise<unknown>;
       harnessModels(): Promise<unknown>;

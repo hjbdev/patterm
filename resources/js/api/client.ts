@@ -1,7 +1,7 @@
 // The typed client API. Request and response types come from Rust
 // (crates/patterm-protocol) through ./generated, which `mbx test -p
 // patterm-protocol` rewrites.
-import type { AgentCommand, AgentConfigure, AgentRestart, AgentRestarted, AgentConversation, AgentDelivery, AgentFormReply, AgentGoal, AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentSend, AgentSent, AgentTask, FilesQuery, TaskOutputQuery, WorktreeFile } from './generated/agents';
+import type { AgentCommand, AgentConfigure, AgentRestart, AgentRestarted, AgentConversation, AgentDelivery, AgentFormReply, AgentGoal, AgentNew, AgentNewStarted, AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentSend, AgentSent, AgentTask, FilesQuery, TaskOutputQuery, WorktreeFile } from './generated/agents';
 import type { OlderPage } from './generated/conversation';
 import type { ApiError } from './generated/error';
 import type { LaunchAgent, LaunchedAgent } from './generated/agents';
@@ -10,7 +10,7 @@ import type { HarnessModelCatalog, HarnessPresetSettings, TranscriptImage } from
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
-import type { AppearanceSettings, WorkspaceLayout } from './generated/settings';
+import type { AppearanceSettings, IdleCompaction, IdleCompactionSettings, WorkspaceLayout } from './generated/settings';
 import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs';
 import type { SearchQuery, SearchResponse } from './generated/search';
 import type { SessionSecrets } from './generated/secrets';
@@ -55,7 +55,9 @@ export const settingsApi = {
   appearance: () => apiRequest<AppearanceSettings>('GET', '/api/settings/appearance'),
   updateAppearance: (value: AppearanceSettings) => apiRequest<AppearanceSettings>('PUT', '/api/settings/appearance', value),
   // Each browser keeps its own layout and sidebar; the server's are fallbacks.
-  layout: () => apiRequest<WorkspaceLayout>('GET', '/api/settings/layout')
+  layout: () => apiRequest<WorkspaceLayout>('GET', '/api/settings/layout'),
+  idleCompaction: () => apiRequest<IdleCompaction>('GET', '/api/settings/idle-compaction'),
+  updateIdleCompaction: (value: IdleCompactionSettings) => apiRequest<IdleCompactionSettings>('PUT', '/api/settings/idle-compaction', value)
 };
 
 const project = (id: string) => `/api/projects/${encodeURIComponent(id)}`;
@@ -145,6 +147,8 @@ export interface AgentOperations {
   'task-stop': [AgentTask, unknown];
   // Resumes the conversation in a new process, which replaces this one.
   restart: [AgentRestart, AgentRestarted];
+  // Starts a fresh conversation, which replaces this one when it was idle.
+  new: [AgentNew, AgentNewStarted];
 }
 export type AgentOperation = keyof AgentOperations;
 

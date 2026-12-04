@@ -317,6 +317,8 @@ function createBrowserApi(): Window['patterm'] {
     autoSummarySettingsUpdate: (value) => rpc('patterm:settings:summaries:update', value),
     autoSummaryTest: (value) => rpc('patterm:settings:summaries:test', value),
     appearanceSettingsUpdate: (value) => api(settingsApi.updateAppearance(value as AppearanceSettings)),
+    idleCompactionSettings: () => api(settingsApi.idleCompaction()),
+    idleCompactionSettingsUpdate: (value) => api(settingsApi.updateIdleCompaction(value)),
     harnessPresets: () => api(harnessApi.presets()),
     harnessPresetsUpdate: (value) => api(harnessApi.updatePresets(value as HarnessPresetSettings)),
     harnessModels: () => api(harnessApi.models()),

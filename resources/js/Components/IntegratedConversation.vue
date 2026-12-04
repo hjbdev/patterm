@@ -362,7 +362,7 @@ import { onWorkspaceRequest, type WorkspaceRequest } from '../lib/workspaceReque
 import { conversationFailure } from '../lib/conversationFailure';
 import { harnessLabel } from '../lib/harnessLabels';
 import { isOpenCodeVersionMismatch, OPENCODE_VERSION_MISMATCH } from '../../../app/Services/OpenCodeServiceErrors';
-import { agentWrite, canStream, legacyIntegratedCall, onConversationEvents, readControls as readAgentControls, readConversation as readAgentConversation, readDelivery, readOlder, subscribeControl, subscribeConversation, typedAgentApi, type AgentEventBatch, type AgentStreamEvent } from '../lib/agentConversation';
+import { agentWrite, canStream, onConversationEvents, readControls as readAgentControls, readConversation as readAgentConversation, readDelivery, readOlder, subscribeControl, subscribeConversation, typedAgentApi, type AgentEventBatch, type AgentStreamEvent } from '../lib/agentConversation';
 import type { AgentOperation, AgentOperations } from '../api/client';
 
 // `embedded` conversations live outside the workbench main area, such as a routine run's dialog.
@@ -1120,7 +1120,8 @@ function runPattermCommand(name: string, text: string): void {
 // Embedded owners such as the assistant replace their own session. Workspace
 // agents replace an idle tab or open the new session beside a working one.
 async function startNewSession(): Promise<void> {
-  if (startingNew || (!props.onNewSession && !props.projectId)) return;
+  const projectId = props.projectId;
+  if (startingNew || (!props.onNewSession && !projectId)) return;
   const token = generation;
   startingNew = true;
   error.value = '';
@@ -1129,7 +1130,9 @@ async function startNewSession(): Promise<void> {
       await props.onNewSession(props.processId);
       return;
     }
-    const result = await legacyIntegratedCall('integrated_new', { process_id: props.processId, project_id: props.projectId }) as { session_id?: unknown };
+    if (!projectId) return;
+    const result = await agentWrite('new', { process_id: props.processId, project_id: projectId });
+    // The desktop app's IPC answers with the TypeScript server's shape.
     if (typeof result?.session_id === 'string') props.onLaunched?.(result.session_id);
   } catch (cause) {
     if (token === generation) error.value = cause instanceof Error ? cause.message : String(cause);
