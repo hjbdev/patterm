@@ -57,16 +57,21 @@ pub struct ServerConfig {
     /// How long an idle agent browser runs (`PATTERM_BROWSER_IDLE_MS`; zero
     /// keeps it), or the default.
     pub browser_idle_retire: Option<std::time::Duration>,
+    /// Whether this is the installed service's data directory (the
+    /// default). Only that server manages Tailscale Serve: rehearsals, dev
+    /// and test servers on another directory never touch the machine's
+    /// routes.
+    pub service_data_dir: bool,
 }
 
 impl ServerConfig {
     pub fn from_process() -> Result<Self, ConfigError> {
+        let default_dir = std::env::home_dir().map(|home| home.join(".local/share/patterm-server"));
         let data_dir = match var("PATTERM_DATA_DIR")? {
             Some(dir) => absolute(Path::new(&dir)),
-            None => std::env::home_dir()
-                .ok_or(ConfigError::NoDataDirectory)?
-                .join(".local/share/patterm-server"),
+            None => default_dir.clone().ok_or(ConfigError::NoDataDirectory)?,
         };
+        let service_data_dir = default_dir.is_some_and(|default| default == data_dir);
         let port = match var("PATTERM_PORT")? {
             Some(port) => port
                 .parse::<u16>()
@@ -108,6 +113,7 @@ impl ServerConfig {
             browser_idle_retire: var("PATTERM_BROWSER_IDLE_MS")?
                 .and_then(|ms| ms.parse::<u64>().ok())
                 .map(std::time::Duration::from_millis),
+            service_data_dir,
         })
     }
 

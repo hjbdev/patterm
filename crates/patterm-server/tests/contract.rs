@@ -63,6 +63,7 @@ async fn server_with(
         renderer_dir: data.path().join("renderer"),
         app_root: data.path().join("app"),
         browser_idle_retire: None,
+        service_data_dir: false,
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
         mcp_binary: data.path().join("patterm-mcp"),
@@ -896,6 +897,45 @@ fn fake_tailscale(serve: serde_json::Value) -> (Tailscale, Arc<Mutex<Vec<String>
     (tailscale, calls)
 }
 
+/// A server on any data directory but the installed service's, such as an
+/// import rehearsal's, never runs `tailscale` even when its copied setting
+/// asks for Tailscale access.
+#[tokio::test]
+async fn remote_access_leaves_tailscale_alone_off_the_service_directory() {
+    let data = tempfile::tempdir().expect("data directory");
+    let config = ServerConfig {
+        data_dir: data.path().to_path_buf(),
+        port: PORT,
+        public_origin: ORIGIN.to_owned(),
+        owner_login: None,
+        renderer_dir: data.path().join("renderer"),
+        app_root: data.path().join("app"),
+        browser_idle_retire: None,
+        service_data_dir: false,
+        listen: vec![[127, 0, 0, 1].into()],
+        host_binary: data.path().join("patterm-host"),
+        mcp_binary: data.path().join("patterm-mcp"),
+        origin_from_env: false,
+        supervised: false,
+    };
+    let (tailscale, calls) = fake_tailscale(json!({}));
+    let machine = remote::machine_addresses();
+    for mode in [RemoteAccessMode::Tailscale, RemoteAccessMode::Local] {
+        let access = RemoteAccess {
+            mode,
+            bind: None,
+            owner_login: Some("owner@example.com".into()),
+        };
+        let plan = remote::plan(Some(&access), false, &config, &tailscale, &machine).await;
+        assert_eq!(
+            (plan.mode, plan.origin.as_str(), plan.route.clone()),
+            (RemoteAccessMode::Local, ORIGIN, None)
+        );
+        assert_eq!(remote::apply_route(&plan, PORT, &tailscale).await, None);
+    }
+    assert!(calls.lock().expect("calls").is_empty());
+}
+
 #[tokio::test]
 async fn remote_access_plans_routes_and_owner_checks() {
     let data = tempfile::tempdir().expect("data directory");
@@ -907,6 +947,7 @@ async fn remote_access_plans_routes_and_owner_checks() {
         renderer_dir: data.path().join("renderer"),
         app_root: data.path().join("app"),
         browser_idle_retire: None,
+        service_data_dir: true,
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
         mcp_binary: data.path().join("patterm-mcp"),
@@ -1387,6 +1428,7 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         supervised: false,
         app_root: data.path().join("app"),
         browser_idle_retire: None,
+        service_data_dir: false,
     };
     let access = ServerAccess::load(data.path()).expect("access");
     let service = Updates::with_urls(

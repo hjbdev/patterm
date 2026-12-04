@@ -266,6 +266,9 @@ pub enum RouteAction {
     Remove,
 }
 
+const NOT_THE_SERVICE: &str = "this server isn't using the installed service's data \
+     directory, so Patterm doesn't manage Tailscale Serve from it";
+
 /// What the server does at startup for its Remote access setting.
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -315,7 +318,16 @@ pub async fn plan(
         },
         |access| access.mode,
     );
-    let state = tailscale.state().await;
+    // Only the installed service's server touches Tailscale; on any other
+    // data directory not even `tailscale status` runs, so every route is
+    // left alone and a Tailscale setting falls back to this machine.
+    let state = if config.service_data_dir {
+        tailscale.state().await
+    } else {
+        // A Tailscale setting falls back below with this as its warning,
+        // which the server logs once at startup.
+        Err(NOT_THE_SERVICE.to_owned())
+    };
     // Only a server whose setting was chosen here manages its route; one set
     // up before the setting keeps its own Serve configuration.
     let removal = || match (&state, access) {
