@@ -126,6 +126,17 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
     }
     let _lock = patterm_staging::lock(&target)?;
     let marker = read_phase::<Marker>(&target)?;
+    // A marker written before a file became a seam could otherwise be reused
+    // on its old fingerprint. Check the current files before any source digest
+    // comparison or output mutation, so an orphaned history sidecar is named
+    // rather than surfacing as a mismatch or a stale empty seam list.
+    if matches!(
+        &marker,
+        Some(Marker::Verified { .. } | Marker::Published { .. })
+    ) {
+        let seams = files::seams(&files::plan(&source)?);
+        refuse_seams(&options, &seams)?;
+    }
     let report = match marker {
         Some(Marker::Swapping { verified, swap }) => {
             finish_swap(&options, &source, &target, &live, &verified, &swap, false)?
@@ -449,6 +460,22 @@ fn check_staging_mount(path: &Path, mount: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Fails a real run on data whose owner's import handling hasn't merged.
+fn refuse_seams(options: &Options, seams: &[report::Seam]) -> anyhow::Result<()> {
+    if seams.is_empty() || options.rehearsal {
+        return Ok(());
+    }
+    bail!(
+        "data waits for an owner's import transform, so it can't be imported yet:\n- {}\n\
+         Run with --rehearsal to report it and import the rest.",
+        seams
+            .iter()
+            .map(|seam| format!("{} ({}, {})", seam.what, seam.count, seam.owner))
+            .collect::<Vec<_>>()
+            .join("\n- ")
+    );
+}
+
 async fn stage(
     options: &Options,
     source: &Path,
@@ -487,17 +514,7 @@ async fn stage(
     let plan = import.preflight().await?;
     let mut seams: Vec<report::Seam> = plan.seams().to_vec();
     seams.extend(files::seams(&planned));
-    if !seams.is_empty() && !options.rehearsal {
-        bail!(
-            "data waits for an owner's import transform, so it can't be imported yet:\n- {}\n\
-             Run with --rehearsal to report it and import the rest.",
-            seams
-                .iter()
-                .map(|seam| format!("{} ({}, {})", seam.what, seam.count, seam.owner))
-                .collect::<Vec<_>>()
-                .join("\n- ")
-        );
-    }
+    refuse_seams(options, &seams)?;
     files::copy(
         source,
         partial,
