@@ -278,6 +278,16 @@ fn check_number(schema: &Map<String, Value>, value: &Value) -> Result<(), String
     {
         return Err(format!("must be at most {max}"));
     }
+    if let Some(min) = schema.get("exclusiveMinimum").and_then(Value::as_f64)
+        && number <= min
+    {
+        return Err(format!("must be greater than {min}"));
+    }
+    if let Some(max) = schema.get("exclusiveMaximum").and_then(Value::as_f64)
+        && number >= max
+    {
+        return Err(format!("must be less than {max}"));
+    }
     Ok(())
 }
 
