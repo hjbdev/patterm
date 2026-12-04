@@ -69,7 +69,10 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch, type Component } from 'vue';
+import { useRoute } from 'vue-router';
 import { toast } from 'vue-sonner';
+import { historyApi } from '../api/client';
+import { historyReplaceProcessId } from '../lib/historyProject';
 import { Dialog, DialogContent, DialogTitle } from './ui/dialog';
 import { ArrowRight, ArrowUpRight, Brain, Check, ChevronLeft, ChevronRight, CircleStop, Clock, Copy, Ellipsis, Folder, GitBranch, GitCompare, History, Link, ListTodo, LogOut, MessageSquarePlus, MessagesSquare, NotebookPen, PanelRight, Pause, Pencil, Play, Rocket, RotateCcw, Search, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Square, Terminal, TerminalSquare, Unlink, X, Zap } from 'lucide-vue-next';
 import { setShowSnoozed, showSnoozed } from '../Composables/useSnooze';
@@ -168,9 +171,15 @@ const pages = ref<PalettePage[]>([]);
 const page = computed(() => pages.value.at(-1) ?? null);
 const parentPage = computed(() => pages.value.at(-2) ?? null);
 const subject = computed(() => page.value?.subject?.() || '');
+const route = useRoute();
+// A page such as History names a paired host in `?host=`; a routed agent or
+// process names one in its qualified ID. Neither is inferred from links.
+const pageHost = computed(() => typeof route.query.host === 'string' && route.query.host.trim() ? route.query.host.trim() : null);
 const sources = usePaletteSources({
   open,
   projectId: computed(() => props.context.active_project_id),
+  host: pageHost,
+  processId: computed(() => props.context.active_process_id ?? null),
   query,
   // Workspace results join the top-level list, not pages.
   searchEnabled: computed(() => !page.value)
@@ -650,10 +659,12 @@ function pageSource(command: CommandDescriptor): (() => CommandDescriptor[]) | n
   if (command.id === 'page:timers') return () => sources.timerCommands.value;
   if (command.id === 'page:conversations') {
     // From an open agent whose conversation is still empty, the server swaps
-    // the resumed conversation in; otherwise it opens beside it.
+    // the resumed conversation in; otherwise it opens beside it. A tab on
+    // another host is never replaced.
     const session = currentSession.value;
     const processId = session && !session.exitedAt ? session.processId : null;
-    return () => processId ? resumeInPlace(sources.conversationCommands.value, processId) : sources.conversationCommands.value;
+    const replaceable = historyReplaceProcessId(sources.readProjectId.value, processId);
+    return () => replaceable ? resumeInPlace(sources.conversationCommands.value, replaceable) : sources.conversationCommands.value;
   }
   // A timer's actions follow it, so Pause becomes Resume once it is paused.
   if (command.id.startsWith('timer:')) return () => sources.timerCommands.value.find(item => item.id === command.id)?.actions ?? [];
@@ -749,6 +760,21 @@ async function applyBackgroundResult(result: CommandRunResult, from: string | un
   if (result.navigate && window.location?.href === from) emit('navigate', result.navigate);
 }
 
+// A paired host's conversation resumes through the same owner route as the
+// history picker, so it runs on the host the palette read it from. The new
+// agent still appears under the local project when its host is linked.
+async function resumeHistoryCommand(command: CommandDescriptor): Promise<CommandRunResult> {
+  const conversationId = command.id.slice('history:resume:'.length);
+  const projectId = typeof command.params?.project_id === 'string' ? command.params.project_id : null;
+  if (!projectId) throw new Error('No project for this conversation');
+  const replace = typeof command.params?.replace_process_id === 'string' ? command.params.replace_process_id : undefined;
+  const resumed = await historyApi.resume({ conversation_id: conversationId, project_id: projectId, ...(replace ? { replace_process_id: replace } : {}) });
+  return {
+    navigate: { projectId: props.context.active_project_id ?? projectId, sessionId: resumed.session_id },
+    refresh: true
+  };
+}
+
 async function execute(command: CommandDescriptor, input: Record<string, unknown>): Promise<void> {
   error.value = '';
   const localResult: CommandRunResult | null = command.result
@@ -826,6 +852,15 @@ async function execute(command: CommandDescriptor, input: Record<string, unknown
     runInBackground(command, async () => {
       await window.patterm.timerSet({ owner_process_id: ownerProcessId, seconds, ...(label ? { label } : {}), ...(body ? { body } : {}) });
     }, { successMessage: 'Timer set' });
+    return;
+  }
+
+  // A paired host's history resumes on that host, through its owner route. A
+  // local conversation keeps the palette's backend command and transport.
+  if (command.id.startsWith('history:resume:') && typeof command.params?.project_id === 'string' && command.params.project_id.includes(':')) {
+    recordRun(command);
+    open.value = false;
+    runInBackground(command, () => resumeHistoryCommand(command));
     return;
   }
 

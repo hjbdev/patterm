@@ -1,6 +1,7 @@
 import { agentLabel } from './agentTabs';
 import { relativeTime } from './format';
 import { harnessLabel } from './harnesses';
+import { historyHostOf } from './historyProject';
 import { baseName } from './serverPath';
 import { timerLabel, timerRemaining } from './timers';
 import type { CommandDescriptor } from './commandPalette';
@@ -49,10 +50,21 @@ export function resumableConversations(conversations: readonly ConversationRecor
     && (HISTORY_PROVIDERS as readonly string[]).includes(conversation.provider)));
 }
 
-export function conversationRows(conversations: readonly ConversationRecord[], now = Date.now()): CommandDescriptor[] {
+export interface ConversationRowContext {
+  // The project the palette is open in, used for navigation.
+  projectId?: string | null;
+  // The linked project the rows were read from, when an explicit host names one.
+  readProjectId?: string | null;
+}
+
+export function conversationRows(conversations: readonly ConversationRecord[], now = Date.now(), context: ConversationRowContext = {}): CommandDescriptor[] {
   return conversations.map((conversation) => {
     const title = conversation.title?.trim() || 'Untitled conversation';
     const id = `history:resume:${conversation.id}`;
+    const readProjectId = context.readProjectId ?? conversation.projectId;
+    const projectId = context.projectId ?? conversation.projectId;
+    const host = historyHostOf(readProjectId);
+    const resume = { id, label: 'Resume conversation', group: 'conversation', kind: 'backend', ...(readProjectId ? { params: { project_id: readProjectId } } : {}) };
     return {
       id,
       label: title,
@@ -62,14 +74,15 @@ export function conversationRows(conversations: readonly ConversationRecord[], n
       group: 'conversation',
       kind: 'backend',
       primary: 'Resume',
+      ...(readProjectId ? { params: { project_id: readProjectId } } : {}),
       actions: [
-        { id, label: 'Resume conversation', group: 'conversation', kind: 'backend' },
+        resume,
         {
           id: `history:open:${conversation.id}`,
           label: 'Open in conversation history',
           group: 'conversation',
           kind: 'renderer',
-          result: { rendererAction: 'openTarget', target: { project_id: conversation.projectId, tab: 'history', terminal_process_id: null, conversation_id: conversation.id } }
+          result: { rendererAction: 'openTarget', target: { project_id: projectId, tab: 'history', terminal_process_id: null, conversation_id: conversation.id, ...(host ? { host } : {}) } }
         }
       ]
     } satisfies CommandDescriptor;

@@ -16,12 +16,14 @@ const page = fs.readFileSync(new URL('../resources/js/Components/CommandPalette.
 const source = page.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
 const parsed = ts.createSourceFile('palette.ts', source, ts.ScriptTarget.Latest, true);
 const executable = parsed.statements.filter(statement => !ts.isImportDeclaration(statement)).map(statement => statement.getFullText(parsed)).join('\n');
-const dependencies = { computed, nextTick, reactive, ref, watch, ...library, useId: () => 'palette', useWorkbench: () => ({ revision: ref(0), lifecycleRevision: ref(0), projects: ref([]), harnesses: ref([]), assistantProject: ref(null), botProjects: ref([]) }), topicGeneration: () => 0, countCommand: () => {}, onMounted: () => {}, onBeforeUnmount: () => {}, defineEmits: () => () => {}, agentLabel: session => session.displayName, publishedIntegratedControls: () => null, lastContextRead: () => undefined, sendWorkspaceRequest: () => false, toast: { success: () => {}, error: () => {}, loading: () => 'toast-1', dismiss: () => {} },
+const historyResumes = [];
+const toastErrors = [];
+const dependencies = { computed, nextTick, reactive, ref, watch, ...library, useId: () => 'palette', useRoute: () => ({ query: {} }), historyApi: { resume: async (input) => { historyResumes.push(input); return { session_id: 'session_resumed' }; } }, historyReplaceProcessId: (readProjectId, processId) => { const host = id => id?.includes(':') ? id.slice(0, id.indexOf(':')) : null; return processId && host(processId) === host(readProjectId) ? processId : null; }, useWorkbench: () => ({ revision: ref(0), lifecycleRevision: ref(0), projects: ref([]), harnesses: ref([]), assistantProject: ref(null), botProjects: ref([]) }), topicGeneration: () => 0, countCommand: () => {}, onMounted: () => {}, onBeforeUnmount: () => {}, defineEmits: () => () => {}, agentLabel: session => session.displayName, publishedIntegratedControls: () => null, lastContextRead: () => undefined, sendWorkspaceRequest: () => false, toast: { success: () => {}, error: (message) => toastErrors.push(message), loading: () => 'toast-1', dismiss: () => {} },
   harnessLabel: id => id, newConversationShortcut: () => true, showSnoozed: ref(false), setShowSnoozed: () => {}, showBotAgents: ref(true), setShowBotAgents: () => {}, canSnoozeProject: () => false, openProjectSnooze: () => {}, wakeProject: () => {}, projectSnoozed: () => false, launchParams: () => ({}), launchSummary: () => '', presetLabel: () => '', worktreeLabel: () => '', resumeInPlace: rows => rows,
   displayPath: path => path, sessionStatusIcon: () => ({ label: 'Idle' }), processStatusIcon: () => ({ label: 'Exited' }), Sparkles: {}, Brain: {}, ShieldCheck: {}, Zap: {}, ...timers,
   usePaletteSources: () => {
     const empty = computed(() => []);
-    return { launch: reactive({ harness: '', presetId: null, worktreeId: null, prompt: '' }), launchHarnesses: empty, launchPresets: empty, launchWorktrees: empty, presetSettings: ref({ presets: [], defaultPresetIdByHarness: {} }), chooseHarness: () => {}, rememberHarness: () => {}, conversationCommands: empty, timers: empty, timerCommands: empty, searchCommands: empty, searching: ref(false), now: ref(0) };
+    return { launch: reactive({ harness: '', presetId: null, worktreeId: null, prompt: '' }), launchHarnesses: empty, launchPresets: empty, launchWorktrees: empty, presetSettings: ref({ presets: [], defaultPresetIdByHarness: {} }), chooseHarness: () => {}, rememberHarness: () => {}, readProjectId: ref(null), conversationCommands: empty, timers: empty, timerCommands: empty, searchCommands: empty, searching: ref(false), now: ref(0) };
   } };
 const setup = new Function(...Object.keys(dependencies), 'defineProps', 'defineModel', 'window', `${transpile(executable)}\nreturn { open, query, highlighted, visibleRows, runHighlighted, runCommand, handleEscape, handleEscapeKey, reloadCommands, page, error };`);
 const quit = { id: 'renderer:quit', label: 'Quit', hint: 'close Patterm Desktop', confirmation: 'This stops running agents, commands, and timers.', group: 'quit', kind: 'renderer' };
@@ -235,6 +237,44 @@ test('Navigation runs client-side without calling commandsRun, and slow backend 
   assert.equal(runs.length, 1);
   assert.equal(runs[0].id, 'spawn:terminal');
   assert.deepEqual(navigated.at(-1), { projectId: 'p', terminalProcessId: 'pty_1' });
+});
+
+test('a paired history resume uses the owner route and keeps the local project', async t => {
+  const runs = [];
+  const navigated = [];
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const customDeps = { ...dependencies, defineEmits: () => (event, payload) => { if (event === 'navigate') navigated.push(payload); } };
+  const palette = scope.run(() => setup(...Object.values(customDeps),
+    () => ({ context: { active_project_id: 'project_local', active_terminal_id: null, active_tab: 'history', active_process_id: 'workstation:process_1' } }), () => ref(false),
+    { close: () => {}, patterm: { commandsList: async () => ({ commands: [] }), commandsRun: async payload => { runs.push(payload); return { refresh: true }; }, timerSet: async () => {} } }));
+  palette.open.value = true;
+  await nextTick();
+  historyResumes.length = 0;
+  const command = { id: 'history:resume:workstation:conversation_1', label: 'Remote', group: 'conversation', kind: 'backend', params: { project_id: 'workstation:project_remote' } };
+  await palette.runCommand(command);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(historyResumes, [{ conversation_id: 'workstation:conversation_1', project_id: 'workstation:project_remote' }], 'the paired conversation resumes on its host project');
+  assert.deepEqual(runs, [], 'a paired resume never reaches the local command handler');
+  assert.deepEqual(navigated, [{ projectId: 'project_local', sessionId: 'session_resumed' }], 'the new agent opens under the local linked project');
+});
+
+test('a failed paired history resume reports the error and never falls back', async t => {
+  const runs = [];
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const customDeps = { ...dependencies, historyApi: { resume: async () => { throw new Error('workstation is not connected'); } } };
+  const palette = scope.run(() => setup(...Object.values(customDeps),
+    () => ({ context: { active_project_id: 'project_local', active_terminal_id: null, active_tab: 'history' } }), () => ref(false),
+    { close: () => {}, patterm: { commandsList: async () => ({ commands: [] }), commandsRun: async payload => { runs.push(payload); return { refresh: true }; }, timerSet: async () => {} } }));
+  palette.open.value = true;
+  await nextTick();
+  toastErrors.length = 0;
+  const command = { id: 'history:resume:workstation:conversation_1', label: 'Remote', group: 'conversation', kind: 'backend', params: { project_id: 'workstation:project_remote' } };
+  await palette.runCommand(command);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(toastErrors, ['workstation is not connected'], 'the host error is shown');
+  assert.deepEqual(runs, [], 'a failed paired resume never falls back to the local command handler');
 });
 
 test('Agent launches from the palette use optimistic onLaunch and close immediately', async t => {
