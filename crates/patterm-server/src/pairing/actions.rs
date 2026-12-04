@@ -572,13 +572,9 @@ pub async fn serve_unlink(
     let project_id = peer_id(&params, "project_id")?;
     let remote_id = peer_id(&params, "remote_project_id")?;
     let _fence = committing(peers, caller).await?;
-    if projects::local_project_for(&caller.host_id, &remote_id)
-        .await?
-        .as_deref()
-        == Some(project_id.as_str())
-    {
-        projects::unlink(&caller.host_id, &project_id).await?;
-    }
+    // Only the link to that remote project: one statement decides and
+    // deletes.
+    projects::unlink_from(&caller.host_id, &project_id, &remote_id).await?;
     drop(_fence);
     workbench_changed().await;
     Ok(json!({ "ok": true }))

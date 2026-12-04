@@ -221,6 +221,27 @@ pub async fn unlink(host_id: &str, project_id: &str) -> laravel::Result<bool> {
         > 0)
 }
 
+/// Unlinks a local project only while it is linked to `remote_project_id`
+/// there.
+pub async fn unlink_from(
+    host_id: &str,
+    project_id: &str,
+    remote_project_id: &str,
+) -> laravel::Result<bool> {
+    Ok(db::connection(APP)?
+        .query(
+            "delete from project_links
+             where host_id = ? and project_id = ? and remote_project_id = ?",
+        )
+        .bind(host_id)
+        .bind(project_id)
+        .bind(remote_project_id)
+        .statement()
+        .await?
+        .rows_affected()
+        > 0)
+}
+
 /// The local project linked to a peer's project, if any.
 pub async fn local_project_for(
     host_id: &str,

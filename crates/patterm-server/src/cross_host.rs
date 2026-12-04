@@ -853,39 +853,37 @@ async fn attempt(peers: &Peers, row: &OutRow) -> laravel::Result<Try> {
     let Some(generation) = peers.generation(&row.host_id) else {
         return Ok(Try::Again);
     };
-    let remote = match row.project_id.as_deref() {
-        Some(project_id) => projects::remote_project(&row.host_id, project_id).await?,
-        None => None,
-    };
+    // Counted only while it is still queued and linked, and the project it
+    // goes to is read by that same statement: an unpair settles queued
+    // messages and deletes the links in one transaction.
+    let remote: Option<String> = db::connection(APP)?
+        .query(
+            "update peer_messages set attempts = attempts + 1, updated_at = ?1
+             where id = ?2 and direction = 'out' and status = 'queued'
+               and exists (select 1 from project_links where host_id = ?3 and project_id = ?4)
+             returning (select remote_project_id from project_links
+                        where host_id = ?3 and project_id = ?4)",
+        )
+        .bind(now_iso())
+        .bind(&row.id)
+        .bind(&row.host_id)
+        .bind(row.project_id.as_deref())
+        .scalar()
+        .await?;
     let Some(remote) = remote else {
+        // Settled meanwhile, or no longer linked: bounced then, unless an
+        // earlier try may have delivered it. The settle is guarded on the
+        // link still being gone, so one made meanwhile is left alone; the
+        // next look at the head sees what changed.
         let reason = "The project is no longer linked with that host.";
         let status = if earlier == 0 {
             MessageStatus::Bounced
         } else {
             MessageStatus::Uncertain
         };
-        settle(peers, row, status, Some(reason), None).await?;
+        settle_unlinked(peers, row, status, reason).await?;
         return Ok(Try::Settled);
     };
-    // Counted only while it is still queued and linked: an unpair settles
-    // queued messages and deletes the links in one transaction.
-    let counted = db::connection(APP)?
-        .query(
-            "update peer_messages set attempts = attempts + 1, updated_at = ?
-             where id = ? and direction = 'out' and status = 'queued'
-               and exists (select 1 from project_links where host_id = ? and project_id = ?)",
-        )
-        .bind(now_iso())
-        .bind(&row.id)
-        .bind(&row.host_id)
-        .bind(row.project_id.as_deref())
-        .statement()
-        .await?
-        .rows_affected();
-    if counted != 1 {
-        // Settled or unlinked meanwhile; the next look at the head sees it.
-        return Ok(Try::Settled);
-    }
     let reply = peers
         .request_via(
             &row.host_id,
@@ -964,18 +962,46 @@ async fn settle(
         Some(name) => name.to_owned(),
         None => peer_name(&row.host_id).await?,
     };
+    settle_guarded(peers, row, status, error, &name, false).await
+}
+
+/// [`settle`], only while the message's project is still not linked with
+/// its host.
+async fn settle_unlinked(
+    peers: &Peers,
+    row: &OutRow,
+    status: MessageStatus,
+    reason: &str,
+) -> laravel::Result<()> {
+    let name = peer_name(&row.host_id).await?;
+    settle_guarded(peers, row, status, Some(reason), &name, true).await
+}
+
+async fn settle_guarded(
+    peers: &Peers,
+    row: &OutRow,
+    status: MessageStatus,
+    error: Option<&str>,
+    name: &str,
+    unlinked: bool,
+) -> laravel::Result<()> {
     let reason = error.unwrap_or("The message could not be delivered.");
     let settled = db::transaction(async |_| {
         let connection = db::connection(APP)?;
         let changed = connection
             .query(
-                "update peer_messages set status = ?, error = ?, updated_at = ?
-                 where id = ? and direction = 'out' and status = 'queued'",
+                "update peer_messages set status = ?1, error = ?2, updated_at = ?3
+                 where id = ?4 and direction = 'out' and status = 'queued'
+                   and (not ?5 or not exists (select 1 from project_links
+                                              where host_id = ?6 and project_id = ?7))",
             )
             .bind(status.as_str())
             .bind(error)
             .bind(now_iso())
             .bind(&row.id)
+            .bind(i64::from(unlinked))
+            .bind(&row.host_id)
+            .bind(row.project_id.as_deref())
             .statement()
             .await?
             .rows_affected();
@@ -986,7 +1012,7 @@ async fn settle(
     })
     .await?;
     if settled && status == MessageStatus::Bounced {
-        tell_bounced(peers, row, &name, reason).await;
+        tell_bounced(peers, row, name, reason).await;
     }
     Ok(())
 }
