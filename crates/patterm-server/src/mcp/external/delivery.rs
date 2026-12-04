@@ -387,9 +387,12 @@ pub enum LaunchEntries {
 }
 
 /// The user's enabled servers in `harness`'s form. `binary` and `socket`
-/// are the helper's; `identity_file` is the session's (Claude and
-/// Antigravity; Codex's host writes its own); `cwd` finds Codex's project
-/// config.
+/// are the helper's; `cwd` finds Codex's project config.
+///
+/// `identity_file` is the session's, for Claude and Antigravity only. Codex
+/// ignores it: its host points app-server's `PATTERM_MCP_IDENTITY_FILE` at
+/// its own runtime-dir copy, which the helpers inherit by name, so it must
+/// never reach Codex's overrides.
 pub async fn launch_entries(
     harness: &str,
     binary: &Path,
@@ -413,7 +416,12 @@ pub async fn launch_entries(
     Ok(match harness {
         "claude" => {
             let proxy = proxy_url().await;
-            LaunchEntries::Claude(claude_servers(&servers, &session_shim(), proxy.as_deref(), true))
+            LaunchEntries::Claude(claude_servers(
+                &servers,
+                &session_shim(),
+                proxy.as_deref(),
+                true,
+            ))
         }
         "agy" => LaunchEntries::Agy(agy_servers(&servers, &session_shim())),
         "codex" => {

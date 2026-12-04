@@ -17,6 +17,7 @@ use patterm_server::config::ServerConfig;
 use patterm_server::harness::Harnesses;
 use patterm_server::hosts::Supervisor;
 use patterm_server::lifecycle::Lifecycle;
+use patterm_server::mcp::external::service::External;
 use patterm_server::mcp::{self, McpSocket, Tools};
 use patterm_server::peer::CheckedListener;
 use patterm_server::runtime_lock::RuntimeLock;
@@ -123,6 +124,17 @@ async fn serve() -> anyhow::Result<u8> {
         .await
         .map_err(failed("the MCP socket could not start"))?
         .with_context(|| format!("listening on {} failed", mcp_path.display()))?;
+    // External MCP servers: the token coordinator, sign-in, the hub and the
+    // HTTP proxy, which the helpers and Settings use.
+    let external = application.resolve::<External>().await;
+    application
+        .scope(async || {
+            external
+                .start(&config.data_dir, &config.public_origin)
+                .await
+        })
+        .await
+        .map_err(failed("external MCP servers could not start"))?;
     let harnesses = application.resolve::<Harnesses>().await;
     let supervisor = application.resolve::<Supervisor>().await;
     harnesses
@@ -199,6 +211,7 @@ async fn serve() -> anyhow::Result<u8> {
     // Commands holding secrets end with the server.
     secrets.runner.stop(|_| false);
     secret_proxy.stop().await;
+    external.stop().await;
     stop.send_replace(true);
     let drained = tokio::time::timeout(DRAIN, async {
         sockets.stop().await;

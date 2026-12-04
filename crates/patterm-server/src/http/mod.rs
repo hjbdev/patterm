@@ -9,6 +9,7 @@ mod context;
 mod events;
 mod figures;
 mod frontend;
+mod mcp_servers;
 mod palette;
 mod processes;
 mod projects;
@@ -47,6 +48,7 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'wa
 pub fn routes(route: &mut Router) {
     route.get("/health", frontend::health);
     route.get(frontend::FIGURE_FRAME_PATH, frontend::figure_frame);
+    route.get(patterm_mcp_client::CALLBACK_PATH, mcp_servers::callback);
     route.fallback(frontend::file);
 }
 
@@ -70,6 +72,7 @@ pub fn api_routes(route: &mut Router) {
         search::routes(route);
         figures::routes(route);
         secrets::routes(route);
+        mcp_servers::routes(route);
     });
 }
 

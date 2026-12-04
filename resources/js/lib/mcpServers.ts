@@ -1,4 +1,6 @@
 import { computed, onScopeDispose, readonly, ref, shallowRef, watch } from 'vue';
+import { mcpServersApi } from '../api/client';
+import type { McpImportResult, SaveMcpServer } from '../api/generated/mcpServers';
 import { topicChanged, topicRead, useTopicRefresh } from './serverQuery';
 
 export type McpHarness = 'claude' | 'codex' | 'opencode' | 'agy';
@@ -60,10 +62,7 @@ export interface McpHttpServer extends McpServerCommon {
 export type McpServerView = McpStdioServer | McpHttpServer;
 export type McpRedirectMode = 'origin' | 'loopback';
 
-export interface McpImportResult {
-  added: { name: string; from: McpHarness[] }[];
-  skipped: { harness: string | null; name: string; reason: string }[];
-}
+export type { McpImportResult } from '../api/generated/mcpServers';
 export interface McpTestResult { ok: boolean; tools: string[]; error: string | null }
 export type McpTestState = { status: 'running' } | { status: 'done'; result: McpTestResult };
 
@@ -89,6 +88,7 @@ export function errorMessage(caught: unknown): string {
   return caught instanceof Error ? caught.message : String(caught);
 }
 
+// A paired host's servers, through its tools.
 function call<T>(tool: string, args: Record<string, unknown> = {}, host?: string | null): Promise<T> {
   return window.patterm.call(tool, args, host ?? undefined) as Promise<T>;
 }
@@ -109,7 +109,7 @@ export function loadMcpServers(): Promise<void> {
   const read = ++listReads;
   // A pending sign-in expires on the server without an announcement, so a
   // list that shows one is read again each time.
-  return topicRead('mcp-servers', ['mcp_servers_list'], () => call<{ servers: McpServerView[]; patterm_override_count?: number; redirect: McpRedirectMode }>('mcp_servers_list'),
+  return topicRead('mcp-servers', ['mcp_servers_list'], () => mcpServersApi.list() as Promise<{ servers: McpServerView[]; patterm_override_count?: number; redirect: McpRedirectMode }>,
     (list) => list.servers.some((server) => server.sign_in?.pending))
     .then((value) => {
       if (read !== listReads) return;
@@ -148,9 +148,9 @@ export function useMcpServers(host?: string | null) {
       completeSignIn: (url: string) => completeMcpSignIn(url),
       cancelSignIn: (id: string) => cancelMcpSignIn(id),
       signOut: (id: string) => signOutMcpServer(id),
-      listToolPermissions: (serverKey: string, refresh = false) => call<McpToolPermissionsView>('mcp_tool_permissions_list', { server_key: serverKey, refresh }),
+      listToolPermissions: (serverKey: string, refresh = false) => mcpServersApi.toolPermissions(serverKey, refresh) as Promise<McpToolPermissionsView>,
       setToolPermission: async (serverKey: string, toolName: string, policy: McpToolPolicy | null): Promise<void> => {
-        await call('mcp_tool_permissions_set', { server_key: serverKey, tool_name: toolName, policy });
+        await mcpServersApi.setToolPermission(serverKey, { tool_name: toolName, policy });
         await reloadMcpServers();
       }
     };
@@ -269,25 +269,25 @@ export function useMcpServers(host?: string | null) {
 }
 
 export async function saveMcpServer(draft: McpServerDraft): Promise<McpServerView> {
-  const saved = await call<McpServerView>('mcp_servers_save', payloadFromDraft(draft));
+  const saved = await mcpServersApi.save(payloadFromDraft(draft) as SaveMcpServer) as McpServerView;
   await reloadMcpServers();
   return saved;
 }
 
 export async function setMcpServerEnabled(server: McpServerView, enabled: boolean): Promise<void> {
-  await call('mcp_servers_save', { ...payloadFromDraft(draftFromServer(server)), enabled });
+  await mcpServersApi.save({ ...payloadFromDraft(draftFromServer(server)), enabled } as SaveMcpServer);
   await reloadMcpServers();
 }
 
 export async function deleteMcpServer(id: string): Promise<void> {
-  await call('mcp_servers_delete', { id });
+  await mcpServersApi.remove(id);
   const { [id]: _removed, ...rest } = tests.value;
   tests.value = rest;
   await reloadMcpServers();
 }
 
 export async function importMcpServers(): Promise<McpImportResult> {
-  const result = await call<McpImportResult>('mcp_servers_import');
+  const result = await mcpServersApi.importAll();
   await reloadMcpServers();
   return result;
 }
@@ -296,7 +296,7 @@ export async function testMcpServer(id: string): Promise<void> {
   tests.value = { ...tests.value, [id]: { status: 'running' } };
   let result: McpTestResult;
   try {
-    result = await call<McpTestResult>('mcp_servers_test', { id });
+    result = await mcpServersApi.test(id);
   } catch (caught) {
     result = { ok: false, tools: [], error: errorMessage(caught) };
   }
@@ -306,7 +306,7 @@ export async function testMcpServer(id: string): Promise<void> {
 // Opens the service's sign-in page. With `loopback`, the service sends the
 // browser to a local address that the user pastes back into Patterm.
 export async function startMcpSignIn(id: string, via: 'auto' | 'loopback' = 'auto'): Promise<void> {
-  const started = await call<{ authorization_url: string | null; signed_in: boolean }>('mcp_servers_signin_start', { id, via });
+  const started = await mcpServersApi.startSignIn(id, { via });
   if (started.authorization_url) openSignInPage(started.authorization_url);
   await reloadMcpServers();
 }
@@ -316,18 +316,18 @@ export function openSignInPage(url: string): void {
 }
 
 export async function completeMcpSignIn(url: string): Promise<string> {
-  const result = await call<{ server_id: string; name: string }>('mcp_servers_signin_complete', { url: url.trim() });
+  const result = await mcpServersApi.completeSignIn({ url: url.trim() });
   await reloadMcpServers();
   return result.name;
 }
 
 export async function cancelMcpSignIn(id: string): Promise<void> {
-  await call('mcp_servers_signin_cancel', { id });
+  await mcpServersApi.cancelSignIn(id);
   await reloadMcpServers();
 }
 
 export async function signOutMcpServer(id: string): Promise<void> {
-  await call('mcp_servers_signout', { id });
+  await mcpServersApi.signOut(id);
   await reloadMcpServers();
 }
 

@@ -64,7 +64,7 @@ impl Row {
         self.transport == "http"
     }
 
-    fn signs_in(&self) -> bool {
+    pub fn signs_in(&self) -> bool {
         self.http() && self.auth == "oauth"
     }
 

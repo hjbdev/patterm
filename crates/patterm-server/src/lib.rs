@@ -84,6 +84,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
                 config.host_binary.clone(),
             ));
             app.instance(Terminals::default());
+            app.instance(mcp::external::service::External::default());
             app.instance(uploads::Uploads::new(&config.data_dir));
             app.instance(harness::Harnesses::default());
             app.instance(figures::Figures::new(&config.data_dir));

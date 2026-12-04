@@ -29,7 +29,7 @@ use crate::tokens::Tokens;
 const STDIO_IDLE: Duration = Duration::from_secs(5 * 60);
 const REAP_INTERVAL: Duration = Duration::from_secs(60);
 /// Listing stops after the page that reaches this many tools.
-const MAX_TOOLS_PER_SERVER: usize = 1000;
+pub(crate) const MAX_TOOLS_PER_SERVER: usize = 1000;
 
 /// A tool as code mode describes it.
 #[derive(Clone, Debug, PartialEq, Serialize)]

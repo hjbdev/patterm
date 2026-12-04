@@ -31,7 +31,12 @@ struct Registry(Context);
 impl ServerSource for Registry {
     async fn server(&self, id: &str) -> Option<ServerConfig> {
         let id = id.to_owned();
-        match self.0.clone().scope(async move { servers::find(&id).await }).await {
+        match self
+            .0
+            .clone()
+            .scope(async move { servers::find(&id).await })
+            .await
+        {
             Ok(row) => row.map(|row| row.config()),
             Err(error) => {
                 laravel::report(error);
@@ -68,8 +73,9 @@ impl External {
     /// proxy. A proxy that can't start leaves Codex without HTTP servers,
     /// not the app without MCP.
     pub async fn start(&self, data_dir: &Path, public_origin: &str) -> laravel::Result<()> {
-        let context = Context::current()
-            .ok_or_else(|| laravel::Error::msg("external MCP starts in the application's context"))?;
+        let context = Context::current().ok_or_else(|| {
+            laravel::Error::msg("external MCP starts in the application's context")
+        })?;
         let source: Arc<dyn ServerSource> = Arc::new(Registry(context.clone()));
         let hub_slot: Arc<OnceLock<Hub>> = Arc::default();
         let changed_context = context.clone();
@@ -163,10 +169,9 @@ pub enum HelperCaller<'a> {
 /// The harness of the agent behind a helper.
 async fn harness(caller: &HelperCaller<'_>) -> laravel::Result<String> {
     match caller {
-        HelperCaller::Agent(identity) => Ok(Caller::resolve(identity)
-            .await?
-            .harness
-            .unwrap_or_default()),
+        HelperCaller::Agent(identity) => {
+            Ok(Caller::resolve(identity).await?.harness.unwrap_or_default())
+        }
         // OpenCode's bridge token is checked by M4 part 2's
         // `mcp::opencode::is_bridge`; until it merges, nothing is served.
         HelperCaller::OpenCodeBridge(_) => Err(refused("OpenCode bridge is unavailable")),
@@ -176,13 +181,19 @@ async fn harness(caller: &HelperCaller<'_>) -> laravel::Result<String> {
 /// The server, when it's one this caller's harness was given natively:
 /// enabled, and `direct` for harnesses that reach the rest through code
 /// mode.
-pub async fn delivered(server_id: &str, caller: &HelperCaller<'_>) -> laravel::Result<servers::Row> {
+pub async fn delivered(
+    server_id: &str,
+    caller: &HelperCaller<'_>,
+) -> laravel::Result<servers::Row> {
     let harness = harness(caller).await?;
     let row = servers::get(server_id).await?;
     let config = row.config();
     let code_mode = CODE_MODE_HARNESSES.contains(&harness.as_str());
     if !config.enabled || (code_mode && config.delivery != patterm_mcp_client::Delivery::Direct) {
-        return Err(refused(format!("{} is not enabled for this agent", row.name)));
+        return Err(refused(format!(
+            "{} is not enabled for this agent",
+            row.name
+        )));
     }
     Ok(row)
 }
@@ -216,7 +227,9 @@ pub async fn helper_op(
     let inner = External::resolve().await?;
     let row = delivered(server_id, &caller).await?;
     match op {
-        "mcp-headers" => Ok(json!({ "headers": headers(&inner.tokens, server_id, rejected).await? })),
+        "mcp-headers" => {
+            Ok(json!({ "headers": headers(&inner.tokens, server_id, rejected).await? }))
+        }
         "mcp-endpoint" => {
             let url = remote(&row)?;
             Ok(json!({ "url": url, "headers": headers(&inner.tokens, server_id, rejected).await? }))

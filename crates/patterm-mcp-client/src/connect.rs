@@ -363,3 +363,45 @@ async fn keep_tail(mut pipe: tokio::process::ChildStderr, tail: Arc<Mutex<String
         }
     }
 }
+
+/// Settings' Test: connects on its own, whether or not the server is
+/// enabled, lists up to 1,000 tool names and disconnects. The deadline
+/// covers the whole test.
+pub async fn probe(
+    server: &ServerConfig,
+    tokens: &Tokens,
+    options: &ConnectOptions,
+) -> Result<Vec<String>, Error> {
+    let server = ServerConfig {
+        enabled: true,
+        ..server.clone()
+    };
+    let listed = async {
+        let service = connect(&server, tokens, (), options).await?;
+        let mut names = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = service
+                .list_tools(Some(
+                    rmcp::model::PaginatedRequestParams::default().with_cursor(cursor),
+                ))
+                .await
+                .map_err(|error| Error::Request(error.to_string()))?;
+            names.extend(page.tools.into_iter().map(|tool| tool.name.into_owned()));
+            cursor = page.next_cursor;
+            if cursor.is_none() || names.len() >= crate::hub::MAX_TOOLS_PER_SERVER {
+                break;
+            }
+        }
+        let _ = service.cancel().await;
+        Ok(names)
+    };
+    tokio::time::timeout(options.timeout, listed)
+        .await
+        .map_err(|_| {
+            Error::Connect(format!(
+                "The server did not answer within {} seconds",
+                options.timeout.as_secs()
+            ))
+        })?
+}

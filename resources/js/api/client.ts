@@ -13,6 +13,10 @@ import type { SearchQuery, SearchResponse } from './generated/search';
 import type { SessionSecrets } from './generated/secrets';
 import type { PinnedStatusLabel, SaveStatusLabel, StatusLabelSettings } from './generated/statusLabels';
 import type { SaveTabLayout, StoredTabLayout } from './generated/tabLayouts';
+import type {
+  McpCallbackPaste, McpCallbackUrl, McpImportResult, McpServerDeleted, McpServerList, McpServerView, McpSignedIn, McpSignInStart,
+  McpTestResult, McpToolPermissions, SaveMcpServer, SetMcpToolPermission, StartMcpSignIn
+} from './generated/mcpServers';
 import type { SetTimer, Timer } from './generated/timers';
 import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
 import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
@@ -103,6 +107,28 @@ export const statusLabelsApi = {
 export const tabLayoutsApi = {
   get: (scope: string) => apiRequest<StoredTabLayout>('GET', `/api/settings/tab-layouts/${id(scope)}`),
   save: (scope: string, input: SaveTabLayout) => apiRequest<StoredTabLayout>('PUT', `/api/settings/tab-layouts/${id(scope)}`, input)
+};
+
+// Settings → MCP servers.
+export const mcpServersApi = {
+  list: () => apiRequest<McpServerList>('GET', '/api/mcp-servers'),
+  // Adds a server, or edits the one `id` names.
+  save: (input: SaveMcpServer) => apiRequest<McpServerView>('POST', '/api/mcp-servers', input),
+  remove: (serverId: string) => apiRequest<McpServerDeleted>('DELETE', `/api/mcp-servers/${id(serverId)}`),
+  importAll: () => apiRequest<McpImportResult>('POST', '/api/mcp-servers/import', {}),
+  test: (serverId: string) => apiRequest<McpTestResult>('POST', `/api/mcp-servers/${id(serverId)}/test`, {}),
+  startSignIn: (serverId: string, input: StartMcpSignIn) => apiRequest<McpSignInStart>('POST', `/api/mcp-servers/${id(serverId)}/sign-in`, input),
+  cancelSignIn: (serverId: string) => apiRequest<Record<string, never>>('DELETE', `/api/mcp-servers/${id(serverId)}/sign-in`),
+  signOut: (serverId: string) => apiRequest<Record<string, never>>('POST', `/api/mcp-servers/${id(serverId)}/sign-out`, {}),
+  // A redirect address the browser could not deliver, pasted back.
+  completeSignIn: (input: McpCallbackUrl) => apiRequest<McpSignedIn>('POST', '/api/mcp-sign-in/complete', input),
+  // Any pasted address: finished only when it is a Patterm sign-in's.
+  pasteCallback: (input: McpCallbackUrl) => apiRequest<McpCallbackPaste>('POST', '/api/mcp-sign-in/paste', input),
+  // `patterm` names Patterm's own tools.
+  toolPermissions: (serverKey: string, refresh = false) =>
+    apiRequest<McpToolPermissions>('GET', `/api/mcp-servers/${id(serverKey)}/tools${refresh ? '?refresh=true' : ''}`),
+  setToolPermission: (serverKey: string, input: SetMcpToolPermission) =>
+    apiRequest<Record<string, never>>('PUT', `/api/mcp-servers/${id(serverKey)}/tools`, input)
 };
 
 export const searchApi = {
