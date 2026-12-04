@@ -286,6 +286,7 @@ pub async fn connect<H: ClientHandler>(
         return Err(Error::Disabled(server.name.clone()));
     }
     let stderr = Arc::new(Mutex::new(String::new()));
+    let mut reader = None;
     let served = match &server.transport {
         Transport::Http { url, .. } => {
             let transport = StreamableHttpClientTransport::with_client(
@@ -309,7 +310,7 @@ pub async fn connect<H: ClientHandler>(
                 .spawn()
                 .map_err(|error| Error::Connect(format!("{}: {error}", server.name)))?;
             if let Some(pipe) = pipe {
-                tokio::spawn(keep_tail(pipe, stderr.clone()));
+                reader = Some(tokio::spawn(keep_tail(pipe, stderr.clone())));
             }
             tokio::time::timeout(options.timeout, handler.serve(transport))
                 .await
@@ -325,6 +326,11 @@ pub async fn connect<H: ClientHandler>(
             options.timeout.as_secs_f64().round()
         ),
     };
+    // A server that exits writes its last words as stdout closes; let the
+    // reader catch up briefly before quoting them.
+    if let Some(reader) = reader {
+        let _ = tokio::time::timeout(Duration::from_millis(250), reader).await;
+    }
     let tail = stderr
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
