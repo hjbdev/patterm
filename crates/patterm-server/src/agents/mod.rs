@@ -830,7 +830,9 @@ async fn changed_topics(topics: &[ChangeTopic]) -> laravel::Result<()> {
 /// since a protocol error can quote what the host sent.
 pub(crate) fn host_error(error: HostError) -> laravel::Error {
     let (kind, message) = match error {
-        HostError::Refused(message) => return laravel::abort_with(StatusCode::CONFLICT, message),
+        HostError::Refused(message) | HostError::StartRefused { message, .. } => {
+            return laravel::abort_with(StatusCode::CONFLICT, message);
+        }
         HostError::Timeout(_) => (
             "timeout",
             "The agent's host didn't answer in time. Try again, or restart the agent if it keeps happening",

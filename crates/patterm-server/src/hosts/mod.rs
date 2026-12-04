@@ -52,6 +52,10 @@ pub enum HostError {
     Encode(#[from] serde_json::Error),
     #[error("{0}")]
     Refused(String),
+    /// A `harness.start` refusal with a stable reason, for a launch the
+    /// caller can retry another way.
+    #[error("{message}")]
+    StartRefused { message: String, reason: String },
     #[error("the host didn't answer {0} in time")]
     Timeout(String),
     #[error("the host connection was lost; the command was not retried")]
@@ -69,7 +73,7 @@ impl HostError {
     /// else means the host is unavailable.
     pub fn into_http(self) -> laravel::Error {
         let status = match self {
-            Self::Refused(_) => laravel::http::StatusCode::CONFLICT,
+            Self::Refused(_) | Self::StartRefused { .. } => laravel::http::StatusCode::CONFLICT,
             _ => laravel::http::StatusCode::SERVICE_UNAVAILABLE,
         };
         laravel::abort_with(status, self.to_string())

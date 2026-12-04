@@ -241,10 +241,13 @@ impl CodexDriver {
         if let Some(tier) = tier {
             params["serviceTier"] = json!(tier);
         }
-        let response = self
-            .call(method, params)
-            .await
-            .map_err(RpcFailure::into_error)?;
+        let response =
+            self.call(method, params)
+                .await
+                .map_err(|failure| match &launch.resume_id {
+                    Some(thread) if failure.is_unmaterialised(thread) => CodexError::Unmaterialised,
+                    _ => failure.into_error(),
+                })?;
         let Some(thread) = response["thread"]["id"].as_str() else {
             return Err(CodexError::Start(
                 "Codex app-server did not return a thread ID".into(),

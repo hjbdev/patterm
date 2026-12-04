@@ -80,6 +80,7 @@ impl State {
                                 .as_str()
                                 .unwrap_or("Codex app-server request failed")
                                 .to_owned(),
+                            code: error["code"].as_i64(),
                             definitive: true,
                         }),
                         None => Ok(message.remove("result").unwrap_or(Value::Null)),

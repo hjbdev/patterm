@@ -542,6 +542,54 @@ impl Timers {
         Ok(())
     }
 
+    /// Which of `timer_ids` are output watches. They end with their owner,
+    /// so a failed replacement keeps them held rather than letting the
+    /// next poll cancel them.
+    pub fn output_watch_ids(&self, timer_ids: &[String]) -> Vec<String> {
+        lock(&self.state)
+            .timers
+            .iter()
+            .filter(|entry| {
+                entry.saved.timer.kind == TimerKind::Output
+                    && timer_ids.contains(&entry.saved.timer.id)
+            })
+            .map(|entry| entry.saved.timer.id.clone())
+            .collect()
+    }
+
+    /// Releases held timers still owned by one of `owners`, as an explicit
+    /// stop does. They are not resumed: a later poll removes an output
+    /// watch whose owner has gone. Returns the IDs released.
+    pub async fn release_owned(
+        &self,
+        timer_ids: &[String],
+        owners: &[String],
+    ) -> laravel::Result<Vec<String>> {
+        let _writing = self.writes.lock().await;
+        let mut released = Vec::new();
+        {
+            let mut state = lock(&self.state);
+            for entry in &mut state.timers {
+                let timer = &entry.saved.timer;
+                if entry.held
+                    && timer_ids.contains(&timer.id)
+                    && timer
+                        .owner_process_id
+                        .as_ref()
+                        .is_some_and(|owner| owners.contains(owner))
+                {
+                    entry.held = false;
+                    entry.version += 1;
+                    released.push(timer.id.clone());
+                }
+            }
+        }
+        if !released.is_empty() {
+            self.wake.notify_one();
+        }
+        Ok(released)
+    }
+
     /// Reassigns existing timers only while the replacement session is live.
     pub async fn transfer_owner(
         &self,

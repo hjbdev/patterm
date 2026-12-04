@@ -57,6 +57,35 @@ fn goals_need_an_objective() {
 }
 
 #[test]
+fn only_the_unmaterialised_resume_refusal_starts_fresh() {
+    let failure = RpcFailure {
+        message: "no rollout found for thread id thread-1".into(),
+        code: Some(-32600),
+        definitive: true,
+    };
+    assert!(failure.is_unmaterialised("thread-1"));
+    // The message names the requested thread, so another thread's refusal
+    // is not this one.
+    assert!(!failure.is_unmaterialised("thread-2"));
+    for other in [
+        RpcFailure {
+            code: Some(-32000),
+            ..failure.clone()
+        },
+        RpcFailure {
+            message: "no rollout found for thread id thread-1: permission denied".into(),
+            ..failure.clone()
+        },
+        RpcFailure {
+            definitive: false,
+            ..failure.clone()
+        },
+    ] {
+        assert!(!other.is_unmaterialised("thread-1"));
+    }
+}
+
+#[test]
 fn inline_mcp_credentials_are_refused() {
     for entry in [
         "mcp_servers.vendor.env.API_TOKEN=\"x\"",

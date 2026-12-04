@@ -13,6 +13,7 @@ use patterm_harness::{Delivery, FormAction, PermissionReply};
 use patterm_protocol::harness_host::{self, Command, GoalAction, PromptOutcome};
 use serde_json::{Map, Value, json};
 
+use super::StartRefusal;
 use super::common::{Held, contains_plain_path, quoted_path, replace_reference_token};
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
@@ -63,7 +64,7 @@ struct Codex {
 pub(super) async fn start(
     launch: harness_host::CodexLaunch,
     context: Context,
-) -> Result<Arc<dyn Live>, String> {
+) -> Result<Arc<dyn Live>, StartRefusal> {
     let identity_file = codex::identity_file(&context.dir)
         .to_string_lossy()
         .into_owned();
@@ -108,14 +109,20 @@ pub(super) async fn start(
         capture: None,
     })
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| match error {
+        CodexError::Unmaterialised => StartRefusal::reasoned(
+            "Codex has not saved this conversation yet",
+            harness_host::REFUSED_UNMATERIALISED_CODEX_THREAD,
+        ),
+        error => StartRefusal::message(error.to_string()),
+    })?;
     if let Some(update) = update
         && let Err(error) = driver.inject(&update, false).await
     {
         driver.stop().await;
-        return Err(format!(
+        return Err(StartRefusal::message(format!(
             "Codex could not update the bot's instructions: {error}"
-        ));
+        )));
     }
     let thread_id = driver.thread_id();
     let mut projection = CodexProjection::new(thread_id.clone(), context.images.clone());
@@ -124,7 +131,7 @@ pub(super) async fn start(
     // them after the read, which reconciles them with it.
     if let Err(error) = projection.seed(&driver).await {
         driver.stop().await;
-        return Err(error.to_string());
+        return Err(StartRefusal::message(error.to_string()));
     }
     projection.transcript().take_events();
     let live = Arc::new(Codex {

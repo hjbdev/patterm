@@ -14,7 +14,7 @@ use laravel::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harness_host::{
     AgyLaunch, ClaudeLaunch, CodexInstructions, CodexLaunch, Launch, OpenCodeDaemon,
-    OpenCodeLaunch, SessionInfo, Start,
+    OpenCodeLaunch, REFUSED_UNMATERIALISED_CODEX_THREAD, SessionInfo, Start,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -210,7 +210,7 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
         harnesses
             .start(&supervisor, start)
             .await
-            .map_err(|error| failed(error.to_string()))
+            .map_err(launch_failure)
     }
     .await;
     match started {
@@ -349,7 +349,8 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
         .map_err(|error| {
             tracing::warn!(%error, session_id, "a hibernated agent's host would not start it");
             unwakeable(match error {
-                crate::hosts::HostError::Refused(message) => message,
+                crate::hosts::HostError::Refused(message)
+                | crate::hosts::HostError::StartRefused { message, .. } => message,
                 _ => "its host did not start it".to_owned(),
             })
         })?;
@@ -1141,6 +1142,26 @@ fn unwakeable(reason: String) -> laravel::Error {
             "The agent was hibernating and could not wake: {reason}. Its conversation is saved; try again, or restart the agent."
         ),
     )
+}
+
+/// A Codex thread the CLI was asked to resume but had never saved. The
+/// caller may launch fresh instead; every other launch failure keeps the
+/// conversation.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct UnmaterialisedThread(String);
+
+fn launch_failure(error: crate::hosts::HostError) -> laravel::Error {
+    match error {
+        crate::hosts::HostError::StartRefused { message, reason }
+            if reason == REFUSED_UNMATERIALISED_CODEX_THREAD =>
+        {
+            laravel::Error::new(StatusCode::BAD_GATEWAY, UnmaterialisedThread(message))
+        }
+        crate::hosts::HostError::StartRefused { message, .. } => failed(message),
+        crate::hosts::HostError::Refused(message) => failed(message),
+        error => failed(error.to_string()),
+    }
 }
 
 fn failed(message: String) -> laravel::Error {

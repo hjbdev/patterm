@@ -42,6 +42,10 @@ pub const FRAME_CONTROL: u8 = 0x01;
 pub const FRAME_EVENTS: u8 = 0x20;
 pub const FRAME_SESSION: u8 = 0x21;
 
+/// A `harness.start` refusal whose cause the server needs to tell apart:
+/// the resumed Codex thread was never saved, so it can only start fresh.
+pub const REFUSED_UNMATERIALISED_CODEX_THREAD: &str = "codex_thread_unmaterialised";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Handshake {
     pub protocol_version: u32,

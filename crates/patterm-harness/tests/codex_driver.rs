@@ -30,6 +30,9 @@ fn main() -> ExitCode {
             ("refuses_identity_in_config", || {
                 Box::pin(refuses_identity_in_config())
             }),
+            ("unmaterialised_resume_starts_fresh", || {
+                Box::pin(unmaterialised_resume_starts_fresh())
+            }),
             ("guard_has_the_last_word", || {
                 Box::pin(guard_has_the_last_word())
             }),
@@ -166,6 +169,21 @@ async fn refuses_identity_in_config() {
         matches!(error, CodexError::InlineMcpSecret(key) if key == "mcp_servers.vendor.env.API_TOKEN")
     );
     assert!(!scratch.0.join("argv.json").exists());
+}
+
+async fn unmaterialised_resume_starts_fresh() {
+    let scratch = Scratch::new("codex-unmaterialised");
+    let mut launch = launch(&scratch);
+    launch.resume_id = Some("thread-absent".into());
+    let error = CodexDriver::start(launch).await.err().unwrap();
+    assert!(matches!(error, CodexError::Unmaterialised));
+
+    // The same words with another code are a refusal, not an empty thread.
+    let scratch = Scratch::new("codex-resume-refused");
+    let mut launch = self::launch(&scratch);
+    launch.resume_id = Some("thread-refused".into());
+    let error = CodexDriver::start(launch).await.err().unwrap();
+    assert!(matches!(error, CodexError::Start(_)));
 }
 
 async fn guard_has_the_last_word() {
@@ -490,6 +508,25 @@ mod fake {
         match method {
             "initialize" | "thread/inject_items" => reply(json!({})),
             "thread/start" => reply(json!({ "thread": { "id": "thread-1" } })),
+            "thread/resume" => {
+                let thread = params["threadId"].as_str().unwrap();
+                let message = format!("no rollout found for thread id {thread}");
+                match thread {
+                    "thread-absent" => {
+                        let _ = out.send(json!({
+                            "id": id,
+                            "error": { "code": -32600, "message": message },
+                        }));
+                    }
+                    "thread-refused" => {
+                        let _ = out.send(json!({
+                            "id": id,
+                            "error": { "code": -32000, "message": message },
+                        }));
+                    }
+                    _ => reply(json!({ "thread": { "id": thread } })),
+                }
+            }
             "thread/goal/get" => {
                 reply(json!({ "goal": { "objective": "ship it", "status": "active" } }))
             }
