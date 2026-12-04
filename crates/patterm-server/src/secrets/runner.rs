@@ -437,15 +437,11 @@ pub async fn write(file: &Path, entries: &[(String, String)]) -> laravel::Result
     let shown = file.display();
     // A symlink would put the secret in a file the git checks never see.
     match tokio::fs::symlink_metadata(file).await {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(fail(format!(
-                "{shown} is a symlink; write to the file it points to"
-            )));
-        }
+        Ok(meta) if meta.file_type().is_symlink() => return Err(symlink_refusal(file)),
         Ok(meta) if !meta.is_file() => return Err(fail(format!("{shown} is not a file"))),
         _ => {}
     }
-    let mut lines: Vec<String> = match tokio::fs::read(file).await {
+    let mut lines: Vec<String> = match read_no_follow(file).await {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
@@ -455,6 +451,9 @@ pub async fn write(file: &Path, entries: &[(String, String)]) -> laravel::Result
             lines
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return Err(symlink_refusal(file));
+        }
         Err(error) => return Err(io_failure(file, &error)),
     };
     for (name, value) in entries {
@@ -472,23 +471,85 @@ pub async fn write(file: &Path, entries: &[(String, String)]) -> laravel::Result
     }
     let mut text = lines.join("\n");
     text.push('\n');
+    // The secret goes into a new file only this user can read, which then
+    // replaces the old one, so it is never in a file others can read, and
+    // a symlink put in place meanwhile is replaced rather than followed.
     let target = file.to_path_buf();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&target)?;
-        out.write_all(text.as_bytes())?;
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+    let replaced = tokio::task::spawn_blocking(move || replace(&target, text.as_bytes()))
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|replaced| replaced)
+        .map_err(|error| io_failure(file, &error))?;
+    if !replaced {
+        return Err(match std::fs::symlink_metadata(file) {
+            Ok(meta) if !meta.file_type().is_symlink() => fail(format!("{shown} is not a file")),
+            _ => symlink_refusal(file),
+        });
+    }
+    exclude_from_git(file).await
+}
+
+fn symlink_refusal(file: &Path) -> laravel::Error {
+    fail(format!(
+        "{} is a symlink; write to the file it points to",
+        file.display()
+    ))
+}
+
+/// The file's bytes, refusing (ELOOP) rather than following a symlink.
+async fn read_no_follow(file: &Path) -> std::io::Result<Vec<u8>> {
+    let file = file.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(file)?
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
     })
     .await
-    .map_err(std::io::Error::other)
-    .and_then(|written| written)
-    .map_err(|error| io_failure(file, &error))?;
-    exclude_from_git(file).await
+    .map_err(std::io::Error::other)?
+}
+
+/// Writes `text` to a new 0600 file beside `target`, synced, and renames it
+/// over `target`. False, with nothing changed, when `target` has become a
+/// symlink or something other than a file.
+fn replace(target: &Path, text: &[u8]) -> std::io::Result<bool> {
+    use std::io::Write as _;
+    let folder = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = folder.join(format!(".{name}.{}.tmp", laravel::str::uuid()));
+    let written = (|| {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        // The mode at creation passes through the umask; this makes it exact.
+        out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        out.write_all(text)?;
+        out.sync_all()?;
+        match std::fs::symlink_metadata(target) {
+            Ok(meta) if !meta.is_file() => return Ok(false),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        std::fs::rename(&temporary, target)?;
+        // The rename itself lasts once the folder is synced.
+        std::fs::File::open(folder)?.sync_all()?;
+        Ok(true)
+    })();
+    if !matches!(written, Ok(true)) {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 fn io_failure(path: &Path, error: &std::io::Error) -> laravel::Error {
