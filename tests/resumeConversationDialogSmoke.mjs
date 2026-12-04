@@ -23,11 +23,11 @@ await build({ entryPoints: ['resources/js/api/client.ts'], outfile: apiOutput, b
 const api = createRequire(import.meta.url)(apiOutput);
 test.after(() => fs.unlinkSync(apiOutput));
 
-function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi = true } = {}) {
+function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi = true, projectId = 'project_a', processId = 'process_self' } = {}) {
   const calls = [];
   const timers = [];
   const open = ref(false);
-  const props = { projectId: 'project_a', processId: 'process_self', provider: 'claude', providerLabel: 'Claude', initialQuery, onLaunched, currentEnded };
+  const props = { projectId, processId, provider: 'claude', providerLabel: 'Claude', initialQuery, onLaunched, currentEnded };
   const bindings = {
     computed, nextTick, ref, watch, useId: () => 'list', onBeforeUnmount: () => {},
     defineProps: () => props,
@@ -64,7 +64,13 @@ function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi =
   bindings.agentWrite = (operation, args) => operation === 'restart'
     ? bindings.window.patterm.integratedCall('integrated_restart', args)
     : Promise.reject(new Error(`unsupported agent write: ${operation}`));
-  bindings.useWorkbench = () => ({ lifecycleRevision: ref(0) });
+  bindings.useWorkbench = () => ({
+    lifecycleRevision: ref(0),
+    projects: ref([{ project: { id: 'project_a', name: 'Project', path: '/project', remotes: [
+      { host: 'workstation', projectId: 'workstation:project_remote' },
+      { host: 'server', projectId: 'server:project_remote' }
+    ] } }])
+  });
   const setup = new Function(...Object.keys(bindings), `${outputText}\nreturn { query, results, visible, hasMore, loading, reload, loadMore, onScroll, searching, resume };`);
   const dialog = setup(...Object.values(bindings));
   const runTimers = async () => { await flush(); while (timers.length) timers.shift()(); await flush(); };
@@ -216,6 +222,79 @@ test('a TypeScript-backed picker uses the legacy reads and resume', async () => 
   resume.resolve({ session_id: 'session_ts' });
   await resuming;
   assert.equal(calls.some((call) => call.channel === 'typed'), false, 'no typed URL was tried');
+});
+
+test('a Rust picker relays a qualified project through the typed route', async () => {
+  const { dialog, calls, open } = mount({ projectId: 'workstation:project_a' });
+  open.value = true;
+  await flush();
+  const list = calls.at(-1);
+  assert.equal(list.channel, 'typed');
+  assert.equal(list.args.project_id, 'workstation:project_a');
+  list.resolve({ conversations: [conversation('workstation:conversation_1', { projectId: 'workstation:project_a', providerConversationId: 'native_remote' })] });
+  await flush();
+  const resuming = dialog.resume(dialog.visible.value[0]);
+  const resume = calls.at(-1);
+  assert.equal(resume.channel, 'typed');
+  assert.equal(resume.args.project_id, 'workstation:project_a');
+  assert.equal(resume.args.conversation_id, 'workstation:conversation_1');
+  resume.resolve({ session_id: 'session_new' });
+  await resuming;
+});
+
+test('a TypeScript picker keeps a qualified project on its host tools', async () => {
+  const { dialog, calls, open } = mount({ projectId: 'workstation:project_a', typedApi: false });
+  open.value = true;
+  await flush();
+  const list = calls.at(-1);
+  assert.equal(list.channel, undefined);
+  assert.equal(list.args.project_id, 'workstation:project_a');
+  list.resolve({ conversations: [conversation('workstation:conversation_1', { projectId: 'workstation:project_a', providerConversationId: 'native_remote' })] });
+  await flush();
+  const resuming = dialog.resume(dialog.visible.value[0]);
+  const resume = calls.at(-1);
+  assert.equal(resume.tool, 'history_resume');
+  assert.equal(resume.channel, undefined);
+  resume.resolve({ session_id: 'session_new' });
+  await resuming;
+});
+
+test('a remote tab names its host explicitly and keeps its replacement', async () => {
+  const { dialog, calls, open } = mount({ processId: 'workstation:process_1' });
+  open.value = true;
+  await flush();
+  const list = calls.at(-1);
+  assert.equal(list.channel, 'typed');
+  assert.equal(list.args.project_id, 'workstation:project_remote', 'the process host selects its linked project');
+  list.resolve({ conversations: [conversation('workstation:conversation_1', { projectId: 'project_a', providerConversationId: 'native_remote' })] });
+  await flush();
+  const resuming = dialog.resume(dialog.visible.value[0]);
+  const resume = calls.at(-1);
+  assert.equal(resume.channel, 'typed');
+  assert.equal(resume.args.project_id, 'workstation:project_remote');
+  assert.equal(resume.args.replace_process_id, 'workstation:process_1');
+  resume.resolve({ session_id: 'session_new' });
+  await resuming;
+});
+
+test('a local tab stays local and a foreign-host replacement is omitted', async () => {
+  const local = mount();
+  local.open.value = true;
+  await flush();
+  assert.equal(local.calls.at(-1).args.project_id, 'project_a');
+  local.calls.at(-1).resolve({ conversations: [] });
+
+  const foreign = mount({ projectId: 'workstation:project_a', processId: 'server:process_1' });
+  foreign.open.value = true;
+  await flush();
+  assert.equal(foreign.calls.at(-1).args.project_id, 'workstation:project_a', 'a directly qualified project is preserved');
+  foreign.calls.at(-1).resolve({ conversations: [conversation('workstation:conversation_1', { projectId: 'workstation:project_a', providerConversationId: 'native_remote' })] });
+  await flush();
+  const resuming = foreign.dialog.resume(foreign.dialog.visible.value[0]);
+  const resume = foreign.calls.at(-1);
+  assert.equal(resume.args.replace_process_id, undefined, 'a process on another host is never replaced');
+  resume.resolve({ session_id: 'session_new' });
+  await resuming;
 });
 
 test('a resume that replaces the tab still opens the new session', async () => {

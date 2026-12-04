@@ -3105,8 +3105,6 @@ async fn imported_conversations_resume_in_their_project_only() {
     running.stop().await;
 }
 
-/// A turn that settles flushes its provider immediately; without the
-/// checkpoint the watcher would wait out its debounce.
 #[tokio::test]
 async fn a_settled_turn_flushes_its_provider_into_history() {
     let server = server(None).await;
@@ -3198,6 +3196,152 @@ async fn a_settled_turn_flushes_its_provider_into_history() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(imported, "a settled turn should flush its provider");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_relayed_history_request_terminates_at_the_receiving_router() {
+    let server = server(None).await;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-paired-history-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    for project in ["alpha", "beta"] {
+        std::fs::create_dir_all(std::path::Path::new(&root).join(project))
+            .expect("project directory");
+    }
+    server
+        .app
+        .scope(async || run_sql(&mcp_fixture(&root)).await)
+        .await
+        .expect("fixture");
+    // Both hosts keep the link. Without the Relayed guard the receiving host
+    // would pick this peer for the unqualified resumable read.
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into paired_hosts
+                   (host_id, name, url, credential, show_agents, created_at, updated_at)
+                 values
+                   ('host_a', 'workstation', 'http://127.0.0.1:9', x'00', 1,
+                    '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into project_links
+                   (host_id, project_id, remote_project_id, remote_project_name, created_at)
+                 values
+                   ('host_a', 'project_alpha', 'project_local', 'Local', '2026-12-01T00:00:00.000Z');",
+            )
+            .await
+        })
+        .await
+        .expect("linked state");
+    let home = std::path::Path::new(&root).join("home");
+    copy_home(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
+        &home,
+        &root,
+    );
+    let data_dir = server._data.path().to_path_buf();
+    let history = server
+        .app
+        .resolve::<patterm_server::history::HistoryService>()
+        .await;
+    let running = server
+        .app
+        .scope(async || {
+            history
+                .start(
+                    &data_dir,
+                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
+                    false,
+                )
+                .await
+        })
+        .await
+        .expect("history");
+    server
+        .app
+        .scope(async || {
+            running
+                .queue
+                .run_now(patterm_server::history::Action::Import(Default::default()))
+                .await
+                .map_err(laravel::Error::msg)
+        })
+        .await
+        .expect("import");
+    let routes = server.app.clone().into_router();
+    let sockets = server
+        .app
+        .resolve::<patterm_server::socket::Sockets>()
+        .await;
+    let peers = server.app.resolve::<patterm_server::pairing::Peers>().await;
+    patterm_server::relay::start(
+        &peers,
+        patterm_server::socket::Sockets::clone(&sockets),
+        routes,
+    );
+    let caller = patterm_server::pairing::PeerCaller {
+        host_id: "host_a".to_owned(),
+        name: "workstation".to_owned(),
+        generation: 1,
+    };
+    let list = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": "/api/projects/project_alpha/history",
+                    "query": { "provider": "codex", "resumable": "true", "limit": "30", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local list runs");
+    assert!(
+        list["conversations"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{list}"
+    );
+    let search = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": "/api/projects/project_alpha/history/search",
+                    "query": { "query": "invoices", "provider": "codex", "resumable": "true", "limit": "30" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local search runs");
+    assert!(search["conversations"].is_array(), "{search}");
+    // An ordinary owner request has no Relayed marker and still reaches the
+    // same local handler.
+    let owner: serde_json::Value = server
+        .app
+        .get("/api/projects/project_alpha/history?resumable=true&limit=30")
+        .header("host", HOST)
+        .await
+        .assert_ok()
+        .json();
+    assert!(
+        owner["conversations"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{owner}"
+    );
     running.stop().await;
 }
 

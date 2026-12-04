@@ -100,6 +100,15 @@ pub const ROUTES: &[Route] = &[
     route("DELETE", "/api/worktrees/{worktree}", "worktree_abandon"),
     route("GET", "/api/worktrees/{worktree}/diff", "diff_current"),
     route("GET", "/api/worktrees/{worktree}/diff/file", "diff_file"),
+    // Owner history: a linked project's picker rows and resume. Imports,
+    // resets, deletes, sources and settings stay local.
+    route("GET", "/api/projects/{project}/history", "history_list"),
+    route(
+        "GET",
+        "/api/projects/{project}/history/search",
+        "history_search",
+    ),
+    route("POST", "/api/history/resume", "history_resume"),
     // BROWSER_TOOLS: search.
     route("GET", "/api/search", "search"),
     // BROWSER_TOOLS: figures.
@@ -605,10 +614,9 @@ pub const TOOLS: &[Tool] = &[
     later("agent_snooze", "M5"),
     later("agent_unsnooze", "M5"),
     later("agent_snooze_reminder_dismiss", "M5"),
-    // BROWSER_TOOLS: history and media. The Rust browser has no `/api/rpc`,
-    // so a linked project needs typed history routes that accept
-    // host-qualified IDs under the linked project's scope before any of these
-    // can leave `later`; a generic `/api/rpc` relay would widen this table.
+    // BROWSER_TOOLS: history and media. The picker's list, search and resume
+    // use the typed routes above; these tools and the page reads stay later,
+    // and a generic `/api/rpc` relay would widen this table.
     later("history_import", "M6"),
     later("history_import_status", "M6"),
     later("history_reset_imports", "M6"),
@@ -811,6 +819,35 @@ mod tests {
                 matches!(entry.replacement, Replacement::Route(actual_method, actual_path)
                     if actual_method == method && actual_path == path),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_picker_relay_is_list_search_and_resume_only() {
+        for (method, path) in [
+            ("GET", "/api/projects/project_a/history"),
+            ("GET", "/api/projects/project_a/history/search"),
+            ("POST", "/api/history/resume"),
+        ] {
+            assert!(
+                route_for(method, path).is_some(),
+                "{method} {path} should be relayed"
+            );
+        }
+        for (method, path) in [
+            ("POST", "/api/history/import"),
+            ("POST", "/api/history/reset-imports"),
+            ("POST", "/api/history/delete"),
+            ("PUT", "/api/settings/history"),
+            ("GET", "/api/projects/project_a/history/families"),
+            ("GET", "/api/history/conversations/conversation_1"),
+            ("GET", "/api/projects/project_a/media"),
+            ("POST", "/api/rpc"),
+        ] {
+            assert!(
+                route_for(method, path).is_none(),
+                "{method} {path} must stay local"
             );
         }
     }

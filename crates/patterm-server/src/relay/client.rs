@@ -80,6 +80,11 @@ pub async fn routes(
     request: Request,
     next: Next,
 ) -> laravel::Result<Response> {
+    // A request `client.api` already relayed terminates at this host's owner
+    // router. It must never choose another destination.
+    if request.extension::<super::serve::Relayed>().is_some() {
+        return Ok(next.run(request).await);
+    }
     let method = request.method().as_str().to_owned();
     let path = request.path().to_owned();
     let Some((route, segments)) = allowlist::route_for(&method, &path) else {
@@ -439,5 +444,23 @@ pub async fn upload(
             StatusCode::BAD_GATEWAY,
             format!("The request failed on {host_name}."),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_on_two_hosts_are_refused() {
+        let names = Names {
+            me: "laptop".to_owned(),
+            peers: vec![
+                ("workstation".to_owned(), "host_a".to_owned(), true),
+                ("server".to_owned(), "host_b".to_owned(), true),
+            ],
+        };
+        let found = ["workstation".to_owned(), "server".to_owned()];
+        assert!(target(&names, &found, None).is_err());
     }
 }

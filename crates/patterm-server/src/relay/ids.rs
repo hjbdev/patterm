@@ -36,6 +36,9 @@ const ID_KEYS: &[&str] = &[
     "timer_id",
     "conversation_id",
     "parentConversationId",
+    // A history resume's empty tab to replace, and the tab it did replace.
+    "replace_process_id",
+    "replaced_process_id",
     // A paired host's bot, and write-only session secrets.
     "bot_id",
     "secret_id",
@@ -323,4 +326,68 @@ pub fn routes_onward(value: &Value) -> bool {
     let mut names = Vec::new();
     prefixes(value, &mut names);
     !names.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn view() -> View {
+        View {
+            peer: "workstation".to_owned(),
+            me: "laptop".to_owned(),
+            links: vec![("project_local".to_owned(), "project_remote".to_owned())],
+        }
+    }
+
+    #[test]
+    fn a_history_resume_maps_linked_and_qualified_ids() {
+        let view = view();
+        let request = json!({
+            "conversation_id": "workstation:conversation_1",
+            "project_id": "project_local",
+            "replace_process_id": "workstation:process_9"
+        });
+        assert_eq!(
+            view.unqualify(request.clone()),
+            json!({
+                "conversation_id": "conversation_1",
+                "project_id": "project_remote",
+                "replace_process_id": "process_9"
+            })
+        );
+        assert!(!routes_onward(&view.unqualify(request)));
+        assert_eq!(
+            view.qualify(json!({
+                "session_id": "session_new",
+                "process_id": "process_10",
+                "replaced_process_id": "process_9",
+                "name": "Resumed"
+            })),
+            json!({
+                "session_id": "workstation:session_new",
+                "process_id": "workstation:process_10",
+                "replaced_process_id": "workstation:process_9",
+                "name": "Resumed"
+            })
+        );
+    }
+
+    #[test]
+    fn a_foreign_id_is_not_relayed_onward() {
+        let mut names = Vec::new();
+        prefixes(
+            &json!({
+                "conversation_id": "other:conversation_1",
+                "project_id": "workstation:project_remote"
+            }),
+            &mut names,
+        );
+        names.sort();
+        assert_eq!(names, ["other", "workstation"]);
+        assert!(routes_onward(&json!({
+            "conversation_id": "other:conversation_1"
+        })));
+    }
 }
