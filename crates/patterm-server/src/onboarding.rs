@@ -10,7 +10,8 @@ use patterm_protocol::onboarding::{
     OnboardingHarness, OnboardingSettings, OnboardingStatus, OnboardingSteps, OnboardingUpdated,
 };
 
-use crate::database::APP_READ;
+use crate::database::{APP, APP_READ};
+use crate::events::DataChanged;
 use crate::harnesses::providers::provider;
 use crate::harnesses::sign_in::SignInChecks;
 use crate::settings::{self, Setting};
@@ -64,12 +65,7 @@ pub async fn status(refresh: bool) -> laravel::Result<OnboardingStatus> {
     let completed = steps.install && steps.sign_in && steps.project && steps.start;
     if completed {
         // Reading the checklist changes nothing clients show.
-        let saved = OnboardingSettings {
-            completed: true,
-            ..saved
-        };
-        settings::write_raw(OnboardingSettings::KEY, &serde_json::to_string(&saved)?, &[])
-            .await?;
+        merge(|saved| saved.completed = true).await?;
     }
     Ok(OnboardingStatus {
         show: !completed,
@@ -82,11 +78,46 @@ pub async fn status(refresh: bool) -> laravel::Result<OnboardingStatus> {
 
 /// Hides or restores the checklist.
 pub async fn update(dismissed: bool) -> laravel::Result<OnboardingUpdated> {
-    let saved: OnboardingSettings = settings::read().await?;
-    let saved = settings::update(OnboardingSettings { dismissed, ..saved }).await?;
+    let saved = merge(|saved| saved.dismissed = dismissed).await?;
+    DataChanged {
+        topics: OnboardingSettings::CHANGES.to_vec(),
+    }
+    .dispatch()
+    .await?;
     Ok(OnboardingUpdated {
         dismissed: saved.dismissed,
     })
+}
+
+/// Changes one flag and keeps the other as stored now. Completion and
+/// hiding can land together, such as a poll while the owner presses Hide,
+/// so each reads and writes in one transaction on the single writer rather
+/// than saving what an earlier read saw. A stored value that no longer reads
+/// counts as the defaults, as [`settings::read`] has it.
+async fn merge(change: impl FnOnce(&mut OnboardingSettings)) -> laravel::Result<OnboardingSettings> {
+    db::connection(APP)?
+        .transaction(async |tx| {
+            let stored: Option<String> = tx
+                .query("select value from settings where key = ?")
+                .bind(OnboardingSettings::KEY)
+                .scalar()
+                .await?;
+            let mut saved: OnboardingSettings = stored
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default();
+            change(&mut saved);
+            tx.query(
+                "insert into settings (key, value, updated_at) values (?, ?, ?)
+                 on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
+            )
+            .bind(OnboardingSettings::KEY)
+            .bind(serde_json::to_string(&saved)?)
+            .bind(crate::time::now_iso())
+            .statement()
+            .await?;
+            Ok(saved)
+        })
+        .await
 }
 
 /// Every harness in the providers' order, with its sign-in checked when
