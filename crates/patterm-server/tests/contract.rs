@@ -3105,6 +3105,102 @@ async fn imported_conversations_resume_in_their_project_only() {
     running.stop().await;
 }
 
+/// A turn that settles flushes its provider immediately; without the
+/// checkpoint the watcher would wait out its debounce.
+#[tokio::test]
+async fn a_settled_turn_flushes_its_provider_into_history() {
+    let server = server(None).await;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-history-checkpoint-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    for project in ["alpha", "beta"] {
+        std::fs::create_dir_all(std::path::Path::new(&root).join(project))
+            .expect("project directory");
+    }
+    server
+        .app
+        .scope(async || run_sql(&mcp_fixture(&root)).await)
+        .await
+        .expect("fixture");
+    let home = std::path::Path::new(&root).join("home");
+    let projects = home.join(".claude/projects/-fixture-alpha");
+    std::fs::create_dir_all(&projects).expect("transcript directory");
+    let session = "cccccccc-0000-4000-8000-000000000004";
+    std::fs::write(
+        projects.join(format!("{session}.jsonl")),
+        format!(
+            r#"{{"sessionId":"{session}","cwd":"{root}/alpha","version":"2.1.0","type":"user","uuid":"c1","timestamp":"2099-01-03T12:00:00.000Z","message":{{"role":"user","content":"Checkpoint this turn"}}}}
+{{"sessionId":"{session}","cwd":"{root}/alpha","version":"2.1.0","type":"assistant","uuid":"c2","parentUuid":"c1","timestamp":"2099-01-03T12:01:00.000Z","message":{{"id":"msg_c2","role":"assistant","model":"claude-opus-5-5","content":[{{"type":"text","text":"It is checkpointed."}}],"usage":{{"input_tokens":2,"output_tokens":3}}}}}}
+"#
+        ),
+    )
+    .expect("transcript");
+    let data_dir = server._data.path().to_path_buf();
+    let history = server
+        .app
+        .resolve::<patterm_server::history::HistoryService>()
+        .await;
+    let running = server
+        .app
+        .scope(async || {
+            history
+                .start(
+                    &data_dir,
+                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
+                    false,
+                )
+                .await
+        })
+        .await
+        .expect("history");
+    // The watcher's debounce keeps the turn out of history on its own.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let before = running
+        .history
+        .reader()
+        .list(&patterm_history::ListQuery::default(), &[])
+        .await
+        .expect("conversations");
+    assert!(
+        before.conversations.is_empty(),
+        "nothing imported before the checkpoint"
+    );
+    server
+        .app
+        .scope(async || {
+            patterm_server::events::ActivityChanged {
+                process_id: "process_11".to_owned(),
+                previous: "working".to_owned(),
+                activity: "idle".to_owned(),
+                snapshot: false,
+                preserve_attention: false,
+            }
+            .dispatch()
+            .await
+        })
+        .await
+        .expect("activity");
+    let mut imported = false;
+    for _ in 0..100 {
+        let list = running
+            .history
+            .reader()
+            .list(&patterm_history::ListQuery::default(), &[])
+            .await
+            .expect("conversations");
+        if !list.conversations.is_empty() {
+            imported = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(imported, "a settled turn should flush its provider");
+    running.stop().await;
+}
+
 #[tokio::test]
 async fn presence_tracks_the_socket_while_ordered_work_drains() {
     let started = std::sync::Arc::new(tokio::sync::Notify::new());
