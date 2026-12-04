@@ -116,7 +116,11 @@ pub async fn import(sources: &Sources) -> laravel::Result<McpImportResult> {
     }
     let mut added = Vec::new();
     for (_, mut group) in groups {
-        group.sort_by_key(|candidate| ORDER.iter().position(|harness| *harness == candidate.harness));
+        group.sort_by_key(|candidate| {
+            ORDER
+                .iter()
+                .position(|harness| *harness == candidate.harness)
+        });
         let mut group = group.into_iter();
         let Some(chosen) = group.next() else { continue };
         let name = chosen.input.name.clone();
@@ -188,7 +192,11 @@ fn convert(
         args = strings(entry.get("args"));
         environment = string_map(entry.get("env"));
         url = string(entry.get("url"));
-        headers = string_map(entry.get(if harness == "codex" { "http_headers" } else { "headers" }));
+        headers = string_map(entry.get(if harness == "codex" {
+            "http_headers"
+        } else {
+            "headers"
+        }));
         if harness == "claude"
             && let Some(kind @ ("sse" | "ws")) = entry.get("type").and_then(Value::as_str)
         {
@@ -226,11 +234,17 @@ fn convert(
             env: environment,
         }
     } else if let Some(url) = url {
-        let authorization = headers.keys().any(|header| header.eq_ignore_ascii_case("authorization"));
+        let authorization = headers
+            .keys()
+            .any(|header| header.eq_ignore_ascii_case("authorization"));
         SaveMcpTransport::Http {
             url,
             headers,
-            auth: if authorization { McpAuth::None } else { McpAuth::Oauth },
+            auth: if authorization {
+                McpAuth::None
+            } else {
+                McpAuth::Oauth
+            },
             oauth_client_id: None,
             oauth_client_secret: None,
             oauth_scopes: None,
@@ -249,10 +263,20 @@ fn convert(
 
 fn same_endpoint(left: &SaveMcpTransport, right: &SaveMcpTransport) -> bool {
     match (left, right) {
-        (SaveMcpTransport::Http { url: left, .. }, SaveMcpTransport::Http { url: right, .. }) => left == right,
+        (SaveMcpTransport::Http { url: left, .. }, SaveMcpTransport::Http { url: right, .. }) => {
+            left == right
+        }
         (
-            SaveMcpTransport::Stdio { command: left, args: left_args, .. },
-            SaveMcpTransport::Stdio { command: right, args: right_args, .. },
+            SaveMcpTransport::Stdio {
+                command: left,
+                args: left_args,
+                ..
+            },
+            SaveMcpTransport::Stdio {
+                command: right,
+                args: right_args,
+                ..
+            },
         ) => left == right && left_args == right_args,
         _ => false,
     }

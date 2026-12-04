@@ -20,7 +20,8 @@ use crate::mcp::refused;
 /// Every harness, as today's rows list them.
 const HARNESSES: &str = r#"["claude","codex","opencode","agy"]"#;
 
-static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,64}$").expect("valid"));
+static NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,64}$").expect("valid"));
 static VARIABLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("valid"));
 static HEADER: LazyLock<Regex> =
@@ -287,7 +288,11 @@ fn check(input: SaveMcpServer) -> laravel::Result<Checked> {
             for arg in &args {
                 text(arg, 4096, "An argument")?;
             }
-            check_map(&env, &VARIABLE, "Environment variable names use letters, digits, and underscores")?;
+            check_map(
+                &env,
+                &VARIABLE,
+                "Environment variable names use letters, digits, and underscores",
+            )?;
             checked.command = Some(command);
             checked.args = serde_json::to_string(&args)?;
             checked.env = serde_json::to_string(&env)?;
@@ -301,7 +306,9 @@ fn check(input: SaveMcpServer) -> laravel::Result<Checked> {
             oauth_scopes,
         } => {
             let url = url.trim().to_owned();
-            if !url::Url::parse(&url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https")) {
+            if !url::Url::parse(&url)
+                .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+            {
                 return Err(refused("Use an http or https URL"));
             }
             check_map(&headers, &HEADER, "Invalid header name")?;
@@ -313,7 +320,8 @@ fn check(input: SaveMcpServer) -> laravel::Result<Checked> {
                 McpAuth::Oauth => "oauth",
             };
             checked.oauth_client_id = optional(oauth_client_id, 512, true, "Client ID")?;
-            checked.oauth_client_secret = optional(oauth_client_secret, 1024, false, "Client secret")?;
+            checked.oauth_client_secret =
+                optional(oauth_client_secret, 1024, false, "Client secret")?;
             checked.oauth_scopes = optional(oauth_scopes, 1024, true, "Scopes")?;
         }
     }
@@ -334,7 +342,11 @@ fn check_map(map: &BTreeMap<String, String>, names: &Regex, message: &str) -> la
 /// or sign-in mode needs a new sign-in, so it drops the saved credentials.
 /// Returns the row and whether credentials were dropped.
 pub async fn save(input: SaveMcpServer) -> laravel::Result<(Row, bool)> {
-    if input.id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 200) {
+    if input
+        .id
+        .as_ref()
+        .is_some_and(|id| id.is_empty() || id.len() > 200)
+    {
         return Err(refused("Invalid MCP server ID"));
     }
     let id = input.id.clone();
@@ -346,7 +358,9 @@ pub async fn save(input: SaveMcpServer) -> laravel::Result<(Row, bool)> {
             None => None,
         };
         if let Some(clash) = find_by_name(&checked.name).await?
-            && existing.as_ref().is_none_or(|existing| existing.id != clash.id)
+            && existing
+                .as_ref()
+                .is_none_or(|existing| existing.id != clash.id)
         {
             return Err(refused(format!(
                 "An MCP server named {} already exists",
@@ -354,9 +368,10 @@ pub async fn save(input: SaveMcpServer) -> laravel::Result<(Row, bool)> {
             )));
         }
         let now = crate::time::now_iso();
-        let id = existing
-            .as_ref()
-            .map_or_else(|| format!("mcpsrv_{}", laravel::str::uuid()), |row| row.id.clone());
+        let id = existing.as_ref().map_or_else(
+            || format!("mcpsrv_{}", laravel::str::uuid()),
+            |row| row.id.clone(),
+        );
         let query = if existing.is_some() {
             "update mcp_servers set name = ?1, transport = ?2, command = ?3, args = ?4, env = ?5,
                url = ?6, headers = ?7, auth = ?8, oauth_client_id = ?9, oauth_client_secret = ?10,

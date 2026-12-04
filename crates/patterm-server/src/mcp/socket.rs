@@ -156,6 +156,12 @@ struct Request {
     opencode_bridge: Option<Value>,
     #[serde(default)]
     opencode_session_id: Option<Value>,
+    /// An external MCP server, for the helper ops.
+    #[serde(default)]
+    server: Option<String>,
+    /// A bearer the server just refused.
+    #[serde(default)]
+    rejected: Option<String>,
 }
 
 impl Request {
@@ -278,9 +284,15 @@ async fn serve(
                     .await;
             }
             Some(op) if MCP_SERVER_OPS.contains(&op) => {
-                let _ = replies
-                    .send(failed(&id, "MCP servers are unavailable"))
-                    .await;
+                let replies = replies.clone();
+                let op = op.to_owned();
+                laravel::task::spawn(async move {
+                    let reply = match helper_op(&op, &request).await {
+                        Ok(result) => json!({ "id": id, "result": result }).to_string(),
+                        Err(error) => failed(&id, &shown(error)),
+                    };
+                    let _ = replies.send(reply).await;
+                });
             }
             Some(op) => {
                 let _ = replies
@@ -451,4 +463,25 @@ async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(
             return Ok(true);
         }
     }
+}
+
+/// An external MCP server's headers, endpoint or command, for a helper
+/// running inside an agent's harness.
+async fn helper_op(op: &str, request: &Request) -> laravel::Result<Value> {
+    use super::external::service::{self, HelperCaller};
+    let server = request
+        .server
+        .as_deref()
+        .filter(|server| !server.is_empty())
+        .ok_or_else(|| super::refused("missing MCP server ID"))?;
+    let caller = match (&request.opencode_bridge, request.identity()) {
+        (Some(token), _) => HelperCaller::OpenCodeBridge(token),
+        (None, Some(identity)) => HelperCaller::Agent(identity),
+        (None, None) => {
+            return Err(super::refused(
+                "MCP server helper has no Patterm agent identity. Restart the agent from Patterm.",
+            ));
+        }
+    };
+    service::helper_op(op, server, request.rejected.as_deref(), caller).await
 }

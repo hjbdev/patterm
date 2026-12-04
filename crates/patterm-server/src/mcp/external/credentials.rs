@@ -2,13 +2,16 @@
 //! Columns hold the JSON the TypeScript server wrote; they're read and
 //! written as JSON text, unchanged in shape.
 
+use laravel::context::Context;
 use laravel::db;
 use patterm_mcp_client::{CredentialRecord, CredentialStore, StoreError};
 use serde_json::Value;
 
 use crate::database::{APP, APP_READ};
 
-pub struct SqliteCredentials;
+/// Runs its queries in the application's context, captured when it's
+/// made: the MCP client saves refreshed tokens from its own tasks.
+pub struct SqliteCredentials(pub Context);
 
 #[derive(db::FromRow)]
 struct Row {
@@ -36,27 +39,40 @@ fn text(value: Option<&Value>) -> Option<String> {
 #[async_trait::async_trait]
 impl CredentialStore for SqliteCredentials {
     async fn load(&self, server_id: &str) -> Result<Option<CredentialRecord>, StoreError> {
-        let row = db::connection(APP_READ)
-            .map_err(failed)?
-            .query(
-                "select redirect_uri, client_information, tokens, discovery_state
-                 from mcp_server_credentials where server_id = ?",
-            )
-            .bind(server_id)
-            .select_one_as::<Row>()
-            .await
-            .map_err(failed)?;
-        Ok(row.map(|row| CredentialRecord {
-            redirect_uri: row.redirect_uri,
-            client_information: parse(row.client_information),
-            tokens: parse(row.tokens),
-            discovery_state: parse(row.discovery_state),
-        }))
+        self.0.clone().scope(load(server_id)).await
     }
 
     async fn save(&self, server_id: &str, record: &CredentialRecord) -> Result<(), StoreError> {
-        // A server deleted meanwhile has no row to keep credentials for.
-        db::connection(APP)
+        self.0.clone().scope(save(server_id, record)).await
+    }
+
+    async fn clear(&self, server_id: &str) -> Result<(), StoreError> {
+        self.0.clone().scope(clear(server_id)).await
+    }
+}
+
+async fn load(server_id: &str) -> Result<Option<CredentialRecord>, StoreError> {
+    let row = db::connection(APP_READ)
+        .map_err(failed)?
+        .query(
+            "select redirect_uri, client_information, tokens, discovery_state
+                 from mcp_server_credentials where server_id = ?",
+        )
+        .bind(server_id)
+        .select_one_as::<Row>()
+        .await
+        .map_err(failed)?;
+    Ok(row.map(|row| CredentialRecord {
+        redirect_uri: row.redirect_uri,
+        client_information: parse(row.client_information),
+        tokens: parse(row.tokens),
+        discovery_state: parse(row.discovery_state),
+    }))
+}
+
+async fn save(server_id: &str, record: &CredentialRecord) -> Result<(), StoreError> {
+    // A server deleted meanwhile has no row to keep credentials for.
+    db::connection(APP)
             .map_err(failed)?
             .query(
                 "insert into mcp_server_credentials
@@ -75,17 +91,16 @@ impl CredentialStore for SqliteCredentials {
             .statement()
             .await
             .map_err(failed)?;
-        Ok(())
-    }
+    Ok(())
+}
 
-    async fn clear(&self, server_id: &str) -> Result<(), StoreError> {
-        db::connection(APP)
-            .map_err(failed)?
-            .query("delete from mcp_server_credentials where server_id = ?")
-            .bind(server_id)
-            .statement()
-            .await
-            .map_err(failed)?;
-        Ok(())
-    }
+async fn clear(server_id: &str) -> Result<(), StoreError> {
+    db::connection(APP)
+        .map_err(failed)?
+        .query("delete from mcp_server_credentials where server_id = ?")
+        .bind(server_id)
+        .statement()
+        .await
+        .map_err(failed)?;
+    Ok(())
 }

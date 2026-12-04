@@ -239,6 +239,13 @@ pub fn codex_overrides(
     proxy: Option<&str>,
     native: &CodexNative,
 ) -> Result<Vec<String>, String> {
+    // The helpers inherit app-server's environment, which holds the socket
+    // and the identity file the host wrote; only names reach the arguments.
+    let inherited: Vec<String> = shim.env.keys().cloned().collect();
+    let shim = &Shim {
+        command: shim.command.clone(),
+        env: BTreeMap::new(),
+    };
     let mut used: BTreeSet<String> = std::iter::once("patterm".to_owned())
         .chain(servers.iter().map(|server| server.name.clone()))
         .chain(native.names.iter().cloned())
@@ -265,7 +272,10 @@ pub fn codex_overrides(
                 overrides.extend([
                     format!("{key}.url={}", toml_string(&proxied(proxy, &server.id))),
                     format!("{key}.enabled=true"),
-                    format!("{key}.bearer_token_env_var={}", toml_string(CODEX_PROXY_ENV.0)),
+                    format!(
+                        "{key}.bearer_token_env_var={}",
+                        toml_string(CODEX_PROXY_ENV.0)
+                    ),
                     format!(
                         "{key}.http_headers_helper={}",
                         toml_string(&shim.headers_helper(&server.id))
@@ -279,11 +289,11 @@ pub fn codex_overrides(
             ]),
             Transport::Stdio { .. } => overrides.extend([
                 format!("{key}.command={}", toml_string(&shim.command)),
-                format!("{key}.args={}", toml_array(&shim.args(Mode::Exec, &server.id))),
                 format!(
-                    "{key}.env_vars={}",
-                    toml_array(&shim.env.keys().cloned().collect::<Vec<_>>())
+                    "{key}.args={}",
+                    toml_array(&shim.args(Mode::Exec, &server.id))
                 ),
+                format!("{key}.env_vars={}", toml_array(&inherited)),
                 format!("{key}.enabled=true"),
             ]),
         }
@@ -351,4 +361,96 @@ pub fn codex_startup_notice(server: &ServerConfig, error: &str) -> (String, Stri
         format!("{reason}\n\nThe agent runs without its tools until it restarts.")
     };
     (format!("{} did not start in Codex", server.name), body)
+}
+
+/// The helper's variables, as `patterm-mcp` reads them.
+const SOCKET: &str = "PATTERM_MCP_SOCKET";
+const IDENTITY_FILE: &str = "PATTERM_MCP_IDENTITY_FILE";
+
+/// What one harness's launch adds for the user's servers, beside Patterm's
+/// own `patterm` entry.
+#[derive(Debug)]
+pub enum LaunchEntries {
+    /// Merged into the `--mcp-config` file's `mcpServers`.
+    Claude(Map<String, Value>),
+    /// Appended to ACP's `mcpServers`.
+    Agy(Vec<Value>),
+    /// Appended to the `-c` overrides; `env` joins app-server's
+    /// environment.
+    Codex {
+        overrides: Vec<String>,
+        env: Vec<(String, String)>,
+    },
+    /// `OpenCodeLaunch.mcp_servers`. The host adds the bridge token to
+    /// entries that run the helper.
+    OpenCode(Vec<(String, Value)>),
+}
+
+/// The user's enabled servers in `harness`'s form. `binary` and `socket`
+/// are the helper's; `identity_file` is the session's (Claude and
+/// Antigravity; Codex's host writes its own); `cwd` finds Codex's project
+/// config.
+pub async fn launch_entries(
+    harness: &str,
+    binary: &Path,
+    socket: &Path,
+    identity_file: &Path,
+    cwd: &Path,
+) -> laravel::Result<LaunchEntries> {
+    let servers = super::servers::for_launch(harness).await?;
+    let command = binary.to_string_lossy().into_owned();
+    let socket = socket.to_string_lossy().into_owned();
+    let session_shim = || Shim {
+        command: command.clone(),
+        env: BTreeMap::from([
+            (SOCKET.to_owned(), socket.clone()),
+            (
+                IDENTITY_FILE.to_owned(),
+                identity_file.to_string_lossy().into_owned(),
+            ),
+        ]),
+    };
+    Ok(match harness {
+        "claude" => {
+            let proxy = proxy_url().await;
+            LaunchEntries::Claude(claude_servers(&servers, &session_shim(), proxy.as_deref(), true))
+        }
+        "agy" => LaunchEntries::Agy(agy_servers(&servers, &session_shim())),
+        "codex" => {
+            let proxy = proxy_url().await;
+            let codex_home = std::env::var_os("CODEX_HOME")
+                .filter(|home| !home.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))
+                .unwrap_or_default();
+            let native = CodexNative::read(&codex_home, Some(cwd));
+            let shim = Shim {
+                command: command.clone(),
+                env: BTreeMap::from([
+                    (SOCKET.to_owned(), String::new()),
+                    (IDENTITY_FILE.to_owned(), String::new()),
+                ]),
+            };
+            let overrides = codex_overrides(&servers, &shim, proxy.as_deref(), &native)
+                .map_err(crate::mcp::refused)?;
+            LaunchEntries::Codex {
+                overrides,
+                env: vec![(CODEX_PROXY_ENV.0.to_owned(), CODEX_PROXY_ENV.1.to_owned())],
+            }
+        }
+        "opencode" => LaunchEntries::OpenCode(opencode_servers(
+            &servers,
+            &Shim {
+                command: command.clone(),
+                env: BTreeMap::from([(SOCKET.to_owned(), socket.clone())]),
+            },
+        )),
+        other => return Err(crate::mcp::refused(format!("unknown harness: {other}"))),
+    })
+}
+
+/// The proxy's base URL, when it's running.
+async fn proxy_url() -> Option<String> {
+    let inner = super::service::External::resolve().await.ok()?;
+    inner.proxy.as_ref().map(super::proxy::McpHttpProxy::url)
 }

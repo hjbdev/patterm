@@ -185,6 +185,25 @@ impl Shared {
                 let mut config = config.clone();
                 if let Some(config) = config.as_object_mut() {
                     config.insert("disabled".into(), Value::Bool(true));
+                    // A bridge to a user's server answers only to the bridge
+                    // token, which stays with the host.
+                    let runs_shim = config
+                        .get("command")
+                        .and_then(Value::as_array)
+                        .and_then(|command| command.first())
+                        .and_then(Value::as_str)
+                        .is_some_and(|first| install.shim.first().is_some_and(|shim| shim == first));
+                    if runs_shim
+                        && let Some(environment) = config
+                            .entry("environment")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                    {
+                        environment.insert(
+                            "PATTERM_OPENCODE_BRIDGE".into(),
+                            Value::String(self.config.token.as_str().to_owned()),
+                        );
+                    }
                 }
                 let put = self
                     .api(
