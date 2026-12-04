@@ -24,7 +24,6 @@ use crate::timers::Timers;
 const ASSISTANT_BOT_ID: &str = "assistant";
 const REPLY_HINT: &str = "\n\n(Reply with send_message target_process_id \"assistant\".)";
 const UNCERTAIN_DETAIL: &str = "The agent may or may not have received this message. Do not resend it blindly; check with get_conversation_output.";
-const BOT_MESSAGE_MAX_BYTES: usize = 8 * 1024;
 
 pub fn register(registry: &mut Registry) {
     registry
@@ -268,7 +267,7 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
 /// slot's source scope to survive a held prompt, so they arrive with the
 /// Focus/relay cohort.
 async fn to_bot(sender: &Caller, message: &str) -> laravel::Result<Value> {
-    if message.len() > BOT_MESSAGE_MAX_BYTES {
+    if message.len() > crate::bots::relay::BOT_MESSAGE_MAX_BYTES {
         return Err(refused(
             "send_message: messages to the assistant are limited to 8 KB; put details in a scratchpad and link it",
         ));

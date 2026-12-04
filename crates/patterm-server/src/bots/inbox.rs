@@ -9,12 +9,14 @@
 
 use laravel::db;
 use laravel::db::AnyTransaction;
-use patterm_protocol::bots::{Bot, BotPurview};
+use patterm_protocol::bots::{ASSISTANT_BOT_ID, Bot, BotPurview};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::database::{APP, APP_READ};
+use crate::mcp::Caller;
 use crate::time::now_iso;
+use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
 const BODY_LIMIT: usize = 64 * 1024;
 const RETENTION: &str = "julianday('now', '-30 days')";
@@ -89,6 +91,13 @@ pub struct Input {
     pub body: String,
     /// Pending items with one key coalesce; null keeps every item.
     pub dedupe_key: Option<String>,
+}
+
+/// A held direct message: the inbox row and its non-counted timeline mark.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldDirect {
+    pub item_id: String,
+    pub event_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,23 +321,10 @@ fn focus_key(bot_id: &str) -> String {
 /// on, or an earlier backlog must still be waiting. The decision and the
 /// insert share one writer transaction.
 pub async fn hold_for(bot_id: &str, input: Input) -> laravel::Result<bool> {
-    let key = focus_key(bot_id);
     db::connection(APP)?
         .transaction(async |tx| {
-            let allowed = super::settings::bot_in(tx, bot_id)
-                .await?
-                .is_some_and(|bot| bot.enabled && bot.focus);
-            let focus = read_focus(tx, &key).await?;
-            let pending: i64 = tx
-                .query(
-                    "select count(*) from assistant_inbox
-                     where bot_id = ? and delivered_at is null",
-                )
-                .bind(bot_id)
-                .scalar()
-                .await?
-                .unwrap_or(0);
-            if (!allowed && pending == 0) || (!focus.enabled && pending == 0) {
+            let bot = super::settings::bot_in(tx, bot_id).await?;
+            if !hold_allowed(tx, bot_id, bot.as_ref()).await? {
                 return Ok(false);
             }
             if !scope_exists(tx, &input.source_scope).await? {
@@ -340,6 +336,215 @@ pub async fn hold_for(bot_id: &str, input: Input) -> laravel::Result<bool> {
             Ok(true)
         })
         .await
+}
+
+/// Whether the bot may hold now: its Focus capability is on and the stored
+/// Focus is on, or an earlier backlog is still waiting.
+async fn hold_allowed(
+    tx: &mut AnyTransaction<'_>,
+    bot_id: &str,
+    bot: Option<&Bot>,
+) -> laravel::Result<bool> {
+    let focus = read_focus(tx, &focus_key(bot_id)).await?;
+    let pending: i64 = tx
+        .query(
+            "select count(*) from assistant_inbox
+             where bot_id = ? and delivered_at is null",
+        )
+        .bind(bot_id)
+        .scalar()
+        .await?
+        .unwrap_or(0);
+    let allowed = bot.is_some_and(|bot| bot.enabled && bot.focus);
+    // The backlog exception is historical: a missing or non-Focus config
+    // with pending items still keeps later items behind them.
+    Ok(pending > 0 || (allowed && focus.enabled))
+}
+
+/// Holds one direct message for the assistant. The caller is only the
+/// authenticated `Caller`; the writer re-reads its session, process and
+/// project, the enabled assistant's current route and purview, Focus/backlog
+/// and the immutable source scope before inserting the row and its
+/// non-counted `message.held` mark in one APP transaction. It does not touch
+/// report timers or write `message.sent`, and no rendered body enters the
+/// event.
+pub async fn hold_direct(sender: &Caller, body: &str) -> laravel::Result<Option<HeldDirect>> {
+    if body.len() > super::relay::BOT_MESSAGE_MAX_BYTES {
+        return Err(crate::mcp::refused(
+            "send_message: messages to the assistant are limited to 8 KB; put details in a scratchpad and link it",
+        ));
+    }
+    let Some(process_id) = sender.process_id.as_deref() else {
+        return Err(crate::mcp::refused(
+            "send_message: only a local agent can send a held assistant message",
+        ));
+    };
+    if process_id.contains(':') {
+        return Err(crate::mcp::refused(
+            "send_message: a held assistant message must come from this host",
+        ));
+    }
+    let (session_id, project_id) = (sender.session_id.as_str(), sender.project_id.as_str());
+    db::connection(APP)?
+        .transaction(async |tx| {
+            let Some(bot) = super::settings::bot_in(tx, ASSISTANT_BOT_ID).await? else {
+                return Err(crate::mcp::refused(
+                    "send_message: the assistant is not configured",
+                ));
+            };
+            if !bot.enabled {
+                return Err(crate::mcp::refused(
+                    "send_message: the assistant is turned off",
+                ));
+            }
+            if !hold_allowed(tx, ASSISTANT_BOT_ID, Some(&bot)).await? {
+                return Ok(None);
+            }
+            let Some((target_process_id, target_session_id)) = assistant_route(tx).await? else {
+                return Err(crate::mcp::refused(
+                    "send_message: the assistant is not running",
+                ));
+            };
+            if target_process_id == process_id {
+                return Err(crate::mcp::refused(
+                    "send_message: the assistant cannot message itself",
+                ));
+            }
+            let source = direct_source(tx, session_id, process_id, project_id).await?;
+            if !bot.purview.allows(&source.project_id) {
+                return Err(crate::mcp::refused(
+                    "send_message: the caller's project is outside the assistant's purview",
+                ));
+            }
+            let item_id = enqueue_in(
+                tx,
+                ASSISTANT_BOT_ID,
+                Input {
+                    kind: Kind::AgentMessage,
+                    source_process_id: Some(process_id.to_owned()),
+                    source_scope: format!("project:{}", source.project_id),
+                    title: source.title,
+                    body: body.to_owned(),
+                    dedupe_key: None,
+                },
+            )
+            .await?;
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: Some(session_id.to_owned()),
+            };
+            let event_id = TimelineEvent {
+                event_type: "message.held",
+                project_id: Some(&source.project_id),
+                session_id: Some(session_id),
+                process_id: Some(process_id),
+                actor: &actor,
+                metadata: json!({
+                    "to_bot_id": ASSISTANT_BOT_ID,
+                    "to_process_id": target_process_id,
+                    "to_session_id": target_session_id,
+                    "hold_id": item_id,
+                }),
+            }
+            .append()
+            .await?;
+            tx.after_commit(|| async {
+                // The row and its mark are committed; let clients read the
+                // new pending state. No body is carried here.
+                super::emit(ASSISTANT_BOT_ID).await;
+                Ok(())
+            })
+            .await?;
+            Ok(Some(HeldDirect { item_id, event_id }))
+        })
+        .await
+}
+
+/// The assistant's current running route, read in the writer so a moved
+/// session cannot be bound to an old process.
+async fn assistant_route(tx: &mut AnyTransaction<'_>) -> laravel::Result<Option<(String, String)>> {
+    let sql = format!(
+        "select process_id, session_id from ({}) current_route limit 1",
+        super::CURRENT_SESSION
+    );
+    tx.query(db::sqlx::AssertSqlSafe(sql))
+        .bind(super::role(ASSISTANT_BOT_ID))
+        .bind(ASSISTANT_BOT_ID)
+        .select_one_as()
+        .await
+}
+
+struct DirectSource {
+    project_id: String,
+    title: String,
+}
+
+/// Re-reads the authenticated caller, process and project in the writer. A
+/// moved session, stopped process, missing/revoked project or non-user
+/// project fails closed before anything is inserted.
+async fn direct_source(
+    tx: &mut AnyTransaction<'_>,
+    session_id: &str,
+    process_id: &str,
+    project_id: &str,
+) -> laravel::Result<DirectSource> {
+    #[derive(db::FromRow)]
+    struct Row {
+        project_kind: String,
+        session_role: String,
+        exited_at: Option<String>,
+        process_project_id: String,
+        process_status: String,
+        project_name: String,
+        name: Option<String>,
+    }
+    let row: Option<Row> = tx
+        .query(
+            "select projects.kind as project_kind, sessions.session_role,
+               sessions.exited_at, processes.project_id as process_project_id,
+               processes.status as process_status, projects.name as project_name,
+               coalesce(sessions.title, processes.name) as name
+             from sessions
+             join processes on processes.id = sessions.process_id
+             join projects on projects.id = sessions.project_id
+             where sessions.id = ? and sessions.process_id = ?
+               and sessions.project_id = ?",
+        )
+        .bind(session_id)
+        .bind(process_id)
+        .bind(project_id)
+        .select_one_as()
+        .await?;
+    let Some(row) = row else {
+        return Err(crate::mcp::refused(
+            "send_message: the caller is no longer the same running session and project",
+        ));
+    };
+    if row.exited_at.is_some()
+        || row.process_status != "running"
+        || row.process_project_id != project_id
+        || row.session_role == "assistant"
+        || !matches!(row.project_kind.as_str(), "workspace" | "personal")
+    {
+        return Err(crate::mcp::refused(
+            "send_message: the caller session or project is no longer valid for a held message",
+        ));
+    }
+    let where_text = [Some(row.project_name), row.name]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let title = if where_text.is_empty() {
+        "Message".to_owned()
+    } else {
+        format!("Message from {where_text}")
+    };
+    Ok(DirectSource {
+        project_id: project_id.to_owned(),
+        title,
+    })
 }
 
 async fn scope_exists(tx: &mut AnyTransaction<'_>, scope: &str) -> laravel::Result<bool> {
@@ -361,7 +566,7 @@ async fn enqueue_in(
     tx: &mut AnyTransaction<'_>,
     bot_id: &str,
     input: Input,
-) -> laravel::Result<()> {
+) -> laravel::Result<String> {
     let mut body = input.body;
     if body.chars().count() > BODY_LIMIT {
         body = format!(
@@ -371,30 +576,32 @@ async fn enqueue_in(
     }
     let at = now_iso();
     let id = format!("inbox_{}", laravel::str::uuid());
-    tx.query(
-        "insert into assistant_inbox
-           (id, bot_id, kind, source_process_id, source_scope, title, body, dedupe_key,
-            created_at, updated_at)
-         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         on conflict (bot_id, source_scope, dedupe_key)
-           where dedupe_key is not null and digest_id is null
-         do update set title = excluded.title, body = excluded.body,
-           source_process_id = excluded.source_process_id,
-           occurrences = occurrences + 1, updated_at = excluded.updated_at",
-    )
-    .bind(id)
-    .bind(bot_id)
-    .bind(input.kind.as_str())
-    .bind(input.source_process_id)
-    .bind(input.source_scope)
-    .bind(input.title)
-    .bind(body)
-    .bind(input.dedupe_key)
-    .bind(&at)
-    .bind(&at)
-    .statement()
-    .await?;
-    Ok(())
+    let persisted: Option<String> = tx
+        .query(
+            "insert into assistant_inbox
+               (id, bot_id, kind, source_process_id, source_scope, title, body, dedupe_key,
+                created_at, updated_at)
+             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             on conflict (bot_id, source_scope, dedupe_key)
+               where dedupe_key is not null and digest_id is null
+             do update set title = excluded.title, body = excluded.body,
+               source_process_id = excluded.source_process_id,
+               occurrences = occurrences + 1, updated_at = excluded.updated_at
+             returning id",
+        )
+        .bind(id)
+        .bind(bot_id)
+        .bind(input.kind.as_str())
+        .bind(input.source_process_id)
+        .bind(input.source_scope)
+        .bind(input.title)
+        .bind(body)
+        .bind(input.dedupe_key)
+        .bind(&at)
+        .bind(&at)
+        .scalar()
+        .await?;
+    persisted.ok_or_else(|| crate::mcp::refused("the held item was not persisted"))
 }
 
 fn scope_predicate(bot: &Bot) -> (String, i64, i64, String) {
