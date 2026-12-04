@@ -17,12 +17,12 @@ use std::time::Duration;
 use laravel::container::Inject;
 use laravel::event::Event;
 use patterm_protocol::notifications::{
-    NotificationChange, NotificationDelivery, NotificationUrgency,
+    NotificationChange, NotificationDelivery, NotificationSource, NotificationUrgency,
 };
 
 use super::Push;
 use super::presence::Presence;
-use crate::notifications::NotificationsChanged;
+use crate::notifications::{NotificationsChanged, TEST_TITLE};
 use crate::socket::Sockets;
 
 pub async fn notification_raised(event: Event<NotificationsChanged>) {
@@ -33,9 +33,12 @@ pub async fn notification_raised(event: Event<NotificationsChanged>) {
         return;
     }
     let id = notification.id.clone();
-    let delay = match notification.urgency {
-        NotificationUrgency::High => Duration::ZERO,
-        NotificationUrgency::Low | NotificationUrgency::Normal => Duration::from_secs(5),
+    let delivery_test =
+        notification.source == NotificationSource::System && notification.title == TEST_TITLE;
+    let delay = if notification.urgency == NotificationUrgency::High && !delivery_test {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(5)
     };
     laravel::task::spawn(async move {
         tokio::time::sleep(delay).await;

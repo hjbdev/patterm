@@ -114,12 +114,14 @@ impl Sockets {
         lock(&self.0.control).subscribed(process_id)
     }
 
-    /// Whether this client subscribes to a process.
-    /// Whether a client's socket is still open.
+    /// Whether the transport is still open, even if requests are draining.
     pub fn connected(&self, client: ClientId) -> bool {
-        lock(&self.0.clients).contains_key(&client)
+        lock(&self.0.clients)
+            .get(&client)
+            .is_some_and(|outbox| !outbox.messages.is_closed())
     }
 
+    /// Whether this client subscribes to a process.
     pub fn client_subscribed(&self, client: ClientId, process_id: &str) -> bool {
         lock(&self.0.control)
             .subscriptions

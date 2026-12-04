@@ -41,6 +41,7 @@ pub async fn serve(mut socket: WebSocket, sockets: Sockets, context: Context) {
         tasks: JoinSet::new(),
     };
     let ended = connection.pump(&mut socket, &mut inbox).await;
+    drop(inbox);
     if let Some(frame) = ended.and_then(Shutdown::close_frame) {
         let _ = tokio::time::timeout(HEARTBEAT, socket.send(frame)).await;
     }
@@ -125,7 +126,7 @@ impl Connection {
                 }
                 incoming = socket.recv() => match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if !self.receive(text) {
+                        if !self.receive(text).await {
                             return Some(Shutdown::Terminate);
                         }
                     }
@@ -141,7 +142,7 @@ impl Connection {
 
     /// Takes one request. Returns false when the client has sent more than it
     /// may have pending, and must be dropped.
-    fn receive(&mut self, text: Utf8Bytes) -> bool {
+    async fn receive(&mut self, text: Utf8Bytes) -> bool {
         while self.tasks.try_join_next().is_some() {}
         let pending = Pending::new(&self.load, text.len());
         if self.load.pending.load(Ordering::Relaxed) > MAX_PENDING
@@ -172,7 +173,11 @@ impl Connection {
         let lane = operation.lane;
         let id = request.id;
         let job = self.job(operation, request, process_id.clone(), pending);
-        self.schedule(lane, id, process_id, job);
+        if lane == Lane::Unordered && !self.sockets.stopping() {
+            self.context.clone().scope(job).await;
+        } else {
+            self.schedule(lane, id, process_id, job);
+        }
         true
     }
 

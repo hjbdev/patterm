@@ -2074,6 +2074,79 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
 }
 
 #[tokio::test]
+async fn presence_tracks_the_socket_while_ordered_work_drains() {
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut operations = Operations::default();
+    patterm_server::push::presence::register(&mut operations);
+    operations.add("hold", Lane::Ordered, Access::Any, {
+        let started = started.clone();
+        let release = release.clone();
+        move |_: Caller, _: serde_json::Value| {
+            let started = started.clone();
+            let release = release.clone();
+            async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(())
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let server = server_with(port, None, Some(operations)).await;
+    let presence = server
+        .app
+        .resolve::<patterm_server::push::presence::Presence>()
+        .await;
+    let sockets = server.app.resolve::<Sockets>().await;
+    let router = server.app.clone().into_router();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let mut client = Client::connect(port, Some(&origin)).await.expect("client");
+    const PRESENCE: &str = "patterm:presence:update";
+    let state = |focused| json!({ "visible": true, "focused": focused });
+    assert_eq!(
+        client.call(PRESENCE, state(true)).await["result"]["ok"],
+        true
+    );
+    assert!(presence.present(&sockets));
+
+    client.send("hold", json!({})).await;
+    started.notified().await;
+    let blur = client.send(PRESENCE, state(false)).await;
+    assert_eq!(ids(&client.replies(1).await), [blur]);
+    assert!(!presence.present(&sockets));
+    assert_eq!(
+        client.call(PRESENCE, state(true)).await["result"]["ok"],
+        true
+    );
+
+    use futures_util::SinkExt as _;
+    client
+        .stream
+        .send(Message::Close(None))
+        .await
+        .expect("close");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while presence.present(&sockets) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("presence ends before the ordered request");
+    release.notify_one();
+}
+
+#[tokio::test]
 async fn push_subscriptions_round_trip() {
     let server = server(None).await;
     let app = &server.app;

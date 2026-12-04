@@ -40,6 +40,7 @@ const RATE_LIMIT: usize = 5;
 const RATE_WINDOW: SignedDuration = SignedDuration::from_secs(60);
 /// Read or resolved notifications are kept this long.
 const RETENTION: SignedDuration = SignedDuration::from_hours(30 * 24);
+pub(crate) const TEST_TITLE: &str = "Test notification";
 
 impl Setting for NotificationSettings {
     const KEY: &'static str = "notifications.v1";
@@ -1043,15 +1044,14 @@ fn valid_time_of_day(value: &str) -> bool {
         && matches!((bytes[3], bytes[4]), (b'0'..=b'5', b'0'..=b'9'))
 }
 
-/// A system notice that shows the owner what notifications look like. It
-/// is urgent, so it goes out at once on every channel they allow. Like any
-/// notice it folds into an open copy of itself, which isn't sent again.
+/// A system notice that shows the owner what notifications look like,
+/// even with the highest urgency filter. Push gives them time to switch away.
 pub async fn test(messages: &AgentMessages) -> laravel::Result<bool> {
     let raised = raise(
         messages,
         Raise {
             urgency: Some(NotificationUrgency::High),
-            title: Some("Test notification"),
+            title: Some(TEST_TITLE),
             body: Some("Notifications from Patterm will look like this."),
             ..Raise::new(NotificationSource::System, NotificationKind::Message)
         },

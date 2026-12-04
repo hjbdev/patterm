@@ -26,8 +26,8 @@ pub enum Lane {
     /// Beside the ordered lane, up to four at a time per client, such as a
     /// subscription that reads a snapshot; past four, ordered.
     Concurrent,
-    /// In the ordered queue, but never counted as waiting work, so it doesn't
-    /// keep an interrupt waiting. For presence.
+    /// Runs on receipt, beside the ordered queue. For presence and other
+    /// in-memory work that can finish before reading the next frame.
     Unordered,
 }
 
