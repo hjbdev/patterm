@@ -78,6 +78,36 @@ impl SummaryMask {
         }
     }
 
+    /// The TypeScript visible title/status shape. Folding the original can
+    /// join a stored value that contains whitespace, so check raw, cleaned
+    /// and folded forms before any substitution, then mask and cap.
+    pub fn visible_line(&self, text: &str, max: usize) -> Option<String> {
+        let folded = fold_whitespace(text);
+        if self.folded_secret(text) {
+            let masked = self.withheld(folded.len().min(max));
+            return (!masked.is_empty()).then_some(masked);
+        }
+        let shaped = self.shape(&folded, max);
+        (!shaped.is_empty()).then_some(shaped)
+    }
+
+    fn folded_secret(&self, text: &str) -> bool {
+        let clean = crate::prose::clean(text);
+        if self.pattern_hit(text, &clean) {
+            return true;
+        }
+        let folded = fold_whitespace(text);
+        let folded_clean = crate::prose::clean(&folded);
+        if self.redactor.patterns_match(&folded) || self.redactor.patterns_match(&folded_clean) {
+            return true;
+        }
+        self.values.iter().any(|value| {
+            text.contains(value)
+                || clean.contains(value)
+                || folded.contains(&fold_whitespace(value))
+        })
+    }
+
     pub(crate) fn contains_known(&self, text: &str) -> bool {
         self.values.iter().any(|value| text.contains(value))
     }
@@ -158,6 +188,25 @@ impl SummaryMask {
         }
         merged
     }
+}
+
+/// The TypeScript `oneLine` fold: JavaScript whitespace runs become one
+/// space, and the ends are trimmed.
+fn fold_whitespace(text: &str) -> String {
+    let mut folded = String::new();
+    let mut space = false;
+    for character in text.chars() {
+        if crate::js::is_space(character) {
+            space = !folded.is_empty();
+        } else {
+            if space {
+                folded.push(' ');
+                space = false;
+            }
+            folded.push(character);
+        }
+    }
+    folded
 }
 
 fn replacement(bytes: usize) -> String {
@@ -1133,6 +1182,35 @@ mod tests {
         let masked = collision.mask_row(&row, &row);
         assert_eq!(masked.len(), row.len());
         assert!(!masked.contains("REDACT"), "{masked}");
+    }
+
+    #[test]
+    fn visible_line_withholds_values_joined_by_whitespace_folding() {
+        let raw = SummaryMask::new(&["review\rfixture".into()]);
+        for text in ["review\rfixture", "Status review\rfixture tail"] {
+            let shaped = raw.visible_line(text, 80).expect("visible");
+            assert!(shaped.len() <= 80, "{}", shaped.len());
+            assert!(!shaped.contains("review"), "{shaped}");
+            assert!(!shaped.contains("fixture"), "{shaped}");
+            assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+        }
+
+        // Folding can also join a value stored with a normal space.
+        let spaced = SummaryMask::new(&["review fixture".into()]);
+        let shaped = spaced.visible_line("review\rfixture", 80).expect("visible");
+        assert!(!shaped.contains("review"), "{shaped}");
+        assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+
+        let plain = SummaryMask::new(&[]);
+        assert_eq!(
+            plain.visible_line("Title\nwith\nlines", 80).as_deref(),
+            Some("Title with lines")
+        );
+
+        let long = format!("{} review\rfixture", "x".repeat(200));
+        let shaped = raw.visible_line(&long, 80).expect("visible");
+        assert!(shaped.len() <= 80, "{}", shaped.len());
+        assert!(!shaped.contains("review"), "{shaped}");
     }
 
     #[test]

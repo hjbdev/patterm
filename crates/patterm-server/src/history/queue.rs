@@ -535,8 +535,8 @@ impl ImportQueue {
                 .map_err(|error| error.to_string()),
             Action::AdmitSummary(admission) => crate::auto_summaries::admit(history, admission)
                 .await
-                .map_err(|error| {
-                    tracing::debug!(%error, "summary admission failed");
+                .map_err(|_| {
+                    tracing::debug!("summary admission failed");
                     "Summary admission failed.".to_owned()
                 }),
         }

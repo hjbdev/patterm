@@ -420,8 +420,10 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   and recap together, and for complete or partial coverage replaces the
   visible summary, status and title in the same APP transaction; catching up
   advances the internal recap only. Admission reads the vault's ready values
-  on that writer transaction, shapes the parsed result again, folds title and
-  status before the bounded shape, and rejects an empty visible summary.
+  on that writer transaction, shapes the parsed result again, checks raw,
+  cleaned and whitespace-folded title/status before the bounded shape (a
+  stored value containing whitespace can join on folding), ends the visible
+  summary with a final bounded shape, and rejects an empty visible summary.
   A shared cancellation token is rechecked before the writes and rolls back if
   set; a batch binds its prepared session/resume/provider so a later relink
   cannot retarget it. Events follow the commit and are best-effort; queue

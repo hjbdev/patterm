@@ -243,10 +243,10 @@ pub(crate) async fn admit(
         }
         let status = raw_status
             .as_deref()
-            .and_then(|text| one_line(text, &mask, 120));
+            .and_then(|text| mask.visible_line(text, 120));
         let title = raw_title
             .as_deref()
-            .and_then(|text| one_line(text, &mask, 80));
+            .and_then(|text| mask.visible_line(text, 80));
         if admission.cancelled() {
             return Ok((false, false, false));
         }
@@ -328,23 +328,25 @@ pub(crate) async fn admit(
     if admitted {
         // The commit already happened; a failed notification is a warning, not
         // a failed result.
-        if let Err(error) = (DataChanged {
+        if (DataChanged {
             topics: vec![ChangeTopic::Workbench],
         })
         .dispatch()
         .await
+        .is_err()
         {
-            tracing::warn!(%error, "summary admission event failed");
+            tracing::warn!("summary admission event failed");
         }
         if titled {
             titles_changed();
-            if let Err(error) = (DataChanged {
+            if (DataChanged {
                 topics: vec![ChangeTopic::History],
             })
             .dispatch()
             .await
+            .is_err()
             {
-                tracing::warn!(%error, "summary title event failed");
+                tracing::warn!("summary title event failed");
             }
         }
     }
@@ -413,17 +415,8 @@ async fn eligible(
     Ok(found.is_some())
 }
 
-/// The TypeScript visible title/status shape: fold the original first, then
-/// use the bounded shape, so a match joined by folding is checked before any
-/// substitution and the final field keeps its cap.
-fn one_line(text: &str, mask: &SummaryMask, cap: usize) -> Option<String> {
-    let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let shaped = mask.shape(&folded, cap);
-    (!shaped.is_empty()).then_some(shaped)
-}
-
 /// The TypeScript visible summary shape: shape the original, keep its last
-/// hundred lines, then mask the trimmed tail.
+/// hundred lines, then apply one final bounded shape to the trimmed tail.
 fn visible_summary(text: &str, mask: &SummaryMask) -> String {
     let shaped = mask.shape(text, 600);
     let lines: Vec<&str> = shaped.split('\n').collect();
@@ -432,7 +425,7 @@ fn visible_summary(text: &str, mask: &SummaryMask) -> String {
     } else {
         shaped
     };
-    mask.redact(tail.trim())
+    mask.shape(tail.trim(), 600)
 }
 
 /// A session's recap from its process's columns, when it has one.
