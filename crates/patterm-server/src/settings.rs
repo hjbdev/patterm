@@ -6,7 +6,9 @@
 
 use laravel::db;
 use patterm_protocol::changes::ChangeTopic;
-use patterm_protocol::settings::{AppearanceSettings, SidebarState, WorkspaceLayout};
+use patterm_protocol::settings::{
+    AppearanceSettings, IdleCompactionSettings, SidebarState, WorkspaceLayout,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -35,6 +37,11 @@ impl Setting for WorkspaceLayout {
 impl Setting for SidebarState {
     const KEY: &'static str = "ui.sidebar.expanded.v1";
     const CHANGES: &'static [ChangeTopic] = &[ChangeTopic::Workbench];
+}
+
+impl Setting for IdleCompactionSettings {
+    const KEY: &'static str = "idle_compaction.settings.v1";
+    const CHANGES: &'static [ChangeTopic] = &[ChangeTopic::Settings];
 }
 
 pub async fn read<S: Setting>() -> laravel::Result<S> {

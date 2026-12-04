@@ -7,6 +7,7 @@
 use patterm_protocol::harnesses::{
     Discovery, HarnessList, HarnessModelCatalog, HarnessPresetSettings, TranscriptImage,
 };
+use patterm_protocol::settings::IdleCompactionSettings;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -85,6 +86,34 @@ pub fn register(registry: &mut Registry) {
                     ))
                 })?;
             presets::replace(settings).await
+        });
+
+    registry
+        .tool(
+            "settings_idle_compaction_get",
+            "settings",
+            "Read idle compaction settings and each harness's idle time in minutes.",
+        )
+        .hidden()
+        .reads()
+        .handle(async |_call: Call, _args: NoArgs| crate::agents::compaction::describe().await);
+
+    // Saving says what it made stale itself.
+    registry
+        .tool(
+            "settings_idle_compaction_update",
+            "settings",
+            "Save idle compaction settings.",
+        )
+        .hidden()
+        .changes(&[])
+        .handle(async |_call: Call, args: IdleCompactionInput| {
+            crate::settings::update(IdleCompactionSettings {
+                claude: args.claude,
+                codex: args.codex,
+                opencode: args.opencode,
+            })
+            .await
         });
 
     registry
@@ -178,4 +207,13 @@ struct Document(Map<String, Value>);
 struct ImageArgs {
     #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
     sha256: String,
+}
+
+/// Every harness's choice, as the TypeScript tool required.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct IdleCompactionInput {
+    claude: bool,
+    codex: bool,
+    opencode: bool,
 }

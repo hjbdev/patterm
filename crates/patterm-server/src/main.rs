@@ -323,13 +323,11 @@ async fn start_terminals(
             timers.restore().await?;
             timers.activate();
             laravel::task::spawn(Timers::run(timers));
-            let browsers = laravel::resolve::<Browsers>().await?;
-            browsers.reap().await?;
-            patterm_server::browser::preview::clear(&browsers).await;
-            laravel::task::spawn(async move { browsers.run().await });
-            let updates = laravel::resolve::<Updates>().await?;
-            updates.confirm_pending().await?;
-            laravel::task::spawn(async move { updates.run().await });
+            // Before any activity event, as agents reconnect after this.
+            laravel::resolve::<patterm_server::agents::compaction::IdleCompaction>()
+                .await?
+                .start()
+                .await?;
             Ok::<_, laravel::Error>(())
         })
         .await

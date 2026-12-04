@@ -95,6 +95,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(mcp::permissions::Approvals::default());
             app.instance(agents::requests::ParentRequests::default());
             app.instance(agents::restart::Restarts::default());
+            app.instance(agents::compaction::IdleCompaction::default());
             app.instance(uploads::Uploads::new(&config.data_dir));
             app.instance(agents::files::WorktreeFiles::default());
             app.instance(harnesses::models::ModelCatalog::default());
@@ -123,6 +124,8 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(notifications::notifications_changed);
             events.listen(notifications::activity::activity_changed);
             events.listen(agents::opencode::turn_ended);
+            // After the notifications, which read a compaction's notice.
+            events.listen(agents::compaction::activity_changed);
             events.listen(agents::requests::pending_changed);
         })
         .with_middleware(|middleware, _| {

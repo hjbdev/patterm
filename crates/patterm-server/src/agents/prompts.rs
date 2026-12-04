@@ -22,12 +22,13 @@ use laravel::http::StatusCode;
 use patterm_protocol::agents::{AgentSent, DeliveryOutcome, DeliveryState};
 use patterm_protocol::conversation::{QueueDelivery, QueuedMessage};
 use patterm_protocol::harness_host::{
-    Command, Prompt, PromptAttachment, PromptOutcome, PromptReference,
+    Command, GoalAction, Prompt, PromptAttachment, PromptOutcome, PromptReference,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
+use super::compaction::{self, Signal};
 use super::{Agents, lock};
 use crate::database::{APP, APP_READ};
 use crate::hosts::HostError;
@@ -482,15 +483,35 @@ impl Agents {
         let chain = self.ledger.chain(process_id);
         let _sending = chain.lock().await;
         let harnesses = laravel::resolve::<crate::harness::Harnesses>().await?;
+        let compacting = matches!(&command, Command::Compact)
+            || matches!(&command, Command::Command { name, .. } if name == "compact");
+        // A goal that starts work counts as a turn, as a prompt does.
+        let turn = matches!(&command, Command::Command { .. })
+            || matches!(
+                &command,
+                Command::Goal {
+                    action: GoalAction::Set | GoalAction::Resume,
+                    ..
+                }
+            );
+        if compacting {
+            compaction::signal(process_id, Signal::Compact).await;
+        }
         let result = match harnesses.command(&session_id, command).await {
             Ok(value) => outcome(value),
             Err(HostError::Refused(message)) => Err(Failed::Rejected(conflict(message))),
             Err(error) => Err(Failed::Uncertain(error.to_string())),
         };
+        if compacting && result.is_err() {
+            compaction::signal(process_id, Signal::CompactRejected).await;
+        }
         match result {
             Ok(value) => {
                 if let Err(error) = self.mark_activity(process_id, "working", false).await {
                     tracing::debug!(%error, "an agent's activity could not be marked");
+                }
+                if turn && !compacting {
+                    compaction::signal(process_id, Signal::Turn).await;
                 }
                 Ok(value)
             }
@@ -526,6 +547,7 @@ impl Agents {
         {
             tracing::debug!(%error, "an agent's activity could not be marked");
         }
+        compaction::signal(process_id, Signal::Turn).await;
         self.refresh_title(process_id, &resolved.text);
     }
 

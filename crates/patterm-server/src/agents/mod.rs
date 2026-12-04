@@ -9,6 +9,7 @@
 //! overwrites a status a later event set.
 
 pub mod asking;
+pub mod compaction;
 pub mod context;
 pub mod delivery;
 pub mod files;
@@ -253,7 +254,11 @@ impl Agents {
                         reread = true;
                     }
                 }
-                Change::Pending | Change::Reconnecting => reread = true,
+                Change::Pending => reread = true,
+                Change::Reconnecting => {
+                    compaction::signal(process_id, compaction::Signal::Disconnected).await;
+                    reread = true;
+                }
                 Change::Tasks {
                     background_tasks: Some(count),
                 } => self.mark_background_tasks(process_id, *count).await?,

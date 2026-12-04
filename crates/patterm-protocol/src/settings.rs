@@ -186,3 +186,42 @@ pub struct SidebarState {
     pub known_projects: Vec<String>,
     pub known_sections: Vec<String>,
 }
+
+/// Which harnesses' idle agents compact just before their prompt cache
+/// expires. A missing harness is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export_to = "settings.ts")]
+pub struct IdleCompactionSettings {
+    pub claude: bool,
+    pub codex: bool,
+    pub opencode: bool,
+}
+
+impl Default for IdleCompactionSettings {
+    fn default() -> Self {
+        Self {
+            claude: true,
+            codex: true,
+            opencode: true,
+        }
+    }
+}
+
+/// The settings, and how many minutes each harness's agents idle before
+/// they compact.
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "settings.ts")]
+pub struct IdleCompaction {
+    pub settings: IdleCompactionSettings,
+    pub after_minutes: IdleCompactionMinutes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(export_to = "settings.ts")]
+pub struct IdleCompactionMinutes {
+    pub claude: u32,
+    pub codex: u32,
+    pub opencode: u32,
+}

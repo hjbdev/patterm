@@ -148,6 +148,8 @@ fn export_bindings() {
             settings::DiffViewer,
             settings::WorkspaceLayout,
             settings::SidebarState,
+            settings::IdleCompactionSettings,
+            settings::IdleCompaction,
             search::SearchQuery,
             search::SearchResponse,
             search::SearchResult,

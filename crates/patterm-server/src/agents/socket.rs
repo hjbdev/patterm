@@ -108,7 +108,8 @@ pub fn register(operations: &mut Operations) {
         Lane::Ordered,
         Access::Controller,
         async |_caller: Caller, request: AgentConfigure| {
-            agents()
+            let model = request.selector == "model";
+            let result = agents()
                 .await?
                 .command(
                     &request.process_id,
@@ -117,7 +118,12 @@ pub fn register(operations: &mut Operations) {
                         value: request.value,
                     },
                 )
-                .await
+                .await?;
+            if model {
+                super::compaction::signal(&request.process_id, super::compaction::Signal::Model)
+                    .await;
+            }
+            Ok(result)
         },
     );
     operations.add(

@@ -22,6 +22,20 @@ export type ConversationWidth = "narrow" | "default" | "wide" | "full";
 export type DiffViewer = "drawer" | "deck";
 
 /**
+ * The settings, and how many minutes each harness's agents idle before
+ * they compact.
+ */
+export type IdleCompaction = { settings: IdleCompactionSettings, afterMinutes: IdleCompactionMinutes, };
+
+export type IdleCompactionMinutes = { claude: number, codex: number, opencode: number, };
+
+/**
+ * Which harnesses' idle agents compact just before their prompt cache
+ * expires. A missing harness is on.
+ */
+export type IdleCompactionSettings = { claude: boolean, codex: boolean, opencode: boolean, };
+
+/**
  * Which sidebar projects and sections are expanded.
  */
 export type SidebarState = { projects: Array<string>, sections: Array<string>, knownProjects: Array<string>, knownSections: Array<string>, };
