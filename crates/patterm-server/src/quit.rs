@@ -8,6 +8,7 @@ use crate::harness::Harnesses;
 use crate::hosts::Supervisor;
 use crate::lifecycle::Lifecycle;
 use crate::processes;
+use crate::routines::Routines;
 use crate::socket::Sockets;
 use crate::terminals::Terminals;
 use crate::timers::Timers;
@@ -25,17 +26,22 @@ pub async fn quit(
     lifecycle: &Lifecycle,
     sockets: &Sockets,
 ) -> laravel::Result<()> {
+    // No run starts, or is used up by a launch that fails, while the
+    // hosts go; launches already under way finish first.
+    let routines = laravel::resolve::<Routines>().await?;
+    routines.stop().await;
     hosts.terminals.begin_stopping();
     hosts.harnesses.begin_stopping();
-    hosts.supervisor.stop_all().await.map_err(|error| {
+    if let Err(error) = hosts.supervisor.stop_all().await {
         tracing::error!(%error, "Quit could not stop every host");
         hosts.terminals.end_stopping();
         hosts.harnesses.end_stopping();
-        laravel::abort_with(
+        routines.activate().await;
+        return Err(laravel::abort_with(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Quit could not stop every managed process; check the service journal",
-        )
-    })?;
+        ));
+    }
     processes::mark_all_stopped().await?;
     laravel::resolve::<Timers>().await?.cancel_all().await?;
     // Clients that hear this stop reconnecting.

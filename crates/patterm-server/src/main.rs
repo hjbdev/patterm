@@ -199,11 +199,6 @@ async fn serve() -> anyhow::Result<u8> {
             agents.reconcile(held).await?;
             // Turns running before this start count from their last change.
             patterm_server::notifications::activity::resume_turns().await?;
-            // Routines start once agents are reconciled, so runs see which
-            // agents survived and overdue ones can launch theirs.
-            let routines = laravel::resolve::<Routines>().await?;
-            routines.activate();
-            laravel::task::spawn(Routines::run(routines));
             Ok::<_, laravel::Error>(())
         })
         .await
@@ -211,7 +206,14 @@ async fn serve() -> anyhow::Result<u8> {
     let catalog = application.resolve::<ModelCatalog>().await;
     application
         .scope(async || {
-            patterm_server::harnesses::start(catalog);
+            // Routines start once agents are reconciled and the installed
+            // CLIs are found, so runs see which agents survived and overdue
+            // ones can launch theirs.
+            let routines = laravel::resolve::<Routines>().await?;
+            laravel::task::spawn(Routines::run(laravel::container::Inject::clone(&routines)));
+            patterm_server::harnesses::start(catalog, async move {
+                routines.activate().await;
+            });
             Ok::<_, laravel::Error>(())
         })
         .await
@@ -294,7 +296,11 @@ async fn serve() -> anyhow::Result<u8> {
     secret_proxy.stop().await;
     external.stop().await;
     application.resolve::<Updates>().await.stop();
-    application.resolve::<Routines>().await.stop();
+    // Waits for launches under way, which a stuck harness could hold.
+    let routines = application.resolve::<Routines>().await;
+    if tokio::time::timeout(DRAIN, routines.stop()).await.is_err() {
+        tracing::warn!("routine launches were still under way at shutdown");
+    }
     let browsers = application.resolve::<Browsers>().await;
     let stopped = application.scope(async || browsers.stop_all().await);
     if tokio::time::timeout(DRAIN, stopped).await.is_err() {

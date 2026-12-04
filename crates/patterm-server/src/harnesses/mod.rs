@@ -52,10 +52,11 @@ struct Recorded {
     executable_path: String,
 }
 
-/// Start-up: scans for harnesses in the background, then refreshes stale
-/// model lists, which need the executables the scan found, and keeps them
-/// fresh. Failures are logged and never hold up start-up.
-pub fn start(catalog: Inject<ModelCatalog>) {
+/// Start-up: scans for harnesses in the background, then runs
+/// `discovered`, which can rely on the executables the scan found, and
+/// refreshes stale model lists and keeps them fresh. Failures are logged
+/// and never hold up start-up.
+pub fn start(catalog: Inject<ModelCatalog>, discovered: impl Future<Output = ()> + Send + 'static) {
     laravel::task::spawn(async move {
         let started = std::time::Instant::now();
         let environment = crate::shell_environment::resolved().await;
@@ -72,6 +73,7 @@ pub fn start(catalog: Inject<ModelCatalog>) {
             ),
             Err(error) => tracing::warn!(%error, "harness discovery failed"),
         }
+        discovered.await;
         ModelCatalog::start(catalog);
     });
 }
