@@ -10,7 +10,10 @@ mod search;
 
 pub use embedder::{Embedder, SEMANTIC_TIMEOUT};
 pub use index::{EmbeddingCounts, IndexStep};
-pub use model::{MODEL_FILE, MODEL_KEY, MODEL_SHA256, model_path};
+pub use model::{
+    MODEL_BYTES, MODEL_FILE, MODEL_ID, MODEL_KEY, MODEL_SHA256, MODEL_SOURCE_REVISION, MODEL_URL,
+    model_path,
+};
 pub use search::{
     HybridConversations, HybridMessageHit, HybridMessages, MIN_SIMILARITY, MatchKind, PassageHit,
     PassageIndex, PassageScope, SemanticQuery,
