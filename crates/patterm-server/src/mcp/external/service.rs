@@ -212,25 +212,15 @@ fn remote(row: &servers::Row) -> laravel::Result<String> {
     }
 }
 
-async fn headers(
-    tokens: &Tokens,
-    server_id: &str,
-    rejected: Option<&str>,
-) -> laravel::Result<BTreeMap<String, String>> {
-    tokens
-        .headers(server_id, rejected.filter(|token| !token.is_empty()))
-        .await
-        .map_err(|error| refused(error.to_string()))
-}
-
-/// The URL and headers together, from one read of the server's settings.
+/// The URL and headers of the row [`delivered`] authorised, failing if its
+/// settings change before they're built.
 async fn endpoint(
     tokens: &Tokens,
-    server_id: &str,
+    row: &servers::Row,
     rejected: Option<&str>,
 ) -> laravel::Result<(String, BTreeMap<String, String>)> {
     tokens
-        .endpoint(server_id, rejected.filter(|token| !token.is_empty()))
+        .endpoint(&row.config(), rejected.filter(|token| !token.is_empty()))
         .await
         .map_err(|error| refused(error.to_string()))
 }
@@ -247,11 +237,12 @@ pub async fn helper_op(
     let row = delivered(server_id, &caller).await?;
     match op {
         "mcp-headers" => {
-            Ok(json!({ "headers": headers(&inner.tokens, server_id, rejected).await? }))
+            let (_, headers) = endpoint(&inner.tokens, &row, rejected).await?;
+            Ok(json!({ "headers": headers }))
         }
         "mcp-endpoint" => {
             remote(&row)?;
-            let (url, headers) = endpoint(&inner.tokens, server_id, rejected).await?;
+            let (url, headers) = endpoint(&inner.tokens, &row, rejected).await?;
             Ok(json!({ "url": url, "headers": headers }))
         }
         "mcp-proxy-headers" => {
@@ -312,7 +303,7 @@ impl Upstream for Helpers {
             .scope(async move {
                 let row = delivered(&server_id, &HelperCaller::Agent(&identity)).await?;
                 remote(&row)?;
-                let (url, headers) = endpoint(&tokens, &server_id, rejected.as_deref()).await?;
+                let (url, headers) = endpoint(&tokens, &row, rejected.as_deref()).await?;
                 Ok::<_, laravel::Error>(Endpoint {
                     url,
                     headers: headers.into_iter().collect(),

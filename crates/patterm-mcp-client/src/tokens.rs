@@ -358,27 +358,27 @@ impl Tokens {
         server_id: &str,
         rejected: Option<&str>,
     ) -> Result<BTreeMap<String, String>, Error> {
-        self.endpoint(server_id, rejected)
+        let server = self.core.server(server_id).await?;
+        self.endpoint(&server, rejected)
             .await
             .map(|(_, headers)| headers)
     }
 
-    /// The server's URL with its headers, as [`Tokens::headers`], which
-    /// always belong together. A refresh waits on the network; if the
-    /// server's settings change meanwhile (a new URL, then a sign-in to it),
-    /// the credentials read afterwards are the new server's. So the
-    /// settings are read again after the credentials, and the pair is only
-    /// returned when they are unchanged. A change fails the lookup rather
-    /// than retrying: the caller checked delivery (enabled, policy) against
-    /// the settings it started with, and the next request checks again.
+    /// The URL and headers of `server`, the settings the caller already
+    /// checked (enabled, delivery policy), with its credentials as
+    /// [`Tokens::headers`]. A refresh waits on the network; if the settings
+    /// change meanwhile (a new URL, then a sign-in to it), the credentials
+    /// read afterwards are the new server's. So the stored settings are
+    /// read again at the end and must still equal `server`, or the lookup
+    /// fails rather than send anything the caller didn't check. The next
+    /// request checks again.
     pub async fn endpoint(
         &self,
-        server_id: &str,
+        server: &ServerConfig,
         rejected: Option<&str>,
     ) -> Result<(String, BTreeMap<String, String>), Error> {
-        let server = self.core.server(server_id).await?;
         let endpoint = self.endpoint_for(server.clone(), rejected).await?;
-        if self.core.server(server_id).await? != server {
+        if self.core.server(&server.id).await? != *server {
             return Err(Error::Request(format!(
                 "{}'s settings changed during the request; try again",
                 server.name
