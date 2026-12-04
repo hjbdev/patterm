@@ -1,4 +1,6 @@
 import { formatLocal, nextRoutineRun } from '../../../app/Services/RoutineSchedule';
+import { routinesApi } from '../api/client';
+import type { RoutineChanges } from '../api/generated/routines';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { modelDisplayName } from './profileFields';
 import { topicChanged, topicRead } from './serverQuery';
@@ -85,46 +87,54 @@ export const ROUTINE_HARNESSES = ['claude', 'codex', 'opencode', 'agy'] as const
 
 // Routine reads are cached until routines or the workbench change: a run's
 // waiting and needs-you state follow its agent's activity. Writes here mark
-// routines changed, so the next read is fresh. Paired hosts do not announce
-// routine changes here, so their reads bypass the local topic cache.
-function routineRead<T>(name: string, args: Record<string, unknown>, host?: string | null): Promise<T> {
+// routines changed, so the next read is fresh. Local reads and writes use
+// the typed API; a paired host's go through its tools, and since it does not
+// announce routine changes here, they bypass the local topic cache.
+function routineRead<T>(name: string, args: Record<string, unknown>, host: string | null | undefined, local: () => Promise<T>): Promise<T> {
   if (host) return window.patterm.call(name, args, host) as Promise<T>;
-  return topicRead('routines', [name, args, useWorkbench().revision.value], () => window.patterm.call(name, args) as Promise<T>);
+  return topicRead('routines', [name, args, useWorkbench().revision.value], local);
 }
 
-function routineWrite<T>(name: string, args: Record<string, unknown>, host?: string | null): Promise<T> {
-  return (window.patterm.call(name, args, host ?? undefined) as Promise<T>).then((result) => {
-    if (!host) topicChanged('routines');
-    return result;
+function routineWrite<T>(name: string, args: Record<string, unknown>, host: string | null | undefined, local: () => Promise<unknown>): Promise<T> {
+  if (host) return window.patterm.call(name, args, host) as Promise<T>;
+  return local().then((result) => {
+    topicChanged('routines');
+    return result as T;
   });
 }
 
+// The lib's patch names a harness as a string; the server accepts the four it knows.
+function changes(patch: RoutinePatch): RoutineChanges {
+  return patch as RoutineChanges;
+}
+
 export function listRoutines(host?: string | null): Promise<RoutineRecord[]> {
-  return routineRead<{ routines: RoutineRecord[] }>('routine_list', {}, host).then((result) => result.routines);
+  return routineRead<{ routines: RoutineRecord[] }>('routine_list', {}, host, () => routinesApi.list() as Promise<{ routines: RoutineRecord[] }>).then((result) => result.routines);
 }
 
 export function createRoutine(input: RoutinePatch & { name: string }, host?: string | null): Promise<RoutineRecord> {
-  return routineWrite<RoutineRecord>('routine_create', input, host);
+  return routineWrite<RoutineRecord>('routine_create', input, host, () => routinesApi.create(changes(input)));
 }
 
 export function updateRoutine(routineId: string, patch: RoutinePatch, host?: string | null): Promise<RoutineRecord> {
-  return routineWrite<RoutineRecord>('routine_update', { routine_id: routineId, ...patch }, host);
+  return routineWrite<RoutineRecord>('routine_update', { routine_id: routineId, ...patch }, host, () => routinesApi.update(routineId, changes(patch)));
 }
 
 export function deleteRoutine(routineId: string, host?: string | null): Promise<unknown> {
-  return routineWrite('routine_delete', { routine_id: routineId }, host);
+  return routineWrite('routine_delete', { routine_id: routineId }, host, () => routinesApi.delete(routineId));
 }
 
 export function runRoutineNow(routineId: string, host?: string | null): Promise<RoutineRunRecord> {
-  return routineWrite<RoutineRunRecord>('routine_run_now', { routine_id: routineId }, host);
+  return routineWrite<RoutineRunRecord>('routine_run_now', { routine_id: routineId }, host, () => routinesApi.runNow(routineId));
 }
 
 export function routineRun(runId: string, host?: string | null): Promise<RoutineRunRecord> {
-  return window.patterm.call('routine_run', { run_id: runId }, host ?? undefined) as Promise<RoutineRunRecord>;
+  if (host) return window.patterm.call('routine_run', { run_id: runId }, host) as Promise<RoutineRunRecord>;
+  return routinesApi.run(runId) as Promise<RoutineRunRecord>;
 }
 
 export function routineLog(input: { limit?: number; offset?: number; routine_id?: string } = {}, host?: string | null): Promise<RoutineRunRecord[]> {
-  return routineRead<{ runs: RoutineRunRecord[] }>('routine_log', input, host).then((result) => result.runs);
+  return routineRead<{ runs: RoutineRunRecord[] }>('routine_log', input, host, () => routinesApi.log(input) as Promise<{ runs: RoutineRunRecord[] }>).then((result) => result.runs);
 }
 
 // A run sits at the time it reported, or when it started if it has not.
@@ -133,7 +143,7 @@ export function runTime(run: RoutineRunRecord): number {
 }
 
 export function routineRuns(routineId: string, limit = 20, host?: string | null): Promise<RoutineRunRecord[]> {
-  return routineRead<{ runs: RoutineRunRecord[] }>('routine_runs', { routine_id: routineId, limit }, host).then((result) => result.runs);
+  return routineRead<{ runs: RoutineRunRecord[] }>('routine_runs', { routine_id: routineId, limit }, host, () => routinesApi.runs(routineId, limit) as Promise<{ runs: RoutineRunRecord[] }>).then((result) => result.runs);
 }
 
 export const WEEKDAYS = [

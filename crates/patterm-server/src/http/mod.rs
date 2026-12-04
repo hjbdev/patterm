@@ -19,6 +19,7 @@ mod palette;
 mod processes;
 mod projects;
 mod remote;
+mod routines;
 mod search;
 mod secrets;
 mod session;
@@ -81,6 +82,7 @@ pub fn api_routes(route: &mut Router) {
         worktrees::routes(route);
         context::routes(route);
         timers::routes(route);
+        routines::routes(route);
         uploads::routes(route);
         harnesses::routes(route);
         search::routes(route);

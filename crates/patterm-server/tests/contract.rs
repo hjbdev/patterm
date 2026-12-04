@@ -2722,6 +2722,111 @@ async fn agent_files_search_and_resolve_prompt_files() {
     }
 }
 
+/// The Scheduled page's routines, saved and read as the owner.
+#[tokio::test]
+async fn routines_round_trip() {
+    let server = server(None).await;
+    let app = &server.app;
+    let get = |path: &str| app.get(path).header("host", HOST);
+    let send = |method: &str, path: String, body: serde_json::Value| {
+        let request = match method {
+            "POST" => app.post(path),
+            "PUT" => app.put(path),
+            _ => app.delete(path),
+        };
+        request
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(body)
+    };
+
+    send(
+        "POST",
+        "/api/routines".into(),
+        json!({ "name": "Late", "time": "25:00" }),
+    )
+    .await
+    .assert_status(422)
+    .assert_exact_json(json!({ "message": "time must be HH:MM in 24-hour time" }));
+    send(
+        "POST",
+        "/api/routines".into(),
+        json!({ "name": "Odd", "colour": "red" }),
+    )
+    .await
+    .assert_status(422);
+
+    // The owner may make a workspace routine, which reads every project.
+    let created: serde_json::Value = send(
+        "POST",
+        "/api/routines".into(),
+        json!({
+            "name": " Morning brief ", "project_id": null, "enabled": false, "days": [5, 1, 1],
+            "time": "07:30", "timezone": "Europe/London", "prompt": "Brief {{date}}", "delivery": "none"
+        }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let routine = created["routine_id"].as_str().expect("id").to_owned();
+    assert_eq!(created["name"], "Morning brief");
+    assert_eq!(created["project_id"], serde_json::Value::Null);
+    assert_eq!(created["days"], json!([1, 5]));
+    assert_eq!(
+        created["created_by"],
+        json!({ "type": "user", "id": null, "name": null })
+    );
+    assert_eq!(created["next_run_at"], serde_json::Value::Null);
+
+    // Enabling schedules it; a null clears what it names.
+    let updated: serde_json::Value = send(
+        "PUT",
+        format!("/api/routines/{routine}"),
+        json!({ "enabled": true, "harness": "codex", "model": "gpt-5", "service_tier": "priority" }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    assert_eq!(updated["service_tier"], "priority");
+    assert!(updated["next_run_at"].as_str().is_some(), "{updated}");
+    send(
+        "PUT",
+        format!("/api/routines/{routine}"),
+        json!({ "harness": "claude", "model": "opus", "service_tier": "priority" }),
+    )
+    .await
+    .assert_status(422);
+    let listed: serde_json::Value = get("/api/routines").await.assert_ok().json();
+    assert_eq!(listed["routines"].as_array().map(Vec::len), Some(1));
+
+    get(&format!("/api/routines/{routine}/runs?limit=2"))
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "runs": [] }));
+    get(&format!("/api/routines/{routine}/runs?limit=0"))
+        .await
+        .assert_status(422);
+    get(&format!("/api/routine-runs?routine_id={routine}&offset=1"))
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "runs": [] }));
+    get("/api/routine-runs/routine_run_nope")
+        .await
+        .assert_status(404);
+
+    send("DELETE", format!("/api/routines/{routine}"), json!({}))
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "ok": true }));
+    send("DELETE", format!("/api/routines/{routine}"), json!({}))
+        .await
+        .assert_status(404);
+    get("/api/routines")
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "routines": [] }));
+}
+
 /// Status labels as Settings and an agent's menu use them, and keyword
 /// search over the timeline events they write and the sessions a rebuild
 /// indexes.

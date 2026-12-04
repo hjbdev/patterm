@@ -25,6 +25,7 @@ import type {
   McpCallbackPaste, McpCallbackUrl, McpImportResult, McpServerDeleted, McpServerList, McpServerView, McpSignedIn, McpSignInStart,
   McpTestResult, McpToolPermissions, SaveMcpServer, SetMcpToolPermission, StartMcpSignIn
 } from './generated/mcpServers';
+import type { RoutineChanges, RoutineDeleted, RoutineList, RoutineLogQuery, RoutineRecord, RoutineRunRecord, RoutineRuns } from './generated/routines';
 import type { SetTimer, Timer } from './generated/timers';
 import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
 import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
@@ -174,6 +175,18 @@ export const worktreesApi = {
 export const contextApi = {
   run: <T>(projectId: string, operation: string, args: Record<string, unknown> = {}) =>
     apiRequest<T>('POST', `/api/projects/${id(projectId)}/context/${id(operation)}`, args)
+};
+
+// The Scheduled page's routines, in every project.
+export const routinesApi = {
+  list: () => apiRequest<RoutineList>('GET', '/api/routines'),
+  create: (input: RoutineChanges) => apiRequest<RoutineRecord>('POST', '/api/routines', input),
+  update: (routineId: string, changes: RoutineChanges) => apiRequest<RoutineRecord>('PUT', `/api/routines/${id(routineId)}`, changes),
+  delete: (routineId: string) => apiRequest<RoutineDeleted>('DELETE', `/api/routines/${id(routineId)}`),
+  runNow: (routineId: string) => apiRequest<RoutineRunRecord>('POST', `/api/routines/${id(routineId)}/run`),
+  runs: (routineId: string, limit?: number) => apiRequest<RoutineRuns>('GET', `/api/routines/${id(routineId)}/runs${query({ limit })}`),
+  log: (input: RoutineLogQuery = {}) => apiRequest<RoutineRuns>('GET', `/api/routine-runs${query(input)}`),
+  run: (runId: string) => apiRequest<RoutineRunRecord>('GET', `/api/routine-runs/${id(runId)}`)
 };
 
 export const timersApi = {
