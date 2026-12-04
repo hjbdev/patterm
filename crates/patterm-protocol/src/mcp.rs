@@ -36,7 +36,8 @@ pub const CORE_TOOLS: &[&str] = &[
 
 /// One request's bearer, for the 401 retry the MCP proxy and the OpenCode
 /// bridge share. Each sends its own requests; this decides only whether a
-/// 401 earns one retry and where that retry may go.
+/// 401 earns one retry and where that retry may go. Only a bearer is
+/// refreshed and retried; any other scheme, such as Basic, never is.
 pub struct BearerAttempt<'a> {
     /// Where the request went. A retry goes there too, never to an address
     /// looked up after the 401, which a settings change may have moved.
@@ -47,29 +48,25 @@ pub struct BearerAttempt<'a> {
 
 impl<'a> BearerAttempt<'a> {
     /// The token to hand Patterm as refused, so it refreshes: only after a
-    /// 401 to a request that carried one.
+    /// 401 to a request that carried a bearer.
     pub fn refused(&self, status: u16) -> Option<&'a str> {
         self.authorization
+            .and_then(bearer)
             .filter(|_| status == 401)
-            .map(strip_bearer)
     }
 
     /// Whether to resend with an endpoint looked up after the 401: only to
-    /// the same address, and only with a different bearer.
+    /// the same address, and only with a different bearer token.
     pub fn retries_with(&self, url: &str, authorization: Option<&str>) -> bool {
-        url == self.url && authorization.is_some_and(|next| Some(next) != self.authorization)
+        let sent = self.authorization.and_then(bearer);
+        let next = authorization.and_then(bearer);
+        url == self.url && sent.is_some() && next.is_some() && next != sent
     }
 }
 
-/// The token in an `Authorization` value, as TypeScript's
-/// `replace(/^Bearer\s+/i, '')` took it.
-fn strip_bearer(authorization: &str) -> &str {
-    match (authorization.get(..6), authorization.get(6..)) {
-        (Some(scheme), Some(rest))
-            if scheme.eq_ignore_ascii_case("bearer") && rest.starts_with(char::is_whitespace) =>
-        {
-            rest.trim_start()
-        }
-        _ => authorization,
-    }
+/// The token in a `Bearer <token>` value, the scheme in any case.
+fn bearer(authorization: &str) -> Option<&str> {
+    let (scheme, token) = authorization.trim_start().split_once(char::is_whitespace)?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }

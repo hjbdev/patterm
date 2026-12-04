@@ -21,7 +21,7 @@ use rmcp::{ClientHandler, ServiceExt as _};
 use sse_stream::Sse;
 use tokio::io::AsyncReadExt as _;
 
-use crate::config::{ServerConfig, Transport};
+use crate::config::{Auth, ServerConfig, Transport};
 use crate::error::Error;
 use crate::tokens::Tokens;
 
@@ -260,32 +260,46 @@ impl StreamableHttpClient for AuthorisedHttp {
     }
 }
 
-/// Says why `initialize` failed in words, as TS's Settings did, rather
-/// than rmcp's transport type names.
-fn describe(error: &rmcp::service::ClientInitializeError) -> String {
+/// Says why `initialize` failed, in one of a few fixed kinds rather than
+/// rmcp's transport type names. Only a JSON-RPC error's message is the
+/// server's own words, quoted through `redact`.
+fn describe(
+    error: &rmcp::service::ClientInitializeError,
+    stdio: bool,
+    redact: &Redactor,
+) -> String {
     use rmcp::service::ClientInitializeError as Init;
     match error {
+        Init::ConnectionClosed(_) if stdio => PROCESS_EXITED.to_owned(),
         Init::ConnectionClosed(_) => {
             "the server closed the connection before it finished starting".to_owned()
         }
-        Init::JsonRpcError(data) => format!("the server refused to start: {}", data.message),
+        Init::JsonRpcError(data) => refusal("start", data, redact),
         Init::TransportError { error, .. } => transport(error),
-        other => other.to_string(),
+        _ => PROTOCOL.to_owned(),
     }
 }
 
-/// Says why `tools/list` failed, in the same words as [`describe`].
-fn describe_listing(error: &rmcp::ServiceError) -> String {
+/// Says why `tools/list` failed, in the same kinds as [`describe`].
+fn describe_listing(error: &rmcp::ServiceError, redact: &Redactor) -> String {
     use rmcp::ServiceError as Service;
     match error {
-        Service::McpError(data) => {
-            format!("the server refused to list its tools: {}", data.message)
-        }
+        Service::McpError(data) => refusal("list its tools", data, redact),
         Service::TransportSend(error) => transport(error),
         Service::TransportClosed => "the server closed the connection".to_owned(),
         Service::Timeout { .. } => "the server did not answer".to_owned(),
-        _ => UNREADABLE.to_owned(),
+        _ => PROTOCOL.to_owned(),
     }
+}
+
+/// A JSON-RPC error: its code, and its message as the server's own words,
+/// which often say what's wrong ("invalid API key").
+fn refusal(action: &str, data: &rmcp::model::ErrorData, redact: &Redactor) -> String {
+    format!(
+        "the server refused to {action} (JSON-RPC error {}). The server said: {}",
+        data.code.0,
+        redact.quote(&data.message, MAX_QUOTE)
+    )
 }
 
 /// A transport failure in words. rmcp's own messages for an unexpected
@@ -298,7 +312,7 @@ fn transport(error: &rmcp::transport::DynamicTransportError) -> String {
             .strip_prefix("HTTP ")
             .and_then(|rest| rest.split_once(':'))
             .map_or_else(
-                || UNREADABLE.to_owned(),
+                || PROTOCOL.to_owned(),
                 |(status, _)| format!("the server answered HTTP {status}"),
             ),
         Some(StreamableHttpError::HttpStatus(status)) => {
@@ -307,30 +321,91 @@ fn transport(error: &rmcp::transport::DynamicTransportError) -> String {
         Some(StreamableHttpError::AuthRequired(_) | StreamableHttpError::InsufficientScope(_)) => {
             "the server needs a sign-in".to_owned()
         }
-        Some(StreamableHttpError::Deserialize(_) | StreamableHttpError::Sse(_)) => {
-            UNREADABLE.to_owned()
-        }
-        Some(other) => other.to_string(),
-        None => error.error.to_string(),
+        Some(_) => PROTOCOL.to_owned(),
+        // Only the HTTP transport's errors are HTTP errors; a child's are
+        // its pipes failing.
+        None => PROCESS_EXITED.to_owned(),
     }
 }
 
-const UNREADABLE: &str = "the server sent a reply Patterm couldn't read";
+const PROTOCOL: &str = "the server's reply didn't follow the MCP protocol";
+const PROCESS_EXITED: &str = "the server's process exited while starting";
+/// Characters of the server's own words kept in an error.
+const MAX_QUOTE: usize = 500;
 
 /// A request that never reached the server, with its innermost cause,
-/// such as a refused connection or an unknown host.
+/// such as a refused connection or an unknown host. The address shown
+/// drops any query and user info, where credentials can ride.
 fn unreachable_http(error: &reqwest::Error) -> String {
     let mut cause: &dyn std::error::Error = error;
     while let Some(source) = cause.source() {
         cause = source;
     }
-    let target = error
-        .url()
-        .map_or_else(|| "the server".to_owned(), |url| url.as_str().to_owned());
+    let target = error.url().map_or_else(
+        || "the server".to_owned(),
+        |url| {
+            let mut url = url.clone();
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.to_string()
+        },
+    );
     if std::ptr::addr_eq(cause, error as &dyn std::error::Error) {
         format!("could not reach {target}")
     } else {
         format!("could not reach {target}: {cause}")
+    }
+}
+
+/// Cuts every secret configured for a server out of text the server
+/// wrote, before it goes into an error: env and header values, an OAuth
+/// client secret, and the tokens Patterm holds.
+struct Redactor(Vec<String>);
+
+impl Redactor {
+    /// Values this short aren't credentials, and cutting them would
+    /// mangle ordinary words.
+    const SHORTEST: usize = 4;
+
+    async fn of(server: &ServerConfig, tokens: &Tokens) -> Self {
+        let mut secrets = tokens.held(&server.id).await;
+        match &server.transport {
+            Transport::Stdio { env, .. } => secrets.extend(env.values().cloned()),
+            Transport::Http { headers, auth, .. } => {
+                for value in headers.values() {
+                    secrets.push(value.clone());
+                    // `Bearer <token>` and the like: the token alone too.
+                    if let Some((_, credential)) = value.split_once(char::is_whitespace) {
+                        secrets.push(credential.trim().to_owned());
+                    }
+                }
+                if let Auth::Oauth {
+                    client_secret: Some(secret),
+                    ..
+                } = auth
+                {
+                    secrets.push(secret.clone());
+                }
+            }
+        }
+        secrets.retain(|secret| secret.chars().count() >= Self::SHORTEST);
+        // Longest first, so a secret that contains another goes whole.
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        Self(secrets)
+    }
+
+    /// `text` without the secrets, cut to its first `limit` characters.
+    fn quote(&self, text: &str, limit: usize) -> String {
+        let mut text = text.to_owned();
+        for secret in &self.0 {
+            text = text.replace(secret.as_str(), "[redacted]");
+        }
+        match text.char_indices().nth(limit) {
+            Some((at, _)) => format!("{}…", &text[..at]),
+            None => text,
+        }
     }
 }
 
@@ -381,9 +456,7 @@ async fn open<H: ClientHandler>(
                 AuthorisedHttp::new(tokens.clone(), server),
                 http_config(url),
             );
-            tokio::time::timeout(options.timeout, handler.serve(transport))
-                .await
-                .map(|served| served.map_err(|error| describe(&error)))
+            tokio::time::timeout(options.timeout, handler.serve(transport)).await
         }
         Transport::Stdio { command, args, env } => {
             let mut merged: BTreeMap<String, String> = match &options.env {
@@ -405,15 +478,19 @@ async fn open<H: ClientHandler>(
             if let Some(pipe) = pipe {
                 reader = Some(tokio::spawn(keep_tail(pipe, stderr.clone())));
             }
-            tokio::time::timeout(options.timeout, handler.serve(transport))
-                .await
-                .map(|served| served.map_err(|error| describe(&error)))
+            tokio::time::timeout(options.timeout, handler.serve(transport)).await
         }
     };
-    let message = match served {
+    let stdio = matches!(server.transport, Transport::Stdio { .. });
+    let failed = match served {
         Ok(Ok(service)) => return Ok(service),
-        Ok(Err(message)) => format!("{}: {message}", server.name),
-        Err(_) => format!(
+        Ok(Err(error)) => Some(error),
+        Err(_) => None,
+    };
+    let redact = Redactor::of(server, tokens).await;
+    let message = match failed {
+        Some(error) => format!("{}: {}", server.name, describe(&error, stdio, &redact)),
+        None => format!(
             "{} did not answer within {} seconds",
             server.name,
             options.timeout.as_secs_f64().round()
@@ -429,7 +506,10 @@ async fn open<H: ClientHandler>(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let lines: Vec<&str> = tail.trim().lines().collect();
-    let detail = lines[lines.len().saturating_sub(3)..].join("\n");
+    let detail = redact.quote(
+        &lines[lines.len().saturating_sub(3)..].join("\n"),
+        MAX_QUOTE,
+    );
     Err(Error::Connect(if detail.is_empty() {
         message
     } else {
@@ -474,10 +554,18 @@ pub async fn probe(
                 .list_tools(Some(
                     rmcp::model::PaginatedRequestParams::default().with_cursor(cursor),
                 ))
-                .await
-                .map_err(|error| {
-                    Error::Request(format!("{}: {}", server.name, describe_listing(&error)))
-                })?;
+                .await;
+            let page = match page {
+                Ok(page) => page,
+                Err(error) => {
+                    let redact = Redactor::of(server, tokens).await;
+                    return Err(Error::Request(format!(
+                        "{}: {}",
+                        server.name,
+                        describe_listing(&error, &redact)
+                    )));
+                }
+            };
             names.extend(page.tools.into_iter().map(|tool| tool.name.into_owned()));
             cursor = page.next_cursor;
             if cursor.is_none() || names.len() >= crate::hub::MAX_TOOLS_PER_SERVER {

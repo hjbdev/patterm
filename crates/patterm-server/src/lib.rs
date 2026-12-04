@@ -78,10 +78,31 @@ fn laravel_env(config: &ServerConfig) -> Env {
         ),
         ("LOG_CHANNEL", "stderr".to_owned()),
     ];
-    let logging = ["RUST_LOG", "LOG_LEVEL", "LOG_FORMAT"]
+    let format = std::env::var("LOG_FORMAT")
+        .ok()
+        .map(|format| ("LOG_FORMAT", format));
+    fixed
         .into_iter()
-        .filter_map(|name| Some((name, std::env::var(name).ok()?)));
-    fixed.into_iter().chain(logging).collect()
+        .chain([("RUST_LOG", log_filter())])
+        .chain(format)
+        .collect()
+}
+
+/// `RUST_LOG`, else `LOG_LEVEL`, else `info`, as Laravel would choose, with
+/// rmcp's transport worker silenced: when an MCP server fails to start, it
+/// logs the failure at `error` with the reply's body, which can hold
+/// anything the server or a proxy sent. Patterm reports those failures in
+/// its own words.
+fn log_filter() -> String {
+    let set = |name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    let chosen = set("RUST_LOG")
+        .or_else(|| set("LOG_LEVEL"))
+        .unwrap_or_else(|| "info".to_owned());
+    format!("{chosen},rmcp::transport::worker=off")
 }
 
 pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuilder {

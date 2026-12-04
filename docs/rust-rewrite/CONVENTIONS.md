@@ -188,7 +188,9 @@ nothing it owns is edited concurrently.
   agent browser runs (default 20 minutes; 0 keeps it). Add new settings there, validated, not as
   scattered `std::env::var` calls.
 - Log with `tracing` through Laravel's logger, to stderr (journald under
-  systemd). `RUST_LOG`, `LOG_LEVEL` and `LOG_FORMAT` pass through. Fields, not
+  systemd). `RUST_LOG`, `LOG_LEVEL` and `LOG_FORMAT` pass through, except
+  that `rmcp::transport::worker` is always off: rmcp logs a server's failed
+  start at `error` with its reply's body (`laravel_env`). Fields, not
   formatted strings: `tracing::warn!(key = S::KEY, %error, "..")`. Never log
   passwords, cookies, secrets, headers, environment values or conversation
   text.

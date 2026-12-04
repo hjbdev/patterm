@@ -346,6 +346,19 @@ impl Tokens {
         }
     }
 
+    /// The tokens Patterm holds for a server, to cut out of error text.
+    /// None when there are none or they can't be read.
+    pub(crate) async fn held(&self, server_id: &str) -> Vec<String> {
+        let Ok(record) = self.core.record(server_id).await else {
+            return Vec::new();
+        };
+        [record.access_token(), refresh_token(&record)]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Headers for one request to `server`, the settings the caller
     /// connected with: its static headers plus `Authorization: Bearer`
     /// with a current token, failing as [`Tokens::endpoint`] does if the

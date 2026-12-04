@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use patterm_mcp_client::hub::normalise;
 use patterm_mcp_client::{
-    ConnectOptions, Delivery, Hub, HubOptions, ServerConfig, Tokens, TokensOptions, Transport,
+    Auth, ConnectOptions, Delivery, Hub, HubOptions, ServerConfig, Tokens, TokensOptions,
+    Transport, probe,
 };
 use serde_json::{Map, json};
 use support::*;
@@ -244,6 +245,148 @@ async fn a_disabled_server_is_not_connected() {
         .unwrap_err()
         .to_string();
     assert_eq!(error, "MCP server Mock is disabled");
+}
+
+/// Writes logs into a buffer the test reads.
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A server's configured secret, echoed back in an HTTP error body, a
+/// JSON-RPC error and stderr, never reaches Test's result or the logs
+/// under the filter the server runs with (`patterm-server`'s
+/// `log_filter`). The address shown loses its query.
+#[tokio::test]
+async fn test_errors_never_quote_a_configured_secret() {
+    const SECRET: &str = "sentinel-0f3c9a";
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("info,rmcp::transport::worker=off")
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // Answers every request 500, quoting the secret.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut read = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while let Ok(count) = socket.read(&mut buffer).await {
+                read.extend_from_slice(&buffer[..count]);
+                let text = String::from_utf8_lossy(&read);
+                let length = text
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|n| n.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if count == 0
+                    || text
+                        .find("\r\n\r\n")
+                        .is_some_and(|end| read.len() >= end + 4 + length)
+                {
+                    break;
+                }
+            }
+            let body = format!("upstream rejected key {SECRET}");
+            let reply = format!(
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+
+    let http = |url: String| ServerConfig {
+        id: "http".to_owned(),
+        name: "Remote".to_owned(),
+        transport: Transport::Http {
+            url,
+            headers: BTreeMap::from([("X-Api-Key".to_owned(), SECRET.to_owned())]),
+            auth: Auth::None,
+        },
+        enabled: false,
+        delivery: Delivery::Codemode,
+    };
+    // Replies to `initialize` with a JSON-RPC error and exits.
+    let script = r#"read -r line
+id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"invalid key %s"}}\n' "$id" "$KEY"
+echo "auth failed for $KEY" >&2
+sleep 1"#;
+    let stdio = ServerConfig {
+        id: "stdio".to_owned(),
+        name: "Local".to_owned(),
+        transport: Transport::Stdio {
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env: BTreeMap::from([("KEY".to_owned(), SECRET.to_owned())]),
+        },
+        enabled: false,
+        delivery: Delivery::Codemode,
+    };
+    let options = ConnectOptions {
+        env: Some(BTreeMap::from([(
+            "PATH".to_owned(),
+            std::env::var("PATH").unwrap_or_default(),
+        )])),
+        timeout: Duration::from_secs(5),
+    };
+
+    let mut errors = Vec::new();
+    for server in [
+        http(format!("http://{address}/mcp?key={SECRET}")),
+        http(format!("http://{closed}/mcp?key={SECRET}")),
+        stdio,
+    ] {
+        let tokens = Tokens::new(Arc::new(MemoryStore::default()), servers(server.clone()));
+        errors.push(
+            probe(&server, &tokens, &options)
+                .await
+                .unwrap_err()
+                .to_string(),
+        );
+    }
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    for text in errors.iter().chain([&logs]) {
+        assert!(!text.contains(SECRET), "{text}");
+    }
+    assert!(errors[0].contains("HTTP 500"), "{}", errors[0]);
+    assert!(
+        errors[1].contains(&format!("http://{closed}/mcp")),
+        "{}",
+        errors[1]
+    );
+    assert!(
+        errors[2].contains("-32001") && errors[2].contains("invalid key [redacted]"),
+        "{}",
+        errors[2]
+    );
+    assert!(
+        errors[2].contains("auth failed for [redacted]"),
+        "{}",
+        errors[2]
+    );
 }
 
 #[test]
