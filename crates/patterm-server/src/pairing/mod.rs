@@ -33,7 +33,7 @@ use crate::events::DataChanged;
 use crate::time::now_iso;
 pub use hosts::Codes;
 pub use transport::MAX_FRAME_BYTES;
-use transport::{Incoming, Outgoing, Received, Transport};
+use transport::{Hold, Incoming, Outgoing, Received, Transport};
 
 /// Hosts upgrade together, so v3 talks only to v3.
 pub const PROTOCOL_VERSION: i64 = 3;
@@ -198,7 +198,7 @@ struct Link {
     stop: watch::Sender<bool>,
     /// Set when the generation is retired or ends.
     closed: watch::Sender<bool>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
+    pending: transport::Pending,
     next_id: AtomicU64,
 }
 
@@ -1066,7 +1066,7 @@ impl Peers {
             buffered: Arc::clone(&transport.buffered),
             stop: transport.stop.clone(),
             closed: watch::channel(false).0,
-            pending: Mutex::new(HashMap::new()),
+            pending: Arc::clone(&transport.pending),
             next_id: AtomicU64::new(0),
         });
         if let Some(replaced) = state.links.insert(host_id.clone(), Arc::clone(&link)) {
@@ -1119,24 +1119,25 @@ impl Peers {
     /// Handles one text frame from an installed link. False for a frame
     /// that doesn't parse, which closes the link.
     fn receive(&self, link: &Arc<Link>, received: Received) -> bool {
-        let Received {
-            text,
-            at,
-            admission,
-        } = received;
+        let Received { text, at, hold } = received;
         let Ok(frame) = serde_json::from_str::<Frame>(&text) else {
             return false;
         };
         drop(text);
         match frame {
-            // A second hello changes nothing.
-            Frame::Hello { .. } => {}
+            // The reader refuses a second hello before it gets here.
+            Frame::Hello { .. } => return false,
             Frame::Request {
                 id,
                 method,
                 params,
                 timeout_ms,
-            } => self.serve_request(link, admission, at, id, method, params, timeout_ms),
+            } => {
+                let Hold::Ingress(admission) = hold else {
+                    return false;
+                };
+                self.serve_request(link, admission, at, id, method, params, timeout_ms);
+            }
             Frame::Response { id, result, error } => {
                 let Some(waiting) = lock(&link.pending).remove(&id) else {
                     return true;
@@ -1156,7 +1157,7 @@ impl Peers {
                     let generation = link.generation;
                     laravel::task::spawn(async move {
                         // Events count against the bounds until handled.
-                        let _admission = admission;
+                        let _hold = hold;
                         if let Err(error) =
                             methods::event(&peers, &host_id, generation, &event, payload).await
                         {
@@ -1252,20 +1253,19 @@ impl Peers {
     fn charges(&self, host_id: &str) -> transport::Charge {
         let peers = self.clone();
         let host_id = host_id.to_owned();
-        Arc::new(move |bytes, force| peers.admit(&host_id, bytes, force))
+        Arc::new(move |bytes| peers.admit(&host_id, bytes))
     }
 
     /// Counts a frame against the ingress bounds from its receipt until it
-    /// is handled. `force` counts it even past them.
-    fn admit(&self, host_id: &str, bytes: usize, force: bool) -> Option<Admission> {
+    /// is handled.
+    fn admit(&self, host_id: &str, bytes: usize) -> Option<Admission> {
         let mut ingress = lock(&self.inner.ingress);
         let peer = ingress.peers.get(host_id);
         let (peer_requests, peer_bytes) = peer.map_or((0, 0), |peer| (peer.requests, peer.bytes));
-        if !force
-            && (peer_requests >= PEER_REQUESTS
-                || peer_bytes + bytes > PEER_BYTES
-                || ingress.server.requests >= SERVER_REQUESTS
-                || ingress.server.bytes + bytes > SERVER_BYTES)
+        if peer_requests >= PEER_REQUESTS
+            || peer_bytes + bytes > PEER_BYTES
+            || ingress.server.requests >= SERVER_REQUESTS
+            || ingress.server.bytes + bytes > SERVER_BYTES
         {
             return None;
         }

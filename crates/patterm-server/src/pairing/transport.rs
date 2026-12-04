@@ -3,23 +3,32 @@
 //! reader and a writer task, so the link itself only sees [`Incoming`] and
 //! queues [`Outgoing`].
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
 use serde::Deserialize;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use super::Admission;
+use super::{Admission, Reply};
 
 /// Frames past this are refused by both ends.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// A hello past this is a protocol error.
+const HELLO_MAX_BYTES: usize = 4096;
+/// Responses waiting to be handled, per socket. Past it the socket closes:
+/// they answer this host's own requests, so they can't be refused.
+const RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Charges a text frame's bytes to the ingress bounds as it arrives, so
-/// frames waiting in the inbound queue count too. `true` charges past the
-/// bounds, for the frames this host waits on.
-pub type Charge = Arc<dyn Fn(usize, bool) -> Option<Admission> + Send + Sync>;
+/// frames waiting in the inbound queue count too.
+pub type Charge = Arc<dyn Fn(usize) -> Option<Admission> + Send + Sync>;
+
+/// The calls this host is waiting on, by request ID; the reader keeps a
+/// response only for one of them.
+pub type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>;
 
 /// What arrives on a link.
 pub enum Incoming {
@@ -34,13 +43,34 @@ pub enum Incoming {
     Closed(Option<(u16, String)>),
 }
 
-/// A text frame and its place in the ingress bounds, held until it is
-/// handled.
+/// A text frame and its place in the bounds, held until it is handled.
 pub struct Received {
     pub text: String,
     /// When it arrived; a request's deadline counts from here.
     pub at: Instant,
-    pub admission: Admission,
+    pub hold: Hold,
+}
+
+/// What a received frame counts against.
+pub enum Hold {
+    /// Requests and events: the ingress bounds.
+    Ingress(Admission),
+    /// Responses: the socket's response budget.
+    Response(#[expect(dead_code, reason = "held for its Drop")] ResponseHold),
+    /// The one small hello.
+    Hello,
+}
+
+/// A response's bytes in its socket's budget, given back on drop.
+pub struct ResponseHold {
+    budget: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for ResponseHold {
+    fn drop(&mut self) {
+        self.budget.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// What a socket read gives, before it is charged.
@@ -60,37 +90,64 @@ struct Envelope {
     id: Option<u64>,
 }
 
-/// Charges a text frame, or turns it into a small refusal so the bytes
-/// are dropped before they queue. Requests past the bounds are answered
-/// 503 and events past them are dropped; responses and hellos, which this
-/// host waits on, are charged past the bounds.
-fn charge(charge: &Charge, text: String) -> Option<Incoming> {
-    let at = Instant::now();
-    let bytes = text.len();
-    if let Some(admission) = charge(bytes, false) {
-        return Some(Incoming::Text(Received {
-            text,
-            at,
-            admission,
-        }));
+/// What the reader keeps track of to decide what a frame may hold.
+struct Reader {
+    charges: Charge,
+    pending: Pending,
+    responses: Arc<AtomicUsize>,
+    hello: bool,
+}
+
+impl Reader {
+    /// Reads a text frame's envelope, without decoding its params, and
+    /// keeps the frame only within its bounds; anything else becomes a
+    /// small refusal before it can queue.
+    /// - A request past the ingress bounds is answered 503; an event past
+    ///   them is dropped.
+    /// - A response is kept only for a call this host is waiting on, within
+    ///   the socket's response budget; past the budget the socket closes.
+    /// - One hello, of at most 4 KiB; a second is a protocol error.
+    fn read(&mut self, text: String) -> Option<Incoming> {
+        let at = Instant::now();
+        let bytes = text.len();
+        let Ok(Envelope { kind, id }) = serde_json::from_str::<Envelope>(&text) else {
+            return Some(Incoming::Invalid);
+        };
+        let hold = match (kind.as_str(), id) {
+            ("hello", _) => {
+                if self.hello || bytes > HELLO_MAX_BYTES {
+                    return Some(Incoming::Invalid);
+                }
+                self.hello = true;
+                Hold::Hello
+            }
+            ("request", Some(id)) => match (self.charges)(bytes) {
+                Some(admission) => Hold::Ingress(admission),
+                None => return Some(Incoming::Refused(id)),
+            },
+            ("event", _) => Hold::Ingress((self.charges)(bytes)?),
+            ("response", Some(id)) => {
+                let waited = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(&id);
+                if !waited {
+                    return None;
+                }
+                if self.responses.fetch_add(bytes, Ordering::Relaxed) + bytes > RESPONSE_BYTES {
+                    self.responses.fetch_sub(bytes, Ordering::Relaxed);
+                    return Some(Incoming::Invalid);
+                }
+                Hold::Response(ResponseHold {
+                    budget: Arc::clone(&self.responses),
+                    bytes,
+                })
+            }
+            _ => return Some(Incoming::Invalid),
+        };
+        Some(Incoming::Text(Received { text, at, hold }))
     }
-    let envelope = serde_json::from_str::<Envelope>(&text);
-    Some(match envelope {
-        Ok(Envelope { kind, id }) if kind == "request" => match id {
-            Some(id) => Incoming::Refused(id),
-            None => Incoming::Invalid,
-        },
-        Ok(Envelope { kind, .. }) if kind == "event" => return None,
-        Ok(_) => match charge(bytes, true) {
-            Some(admission) => Incoming::Text(Received {
-                text,
-                at,
-                admission,
-            }),
-            None => Incoming::Invalid,
-        },
-        Err(_) => Incoming::Invalid,
-    })
 }
 
 /// What a link sends.
@@ -109,6 +166,8 @@ pub struct Transport {
     pub buffered: Arc<AtomicUsize>,
     /// Ends both tasks at once, dropping the socket without a close frame.
     pub stop: watch::Sender<bool>,
+    /// The calls waiting on this socket's responses; the link fills it.
+    pub pending: Pending,
 }
 
 /// The conversions between a socket's own messages and the link's.
@@ -189,6 +248,13 @@ where
     let buffered = Arc::new(AtomicUsize::new(0));
     let (stop, stopped) = watch::channel(false);
     let written = Arc::clone(&buffered);
+    let pending = Pending::default();
+    let mut reader = Reader {
+        charges,
+        pending: Arc::clone(&pending),
+        responses: Arc::new(AtomicUsize::new(0)),
+        hello: false,
+    };
     let mut writer_stopped = stopped.clone();
     tokio::spawn(async move {
         loop {
@@ -232,7 +298,7 @@ where
                 Some(Err(_)) | None => Read::Closed(None),
             };
             let incoming = match read {
-                Read::Text(text) => match charge(&charges, text) {
+                Read::Text(text) => match reader.read(text) {
                     Some(incoming) => incoming,
                     None => continue,
                 },
@@ -251,5 +317,6 @@ where
         outgoing,
         buffered,
         stop,
+        pending,
     }
 }

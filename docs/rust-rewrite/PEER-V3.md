@@ -258,10 +258,16 @@ Common to every request, so they come in Part A.
   handler ends.
   - **Per peer:** at most 16 running, 64 in total, and 32 MiB in total.
   - **Server-wide:** at most 256 requests and 128 MiB.
-  - Past a bound, a request is answered at once with 503, read only as far
-    as its envelope (its params are never decoded), and an event is
-    dropped. Responses and hellos, which this host waits on, are counted
-    but not refused.
+  - Every frame is read only as far as its envelope first; params are
+    never decoded for a frame that isn't kept. Past a bound, a request is
+    answered at once with 503 and an event is dropped.
+  - A response is kept only if its ID is a call this host is still
+    waiting on; any other is dropped unread. Kept responses count against
+    a per-socket budget of 32 MiB, and one past it closes the socket
+    (4000): they answer this host's own requests, so they can't be
+    refused.
+  - One hello of at most 4 KiB. A larger one or a second is a protocol
+    error and closes 4000. Nothing is charged past the bounds.
 - **Deadlines.** A request carries the caller's timeout in `timeout_ms`:
   20 s for reads, 30 s for messages and relays, 60 s for uploads. Its clock
   starts at receipt. A request still waiting when its deadline passes gets
