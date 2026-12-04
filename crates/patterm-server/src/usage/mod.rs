@@ -2,6 +2,7 @@
 //! history.db and from auto summaries' own records in app.db; quota windows
 //! come from transcripts and from live Integrated sessions.
 
+pub mod alerts;
 pub mod attribution;
 pub mod plans;
 pub mod prices;
@@ -74,6 +75,9 @@ struct State {
     /// Completed observations per window, so a repeated snapshot skips the
     /// writer. Late unseen observations are still queued.
     seen: HashMap<(String, String), BTreeSet<String>>,
+    /// Bumped whenever a history deletion makes cached history figures stale,
+    /// including when the usage marker does not move.
+    generation: u64,
     cache: Option<Arc<Cache>>,
     refreshing: bool,
     /// Each window's history changes only with new readings or usage rows.
@@ -392,8 +396,9 @@ impl Usage {
                 cache
             }
             None => {
+                let generation = self.state().generation;
                 let cache = Arc::new(collect(reader, &longest, now).await?);
-                self.state().cache = Some(cache.clone());
+                self.publish_cache(generation, cache.clone());
                 cache
             }
         };
@@ -405,6 +410,30 @@ impl Usage {
             .cloned()
             .collect();
         self.build(range, Some(reader), groups, now, detail).await
+    }
+
+    /// Forgets cached history-derived figures after a deletion changes rows
+    /// without moving the usage marker. The generation bump also stops an
+    /// in-flight read from publishing what it collected before the deletion.
+    pub fn invalidate_history(&self) {
+        let mut state = self.state();
+        state.generation = state.generation.wrapping_add(1);
+        state.cache = None;
+        state.window_histories.clear();
+    }
+
+    fn publish_cache(&self, generation: u64, cache: Arc<Cache>) {
+        let mut state = self.state();
+        if state.generation == generation {
+            state.cache = Some(cache);
+        }
+    }
+
+    fn publish_window(&self, generation: u64, key: (String, String, bool), value: CachedWindow) {
+        let mut state = self.state();
+        if state.generation == generation {
+            state.window_histories.insert(key, value);
+        }
     }
 
     /// Every quota window with its history and threads, for background
@@ -428,13 +457,14 @@ impl Usage {
             return Ok(());
         };
         let now = now_ms();
+        let generation = self.state().generation;
         let cache = collect(
             history.history.reader(),
             &day_range(CACHED_DAYS, now).since,
             now,
         )
         .await?;
-        self.state().cache = Some(Arc::new(cache));
+        self.publish_cache(generation, Arc::new(cache));
         Ok(())
     }
 
@@ -470,6 +500,7 @@ impl Usage {
             };
             if let Some(history) = history().await {
                 let now = now_ms();
+                let generation = usage.state().generation;
                 match collect(
                     history.history.reader(),
                     &day_range(CACHED_DAYS, now).since,
@@ -477,7 +508,7 @@ impl Usage {
                 )
                 .await
                 {
-                    Ok(cache) => usage.state().cache = Some(Arc::new(cache)),
+                    Ok(cache) => usage.publish_cache(generation, Arc::new(cache)),
                     Err(error) => tracing::debug!(%error, "refreshing usage failed"),
                 }
             }
@@ -621,6 +652,7 @@ impl Usage {
         now: i64,
         detail: bool,
     ) -> laravel::Result<Vec<UsageLimit>> {
+        let generation = self.state().generation;
         let connection = db::connection(APP_READ)?;
         let mut observations: Vec<Observation> = connection
             .query("select harness, label, used_percent, resets_at, observed_at from harness_rate_limits")
@@ -719,6 +751,7 @@ impl Usage {
                     marker,
                     now,
                     detail,
+                    generation,
                 )
                 .await?;
             limits.push(UsageLimit {
@@ -755,6 +788,7 @@ impl Usage {
         marker: i64,
         now: i64,
         detail: bool,
+        generation: u64,
     ) -> laravel::Result<Option<QuotaWindowHistory>> {
         let key = (limit.harness.clone(), limit.label.clone(), detail);
         let latest = readings
@@ -793,9 +827,7 @@ impl Usage {
             detail,
         )
         .await?;
-        self.state()
-            .window_histories
-            .insert(key, (signature, now, value.clone()));
+        self.publish_window(generation, key, (signature, now, value.clone()));
         Ok(value)
     }
 }
@@ -820,7 +852,7 @@ pub async fn run() {
             Err(error) => tracing::debug!(%error, "usage is not available"),
         }
     };
-    tokio::join!(prices::run(), writer, warm);
+    tokio::join!(prices::run(), alerts::run(), writer, warm);
 }
 
 async fn collect(reader: &Reader, since: &str, now: i64) -> laravel::Result<Cache> {

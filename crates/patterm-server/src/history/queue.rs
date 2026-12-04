@@ -38,6 +38,33 @@ pub enum Action {
         project_name: String,
         actor: crate::timeline::Actor,
     },
+    /// Internal: confirm an alert's tenant and insert it in order with
+    /// history mutations, without exposing a new owner tool.
+    AdmitAlert(AlertAdmission),
+}
+
+/// The alert facts needed for an admission job. Attribution is computed
+/// outside the queue; this job only re-reads the project and inserts.
+///
+/// Debug names only the tenant and conversation: a private job must not put
+/// its message text into logs or job diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AlertAdmission {
+    pub conversation_id: String,
+    /// The project the cached attribution named, including `None`.
+    pub project_id: Option<String>,
+    pub dedupe_key: String,
+    pub harness: String,
+    pub body: String,
+}
+
+impl std::fmt::Debug for AlertAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlertAdmission")
+            .field("conversation_id", &self.conversation_id)
+            .field("project_id", &self.project_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Action {
@@ -48,6 +75,7 @@ impl Action {
             Self::DeleteConversation(_) => "delete_conversation",
             Self::DeleteProjectHistory(_) => "delete_project_history",
             Self::RemoveProject { .. } => "remove_project",
+            Self::AdmitAlert(_) => "admit_alert",
         }
     }
 
@@ -165,6 +193,16 @@ fn now_ms() -> i64 {
     laravel::time::Timestamp::now().as_millisecond()
 }
 
+/// A deletion changes history rows without moving the usage marker, so the
+/// usage and alert attribution caches must not outlive it. The combined
+/// history branch's `RemoveProject` job must call this after its purge and
+/// before deleting app records.
+async fn forget_usage_history() {
+    if let Ok(usage) = laravel::resolve::<crate::usage::Usage>().await {
+        usage.invalidate_history();
+    }
+}
+
 fn parse_ms(iso: &str) -> i64 {
     iso.parse::<laravel::time::Timestamp>()
         .map_or(0, |timestamp| timestamp.as_millisecond())
@@ -222,27 +260,14 @@ struct State {
     recent: VecDeque<Job>,
     /// A watcher change seen while the matching import ran.
     dirty: HashMap<(Option<Provider>, Option<String>), Action>,
-    waiters: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    /// Everyone waiting on a job. A coalesced watcher job can have several.
+    waiters: HashMap<String, Vec<oneshot::Sender<Result<Value, String>>>>,
 }
 
 impl State {
     fn depth(&self) -> usize {
         self.queued.len() + usize::from(self.active.is_some())
     }
-}
-
-fn push_job(
-    state: &mut State,
-    action: Action,
-    waiter: Option<oneshot::Sender<Result<Value, String>>>,
-) -> String {
-    let job = Job::new(action, 0);
-    let job_id = job.id.clone();
-    if let Some(waiter) = waiter {
-        state.waiters.insert(job_id.clone(), waiter);
-    }
-    state.queued.push_back(job);
-    job_id
 }
 
 /// Runs after each job with its outcome, such as waking semantic search.
@@ -290,10 +315,25 @@ impl ImportQueue {
     }
 
     pub fn enqueue(&self, action: Action) -> Enqueued {
-        self.enqueue_with(action, None)
+        self.submit(action, None)
     }
 
-    fn enqueue_with(
+    /// Queues `action` and waits for its result.
+    pub async fn run_now(&self, action: Action) -> Result<Value, String> {
+        let (sender, receiver) = oneshot::channel();
+        let enqueued = self.submit(action, Some(sender));
+        if enqueued.status == "stopped" {
+            return Err("the history queue stopped".to_owned());
+        }
+        receiver
+            .await
+            .unwrap_or_else(|_| Err("the history queue stopped".to_owned()))
+    }
+
+    /// Enqueues and registers a waiter in one critical section, so the worker
+    /// cannot finish a fast job before its reply channel exists. Every
+    /// waiter on a coalesced job is kept; they all receive its outcome.
+    fn submit(
         &self,
         action: Action,
         waiter: Option<oneshot::Sender<Result<Value, String>>>,
@@ -307,64 +347,47 @@ impl ImportQueue {
                 queue_depth: state.depth(),
             };
         }
-        if let Some(key) = action.coalesce_key() {
+        let (job_id, status, position) = if let Some(key) = action.coalesce_key() {
             if let Some(index) = state
                 .queued
                 .iter()
                 .position(|job| job.action.coalesce_key().as_ref() == Some(&key))
             {
-                let job_id = state.queued[index].id.clone();
-                if let Some(waiter) = waiter {
-                    state.waiters.insert(job_id.clone(), waiter);
-                }
-                return Enqueued {
-                    job_id,
-                    status: "queued",
-                    position: Some(index + 1),
-                    queue_depth: state.depth(),
-                };
-            }
-            if let Some(active) = &state.active
+                (state.queued[index].id.clone(), "queued", Some(index + 1))
+            } else if let Some(active) = &state.active
                 && active.action.coalesce_key().as_ref() == Some(&key)
             {
                 let job_id = active.id.clone();
                 state.dirty.insert(key, action);
-                if let Some(waiter) = waiter {
-                    state.waiters.insert(job_id.clone(), waiter);
-                }
-                return Enqueued {
-                    job_id,
-                    status: "queued",
-                    position: None,
-                    queue_depth: state.depth(),
-                };
+                (job_id, "queued", None)
+            } else {
+                let job = Job::new(action, 0);
+                let job_id = job.id.clone();
+                state.queued.push_back(job);
+                (job_id, "queued", Some(state.queued.len()))
             }
+        } else {
+            let job = Job::new(action, 0);
+            let job_id = job.id.clone();
+            state.queued.push_back(job);
+            (job_id, "queued", Some(state.queued.len()))
+        };
+        if let Some(waiter) = waiter {
+            state
+                .waiters
+                .entry(job_id.clone())
+                .or_default()
+                .push(waiter);
         }
-        let job_id = push_job(&mut state, action, waiter);
-        let position = state.queued.len();
         let queue_depth = state.depth();
         drop(state);
         self.work.notify_one();
         Enqueued {
             job_id,
-            status: "queued",
-            position: Some(position),
+            status,
+            position,
             queue_depth,
         }
-    }
-
-    /// Queues `action` and waits for its result. The waiter is registered
-    /// with the job before the worker can take it, so a fast job can't finish
-    /// first.
-    pub async fn run_now(&self, action: Action) -> Result<Value, String> {
-        let (sender, receiver) = oneshot::channel();
-        let enqueued = self.enqueue_with(action, Some(sender));
-        if enqueued.status == "stopped" {
-            return Err("the history queue stopped".to_owned());
-        }
-        receiver
-            .await
-            .unwrap_or_else(|_| Err("the history queue stopped".to_owned()))
     }
 
     pub fn snapshot(&self) -> QueueSnapshot {
@@ -452,6 +475,7 @@ impl ImportQueue {
                     .reset_imports()
                     .await
                     .map_err(|e| message(&e))?;
+                forget_usage_history().await;
                 if !reimport {
                     return Ok(json!({ "deletedConversations": deleted }));
                 }
@@ -472,6 +496,7 @@ impl ImportQueue {
                     .delete_conversation(id)
                     .await
                     .map_err(|e| message(&e))?;
+                forget_usage_history().await;
                 Ok(json!({ "deleted": deleted }))
             }
             Action::DeleteProjectHistory(project_id) => {
@@ -480,6 +505,7 @@ impl ImportQueue {
                     .delete_project_history(project_id)
                     .await
                     .map_err(|e| message(&e))?;
+                forget_usage_history().await;
                 Ok(json!({ "deletedConversations": deleted }))
             }
             Action::RemoveProject {
@@ -492,11 +518,16 @@ impl ImportQueue {
                     .delete_project_history(project_id)
                     .await
                     .map_err(|e| message(&e))?;
+                forget_usage_history().await;
                 crate::projects::delete_records(project_id, project_name, actor)
                     .await
                     .map_err(|e| message(&e))?;
                 Ok(json!({ "deletedConversations": deleted, "removed": true }))
             }
+            Action::AdmitAlert(admission) => crate::usage::alerts::admit(history, admission)
+                .await
+                .map(|raised| json!({ "raised": raised }))
+                .map_err(|error| error.to_string()),
         }
     }
 
@@ -527,28 +558,34 @@ impl ImportQueue {
     }
 
     fn finish(&self, outcome: Result<Value, String>) {
-        let mut state = self.state();
-        let Some(mut job) = state.active.take() else {
-            return;
+        let waiters = {
+            let mut state = self.state();
+            let Some(mut job) = state.active.take() else {
+                return;
+            };
+            let job_id = job.id.clone();
+            job.finished_at = Some(crate::time::now_iso());
+            match &outcome {
+                Ok(result) => {
+                    job.status = Status::Succeeded;
+                    job.result = Some(result.clone());
+                }
+                Err(error) => {
+                    tracing::warn!(job = %job.id, action = job.action.name(), %error, "history job failed");
+                    job.status = Status::Failed;
+                    job.error = Some(error.clone());
+                }
+            }
+            self.follow_up(&mut state, &job);
+            state.recent.push_front(job);
+            state.recent.truncate(RECENT_JOBS);
+            state.waiters.remove(&job_id).unwrap_or_default()
         };
-        job.finished_at = Some(crate::time::now_iso());
-        match &outcome {
-            Ok(result) => {
-                job.status = Status::Succeeded;
-                job.result = Some(result.clone());
-            }
-            Err(error) => {
-                tracing::warn!(job = %job.id, action = job.action.name(), %error, "history job failed");
-                job.status = Status::Failed;
-                job.error = Some(error.clone());
-            }
+        // Publish the finished job before waking anyone, and wake outside the
+        // lock so a waiter can take it immediately.
+        for waiter in waiters {
+            let _ = waiter.send(outcome.clone());
         }
-        if let Some(waiter) = state.waiters.remove(&job.id) {
-            let _ = waiter.send(outcome);
-        }
-        self.follow_up(&mut state, &job);
-        state.recent.push_front(job);
-        state.recent.truncate(RECENT_JOBS);
     }
 
     /// Queues one more watcher import when files changed while this one
