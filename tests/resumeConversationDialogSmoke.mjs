@@ -23,17 +23,23 @@ await build({ entryPoints: ['resources/js/api/client.ts'], outfile: apiOutput, b
 const api = createRequire(import.meta.url)(apiOutput);
 const projectOutput = path.resolve('dist/tests/history-project-fixture.cjs');
 await build({
-  stdin: { contents: "export { historyReadProjectId } from './resources/js/lib/historyProject';", resolveDir: process.cwd() },
+  stdin: { contents: "export { historyRead, historyReadProjectId, historyReplaceProcessId } from './resources/js/lib/historyProject';", resolveDir: process.cwd() },
   outfile: projectOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error'
 });
-const { historyReadProjectId } = createRequire(import.meta.url)(projectOutput);
+const { historyRead, historyReadProjectId, historyReplaceProcessId } = createRequire(import.meta.url)(projectOutput);
 const mediaOutput = path.resolve('dist/tests/history-media-fixture.cjs');
 await build({
   stdin: { contents: "export { mediaGallery } from './resources/js/lib/media';", resolveDir: process.cwd() },
   outfile: mediaOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error'
 });
 const { mediaGallery } = createRequire(import.meta.url)(mediaOutput);
-test.after(() => { fs.unlinkSync(apiOutput); fs.unlinkSync(projectOutput); fs.unlinkSync(mediaOutput); });
+const paletteOutput = path.resolve('dist/tests/history-palette-fixture.cjs');
+await build({
+  entryPoints: ['resources/js/lib/paletteSources.ts'],
+  outfile: paletteOutput, bundle: true, platform: 'node', format: 'cjs', loader: { '.svg': 'text' }, logLevel: 'error'
+});
+const { conversationRows } = createRequire(import.meta.url)(paletteOutput);
+test.after(() => { for (const output of [apiOutput, projectOutput, mediaOutput, paletteOutput]) fs.unlinkSync(output); });
 
 function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi = true, projectId = 'project_a', processId = 'process_self' } = {}) {
   const calls = [];
@@ -179,6 +185,40 @@ test('a history page names a linked peer only from an explicit host', () => {
   assert.equal(historyReadProjectId(projects, 'project_local', 'other'), null);
 });
 
+test('a palette names only an explicit peer for a history read', () => {
+  const projects = [{ project: { id: 'project_local', remotes: [
+    { host: 'workstation', projectId: 'workstation:project_remote' },
+    { host: 'server', projectId: 'server:project_other' }
+  ] } }];
+  assert.deepEqual(historyRead(projects, 'project_local', null, null), { projectId: 'project_local', readProjectId: 'project_local', host: null }, 'a local page with links stays local');
+  assert.deepEqual(historyRead(projects, 'project_local', 'workstation', null), { projectId: 'project_local', readProjectId: 'workstation:project_remote', host: 'workstation' }, 'the page host selects its linked project');
+  assert.deepEqual(historyRead(projects, 'project_local', null, 'server:process_1'), { projectId: 'project_local', readProjectId: 'server:project_other', host: 'server' }, 'the routed tab names its host');
+  assert.deepEqual(historyRead(projects, 'workstation:project_direct', 'server', 'server:process_1'), { projectId: 'workstation:project_direct', readProjectId: 'workstation:project_direct', host: 'workstation' }, 'a directly qualified project keeps its own host');
+  assert.deepEqual(historyRead(projects, 'project_local', 'missing', null), { projectId: 'project_local', readProjectId: null, host: 'missing' }, 'an unlinked explicit host reads nothing rather than guessing');
+});
+
+test('a palette resume never replaces a tab on another host', () => {
+  assert.equal(historyReplaceProcessId('project_local', 'process_1'), 'process_1', 'a local tab is replaceable');
+  assert.equal(historyReplaceProcessId('workstation:project_remote', 'workstation:process_1'), 'workstation:process_1', 'the same host keeps its replacement');
+  assert.equal(historyReplaceProcessId('workstation:project_remote', 'process_1'), null, 'a local tab never replaces a remote read');
+  assert.equal(historyReplaceProcessId('project_local', 'workstation:process_1'), null, 'a remote tab never replaces a local read');
+  assert.equal(historyReplaceProcessId('workstation:project_remote', 'server:process_1'), null, 'another host is never replaced');
+});
+
+test('palette conversation rows carry the read project and its host', () => {
+  const now = Date.parse('2026-12-04T12:00:00Z');
+  const conversation = (id, projectId) => ({ id, provider: 'claude', projectId, providerConversationId: 'native', title: 'Conversation', messageCount: 2, updatedAt: '2026-12-04T11:55:00Z', importedAt: '2026-12-04T11:00:00Z' });
+  const [remote] = conversationRows([conversation('workstation:conversation_1', 'project_local')], now, { projectId: 'project_local', readProjectId: 'workstation:project_remote' });
+  assert.deepEqual(remote.params, { project_id: 'workstation:project_remote', navigation_project_id: 'project_local', read_context_key: 'project_local\0workstation:project_remote' }, 'resume names the host project and its navigation context');
+  assert.deepEqual(remote.actions[0].params, remote.params, 'the action carries it too');
+  assert.deepEqual(remote.actions[1].result.target, { project_id: 'project_local', tab: 'history', terminal_process_id: null, conversation_id: 'workstation:conversation_1', host: 'workstation' }, 'opening history keeps the local project and explicit host');
+  assert.equal(remote.actions[1].result.read_context_key, 'project_local\0workstation:project_remote', 'opening history carries its read context');
+  const [local] = conversationRows([conversation('conversation_1', 'project_local')], now, { projectId: 'project_local', readProjectId: 'project_local' });
+  assert.deepEqual(local.params, { project_id: 'project_local', navigation_project_id: 'project_local', read_context_key: 'project_local\0project_local' });
+  assert.equal(local.actions[1].result.read_context_key, 'project_local\0project_local', 'a local open is bound too');
+  assert.equal(local.actions[1].result.target.host, undefined, 'a local row names no host');
+});
+
 test('media gallery scopes a raw legacy conversation from the qualified read', () => {
   const raw = { conversationId: 'conversation_1', messageId: 'message_1', sha256: 'b'.repeat(64), name: 'shot.png', conversationTitle: 'Remote title' };
   const remote = mediaGallery([raw], 'project_local', 'workstation', 'workstation:project_remote');
@@ -209,7 +249,8 @@ test('history page reads choose typed or host tools by backend', async () => {
     await api.historyApi.conversation('workstation:conversation_1', { anchor_message_id: 'message_1' });
     await api.historyApi.media('workstation:project_a', { limit: 1 });
     await api.historyApi.mediaData('workstation:project_a', sha);
-    assert.deepEqual(calls.map((call) => call.tool), ['history_families', 'history_get', 'media_list', 'media_get']);
+    await api.historyApi.resume({ conversation_id: 'workstation:conversation_1', project_id: 'workstation:project_a' });
+    assert.deepEqual(calls.map((call) => call.tool), ['history_families', 'history_get', 'media_list', 'media_get', 'history_resume']);
     assert.deepEqual(urls, [], 'a TypeScript page must not touch typed page reads');
     calls.length = 0;
     urls.length = 0;
@@ -219,12 +260,14 @@ test('history page reads choose typed or host tools by backend', async () => {
     await api.historyApi.conversation('workstation:conversation_1', { anchor_message_id: 'message_1' });
     await api.historyApi.media('workstation:project_a', { limit: 1 });
     await api.historyApi.mediaData('workstation:project_a', sha);
+    await api.historyApi.resume({ conversation_id: 'workstation:conversation_1', project_id: 'workstation:project_a' });
     assert.deepEqual(calls, [], 'a Rust page must not use the host tools');
-    assert.equal(urls.length, 4);
+    assert.equal(urls.length, 5);
     assert.ok(urls.some((url) => url.includes('/api/projects/workstation%3Aproject_a/history/families')));
     assert.ok(urls.some((url) => url.includes('/api/history/conversations/workstation%3Aconversation_1')));
     assert.ok(urls.some((url) => url.includes('/api/projects/workstation%3Aproject_a/media?')));
     assert.ok(urls.some((url) => url.includes(`/api/projects/workstation%3Aproject_a/media/${sha}`)));
+    assert.ok(urls.includes('/api/history/resume'));
   } finally {
     globalThis.window = original.window;
     globalThis.fetch = original.fetch;

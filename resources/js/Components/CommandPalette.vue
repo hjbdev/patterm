@@ -69,7 +69,10 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch, type Component } from 'vue';
+import { useRoute } from 'vue-router';
 import { toast } from 'vue-sonner';
+import { historyApi } from '../api/client';
+import { historyReplaceProcessId } from '../lib/historyProject';
 import { Dialog, DialogContent, DialogTitle } from './ui/dialog';
 import { ArrowRight, ArrowUpRight, Brain, Check, ChevronLeft, ChevronRight, CircleStop, Clock, Copy, Ellipsis, Folder, GitBranch, GitCompare, History, Link, ListTodo, LogOut, MessageSquarePlus, MessagesSquare, NotebookPen, PanelRight, Pause, Pencil, Play, Rocket, RotateCcw, Search, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Square, Terminal, TerminalSquare, Unlink, X, Zap } from 'lucide-vue-next';
 import { setShowSnoozed, showSnoozed } from '../Composables/useSnooze';
@@ -118,6 +121,8 @@ interface PalettePage {
   // The input holds a value, such as a name or a first message, instead of a
   // filter. The rows say what Enter does with it.
   entry?: { placeholder: string; verb: string; mono?: boolean; required?: string };
+  // The rows are saved conversations bound to a history read context.
+  saved?: boolean;
   query: string;
   highlighted: number;
 }
@@ -168,9 +173,27 @@ const pages = ref<PalettePage[]>([]);
 const page = computed(() => pages.value.at(-1) ?? null);
 const parentPage = computed(() => pages.value.at(-2) ?? null);
 const subject = computed(() => page.value?.subject?.() || '');
+const activeProject = computed(() => projects.value.find(project => project.project.id === props.context.active_project_id) ?? null);
+const currentSession = computed(() => props.context.active_session_id ? activeProject.value?.projectSessions.find(session => session.id === props.context.active_session_id) ?? null : null);
+const currentProcess = computed(() => props.context.active_process_id ? activeProject.value?.processes.find(process => process.id === props.context.active_process_id) ?? null : null);
+const route = useRoute();
+// A page such as History names a paired host in `?host=`. A routed agent may
+// only carry a session ID, so use that session's host; a routed terminal
+// names its host in the process ID. Neither is inferred from links.
+const pageHost = computed(() => typeof route.query.host === 'string' && route.query.host.trim() ? route.query.host.trim() : null);
+const routedSession = computed(() => {
+  const id = props.context.active_session_id;
+  if (!id) return null;
+  return workbench.archivedSessions.value.get(id) ?? currentSession.value;
+});
+const routedHost = computed(() => routedSession.value?.host ?? null);
+const routedProcessId = computed(() => routedSession.value?.processId ?? props.context.active_process_id ?? null);
+const paletteHost = computed(() => pageHost.value ?? routedHost.value);
 const sources = usePaletteSources({
   open,
   projectId: computed(() => props.context.active_project_id),
+  host: paletteHost,
+  processId: routedProcessId,
   query,
   // Workspace results join the top-level list, not pages.
   searchEnabled: computed(() => !page.value)
@@ -183,9 +206,6 @@ let openedAt = '';
 // Until the selection moves, the top row stays selected as rows arrive.
 let selectionMoved = false;
 
-const activeProject = computed(() => projects.value.find(project => project.project.id === props.context.active_project_id) ?? null);
-const currentSession = computed(() => props.context.active_session_id ? activeProject.value?.projectSessions.find(session => session.id === props.context.active_session_id) ?? null : null);
-const currentProcess = computed(() => props.context.active_process_id ? activeProject.value?.processes.find(process => process.id === props.context.active_process_id) ?? null : null);
 const currentTitle = computed(() => currentSession.value ? agentLabel(currentSession.value) : currentProcess.value?.name ?? SECTION_TITLES.current);
 const currentControls = computed(() => {
   const session = currentSession.value;
@@ -318,6 +338,21 @@ watch(contextKey, () => {
   loadedFor = '';
   if (open.value) void reloadCommands();
 });
+// A host-only change, such as browser Back between `?host=` pages, leaves the
+// routed context alone. Close only the saved-conversation page stack so its
+// rows cannot outlive the read context that built them, leaving unrelated
+// forms such as a local New process draft open.
+watch(sources.readContextKey, () => {
+  const savedAt = pages.value.findIndex(page => page.saved);
+  if (savedAt < 0) return;
+  const base = pages.value[savedAt];
+  pages.value = pages.value.slice(0, savedAt);
+  if (base) query.value = base.query;
+  highlighted.value = 0;
+  armedId.value = null;
+  error.value = '';
+  selectionMoved = false;
+});
 watch([workbenchRevision, () => topicGeneration('settings')], () => {
   if (!open.value || revisionTimer) return;
   revisionTimer = setTimeout(() => {
@@ -425,9 +460,19 @@ function openPage(command: CommandDescriptor): void {
   const source = pageSource(command);
   if (!source && !command.actions?.length) return;
   const subject = pageSubject(command);
+  // Saved-conversation rows and the page that lists them carry the read
+  // context they were built for; other pages, such as a New process form,
+  // do not.
+  const saved = command.id === 'page:conversations'
+    || command.id.startsWith('history:resume:')
+    || command.id.startsWith('history:open:')
+    || Boolean(command.params?.read_context_key)
+    || Boolean(command.result?.read_context_key)
+    || Boolean(command.actions?.some(action => Boolean(action.params?.read_context_key) || Boolean(action.result?.read_context_key)));
   pushPage({
     title: pageTitle(command),
     commands: command.actions ?? [],
+    ...(saved ? { saved } : {}),
     ...(source ? { source } : {}),
     ...(subject ? { subject } : {}),
     ...(command.id === 'page:launch' ? { entry: { placeholder: 'First message (optional)…', verb: 'Launch' } } : {})
@@ -650,10 +695,12 @@ function pageSource(command: CommandDescriptor): (() => CommandDescriptor[]) | n
   if (command.id === 'page:timers') return () => sources.timerCommands.value;
   if (command.id === 'page:conversations') {
     // From an open agent whose conversation is still empty, the server swaps
-    // the resumed conversation in; otherwise it opens beside it.
+    // the resumed conversation in; otherwise it opens beside it. A tab on
+    // another host is never replaced.
     const session = currentSession.value;
     const processId = session && !session.exitedAt ? session.processId : null;
-    return () => processId ? resumeInPlace(sources.conversationCommands.value, processId) : sources.conversationCommands.value;
+    const replaceable = historyReplaceProcessId(sources.readProjectId.value, processId);
+    return () => replaceable ? resumeInPlace(sources.conversationCommands.value, replaceable) : sources.conversationCommands.value;
   }
   // A timer's actions follow it, so Pause becomes Resume once it is paused.
   if (command.id.startsWith('timer:')) return () => sources.timerCommands.value.find(item => item.id === command.id)?.actions ?? [];
@@ -749,11 +796,38 @@ async function applyBackgroundResult(result: CommandRunResult, from: string | un
   if (result.navigate && window.location?.href === from) emit('navigate', result.navigate);
 }
 
+// A paired host's conversation resumes through the same owner route as the
+// history picker, so it runs on the host the palette read it from. The new
+// agent still appears under the local project when its host is linked.
+async function resumeHistoryCommand(command: CommandDescriptor): Promise<CommandRunResult> {
+  const conversationId = command.id.slice('history:resume:'.length);
+  const projectId = typeof command.params?.project_id === 'string' ? command.params.project_id : null;
+  if (!projectId) throw new Error('No project for this conversation');
+  const navigationProjectId = typeof command.params?.navigation_project_id === 'string'
+    ? command.params.navigation_project_id
+    : props.context.active_project_id ?? projectId;
+  const replace = typeof command.params?.replace_process_id === 'string' ? command.params.replace_process_id : undefined;
+  const resumed = await historyApi.resume({ conversation_id: conversationId, project_id: projectId, ...(replace ? { replace_process_id: replace } : {}) });
+  return {
+    navigate: { projectId: navigationProjectId, sessionId: resumed.session_id },
+    refresh: true
+  };
+}
+
 async function execute(command: CommandDescriptor, input: Record<string, unknown>): Promise<void> {
   error.value = '';
   const localResult: CommandRunResult | null = command.result
     ?? localCommands.value.find(item => item.id === command.id)?.result
     ?? resolveNavigateCommand(command.id);
+
+  // Saved-conversation rows carry the read context they were built for. Check
+  // it before either the backend or the router can act on a stale row.
+  const boundKey = localResult?.read_context_key
+    ?? (typeof command.params?.read_context_key === 'string' ? command.params.read_context_key : null);
+  if (boundKey && boundKey !== sources.readContextKey.value) {
+    error.value = 'That conversation belongs to another project.';
+    return;
+  }
 
   if (localResult) {
     try {
@@ -826,6 +900,15 @@ async function execute(command: CommandDescriptor, input: Record<string, unknown
     runInBackground(command, async () => {
       await window.patterm.timerSet({ owner_process_id: ownerProcessId, seconds, ...(label ? { label } : {}), ...(body ? { body } : {}) });
     }, { successMessage: 'Timer set' });
+    return;
+  }
+
+  // A paired host's history resumes on that host, through its owner route. A
+  // local conversation keeps the palette's backend command and transport.
+  if (command.id.startsWith('history:resume:') && typeof command.params?.project_id === 'string' && command.params.project_id.includes(':')) {
+    recordRun(command);
+    open.value = false;
+    runInBackground(command, () => resumeHistoryCommand(command));
     return;
   }
 
