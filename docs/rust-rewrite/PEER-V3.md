@@ -30,8 +30,12 @@ The work comes in two parts on one branch, each reviewed separately:
   - Close codes: 4000 protocol, 4001 incompatible, 4002 replaced,
     4003 unpaired.
 - **The envelope.** JSON text frames: `hello`, `request {id, method,
-  params?}`, `response`, `event {event, payload?}`. Nothing but `hello` is
-  accepted until both hellos have arrived.
+  params?, timeout_ms?}`, `response`, `event {event, payload?}`. Nothing but
+  `hello` is accepted until both hellos have arrived.
+  - `timeout_ms` is new in v3: the caller's deadline in milliseconds. It
+    defaults to 20,000 when absent and is clamped to at most 120,000. The
+    receiver's clock starts when the frame arrives, before it queues (see
+    Deadlines).
 - **Binary frames.** Terminal damage: `'P' 'T' 0x01`, a u16 BE ID length, the
   process ID, then the sidecar damage payload.
 
@@ -187,23 +191,38 @@ hosts stop.
 - **Recording an outcome.** One transaction, guarded on `status = 'queued'`,
   so a reply and an unpair settle in whichever order they arrive. The
   first to land wins; the other is ignored.
-- **Retries.** These leave the head queued and retry it with the same ID:
+- **Retries.** These leave the head queued and retry it with the same ID,
+  for as long as they last:
   - a closed link or a timeout;
-  - 503 busy;
-  - a deadline refused before dispatch.
+  - 503, including busy and a deadline refused before dispatch;
+  - 408 and 429.
 
   The peer's worker waits on one bounded backoff (5 s, 15 s, 60 s, then
-  every 60 s) and also wakes on connect and on a new send. TS flushes only
-  on send or connect and stops at a failed head.
+  every 60 s). The first 5 s is a floor nothing cuts short. After it, a new
+  link generation may end the wait early; a new send never does. A send
+  queued behind a failed head returns at once: "<name> has not taken the
+  message yet. It is queued for retry." TS flushes only on send or connect
+  and stops at a failed head.
+- **A persistent 5xx.** Any other 5xx is retried the same way, but after 10
+  such failures of one head, or 30 minutes since its first, the head
+  settles `uncertain` with a `message.uncertain` timeline row giving the
+  status and message, and the queue moves on.
 - **Permanent refusals** settle the head, even after earlier attempts:
-  target, link and ID refusals, including 409. The outcome is `bounced`
-  only on confirmed non-delivery, meaning a `bounced` reply or a local
-  refusal before any attempt. It is `uncertain` where an earlier attempt may
-  have delivered it.
+  every other 4xx, meaning validation, permission, missing-target and ID
+  refusals, including 409. The outcome is `bounced` on confirmed
+  non-delivery: a `bounced` reply, a local refusal, or a refusal of a
+  first try. It is `uncertain` where an earlier attempt may have delivered
+  it.
+- **Attempts.** A try is counted in a guarded update (still `queued`, and
+  the project still linked), and is sent only if that update changed the
+  row, on the link generation chosen before it. The enqueue checks the
+  project link in the same transaction as its insert.
 - **Unpairing** settles that host's queued rows at once, without a link:
   `bounced` if never attempted, otherwise `uncertain`, because the message
   may have arrived before the unpair. A lost acknowledgement never becomes a
-  false bounce.
+  false bounce. Revoking, deleting the links and settling use one
+  transaction under the fence, by the rows' current attempt counts; senders
+  are told after it commits.
 
 **Receiving** (`agents.message`). Keyed by `(caller host_id, id)`:
 - **The claim.** It inserts `(id, 'in')` atomically, and on a conflict reads
@@ -211,15 +230,19 @@ hosts stop.
   - The same host's delivery in progress is joined, not run again.
   - Another host's row gets 409 "That message ID belongs to another host."
 - **A stored row** from this host replays its outcome. One still `queued`
-  was interrupted, so it settles and answers `uncertain`.
+  with no delivery in progress was interrupted, so it settles and answers
+  `uncertain`. The delivery task owns its in-progress entry, so a waiter
+  that goes never clears it.
 - **Otherwise**, target checks as in TS:
   - bounce if missing, not an agent, not running, or not linked;
   - else claim it as `queued`, type the message, then settle it as
     `delivered` or `uncertain`. The outcome and its `message.received`
-    timeline row are written in one transaction.
+    timeline row are written in one transaction, only if the guarded
+    update changed the claim; otherwise the stored outcome is the answer.
 
 **Records.** The timeline's `message.sent`, `message.received` and
-`message.bounced` keep TS's metadata keys. Remote report watches stay in
+`message.bounced` keep TS's metadata keys. `message.uncertain`, new in v3,
+has `message.bounced`'s keys. Remote report watches stay in
 `runtime_timers.record` as `host_<uuid>:process_id`. Each is satisfied by a
 `message.received` row with that `from_host_id` and `from_process_id`,
 `to_process_id` equal to the timer's owner, no `delivery`, made after the
@@ -229,16 +252,22 @@ timer started.
 
 Common to every request, so they come in Part A.
 
-- **Ingress.** Each request's frame bytes count from receipt until its reply
-  is sent, whether it is waiting or running.
+- **Ingress.** Each text frame's bytes count from the moment the socket
+  reader receives it, including while it waits in the inbound queue, until
+  it is handled: a request's until its reply is sent, an event's until its
+  handler ends.
   - **Per peer:** at most 16 running, 64 in total, and 32 MiB in total.
   - **Server-wide:** at most 256 requests and 128 MiB.
-  - Past a bound, the request is answered at once with 503 and dropped
-    unread.
-- **Deadlines.** A request carries the caller's timeout: 20 s for reads,
-  30 s for messages and relays, 60 s for uploads. A request still waiting
-  when its deadline passes is dropped and never started. A request that has
-  started runs to completion.
+  - Past a bound, a request is answered at once with 503, read only as far
+    as its envelope (its params are never decoded), and an event is
+    dropped. Responses and hellos, which this host waits on, are counted
+    but not refused.
+- **Deadlines.** A request carries the caller's timeout in `timeout_ms`:
+  20 s for reads, 30 s for messages and relays, 60 s for uploads. Its clock
+  starts at receipt. A request still waiting when its deadline passes gets
+  503 "The request waited too long; try again." and is never started; the
+  deadline and generation are checked again just before it starts. A
+  request that has started runs to completion.
 - **Fencing.** Each link has a generation, and every queued request records
   it.
   - At dispatch, a request from a replaced generation is discarded, and
@@ -250,8 +279,11 @@ Common to every request, so they come in Part A.
     is still current at publish time: control, terminal and conversation
     subscriptions, and listeners. Otherwise it is released at once.
   - Events are sent only on the generation they were published for.
-  - An accepted ordinary mutation may still finish after its link closes.
-    It is never replayed.
+  - An accepted ordinary mutation may still finish after its link closes,
+    but writes to the pairing's topology (project links), and events such
+    as `peer.unpaired` and `peer.renamed`, commit under the fence only
+    while their generation is current. The hello's name and the connected
+    status are published the same way. It is never replayed.
   - The one exception is `agents.message`, whose durable queue retries with
     the same ID and is deduplicated as above.
 - **Egress.** 64 requests in flight. More than 32 MiB buffered closes the
