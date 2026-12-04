@@ -46,6 +46,7 @@ impl From<Row> for Project {
             path: row.path,
             logo: row.logo,
             snoozed_until: row.snoozed_until,
+            host: None,
         }
     }
 }
@@ -206,6 +207,7 @@ pub async fn create(input: NewProject, actor: &Actor) -> laravel::Result<Created
                 logo: None,
                 kind: ProjectKind::Workspace,
                 snoozed_until: None,
+                host: None,
             },
             existed: false,
             created_directory,

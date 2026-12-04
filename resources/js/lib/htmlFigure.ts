@@ -66,10 +66,12 @@ function blobDataUrl(blob: Blob): Promise<string> {
 }
 
 // A page's stored local images as data URLs; the frame cannot read anything
-// from Patterm, so each image travels inside the page.
-export async function figureImageUrls(images: Record<string, string>): Promise<Map<string, string>> {
+// from Patterm, so each image travels inside the page. A paired host's page
+// reads its images there, by hashes qualified with its name.
+export async function figureImageUrls(images: Record<string, string>, host?: string | null): Promise<Map<string, string>> {
   const urls = new Map<string, string>();
-  await Promise.all(Object.entries(images).map(async ([requested, sha256]) => {
+  await Promise.all(Object.entries(images).map(async ([requested, stored]) => {
+    const sha256 = host && !stored.includes(':') ? `${host}:${stored}` : stored;
     try {
       urls.set(requested, window.patterm.figureImage
         ? await blobDataUrl(await window.patterm.figureImage(sha256))
@@ -159,7 +161,7 @@ export function figureTemplatePage(name: string, version: number, host?: string 
   let page = templatePages.get(key);
   if (!page) {
     // A paired host's template is read on that host.
-    const read = host ? window.patterm.call('figure_template_page', { name, version }, host) as Promise<{ html?: unknown }> : figuresApi.templatePage({ name, version });
+    const read: Promise<{ html?: unknown }> = figuresApi.templatePage({ name, version }, host);
     page = read.then((result) => {
       if (typeof result?.html !== 'string') throw new Error('This template is not saved here');
       return result.html;
@@ -183,7 +185,7 @@ export function figureStoredPage(sha256: string, host?: string | null): Promise<
     storedFigures.set(key, cached);
     return cached;
   }
-  const read: Promise<unknown> = host ? window.patterm.call('figure_get', { sha256 }, host) : figuresApi.stored(sha256);
+  const read: Promise<unknown> = figuresApi.stored(sha256, host);
   const loading = read.then((result) => {
     const figure = storedFigureData(result);
     if (!figure) throw new Error('This page is not saved on this host');

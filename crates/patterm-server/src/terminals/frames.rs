@@ -173,7 +173,7 @@ impl Activity {
     }
 }
 
-fn damage_process_id(payload: &[u8]) -> Option<&str> {
+pub fn damage_process_id(payload: &[u8]) -> Option<&str> {
     let length = payload.get(DAMAGE_PROCESS_ID_OFFSET..DAMAGE_PROCESS_ID_OFFSET + 2)?;
     let length = usize::from(u16::from_le_bytes([length[0], length[1]]));
     let start = DAMAGE_PROCESS_ID_OFFSET + 2;

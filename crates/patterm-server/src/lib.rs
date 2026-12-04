@@ -33,6 +33,7 @@ pub mod processes;
 pub mod projects;
 pub mod push;
 pub mod quit;
+pub mod relay;
 pub mod remote;
 pub mod routines;
 pub mod runtime_lock;
@@ -202,6 +203,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(notifications::listeners::browser_help_settled);
             events.listen(notifications::listeners::browser_agent_message);
             events.listen(notifications::listeners::update_available);
+            events.listen(relay::workbench::announce_topics);
         })
         .with_middleware(|middleware, _| {
             // The API takes JSON as sent: no trimming, no "" -> null.

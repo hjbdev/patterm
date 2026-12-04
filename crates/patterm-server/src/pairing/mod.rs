@@ -16,6 +16,7 @@ pub mod projects;
 mod transport;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -76,7 +77,9 @@ pub struct PeerCaller {
     pub host_id: String,
     pub name: String,
     /// The link generation the request arrived on. Writes commit only
-    /// while it is still current; see [`Peers::commit`].
+    /// while it is still current; see [`Peers::commit`]. What a request
+    /// acquires (control, subscriptions) is attached only while it is
+    /// current.
     pub generation: u64,
 }
 
@@ -222,6 +225,25 @@ impl Link {
         true
     }
 
+    /// Queues a binary frame under the same egress bound as text.
+    fn send_binary(&self, frame: axum::body::Bytes) -> bool {
+        if *self.closed.borrow() {
+            return false;
+        }
+        let bytes = frame.len();
+        if self.buffered.fetch_add(bytes, Ordering::Relaxed) + bytes > EGRESS_BYTES {
+            self.buffered.fetch_sub(bytes, Ordering::Relaxed);
+            tracing::warn!(host = %self.host_id, "a peer link fell behind; closing it");
+            self.terminate();
+            return false;
+        }
+        if self.outgoing.send(Outgoing::Binary(frame)).is_err() {
+            self.buffered.fetch_sub(bytes, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
     fn close(&self, code: u16, reason: &str) {
         let _ = self.outgoing.send(Outgoing::Close(code, reason.to_owned()));
         self.end();
@@ -342,6 +364,10 @@ struct Inner {
     stopping: AtomicBool,
     started: AtomicBool,
     messaging: crate::cross_host::State,
+    relay: crate::relay::State,
+    /// The tail of each process's ordered lane for `client.socket`, by host,
+    /// generation and process: the next request waits for it to drop.
+    lanes: Mutex<HashMap<LaneKey, watch::Receiver<()>>>,
 }
 
 /// The peer link service.
@@ -371,6 +397,10 @@ impl Peers {
 
     pub(crate) fn messaging(&self) -> &crate::cross_host::State {
         &self.inner.messaging
+    }
+
+    pub(crate) fn relay(&self) -> &crate::relay::State {
+        &self.inner.relay
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
@@ -410,13 +440,14 @@ impl Peers {
                     .collect::<Vec<_>>(),
             )
         };
+        for link in links {
+            link.terminate();
+            self.release_relay(&link);
+        }
         for dialer in dialers {
             if let Some(task) = lock(&dialer.task).take() {
                 task.abort();
             }
-        }
-        for link in links {
-            link.terminate();
         }
     }
 
@@ -440,6 +471,7 @@ impl Peers {
         {
             return Ok(());
         }
+        let fence = self.fence().await;
         let peers = hosts::peers().await?;
         let paired = |host_id: &str| peers.iter().any(|peer| peer.host_id == host_id);
         let dialled = |host_id: &str| {
@@ -448,6 +480,8 @@ impl Peers {
                 .any(|peer| peer.host_id == host_id && peer.direction == PeerDirection::Outbound)
         };
         let mut start = Vec::new();
+        let mut retire = Vec::new();
+        let mut abort = Vec::new();
         {
             let mut state = lock(&self.inner.state);
             let gone: Vec<String> = state
@@ -458,7 +492,7 @@ impl Peers {
                 .collect();
             for host_id in gone {
                 if let Some(link) = state.links.remove(&host_id) {
-                    link.close(CLOSE_UNPAIRED, "Unpaired");
+                    retire.push(link);
                 }
             }
             let undialled: Vec<String> = state
@@ -471,7 +505,7 @@ impl Peers {
                 if let Some(dialer) = state.dialers.remove(&host_id)
                     && let Some(task) = lock(&dialer.task).take()
                 {
-                    task.abort();
+                    abort.push(task);
                 }
             }
             state.status.retain(|host_id, _| paired(host_id));
@@ -490,6 +524,13 @@ impl Peers {
                 }
             }
         }
+        for link in retire {
+            link.close(CLOSE_UNPAIRED, "Unpaired");
+            self.release_relay(&link);
+        }
+        for task in abort {
+            task.abort();
+        }
         for (host_id, dialer) in start {
             let peers = self.clone();
             let task = laravel::task::spawn({
@@ -498,6 +539,7 @@ impl Peers {
             });
             *lock(&dialer.task) = Some(task);
         }
+        drop(fence);
         changed().await;
         Ok(())
     }
@@ -626,6 +668,82 @@ impl Peers {
         link.send(frame.to_string())
     }
 
+    /// Sends a binary frame on the host's current generation, if it has one.
+    pub fn emit_binary(&self, host_id: &str, frame: axum::body::Bytes) -> bool {
+        let Some(link) = lock(&self.inner.state).links.get(host_id).cloned() else {
+            return false;
+        };
+        link.send_binary(frame)
+    }
+
+    /// Sends an event on one generation only: events are never sent on a
+    /// generation they were not published for.
+    pub fn emit_on(
+        &self,
+        host_id: &str,
+        generation: u64,
+        event: &str,
+        payload: Option<Value>,
+    ) -> bool {
+        let Some(link) = lock(&self.inner.state).links.get(host_id).cloned() else {
+            return false;
+        };
+        if link.generation != generation {
+            return false;
+        }
+        let mut frame = json!({ "type": "event", "event": event });
+        if let Some(payload) = payload {
+            frame["payload"] = payload;
+        }
+        link.send(frame.to_string())
+    }
+
+    /// A binary frame on one generation only.
+    pub fn emit_binary_on(&self, host_id: &str, generation: u64, frame: axum::body::Bytes) -> bool {
+        let Some(link) = lock(&self.inner.state).links.get(host_id).cloned() else {
+            return false;
+        };
+        link.generation == generation && link.send_binary(frame)
+    }
+
+    /// Closes the host's link if `generation` is still current, as one that
+    /// fell behind: it is redialled, and what it held here is released.
+    pub fn fell_behind(&self, host_id: &str, generation: u64) {
+        let link = lock(&self.inner.state)
+            .links
+            .get(host_id)
+            .filter(|link| link.generation == generation)
+            .cloned();
+        if let Some(link) = link {
+            tracing::warn!(host = %host_id, "a peer link fell behind; closing it");
+            link.terminate();
+        }
+    }
+
+    /// Resolves when `generation` of the host's link closes, or at once
+    /// when it is no longer current.
+    pub fn generation_closed(
+        &self,
+        host_id: &str,
+        generation: u64,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let closed = lock(&self.inner.state)
+            .links
+            .get(host_id)
+            .filter(|link| link.generation == generation)
+            .map(|link| link.closed.subscribe());
+        async move {
+            if let Some(mut closed) = closed {
+                until(&mut closed).await;
+            }
+        }
+    }
+
+    /// The hosts connected now.
+    pub fn connected_hosts(&self) -> Vec<String> {
+        lock(&self.inner.state).links.keys().cloned().collect()
+    }
+
     /// Retires the host's installed generation: it closes with `code`, its
     /// pending calls fail and its waiting requests are dropped. Call under
     /// the fence after revoking or replacing a credential.
@@ -633,6 +751,7 @@ impl Peers {
         let link = lock(&self.inner.state).links.remove(host_id);
         if let Some(link) = link {
             link.close(code, reason);
+            self.release_relay(&link);
         }
     }
 
@@ -651,6 +770,7 @@ impl Peers {
                 link.buffered.fetch_sub(bytes, Ordering::Relaxed);
             }
             link.close(CLOSE_UNPAIRED, reason);
+            self.release_relay(&link);
         }
     }
 
@@ -920,7 +1040,7 @@ impl Peers {
                     return end;
                 }
                 Some(Incoming::Pong) => {}
-                Some(Incoming::Binary) => {
+                Some(Incoming::Binary(..)) => {
                     return finish(transport, CLOSE_PROTOCOL, "Expected hello", end).await;
                 }
                 Some(Incoming::Refused(_) | Incoming::Invalid) => {
@@ -1007,8 +1127,12 @@ impl Peers {
                         break;
                     }
                     Some(Incoming::Pong) => alive = true,
-                    // Terminal frames arrive with Part B.
-                    Some(Incoming::Binary) => {}
+                    // A terminal frame (Part B), charged until handled.
+                    Some(Incoming::Binary(frame, _admission)) => {
+                        if self.is_current(&link) {
+                            crate::relay::receive_frame(self, &link.host_id, link.generation, frame);
+                        }
+                    }
                     Some(Incoming::Refused(id)) => link.respond(id, Err((503, BUSY.to_owned()))),
                     Some(Incoming::Invalid) => {
                         end.code = Some(CLOSE_PROTOCOL);
@@ -1096,14 +1220,17 @@ impl Peers {
             pending: Arc::clone(&transport.pending),
             next_id: AtomicU64::new(0),
         });
-        if let Some(replaced) = state.links.insert(host_id.clone(), Arc::clone(&link)) {
-            replaced.close(CLOSE_REPLACED, "Replaced");
-        }
+        let replaced = state.links.insert(host_id.clone(), Arc::clone(&link));
         state.refusals.remove(&host_id);
         state
             .running
             .entry(host_id)
             .or_insert_with(|| Arc::new(Semaphore::new(PEER_RUNNING)));
+        drop(state);
+        if let Some(replaced) = replaced {
+            replaced.close(CLOSE_REPLACED, "Replaced");
+            self.release_relay(&replaced);
+        }
         Some(Installed::Link(link))
     }
 
@@ -1122,9 +1249,17 @@ impl Peers {
         self.set_status(&link.host_id, PeerLinkState::Connected, None)
             .await;
         crate::cross_host::wake(self, &link.host_id);
+        match hosts::peer(&link.host_id).await {
+            Ok(Some(peer)) => {
+                crate::relay::connected(self, &link.host_id, &peer.name, link.generation);
+            }
+            Ok(None) => {}
+            Err(error) => laravel::report(error),
+        }
     }
 
     async fn uninstall(&self, link: &Arc<Link>) {
+        let fence = self.fence().await;
         let current = {
             let mut state = lock(&self.inner.state);
             let current = state
@@ -1137,10 +1272,19 @@ impl Peers {
             current
         };
         link.end();
+        self.release_relay(link);
+        drop(fence);
         if current && !self.has_dialer(&link.host_id) {
             self.set_status(&link.host_id, PeerLinkState::Offline, None)
                 .await;
         }
+    }
+
+    fn release_relay(&self, link: &Link) {
+        lock(&self.inner.lanes).retain(|(host_id, generation, _), _| {
+            host_id != &link.host_id || *generation != link.generation
+        });
+        crate::relay::disconnected(self, &link.host_id, link.generation);
     }
 
     /// Handles one text frame from an installed link. False for a frame
@@ -1219,11 +1363,50 @@ impl Peers {
             .unwrap_or(DEFAULT_TIMEOUT)
             .min(MAX_TIMEOUT);
         let deadline = at + timeout;
+        // Socket operations for one process run in arrival order: each
+        // waits for the one before it, before taking a running place, so a
+        // lane can't hold every place while its head waits for one.
+        let turn = (method == "client.socket")
+            .then(|| params.as_ref().and_then(crate::relay::lane_process))
+            .flatten()
+            .map(|process_id| {
+                let (done, next) = watch::channel(());
+                let key = (link.host_id.clone(), link.generation, process_id);
+                let previous = lock(&self.inner.lanes).insert(key.clone(), next);
+                (
+                    previous,
+                    LaneTail {
+                        inner: Arc::clone(&self.inner),
+                        key,
+                        done,
+                    },
+                )
+            });
         let peers = self.clone();
         let link = Arc::clone(link);
         laravel::task::spawn(async move {
             let _admission = admission;
             let mut closed = link.closed.subscribe();
+            let (previous, _done) = match turn {
+                Some((previous, done)) => (previous, Some(done)),
+                None => (None, None),
+            };
+            if let Some(mut previous) = previous {
+                tokio::select! {
+                    _ = previous.changed() => {}
+                    () = tokio::time::sleep_until(deadline) => {
+                        link.respond(id, Err((503, WAITED.to_owned())));
+                        // Refusing this request does not complete its
+                        // predecessor. Keep the lane in order until it ends.
+                        tokio::select! {
+                            _ = previous.changed() => {}
+                            () = until(&mut closed) => {}
+                        }
+                        return;
+                    }
+                    () = until(&mut closed) => return,
+                }
+            }
             let permit = tokio::select! {
                 permit = running.acquire_owned() => match permit {
                     Ok(permit) => permit,
@@ -1335,6 +1518,28 @@ fn shown(error: laravel::Error) -> (u16, String) {
     } else {
         laravel::report(error);
         (500, "Server Error".to_owned())
+    }
+}
+
+type LaneKey = (String, u64, String);
+
+/// Closing the sender frees the next request. Only the current tail can
+/// remove the lane, since a successor may already have joined it.
+struct LaneTail {
+    inner: Arc<Inner>,
+    key: LaneKey,
+    done: watch::Sender<()>,
+}
+
+impl Drop for LaneTail {
+    fn drop(&mut self) {
+        let mut lanes = lock(&self.inner.lanes);
+        if lanes
+            .get(&self.key)
+            .is_some_and(|tail| tail.same_channel(&self.done.subscribe()))
+        {
+            lanes.remove(&self.key);
+        }
     }
 }
 

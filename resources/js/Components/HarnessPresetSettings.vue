@@ -73,6 +73,7 @@
 </template>
 
 <script setup lang="ts">
+import { harnessApi } from '../api/client';
 import { randomId } from '../lib/randomId';
 import { computed, onMounted, reactive, ref } from 'vue';
 import { Badge } from './ui/badge';
@@ -149,9 +150,9 @@ async function load(): Promise<void> {
   try {
     if (host) {
       const [harnessResult, presetResponse, modelResponse] = await Promise.all([
-        window.patterm.call('harness_list', {}, host) as Promise<{ harnesses?: HarnessInstallationRecord[] } | HarnessInstallationRecord[]>,
-        window.patterm.call('settings_harness_presets_get', {}, host) as Promise<PresetSettings>,
-        window.patterm.call('harness_models', {}, host) as Promise<ModelCatalog>
+        harnessApi.list(host) as Promise<{ harnesses?: HarnessInstallationRecord[] } | HarnessInstallationRecord[]>,
+        harnessApi.presets(host) as Promise<PresetSettings>,
+        harnessApi.models(host) as Promise<ModelCatalog>
       ]);
       remoteHarnesses.value = Array.isArray(harnessResult) ? harnessResult : harnessResult?.harnesses ?? [];
       applySettings(presetResponse);
@@ -195,7 +196,7 @@ async function save(): Promise<void> {
   if (!loaded.value) return;
   const current = ++revision;
   const response = await (host
-    ? window.patterm.call('settings_harness_presets_update', snapshot(), host)
+    ? harnessApi.updatePresets(snapshot() as Parameters<typeof harnessApi.updatePresets>[0], host)
     : window.patterm.harnessPresetsUpdate(snapshot())) as PresetSettings;
   if (current === revision) applySettings(response);
 }
@@ -211,14 +212,14 @@ async function refreshModels(): Promise<void> {
   error.value = '';
   try {
     catalog.value = await (host
-      ? window.patterm.call('harness_models_refresh', {}, host)
+      ? harnessApi.refreshModels(host)
       : window.patterm.harnessModelsRefresh()) as ModelCatalog;
     // Other views read the catalog again.
     if (!host) topicChanged('settings');
   } catch (caught) {
     error.value = caught instanceof Error ? caught.message : String(caught);
     catalog.value = await (host
-      ? window.patterm.call('harness_models', {}, host) as Promise<ModelCatalog>
+      ? harnessApi.models(host) as Promise<ModelCatalog>
       : harnessModels<ModelCatalog>());
   } finally {
     refreshBusy.value = false;

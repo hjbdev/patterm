@@ -39,9 +39,9 @@ export function useSessionSecrets(processId: () => string | null | undefined) {
     const read = ++reads;
     if (!hasSecrets(id)) { state.value = null; return; }
     try {
-      // A paired host's agents keep using its tools until peer v3 (M7).
+      // A paired host's agent (`host:id`) is read there.
       const next = id.includes(':')
-        ? await window.patterm.call('secret_session_list', { process_id: id }) as SessionSecrets
+        ? await secretsApi.list(id)
         : await topicRead('secrets', ['secret_session_list', id], () => secretsApi.list(id));
       if (read === reads) state.value = next;
     } catch {
@@ -73,13 +73,14 @@ export function useSessionSecrets(processId: () => string | null | undefined) {
 }
 
 // Answering messages the agent, so a browser client sends it over its socket
-// as the agent's controller. A paired host's agents keep using its tools.
+// as the agent's controller. A paired host's agent (`host:id`) is answered
+// there, through this server's relay.
 export async function secretControl(operation: 'save', args: SaveSecret): Promise<unknown>;
 export async function secretControl(operation: 'remove', args: { process_id: string; secret_id: string; note?: string }): Promise<unknown>;
 export async function secretControl(operation: 'save' | 'remove', args: { process_id: string }): Promise<unknown> {
-  const local = !args.process_id.includes(':') && window.patterm.socketCall;
-  const result = local
-    ? await local(`patterm:secrets:${operation}`, args)
+  const socket = window.patterm.socketCall;
+  const result = socket
+    ? await socket(`patterm:secrets:${operation}`, args)
     : await (window.patterm.integratedCall
       ? window.patterm.integratedCall(`secret_${operation}`, args)
       : window.patterm.call(`secret_${operation}`, args));

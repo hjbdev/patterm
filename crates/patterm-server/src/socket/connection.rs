@@ -200,13 +200,21 @@ impl Connection {
             }
             let result = async {
                 if operation.access == Access::Controller {
-                    sockets.check_control(client, process_id.as_deref().unwrap_or_default())?;
+                    sockets
+                        .check_control(client, process_id.as_deref().unwrap_or_default())
+                        .map_err(Failed::Here)?;
                 }
                 let caller = Caller {
                     client,
                     sockets: sockets.clone(),
                 };
-                (operation.handler)(caller, request.args).await
+                // A paired host's process runs there (`relay`), in this lane.
+                match crate::relay::socket(&caller, &request.channel, &request.args).await {
+                    Some(relayed) => relayed.map_err(Failed::There),
+                    None => (operation.handler)(caller, request.args)
+                        .await
+                        .map_err(Failed::Here),
+                }
             }
             .await;
             if interruptible {
@@ -220,9 +228,15 @@ impl Connection {
                     id: request.id,
                     result,
                 },
-                Err(error) => SocketReply::Error {
+                Err(Failed::Here(error)) => SocketReply::Error {
                     id: Some(request.id),
                     error: shown(error),
+                },
+                // Already sanitised by the relay: socket relays are
+                // message-only.
+                Err(Failed::There(message)) => SocketReply::Error {
+                    id: Some(request.id),
+                    error: message,
                 },
             };
             sockets.reply(client, &reply);
@@ -286,6 +300,11 @@ async fn run_lane(mut queue: mpsc::UnboundedReceiver<Job>, context: Context) {
         // Each in its own task, so a request that panics doesn't end the lane.
         let _ = tokio::spawn(context.clone().scope(job)).await;
     }
+}
+
+enum Failed {
+    Here(laravel::Error),
+    There(String),
 }
 
 /// What the client sees of a failed request: the message of one it caused,

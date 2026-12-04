@@ -88,11 +88,6 @@ export function errorMessage(caught: unknown): string {
   return caught instanceof Error ? caught.message : String(caught);
 }
 
-// A paired host's servers, through its tools.
-function call<T>(tool: string, args: Record<string, unknown> = {}, host?: string | null): Promise<T> {
-  return window.patterm.call(tool, args, host ?? undefined) as Promise<T>;
-}
-
 // One list is shared by every view of this host. Other clients catch up
 // through the change that saving and sign-in announce.
 const servers = shallowRef<McpServerView[]>([]);
@@ -176,7 +171,7 @@ export function useMcpServers(host?: string | null) {
     if (disposed) return Promise.resolve();
     const read = ++remoteReads;
     pendingReads++;
-    return call<{ servers: McpServerView[]; patterm_override_count?: number; redirect: McpRedirectMode }>('mcp_servers_list', {}, host)
+    return (mcpServersApi.list(host) as Promise<{ servers: McpServerView[]; patterm_override_count?: number; redirect: McpRedirectMode }>)
       .then((value) => {
         if (disposed || read !== remoteReads) return;
         remoteServers.value = value.servers;
@@ -213,22 +208,22 @@ export function useMcpServers(host?: string | null) {
     error: readonly(remoteError),
     tests: computed(() => remoteTests.value),
     save: async (draft: McpServerDraft): Promise<McpServerView> => {
-      const saved = await call<McpServerView>('mcp_servers_save', payloadFromDraft(draft), host);
+      const saved = await mcpServersApi.save(payloadFromDraft(draft) as SaveMcpServer, host) as McpServerView;
       await loadRemote();
       return saved;
     },
     setEnabled: async (server: McpServerView, enabled: boolean): Promise<void> => {
-      await call('mcp_servers_save', { ...payloadFromDraft(draftFromServer(server)), enabled }, host);
+      await mcpServersApi.save({ ...payloadFromDraft(draftFromServer(server)), enabled } as SaveMcpServer, host);
       await loadRemote();
     },
     remove: async (id: string): Promise<void> => {
-      await call('mcp_servers_delete', { id }, host);
+      await mcpServersApi.remove(id, host);
       const { [id]: _removed, ...rest } = remoteTests.value;
       remoteTests.value = rest;
       await loadRemote();
     },
     importAll: async (): Promise<McpImportResult> => {
-      const result = await call<McpImportResult>('mcp_servers_import', {}, host);
+      const result = await mcpServersApi.importAll(host);
       await loadRemote();
       return result;
     },
@@ -236,33 +231,33 @@ export function useMcpServers(host?: string | null) {
       remoteTests.value = { ...remoteTests.value, [id]: { status: 'running' } };
       let result: McpTestResult;
       try {
-        result = await call<McpTestResult>('mcp_servers_test', { id }, host);
+        result = await mcpServersApi.test(id, host);
       } catch (caught) {
         result = { ok: false, tools: [], error: errorMessage(caught) };
       }
       remoteTests.value = { ...remoteTests.value, [id]: { status: 'done', result } };
     },
     startSignIn: async (id: string, via: 'auto' | 'loopback' = 'auto'): Promise<void> => {
-      const started = await call<{ authorization_url: string | null; signed_in: boolean }>('mcp_servers_signin_start', { id, via }, host);
+      const started = await mcpServersApi.startSignIn(id, { via }, host);
       if (started.authorization_url) openSignInPage(started.authorization_url);
       await loadRemote();
     },
     completeSignIn: async (url: string): Promise<string> => {
-      const result = await call<{ server_id: string; name: string }>('mcp_servers_signin_complete', { url: url.trim() }, host);
+      const result = await mcpServersApi.completeSignIn({ url: url.trim() }, host);
       await loadRemote();
       return result.name;
     },
     cancelSignIn: async (id: string): Promise<void> => {
-      await call('mcp_servers_signin_cancel', { id }, host);
+      await mcpServersApi.cancelSignIn(id, host);
       await loadRemote();
     },
     signOut: async (id: string): Promise<void> => {
-      await call('mcp_servers_signout', { id }, host);
+      await mcpServersApi.signOut(id, host);
       await loadRemote();
     },
-    listToolPermissions: (serverKey: string, refresh = false) => call<McpToolPermissionsView>('mcp_tool_permissions_list', { server_key: serverKey, refresh }, host),
+    listToolPermissions: (serverKey: string, refresh = false) => mcpServersApi.toolPermissions(serverKey, refresh, host) as Promise<McpToolPermissionsView>,
     setToolPermission: async (serverKey: string, toolName: string, policy: McpToolPolicy | null): Promise<void> => {
-      await call('mcp_tool_permissions_set', { server_key: serverKey, tool_name: toolName, policy }, host);
+      await mcpServersApi.setToolPermission(serverKey, { tool_name: toolName, policy }, host);
       await loadRemote();
     }
   };

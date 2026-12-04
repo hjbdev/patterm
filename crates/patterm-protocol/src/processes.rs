@@ -63,6 +63,10 @@ pub struct Process {
     pub exited_at: Option<String>,
     #[ts(type = "number | null")]
     pub exit_code: Option<i64>,
+    /// The paired host that runs it; absent for this host's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host: Option<String>,
 }
 
 /// Starts a shell, or `command` through the shell.

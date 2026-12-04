@@ -55,7 +55,7 @@ function save(value: boolean): void {
   enabled.value = value;
   const current = ++revision;
   saving = saving.then(() => autosave('figures.enabled', async () => {
-    const saved = host ? await window.patterm.call('settings_figures_update', { enabled: value }, host) as { enabled: boolean } : await figuresApi.updateSettings({ enabled: value });
+    const saved = await figuresApi.updateSettings({ enabled: value }, host);
     if (current === revision) enabled.value = saved.enabled;
   }));
 }
@@ -64,7 +64,7 @@ function save(value: boolean): void {
 // sees what agents published and when.
 const templates = ref<ListedVersion[] | null>(null);
 async function loadTemplates(): Promise<void> {
-  const { versions } = host ? await window.patterm.call('settings_figure_templates', {}, host) as { versions: TemplateVersion[] } : await figuresApi.templates();
+  const { versions } = await figuresApi.templates(host);
   const counts = new Map<string, number>();
   for (const version of versions) counts.set(version.name, (counts.get(version.name) ?? 0) + 1);
   templates.value = versions.map((version, index) => ({ ...version, latest: versions[index - 1]?.name !== version.name, count: counts.get(version.name) ?? 1 }));
@@ -81,7 +81,7 @@ useTopicRefresh(['settings'], () => { if (!host) void loadTemplates().catch(() =
 
 onMounted(async () => {
   try {
-    const [figures] = await Promise.all([host ? window.patterm.call('settings_figures_get', {}, host) as Promise<{ enabled: boolean }> : figuresApi.settings(), loadTemplates()]);
+    const [figures] = await Promise.all([figuresApi.settings(host), loadTemplates()]);
     enabled.value = figures.enabled;
   } catch (caught) {
     error.value = errorMessage(caught);

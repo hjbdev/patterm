@@ -190,6 +190,7 @@ fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>) -> Vec<SessionDto>
                 reasoning: row.reasoning,
                 started_at: row.started_at,
                 exited_at: row.exited_at,
+                host: None,
                 id: row.id,
                 process_id: row.process_id,
             }

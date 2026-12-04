@@ -1,0 +1,443 @@
+//! This host's side: a browser's request that names a paired host's
+//! record, such as `devbox:process_7`, runs on that host.
+//!
+//! - Typed routes in [`allowlist::ROUTES`] go as `client.api` ([`routes`],
+//!   a middleware on the signed-in API). A route about a host as a whole,
+//!   such as its settings, names it with `?host=<name>`.
+//! - Socket operations in [`allowlist::OPERATIONS`] go as `client.socket`
+//!   ([`socket`]), in the browser's own lane. A controller-gated operation
+//!   is sent only by the browser here that controls the process; the other
+//!   host checks its own control again.
+//! - Uploads go as `client.upload` ([`upload`]).
+//!
+//! IDs are unqualified for the other host and its reply's are qualified
+//! again (`ids`). Failures follow PEER-V3's status mapping.
+
+use axum::body::Body;
+use axum::http::StatusCode;
+use base64::Engine as _;
+use laravel::container::Inject;
+use laravel::http::{Next, Request, Response, middleware};
+use serde_json::{Map, Value, json};
+
+use super::allowlist;
+use super::ids::{self, View};
+use super::serve::percent_decode;
+use super::{
+    NOT_AVAILABLE, NOT_RELAYED, Names, RELAY_TIMEOUT, UPLOAD_TIMEOUT, names, terminals, view,
+};
+use crate::pairing::{PeerError, Peers};
+use crate::socket::{Caller, RemoteGrant};
+
+/// A request body the typed API reads: at most 1 MiB, as `ApiJson`.
+const MAX_BODY: usize = 1024 * 1024;
+
+/// The paired host a request names, if any: by its records' qualified IDs
+/// or by `host`. A request naming two hosts is refused.
+fn target<'n>(
+    names: &'n Names,
+    found: &[String],
+    host: Option<&str>,
+) -> laravel::Result<Option<(&'n str, &'n str)>> {
+    let mut chosen: Option<(&str, &str)> = None;
+    let mut pick = |name: &str| -> laravel::Result<()> {
+        if name == names.me {
+            return Ok(());
+        }
+        let Some(peer) = names.host_named(name) else {
+            return Ok(());
+        };
+        match chosen {
+            Some((current, _)) if current != peer.0 => Err(laravel::abort_with(
+                StatusCode::BAD_REQUEST,
+                "A request cannot name records on two hosts.",
+            )),
+            _ => {
+                chosen = Some(peer);
+                Ok(())
+            }
+        }
+    };
+    if let Some(host) = host.map(str::trim).filter(|host| !host.is_empty()) {
+        if host != names.me && names.host_named(host).is_none() {
+            return Err(laravel::abort_with(
+                StatusCode::BAD_REQUEST,
+                format!("No paired host is called {host}."),
+            ));
+        }
+        pick(host)?;
+    }
+    for name in found {
+        pick(name)?;
+    }
+    Ok(chosen)
+}
+
+/// Runs an allowed typed route on the paired host it names. Others pass.
+#[middleware]
+pub async fn routes(
+    peers: Inject<Peers>,
+    request: Request,
+    next: Next,
+) -> laravel::Result<Response> {
+    let method = request.method().as_str().to_owned();
+    let path = request.path().to_owned();
+    let Some((route, segments)) = allowlist::route_for(&method, &path) else {
+        return Ok(next.run(request).await);
+    };
+    let mut query = Map::new();
+    if let Some(raw) = request.uri().query() {
+        for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+            query.insert(key.into_owned(), Value::String(value.into_owned()));
+        }
+    }
+    let segments: Vec<(&'static str, String)> = segments
+        .into_iter()
+        .map(|(name, value)| (name, percent_decode(value)))
+        .collect();
+    let mut found = Vec::new();
+    for (name, value) in &segments {
+        if is_record_segment(name)
+            && let Some((host, _)) = value.split_once(':')
+        {
+            found.push(host.to_owned());
+        }
+    }
+    ids::prefixes(&Value::Object(query.clone()), &mut found);
+    let host = query.get("host").and_then(Value::as_str).map(str::to_owned);
+    // Only a request that names a paired host needs its body here.
+    let mut http = request.into_http();
+    let bytes = axum::body::to_bytes(std::mem::take(http.body_mut()), MAX_BODY)
+        .await
+        .map_err(|_| {
+            laravel::abort_with(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large")
+        })?;
+    let body: Option<Value> = if bytes.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(&bytes).ok()
+    };
+    if let Some(body) = &body {
+        ids::prefixes(body, &mut found);
+    }
+    let names = names(&peers).await?;
+    let Some((name, host_id)) = target(&names, &found, host.as_deref())? else {
+        *http.body_mut() = Body::from(bytes);
+        if host.as_deref() == Some(names.me.as_str()) {
+            // `host` naming this host is this host.
+            strip_host(&mut http);
+        }
+        return Ok(next.run(Request::from_http(http)).await);
+    };
+    let view = view(name, host_id, &names.me).await?;
+    let remote_path = allowlist::fill(route.path, |param| {
+        let value = segments
+            .iter()
+            .find(|(name, _)| *name == param)
+            .map(|(_, value)| value.as_str())?;
+        Some(match param {
+            "project" => view.unqualify_project(value),
+            param if is_record_segment(param) => view.unqualify_id(value),
+            _ => value.to_owned(),
+        })
+    })
+    .ok_or_else(|| laravel::abort_with(StatusCode::NOT_FOUND, "Not Found"))?;
+    query.remove("host");
+    let mut params = json!({
+        "method": method,
+        "path": remote_path,
+        "query": view.unqualify(Value::Object(query)),
+    });
+    if let Some(body) = body {
+        params["body"] = view.unqualify(body);
+    }
+    let reply = peers
+        .request(host_id, "client.api", Some(params), RELAY_TIMEOUT)
+        .await
+        .map_err(|error| error.for_owner(name))?;
+    let mut response = Response::new(laravel::http::Json(view.qualify(reply)));
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+/// Path segments that hold a record's ID.
+fn is_record_segment(name: &str) -> bool {
+    matches!(name, "process" | "project" | "worktree" | "sha256")
+}
+
+fn strip_host(http: &mut axum::http::Request<Body>) {
+    let uri = http.uri().clone();
+    let Some(query) = uri.query() else {
+        return;
+    };
+    let kept: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, _)| key != "host")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in &kept {
+        encoded.append_pair(key, value);
+    }
+    let query = encoded.finish();
+    let path = uri.path();
+    let rebuilt = if query.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{query}")
+    };
+    if let Ok(rebuilt) = rebuilt.parse() {
+        *http.uri_mut() = rebuilt;
+    }
+}
+
+/// A browser's socket operation that names a paired host's process, run
+/// there. `None` for one that doesn't, which runs here. Errors are the
+/// message the browser sees (socket relays are message-only).
+pub async fn socket(caller: &Caller, channel: &str, args: &Value) -> Option<Result<Value, String>> {
+    let mut found = Vec::new();
+    ids::prefixes(args, &mut found);
+    if found.is_empty() {
+        return None;
+    }
+    let peers = match laravel::resolve::<Peers>().await {
+        Ok(peers) => Peers::clone(&peers),
+        Err(error) => return Some(Err(fault(error))),
+    };
+    let names = match names(&peers).await {
+        Ok(names) => names,
+        Err(error) => return Some(Err(fault(error))),
+    };
+    let (name, host_id) = match target(&names, &found, None) {
+        Ok(Some(found)) => found,
+        Ok(None) => return None,
+        Err(error) => return Some(Err(error.to_string())),
+    };
+    if allowlist::operation_seam(channel) {
+        return Some(Err(NOT_AVAILABLE.to_owned()));
+    }
+    if !allowlist::operation_allowed(channel) {
+        return Some(Err(NOT_RELAYED.to_owned()));
+    }
+    // A controller-gated operation goes only from the browser here that
+    // controls the process; the other host checks its own control again.
+    if let Some((_, crate::socket::Access::Controller)) = caller.sockets.operation(channel) {
+        let Some(process_id) = args["process_id"].as_str() else {
+            return Some(Err("process_id is required".to_owned()));
+        };
+        if let Err(error) = caller.sockets.check_control(caller.client, process_id) {
+            return Some(Err(error.to_string()));
+        }
+    }
+    let view = match view(name, host_id, &names.me).await {
+        Ok(view) => view,
+        Err(error) => return Some(Err(fault(error))),
+    };
+    let relay = Relay {
+        peers: &peers,
+        host_id,
+        name,
+        view: &view,
+    };
+    Some(match channel {
+        "patterm:terminal:subscribe" => relay.subscribe(caller, args).await,
+        "patterm:terminal:take-control" => relay.take_control(caller, args).await,
+        _ => relay.send(channel, args.clone()).await,
+    })
+}
+
+struct Relay<'a> {
+    peers: &'a Peers,
+    host_id: &'a str,
+    name: &'a str,
+    view: &'a View,
+}
+
+impl Relay<'_> {
+    async fn send(&self, op: &str, args: Value) -> Result<Value, String> {
+        self.send_on(op, args).await.map(|(reply, _)| reply)
+    }
+
+    /// Also gives the link generation that answered, to fence what the
+    /// reply grants on it.
+    async fn send_on(&self, op: &str, args: Value) -> Result<(Value, u64), String> {
+        let generation = self
+            .peers
+            .generation(self.host_id)
+            .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
+        if !self.current(generation) {
+            return Err(PeerError::Closed.message(self.name));
+        }
+        let reply = self
+            .peers
+            .request_via(
+                self.host_id,
+                generation,
+                "client.socket",
+                Some(json!({ "op": op, "args": self.view.unqualify(args) })),
+                RELAY_TIMEOUT,
+            )
+            .await
+            .map_err(|error| socket_message(error, self.name))?;
+        Ok((self.view.qualify(reply), generation))
+    }
+
+    /// Whether the generation that answered is still the host's link: once
+    /// it closes, the other host has forgotten what it granted on it.
+    fn current(&self, generation: u64) -> bool {
+        super::current_name(self.peers, self.host_id, generation, self.name)
+    }
+
+    /// The other host says whether this host may control its process; this
+    /// host chooses which of its browsers does.
+    async fn subscribe(&self, caller: &Caller, args: &Value) -> Result<Value, String> {
+        let process_id = args["process_id"]
+            .as_str()
+            .ok_or("process_id is required")?
+            .to_owned();
+        let sockets = &caller.sockets;
+        if args["subscribed"] != Value::Bool(true) {
+            sockets.unsubscribe(caller.client, &process_id);
+            if !sockets.subscribed(&process_id) {
+                terminals::released(self.peers, vec![process_id.clone()]);
+            }
+            return Ok(
+                json!({ "ok": true, "process_id": process_id, "controlling": false, "resized": false }),
+            );
+        }
+        let (_, raw_id) = process_id.split_once(':').ok_or("process_id is required")?;
+        let gate = terminals::subscription_gate(self.peers, self.host_id, raw_id);
+        let _turn = gate.lock().await;
+        let generation = self
+            .peers
+            .generation(self.host_id)
+            .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
+        let added = sockets
+            .subscribe_remote(caller.client, &process_id, || self.current(generation))
+            .map_err(|error| error.to_string())?;
+        // The other host sizes the terminal as it subscribes, as a local
+        // subscribe does, only for the browser that will control it.
+        let wants_control = !sockets.controlled(&process_id);
+        let mut subscribe = json!({ "process_id": process_id, "subscribed": true });
+        if wants_control {
+            for key in ["cols", "rows", "cell_width", "cell_height", "resize_seq"] {
+                if !args[key].is_null() {
+                    subscribe[key] = args[key].clone();
+                }
+            }
+        }
+        if !terminals::watch(self.peers, self.host_id, generation, self.name, &process_id) {
+            if added {
+                sockets.unsubscribe(caller.client, &process_id);
+            }
+            return Err(PeerError::Closed.message(self.name));
+        }
+        let subscribed = self.send_on("patterm:terminal:subscribe", subscribe).await;
+        let (reply, generation) = match subscribed {
+            Ok(reply) => reply,
+            Err(error) => {
+                if added {
+                    sockets.unsubscribe(caller.client, &process_id);
+                    if !sockets.subscribed(&process_id) {
+                        terminals::released(self.peers, vec![process_id]);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        // A reply from a link that has since closed grants nothing; the
+        // reconnect subscribes again.
+        // Granted only if no browser here took control meanwhile, and only
+        // on the link that answered.
+        let granted = wants_control
+            && reply["controlling"] == Value::Bool(true)
+            && sockets.grant_remote(caller.client, &process_id, true, || {
+                self.current(generation)
+            }) == RemoteGrant::Granted;
+        let resized = granted && reply["resized"] == Value::Bool(true);
+        Ok(json!({
+            "ok": true,
+            "process_id": process_id,
+            "controlling": sockets.controls(caller.client, &process_id),
+            "resized": resized,
+        }))
+    }
+
+    async fn take_control(&self, caller: &Caller, args: &Value) -> Result<Value, String> {
+        let process_id = args["process_id"]
+            .as_str()
+            .ok_or("process_id is required")?
+            .to_owned();
+        if !caller.sockets.subscribed(&process_id) {
+            return Err("Subscribe before taking terminal control".to_owned());
+        }
+        let (_, generation) = self
+            .send_on(
+                "patterm:terminal:take-control",
+                json!({ "process_id": process_id }),
+            )
+            .await?;
+        if !self.current(generation) {
+            return Err(PeerError::Closed.message(self.name));
+        }
+        caller
+            .sockets
+            .take_remote_control(caller.client, &process_id, || self.current(generation))
+            .map_err(|error| error.to_string())?;
+        Ok(json!({ "ok": true }))
+    }
+}
+
+/// A socket relay's failure as the browser reads it: the message only. A
+/// fault on the other host shows as one here does.
+fn socket_message(error: PeerError, name: &str) -> String {
+    match error {
+        // A refusal, or the other host's deliberate 503 (busy, not available
+        // yet), keeps its message.
+        PeerError::Remote { status, message } if status < 500 || status == 503 => message,
+        PeerError::Remote { .. } => "Server Error".to_owned(),
+        error => error.message(name),
+    }
+}
+
+fn fault(error: laravel::Error) -> String {
+    laravel::report(error);
+    "Server Error".to_owned()
+}
+
+/// Saves an attachment on the paired host that runs the agent it's for,
+/// so the path the agent gets is on its own machine. `None` when the
+/// process is this host's.
+pub async fn upload(
+    peers: &Peers,
+    process_id: &str,
+    name: &str,
+    bytes: &[u8],
+) -> laravel::Result<Option<String>> {
+    let Some((host, _)) = process_id.split_once(':') else {
+        return Ok(None);
+    };
+    let names = names(peers).await?;
+    let Some((host_name, host_id)) = target(&names, &[host.to_owned()], None)? else {
+        return Ok(None);
+    };
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let reply = peers
+        .request(
+            host_id,
+            "client.upload",
+            Some(json!({ "name": name, "data": data })),
+            UPLOAD_TIMEOUT,
+        )
+        .await
+        .map_err(|error| error.for_owner(host_name))?;
+    match reply {
+        Value::String(path) => Ok(Some(path)),
+        _ => Err(laravel::abort_with(
+            StatusCode::BAD_GATEWAY,
+            format!("The request failed on {host_name}."),
+        )),
+    }
+}

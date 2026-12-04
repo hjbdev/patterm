@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::body::Bytes;
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -39,7 +40,8 @@ pub enum Incoming {
     Refused(u64),
     /// A frame refused at receipt that doesn't parse as an envelope.
     Invalid,
-    Binary,
+    /// A terminal frame (Part B), charged like an event until handled.
+    Binary(Bytes, Admission),
     Pong,
     /// The other host closed, with its code and reason, or the socket ended.
     Closed(Option<(u16, String)>),
@@ -81,7 +83,7 @@ impl Drop for ResponseHold {
 /// What a socket read gives, before it is charged.
 pub enum Read {
     Text(String),
-    Binary,
+    Binary(Bytes),
     Pong,
     Closed(Option<(u16, String)>),
 }
@@ -173,12 +175,21 @@ impl Reader {
         };
         Some(Incoming::Text(Received { text, at, hold }))
     }
+
+    /// A terminal frame (Part B), charged as an event is. Past the bounds
+    /// it is dropped, and the terminal resyncs at the gap.
+    fn binary(&self, bytes: Bytes) -> Option<Incoming> {
+        let admission = (self.charges)(bytes.len())?;
+        Some(Incoming::Binary(bytes, admission))
+    }
 }
 
 /// What a link sends.
 pub enum Outgoing {
     /// A frame, and the bytes it counts against the egress bound.
     Text(String, usize),
+    /// A terminal frame (Part B), counted by its length.
+    Binary(Bytes),
     Ping,
     Close(u16, String),
 }
@@ -206,7 +217,7 @@ impl Frames for axum::extract::ws::Message {
         use axum::extract::ws::Message;
         match self {
             Message::Text(text) => Some(Read::Text(text.as_str().to_owned())),
-            Message::Binary(_) => Some(Read::Binary),
+            Message::Binary(bytes) => Some(Read::Binary(bytes)),
             Message::Pong(_) => Some(Read::Pong),
             Message::Ping(_) => None,
             Message::Close(frame) => Some(Read::Closed(
@@ -219,6 +230,7 @@ impl Frames for axum::extract::ws::Message {
         use axum::extract::ws::{CloseFrame, Message};
         match outgoing {
             Outgoing::Text(text, _) => Message::Text(text.into()),
+            Outgoing::Binary(bytes) => Message::Binary(bytes),
             Outgoing::Ping => Message::Ping(Default::default()),
             Outgoing::Close(code, reason) => Message::Close(Some(CloseFrame {
                 code,
@@ -233,7 +245,7 @@ impl Frames for tokio_tungstenite::tungstenite::Message {
         use tokio_tungstenite::tungstenite::Message;
         match self {
             Message::Text(text) => Some(Read::Text(text.as_str().to_owned())),
-            Message::Binary(_) => Some(Read::Binary),
+            Message::Binary(bytes) => Some(Read::Binary(bytes)),
             Message::Pong(_) => Some(Read::Pong),
             Message::Ping(_) | Message::Frame(_) => None,
             Message::Close(frame) => {
@@ -249,6 +261,7 @@ impl Frames for tokio_tungstenite::tungstenite::Message {
         use tokio_tungstenite::tungstenite::protocol::CloseFrame;
         match outgoing {
             Outgoing::Text(text, _) => Message::Text(text.into()),
+            Outgoing::Binary(bytes) => Message::Binary(bytes),
             Outgoing::Ping => Message::Ping(Default::default()),
             Outgoing::Close(code, reason) => Message::Close(Some(CloseFrame {
                 code: code.into(),
@@ -293,6 +306,7 @@ where
             };
             let (counted, closing) = match &next {
                 Outgoing::Text(_, bytes) => (*bytes, false),
+                Outgoing::Binary(bytes) => (bytes.len(), false),
                 Outgoing::Ping => (0, false),
                 Outgoing::Close(..) => (0, true),
             };
@@ -331,7 +345,10 @@ where
                     Some(incoming) => incoming,
                     None => continue,
                 },
-                Read::Binary => Incoming::Binary,
+                Read::Binary(bytes) => match reader.binary(bytes) {
+                    Some(incoming) => incoming,
+                    None => continue,
+                },
                 Read::Pong => Incoming::Pong,
                 Read::Closed(frame) => Incoming::Closed(frame),
             };

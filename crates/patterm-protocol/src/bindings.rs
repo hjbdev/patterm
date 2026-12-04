@@ -272,6 +272,7 @@ fn export_bindings() {
             workbench::WorkbenchSnapshot,
             workbench::ProjectWorkbench,
             workbench::WorkbenchProject,
+            workbench::RemoteProject,
             workbench::WorkbenchSince,
             workbench::WorkbenchRead,
             workbench::WorkbenchPatch,

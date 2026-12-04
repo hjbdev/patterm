@@ -72,27 +72,33 @@ pub fn api_routes(route: &mut Router) {
         route.get("/events", events::connect);
         route.post("/access/password", session::change_password);
         remote::routes(route);
-        browser::routes(route);
-        updates::routes(route);
-        settings::routes(route);
-        agents::routes(route);
-        agent_files::routes(route);
-        projects::routes(route);
-        processes::routes(route);
-        workbench::routes(route);
-        palette::routes(route);
-        notifications::routes(route);
-        worktrees::routes(route);
-        context::routes(route);
-        timers::routes(route);
-        routines::routes(route);
-        uploads::routes(route);
-        harnesses::routes(route);
-        search::routes(route);
-        figures::routes(route);
-        secrets::routes(route);
-        mcp_servers::routes(route);
         hosts::routes(route);
+        uploads::routes(route);
+        // A request naming a paired host's record runs there
+        // (`relay::allowlist::ROUTES` only).
+        route
+            .middleware(crate::relay::client::routes)
+            .group(|route| {
+                browser::routes(route);
+                updates::routes(route);
+                settings::routes(route);
+                agents::routes(route);
+                agent_files::routes(route);
+                projects::routes(route);
+                processes::routes(route);
+                workbench::routes(route);
+                palette::routes(route);
+                notifications::routes(route);
+                worktrees::routes(route);
+                context::routes(route);
+                timers::routes(route);
+                routines::routes(route);
+                harnesses::routes(route);
+                search::routes(route);
+                figures::routes(route);
+                secrets::routes(route);
+                mcp_servers::routes(route);
+            });
     });
 }
 
@@ -192,7 +198,11 @@ pub async fn require_sign_in(
     request: Request,
     next: Next,
 ) -> laravel::Result<Response> {
-    if !access.allows(request.header(header::COOKIE)) {
+    // `client.api` from a paired host, which its link authenticated.
+    let relayed = request
+        .extension::<crate::relay::serve::Relayed>()
+        .is_some();
+    if !relayed && !access.allows(request.header(header::COOKIE)) {
         return Err(laravel::abort_with(
             StatusCode::UNAUTHORIZED,
             "Sign in to Patterm",

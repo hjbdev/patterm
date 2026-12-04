@@ -4803,6 +4803,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "toml 0.8.23",
+ "tower",
  "tower-http 0.7.1",
  "tracing",
  "unicode-normalization",

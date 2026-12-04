@@ -9,6 +9,7 @@ use laravel::routing::Router;
 use patterm_protocol::uploads::{UploadQuery, Uploaded};
 
 use super::ApiQuery;
+use crate::pairing::Peers;
 use crate::uploads::{MAX_UPLOAD_BYTES, UploadError, Uploads};
 
 pub fn routes(route: &mut Router) {
@@ -19,25 +20,23 @@ pub fn routes(route: &mut Router) {
 
 async fn upload(
     uploads: Inject<Uploads>,
+    peers: Inject<Peers>,
     ApiQuery(query): ApiQuery<UploadQuery>,
     body: Body,
 ) -> laravel::Result<Json<Uploaded>> {
-    if query
-        .process_id
-        .as_deref()
-        .is_some_and(|id| id.contains(':'))
-    {
-        return Err(laravel::abort_with(
-            StatusCode::CONFLICT,
-            "Uploading to a paired host's agent is unavailable",
-        ));
-    }
+    // Over 10 MiB is refused here, before anything goes to a paired host.
     let bytes = axum::body::to_bytes(body, MAX_UPLOAD_BYTES)
         .await
         .map_err(|_| {
             laravel::abort_with(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large")
         })?;
     let name = query.name.as_deref().unwrap_or("attachment");
+    // A paired host's agent gets its file on its own machine.
+    if let Some(process_id) = query.process_id.as_deref()
+        && let Some(path) = crate::relay::client::upload(&peers, process_id, name, &bytes).await?
+    {
+        return Ok(Json(Uploaded { path }));
+    }
     let path = uploads
         .save(name, &bytes)
         .await

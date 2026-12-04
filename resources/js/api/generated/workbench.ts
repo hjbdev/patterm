@@ -50,6 +50,15 @@ timers: Array<Timer>, };
 export type ProjectsPatch = { remove?: Array<string>, add?: Array<Placed>, change?: Array<ProjectPatch>, order?: Array<string>, };
 
 /**
+ * A paired host's project linked to one of this host's.
+ */
+export type RemoteProject = { host: string,
+/**
+ * Qualified with the host's name.
+ */
+projectId: string, contextRevision: number, };
+
+/**
  * An agent session as the workbench shows it, with what its process is
  * doing. Field names are the TypeScript `SessionDto`'s.
  */
@@ -98,7 +107,11 @@ statusLabel: SessionStatusLabel | null, lastTitle: string | null, displayName: s
 /**
  * The name to show: chosen, then generated, then native.
  */
-title: string | null, model: string | null, reasoning: string | null, startedAt: string, exitedAt: string | null, };
+title: string | null, model: string | null, reasoning: string | null, startedAt: string, exitedAt: string | null,
+/**
+ * The paired host that runs it; absent for this host's own.
+ */
+host?: string, };
 
 /**
  * A status label as a session shows it, with who pinned it and when.
@@ -123,7 +136,11 @@ export type WorkbenchProject = {
  * Counts writes to the project's context: todos, scratchpads, links
  * and worktrees. Clients key cached context reads by it.
  */
-contextRevision: number, id: string, name: string,
+contextRevision: number,
+/**
+ * Paired hosts' projects linked to this one, whose records it shows.
+ */
+remotes?: Array<RemoteProject>, id: string, name: string,
 /**
  * The project's folder on the server.
  */
@@ -135,7 +152,11 @@ logo: string | null, kind: ProjectKind,
 /**
  * Snoozed until this time, holding its notifications.
  */
-snoozedUntil: string | null, };
+snoozedUntil: string | null,
+/**
+ * The paired host the project is on; absent for this host's own.
+ */
+host?: string, };
 
 /**
  * What a client lacks: nothing, the patches it missed, or the whole

@@ -11,7 +11,7 @@ import type { LaunchAgent, LaunchedAgent } from './generated/agents';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
 import type { CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, NotificationPage, NotificationRead, NotificationResolve, NotificationSettings, NotificationState, NotificationTested, NotificationsUpdated } from './generated/notifications';
 import type { PushPublicKey, PushSubscribe, PushSubscriptionSummary, PushUnsubscribe, PushUnsubscribed } from './generated/push';
-import type { HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted, TranscriptImage } from './generated/harnesses';
+import type { HarnessList, HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted, TranscriptImage } from './generated/harnesses';
 import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
@@ -66,8 +66,8 @@ export const settingsApi = {
   updateAppearance: (value: AppearanceSettings) => apiRequest<AppearanceSettings>('PUT', '/api/settings/appearance', value),
   // Each browser keeps its own layout and sidebar; the server's are fallbacks.
   layout: () => apiRequest<WorkspaceLayout>('GET', '/api/settings/layout'),
-  idleCompaction: () => apiRequest<IdleCompaction>('GET', '/api/settings/idle-compaction'),
-  updateIdleCompaction: (value: IdleCompactionSettings) => apiRequest<IdleCompactionSettings>('PUT', '/api/settings/idle-compaction', value)
+  idleCompaction: (host?: Host) => apiRequest<IdleCompaction>('GET', on('/api/settings/idle-compaction', host)),
+  updateIdleCompaction: (value: IdleCompactionSettings, host?: Host) => apiRequest<IdleCompactionSettings>('PUT', on('/api/settings/idle-compaction', host), value)
 };
 
 const project = (id: string) => `/api/projects/${encodeURIComponent(id)}`;
@@ -100,6 +100,14 @@ function query(params: object): string {
   }
   const text = search.toString();
   return text ? `?${text}` : '';
+}
+
+// A paired host's settings: the server relays a request naming `host` to
+// that host. Records name their host by their qualified IDs instead.
+export type Host = string | null | undefined;
+function on(path: string, host: Host): string {
+  if (!host) return path;
+  return `${path}${path.includes('?') ? '&' : '?'}host=${encodeURIComponent(host)}`;
 }
 
 export const processesApi = {
@@ -139,10 +147,10 @@ export const pushApi = {
 };
 
 export const statusLabelsApi = {
-  list: () => apiRequest<StatusLabelSettings>('GET', '/api/settings/status-labels'),
+  list: (host?: Host) => apiRequest<StatusLabelSettings>('GET', on('/api/settings/status-labels', host)),
   // Adds a label, or edits the one `id` names.
-  save: (input: SaveStatusLabel) => apiRequest<StatusLabelSettings>('POST', '/api/settings/status-labels', input),
-  remove: (labelId: string) => apiRequest<StatusLabelSettings>('DELETE', `/api/settings/status-labels/${id(labelId)}`)
+  save: (input: SaveStatusLabel, host?: Host) => apiRequest<StatusLabelSettings>('POST', on('/api/settings/status-labels', host), input),
+  remove: (labelId: string, host?: Host) => apiRequest<StatusLabelSettings>('DELETE', on(`/api/settings/status-labels/${id(labelId)}`, host))
 };
 
 // The Get started checklist. A refresh reads the shell's environment again
@@ -161,24 +169,24 @@ export const tabLayoutsApi = {
 
 // Settings → MCP servers.
 export const mcpServersApi = {
-  list: () => apiRequest<McpServerList>('GET', '/api/mcp-servers'),
+  list: (host?: Host) => apiRequest<McpServerList>('GET', on('/api/mcp-servers', host)),
   // Adds a server, or edits the one `id` names.
-  save: (input: SaveMcpServer) => apiRequest<McpServerView>('POST', '/api/mcp-servers', input),
-  remove: (serverId: string) => apiRequest<McpServerDeleted>('DELETE', `/api/mcp-servers/${id(serverId)}`),
-  importAll: () => apiRequest<McpImportResult>('POST', '/api/mcp-servers/import', {}),
-  test: (serverId: string) => apiRequest<McpTestResult>('POST', `/api/mcp-servers/${id(serverId)}/test`, {}),
-  startSignIn: (serverId: string, input: StartMcpSignIn) => apiRequest<McpSignInStart>('POST', `/api/mcp-servers/${id(serverId)}/sign-in`, input),
-  cancelSignIn: (serverId: string) => apiRequest<Record<string, never>>('DELETE', `/api/mcp-servers/${id(serverId)}/sign-in`),
-  signOut: (serverId: string) => apiRequest<Record<string, never>>('POST', `/api/mcp-servers/${id(serverId)}/sign-out`, {}),
+  save: (input: SaveMcpServer, host?: Host) => apiRequest<McpServerView>('POST', on('/api/mcp-servers', host), input),
+  remove: (serverId: string, host?: Host) => apiRequest<McpServerDeleted>('DELETE', on(`/api/mcp-servers/${id(serverId)}`, host)),
+  importAll: (host?: Host) => apiRequest<McpImportResult>('POST', on('/api/mcp-servers/import', host), {}),
+  test: (serverId: string, host?: Host) => apiRequest<McpTestResult>('POST', on(`/api/mcp-servers/${id(serverId)}/test`, host), {}),
+  startSignIn: (serverId: string, input: StartMcpSignIn, host?: Host) => apiRequest<McpSignInStart>('POST', on(`/api/mcp-servers/${id(serverId)}/sign-in`, host), input),
+  cancelSignIn: (serverId: string, host?: Host) => apiRequest<Record<string, never>>('DELETE', on(`/api/mcp-servers/${id(serverId)}/sign-in`, host)),
+  signOut: (serverId: string, host?: Host) => apiRequest<Record<string, never>>('POST', on(`/api/mcp-servers/${id(serverId)}/sign-out`, host), {}),
   // A redirect address the browser could not deliver, pasted back.
-  completeSignIn: (input: McpCallbackUrl) => apiRequest<McpSignedIn>('POST', '/api/mcp-sign-in/complete', input),
+  completeSignIn: (input: McpCallbackUrl, host?: Host) => apiRequest<McpSignedIn>('POST', on('/api/mcp-sign-in/complete', host), input),
   // Any pasted address: finished only when it is a Patterm sign-in's.
   pasteCallback: (input: McpCallbackUrl) => apiRequest<McpCallbackPaste>('POST', '/api/mcp-sign-in/paste', input),
   // `patterm` names Patterm's own tools.
-  toolPermissions: (serverKey: string, refresh = false) =>
-    apiRequest<McpToolPermissions>('GET', `/api/mcp-servers/${id(serverKey)}/tools${refresh ? '?refresh=true' : ''}`),
-  setToolPermission: (serverKey: string, input: SetMcpToolPermission) =>
-    apiRequest<Record<string, never>>('PUT', `/api/mcp-servers/${id(serverKey)}/tools`, input)
+  toolPermissions: (serverKey: string, refresh = false, host?: Host) =>
+    apiRequest<McpToolPermissions>('GET', on(`/api/mcp-servers/${id(serverKey)}/tools${refresh ? '?refresh=true' : ''}`, host)),
+  setToolPermission: (serverKey: string, input: SetMcpToolPermission, host?: Host) =>
+    apiRequest<Record<string, never>>('PUT', on(`/api/mcp-servers/${id(serverKey)}/tools`, host), input)
 };
 
 export const searchApi = {
@@ -210,14 +218,14 @@ export const contextApi = {
 
 // The Scheduled page's routines, in every project.
 export const routinesApi = {
-  list: () => apiRequest<RoutineList>('GET', '/api/routines'),
-  create: (input: RoutineChanges) => apiRequest<RoutineRecord>('POST', '/api/routines', input),
-  update: (routineId: string, changes: RoutineChanges) => apiRequest<RoutineRecord>('PUT', `/api/routines/${id(routineId)}`, changes),
-  delete: (routineId: string) => apiRequest<RoutineDeleted>('DELETE', `/api/routines/${id(routineId)}`),
-  runNow: (routineId: string) => apiRequest<RoutineRunRecord>('POST', `/api/routines/${id(routineId)}/run`),
-  runs: (routineId: string, limit?: number) => apiRequest<RoutineRuns>('GET', `/api/routines/${id(routineId)}/runs${query({ limit })}`),
-  log: (input: RoutineLogQuery = {}) => apiRequest<RoutineRuns>('GET', `/api/routine-runs${query(input)}`),
-  run: (runId: string) => apiRequest<RoutineRunRecord>('GET', `/api/routine-runs/${id(runId)}`)
+  list: (host?: Host) => apiRequest<RoutineList>('GET', on('/api/routines', host)),
+  create: (input: RoutineChanges, host?: Host) => apiRequest<RoutineRecord>('POST', on('/api/routines', host), input),
+  update: (routineId: string, changes: RoutineChanges, host?: Host) => apiRequest<RoutineRecord>('PUT', on(`/api/routines/${id(routineId)}`, host), changes),
+  delete: (routineId: string, host?: Host) => apiRequest<RoutineDeleted>('DELETE', on(`/api/routines/${id(routineId)}`, host)),
+  runNow: (routineId: string, host?: Host) => apiRequest<RoutineRunRecord>('POST', on(`/api/routines/${id(routineId)}/run`, host)),
+  runs: (routineId: string, limit?: number, host?: Host) => apiRequest<RoutineRuns>('GET', on(`/api/routines/${id(routineId)}/runs${query({ limit })}`, host)),
+  log: (input: RoutineLogQuery = {}, host?: Host) => apiRequest<RoutineRuns>('GET', on(`/api/routine-runs${query(input)}`, host)),
+  run: (runId: string, host?: Host) => apiRequest<RoutineRunRecord>('GET', on(`/api/routine-runs/${id(runId)}`, host))
 };
 
 const peer = (hostId: string) => `/api/hosts/peers/${id(hostId)}`;
@@ -243,10 +251,12 @@ export const timersApi = {
 export const harnessApi = {
   // Launches an agent for the user; its first message goes once it's ready.
   launch: (input: LaunchAgent) => apiRequest<LaunchedAgent>('POST', '/api/agents', input),
-  presets: () => apiRequest<HarnessPresetSettings>('GET', '/api/settings/harness-presets'),
-  updatePresets: (value: HarnessPresetSettings) => apiRequest<HarnessPresetSettings>('PUT', '/api/settings/harness-presets', value),
-  models: () => apiRequest<HarnessModelCatalog>('GET', '/api/harnesses/models'),
-  refreshModels: () => apiRequest<HarnessModelCatalog>('POST', '/api/harnesses/models/refresh'),
+  // Installed harnesses; the shell scan runs where the host is.
+  list: (host?: Host) => apiRequest<HarnessList>('GET', on('/api/harnesses', host)),
+  presets: (host?: Host) => apiRequest<HarnessPresetSettings>('GET', on('/api/settings/harness-presets', host)),
+  updatePresets: (value: HarnessPresetSettings, host?: Host) => apiRequest<HarnessPresetSettings>('PUT', on('/api/settings/harness-presets', host), value),
+  models: (host?: Host) => apiRequest<HarnessModelCatalog>('GET', on('/api/harnesses/models', host)),
+  refreshModels: (host?: Host) => apiRequest<HarnessModelCatalog>('POST', on('/api/harnesses/models/refresh', host)),
   // Restarts OpenCode's shared server with the installed CLI, interrupting
   // every running OpenCode turn.
   restartOpenCode: () => apiRequest<OpenCodeServiceRestarted>('POST', '/api/harnesses/opencode/restart'),
@@ -304,11 +314,11 @@ export const commandsApi = {
 // HTML figures: the switch, saved template versions, and the stored pages
 // and template pages the renderer draws.
 export const figuresApi = {
-  settings: () => apiRequest<FigureSettings>('GET', '/api/settings/figures'),
-  updateSettings: (value: FigureSettings) => apiRequest<FigureSettings>('PUT', '/api/settings/figures', value),
-  templates: () => apiRequest<TemplateHistory>('GET', '/api/settings/figure-templates'),
-  stored: (sha256: string) => apiRequest<StoredFigure>('GET', `/api/figures/${id(sha256)}`),
-  templatePage: (input: TemplatePageQuery) => apiRequest<TemplatePage>('GET', `/api/figure-templates/page${query(input)}`)
+  settings: (host?: Host) => apiRequest<FigureSettings>('GET', on('/api/settings/figures', host)),
+  updateSettings: (value: FigureSettings, host?: Host) => apiRequest<FigureSettings>('PUT', on('/api/settings/figures', host), value),
+  templates: (host?: Host) => apiRequest<TemplateHistory>('GET', on('/api/settings/figure-templates', host)),
+  stored: (sha256: string, host?: Host) => apiRequest<StoredFigure>('GET', on(`/api/figures/${id(sha256)}`, host)),
+  templatePage: (input: TemplatePageQuery, host?: Host) => apiRequest<TemplatePage>('GET', on(`/api/figure-templates/page${query(input)}`, host))
 };
 
 // Settings › Remote access. A saved change applies when the server restarts.
@@ -319,10 +329,10 @@ export const accessApi = {
 
 // Settings › About's updates on this server.
 export const updatesApi = {
-  state: () => apiRequest<UpdateState>('GET', '/api/settings/updates'),
-  updateSettings: (change: UpdateSettingsChange) => apiRequest<UpdateState>('PUT', '/api/settings/updates', change),
-  check: () => apiRequest<UpdateState>('POST', '/api/updates/check'),
-  apply: (version: string) => apiRequest<UpdateApplied>('POST', '/api/updates/apply', { confirmed: true, version })
+  state: (host?: Host) => apiRequest<UpdateState>('GET', on('/api/settings/updates', host)),
+  updateSettings: (change: UpdateSettingsChange, host?: Host) => apiRequest<UpdateState>('PUT', on('/api/settings/updates', host), change),
+  check: (host?: Host) => apiRequest<UpdateState>('POST', on('/api/updates/check', host)),
+  apply: (version: string, host?: Host) => apiRequest<UpdateApplied>('POST', on('/api/updates/apply', host), { confirmed: true, version })
 };
 
 // An agent's browser. Acting in it goes over the socket (lib/browser.ts).

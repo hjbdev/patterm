@@ -49,7 +49,11 @@ logo: string | null, kind: ProjectKind,
 /**
  * Snoozed until this time, holding its notifications.
  */
-snoozedUntil: string | null, };
+snoozedUntil: string | null,
+/**
+ * The paired host the project is on; absent for this host's own.
+ */
+host?: string, };
 
 export type ProjectKind = "workspace" | "personal";
 
