@@ -220,8 +220,9 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
 
 /// Starts a hibernated agent's CLI again under its own session, MCP
 /// identity and conversation, with the settings it last saved (TypeScript
-/// `HarnessLauncher.wakeIntegrated`). A failed wake leaves the rows as they
-/// are: the agent stays hibernated.
+/// `HarnessLauncher.wakeIntegrated`). It leaves `hibernatedAt` for the
+/// caller to clear once the agent is followed, so a failed wake, or a
+/// restart before it's followed, keeps it hibernated.
 pub async fn wake(session_id: &str) -> laravel::Result<()> {
     #[derive(db::FromRow)]
     struct Row {
@@ -339,8 +340,7 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
     let woken = db::connection(APP)?
         .query(
             "update sessions set resume_id = ?, runtime_state = json_set(
-               json_remove(coalesce(runtime_state, '{}'), '$.hibernatedAt'),
-               '$.hostKind', 'harness', '$.epoch', ?)
+               coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?)
              where id = ? and exited_at is null",
         )
         .bind(&info.native_id)

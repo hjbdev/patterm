@@ -646,11 +646,17 @@ impl Agents {
     }
 
     /// One driver call on a live agent. A hibernated agent wakes for it,
-    /// except to be interrupted, which it can't be, or asked for a title.
+    /// except to be interrupted, which it can't be, or for reads (a title,
+    /// a delivery, a task's output), which find nothing until it wakes.
     pub async fn command(&self, process_id: &str, command: Command) -> laravel::Result<Value> {
         let session_id = self.live(process_id)?;
-        if matches!(command, Command::Interrupt | Command::Title { .. })
-            && self.is_hibernated(process_id)
+        if matches!(
+            command,
+            Command::Interrupt
+                | Command::Title { .. }
+                | Command::Delivery { .. }
+                | Command::TaskOutput { .. }
+        ) && self.is_hibernated(process_id)
         {
             return Ok(Value::Null);
         }

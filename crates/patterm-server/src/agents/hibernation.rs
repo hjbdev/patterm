@@ -219,6 +219,11 @@ impl Agents {
         };
         self.wake(process_id, &asleep).await?;
         lock(&self.hibernation.asleep).remove(process_id);
+        // It's awake either way; a mark left behind only makes a restart
+        // wake it on first use.
+        if let Err(error) = clear_hibernated(&asleep.session_id).await {
+            tracing::warn!(%error, process = process_id, "a woken agent's hibernated mark stayed");
+        }
         self.touch(process_id);
         tracing::info!(process = process_id, "a hibernated agent woke");
         Ok(())
