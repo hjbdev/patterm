@@ -221,6 +221,19 @@ pub const ROUTES: &[Route] = &[
     route("PUT", "/api/settings/updates", "settings_updates_update"),
     route("POST", "/api/updates/check", "settings_updates_check"),
     route("POST", "/api/updates/apply", "settings_updates_apply"),
+    // BROWSER_TOOLS: notification settings and the test notice, reached by
+    // `?host=`. Phone push subscriptions stay on their own host.
+    route(
+        "GET",
+        "/api/settings/notifications",
+        "settings_notifications_get",
+    ),
+    route(
+        "PUT",
+        "/api/settings/notifications",
+        "settings_notifications_update",
+    ),
+    route("POST", "/api/notifications/test", "notifications_test"),
 ];
 
 /// A socket operation a paired host may send, as `client.socket`.
@@ -451,10 +464,18 @@ pub const TOOLS: &[Tool] = &[
     later("settings_summaries_get", "M7"),
     later("settings_summaries_update", "M7"),
     later("settings_summaries_test", "M7"),
-    // BROWSER_TOOLS: notification settings (no Rust route yet).
-    later("settings_notifications_get", "M5"),
-    later("settings_notifications_update", "M5"),
-    later("notifications_test", "M5"),
+    // BROWSER_TOOLS: notification settings and the test notice.
+    api(
+        "settings_notifications_get",
+        "GET",
+        "/api/settings/notifications",
+    ),
+    api(
+        "settings_notifications_update",
+        "PUT",
+        "/api/settings/notifications",
+    ),
+    api("notifications_test", "POST", "/api/notifications/test"),
     // BROWSER_TOOLS: compaction, plans and onboarding.
     api(
         "settings_idle_compaction_get",
@@ -752,4 +773,51 @@ pub fn encode_segment(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes())
         .collect::<String>()
         .replace('+', "%20")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_settings_relay_maps_to_the_typed_routes() {
+        for (method, path) in [
+            ("GET", "/api/settings/notifications"),
+            ("PUT", "/api/settings/notifications"),
+            ("POST", "/api/notifications/test"),
+        ] {
+            let (route, segments) = route_for(method, path).expect("the route is relayed");
+            assert!(segments.is_empty(), "{method} {path}");
+            assert_eq!((route.method, route.path), (method, path));
+        }
+        for (name, method, path) in [
+            (
+                "settings_notifications_get",
+                "GET",
+                "/api/settings/notifications",
+            ),
+            (
+                "settings_notifications_update",
+                "PUT",
+                "/api/settings/notifications",
+            ),
+            ("notifications_test", "POST", "/api/notifications/test"),
+        ] {
+            let entry = tool(name).expect("the tool is relayed");
+            assert!(
+                matches!(entry.replacement, Replacement::Route(actual_method, actual_path)
+                    if actual_method == method && actual_path == path),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn notification_settings_relay_is_default_deny() {
+        assert!(route_for("POST", "/api/settings/notifications").is_none());
+        assert!(route_for("DELETE", "/api/settings/notifications").is_none());
+        assert!(route_for("GET", "/api/notifications/test").is_none());
+        assert!(tool("settings_notifications_get ").is_none());
+        assert!(tool("notifications_test_extra").is_none());
+    }
 }

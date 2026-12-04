@@ -140,10 +140,10 @@ export const notificationsApi = {
   list: (input: NotificationListQuery = {}) => apiRequest<NotificationPage>('GET', `/api/notifications${query(input)}`),
   read: (input: NotificationRead) => apiRequest<NotificationsUpdated>('POST', '/api/notifications/read', input),
   resolve: (input: NotificationResolve) => apiRequest<NotificationsUpdated>('POST', '/api/notifications/resolve', input),
-  test: () => apiRequest<NotificationTested>('POST', '/api/notifications/test'),
-  settings: () => apiRequest<NotificationSettings>('GET', '/api/settings/notifications'),
+  test: (host?: Host) => apiRequest<NotificationTested>('POST', on('/api/notifications/test', host)),
+  settings: (host?: Host) => apiRequest<NotificationSettings>('GET', on('/api/settings/notifications', host)),
   // Saved whole, as Settings edits them.
-  updateSettings: (value: NotificationSettings) => apiRequest<NotificationSettings>('PUT', '/api/settings/notifications', value)
+  updateSettings: (value: NotificationSettings, host?: Host) => apiRequest<NotificationSettings>('PUT', on('/api/settings/notifications', host), value)
 };
 
 // Web Push to the owner's devices.
