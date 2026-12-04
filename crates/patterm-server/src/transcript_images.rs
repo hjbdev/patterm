@@ -4,12 +4,18 @@
 //! content-addressed, 0600 files in a 0700 directory, pruned after seven
 //! days or past 256 MiB) in `<data>/transcript-images`, which the server
 //! names when it starts a session. Rows carry only the hash, so images are
-//! served by hash, never by a server path.
+//! served by hash, never by a server path. Figures store their local
+//! images here too (`figures::images`), and the client reads both kinds
+//! through `GET /api/transcript-images/{sha256}`.
 
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use patterm_protocol::harnesses::TranscriptImage;
+use sha2::{Digest as _, Sha256};
+
+/// The largest image the store keeps.
+const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 
 const EXTENSIONS: [(&str, &str); 4] = [
     ("image/png", "png"),
@@ -31,22 +37,32 @@ pub fn is_hash(value: &str) -> bool {
 }
 
 /// The stored image with this hash, if it's still kept. Its bytes are
-/// checked again so a replaced file can't be served as something else.
+/// sniffed and hashed again, so a replaced file is never served as
+/// something else.
 pub async fn read(directory: &Path, sha256: &str) -> Option<TranscriptImage> {
     if !is_hash(sha256) {
         return None;
     }
     for (mime, extension) in EXTENSIONS {
-        let Ok(bytes) = tokio::fs::read(directory.join(format!("{sha256}.{extension}"))).await
-        else {
+        let filename = directory.join(format!("{sha256}.{extension}"));
+        let Ok(metadata) = tokio::fs::symlink_metadata(&filename).await else {
             continue;
         };
-        return (image_mime(&bytes) == Some(mime)).then(|| TranscriptImage {
+        if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
+            return None;
+        }
+        let bytes = tokio::fs::read(&filename).await.ok()?;
+        let intact = image_mime(&bytes) == Some(mime) && hex(&Sha256::digest(&bytes)) == sha256;
+        return intact.then(|| TranscriptImage {
             mime: mime.to_owned(),
             data: base64::engine::general_purpose::STANDARD.encode(&bytes),
         });
     }
     None
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The image type its first bytes say, as uploads are sniffed.

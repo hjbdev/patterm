@@ -260,7 +260,14 @@ async fn harness_settings_round_trip() {
         get("/api/harnesses".into()).await.assert_ok().assert_exact_json(json!({ "harnesses": [] }));
 
         let png = PNG.split_once(',').expect("data URL").1;
-        let hash = "ab".repeat(32);
+        let bytes = base64::engine::general_purpose::STANDARD.decode(png).expect("PNG");
+        let hash: String = sha2::Digest::finalize(sha2::Digest::chain_update(
+            <sha2::Sha256 as sha2::Digest>::new(),
+            &bytes,
+        ))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
         get(format!("/api/transcript-images/{hash}")).await.assert_status(404);
         std::fs::create_dir_all(&images).expect("image directory");
         std::fs::write(
@@ -276,6 +283,10 @@ async fn harness_settings_round_trip() {
         let other = "cd".repeat(32);
         std::fs::write(images.join(format!("{other}.png")), b"GIF89a....").expect("wrong type");
         get(format!("/api/transcript-images/{other}")).await.assert_status(404);
+        // Nor one whose bytes don't hash to its name.
+        let renamed = "ef".repeat(32);
+        std::fs::write(images.join(format!("{renamed}.png")), &bytes).expect("renamed");
+        get(format!("/api/transcript-images/{renamed}")).await.assert_status(404);
         get("/api/transcript-images/..%2Fapp.db".into()).await.assert_status(404);
         Ok::<_, laravel::Error>(())
     })
@@ -2263,6 +2274,59 @@ async fn notifications_round_trip() {
         Some("unknown Integrated agent: process_12")
     );
     mcp.stop();
+}
+
+/// The browser reads back what `html_render` stored: the page, its image,
+/// its video and the template pages it may draw.
+async fn figures_read_back(app: &Application, rendered: &serde_json::Value) {
+    // The MCP test's server listens on 48018.
+    let get = |path: String| app.get(path).header("host", "127.0.0.1:48018");
+    let sha256 = rendered["sha256"].as_str().expect("sha256");
+    let stored: serde_json::Value = get(format!("/api/figures/{sha256}"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(stored["page"]["id"], json!("media"));
+    assert_eq!(stored["images"], rendered["images"]);
+    assert_eq!(stored["videos"], rendered["videos"]);
+    get(format!("/api/figures/{}", "0".repeat(64)))
+        .await
+        .assert_status(404);
+    get("/api/figures/nope".into()).await.assert_status(404);
+
+    // A figure's images are transcript images, read the same way.
+    let image = rendered["images"]["pic.png"].as_str().expect("image");
+    let read: serde_json::Value = get(format!("/api/transcript-images/{image}"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(read["mime"], json!("image/png"));
+    get(format!("/api/figure-images/{image}"))
+        .await
+        .assert_status(404);
+
+    let video = rendered["videos"]["clip.mp4"].as_str().expect("video");
+    let response = get(format!("/api/figure-video/{video}")).await;
+    response
+        .assert_ok()
+        .assert_header("content-type", "video/mp4");
+    assert!(response.text().ends_with("mdatclip-mp4!"));
+    get(format!("/api/figure-video/{}", "0".repeat(64)))
+        .await
+        .assert_status(404);
+
+    get("/api/settings/figures".into())
+        .await
+        .assert_exact_json(json!({ "enabled": true }));
+    get("/api/settings/figure-templates".into())
+        .await
+        .assert_exact_json(json!({ "versions": [] }));
+    get("/api/figure-templates/page?name=Bad%20Name&version=1".into())
+        .await
+        .assert_status(422);
+    get("/api/figure-templates/page?name=status/none&version=1".into())
+        .await
+        .assert_status(404);
 }
 
 fn git(dir: &str, args: &[&str]) {

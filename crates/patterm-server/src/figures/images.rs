@@ -1,5 +1,6 @@
 //! Local images a figure shows, copied into the transcript image store
-//! (`<data>/transcript-images`), where the client reads them by hash.
+//! (`<data>/transcript-images`), where the client reads them by hash
+//! through `transcript_images::read` and `GET /api/transcript-images`.
 //!
 //! The layout is the TypeScript `TranscriptImageStore`'s: `<sha256>.<ext>`,
 //! 0600 files in a 0700 directory, kept seven days and 256 MiB. The
@@ -28,7 +29,7 @@ pub struct FigureImages {
 impl FigureImages {
     pub fn new(data_dir: &Path) -> Self {
         Self {
-            directory: data_dir.join("transcript-images"),
+            directory: crate::transcript_images::directory(data_dir),
             stored: AtomicU64::new(0),
         }
     }
@@ -87,42 +88,6 @@ impl FigureImages {
             prune(&self.directory).await;
         }
         Ok(())
-    }
-}
-
-const TYPES: [(&str, &str); 4] = [
-    ("png", "image/png"),
-    ("jpg", "image/jpeg"),
-    ("gif", "image/gif"),
-    ("webp", "image/webp"),
-];
-
-impl FigureImages {
-    /// The stored image with this hash and its content type, while it's
-    /// still kept. Its bytes are hashed again, so a replaced file is never
-    /// served as something else.
-    pub async fn read(&self, sha256: &str) -> Option<(Vec<u8>, &'static str)> {
-        if sha256.len() != 64
-            || !sha256
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return None;
-        }
-        for (extension, mime) in TYPES {
-            let filename = self.directory.join(format!("{sha256}.{extension}"));
-            let Ok(metadata) = tokio::fs::symlink_metadata(&filename).await else {
-                continue;
-            };
-            if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
-                return None;
-            }
-            let bytes = tokio::fs::read(&filename).await.ok()?;
-            let intact = image_extension(&bytes) == Some(extension)
-                && super::hex(&Sha256::digest(&bytes)) == sha256;
-            return intact.then_some((bytes, mime));
-        }
-        None
     }
 }
 

@@ -128,7 +128,9 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
         let files = SessionFiles::create(&config, &launched.session_id)
             .map_err(|error| failed(format!("the agent's files could not be written: {error}")))?;
         let saved = saved_settings(&plan, &launched.session_id).await?;
-        let mut launch = assemble(&config, &plan, &files, &identity, &saved)?;
+        // Agents hear about html_render only while figures are on.
+        let figures = crate::figures::enabled().await?;
+        let mut launch = assemble(&config, &plan, &files, &identity, &saved, figures)?;
         // A resumed OpenCode session goes on settling what it was tracking.
         if let (Launch::OpenCode(opencode), Some(resume)) = (&mut launch, &plan.resume) {
             opencode.tracked = super::opencode::tracked(&resume.resume_id).await?;
@@ -164,6 +166,7 @@ fn assemble(
     files: &SessionFiles,
     identity: &str,
     saved: &serde_json::Value,
+    figures: bool,
 ) -> laravel::Result<Launch> {
     let saved_text = |key: &str| {
         saved
@@ -180,7 +183,7 @@ fn assemble(
     let helper = Helper::of(config);
     let cwd = PathBuf::from(&plan.cwd);
     let env: Vec<(String, String)> = child_environment().into_iter().collect();
-    let context = context_for(&plan.session_role, &plan.project_id, &plan.harness, true);
+    let context = context_for(&plan.session_role, &plan.project_id, &plan.harness, figures);
     let resume_id = plan.resume.as_ref().map(|resume| resume.resume_id.clone());
     let io =
         |error: std::io::Error| failed(format!("the agent's files could not be written: {error}"));
