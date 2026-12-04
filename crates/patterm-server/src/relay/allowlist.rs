@@ -109,6 +109,19 @@ pub const ROUTES: &[Route] = &[
         "history_search",
     ),
     route("POST", "/api/history/resume", "history_resume"),
+    // The history page's read-only paths.
+    route(
+        "GET",
+        "/api/projects/{project}/history/families",
+        "history_families",
+    ),
+    route(
+        "GET",
+        "/api/history/conversations/{conversation}",
+        "history_get",
+    ),
+    route("GET", "/api/projects/{project}/media", "media_list"),
+    route("GET", "/api/projects/{project}/media/{sha256}", "media_get"),
     // BROWSER_TOOLS: search.
     route("GET", "/api/search", "search"),
     // BROWSER_TOOLS: figures.
@@ -614,9 +627,9 @@ pub const TOOLS: &[Tool] = &[
     later("agent_snooze", "M5"),
     later("agent_unsnooze", "M5"),
     later("agent_snooze_reminder_dismiss", "M5"),
-    // BROWSER_TOOLS: history and media. The picker's list, search and resume
-    // use the typed routes above; these tools and the page reads stay later,
-    // and a generic `/api/rpc` relay would widen this table.
+    // BROWSER_TOOLS: history and media. The picker and history page use the
+    // typed routes above; these remaining tools stay later, and a generic
+    // `/api/rpc` relay would widen this table.
     later("history_import", "M6"),
     later("history_import_status", "M6"),
     later("history_reset_imports", "M6"),
@@ -829,6 +842,13 @@ mod tests {
             ("GET", "/api/projects/project_a/history"),
             ("GET", "/api/projects/project_a/history/search"),
             ("POST", "/api/history/resume"),
+            ("GET", "/api/projects/project_a/history/families"),
+            ("GET", "/api/history/conversations/conversation_1"),
+            ("GET", "/api/projects/project_a/media"),
+            (
+                "GET",
+                "/api/projects/project_a/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
         ] {
             assert!(
                 route_for(method, path).is_some(),
@@ -840,9 +860,6 @@ mod tests {
             ("POST", "/api/history/reset-imports"),
             ("POST", "/api/history/delete"),
             ("PUT", "/api/settings/history"),
-            ("GET", "/api/projects/project_a/history/families"),
-            ("GET", "/api/history/conversations/conversation_1"),
-            ("GET", "/api/projects/project_a/media"),
             ("POST", "/api/rpc"),
         ] {
             assert!(
@@ -850,6 +867,9 @@ mod tests {
                 "{method} {path} must stay local"
             );
         }
+        assert!(route_for("GET", "/api/projects//history").is_none());
+        assert!(route_for("GET", "/api/history/conversations/").is_none());
+        assert!(route_for("GET", "/api/projects/project_a/media/").is_none());
     }
 
     #[test]

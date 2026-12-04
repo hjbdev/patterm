@@ -35,6 +35,7 @@ const ID_KEYS: &[&str] = &[
     "blocker_id",
     "timer_id",
     "conversation_id",
+    "conversationId",
     "parentConversationId",
     // A history resume's empty tab to replace, and the tab it did replace.
     "replace_process_id",
@@ -347,15 +348,25 @@ mod tests {
         let request = json!({
             "conversation_id": "workstation:conversation_1",
             "project_id": "project_local",
-            "replace_process_id": "workstation:process_9"
+            "replace_process_id": "workstation:process_9",
+            "anchor_message_id": "message_1"
         });
         assert_eq!(
             view.unqualify(request.clone()),
             json!({
                 "conversation_id": "conversation_1",
                 "project_id": "project_remote",
-                "replace_process_id": "process_9"
+                "replace_process_id": "process_9",
+                "anchor_message_id": "message_1"
             })
+        );
+        let raw_anchor = json!({ "anchor_message_id": "message_1" });
+        assert_eq!(view.unqualify(raw_anchor.clone()), raw_anchor);
+        let mut names = Vec::new();
+        prefixes(&raw_anchor, &mut names);
+        assert!(
+            names.is_empty(),
+            "a conversation-local anchor names no host"
         );
         assert!(!routes_onward(&view.unqualify(request)));
         assert_eq!(
@@ -372,6 +383,53 @@ mod tests {
                 "name": "Resumed"
             })
         );
+    }
+
+    #[test]
+    fn a_history_page_reply_scopes_conversations_and_media() {
+        let view = view();
+        let page = view.qualify(json!({
+            "conversation": { "id": "conversation_1", "project_id": "project_remote" },
+            "messages": [{
+                "id": "message_1",
+                "conversation_id": "conversation_1",
+                "media": [{ "sha256": "a".repeat(64), "mime": "image/png" }]
+            }]
+        }));
+        assert_eq!(page["conversation"]["id"], "workstation:conversation_1");
+        assert_eq!(page["conversation"]["project_id"], "project_local");
+        assert_eq!(
+            page["messages"][0]["id"], "message_1",
+            "a message row is scoped by its conversation"
+        );
+        assert_eq!(
+            page["messages"][0]["conversation_id"],
+            "workstation:conversation_1"
+        );
+        assert_eq!(
+            page["messages"][0]["media"][0]["sha256"],
+            format!("workstation:{}", "a".repeat(64))
+        );
+        let media = view.qualify(json!({
+            "items": [{
+                "sha256": "b".repeat(64),
+                "conversationId": "conversation_1",
+                "sessionId": "session_2",
+                "messageId": "message_3"
+            }],
+            "total": 1
+        }));
+        assert_eq!(
+            media["items"][0]["sha256"],
+            format!("workstation:{}", "b".repeat(64))
+        );
+        assert_eq!(
+            media["items"][0]["conversationId"],
+            "workstation:conversation_1"
+        );
+        assert_eq!(media["items"][0]["sessionId"], "workstation:session_2");
+        // A message anchor is scoped by its conversation, not host-qualified.
+        assert_eq!(media["items"][0]["messageId"], "message_3");
     }
 
     #[test]
