@@ -10,10 +10,13 @@ const { outputText } = ts.transpileModule(source, { compilerOptions: { target: t
 
 function load() {
   const reads = [];
-  const window = { patterm: { call: (name, args) => new Promise((resolve) => reads.push({ name, args, resolve })) } };
+  const read = (name, args) => new Promise((resolve) => reads.push({ name, args, resolve }));
+  const window = { patterm: { call: read } };
+  // Local worktrees read through the typed API; paired hosts' through the bridge.
+  const worktreesApi = { diff: (worktreeId, scope) => read('diff_current', { worktree_id: worktreeId, scope }) };
   const document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
   const teardown = [];
-  const modules = { vue: { ...vue, onMounted: () => {}, onBeforeUnmount: (callback) => teardown.push(callback) }, '../lib/worktreeDiff': {} };
+  const modules = { vue: { ...vue, onMounted: () => {}, onBeforeUnmount: (callback) => teardown.push(callback) }, '../lib/worktreeDiff': {}, '../api/client': { worktreesApi } };
   const exports = {};
   new Function('exports', 'require', 'window', 'document', 'localStorage', outputText)(exports, (name) => modules[name], window, document, { getItem: () => null, setItem() {} });
   return { useWorktreeDiffTotals: exports.useWorktreeDiffTotals, reads, unmount: () => teardown.splice(0).forEach((callback) => callback()) };
