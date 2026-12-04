@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pasting an MCP sign-in redirect works again on TypeScript-served pages and Electron, which use the TypeScript server's hidden callback action instead of the Rust typed route. Unhandled or failed pastes still paste normally.
 - A queued assistant message and its folded report callback now follow a restart that resumes the same native thread, and flush once the replacement is idle; boot reattachment stores the host's acknowledged native ID even when no instruction digest exists.
 - `send_message` accepts a local process ID written with this host's own prefix, while still routing paired-host addresses remotely.
 - In the Rust server, bots retain their instructions when waking and inherit earlier sessions’ timers when reattached after a server restart. Concurrent bot settings saves reject stale bot lists. Resumed Codex bots apply changed instructions before their next prompt. A Codex thread that was never saved starts fresh instead of blocking every restart or hibernated wake, and a failed bot restart keeps its pending output watches until a retry or an explicit stop. A Start refused during harness discovery leaves restored timers held, and explicitly stopping or closing a bot process discards its output watches, including paused ones. Turning a bot off does the same when its native process had already exited by itself.

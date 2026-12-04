@@ -202,6 +202,11 @@ export const tabLayoutsApi = {
   save: (scope: string, input: SaveTabLayout) => apiRequest<StoredTabLayout>('PUT', `/api/settings/tab-layouts/${id(scope)}`, input)
 };
 
+// The TypeScript server's hidden callback action also names what handled the
+// paste; the Rust route reports the same handled flag and server name.
+export type LegacyMcpCallbackPaste = { handled: false } | { handled: true; kind: 'patterm'; name?: string };
+export type McpCallbackPasteResult = McpCallbackPaste | LegacyMcpCallbackPaste;
+
 // Settings → MCP servers.
 export const mcpServersApi = {
   list: (host?: Host) => apiRequest<McpServerList>('GET', on('/api/mcp-servers', host)),
@@ -216,7 +221,9 @@ export const mcpServersApi = {
   // A redirect address the browser could not deliver, pasted back.
   completeSignIn: (input: McpCallbackUrl, host?: Host) => apiRequest<McpSignedIn>('POST', on('/api/mcp-sign-in/complete', host), input),
   // Any pasted address: finished only when it is a Patterm sign-in's.
-  pasteCallback: (input: McpCallbackUrl) => apiRequest<McpCallbackPaste>('POST', '/api/mcp-sign-in/paste', input),
+  pasteCallback: (input: McpCallbackUrl): Promise<McpCallbackPasteResult> => typedApi()
+    ? apiRequest<McpCallbackPaste>('POST', '/api/mcp-sign-in/paste', input)
+    : legacy<LegacyMcpCallbackPaste>('mcp_callback_paste', input),
   // `patterm` names Patterm's own tools.
   toolPermissions: (serverKey: string, refresh = false, host?: Host) =>
     apiRequest<McpToolPermissions>('GET', on(`/api/mcp-servers/${id(serverKey)}/tools${refresh ? '?refresh=true' : ''}`, host)),
