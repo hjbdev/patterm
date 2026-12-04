@@ -60,6 +60,8 @@ pub enum ServerEvent {
     TerminalClientRequest(TerminalClipboard),
     /// An Integrated agent's conversation changed. Sent to its subscribers.
     ConversationEvents(crate::agents::ConversationEvents),
+    /// Notification records changed. Clients update badges and show toasts.
+    NotificationsChanged(Box<crate::notifications::NotificationChange>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]

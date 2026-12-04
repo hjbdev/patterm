@@ -11,8 +11,10 @@ pub(crate) mod browser;
 mod context;
 mod events;
 mod figures;
-mod frontend;
+pub(crate) mod frontend;
 mod harnesses;
+mod mcp_servers;
+mod notifications;
 mod palette;
 mod processes;
 mod projects;
@@ -75,7 +77,16 @@ pub fn api_routes(route: &mut Router) {
         processes::routes(route);
         workbench::routes(route);
         palette::routes(route);
+        notifications::routes(route);
+        worktrees::routes(route);
+        context::routes(route);
+        timers::routes(route);
+        uploads::routes(route);
         harnesses::routes(route);
+        search::routes(route);
+        figures::routes(route);
+        secrets::routes(route);
+        mcp_servers::routes(route);
     });
 }
 

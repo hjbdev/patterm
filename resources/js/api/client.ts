@@ -3,11 +3,15 @@
 // patterm-protocol` rewrites.
 import type { AgentCloseAnswer, AgentCommand, AgentConfigure, AgentRestart, AgentRestarted, AgentConversation, AgentDelivery, AgentFormReply, AgentGoal, AgentNew, AgentNewStarted, AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentSend, AgentSent, AgentTask, FilesQuery, TaskOutputQuery, WorktreeFile } from './generated/agents';
 import type { OlderPage } from './generated/conversation';
+import type { RemoteAccess, RemoteAccessSaved, RemoteAccessView } from './generated/remote';
+import type { UpdateApplied, UpdateSettingsChange, UpdateState } from './generated/updates';
+import type { BrowserFrame, BrowserState } from './generated/browser';
 import type { ApiError } from './generated/error';
 import type { LaunchAgent, LaunchedAgent } from './generated/agents';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
 import type { CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, NotificationPage, NotificationRead, NotificationResolve, NotificationState, NotificationsUpdated } from './generated/notifications';
 import type { HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted, TranscriptImage } from './generated/harnesses';
+import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
@@ -97,7 +101,9 @@ export const processesApi = {
   restart: (processId: string) => apiRequest<CreatedProcess>('POST', `/api/processes/${id(processId)}/restart`, {}),
   stop: (processId: string) => apiRequest<StoppedProcess>('POST', `/api/processes/${id(processId)}/stop`, {}),
   close: (processId: string) => apiRequest<ClosedProcesses>('POST', `/api/processes/${id(processId)}/close`, {}),
-  answerCloseRequest: (processId: string, input: CloseRequestAnswer) => apiRequest<CloseRequestAnswered>('POST', `/api/processes/${id(processId)}/close-request`, input)
+  answerCloseRequest: (processId: string, input: CloseRequestAnswer) => apiRequest<CloseRequestAnswered>('POST', `/api/processes/${id(processId)}/close-request`, input),
+  // Pins a status label, by id or name, on an agent, or clears it with null.
+  setStatusLabel: (processId: string, label: string | null) => apiRequest<PinnedStatusLabel>('PUT', `/api/processes/${id(processId)}/status-label`, { label })
 };
 
 export const notificationsApi = {
@@ -105,6 +111,73 @@ export const notificationsApi = {
   list: (input: NotificationListQuery = {}) => apiRequest<NotificationPage>('GET', `/api/notifications${query(input)}`),
   read: (input: NotificationRead) => apiRequest<NotificationsUpdated>('POST', '/api/notifications/read', input),
   resolve: (input: NotificationResolve) => apiRequest<NotificationsUpdated>('POST', '/api/notifications/resolve', input)
+};
+
+export const statusLabelsApi = {
+  list: () => apiRequest<StatusLabelSettings>('GET', '/api/settings/status-labels'),
+  // Adds a label, or edits the one `id` names.
+  save: (input: SaveStatusLabel) => apiRequest<StatusLabelSettings>('POST', '/api/settings/status-labels', input),
+  remove: (labelId: string) => apiRequest<StatusLabelSettings>('DELETE', `/api/settings/status-labels/${id(labelId)}`)
+};
+
+// The owner's tab layouts, one per scope. A save names the revision it
+// edited and is refused (409) if another client saved since.
+export const tabLayoutsApi = {
+  get: (scope: string) => apiRequest<StoredTabLayout>('GET', `/api/settings/tab-layouts/${id(scope)}`),
+  save: (scope: string, input: SaveTabLayout) => apiRequest<StoredTabLayout>('PUT', `/api/settings/tab-layouts/${id(scope)}`, input)
+};
+
+// Settings → MCP servers.
+export const mcpServersApi = {
+  list: () => apiRequest<McpServerList>('GET', '/api/mcp-servers'),
+  // Adds a server, or edits the one `id` names.
+  save: (input: SaveMcpServer) => apiRequest<McpServerView>('POST', '/api/mcp-servers', input),
+  remove: (serverId: string) => apiRequest<McpServerDeleted>('DELETE', `/api/mcp-servers/${id(serverId)}`),
+  importAll: () => apiRequest<McpImportResult>('POST', '/api/mcp-servers/import', {}),
+  test: (serverId: string) => apiRequest<McpTestResult>('POST', `/api/mcp-servers/${id(serverId)}/test`, {}),
+  startSignIn: (serverId: string, input: StartMcpSignIn) => apiRequest<McpSignInStart>('POST', `/api/mcp-servers/${id(serverId)}/sign-in`, input),
+  cancelSignIn: (serverId: string) => apiRequest<Record<string, never>>('DELETE', `/api/mcp-servers/${id(serverId)}/sign-in`),
+  signOut: (serverId: string) => apiRequest<Record<string, never>>('POST', `/api/mcp-servers/${id(serverId)}/sign-out`, {}),
+  // A redirect address the browser could not deliver, pasted back.
+  completeSignIn: (input: McpCallbackUrl) => apiRequest<McpSignedIn>('POST', '/api/mcp-sign-in/complete', input),
+  // Any pasted address: finished only when it is a Patterm sign-in's.
+  pasteCallback: (input: McpCallbackUrl) => apiRequest<McpCallbackPaste>('POST', '/api/mcp-sign-in/paste', input),
+  // `patterm` names Patterm's own tools.
+  toolPermissions: (serverKey: string, refresh = false) =>
+    apiRequest<McpToolPermissions>('GET', `/api/mcp-servers/${id(serverKey)}/tools${refresh ? '?refresh=true' : ''}`),
+  setToolPermission: (serverKey: string, input: SetMcpToolPermission) =>
+    apiRequest<Record<string, never>>('PUT', `/api/mcp-servers/${id(serverKey)}/tools`, input)
+};
+
+export const searchApi = {
+  search: (input: SearchQuery) => apiRequest<SearchResponse>('GET', `/api/search${query(input)}`)
+};
+
+// An agent's secrets, without values. The owner answers them over the
+// socket (`patterm:secrets:save` and `patterm:secrets:remove`).
+export const secretsApi = {
+  list: (processId: string) => apiRequest<SessionSecrets>('GET', `/api/processes/${id(processId)}/secrets`)
+};
+
+export const worktreesApi = {
+  list: (projectId: string) => apiRequest<WorktreeList>('GET', `/api/projects/${id(projectId)}/worktrees`),
+  create: (projectId: string, input: CreateWorktree) => apiRequest<CreatedWorktree>('POST', `/api/projects/${id(projectId)}/worktrees`, input),
+  link: (projectId: string, input: LinkWorktree) => apiRequest<CreatedWorktree>('POST', `/api/projects/${id(projectId)}/worktrees/link`, input),
+  abandon: (worktreeId: string) => apiRequest<AbandonedWorktree>('DELETE', `/api/worktrees/${id(worktreeId)}`),
+  diff: (worktreeId: string, scope: DiffScope) => apiRequest<DiffSummary>('GET', `/api/worktrees/${id(worktreeId)}/diff${query({ scope })}`),
+  diffFile: (worktreeId: string, scope: DiffScope, path: string) => apiRequest<DiffFileContents>('GET', `/api/worktrees/${id(worktreeId)}/diff/file${query({ path, scope })}`)
+};
+
+// The project context operations, such as `todo_create` or
+// `session_context`, run as the owner. Their arguments and replies are the
+// MCP tools' (see ./generated/context).
+export const contextApi = {
+  run: <T>(projectId: string, operation: string, args: Record<string, unknown> = {}) =>
+    apiRequest<T>('POST', `/api/projects/${id(projectId)}/context/${id(operation)}`, args)
+};
+
+export const timersApi = {
+  set: (input: SetTimer) => apiRequest<Timer>('POST', '/api/timers', input)
 };
 
 export const harnessApi = {

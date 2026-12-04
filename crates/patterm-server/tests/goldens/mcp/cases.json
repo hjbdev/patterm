@@ -430,6 +430,250 @@
   "setup": "update mcp_tool_permissions set policy = 'allow'; update sessions set process_id = 'process_10' where id = 'session_orch'; update sessions set exited_at = '2026-12-01T02:00:00.000Z' where id = 'session_child'"
  },
  {
+  "name": "worktree_list orchestrator",
+  "setup": "insert into worktrees (id, project_id, repo_path, worktree_path, branch, created_by, created_at) values ('worktree_alpha', 'project_alpha', '/srv/alpha', '/srv/alpha', 'main', 'user', '2026-12-01T02:00:00.000Z'), ('worktree_alpha2', 'project_alpha', '/srv/alpha', '/srv/alpha/.worktrees/two', 'patterm/two', 'user', '2026-12-01T02:00:01.000Z'), ('worktree_beta', 'project_beta', '/srv/beta', '/srv/beta', null, 'user', '2026-12-01T02:00:02.000Z')",
+  "request": {
+   "tool": "worktree_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "worktree_list another project",
+  "request": {
+   "tool": "worktree_list",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_beta"
+   }
+  }
+ },
+ {
+  "name": "worktree_attach orchestrator",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha2"
+   }
+  }
+ },
+ {
+  "name": "worktree_attach again",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha2"
+   }
+  }
+ },
+ {
+  "name": "worktree_attach another project's worktree",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_beta"
+   }
+  }
+ },
+ {
+  "name": "worktree_attach another project's session",
+  "request": {
+   "tool": "worktree_attach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha",
+    "session_id": "session_beta"
+   }
+  }
+ },
+ {
+  "name": "diff_current another project's worktree",
+  "request": {
+   "tool": "diff_current",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_beta"
+   }
+  }
+ },
+ {
+  "name": "diff_file in a linked worktree that is gone",
+  "request": {
+   "tool": "diff_file",
+   "identity": "identity-orch",
+   "args": {
+    "path": "README.md"
+   }
+  }
+ },
+ {
+  "name": "worktree_detach orchestrator",
+  "request": {
+   "tool": "worktree_detach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha2"
+   }
+  }
+ },
+ {
+  "name": "worktree_detach own worktree",
+  "setup": "update sessions set worktree_id = 'worktree_alpha' where id = 'session_orch'",
+  "request": {
+   "tool": "worktree_detach",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_alpha"
+   }
+  }
+ },
+ {
+  "name": "worktree_abandon another project's worktree",
+  "request": {
+   "tool": "worktree_abandon",
+   "identity": "identity-orch",
+   "args": {
+    "worktree_id": "worktree_beta"
+   }
+  }
+ },
+ {
+  "name": "timer_list empty",
+  "request": {
+   "tool": "timer_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "timer_cancel unknown timer",
+  "request": {
+   "tool": "timer_cancel",
+   "identity": "identity-orch",
+   "args": {
+    "timer_id": "timer_missing"
+   }
+  }
+ },
+ {
+  "name": "timer_fire_when_idle_any another project's process",
+  "request": {
+   "tool": "timer_fire_when_idle_any",
+   "identity": "identity-orch",
+   "args": {
+    "watched": [
+     "process_13"
+    ],
+    "body": "wake"
+   }
+  }
+ },
+ {
+  "name": "timer_fire_when_reported_all bad input",
+  "request": {
+   "tool": "timer_fire_when_reported_all",
+   "identity": "identity-orch",
+   "args": {
+    "watched": [],
+    "body": "wake"
+   }
+  }
+ },
+ {
+  "name": "wait_for_pattern another project's process",
+  "request": {
+   "tool": "wait_for_pattern",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_13",
+    "pattern": "ready"
+   }
+  }
+ },
+ {
+  "name": "list_processes orchestrator",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "list_processes commands",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "kind": "command",
+    "status": "all"
+   }
+  }
+ },
+ {
+  "name": "list_processes limit",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "get_process_status agent",
+  "request": {
+   "tool": "get_process_status",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_10"
+   }
+  }
+ },
+ {
+  "name": "get_process_ports agent",
+  "request": {
+   "tool": "get_process_ports",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_10"
+   }
+  }
+ },
+ {
+  "name": "stop_process another project's process",
+  "request": {
+   "tool": "stop_process",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_13"
+   }
+  }
+ },
+ {
+  "name": "rename_process command",
+  "request": {
+   "tool": "rename_process",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_12",
+    "name": "shell two"
+   }
+  }
+ },
+ {
+  "name": "list_processes after rename",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "kind": "command"
+   }
+  }
+ },
+ {
   "name": "notification_list empty",
   "request": {
    "tool": "notification_list",
@@ -713,6 +957,2236 @@
     "process_id": "process_11",
     "before": "eyJrIjoibGl2ZSIsImIiOm51bGwsImlkIjpudWxsfQ"
    }
+  }
+ },
+ {
+  "name": "todo_list orchestrator",
+  "setup": "update processes set updated_at = '2026-12-01T01:00:01.000Z' where id = 'process_11'; delete from timeline_events where id = 'event_report'; insert into todos (id, project_id, title, notes, status, priority, revision, created_at, updated_at, completed_at, created_by_actor) values ('todo_a', 'project_alpha', 'Write the parser', 'Use the grammar', 'open', 'high', 1, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z', null, 'user'), ('todo_b', 'project_alpha', 'Review the parser', '', 'backlog', 'medium', 3, '2026-12-01T02:00:01.000Z', '2026-12-01T02:00:05.000Z', null, 'session_orch'), ('todo_c', 'project_alpha', 'Ship it', '', 'completed', 'low', 2, '2026-12-01T02:00:02.000Z', '2026-12-01T02:00:03.000Z', '2026-12-01T02:00:03.000Z', 'user'), ('todo_beta', 'project_beta', 'Beta work', '', 'open', 'medium', 1, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z', null, 'user'); insert into todo_dependencies (todo_id, blocker_id) values ('todo_b', 'todo_a'); insert into todo_assignments (todo_id, assignee_id, session_id) values ('todo_a', 'session_orch', 'session_orch'), ('todo_a', 'user', null); insert into todo_leases (todo_id, holder_actor, holder_session_id, token, expires_at) values ('todo_a', 'session_orch', 'session_orch', '11111111-1111-1111-1111-111111111111', 4102444800000); insert into scratchpads (id, project_id, title, body, status, revision, created_at, updated_at, created_by_actor) values ('scratchpad_a', 'project_alpha', 'Plan', '# Plan' || char(10) || 'intro' || char(10) || '## Steps' || char(10) || 'one' || char(10) || 'two' || char(10) || '####### not a heading', 'active', 2, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:04.000Z', 'user'), ('scratchpad_b', 'project_alpha', 'Old notes', 'old', 'archived', 1, '2026-12-01T02:00:01.000Z', '2026-12-01T02:00:01.000Z', 'session_orch'); insert into session_scratchpads (session_id, scratchpad_id) values ('session_orch', 'scratchpad_a'); insert into external_references (id, project_id, url, provider, resource_type, external_id, identifier, title, revision, created_at, updated_at) values ('reference_a', 'project_alpha', 'https://github.com/o/r/pull/1', 'github', 'pull_request', null, '#1', 'The PR', 1, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z'); insert into session_references (session_id, reference_id) values ('session_orch', 'reference_a'); insert into decisions (id, project_id, session_id, created_by_actor, phase, decision, why, evidence, result, supersedes_id, created_at) values ('decision_a', 'project_alpha', 'session_orch', 'session_orch', 'plan', 'Use FTS5', 'It is fast', 'src/search.rs:10', 'kept', null, '2026-12-01T02:00:00.000Z'), ('decision_b', 'project_alpha', null, 'user', 'review', 'Keep the API', 'Clients use it', 'https://example.com/review', 'kept', null, '2026-12-01T02:00:01.000Z')",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "todo_list blocked",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "blocked": true
+   }
+  }
+ },
+ {
+  "name": "todo_list filtered",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "assignee_id": "user",
+    "query": "PARSER",
+    "status": "open",
+    "priority": "high"
+   }
+  }
+ },
+ {
+  "name": "todo_list page",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 1,
+    "offset": 1
+   }
+  }
+ },
+ {
+  "name": "todo_get with a blocker",
+  "request": {
+   "tool": "todo_get",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  }
+ },
+ {
+  "name": "todo_get with a lease",
+  "request": {
+   "tool": "todo_get",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a"
+   }
+  }
+ },
+ {
+  "name": "todo_get another project's todo",
+  "request": {
+   "tool": "todo_get",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_beta"
+   }
+  }
+ },
+ {
+  "name": "todo_update stale revision",
+  "request": {
+   "tool": "todo_update",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "revision": 5,
+    "title": "x"
+   }
+  }
+ },
+ {
+  "name": "todo_dependency_add cycle",
+  "request": {
+   "tool": "todo_dependency_add",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "blocker_id": "todo_b"
+   }
+  }
+ },
+ {
+  "name": "todo_dependency_add itself",
+  "request": {
+   "tool": "todo_dependency_add",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "blocker_id": "todo_a"
+   }
+  }
+ },
+ {
+  "name": "todo_delete a blocker",
+  "request": {
+   "tool": "todo_delete",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "revision": 1
+   }
+  }
+ },
+ {
+  "name": "todo_update complete",
+  "request": {
+   "tool": "todo_update",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "revision": 1,
+    "status": "completed",
+    "title": "  Write the parser  "
+   }
+  }
+ },
+ {
+  "name": "todo_lease_acquire completed",
+  "request": {
+   "tool": "todo_lease_acquire",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a"
+   }
+  }
+ },
+ {
+  "name": "todo_lease_acquire",
+  "request": {
+   "tool": "todo_lease_acquire",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "ttl_seconds": 60
+   }
+  }
+ },
+ {
+  "name": "todo_lease_acquire held",
+  "request": {
+   "tool": "todo_lease_acquire",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  }
+ },
+ {
+  "name": "todo_lease_release wrong token",
+  "request": {
+   "tool": "todo_lease_release",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "token": "22222222-2222-2222-2222-222222222222"
+   }
+  }
+ },
+ {
+  "name": "todo_lease_release bad token",
+  "request": {
+   "tool": "todo_lease_release",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "token": "nope"
+   }
+  }
+ },
+ {
+  "name": "todo_lease_revoke by an agent",
+  "request": {
+   "tool": "todo_lease_revoke",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  }
+ },
+ {
+  "name": "todo_create blank title",
+  "request": {
+   "tool": "todo_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": "   "
+   }
+  }
+ },
+ {
+  "name": "todo_create assigned in another project",
+  "request": {
+   "tool": "todo_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": "Lost",
+    "assignee_id": "session_beta"
+   }
+  }
+ },
+ {
+  "name": "todo_create",
+  "request": {
+   "tool": "todo_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": " New ",
+    "priority": "high",
+    "assignee_id": "user",
+    "notes": "n"
+   }
+  }
+ },
+ {
+  "name": "todo_assign self",
+  "request": {
+   "tool": "todo_assign",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  }
+ },
+ {
+  "name": "todo_unassign nobody",
+  "request": {
+   "tool": "todo_unassign",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "assignee_id": "session_child"
+   }
+  }
+ },
+ {
+  "name": "todo_list after creating",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 100
+   }
+  }
+ },
+ {
+  "name": "scratchpad_list",
+  "request": {
+   "tool": "scratchpad_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "scratchpad_list archived",
+  "request": {
+   "tool": "scratchpad_list",
+   "identity": "identity-orch",
+   "args": {
+    "status": "archived",
+    "query": "OLD"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_get headings",
+  "request": {
+   "tool": "scratchpad_get",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "mode": "headings",
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "scratchpad_get content page",
+  "request": {
+   "tool": "scratchpad_get",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "mode": "content",
+    "offset": 1,
+    "limit": 2
+   }
+  }
+ },
+ {
+  "name": "scratchpad_get past the end",
+  "request": {
+   "tool": "scratchpad_get",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "offset": 50
+   }
+  }
+ },
+ {
+  "name": "scratchpad_append",
+  "request": {
+   "tool": "scratchpad_append",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "body": "\nthree"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_update stale revision",
+  "request": {
+   "tool": "scratchpad_update",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "revision": 2,
+    "status": "archived"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_update archive",
+  "request": {
+   "tool": "scratchpad_update",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "revision": 3,
+    "status": "archived",
+    "title": "Plan v2"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_attach",
+  "request": {
+   "tool": "scratchpad_attach",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_b"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_detach",
+  "request": {
+   "tool": "scratchpad_detach",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_create for another project's session",
+  "request": {
+   "tool": "scratchpad_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": "Lost",
+    "session_id": "session_beta"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_delete stale revision",
+  "request": {
+   "tool": "scratchpad_delete",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_b",
+    "revision": 9
+   }
+  }
+ },
+ {
+  "name": "scratchpad_delete",
+  "request": {
+   "tool": "scratchpad_delete",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_b",
+    "revision": 1
+   }
+  }
+ },
+ {
+  "name": "reference_attach canonical URL",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "HTTPS://Example.COM:443/a/../b?q=1#frag",
+    "resource_type": "preview",
+    "title": "Preview"
+   }
+  }
+ },
+ {
+  "name": "reference_attach same URL to a todo",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "todo",
+    "target_id": "todo_b",
+    "url": "https://example.com/b?q=1#frag",
+    "title": "Ignored"
+   }
+  }
+ },
+ {
+  "name": "reference_attach FTP",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "ftp://example.com/x"
+   }
+  }
+ },
+ {
+  "name": "reference_attach credentials",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "https://user:pw@example.com/"
+   }
+  }
+ },
+ {
+  "name": "reference_attach not a URL",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "not a url"
+   }
+  }
+ },
+ {
+  "name": "reference_attach todo without target",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "todo",
+    "url": "https://example.com/"
+   }
+  }
+ },
+ {
+  "name": "reference_list session",
+  "request": {
+   "tool": "reference_list",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session"
+   }
+  }
+ },
+ {
+  "name": "reference_update taken URL",
+  "request": {
+   "tool": "reference_update",
+   "identity": "identity-orch",
+   "args": {
+    "reference_id": "reference_a",
+    "revision": 1,
+    "url": "https://EXAMPLE.com/b?q=1#frag"
+   }
+  }
+ },
+ {
+  "name": "reference_update",
+  "request": {
+   "tool": "reference_update",
+   "identity": "identity-orch",
+   "args": {
+    "reference_id": "reference_a",
+    "revision": 1,
+    "title": "Renamed",
+    "identifier": "#2"
+   }
+  }
+ },
+ {
+  "name": "reference_detach",
+  "request": {
+   "tool": "reference_detach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "reference_id": "reference_a"
+   }
+  }
+ },
+ {
+  "name": "session_context with sections",
+  "request": {
+   "tool": "session_context",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "session_context another project's session",
+  "request": {
+   "tool": "session_context",
+   "identity": "identity-orch",
+   "args": {
+    "session_id": "session_beta"
+   }
+  }
+ },
+ {
+  "name": "store_decision without evidence",
+  "request": {
+   "tool": "store_decision",
+   "identity": "identity-orch",
+   "args": {
+    "phase": "plan",
+    "decision": "Do it",
+    "why": "Because",
+    "evidence": "trust me",
+    "result": "kept"
+   }
+  }
+ },
+ {
+  "name": "store_decision superseding",
+  "request": {
+   "tool": "store_decision",
+   "identity": "identity-orch",
+   "args": {
+    "phase": " plan ",
+    "decision": "Use SQLite FTS",
+    "why": "Simpler",
+    "evidence": "commit abc1234",
+    "result": "kept",
+    "supersedes_id": "decision_a"
+   }
+  }
+ },
+ {
+  "name": "store_decision unknown supersedes",
+  "request": {
+   "tool": "store_decision",
+   "identity": "identity-orch",
+   "args": {
+    "phase": "plan",
+    "decision": "x",
+    "why": "y",
+    "evidence": "#12",
+    "result": "kept",
+    "supersedes_id": "decision_missing"
+   }
+  }
+ },
+ {
+  "name": "list_decisions session",
+  "request": {
+   "tool": "list_decisions",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "list_decisions project",
+  "request": {
+   "tool": "list_decisions",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_alpha",
+    "limit": 2
+   }
+  }
+ },
+ {
+  "name": "list_decisions another project",
+  "request": {
+   "tool": "list_decisions",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_beta"
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_read empty",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "setup": "insert into settings (key, value, updated_at) values ('assistant.memory.revision.v1', '1', '2026-12-01T00:00:00.000Z') on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at"
+ },
+ {
+  "name": "catalog for the assistant",
+  "request": {
+   "op": "catalog",
+   "identity": "identity-assistant"
+  },
+  "setup": "\ninsert or ignore into projects (id, name, path, created_at, updated_at, kind) values\n  ('project_assistant', 'Assistant', '/tmp/patterm-goldens-assistant', '2026-12-01T00:00:02.000Z', '2026-12-01T00:00:02.000Z', 'assistant');\ninsert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity, display_name) values\n  ('session_assistant', 'project_assistant', null, 'codex', 'assistant', '2026-12-01T01:00:04.000Z', '/tmp/patterm-goldens-assistant', 'identity-assistant', 'Assistant'),\n  ('session_nobot', 'project_alpha', null, 'codex', 'bot', '2026-12-01T01:00:05.000Z', '/tmp/patterm-goldens-assistant', 'identity-nobot', 'No bot');\ninsert into assistant_memory (id, text, importance, project_id, fact_at, recorded_at, revision, status, replaced_by, bot_id, author_role, author_name, author_session_id, author_harness, evidence) values\n  ('memory_a', 'Alpha uses pnpm for installs', 'medium', 'project_alpha', '2026-11-01T09:00:00.000Z', '2026-11-01T09:00:00.000Z', 1, 'active', null, null, 'agent', 'Orchestrator', 'session_orch', 'codex', null),\n  ('memory_d', 'Alpha used npm', 'medium', 'project_alpha', '2026-10-20T09:00:00.000Z', '2026-10-20T09:00:00.000Z', 1, 'replaced', 'memory_a', null, 'agent', 'Orchestrator', 'session_orch', 'codex', null),\n  ('memory_b', 'The owner prefers British English', 'high', null, '2026-10-01T09:00:00.000Z', '2026-10-01T09:00:00.000Z', 2, 'active', null, null, 'assistant', null, null, 'claude', 'conversation_1'),\n  ('memory_c', 'Beta deploys on \"Fridays\"', 'low', 'project_beta', '2026-11-15T09:00:00.000Z', '2026-11-15T09:00:00.000Z', 3, 'active', null, 'helper', 'bot', 'helper', null, 'opencode', null);\ninsert into settings (key, value, updated_at) values ('assistant.memory.revision.v1', '3', '2026-11-15T09:00:00.000Z')\n  on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at\n"
+ },
+ {
+  "name": "assistant_memory_read orchestrator",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "assistant_memory_read assistant",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-assistant",
+   "args": {}
+  }
+ },
+ {
+  "name": "assistant_memory_read since a revision",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {
+    "since_revision": 1
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_read future revision",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {
+    "since_revision": 99
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_read bad revision",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {
+    "since_revision": -1
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_read bot without a bot",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-nobot",
+   "args": {}
+  }
+ },
+ {
+  "name": "assistant_memory_search words",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "query": "Alpha pnpm"
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_search with history",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "query": "alpha",
+    "history": true
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_search short words",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "query": "a"
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_search ids",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "ids": [
+     "memory_c",
+     "memory_d"
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_search workspace notes",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "query": "owner english beta",
+    "project_id": null
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_search one project",
+  "request": {
+   "tool": "assistant_memory_search",
+   "identity": "identity-orch",
+   "args": {
+    "query": "beta fridays",
+    "project_id": "project_beta",
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write duplicate note",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "lines": [
+     {
+      "text": "  Alpha uses pnpm for installs ",
+      "importance": "medium",
+      "project_id": "project_alpha"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write unknown project",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "lines": [
+     {
+      "text": "Nope",
+      "importance": "low",
+      "project_id": "project_nope"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write assistant project",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "lines": [
+     {
+      "text": "Nope",
+      "importance": "low",
+      "project_id": "project_assistant"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write stale replacement",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "mode": "supersede",
+    "lines": [],
+    "replaces": [
+     "memory_d"
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write mixed group",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "mode": "compress",
+    "lines": [],
+    "replaces": [
+     "memory_a",
+     "memory_b"
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write changes scope",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "mode": "supersede",
+    "lines": [
+     {
+      "text": "Beta deploys on Thursdays",
+      "importance": "high",
+      "project_id": null
+     }
+    ],
+    "replaces": [
+     "memory_c"
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write too many lines",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "lines": [
+     {
+      "text": "n0",
+      "importance": "low"
+     },
+     {
+      "text": "n1",
+      "importance": "low"
+     },
+     {
+      "text": "n2",
+      "importance": "low"
+     },
+     {
+      "text": "n3",
+      "importance": "low"
+     },
+     {
+      "text": "n4",
+      "importance": "low"
+     },
+     {
+      "text": "n5",
+      "importance": "low"
+     },
+     {
+      "text": "n6",
+      "importance": "low"
+     },
+     {
+      "text": "n7",
+      "importance": "low"
+     },
+     {
+      "text": "n8",
+      "importance": "low"
+     },
+     {
+      "text": "n9",
+      "importance": "low"
+     },
+     {
+      "text": "n10",
+      "importance": "low"
+     },
+     {
+      "text": "n11",
+      "importance": "low"
+     },
+     {
+      "text": "n12",
+      "importance": "low"
+     },
+     {
+      "text": "n13",
+      "importance": "low"
+     },
+     {
+      "text": "n14",
+      "importance": "low"
+     },
+     {
+      "text": "n15",
+      "importance": "low"
+     },
+     {
+      "text": "n16",
+      "importance": "low"
+     },
+     {
+      "text": "n17",
+      "importance": "low"
+     },
+     {
+      "text": "n18",
+      "importance": "low"
+     },
+     {
+      "text": "n19",
+      "importance": "low"
+     },
+     {
+      "text": "n20",
+      "importance": "low"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_write forget",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "mode": "supersede",
+    "lines": [],
+    "replaces": [
+     "memory_c"
+    ],
+    "evidence": "conversation_2"
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_read after forgetting",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {
+    "since_revision": 4
+   }
+  }
+ },
+ {
+  "name": "memory_review_activity orchestrator",
+  "request": {
+   "tool": "memory_review_activity",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "memory_review_checkpoint before activity",
+  "request": {
+   "tool": "memory_review_checkpoint",
+   "identity": "identity-assistant",
+   "args": {}
+  }
+ },
+ {
+  "name": "memory_review_activity bad max_bytes",
+  "request": {
+   "tool": "memory_review_activity",
+   "identity": "identity-assistant",
+   "args": {
+    "max_bytes": 10
+   }
+  }
+ },
+ {
+  "name": "memory_review_activity assistant",
+  "request": {
+   "tool": "memory_review_activity",
+   "identity": "identity-assistant",
+   "args": {}
+  }
+ },
+ {
+  "name": "memory_review_checkpoint assistant",
+  "request": {
+   "tool": "memory_review_checkpoint",
+   "identity": "identity-assistant",
+   "args": {}
+  }
+ },
+ {
+  "name": "memory_review_checkpoint twice",
+  "request": {
+   "tool": "memory_review_checkpoint",
+   "identity": "identity-assistant",
+   "args": {}
+  }
+ },
+ {
+  "name": "assistant_memory_read disabled",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "setup": "insert into settings (key, value, updated_at) values ('bots.v1', '{\"bots\": [{\"id\": \"assistant\", \"name\": \"Assistant\", \"harness\": \"codex\", \"avatar\": {\"kind\": \"mark\", \"look\": {\"color\": \"graphite\", \"shape\": \"circle\", \"finish\": \"soft\", \"marking\": \"none\", \"eyes\": \"sparkle\", \"mouth\": \"smile\", \"cheeks\": false, \"hat\": \"none\", \"accent\": \"violet\", \"idle\": \"blink\"}}, \"purview\": {\"kind\": \"all\"}, \"memory\": false}], \"userName\": null}', '2026-12-01T00:00:00.000Z') on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at"
+ },
+ {
+  "name": "assistant_memory_write disabled",
+  "request": {
+   "tool": "assistant_memory_write",
+   "identity": "identity-orch",
+   "args": {
+    "lines": [
+     {
+      "text": "Off",
+      "importance": "low"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "assistant_memory_read enabled again",
+  "request": {
+   "tool": "assistant_memory_read",
+   "identity": "identity-orch",
+   "args": {
+    "since_revision": 5
+   }
+  },
+  "setup": "delete from settings where key = 'bots.v1'"
+ },
+ {
+  "name": "status_label_list defaults",
+  "request": {
+   "tool": "status_label_list",
+   "identity": "identity-child",
+   "args": {}
+  },
+  "setup": "update sessions set exited_at = null, exit_code = null where id = 'session_child'; update processes set status = 'running', exited_at = null, exit_code = null where id = 'process_11'"
+ },
+ {
+  "name": "status_set unknown label",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-child",
+   "args": {
+    "label": "Nope"
+   }
+  }
+ },
+ {
+  "name": "status_set bad input",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-child",
+   "args": {
+    "label": ""
+   }
+  }
+ },
+ {
+  "name": "status_set missing label",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-child",
+   "args": {}
+  }
+ },
+ {
+  "name": "status_set by name",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-child",
+   "args": {
+    "label": "  waiting FOR review "
+   }
+  }
+ },
+ {
+  "name": "list_processes with a status label",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "get_project_status with a status label",
+  "request": {
+   "tool": "get_project_status",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "get_process_status with a status label",
+  "request": {
+   "tool": "get_process_status",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_11"
+   }
+  }
+ },
+ {
+  "name": "status_label_create new",
+  "request": {
+   "tool": "status_label_create",
+   "identity": "identity-child",
+   "args": {
+    "name": " Deploying now ",
+    "color": "teal",
+    "description": "Shipping a release."
+   }
+  }
+ },
+ {
+  "name": "status_label_create existing",
+  "request": {
+   "tool": "status_label_create",
+   "identity": "identity-child",
+   "args": {
+    "name": "BLOCKED",
+    "color": "pink"
+   }
+  }
+ },
+ {
+  "name": "status_label_create bad color",
+  "request": {
+   "tool": "status_label_create",
+   "identity": "identity-child",
+   "args": {
+    "name": "Odd",
+    "color": "magenta"
+   }
+  }
+ },
+ {
+  "name": "status_label_list after create",
+  "request": {
+   "tool": "status_label_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "status_set by id",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-orch",
+   "args": {
+    "label": "deploying-now"
+   }
+  }
+ },
+ {
+  "name": "list_processes with two status labels",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "kind": "agent"
+   }
+  }
+ },
+ {
+  "name": "status_set clear",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-child",
+   "args": {
+    "label": null
+   }
+  }
+ },
+ {
+  "name": "get_project_status after clearing",
+  "request": {
+   "tool": "get_project_status",
+   "identity": "identity-child",
+   "args": {}
+  }
+ },
+ {
+  "name": "session_rename",
+  "request": {
+   "tool": "session_rename",
+   "identity": "identity-child",
+   "args": {
+    "name": "  Reviewing the parser "
+   }
+  },
+  "setup": "update sessions set display_name = null where id = 'session_child'"
+ },
+ {
+  "name": "whoami after session_rename",
+  "request": {
+   "tool": "whoami",
+   "identity": "identity-child",
+   "args": {}
+  }
+ },
+ {
+  "name": "session_rename bad input",
+  "request": {
+   "tool": "session_rename",
+   "identity": "identity-child",
+   "args": {
+    "name": ""
+   }
+  }
+ },
+ {
+  "name": "search own project",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser"
+   }
+  },
+  "setup": "delete from app_artifacts_fts; delete from app_artifacts_fts_rows; insert into app_artifacts_fts (kind, owner_id, project_id, title, body) values ('session', 'session_child', 'project_alpha', 'claude child', 'claude\nchild\nreview the parser'), ('timeline', 'event_fixture_1', 'project_alpha', 'agent.status_set', 'agent\nlabel_id\nblocked\nname\nBlocked on the parser'), ('timeline', 'event_fixture_2', 'project_beta', 'project.created', 'user\nparser in beta'), ('timeline', 'event_fixture_3', 'project_alpha', 'worktree.created', 'agent\nparser.rs parser parser')"
+ },
+ {
+  "name": "search by kind",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser",
+    "kinds": [
+     "session"
+    ]
+   }
+  }
+ },
+ {
+  "name": "search with a limit",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser review",
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "search punctuation only",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "!!! ?"
+   }
+  }
+ },
+ {
+  "name": "search another project",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser",
+    "project_id": "project_beta"
+   }
+  }
+ },
+ {
+  "name": "search bad limit",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser",
+    "limit": 0
+   }
+  }
+ },
+ {
+  "name": "search empty query",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": ""
+   }
+  }
+ },
+ {
+  "name": "html_render a page",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "chart",
+    "title": "  Chart  ",
+    "html": "<p>Hello</p>",
+    "height": 300
+   }
+  },
+  "files": {
+   "alpha/pic.png": "iVBORw0KGgoAAAANSUhEUiBmaWd1cmU=",
+   "alpha/clip.mp4": "AAAAGGZ0eXBpc29tAAACAGlzb21pc28yAAAAEG1kYXRjbGlwLW1wNCE=",
+   "alpha/sub/clip.webm": "GkXfo59ChoEBQoKEd2VibUKHgQJjbGlwLXdlYm0=",
+   "alpha/still.mp4": "AAAAGGZ0eXBoZWljAAAAAG1pZjFoZWlj",
+   "alpha/fake.png": "bm90IGFuIGltYWdl",
+   "outside.png": "iVBORw0KGgoAAAANSUhEUiBmaWd1cmU="
+  }
+ },
+ {
+  "name": "html_render replaces a page by id",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "chart",
+    "title": "Chart",
+    "html": "<p>Hello again</p>"
+   }
+  }
+ },
+ {
+  "name": "html_render with local images and videos",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "media",
+    "title": "Media",
+    "html": "<img alt=\"pic\" src=\"pic.png\"><img src=\"https://example.com/x.png\"><img src=\"data:image/png;base64,AAAA\"><div style=\"background:url('pic.png')\"></div><video poster=\"pic.png\" controls><source src=\"clip.mp4\"></video><VIDEO src='sub/clip.webm'></VIDEO><a href=\"#top\">top</a>"
+   }
+  }
+ },
+ {
+  "name": "html_render refuses files it cannot show",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "bad-media",
+    "title": "Bad",
+    "html": "<img data-src=\"remote.png\" src=\"pic.png\"><img src=\"../outside.png\"><img src=\"missing.png\"><img src=\"fake.png\"><video src=\"still.mp4\"></video><video src=\"pic.png\"></video>"
+   }
+  }
+ },
+ {
+  "name": "html_render needs a page",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "title": "  "
+   }
+  }
+ },
+ {
+  "name": "html_render html and template",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "x",
+    "title": "T",
+    "html": "<p>x</p>",
+    "template": "status/verdict"
+   }
+  }
+ },
+ {
+  "name": "html_render data without template",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "x",
+    "title": "T",
+    "html": "<p>x</p>",
+    "data": null,
+    "extra": 1
+   }
+  }
+ },
+ {
+  "name": "html_render bad id",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "-bad id",
+    "title": "T",
+    "html": ""
+   }
+  }
+ },
+ {
+  "name": "template_list empty",
+  "request": {
+   "tool": "template_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "template_publish",
+  "request": {
+   "tool": "template_publish",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/verdict",
+    "description": "  A traffic-light verdict.  ",
+    "html": "<!doctype html><html><body><script>document.body.textContent = JSON.parse(document.getElementById(\"data\").textContent).verdict</script></body></html>",
+    "schema": {
+     "type": "object",
+     "required": [
+      "verdict",
+      "findings"
+     ],
+     "additionalProperties": false,
+     "properties": {
+      "verdict": {
+       "enum": [
+        "green",
+        "yellow",
+        "red"
+       ]
+      },
+      "findings": {
+       "type": "array",
+       "maxItems": 3,
+       "items": {
+        "type": "object",
+        "required": [
+         "kind",
+         "text"
+        ],
+        "properties": {
+         "kind": {
+          "enum": [
+           "must",
+           "should"
+          ]
+         },
+         "text": {
+          "type": "string",
+          "minLength": 1
+         }
+        }
+       }
+      },
+      "score": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 10
+      }
+     }
+    },
+    "example": {
+     "verdict": "green",
+     "findings": [
+      {
+       "kind": "should",
+       "text": "Tidy the copy."
+      }
+     ],
+     "score": 8.0
+    }
+   }
+  }
+ },
+ {
+  "name": "template_publish unchanged",
+  "request": {
+   "tool": "template_publish",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/verdict",
+    "description": "A traffic-light verdict.",
+    "html": "<!doctype html><html><body><script>document.body.textContent = JSON.parse(document.getElementById(\"data\").textContent).verdict</script></body></html>",
+    "schema": {
+     "type": "object",
+     "required": [
+      "verdict",
+      "findings"
+     ],
+     "additionalProperties": false,
+     "properties": {
+      "verdict": {
+       "enum": [
+        "green",
+        "yellow",
+        "red"
+       ]
+      },
+      "findings": {
+       "type": "array",
+       "maxItems": 3,
+       "items": {
+        "type": "object",
+        "required": [
+         "kind",
+         "text"
+        ],
+        "properties": {
+         "kind": {
+          "enum": [
+           "must",
+           "should"
+          ]
+         },
+         "text": {
+          "type": "string",
+          "minLength": 1
+         }
+        }
+       }
+      },
+      "score": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 10
+      }
+     }
+    },
+    "example": {
+     "verdict": "green",
+     "findings": [
+      {
+       "kind": "should",
+       "text": "Tidy the copy."
+      }
+     ],
+     "score": 8.0
+    }
+   }
+  }
+ },
+ {
+  "name": "template_publish a new version",
+  "request": {
+   "tool": "template_publish",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/verdict",
+    "description": "A traffic-light verdict.",
+    "html": "<!doctype html><html><body><script>document.body.textContent = JSON.parse(document.getElementById(\"data\").textContent).verdict + '!'</script></body></html>",
+    "schema": {
+     "type": "object",
+     "required": [
+      "verdict",
+      "findings"
+     ],
+     "additionalProperties": false,
+     "properties": {
+      "verdict": {
+       "enum": [
+        "green",
+        "yellow",
+        "red"
+       ]
+      },
+      "findings": {
+       "type": "array",
+       "maxItems": 3,
+       "items": {
+        "type": "object",
+        "required": [
+         "kind",
+         "text"
+        ],
+        "properties": {
+         "kind": {
+          "enum": [
+           "must",
+           "should"
+          ]
+         },
+         "text": {
+          "type": "string",
+          "minLength": 1
+         }
+        }
+       }
+      },
+      "score": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 10
+      }
+     }
+    },
+    "example": {
+     "verdict": "green",
+     "findings": [
+      {
+       "kind": "should",
+       "text": "Tidy the copy."
+      }
+     ],
+     "score": 8.0
+    }
+   }
+  }
+ },
+ {
+  "name": "template_publish another template",
+  "request": {
+   "tool": "template_publish",
+   "identity": "identity-orch",
+   "args": {
+    "name": "cards/list",
+    "html": "<ul></ul>",
+    "schema": {
+     "type": "array"
+    },
+    "example": [
+     1,
+     2.5,
+     {
+      "a": null
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "template_publish refuses a bad example",
+  "request": {
+   "tool": "template_publish",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/broken",
+    "html": "<p>broken</p>",
+    "schema": {
+     "type": "object",
+     "required": [
+      "verdict",
+      "findings"
+     ],
+     "additionalProperties": false,
+     "properties": {
+      "verdict": {
+       "enum": [
+        "green",
+        "yellow",
+        "red"
+       ]
+      },
+      "findings": {
+       "type": "array",
+       "maxItems": 3,
+       "items": {
+        "type": "object",
+        "required": [
+         "kind",
+         "text"
+        ],
+        "properties": {
+         "kind": {
+          "enum": [
+           "must",
+           "should"
+          ]
+         },
+         "text": {
+          "type": "string",
+          "minLength": 1
+         }
+        }
+       }
+      },
+      "score": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 10
+      }
+     }
+    },
+    "example": {
+     "verdict": "blue",
+     "findings": [
+      {
+       "kind": "must"
+      },
+      {
+       "kind": "could",
+       "text": ""
+      },
+      {
+       "kind": "must",
+       "text": "a"
+      },
+      {
+       "kind": "must",
+       "text": "b"
+      }
+     ],
+     "score": 11,
+     "extra": true
+    }
+   }
+  }
+ },
+ {
+  "name": "template_publish refuses local files",
+  "request": {
+   "tool": "template_publish",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/local",
+    "html": "<img src=\"local.png\"><div style=\"background:url(bg.png)\"></div><video src=\"clip.webm\"></video><img src=\"more.png\">",
+    "schema": {},
+    "example": {}
+   }
+  }
+ },
+ {
+  "name": "template_publish refuses an async schema",
+  "request": {
+   "tool": "template_publish",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/async",
+    "html": "<p></p>",
+    "schema": {
+     "$async": true,
+     "type": "object"
+    },
+    "example": {}
+   }
+  }
+ },
+ {
+  "name": "template_publish refuses an unknown draft",
+  "request": {
+   "tool": "template_publish",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/draft4",
+    "html": "<p></p>",
+    "schema": {
+     "$schema": "http://json-schema.org/draft-04/schema#"
+    },
+    "example": {}
+   }
+  }
+ },
+ {
+  "name": "template_publish bad name",
+  "request": {
+   "tool": "template_publish",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Bad Name",
+    "html": "<p></p>",
+    "schema": {},
+    "example": {}
+   }
+  }
+ },
+ {
+  "name": "template_list",
+  "request": {
+   "tool": "template_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "template_get latest",
+  "request": {
+   "tool": "template_get",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/verdict"
+   }
+  }
+ },
+ {
+  "name": "template_get a version",
+  "request": {
+   "tool": "template_get",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/verdict",
+    "version": 1
+   }
+  }
+ },
+ {
+  "name": "template_get unknown template",
+  "request": {
+   "tool": "template_get",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/none"
+   }
+  }
+ },
+ {
+  "name": "template_get unknown version",
+  "request": {
+   "tool": "template_get",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/verdict",
+    "version": 9
+   }
+  }
+ },
+ {
+  "name": "template_get bad version",
+  "request": {
+   "tool": "template_get",
+   "identity": "identity-orch",
+   "args": {
+    "name": "status/verdict",
+    "version": 0
+   }
+  }
+ },
+ {
+  "name": "html_render a template",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "verdict",
+    "title": "Verdict",
+    "template": "status/verdict",
+    "data": {
+     "verdict": "red",
+     "findings": []
+    }
+   }
+  }
+ },
+ {
+  "name": "html_render a template version",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "verdict",
+    "title": "Verdict",
+    "template": "status/verdict",
+    "version": 1,
+    "data": {
+     "verdict": "yellow",
+     "findings": [
+      {
+       "kind": "must",
+       "text": "Fix it."
+      }
+     ],
+     "score": 2
+    }
+   }
+  }
+ },
+ {
+  "name": "html_render refuses bad template data",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "verdict",
+    "title": "Verdict",
+    "template": "status/verdict",
+    "data": {
+     "verdict": "blue",
+     "findings": [
+      {
+       "kind": "must"
+      }
+     ],
+     "score": -1
+    }
+   }
+  }
+ },
+ {
+  "name": "html_render unknown template",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "verdict",
+    "title": "Verdict",
+    "template": "status/none",
+    "data": {}
+   }
+  }
+ },
+ {
+  "name": "html_render unknown template version",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "verdict",
+    "title": "Verdict",
+    "template": "status/verdict",
+    "version": 7,
+    "data": {}
+   }
+  }
+ },
+ {
+  "name": "execute html_render keeps the latest figure per id",
+  "request": {
+   "tool": "execute",
+   "identity": "identity-orch",
+   "args": {
+    "code": "const first = await patterm.html_render({ id: 'loop', title: 'Loop', html: '<p>1</p>' });\nconst second = await patterm.html_render({ id: 'loop', title: 'Loop', html: '<p>2</p>' });\nconst other = await patterm.html_render({ id: 'other', title: 'Other', template: 'cards/list', data: [] });\nreturn [first, second, other];"
+   }
+  }
+ },
+ {
+  "name": "html_render with figures off",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "off",
+    "title": "Off",
+    "html": "<p>off</p>"
+   }
+  },
+  "setup": "insert into settings (key, value, updated_at) values ('agents.figures.v1', 'off', '2026-12-01T00:00:00.000Z')"
+ },
+ {
+  "name": "catalog with figures off",
+  "request": {
+   "op": "catalog",
+   "identity": "identity-orch"
+  }
+ },
+ {
+  "name": "template_list with figures off",
+  "request": {
+   "tool": "template_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "template_publish with figures off",
+  "request": {
+   "tool": "template_publish",
+   "identity": "identity-orch",
+   "args": {
+    "name": "cards/off",
+    "html": "<p></p>",
+    "schema": {},
+    "example": {}
+   }
+  }
+ },
+ {
+  "name": "html_render with figures on again",
+  "request": {
+   "tool": "html_render",
+   "identity": "identity-orch",
+   "args": {
+    "id": "on",
+    "title": "On",
+    "html": "<p>on</p>"
+   }
+  },
+  "setup": "delete from settings where key = 'agents.figures.v1'"
+ },
+ {
+  "name": "secret_request new",
+  "request": {
+   "tool": "secret_request",
+   "identity": "identity-orch",
+   "args": {
+    "name": "demo_key",
+    "purpose": "  Call the demo API  "
+   }
+  }
+ },
+ {
+  "name": "secret_request remind",
+  "request": {
+   "tool": "secret_request",
+   "identity": "identity-orch",
+   "args": {
+    "name": "demo_key",
+    "kind": "api_key",
+    "purpose": "Call the demo API again",
+    "hosts": [
+     "API.Example.test."
+    ]
+   }
+  }
+ },
+ {
+  "name": "secret_request bad name",
+  "request": {
+   "tool": "secret_request",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Bad-Name",
+    "purpose": "Call the demo API"
+   }
+  }
+ },
+ {
+  "name": "secret_request without a live session",
+  "request": {
+   "tool": "secret_request",
+   "identity": "identity-gone",
+   "args": {
+    "name": "demo_key",
+    "purpose": "Call the demo API"
+   }
+  },
+  "setup": "insert into session_secrets (id, project_id, session_id, name, kind, purpose, status, allowed_hosts, uses, injection, ciphertext, expires_at, created_at, updated_at) values\n  ('secret_00000000-0000-4000-8000-000000000001', 'project_alpha', 'session_orch', 'demo_token', 'api_key', 'Call the demo API', 'ready', '[]', '[\"env\"]', null, X'd0e390658994f972bc9e7264e986d3edaeeba6bfc5292324ede5bb7851819e0acfbed86db5d3197cdcc906cb956d437c221393598cde713615f6c044', '2099-01-01T00:00:00.000Z', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z'),\n  ('secret_00000000-0000-4000-8000-000000000002', 'project_alpha', 'session_orch', 'demo_proxy', 'api_key', 'Call the demo API', 'ready', '[\"api.example.test\"]', '[\"proxy\"]', '{\"in\":\"header\",\"name\":\"Authorization\",\"prefix\":\"Bearer \"}', X'e000229811b8227fb8903886d8723b7ea296bbd8938517ed97b2ea55b76db8da333b4293d4aa746a1c0ea3f72ec4846e1dbd7a8fae0125125cb86c9339', '2099-01-01T00:00:00.000Z', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z');\ninsert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity, exited_at) values\n  ('session_gone', 'project_alpha', 'process_10', 'codex', 'orchestrator', '2026-12-01T00:30:00.000Z', null, 'identity-gone', '2026-12-01T00:59:00.000Z')"
+ },
+ {
+  "name": "secret_request already ready",
+  "request": {
+   "tool": "secret_request",
+   "identity": "identity-orch",
+   "args": {
+    "name": "demo_token",
+    "purpose": "Call the demo API"
+   }
+  }
+ },
+ {
+  "name": "secret_list",
+  "request": {
+   "tool": "secret_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "secret_run with env and masking",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "printf '%s|' \"$DEMO\"; printf '%s' \"$DEMO\" | base64; printf 'patterm=%s\\n' \"${PATTERM_DATA_DIR:-none}\"; echo oops >&2; exit 3",
+    "env": {
+     "DEMO": "demo_token"
+    },
+    "cwd": "/"
+   }
+  }
+ },
+ {
+  "name": "secret_run without secrets",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true"
+   }
+  }
+ },
+ {
+  "name": "secret_run bad variable name",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "env": {
+     "1BAD": "demo_token"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_run env not allowed",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "env": {
+     "DEMO": "demo_proxy"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_run unknown secret",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "urls": {
+     "API_URL": "nope"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_run proxy URL for another host",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "urls": {
+     "API_URL": "demo_proxy@other.example.test"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_run proxy URL for a bad host",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "urls": {
+     "API_URL": "demo_proxy@not a host"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_run field it lacks",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "env": {
+     "DEMO": "demo_token.password"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_write",
+  "request": {
+   "tool": "secret_write",
+   "identity": "identity-orch",
+   "args": {
+    "path": "secrets/.env.demo",
+    "env": {
+     "DEMO_TOKEN": "demo_token"
+    }
+   }
+  }
+ },
+ {
+  "name": "browser_fill_secret without a browser",
+  "request": {
+   "tool": "browser_fill_secret",
+   "identity": "identity-orch",
+   "args": {
+    "secret": "demo_proxy",
+    "selector": "#api-key"
+   }
+  },
+  "setup": "update session_secrets set uses = '[\"proxy\",\"browser\"]' where name = 'demo_proxy';"
+ },
+ {
+  "name": "browser_fill_secret not allowed in the browser",
+  "request": {
+   "tool": "browser_fill_secret",
+   "identity": "identity-orch",
+   "args": {
+    "secret": "demo_token",
+    "selector": "#api-key"
+   }
+  }
+ },
+ {
+  "name": "browser_fill_secret unknown field",
+  "request": {
+   "tool": "browser_fill_secret",
+   "identity": "identity-orch",
+   "args": {
+    "secret": "demo_proxy",
+    "field": "pin",
+    "selector": "#api-key"
+   }
+  }
+ },
+ {
+  "name": "browser_request_help blank reason",
+  "request": {
+   "tool": "browser_request_help",
+   "identity": "identity-orch",
+   "args": {
+    "reason": "   "
+   }
+  }
+ },
+ {
+  "name": "browser_open without a process",
+  "request": {
+   "tool": "browser_open",
+   "identity": "identity-assistant",
+   "args": {}
   }
  }
 ]

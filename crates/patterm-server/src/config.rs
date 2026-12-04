@@ -45,6 +45,18 @@ pub struct ServerConfig {
     /// `patterm-mcp`, the helper agents reach Patterm's tools through,
     /// installed beside the server.
     pub mcp_binary: PathBuf,
+    /// Whether `PATTERM_PUBLIC_ORIGIN` set the origin, as on servers set up
+    /// before the Remote access setting.
+    pub origin_from_env: bool,
+    /// Whether a supervisor (systemd) restarts the server when it exits to
+    /// restart, so a Remote access change can apply itself.
+    pub supervised: bool,
+    /// The install: a release package, which updates itself, or a source
+    /// checkout, which doesn't.
+    pub app_root: PathBuf,
+    /// How long an idle agent browser runs (`PATTERM_BROWSER_IDLE_MS`; zero
+    /// keeps it), or the default.
+    pub browser_idle_retire: Option<std::time::Duration>,
 }
 
 impl ServerConfig {
@@ -90,6 +102,12 @@ impl ServerConfig {
             mcp_binary: std::env::current_exe()
                 .map_err(ConfigError::NoHostBinary)?
                 .with_file_name("patterm-mcp"),
+            origin_from_env,
+            supervised: var("INVOCATION_ID")?.is_some(),
+            app_root,
+            browser_idle_retire: var("PATTERM_BROWSER_IDLE_MS")?
+                .and_then(|ms| ms.parse::<u64>().ok())
+                .map(std::time::Duration::from_millis),
         })
     }
 

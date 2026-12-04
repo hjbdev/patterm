@@ -394,6 +394,7 @@ pub async fn stop(terminals: &Terminals, process_id: &str) -> laravel::Result<St
     if found.is_agent() {
         // An Integrated agent's host stops it; it has no terminal.
         agents().await?.stop(&found.id).await?;
+        crate::context::todos::release_process_leases(&found.id).await?;
         return Ok(StoppedProcess {
             process_id: found.id,
             status: ProcessStatus::Stopped,
@@ -427,6 +428,7 @@ pub async fn stop(terminals: &Terminals, process_id: &str) -> laravel::Result<St
             .update()
             .await?;
         if stopped > 0 {
+            crate::context::todos::release_process_leases(&row.id).await?;
             changed(&[ChangeTopic::Workbench]).await?;
             return Ok(StoppedProcess {
                 process_id: row.id,
@@ -515,7 +517,8 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
             Ok(current)
         })
         .await?;
-    // Closing a process dismisses everything it asked for.
+    // Closing a process dismisses everything it asked for and frees the
+    // todos it held.
     for id in &ids {
         crate::notifications::resolve(crate::notifications::Selection {
             ids: &[],
@@ -526,6 +529,7 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
             dedupe_key: None,
         })
         .await?;
+        crate::context::todos::release_process_leases(id).await?;
     }
     changed(&[ChangeTopic::Workbench, ChangeTopic::Context]).await?;
     for (process, pty) in family.iter().zip(current) {

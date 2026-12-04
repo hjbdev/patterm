@@ -265,7 +265,9 @@ impl Agents {
                     background_tasks: Some(count),
                 } => self.mark_background_tasks(process_id, *count).await?,
                 Change::Tasks { .. } => reread = true,
-                Change::TurnBoundary => {}
+                Change::TurnBoundary => {
+                    crate::notifications::activity::turn_boundary(process_id, None).await?;
+                }
                 Change::Replace { .. } | Change::Append { .. } | Change::Error { .. } => {}
             }
         }

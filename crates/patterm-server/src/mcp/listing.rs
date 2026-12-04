@@ -1,8 +1,8 @@
 //! Agents and processes as MCP tools list them: agents from their
 //! sessions, everything else from `processes`.
 //!
-//! A running agent shows what it waits on the user for (`waiting_for`) and
-//! when its turn began. Status labels arrive with their own column.
+//! A running agent shows what it waits on the user for (`waiting_for`),
+//! when its turn began, and its status label by name.
 
 use std::collections::{HashMap, HashSet};
 
@@ -155,7 +155,7 @@ macro_rules! select_sessions {
             "select sessions.process_id, sessions.title, sessions.harness, sessions.exited_at,
                     sessions.exit_code, processes.parent_process_id,
                     processes.status as process_status, processes.activity, processes.asking,
-                    processes.turn_started_at, processes.updated_at
+                    processes.turn_started_at, processes.updated_at, processes.status_label_id
              from sessions left join processes on processes.id = sessions.process_id
              where sessions.process_id is not null and (? is null or sessions.project_id = ?) ",
             $rest
@@ -303,7 +303,8 @@ pub async fn active(project_id: &str) -> laravel::Result<Vec<Active>> {
         .query(
             "select sessions.process_id, coalesce(sessions.title, sessions.harness) as name,
                     sessions.harness, processes.parent_process_id, processes.activity,
-                    processes.asking, processes.turn_started_at, processes.updated_at
+                    processes.asking, processes.turn_started_at, processes.updated_at,
+                    processes.status_label_id
              from sessions join processes on processes.id = sessions.process_id
              where sessions.project_id = ? and sessions.exited_at is null
                and processes.status = 'running' and processes.kind = 'agent'

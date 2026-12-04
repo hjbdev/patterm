@@ -4771,6 +4771,7 @@ dependencies = [
  "futures-util",
  "hmac 0.12.1",
  "ignore",
+ "jsonschema",
  "laravel-rust",
  "laravel-rust-database",
  "md-5",
@@ -4800,7 +4801,9 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "unicode-normalization",
+ "url",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -7951,7 +7954,7 @@ dependencies = [
  "indexmap 2.14.2",
  "libc",
  "memchr",
- "nix 0.31.4",
+ "nix 0.32.0",
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",

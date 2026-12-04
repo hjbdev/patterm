@@ -255,6 +255,22 @@ async fn follow(messages: &AgentMessages, change: &ActivityChanged) -> laravel::
             if compacting {
                 return Ok(());
             }
+            if change.preserve_attention {
+                // Someone other than the user started this turn: what the
+                // user hasn't seen stays, but the agent has moved on.
+                super::resolve(Selection {
+                    process_id: Some(process_id),
+                    kinds: &[
+                        NotificationKind::Permission,
+                        NotificationKind::TurnFinished,
+                        NotificationKind::Bell,
+                        NotificationKind::Message,
+                    ],
+                    ..Selection::default()
+                })
+                .await?;
+                return Ok(());
+            }
             if is_bot(process_id).await? {
                 super::resolve(Selection {
                     process_id: Some(process_id),

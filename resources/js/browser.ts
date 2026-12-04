@@ -2,6 +2,7 @@ import { pickServerDirectory } from './lib/directoryPicker';
 import { agentsApi, ApiRequestError, commandsApi, errorMessage, harnessApi, notificationsApi, settingsApi, timersApi, workbenchApi } from './api/client';
 import type { AgentSubscribed, ConversationEvents } from './api/generated/agents';
 import type { HarnessPresetSettings } from './api/generated/harnesses';
+import type { NotificationListQuery, NotificationRead, NotificationResolve } from './api/generated/notifications';
 import type { CommandContext, RunCommand } from './api/generated/palette';
 import type { AppearanceSettings } from './api/generated/settings';
 import type { SetTimer } from './api/generated/timers';

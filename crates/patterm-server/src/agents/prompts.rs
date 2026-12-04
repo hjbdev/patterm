@@ -579,6 +579,10 @@ impl Agents {
     /// The agent took a prompt: it's working unless a prompt still waits on
     /// the user, and its title may follow.
     async fn admitted(self: &Arc<Self>, process_id: &str, resolved: &Resolved) {
+        // New work starts a new failure episode.
+        if let Err(error) = crate::notifications::activity::prompt_dispatched(process_id).await {
+            tracing::debug!(%error, "an agent's failure notice could not be resolved");
+        }
         let waiting: Option<String> = match db::connection(APP_READ) {
             Ok(connection) => connection
                 .query("select activity from processes where id = ?")

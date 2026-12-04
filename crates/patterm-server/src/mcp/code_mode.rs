@@ -656,6 +656,7 @@ pub async fn execute(
             call,
             names,
             Arc::clone(&trace),
+            Arc::clone(&images),
             context.clone(),
             Arc::clone(&deadline),
         ),
@@ -817,20 +818,24 @@ fn patterm_namespace(
                         .suggestions(suggestions(first, &names)),
                 );
             };
-            let (call, trace, context, deadline) = (
+            let (call, trace, images, context, deadline) = (
                 call.clone(),
                 Arc::clone(&trace),
+                Arc::clone(&images),
                 context.clone(),
                 Arc::clone(&deadline),
             );
             HostFunction::new_async(move |args, _| {
-                let (call, trace, context, deadline) = (
+                let (call, trace, images, context, deadline) = (
                     call.clone(),
                     Arc::clone(&trace),
+                    Arc::clone(&images),
                     context.clone(),
                     Arc::clone(&deadline),
                 );
-                context.scope(async move { run_tool(call, name, args, trace, &deadline).await })
+                context.scope(
+                    async move { run_tool(call, name, args, trace, images, &deadline).await },
+                )
             })
             .into()
         },
@@ -1065,6 +1070,7 @@ async fn run_tool(
     name: &'static str,
     args: Vec<HostValue>,
     trace: Trace,
+    images: Images,
     deadline: &Deadline,
 ) -> psychoscript::HostResult {
     let label = format!("{PATTERM_SERVER}.{name}");

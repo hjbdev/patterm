@@ -3,7 +3,8 @@
 //! keeps its lanes, control gate and bounds. Projects, folder listing and the
 //! workbench round-trip as the client expects, and the server refuses work
 //! past its request bounds. MCP tools answer agents as the TypeScript
-//! server's did, and notifications round-trip as the client reads them.
+//! server's did, notifications round-trip as the client reads them, and
+//! status labels and app search round-trip.
 //!
 //! The goldens came from the TypeScript `ServerAccess` (`app/Http/ServerAccess.ts`),
 //! bundled with esbuild and run under Node 26: `hashPassword("correct horse ﬁ")`,
@@ -65,6 +66,8 @@ async fn server_with(
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
         mcp_binary: data.path().join("patterm-mcp"),
+        origin_from_env: false,
+        supervised: false,
     };
     let access = ServerAccess::load(data.path()).expect("access");
     let mut builder = configure(config, access);
@@ -906,6 +909,7 @@ async fn remote_access_plans_routes_and_owner_checks() {
         browser_idle_retire: None,
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
+        mcp_binary: data.path().join("patterm-mcp"),
         origin_from_env: false,
         supervised: false,
     };
@@ -1378,6 +1382,7 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         renderer_dir: data.path().join("renderer"),
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
+        mcp_binary: data.path().join("patterm-mcp"),
         origin_from_env: false,
         supervised: false,
         app_root: data.path().join("app"),
@@ -1995,6 +2000,7 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         "send_message",
         "get_conversation_output",
         "whoami",
+        "assistant_memory_read",
     ] {
         assert!(
             names.contains(&local),
@@ -2168,6 +2174,7 @@ async fn notifications_round_trip() {
                 previous: previous.to_owned(),
                 activity: activity.to_owned(),
                 snapshot: false,
+                preserve_attention: false,
             }
             .dispatch()
             .await
@@ -2671,4 +2678,199 @@ async fn agent_files_search_and_resolve_prompt_files() {
         let error = refused(Vec::new(), vec![attachment(path)]).await;
         assert!(error.contains(message), "{path}: {error}");
     }
+}
+
+/// Status labels as Settings and an agent's menu use them, and keyword
+/// search over the timeline events they write and the sessions a rebuild
+/// indexes.
+#[tokio::test]
+async fn status_labels_and_search_round_trip() {
+    use patterm_server::status_labels::{self, Source};
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        let get = |path: String| app.get(&path).header("host", HOST);
+        let post = |path: &'static str, body: serde_json::Value| {
+            app.post(path).header("host", HOST).header("origin", ORIGIN).json(body)
+        };
+        let ids = |body: &serde_json::Value| -> Vec<String> {
+            body["labels"]
+                .as_array()
+                .expect("labels")
+                .iter()
+                .map(|label| label["id"].as_str().expect("id").to_owned())
+                .collect()
+        };
+        let defaults = get("/api/settings/status-labels".into()).await.assert_ok().json();
+        assert_eq!(
+            ids(&defaults),
+            ["waiting-for-review", "waiting-on-ci", "blocked", "needs-input", "ready-to-merge"]
+        );
+
+        // Adding trims and takes an ID from the name; an ID edits.
+        let added = post("/api/settings/status-labels", json!({ "id": null, "name": " Deploying! ", "color": "teal" }))
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(
+            added["labels"][5],
+            json!({ "id": "deploying", "name": "Deploying!", "color": "teal", "description": "", "createdBy": "user" })
+        );
+        post("/api/settings/status-labels", json!({ "id": null, "name": "BLOCKED", "color": "red" }))
+            .await
+            .assert_status(422)
+            .assert_exact_json(json!({ "message": "There is already a label called BLOCKED." }));
+        post("/api/settings/status-labels", json!({ "id": "gone", "name": "Gone", "color": "red" }))
+            .await
+            .assert_status(422)
+            .assert_exact_json(json!({ "message": "This label was deleted." }));
+        post("/api/settings/status-labels", json!({ "name": "Wrong", "color": "magenta" }))
+            .await
+            .assert_status(422);
+        post("/api/settings/status-labels", json!({ "id": "deploying", "name": "Shipping", "color": "teal", "description": "Releasing." }))
+            .await
+            .assert_ok();
+
+        laravel::db::connection(database::APP)
+            .expect("writer")
+            .query(laravel::db::sqlx::AssertSqlSafe(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+                   ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+                   ('process_2', 'project_alpha', 'command', 'shell', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, started_at, last_title) values
+                   ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z', 'Refactoring the frobnicator')"
+                    .to_owned(),
+            ))
+            .statement()
+            .await
+            .expect("fixture");
+        let put = |path: &'static str, body: serde_json::Value| {
+            app.put(path).header("host", HOST).header("origin", ORIGIN).json(body)
+        };
+        put("/api/processes/process_1/status-label", json!({ "label": "shipping" }))
+            .await
+            .assert_ok()
+            .assert_exact_json(json!({ "label": { "id": "deploying", "name": "Shipping", "color": "teal" } }));
+        put("/api/processes/process_2/status-label", json!({ "label": "shipping" }))
+            .await
+            .assert_status(422)
+            .assert_exact_json(json!({ "message": "Only an agent can have a status label" }));
+        let pin = async || {
+            laravel::db::connection(database::APP_READ)
+                .expect("reader")
+                .query("select status_label_id, status_label_set_by from processes where id = 'process_1'")
+                .select_one_as::<(Option<String>, Option<String>)>()
+                .await
+                .expect("pin")
+                .expect("row")
+        };
+        assert_eq!(pin().await, (Some("deploying".to_owned()), Some("user".to_owned())));
+
+        // The owner's message clears only an agent's own label.
+        status_labels::user_input("process_1").await.expect("user input");
+        assert_eq!(pin().await.0.as_deref(), Some("deploying"));
+        status_labels::set("process_1", Some("Blocked"), Source::Agent).await.expect("set");
+        status_labels::user_input("process_1").await.expect("user input");
+        assert_eq!(pin().await, (None, None));
+
+        // Timeline events are indexed as they're written.
+        let found = get("/api/search?query=Shipping&kinds=timeline".into()).await.assert_ok().json();
+        assert_eq!(found["results"][0]["title"], json!("agent.status_set"));
+        assert_eq!(found["results"][0]["target"], json!({ "project_id": "project_alpha", "tab": "timeline", "terminal_process_id": null }));
+        assert_eq!(found["groups"]["timeline"].as_array().map(Vec::len), Some(1));
+        get("/api/search?query=Shipping&limit=0".into()).await.assert_status(422);
+
+        // Sessions written before the index existed join on a rebuild.
+        let before = get("/api/search?query=frobnicator".into()).await.assert_ok().json();
+        assert_eq!(before["results"], json!([]));
+        patterm_server::search::rebuild_index().await.expect("rebuild");
+        let after = get("/api/search?query=frobnicator&project_id=project_alpha".into()).await.assert_ok().json();
+        assert_eq!(after["results"][0]["owner_id"], json!("session_1"));
+        assert_eq!(after["results"][0]["target"]["terminal_process_id"], json!("process_1"));
+        assert!(!patterm_server::search::ensure_index().await.expect("ensure"), "the version is current");
+
+        // Deleting a label unpins it.
+        put("/api/processes/process_1/status-label", json!({ "label": "deploying" })).await.assert_ok();
+        let deleted = app
+            .delete("/api/settings/status-labels/deploying")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(ids(&deleted), ids(&defaults));
+        assert_eq!(pin().await, (None, None));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn agent_browsers_answer_before_they_start_and_unpack_chrome_safely() {
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+             insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+               ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+             insert into sessions (id, project_id, process_id, harness, session_role, started_at) values
+               ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z')",
+        )
+        .await?;
+        let get = |path: &'static str| app.get(path).header("host", HOST);
+        get("/api/browser/process_1/state").await.assert_ok().assert_exact_json(json!({
+            "running": false,
+            "headed": false,
+            "version": null,
+            "install": { "status": "absent" },
+            "tabs": [],
+            "activeTargetId": null,
+            "help": null
+        }));
+        get("/api/browser/process_1/frame?after=7&wait_ms=0")
+            .await
+            .assert_ok()
+            .assert_exact_json(json!({ "seq": 7, "data": null }));
+        get("/api/browser/process_1/frame?wait_ms=25001")
+            .await
+            .assert_status(422);
+        get("/api/browser/process_9/state")
+            .await
+            .assert_status(422)
+            .assert_exact_json(json!({ "message": "That agent is not running" }));
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("browser routes");
+
+    // An archive entry may not climb out of the folder Chrome unpacks into.
+    use std::io::Write as _;
+    let scratch = tempfile::tempdir().expect("scratch");
+    let pack = |entries: &[&str]| {
+        let path = scratch.path().join("chrome.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("zip"));
+        for name in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .expect("entry");
+            zip.write_all(b"chrome").expect("write");
+        }
+        zip.finish().expect("finish");
+        path
+    };
+    let into = scratch.path().join("out");
+    let archive = pack(&["chrome-linux64/chrome", "chrome-linux64/locales/en-GB.pak"]);
+    patterm_server::browser::chrome::extract_zip(&archive, &into).expect("extract");
+    assert_eq!(
+        std::fs::read(into.join("chrome-linux64/locales/en-GB.pak")).expect("unpacked"),
+        b"chrome"
+    );
+    let archive = pack(&["chrome-linux64/chrome", "../escaped"]);
+    assert!(
+        patterm_server::browser::chrome::extract_zip(&archive, &scratch.path().join("bad"))
+            .is_err()
+    );
+    assert!(!scratch.path().join("escaped").exists());
 }

@@ -2,13 +2,18 @@
 
 pub mod agents;
 pub mod attention;
-pub mod context;
+pub mod browser;
 pub mod conversation;
 pub mod coordination;
+pub mod figures;
 pub mod harness;
+pub mod memory;
 pub mod meta;
 pub mod processes;
 pub mod project;
 pub mod requests;
+pub mod search;
+pub mod secrets;
+pub mod session;
 pub mod timers;
 pub mod worktrees;

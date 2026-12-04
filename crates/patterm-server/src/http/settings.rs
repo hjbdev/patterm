@@ -1,6 +1,7 @@
 //! `GET` and `PUT /api/settings/{appearance,layout,sidebar,idle-compaction}`,
 //! and the status labels: `GET` and `POST /api/settings/status-labels`, and
-//! `DELETE /api/settings/status-labels/{id}`.
+//! `DELETE /api/settings/status-labels/{id}`. A scope's tab layout: `GET`
+//! and `PUT /api/settings/tab-layouts/{scope}`.
 
 use laravel::http::Json;
 use laravel::routing::{Params, Router};
@@ -24,6 +25,8 @@ pub fn routes(route: &mut Router) {
     route.get("/settings/status-labels", status_labels);
     route.post("/settings/status-labels", save_status_label);
     route.delete("/settings/status-labels/{label}", delete_status_label);
+    route.get("/settings/tab-layouts/{scope}", tab_layout);
+    route.put("/settings/tab-layouts/{scope}", save_tab_layout);
     // Read with each harness's idle time; saved as the settings alone.
     route.get("/settings/idle-compaction", idle_compaction);
     route.put(

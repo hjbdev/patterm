@@ -12,8 +12,6 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use base64::Engine as _;
-
 use crate::browser::preview;
 use crate::figures::{self, MAX_HTML_CHARS, TEMPLATE_NAME, TEMPLATE_NAME_MESSAGE, page, templates};
 use crate::mcp::{Call, Caller, Registry, refused};
@@ -339,24 +337,20 @@ async fn preview(caller: &Caller, args: &Map<String, Value>) -> laravel::Result<
     )]
     let width = width.map_or(initial, |width| width as u32);
     let local = figures::store_local(caller, html).await?;
-    let stores = laravel::resolve::<figures::Figures>().await?;
+    let config = laravel::resolve::<crate::config::ServerConfig>().await?;
+    // Figure images live in the transcript image store.
+    let directory = crate::transcript_images::directory(&config.data_dir);
     let mut urls = Vec::new();
     for (requested, sha256) in &local.images {
-        if let Some((bytes, mime)) = stores
-            .images
-            .read(sha256.as_str().unwrap_or_default())
-            .await
+        if let Some(image) =
+            crate::transcript_images::read(&directory, sha256.as_str().unwrap_or_default()).await
         {
             urls.push((
                 requested.clone(),
-                format!(
-                    "data:{mime};base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(bytes)
-                ),
+                format!("data:{};base64,{}", image.mime, image.data),
             ));
         }
     }
-    let config = laravel::resolve::<crate::config::ServerConfig>().await?;
     let appearance =
         crate::settings::read::<patterm_protocol::settings::AppearanceSettings>().await?;
     let fonts = page::font_css(&appearance, &config.renderer_dir.join("figure-fonts")).await;

@@ -29,6 +29,10 @@ bytes = "1.12"
 futures-util = { workspace = true }
 hmac = { workspace = true }
 ignore = { workspace = true }
+md-5 = { workspace = true }
+# Figure templates' data schemas: drafts 7, 2019-09 and 2020-12, never
+# fetching remote references.
+jsonschema = { version = "0.64", default-features = false }
 laravel = { workspace = true }
 laravel_database = { workspace = true }
 minisign-verify = { workspace = true }

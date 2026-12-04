@@ -144,6 +144,13 @@ async fn serve() -> anyhow::Result<u8> {
     if pruned > 0 {
         tracing::info!(notifications = pruned, "pruned old notifications");
     }
+    let rebuilt = application
+        .scope(async || search::ensure_index().await)
+        .await
+        .map_err(failed("the search index could not be built"))?;
+    if rebuilt {
+        tracing::info!("rebuilt the app search index");
+    }
     // Tool listings read the figures switch without the database.
     application
         .scope(async || patterm_server::figures::enabled().await)
@@ -181,7 +188,8 @@ async fn serve() -> anyhow::Result<u8> {
         .reconnect(&supervisor)
         .await
         .context("reconnecting to the harness hosts failed")?;
-    let catalog = application.resolve::<ModelCatalog>().await;
+    let agents: std::sync::Arc<Agents> = application.resolve::<Agents>().await.into();
+    let frames = harnesses.take_frames();
     application
         .scope(async || {
             if let Some(frames) = frames {
@@ -192,7 +200,25 @@ async fn serve() -> anyhow::Result<u8> {
             patterm_server::notifications::activity::resume_turns().await
         })
         .await
+        .map_err(failed("reconciling agents failed"))?;
+    let catalog = application.resolve::<ModelCatalog>().await;
+    application
+        .scope(async || {
+            patterm_server::harnesses::start(catalog);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
         .map_err(failed("harness discovery could not start"))?;
+    let secrets = application.resolve::<Secrets>().await;
+    let secret_proxy = application
+        .scope(async || {
+            let proxy = Proxy::start(&config.data_dir, secrets.clone()).await;
+            laravel::task::spawn(secrets::sweep(secrets.clone()));
+            Ok::<_, laravel::Error>(proxy)
+        })
+        .await
+        .map_err(failed("the secrets proxy could not start"))?
+        .context("the secrets proxy could not start")?;
 
     let router = application
         .clone()
@@ -328,6 +354,13 @@ async fn start_terminals(
                 .await?
                 .start()
                 .await?;
+            let browsers = laravel::resolve::<Browsers>().await?;
+            browsers.reap().await?;
+            patterm_server::browser::preview::clear(&browsers).await;
+            laravel::task::spawn(async move { browsers.run().await });
+            let updates = laravel::resolve::<Updates>().await?;
+            updates.confirm_pending().await?;
+            laravel::task::spawn(async move { updates.run().await });
             Ok::<_, laravel::Error>(())
         })
         .await

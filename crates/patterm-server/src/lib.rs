@@ -2,10 +2,12 @@
 //! startup that guards them.
 
 pub mod access;
+pub mod agent_messages;
 pub mod agents;
 pub mod backup;
 pub mod browser;
 pub mod config;
+pub mod context;
 pub mod conversations;
 pub mod database;
 pub mod diffs;
@@ -19,6 +21,7 @@ pub mod hosts;
 pub mod http;
 pub mod lifecycle;
 pub mod mcp;
+pub mod memory;
 pub mod notifications;
 pub mod palette;
 pub mod paths;
@@ -39,7 +42,10 @@ pub mod tab_layouts;
 pub mod terminals;
 pub mod time;
 pub mod timeline;
+pub mod timers;
 pub mod transcript_images;
+pub mod updates;
+pub mod uploads;
 pub mod workbench;
 pub mod worktrees;
 
@@ -90,6 +96,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(Terminals::default());
             // Types into agents and terminals for notices and close requests.
             app.instance(agent_messages::AgentMessages::live());
+            app.instance(mcp::external::service::External::default());
             app.instance(harness::Harnesses::default());
             app.instance(agents::Agents::default());
             app.instance(mcp::permissions::Approvals::default());
@@ -100,6 +107,22 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(agents::files::WorktreeFiles::default());
             app.instance(harnesses::models::ModelCatalog::default());
             app.instance(harnesses::sign_in::SignInChecks::default());
+            app.instance(figures::Figures::new(&config.data_dir));
+            app.instance(secrets::Secrets::new(&config.data_dir));
+            app.instance(remote::RemoteStatus::new(
+                patterm_protocol::remote::RemoteAccessMode::Local,
+                config.public_origin.clone(),
+                Vec::new(),
+            ));
+            app.instance(remote::Tailscale::default());
+            app.instance(browser::Browsers::new(
+                &config.data_dir.join("browser"),
+                config.browser_idle_retire,
+            ));
+            app.instance(updates::Updates::new(
+                updates::detect(&config.app_root),
+                config.supervised,
+            ));
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());
@@ -115,6 +138,8 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             terminals::socket::register(&mut operations);
             agents::socket::register(&mut operations);
             agents::new_session::register(&mut operations);
+            secrets::socket::register(&mut operations);
+            browser::socket::register(&mut operations);
             app.instance(Sockets::new(operations));
             app.instance(mcp::Tools::build(mcp::register));
         })
@@ -126,6 +151,8 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             // After the notifications, which read a compaction's notice.
             events.listen(agents::compaction::activity_changed);
             events.listen(agents::requests::pending_changed);
+            events.listen(secrets::reap_on_change);
+            events.listen(browser::reap_on_change);
         })
         .with_middleware(|middleware, _| {
             // The API takes JSON as sent: no trimming, no "" -> null.

@@ -39,10 +39,16 @@ pub fn register(registry: &mut Registry) {
     tools::attention::register(registry);
     tools::worktrees::register(registry);
     tools::timers::register(registry);
-    tools::context::register(registry);
+    crate::context::operations::register(registry);
     tools::processes::register(registry);
     tools::conversation::register(registry);
     tools::requests::register(registry);
     tools::agents::register(registry);
     tools::coordination::register(registry);
+    tools::memory::register(registry);
+    tools::session::register(registry);
+    tools::search::register(registry);
+    tools::figures::register(registry);
+    tools::secrets::register(registry);
+    tools::browser::register(registry);
 }
