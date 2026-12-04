@@ -16,6 +16,10 @@ use crate::wire::{self, Discovery, Object, TokenError};
 /// Refresh a minute early so a token doesn't expire mid-request.
 const EXPIRY_MARGIN_MS: i64 = 60_000;
 
+/// Lookups of an endpoint whose server's settings changed under it before
+/// it gives up.
+const ENDPOINT_ATTEMPTS: usize = 3;
+
 /// Milliseconds since the Unix epoch. Tests swap it to move time.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// Called with a server's ID when its sign-in state changes, so the server
@@ -363,14 +367,36 @@ impl Tokens {
             .map(|(_, headers)| headers)
     }
 
-    /// The server's URL with its headers, as [`Tokens::headers`], from one
-    /// read of its settings so the two always belong together.
+    /// The server's URL with its headers, as [`Tokens::headers`], which
+    /// always belong together. A refresh waits on the network; if the
+    /// server's settings change meanwhile (a new URL, then a sign-in to it),
+    /// the credentials read afterwards are the new server's. So the
+    /// settings are read again after the credentials, and the pair is only
+    /// returned when they are unchanged.
     pub async fn endpoint(
         &self,
         server_id: &str,
         rejected: Option<&str>,
     ) -> Result<(String, BTreeMap<String, String>), Error> {
-        let server = self.core.server(server_id).await?;
+        for _ in 0..ENDPOINT_ATTEMPTS {
+            let server = self.core.server(server_id).await?;
+            let endpoint = self.endpoint_for(server.clone(), rejected).await?;
+            if self.core.server(server_id).await? == server {
+                return Ok(endpoint);
+            }
+        }
+        Err(Error::Request(
+            "The server's settings kept changing; try again".to_owned(),
+        ))
+    }
+
+    async fn endpoint_for(
+        &self,
+        server: ServerConfig,
+        rejected: Option<&str>,
+    ) -> Result<(String, BTreeMap<String, String>), Error> {
+        let server_id = server.id.clone();
+        let server_id = server_id.as_str();
         let Some((url, headers, auth)) = server.http() else {
             return Err(Error::NotRemote(server.name));
         };
