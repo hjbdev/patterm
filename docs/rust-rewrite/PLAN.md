@@ -644,15 +644,14 @@ planner code and the pins unchanged.
   interiors before replacement, preserving capture prefixes/suffixes and
   failing the whole field on pattern errors. The union is replaced once, then
   the shared pattern pass runs on the rendered union before the cap, so a
-  token newly bounded by a mask is caught. Limitation: a short legitimate title ending in at least 8
-  units of a known value is indistinguishable from a clip and is masked,
-  while an unproven clipped suffix below 8 units is not recovered. Titles
-  longer than 500 use the same planner with suffix discovery disabled. Empty strings stay
-  distinct from NULL. The 4706 boot repair is separate and should call
-  `stored_native_title`/`stored_learned_title` plus the shared cap/floor
-  helpers. The
-  legacy `import`/`import:history` path keeps bucket selection, staging/retry
-  and raw parity/JSON output.
+  token newly bounded by a mask is caught. Limitation: a short legitimate
+  title ending in at least 8 units of a known value is indistinguishable from
+  a clip and is masked, while an unproven clipped suffix below 8 units is not
+  recovered. Titles longer than 500 use the same planner with suffix discovery
+  disabled. Empty strings stay distinct from NULL. The current boot repair
+  already uses `stored_native_title`/`stored_learned_title` and the shared
+  cap/floor rules; the legacy `import`/`import:history` path keeps bucket
+  selection, staging/retry and raw parity/JSON output.
 - **Parent wiring:** implemented. The four usage/source tables and the
   TypeScript migration ledger are the integration's current carries
   (`d379622a`/`ca8c2fb5` lineage); the composition adds no duplicate carry.
