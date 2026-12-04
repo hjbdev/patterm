@@ -1,0 +1,358 @@
+//! Agents talking to each other: `send_message` (the TypeScript
+//! `SendMessageAction`) and `report_to_parent`.
+//!
+//! Messages to the assistant and to bots, Focus-mode inboxes, routine
+//! reports and agents on paired hosts arrive with bots and pairing (M7).
+//! Until then the assistant and bots are refused as the TypeScript server
+//! refused them without its relay, and a `host:process` address is just an
+//! unknown process.
+
+use laravel::db;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::agent_messages::{Typed, type_into};
+use crate::database::APP_READ;
+use crate::mcp::callers::bot_purview;
+use crate::mcp::{Call, Caller, Registry, refused};
+use crate::notifications;
+use crate::timeline::{Actor, ActorKind, TimelineEvent};
+use crate::timers::Timers;
+
+/// The assistant is the built-in bot.
+const ASSISTANT_BOT_ID: &str = "assistant";
+const REPLY_HINT: &str = "\n\n(Reply with send_message target_process_id \"assistant\".)";
+const UNCERTAIN_DETAIL: &str = "The agent may or may not have received this message. Do not resend it blindly; check with get_conversation_output.";
+
+pub fn register(registry: &mut Registry) {
+    registry
+        .tool(
+            "send_message",
+            "cli.coordination",
+            "Send a terminal message to another visible process, to the global assistant, or to a bot that works in your project.",
+        )
+        .usage(&[
+            "Messages are delivered to the target terminal. Only messages to or from the assistant, and messages to other hosts, are recorded.",
+            "Agents on a paired host are addressed as host:process, such as workstation:process_7, as list_processes shows them. A message to another host waits while that host is offline, and is delivered when it reconnects. status says delivered, queued, uncertain, or bounced; a bounce also reaches you as a message.",
+            "Child agents may pass target_process_id \"parent\" to message their parent agent.",
+            "Any agent may pass target_process_id \"assistant\" to message the user's global assistant, for example to answer a question it sent you. Messages to the assistant are limited to 8 KB and a few per minute.",
+            "A bot whose projects include yours, such as one the user mentions, is messaged by its process ID under the same limits.",
+            "Do not message a running child to check its status, hurry it, or ask it to wrap up. Wait for its report instead.",
+            "Message a running child only with genuinely new task information or to cancel at the user's request.",
+            "After a child reports, it stays available. Send follow-ups, fixes to re-check, or re-review requests to that same child rather than spawning a new agent, then wait with timer_fire_when_reported_any. Only reports made after the timer was created count.",
+        ])
+        .changes(&[])
+        .handle(send_message);
+
+    registry
+        .tool(
+            "report_to_parent",
+            "cli.coordination",
+            "Report a child agent final result to its parent agent and persist the completion signal.",
+        )
+        .usage(&[
+            "Child agents should call this once per delegated request when done, blocked, failed, or when they have no findings. If the parent sends a follow-up, report again when that is done.",
+            "Include URLs of any PRs or issues you opened so the parent can attach them to its todos.",
+            "Parents should wait for child completion with timer_fire_when_reported_any/all instead of treating terminal idle as completion.",
+            "Agents without a parent, such as user-opened or detached agents, cannot report; the call fails without side effects. Reply to the user in your conversation instead, and use notify_user if you need their attention.",
+        ])
+        // The report is a timeline event, which no client view shows; report
+        // timers announce their own firing.
+        .changes(&[])
+        .handle(report_to_parent);
+}
+
+// Field comments are `//`: the TypeScript send_message schema had no field
+// descriptions.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SendMessage {
+    #[schemars(length(min = 1))]
+    target_process_id: String,
+    message: String,
+}
+
+async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
+    let sender = &call.caller;
+    let assistant = live_assistant().await?;
+    let sender_is_assistant = sender.is_assistant();
+    let target = args.target_process_id.as_str();
+    let target_id = if target == "assistant" {
+        let Some(assistant) = assistant.clone() else {
+            return Err(refused("send_message: the assistant is not running"));
+        };
+        assistant
+    } else {
+        let named = if target == "parent" {
+            sender
+                .parent_process_id
+                .clone()
+                .ok_or_else(|| refused("send_message: caller has no parent process"))?
+        } else {
+            target.to_owned()
+        };
+        // A bot is named by any of its processes, so a mention survives its
+        // restarts.
+        let bot = if sender_is_assistant {
+            None
+        } else {
+            bot_of(&named).await?
+        };
+        if let Some(bot) = bot {
+            if reaches(sender, &bot).await? {
+                return to_bot(&bot);
+            }
+            if target == "parent" {
+                return Err(refused(
+                    "send_message: process is outside the current caller scope",
+                ));
+            }
+        }
+        if target == "parent" {
+            named
+        } else {
+            sender.process_for(target).await?
+        }
+    };
+    if assistant.as_deref() == Some(target_id.as_str()) {
+        if sender_is_assistant {
+            return Err(refused("send_message: the assistant cannot message itself"));
+        }
+        return to_bot(ASSISTANT_BOT_ID);
+    }
+
+    let hint = if sender_is_assistant { REPLY_HINT } else { "" };
+    // Reports the target makes from now on answer the sender's report
+    // timers. Noted before dispatch: a fast reply may land before the
+    // acknowledgement, and an uncertain delivery may still have started work.
+    if let Some(from) = &sender.process_id {
+        laravel::resolve::<Timers>()
+            .await?
+            .note_instruction(from, &target_id);
+    }
+    let clears_notice = parent_of(&target_id).await? == sender.process_id;
+    let from = sender.process_id.as_deref().unwrap_or("unknown");
+    let text = format!("[message from {from}]\n{}{hint}", args.message);
+    match type_into(&target_id, &text, !clears_notice).await? {
+        // It may or may not have arrived: never resent, and it doesn't
+        // count as answering the agent.
+        Typed::Uncertain => Ok(json!({
+            "ok": false,
+            "delivery": "uncertain",
+            "event_id": record(sender, &target_id, &args.message, true).await?,
+            "detail": UNCERTAIN_DETAIL,
+        })),
+        typed => {
+            // A parent's reply ends its child's blocked episode, so the
+            // child's next request reaches the parent again.
+            if clears_notice {
+                notifications::user_input(&target_id).await?;
+            }
+            match typed {
+                // Held durably; the agent reads it when its turn ends.
+                Typed::Queued(detail) => Ok(json!({
+                    "ok": true,
+                    "delivery": "queued",
+                    "event_id": record(sender, &target_id, &args.message, false).await?,
+                    "detail": detail,
+                })),
+                _ if sender_is_assistant => Ok(json!({
+                    "ok": true,
+                    "event_id": record(sender, &target_id, &args.message, false).await?,
+                })),
+                _ => Ok(json!("ok")),
+            }
+        }
+    }
+}
+
+/// Messages to the assistant and bots go through their relay, which
+/// arrives with bots (M7).
+fn to_bot(bot_id: &str) -> laravel::Result<Value> {
+    Err(refused(if bot_id == ASSISTANT_BOT_ID {
+        "send_message: the assistant is unavailable"
+    } else {
+        "send_message: bots are unavailable"
+    }))
+}
+
+/// The bot a process ran, live or not.
+async fn bot_of(process_id: &str) -> laravel::Result<Option<String>> {
+    db::connection(APP_READ)?
+        .query(
+            "select case when session_role = 'assistant' then ? else bot_id end from sessions
+             where process_id = ? and (session_role = 'assistant'
+               or (session_role = 'bot' and bot_id is not null))
+             order by started_at desc limit 1",
+        )
+        .bind(ASSISTANT_BOT_ID)
+        .bind(process_id)
+        .scalar()
+        .await
+}
+
+/// Any agent may message the assistant, and agents in a bot's purview may
+/// message that bot.
+async fn reaches(sender: &Caller, bot_id: &str) -> laravel::Result<bool> {
+    if sender.process_id.is_none() {
+        return Ok(false);
+    }
+    Ok(bot_id == ASSISTANT_BOT_ID || bot_purview(bot_id).await?.allows(&sender.project_id))
+}
+
+async fn live_assistant() -> laravel::Result<Option<String>> {
+    db::connection(APP_READ)?
+        .query(
+            "select sessions.process_id from sessions
+             join processes on processes.id = sessions.process_id
+             where sessions.session_role = 'assistant' and sessions.exited_at is null
+               and processes.status = 'running'
+             order by sessions.started_at desc limit 1",
+        )
+        .scalar()
+        .await
+}
+
+async fn parent_of(process_id: &str) -> laravel::Result<Option<String>> {
+    let parent: Option<Option<String>> = db::connection(APP_READ)?
+        .query("select parent_process_id from processes where id = ?")
+        .bind(process_id)
+        .select_one_as::<(Option<String>,)>()
+        .await?
+        .map(|(parent,)| parent);
+    Ok(parent.flatten())
+}
+
+fn sender_actor(sender: &Caller) -> Actor {
+    Actor {
+        kind: ActorKind::Agent,
+        id: Some(sender.session_id.clone()),
+    }
+}
+
+/// Records a message as a `message.sent` timeline event.
+async fn record(
+    sender: &Caller,
+    to_process_id: &str,
+    body: &str,
+    uncertain: bool,
+) -> laravel::Result<String> {
+    let mut metadata = json!({ "to_process_id": to_process_id, "body": body });
+    if uncertain {
+        metadata["delivery"] = json!("uncertain");
+    }
+    TimelineEvent {
+        event_type: "message.sent",
+        project_id: Some(&sender.project_id),
+        session_id: Some(&sender.session_id),
+        process_id: sender.process_id.as_deref(),
+        actor: &sender_actor(sender),
+        metadata,
+    }
+    .append()
+    .await
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ReportStatus {
+    #[default]
+    Completed,
+    Blocked,
+    Failed,
+    NoFindings,
+}
+
+impl ReportStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+            Self::NoFindings => "no_findings",
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReportToParent {
+    #[schemars(length(min = 1))]
+    body: String,
+    #[serde(default)]
+    status: ReportStatus,
+    title: Option<String>,
+}
+
+/// The report is the `agent.reported` timeline event: report timers and
+/// the turn tracking read it. Report timers it satisfies ride along with
+/// it, so the parent wakes once.
+async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<Value> {
+    let sender = &call.caller;
+    let process_id = sender
+        .process_id
+        .as_deref()
+        .ok_or_else(|| refused("report_to_parent: caller has no process"))?;
+    let Some(parent) = sender.parent_process_id.as_deref() else {
+        return Err(refused(
+            "report_to_parent: you have no parent agent (opened by the user or spawned detached), so nothing was reported. Reply to the user in your conversation instead, or call notify_user if you need their attention.",
+        ));
+    };
+    let status = args.status.as_str();
+    let event_id = TimelineEvent {
+        event_type: "agent.reported",
+        project_id: Some(&sender.project_id),
+        session_id: Some(&sender.session_id),
+        process_id: Some(process_id),
+        actor: &sender_actor(sender),
+        metadata: json!({
+            "parent_process_id": parent,
+            "status": status,
+            "title": args.title,
+            "body": args.body,
+        }),
+    }
+    .append()
+    .await?;
+    notifications::reported(process_id).await?;
+    let title = args
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
+    let heading = match title {
+        Some(title) => format!("[report from {process_id}: {status}]\n{title}"),
+        None => format!("[report from {process_id}: {status}]"),
+    };
+    let timers = laravel::resolve::<Timers>().await?;
+    let taken = timers.take_report_callbacks(parent, None).await?;
+    let text = std::iter::once(format!("{heading}\n{}", args.body))
+        .chain(taken.texts.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let typed = match type_into(parent, &text, false).await {
+        Ok(typed) => typed,
+        Err(error) => {
+            timers.restore_taken(taken).await?;
+            return Err(error);
+        }
+    };
+    Ok(match typed {
+        Typed::Queued(detail) => {
+            json!({ "ok": true, "event_id": event_id, "delivery": "queued", "detail": detail })
+        }
+        // The report is recorded; the timers wait for a delivery that
+        // surely arrived.
+        Typed::Uncertain => {
+            timers.restore_taken(taken).await?;
+            json!({
+                "ok": true,
+                "event_id": event_id,
+                "delivery": "uncertain",
+                "detail": "Your report is saved, but your parent may or may not have received it. Do not resend it blindly.",
+            })
+        }
+        Typed::Sent => json!({ "ok": true, "event_id": event_id }),
+    })
+}

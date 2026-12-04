@@ -883,6 +883,17 @@ async fn send_input(call: Call, args: SendInput) -> laravel::Result<Value> {
     let process_id = call.caller.process_for(&args.process_id).await?;
     let submit = args.submit.unwrap_or(false);
     let terminals = terminals().await?;
+    // User input, or a parent answering its child, ends the waiting
+    // episode. Other agents typing into a process leave its notices open.
+    let parent: Option<Option<String>> = db::connection(APP_READ)?
+        .query("select parent_process_id from processes where id = ?")
+        .bind(&process_id)
+        .select_one_as::<(Option<String>,)>()
+        .await?
+        .map(|(parent,)| parent);
+    let clears_notice =
+        call.caller.process_id.is_none() || parent.flatten() == call.caller.process_id;
+    let mut uncertain = false;
     if args.kind == InputKind::Key {
         refuse_integrated(&process_id)
             .await
@@ -906,14 +917,18 @@ async fn send_input(call: Call, args: SendInput) -> laravel::Result<Value> {
         } else {
             "text"
         };
-        processes::send_input(
-            &terminals,
-            &process_id,
-            kind,
-            args.text.as_deref().unwrap_or_default(),
-            submit,
-        )
-        .await?;
+        let text = args.text.as_deref().unwrap_or_default();
+        if refuse_integrated(&process_id).await.is_err() {
+            // An agent takes it as a prompt; another agent's input leaves
+            // the user's open requests alone.
+            uncertain = crate::agent_messages::type_into(&process_id, text, !clears_notice).await?
+                == crate::agent_messages::Typed::Uncertain;
+        } else {
+            processes::send_input(&terminals, &process_id, kind, text, submit).await?;
+        }
+    }
+    if !uncertain && clears_notice {
+        crate::notifications::user_input(&process_id).await?;
     }
     if args.wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(args.wait_ms)).await;

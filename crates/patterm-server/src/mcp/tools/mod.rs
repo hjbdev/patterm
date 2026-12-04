@@ -1,5 +1,8 @@
 //! The tools whose services the Rust server has, by area.
 
+pub mod attention;
+pub mod context;
+pub mod coordination;
 pub mod harness;
 pub mod meta;
 pub mod processes;

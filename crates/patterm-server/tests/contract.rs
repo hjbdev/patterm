@@ -2028,9 +2028,23 @@ async fn notifications_round_trip() {
     assert_eq!(record["url"], "/projects/project_alpha/agents/session_orch");
     assert_eq!(record["process_name"], "Orchestrator");
 
-    // A child's request goes to its parent, which can't be reached yet.
+    // A child's request goes to its parent, whose host isn't running here.
     let routed = call("identity-child", "notify_user", json!({ "title": "Stuck" })).await;
-    assert_eq!(routed, json!({ "error": "Agent messages are unavailable" }));
+    assert_eq!(
+        routed,
+        json!({ "error": "process process_10 is not a running Integrated agent" })
+    );
+    // So is a message to it; the scope and parent checks are in the goldens.
+    let sent = call(
+        "identity-child",
+        "send_message",
+        json!({ "target_process_id": "parent", "message": "Progress." }),
+    )
+    .await;
+    assert_eq!(
+        sent,
+        json!({ "error": "process process_10 is not a running Integrated agent" })
+    );
 
     post("/api/notifications/read", json!({ "ids": vec!["x"; 201] }))
         .await
