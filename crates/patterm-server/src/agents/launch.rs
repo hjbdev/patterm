@@ -336,24 +336,38 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
         codex.instructions =
             codex_instructions(codex.resume_id.as_deref(), instructions.take()).await?;
     }
-    let info = harnesses
-        .start(
-            &supervisor,
-            Start {
-                session_id: session_id.to_owned(),
-                images: Some(config.transcript_images()),
-                launch,
-            },
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(%error, session_id, "a hibernated agent's host would not start it");
-            unwakeable(match error {
-                crate::hosts::HostError::Refused(message)
-                | crate::hosts::HostError::StartRefused { message, .. } => message,
-                _ => "its host did not start it".to_owned(),
-            })
-        })?;
+    let start = Start {
+        session_id: session_id.to_owned(),
+        images: Some(config.transcript_images()),
+        launch,
+    };
+    let retry_unmaterialised =
+        plan.harness == "codex" && matches!(plan.session_role.as_str(), "assistant" | "bot");
+    let info = match harnesses.start(&supervisor, start.clone()).await {
+        Ok(info) => info,
+        Err(crate::hosts::HostError::StartRefused { reason, .. })
+            if retry_unmaterialised && reason == REFUSED_UNMATERIALISED_CODEX_THREAD =>
+        {
+            tracing::warn!(
+                session_id,
+                "a hibernated Codex bot's thread was never saved; starting without it"
+            );
+            let mut fresh = start;
+            if let Launch::Codex(codex) = &mut fresh.launch {
+                codex.resume_id = None;
+                // A fresh thread takes the current instructions as its own;
+                // there is no earlier thread to update.
+                if let Some(instructions) = &mut codex.instructions {
+                    instructions.refresh = false;
+                }
+            }
+            harnesses
+                .start(&supervisor, fresh)
+                .await
+                .map_err(|error| wake_failure(session_id, error))?
+        }
+        Err(error) => return Err(wake_failure(session_id, error)),
+    };
     // Decided by the write: a session that ended while its CLI started
     // keeps its end, and the CLI stops again.
     let woken = db::connection(APP)?
@@ -1142,6 +1156,15 @@ fn unwakeable(reason: String) -> laravel::Error {
             "The agent was hibernating and could not wake: {reason}. Its conversation is saved; try again, or restart the agent."
         ),
     )
+}
+
+fn wake_failure(session_id: &str, error: crate::hosts::HostError) -> laravel::Error {
+    tracing::warn!(%error, session_id, "a hibernated agent's host would not start it");
+    unwakeable(match error {
+        crate::hosts::HostError::Refused(message)
+        | crate::hosts::HostError::StartRefused { message, .. } => message,
+        _ => "its host did not start it".to_owned(),
+    })
 }
 
 /// A Codex thread the CLI was asked to resume but had never saved. The

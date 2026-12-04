@@ -557,9 +557,8 @@ impl Timers {
             .collect()
     }
 
-    /// Releases held timers still owned by one of `owners`, as an explicit
-    /// stop does. They are not resumed: a later poll removes an output
-    /// watch whose owner has gone. Returns the IDs released.
+    /// Releases holds still owned by one of `owners` without changing the
+    /// timers' own pause state. Returns the IDs released.
     pub async fn release_owned(
         &self,
         timer_ids: &[String],
@@ -588,6 +587,42 @@ impl Timers {
             self.wake.notify_one();
         }
         Ok(released)
+    }
+
+    /// Ends every output watch still owned by one of `owners`, including a
+    /// user-paused one, when its process is explicitly stopped or closed.
+    /// The mutation lock keeps a concurrent retry from adopting it; the
+    /// owner and kind are rechecked there. Returns the IDs removed.
+    pub async fn discard_output_owned(&self, owners: &[String]) -> laravel::Result<Vec<String>> {
+        let writing = self.writes.lock().await;
+        let ids: Vec<String> = lock(&self.state)
+            .timers
+            .iter()
+            .filter(|entry| {
+                entry.saved.timer.kind == TimerKind::Output
+                    && entry
+                        .saved
+                        .timer
+                        .owner_process_id
+                        .as_ref()
+                        .is_some_and(|owner| owners.contains(owner))
+            })
+            .map(|entry| entry.saved.timer.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        db::connection(APP)?
+            .query("delete from runtime_timers where id in (select value from json_each(?))")
+            .bind(serde_json::to_string(&ids)?)
+            .statement()
+            .await?;
+        lock(&self.state)
+            .timers
+            .retain(|entry| !ids.contains(&entry.saved.timer.id));
+        drop(writing);
+        changed().await?;
+        Ok(ids)
     }
 
     /// Reassigns existing timers only while the replacement session is live.

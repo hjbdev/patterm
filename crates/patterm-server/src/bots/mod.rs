@@ -453,35 +453,43 @@ impl Bots {
     /// released once it is up, or only its output watches once it fails.
     async fn ensure_now(&self, bot_id: &str, fresh: bool) -> laravel::Result<BotState> {
         let timers = laravel::resolve::<Timers>().await?;
-        // A failed launch keeps its output watches held for this attempt.
-        let mut held = self.take_held(bot_id);
-        let mut live = None;
-        let result = async {
-            if let Some(running) = current(bot_id).await? {
-                // A reattached session may have started before its
-                // predecessor was adopted. Its own timers belong to a live
-                // session, so only its predecessors' are held.
-                live = Some(running.process_id.clone());
+        // A failed read leaves the startup holds untouched: a later request
+        // can still retry once discovery is ready.
+        let running = current(bot_id).await?;
+        if let Some(running) = running {
+            // A reattached session may have started before its predecessor
+            // was adopted. Its own timers belong to a live session, so only
+            // its predecessors' are held.
+            let mut held = self.take_held(bot_id);
+            let result = async {
                 held.extend(hold_previous_timers(&timers, bot_id, &running.process_id).await?);
                 adopt_previous(bot_id, &running.session_id, &running.process_id).await?;
-                return state(bot_id).await;
+                state(bot_id).await
             }
-            let bot = enabled_bot(bot_id).await?;
-            let _gate = self.open().await?;
+            .await;
+            if result.is_err() {
+                // The session is still live, so a failure to adopt its
+                // predecessors' timers must not freeze its own.
+                let released = timers
+                    .release_owned(&held, std::slice::from_ref(&running.process_id))
+                    .await?;
+                held.retain(|id| !released.contains(id));
+            }
+            self.settle_held(&timers, bot_id, &held, result.is_ok())
+                .await?;
+            return result;
+        }
+        // A stopped bot is admitted before its startup holds are touched, so
+        // a refused start (discovery still running) leaves an overdue timer
+        // held for the next request.
+        let bot = enabled_bot(bot_id).await?;
+        let _gate = self.open().await?;
+        let mut held = self.take_held(bot_id);
+        let result = async {
             held.extend(hold_timers(&timers, bot_id).await?);
             self.launch(&bot, fresh).await
         }
         .await;
-        if result.is_err()
-            && let Some(process_id) = &live
-        {
-            // The session is still live, so a failure to adopt its
-            // predecessors' timers must not freeze its own.
-            let released = timers
-                .release_owned(&held, std::slice::from_ref(process_id))
-                .await?;
-            held.retain(|id| !released.contains(id));
-        }
         self.settle_held(&timers, bot_id, &held, result.is_ok())
             .await?;
         result
@@ -566,9 +574,8 @@ impl Bots {
         Ok(())
     }
 
-    /// A launch that failed has its held output watches forgotten by an
-    /// explicit stop of the process that owns them. Runs in the bot's queue,
-    /// so a concurrent retry cannot re-take them first.
+    /// Explicitly stopping a bot process discards its output watches.
+    /// The bot queue orders this with retries that can adopt them.
     pub(crate) async fn release_stopped(&self, process_id: &str) -> laravel::Result<()> {
         let Some(bot_id) = self.bot_for(process_id).await? else {
             return Ok(());
@@ -580,17 +587,13 @@ impl Bots {
     }
 
     async fn release_stopped_now(&self, bot_id: &str, process_id: &str) -> laravel::Result<()> {
-        let retained = lock(&self.held).get(bot_id).cloned().unwrap_or_default();
-        if retained.is_empty() {
-            return Ok(());
-        }
-        let released = laravel::resolve::<Timers>()
+        let discarded = laravel::resolve::<Timers>()
             .await?
-            .release_owned(&retained, &[process_id.to_owned()])
+            .discard_output_owned(&[process_id.to_owned()])
             .await?;
         let mut map = lock(&self.held);
         if let Some(ids) = map.get_mut(bot_id) {
-            ids.retain(|id| !released.contains(id));
+            ids.retain(|id| !discarded.contains(id));
             if ids.is_empty() {
                 map.remove(bot_id);
             }
@@ -619,8 +622,11 @@ impl Bots {
             stop(&process_id).await?;
         }
         // Turning the bot off ends its replacement attempt, regardless of
-        // which of its stopped sessions still owns a watch.
+        // which of its stopped sessions still owns a watch. Output watches
+        // go for good; any other hold resumes normally.
+        let owners = sessions(bot_id, None).await?;
         let timers = laravel::resolve::<Timers>().await?;
+        timers.discard_output_owned(&owners).await?;
         timers.release(&self.take_held(bot_id)).await?;
         crate::settings::remove_raw(&launch_key(bot_id)).await?;
         emit(bot_id).await;
