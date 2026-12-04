@@ -115,6 +115,8 @@ mark each row done, partial (with what's left) or dropped (with the reason).
 
 Follow the `implement` skill in its local workflow: commit on your branch,
 then run `review-loop` with a reviewer on the `Smartypants` preset (Harry's
-choice; not a Claude reviewer) until the verdict is GREEN. Don't push or merge. Then `report_to_parent` with the head
+choice; not a Claude reviewer) until the verdict is GREEN. Reviewers read
+code and don't run your suites, so before you report, run `mbx test` for
+every crate you touched on the final, rebased head. Don't push or merge. Then `report_to_parent` with the head
 commit, what's done, the coverage rows you closed, the checks you ran, what's
 left or deferred, and any decision Harry needs to make.
