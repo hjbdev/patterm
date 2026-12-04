@@ -200,10 +200,6 @@ impl Secrets {
         if let Err(error) = self.expire().await {
             tracing::warn!(%error, "expiring secrets failed");
         }
-        let existing = by_name(&session.id, &input.name).await?;
-        if let Some(existing) = existing.as_ref().filter(|row| row.status == "ready") {
-            return Ok((record(existing), false));
-        }
         let at = crate::time::now_iso();
         let hosts = unique(
             input
@@ -217,12 +213,26 @@ impl Secrets {
         let uses = json(&uses)?;
         let injection = input.injection.as_ref().map(json).transpose()?;
         let kind = kind_name(input.kind);
-        match &existing {
+        // The owner can answer between the read and the write. Each write
+        // applies only to a row still waiting (or to no row), and a miss
+        // reads again: a ready secret is returned as it is, and one the
+        // owner declined meanwhile is asked for anew.
+        let mut attempts = 0;
+        let existing = loop {
+            attempts += 1;
+            if attempts > 3 {
+                return Err(fail("That secret is changing; ask for it again"));
+            }
+            let existing = by_name(&session.id, &input.name).await?;
+            if let Some(existing) = existing.as_ref().filter(|row| row.status == "ready") {
+                return Ok((record(existing), false));
+            }
+            let written = match &existing {
             Some(existing) => {
                 db::connection(APP)?
                     .query(
                         "update session_secrets set kind = ?, purpose = ?, allowed_hosts = ?, uses = ?,
-                         injection = ?, updated_at = ? where id = ?",
+                         injection = ?, updated_at = ? where id = ? and status = 'requested'",
                     )
                     .bind(kind)
                     .bind(&input.purpose)
@@ -232,14 +242,16 @@ impl Secrets {
                     .bind(&at)
                     .bind(&existing.id)
                     .statement()
-                    .await?;
+                    .await?
+                    .rows_affected()
             }
             None => {
                 db::connection(APP)?
                     .query(
                         "insert into session_secrets (id, project_id, session_id, name, kind, purpose, status,
                          allowed_hosts, uses, injection, created_at, updated_at)
-                         values (?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?, ?)",
+                         values (?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?, ?)
+                         on conflict (session_id, name) do nothing",
                     )
                     .bind(format!("secret_{}", laravel::str::uuid()))
                     .bind(&session.project_id)
@@ -253,9 +265,14 @@ impl Secrets {
                     .bind(&at)
                     .bind(&at)
                     .statement()
-                    .await?;
+                    .await?
+                    .rows_affected()
             }
-        }
+            };
+            if written == 1 {
+                break existing;
+            }
+        };
         let secret = record(
             &by_name(&session.id, &input.name)
                 .await?
@@ -357,11 +374,14 @@ impl Secrets {
         };
         let kind = kind_name(input.kind);
         let (hosts, uses) = (json(&hosts)?, json(&uses)?);
-        if previous.is_some() {
-            db::connection(APP)?
+        if let Some(previous) = &previous {
+            // The sweep or another answer can delete the row meanwhile, and
+            // a kept value is only good while the row still holds it.
+            let written = db::connection(APP)?
                 .query(
                     "update session_secrets set name = ?, kind = ?, status = 'ready', allowed_hosts = ?, uses = ?,
-                     injection = ?, ciphertext = ?, expires_at = ?, updated_at = ? where id = ?",
+                     injection = ?, ciphertext = ?, expires_at = ?, updated_at = ?
+                     where id = ? and session_id = ? and status = ? and ciphertext is ?",
                 )
                 .bind(&input.name)
                 .bind(kind)
@@ -372,8 +392,16 @@ impl Secrets {
                 .bind(&expires_at)
                 .bind(&at)
                 .bind(&secret_id)
+                .bind(&session.id)
+                .bind(&previous.status)
+                .bind(&previous.ciphertext)
                 .statement()
-                .await?;
+                .await?
+                .rows_affected();
+            if written == 0 {
+                row(&secret_id).await?;
+                return Err(fail("That secret changed meanwhile; try again"));
+            }
         } else {
             db::connection(APP)?
                 .query(
@@ -425,12 +453,27 @@ impl Secrets {
     /// Declining a request or forgetting a secret deletes it. `note` is
     /// passed on to the agent.
     pub async fn remove(&self, id: &str, note: Option<&str>) -> laravel::Result<()> {
-        let row = row(id).await?;
-        db::connection(APP)?
-            .query("delete from session_secrets where id = ?")
-            .bind(id)
-            .statement()
-            .await?;
+        // The message depends on what was deleted, so the delete applies
+        // only to the row as read; an answer in between reads again.
+        let mut attempts = 0;
+        let row = loop {
+            attempts += 1;
+            let row = row(id).await?;
+            let deleted = db::connection(APP)?
+                .query("delete from session_secrets where id = ? and status = ? and updated_at = ?")
+                .bind(id)
+                .bind(&row.status)
+                .bind(&row.updated_at)
+                .statement()
+                .await?
+                .rows_affected();
+            if deleted == 1 {
+                break row;
+            }
+            if attempts >= 3 {
+                return Err(fail("That secret changed meanwhile; try again"));
+            }
+        };
         self.forget_known();
         if let Some(process_id) = live_process(&row.session_id).await? {
             SecretSettled {
@@ -464,24 +507,35 @@ impl Secrets {
     /// without an expiry predate it, so they count as expired.
     pub async fn expire(&self) -> laravel::Result<()> {
         let now = crate::time::now_iso();
-        let gone: Vec<(String, String)> = db::connection(APP_READ)?
+        let candidates: Vec<(String, String, String)> = db::connection(APP_READ)?
             .query(
-                "select session_id, name from session_secrets
+                "select id, session_id, name from session_secrets
                  where status = 'ready' and (expires_at is null or expires_at <= ?)",
             )
             .bind(&now)
-            .select_as::<(String, String)>()
+            .select_as::<(String, String, String)>()
             .await?;
+        // Each delete checks the expiry again, so a value the owner renewed
+        // meanwhile stays and its agent isn't told it expired.
+        let mut gone = Vec::new();
+        for (id, session_id, name) in candidates {
+            let deleted = db::connection(APP)?
+                .query(
+                    "delete from session_secrets
+                     where id = ? and status = 'ready' and (expires_at is null or expires_at <= ?)",
+                )
+                .bind(&id)
+                .bind(&now)
+                .statement()
+                .await?
+                .rows_affected();
+            if deleted == 1 {
+                gone.push((session_id, name));
+            }
+        }
         if gone.is_empty() {
             return Ok(());
         }
-        db::connection(APP)?
-            .query(
-                "delete from session_secrets where status = 'ready' and (expires_at is null or expires_at <= ?)",
-            )
-            .bind(&now)
-            .statement()
-            .await?;
         self.forget_known();
         self.changed().await?;
         for (session_id, name) in gone {
