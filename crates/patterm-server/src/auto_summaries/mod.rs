@@ -6,6 +6,9 @@
 //! friends), titles on `sessions.auto_title`.
 
 pub mod history;
+pub mod service;
+
+pub use service::{AutoSummaries, Operation};
 
 use laravel::db;
 use laravel::db::AnyTransaction;
@@ -48,20 +51,24 @@ fn decode(stored: Option<String>) -> AutoSummarySettings {
         .unwrap_or_default()
 }
 
-/// The setting, each provider's availability, and what the summariser is
-/// doing. Nothing summarises yet, so nothing is in flight.
+/// The setting, each provider's availability, and what this server's
+/// summariser is doing.
 pub async fn status() -> laravel::Result<AutoSummaryStatus> {
     let settings = settings().await?;
     let mut providers = Vec::new();
     for provider in SummaryProvider::ALL {
         providers.push(availability(APP_READ, provider).await?);
     }
+    let (in_flight, last_error, last_error_at) = match laravel::resolve::<AutoSummaries>().await {
+        Ok(summaries) => summaries.runtime(),
+        Err(_) => (0, None, None),
+    };
     Ok(AutoSummaryStatus {
         settings,
         providers,
-        in_flight: 0,
-        last_error: None,
-        last_error_at: None,
+        in_flight,
+        last_error,
+        last_error_at,
     })
 }
 
@@ -85,7 +92,7 @@ async fn availability(
     })
 }
 
-fn harness(provider: SummaryProvider) -> HarnessId {
+pub(crate) fn harness(provider: SummaryProvider) -> HarnessId {
     match provider {
         SummaryProvider::Claude => HarnessId::Claude,
         SummaryProvider::Codex => HarnessId::Codex,
@@ -143,6 +150,9 @@ pub async fn update(patch: AutoSummarySettingsPatch) -> laravel::Result<AutoSumm
     })
     .await?;
     crate::settings::announce_change(&before, &saved).await?;
+    if let Ok(summaries) = laravel::resolve::<AutoSummaries>().await {
+        summaries.settings_changed();
+    }
     if titles_cleared {
         DataChanged {
             topics: vec![ChangeTopic::Workbench],
@@ -151,6 +161,55 @@ pub async fn update(patch: AutoSummarySettingsPatch) -> laravel::Result<AutoSumm
         .await?;
     }
     Ok(saved)
+}
+
+/// The owner wrote to an Integrated agent: enrol it, and wake the
+/// scheduler if this server runs one. A prompt or goal that waits for a
+/// turn still counts, as in the TypeScript service.
+pub async fn user_input(process_id: &str) -> laravel::Result<()> {
+    let row: Option<(String, String)> = db::connection(APP_READ)?
+        .query(
+            "select id, kind from processes where (id = ? or pty_process_id = ?)
+               and parent_process_id is null and status = 'running'",
+        )
+        .bind(process_id)
+        .bind(process_id)
+        .select_one_as::<(String, String)>()
+        .await?;
+    let Some((process_id, kind)) = row else {
+        return Ok(());
+    };
+    if kind == "agent" {
+        db::connection(APP)?
+            .query("insert or ignore into auto_summary_enrollments values (?)")
+            .bind(&process_id)
+            .statement()
+            .await?;
+    }
+    if let Ok(summaries) = laravel::resolve::<AutoSummaries>().await {
+        summaries.touch(&process_id);
+    }
+    Ok(())
+}
+
+/// Tests the summariser with the fields a settings save would apply.
+pub async fn test(patch: AutoSummarySettingsPatch) -> laravel::Result<Value> {
+    let settings = merged(&settings().await?, patch).map_err(refused)?;
+    let summaries = laravel::resolve::<AutoSummaries>().await?;
+    summaries.test(settings).await?;
+    Ok(json!({ "ok": true }))
+}
+
+/// Inspects, rebuilds, pauses or resumes one session's recap.
+pub async fn control(
+    session_id: &str,
+    operation: &str,
+    project_id: &str,
+) -> laravel::Result<Value> {
+    let operation = Operation::parse(operation)
+        .ok_or_else(|| refused("Unknown summary operation.".to_owned()))?;
+    let summaries = laravel::resolve::<AutoSummaries>().await?;
+    summaries.control(session_id, operation, project_id).await
 }
 
 /// The stored setting with `patch` applied, or why it can't be saved. A
@@ -376,16 +435,15 @@ pub(crate) async fn admit(
         {
             tracing::warn!("summary admission event failed");
         }
-        if titled {
-            if (DataChanged {
+        if titled
+            && (DataChanged {
                 topics: vec![ChangeTopic::History],
             })
             .dispatch()
             .await
             .is_err()
-            {
-                tracing::warn!("summary title event failed");
-            }
+        {
+            tracing::warn!("summary title event failed");
         }
     }
     Ok(json!({

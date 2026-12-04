@@ -48,6 +48,8 @@ pub fn routes(route: &mut Router) {
     // Read with each provider's availability; saved field by field.
     route.get("/settings/auto-summaries", auto_summaries);
     route.put("/settings/auto-summaries", update_auto_summaries);
+    route.post("/settings/auto-summaries/test", test_auto_summaries);
+    route.post("/settings/auto-summaries/control", control_auto_summaries);
 }
 
 async fn auto_summaries() -> laravel::Result<Json<AutoSummaryStatus>> {
@@ -58,6 +60,34 @@ async fn update_auto_summaries(
     ApiJson(patch): ApiJson<AutoSummarySettingsPatch>,
 ) -> laravel::Result<Json<AutoSummarySettings>> {
     Ok(Json(crate::auto_summaries::update(patch).await?))
+}
+
+async fn test_auto_summaries(
+    ApiJson(patch): ApiJson<AutoSummarySettingsPatch>,
+) -> laravel::Result<Json<serde_json::Value>> {
+    Ok(Json(crate::auto_summaries::test(patch).await?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SummaryControl {
+    session_id: String,
+    project_id: String,
+    #[serde(default = "inspect")]
+    operation: String,
+}
+
+fn inspect() -> String {
+    "inspect".to_owned()
+}
+
+async fn control_auto_summaries(
+    ApiJson(input): ApiJson<SummaryControl>,
+) -> laravel::Result<Json<serde_json::Value>> {
+    Ok(Json(
+        crate::auto_summaries::control(&input.session_id, &input.operation, &input.project_id)
+            .await?,
+    ))
 }
 
 async fn idle_compaction() -> laravel::Result<Json<IdleCompaction>> {

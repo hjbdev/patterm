@@ -517,6 +517,14 @@ async fn serve() -> anyhow::Result<u8> {
         })
         .await
         .map_err(failed("reconciling agents failed"))?;
+    let summaries: std::sync::Arc<patterm_server::auto_summaries::AutoSummaries> = application
+        .resolve::<patterm_server::auto_summaries::AutoSummaries>()
+        .await
+        .into();
+    application
+        .scope(async move || summaries.start().await)
+        .await
+        .map_err(failed("automatic summaries could not start"))?;
     let catalog = application.resolve::<ModelCatalog>().await;
     application
         .scope(async || {
@@ -651,6 +659,11 @@ async fn serve() -> anyhow::Result<u8> {
     if tokio::time::timeout(DRAIN, stopped).await.is_err() {
         tracing::warn!("agent browsers did not stop in time");
     }
+    application
+        .resolve::<patterm_server::auto_summaries::AutoSummaries>()
+        .await
+        .stop()
+        .await;
     history.stop().await;
     usage.abort();
     stop.send_replace(true);

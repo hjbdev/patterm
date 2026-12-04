@@ -243,6 +243,27 @@ pub const ROUTES: &[Route] = &[
     route("PUT", "/api/settings/updates", "settings_updates_update"),
     route("POST", "/api/updates/check", "settings_updates_check"),
     route("POST", "/api/updates/apply", "settings_updates_apply"),
+    // BROWSER_TOOLS: automatic summaries, reached by `?host=`.
+    route(
+        "GET",
+        "/api/settings/auto-summaries",
+        "settings_summaries_get",
+    ),
+    route(
+        "PUT",
+        "/api/settings/auto-summaries",
+        "settings_summaries_update",
+    ),
+    route(
+        "POST",
+        "/api/settings/auto-summaries/test",
+        "settings_summaries_test",
+    ),
+    route(
+        "POST",
+        "/api/settings/auto-summaries/control",
+        "auto_summary_control",
+    ),
     // BROWSER_TOOLS: notification settings and the test notice, reached by
     // `?host=`. Phone push subscriptions stay on their own host.
     route(
@@ -482,10 +503,26 @@ pub const TOOLS: &[Tool] = &[
     api("routine_log", "GET", "/api/routine-runs"),
     // BROWSER_TOOLS: usage and summaries.
     later("usage_summary", "M7"),
-    later("auto_summary_control", "M7"),
-    later("settings_summaries_get", "M7"),
-    later("settings_summaries_update", "M7"),
-    later("settings_summaries_test", "M7"),
+    api(
+        "auto_summary_control",
+        "POST",
+        "/api/settings/auto-summaries/control",
+    ),
+    api(
+        "settings_summaries_get",
+        "GET",
+        "/api/settings/auto-summaries",
+    ),
+    api(
+        "settings_summaries_update",
+        "PUT",
+        "/api/settings/auto-summaries",
+    ),
+    api(
+        "settings_summaries_test",
+        "POST",
+        "/api/settings/auto-summaries/test",
+    ),
     // BROWSER_TOOLS: notification settings and the test notice.
     api(
         "settings_notifications_get",

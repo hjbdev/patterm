@@ -6,6 +6,7 @@
 //! service.
 
 use patterm_protocol::auto_summaries::AutoSummarySettingsPatch;
+use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{
     Discovery, HarnessList, HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted,
     TranscriptImage,
@@ -176,6 +177,41 @@ pub fn register(registry: &mut Registry) {
 
     registry
         .tool(
+            "settings_summaries_test",
+            "settings",
+            "Test automatic summary settings on this host.",
+        )
+        .hidden()
+        .changes(&[])
+        .handle(async |_call: Call, args: Document| {
+            let patch: AutoSummarySettingsPatch = serde_json::from_value(Value::Object(args.0))
+                .map_err(|error| {
+                    refused(format!(
+                        "invalid arguments for settings_summaries_test: {error}"
+                    ))
+                })?;
+            crate::auto_summaries::test(patch).await
+        });
+
+    registry
+        .tool(
+            "auto_summary_control",
+            "settings",
+            "Inspect, rebuild, or pause a conversation recap.",
+        )
+        .hidden()
+        .changes(&[ChangeTopic::Workbench])
+        .handle(async |_call: Call, args: AutoSummaryControl| {
+            crate::auto_summaries::control(
+                &args.session_id,
+                args.operation.as_str(),
+                &args.project_id,
+            )
+            .await
+        });
+
+    registry
+        .tool(
             "harness_preset_create",
             "harness",
             "Create a model preset for a harness. Names are unique per harness and case-insensitive. Omit model (or pass null) to keep the harness's own configured model.",
@@ -264,6 +300,39 @@ pub fn register(registry: &mut Registry) {
                     .ok_or_else(|| refused("This image is no longer stored"))
             },
         );
+}
+
+/// One session's recap operation. `inspect` is the dialog's first read.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AutoSummaryControl {
+    #[schemars(length(min = 1, max = 200))]
+    session_id: String,
+    #[schemars(length(min = 1, max = 200))]
+    project_id: String,
+    #[serde(default)]
+    operation: SummaryOperation,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum SummaryOperation {
+    #[default]
+    Inspect,
+    Rebuild,
+    Cancel,
+    Resume,
+}
+
+impl SummaryOperation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inspect => "inspect",
+            Self::Rebuild => "rebuild",
+            Self::Cancel => "cancel",
+            Self::Resume => "resume",
+        }
+    }
 }
 
 /// The TypeScript schemas were `{type: "object"}`, and callers such as the
