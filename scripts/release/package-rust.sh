@@ -69,15 +69,19 @@ done
 TEMP_STAGE=""
 TEMP_TAR=""
 TEMP_SHA=""
-# Remove a partially published pair only while each final name is still a
-# hard link to our own private source. Never touch an existing or concurrent
+PUBLISHED=false
+# One pair-wide transition decides the outcome: before it, remove both final
+# names only while they still point at our own private inodes; after it,
+# preserve the completed pair. Never touch an existing or concurrent
 # winner's file.
 cleanup() {
-  if [[ -n "$TEMP_TAR" && -e "$TEMP_TAR" && -e "$FINAL_TAR" && "$TEMP_TAR" -ef "$FINAL_TAR" ]]; then
-    rm -f -- "$FINAL_TAR"
-  fi
-  if [[ -n "$TEMP_SHA" && -e "$TEMP_SHA" && -e "$FINAL_SHA" && "$TEMP_SHA" -ef "$FINAL_SHA" ]]; then
-    rm -f -- "$FINAL_SHA"
+  if ! $PUBLISHED; then
+    if [[ -n "$TEMP_TAR" && -e "$TEMP_TAR" && -e "$FINAL_TAR" && "$TEMP_TAR" -ef "$FINAL_TAR" ]]; then
+      rm -f -- "$FINAL_TAR"
+    fi
+    if [[ -n "$TEMP_SHA" && -e "$TEMP_SHA" && -e "$FINAL_SHA" && "$TEMP_SHA" -ef "$FINAL_SHA" ]]; then
+      rm -f -- "$FINAL_SHA"
+    fi
   fi
   [[ -z "$TEMP_STAGE" ]] || rm -rf -- "$TEMP_STAGE"
 }
@@ -136,8 +140,7 @@ TEMP_SHA="$TEMP_STAGE/$NAME.tar.gz.sha256"
 # inode remains for cleanup ownership checks.
 ln -T -- "$TEMP_TAR" "$FINAL_TAR" || fail "refusing to overwrite $FINAL_TAR"
 ln -T -- "$TEMP_SHA" "$FINAL_SHA" || fail "refusing to overwrite $FINAL_SHA"
-TEMP_TAR=""
-TEMP_SHA=""
+PUBLISHED=true
 rm -rf -- "$TEMP_STAGE"
 TEMP_STAGE=""
 printf '%s\n' "$FINAL_TAR"
