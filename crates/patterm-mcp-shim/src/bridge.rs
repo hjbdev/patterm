@@ -514,7 +514,7 @@ impl Bridge {
         with_session: bool,
         timeout: Option<Duration>,
     ) -> Result<Response<Body>, String> {
-        let endpoint = self.current(None);
+        let endpoint = self.current(None)?;
         let response = self.exchange(&method, body, extra, with_session, timeout, &endpoint)?;
         if response.status() != http::StatusCode::UNAUTHORIZED {
             return Ok(response);
@@ -522,7 +522,7 @@ impl Bridge {
         let Some(sent) = endpoint.authorization() else {
             return Ok(response);
         };
-        let refreshed = self.current(Some(strip_bearer(sent)));
+        let refreshed = self.current(Some(strip_bearer(sent)))?;
         match refreshed.authorization() {
             Some(next) if next != sent => {
                 drop(response);
@@ -594,20 +594,25 @@ impl Bridge {
     }
 
     /// Patterm's current headers for the server, or the last ones when
-    /// Patterm can't answer, such as while it restarts.
-    fn current(&self, rejected: Option<&str>) -> Endpoint {
+    /// Patterm can't answer, such as while it restarts. Headers for a
+    /// server that has moved are never sent to its old address.
+    fn current(&self, rejected: Option<&str>) -> Result<Endpoint, String> {
         match lookup(&self.socket, &self.cfg, &self.server, rejected) {
+            Ok(endpoint) if endpoint.url != self.url => Err(
+                "This MCP server's address changed in Patterm. Restart the agent to use it."
+                    .to_owned(),
+            ),
             Ok(endpoint) => {
                 *lock(&self.headers) = endpoint.headers.clone();
-                Endpoint {
+                Ok(Endpoint {
                     url: self.url.clone(),
                     headers: endpoint.headers,
-                }
+                })
             }
-            Err(_) => Endpoint {
+            Err(_) => Ok(Endpoint {
                 url: self.url.clone(),
                 headers: lock(&self.headers).clone(),
-            },
+            }),
         }
     }
 }

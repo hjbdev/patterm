@@ -67,10 +67,7 @@ impl Shim {
 
 /// The proxy URL for one server.
 fn proxied(proxy: &str, server_id: &str) -> String {
-    format!(
-        "{proxy}/{}",
-        percent_encoding::utf8_percent_encode(server_id, percent_encoding::NON_ALPHANUMERIC)
-    )
+    super::proxy::route(proxy, server_id)
 }
 
 /// Claude's `mcpServers` entries, by name. With `http_native` off (for

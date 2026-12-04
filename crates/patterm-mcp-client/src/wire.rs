@@ -163,18 +163,14 @@ pub(crate) fn is_https_url(value: &str) -> bool {
     parse_url(value).is_some_and(|url| url.scheme() == "https" && url.path() != "/")
 }
 
-/// Same scheme, host, port and path, with localhost the same as 127.0.0.1.
+/// Exactly the redirect URI's scheme, host, port and path.
 pub(crate) fn same_endpoint(url: &Url, redirect_uri: &str) -> bool {
     let Some(expected) = parse_url(redirect_uri) else {
         return false;
     };
-    let host = |url: &Url| match url.host_str() {
-        Some("localhost") => Some("127.0.0.1".to_owned()),
-        other => other.map(str::to_owned),
-    };
     url.scheme() == expected.scheme()
-        && host(url) == host(&expected)
-        && url.port() == expected.port()
+        && url.host_str() == expected.host_str()
+        && url.port_or_known_default() == expected.port_or_known_default()
         && url.path() == expected.path()
 }
 
@@ -988,6 +984,15 @@ pub(crate) async fn token_request(
         .get("client_secret")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    // Values a provider must never get to echo back into an error Patterm
+    // shows.
+    let secrets: Vec<String> = params
+        .iter()
+        .filter(|(name, _)| matches!(*name, "code" | "code_verifier" | "refresh_token"))
+        .map(|(_, value)| value.clone())
+        .chain(secret.clone())
+        .filter(|value| !value.is_empty())
+        .collect();
     let mut request = http
         .post(endpoint)
         .header(reqwest::header::ACCEPT, "application/json");
@@ -1030,11 +1035,13 @@ pub(crate) async fn token_request(
             .and_then(Value::as_str)
             .map(|code| TokenError::OAuth {
                 code: code.to_owned(),
-                description: body
-                    .get("error_description")
-                    .and_then(Value::as_str)
-                    .unwrap_or(code)
-                    .to_owned(),
+                description: secrets.iter().fold(
+                    body.get("error_description")
+                        .and_then(Value::as_str)
+                        .unwrap_or(code)
+                        .to_owned(),
+                    |text, secret| text.replace(secret.as_str(), "[redacted]"),
+                ),
             })
     };
     if !reply.status.is_success() {

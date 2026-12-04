@@ -94,11 +94,37 @@ impl Core {
         server_id: &str,
         change: impl FnOnce(&mut CredentialRecord),
     ) -> Result<(), Error> {
+        self.update_if(server_id, |record| {
+            change(record);
+            true
+        })
+        .await
+        .map(drop)
+    }
+
+    /// As [`Core::update`], saving only when `change` returns true.
+    /// Returns whether it saved.
+    pub async fn update_if(
+        &self,
+        server_id: &str,
+        change: impl FnOnce(&mut CredentialRecord) -> bool,
+    ) -> Result<bool, Error> {
         let lock = lock_for(&self.write_locks, server_id);
         let _guard = lock.lock().await;
         let mut record = self.record(server_id).await?;
-        change(&mut record);
+        if !change(&mut record) {
+            return Ok(false);
+        }
         self.store.save(server_id, &record).await?;
+        Ok(true)
+    }
+
+    /// Clears a server's credentials in turn with other writes, so a write
+    /// that started earlier can't land after it.
+    pub async fn clear(&self, server_id: &str) -> Result<(), Error> {
+        let lock = lock_for(&self.write_locks, server_id);
+        let _guard = lock.lock().await;
+        self.store.clear(server_id).await?;
         Ok(())
     }
 
@@ -161,18 +187,21 @@ impl Core {
     }
 
     /// Stores a token response as TypeScript did: the response, `issuer`,
-    /// and `expires_at` when the server gave a lifetime.
+    /// and `expires_at` when the server gave a lifetime. A refresh passes
+    /// the refresh token it used, and is saved only if the record still
+    /// holds it: a sign-out or new sign-in since then wins. Returns whether
+    /// it saved.
     pub async fn save_tokens(
         &self,
         server_id: &str,
         redirect_uri: &str,
-        previous_refresh_token: Option<String>,
+        refreshed_with: Option<String>,
         response: Object,
         issuer: &str,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let mut tokens = Map::new();
         // A refresh response may omit the refresh token; the old one stays.
-        if let Some(refresh) = previous_refresh_token {
+        if let Some(refresh) = refreshed_with.clone() {
             tokens.insert("refresh_token".to_owned(), Value::String(refresh));
         }
         tokens.extend(response);
@@ -188,9 +217,20 @@ impl Core {
         }
         let tokens = Value::Object(tokens);
         let redirect = redirect_uri.to_owned();
-        self.update(server_id, move |record| {
+        self.update_if(server_id, move |record| {
+            if let Some(used) = &refreshed_with {
+                let current = record
+                    .tokens
+                    .as_ref()
+                    .and_then(|tokens| tokens.get("refresh_token"))
+                    .and_then(Value::as_str);
+                if current != Some(used.as_str()) {
+                    return false;
+                }
+            }
             record.tokens = Some(tokens);
             record.redirect_uri = Some(redirect);
+            true
         })
         .await
     }
@@ -372,21 +412,33 @@ impl Tokens {
         // Only the classification is logged: refresh errors can echo
         // provider text and URLs.
         tracing::warn!(server_id = %server.id, outcome = ?failure, "MCP token refresh failed");
+        // Cleared only while the record still holds the refresh token that
+        // was refused: a sign-in since then keeps its own.
+        let used = refresh_token(&record).map(str::to_owned);
+        let unchanged = move |record: &CredentialRecord| refresh_token(record) == used.as_deref();
         let cleared = match failure {
             RefreshFailure::GrantRejected => {
                 self.core
-                    .update(&server.id, |record| record.tokens = None)
+                    .update_if(&server.id, |record| {
+                        unchanged(record) && {
+                            record.tokens = None;
+                            true
+                        }
+                    })
                     .await
             }
             RefreshFailure::ClientRejected => {
                 self.core
-                    .update(&server.id, |record| {
-                        record.client_information = None;
-                        record.tokens = None;
+                    .update_if(&server.id, |record| {
+                        unchanged(record) && {
+                            record.client_information = None;
+                            record.tokens = None;
+                            true
+                        }
                     })
                     .await
             }
-            RefreshFailure::SignInRequired | RefreshFailure::Transient => Ok(()),
+            RefreshFailure::SignInRequired | RefreshFailure::Transient => Ok(false),
         };
         if let Err(error) = cleared {
             tracing::warn!(server_id = %server.id, %error, "could not clear rejected MCP credentials");
@@ -463,6 +515,24 @@ impl Tokens {
                 &issuer,
             )
             .await
+            .map(drop)
             .map_err(|_| RefreshFailure::Transient)
     }
+
+    /// Forgets a server's credentials, after any refresh already saving,
+    /// so none survives: for sign-out, and when its endpoint changes.
+    pub async fn forget(&self, server_id: &str) -> Result<(), Error> {
+        self.core.clear(server_id).await?;
+        self.core.changed(server_id);
+        Ok(())
+    }
+}
+
+/// A record's saved refresh token.
+fn refresh_token(record: &CredentialRecord) -> Option<&str> {
+    record
+        .tokens
+        .as_ref()
+        .and_then(|tokens| tokens.get("refresh_token"))
+        .and_then(Value::as_str)
 }

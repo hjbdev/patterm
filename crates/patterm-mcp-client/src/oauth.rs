@@ -426,8 +426,9 @@ impl OAuth {
             return false;
         };
         let state = query(&url, "state").unwrap_or_default();
-        self.pending()
-            .get(&state)
+        let pending = self.pending();
+        pending_state(&pending, &state)
+            .and_then(|key| pending.get(&key))
             .is_some_and(|flow| wire::same_endpoint(&url, &flow.redirect_uri))
     }
 
@@ -442,9 +443,9 @@ impl OAuth {
         // consumed before the exchange.
         let flow = {
             let mut pending = self.pending();
-            match pending.get(&state) {
-                Some(flow) if wire::same_endpoint(&url, &flow.redirect_uri) => {
-                    pending.remove(&state)
+            match pending_state(&pending, &state) {
+                Some(key) if wire::same_endpoint(&url, &pending[&key].redirect_uri) => {
+                    pending.remove(&key)
                 }
                 _ => None,
             }
@@ -518,7 +519,7 @@ impl OAuth {
     /// Forgets the server's registration and tokens.
     pub async fn sign_out(&self, server_id: &str) -> Result<(), Error> {
         self.cancel(server_id);
-        self.core().store.clear(server_id).await?;
+        self.core().clear(server_id).await?;
         self.core().changed(server_id);
         Ok(())
     }
@@ -708,4 +709,17 @@ fn result_page(title: &str, detail: &str) -> String {
         title = escape(title),
         detail = escape(detail),
     )
+}
+
+/// The pending sign-in's state equal to `state`, compared in constant time
+/// against every one, so timing says nothing about how much matched.
+fn pending_state(pending: &HashMap<String, Flow>, state: &str) -> Option<String> {
+    use subtle::ConstantTimeEq as _;
+    let mut found = None;
+    for key in pending.keys() {
+        if bool::from(key.as_bytes().ct_eq(state.as_bytes())) {
+            found = Some(key.clone());
+        }
+    }
+    found
 }

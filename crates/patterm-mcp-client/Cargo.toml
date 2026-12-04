@@ -27,6 +27,8 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = { workspace = true }
 # The SSE event type in rmcp's Streamable HTTP client trait.
 sse-stream = "0.2.6"
+# Comparing a callback's state without timing leaks.
+subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

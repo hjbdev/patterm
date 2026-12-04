@@ -61,6 +61,12 @@ const FORWARDED_RESPONSE: [&str; 4] = [
 const AUTH_FAILED: &str = "MCP authentication failed. Check this server in Patterm MCP settings.";
 const UNREACHABLE: &str =
     "Patterm could not connect to this MCP server. Check Patterm MCP settings.";
+/// A server's URL on the proxy at `base`, encoded as the route check
+/// expects.
+pub fn route(base: &str, server_id: &str) -> String {
+    format!("{base}/{}", utf8_percent_encode(server_id, COMPONENT))
+}
+
 /// `encodeURIComponent`'s unescaped characters, for the route check.
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -225,11 +231,7 @@ impl McpHttpProxy {
 
     /// The URL a harness entry for `server_id` points at.
     pub fn server_url(&self, server_id: &str) -> String {
-        format!(
-            "{}/{}",
-            self.url(),
-            utf8_percent_encode(server_id, COMPONENT)
-        )
+        route(&self.url(), server_id)
     }
 
     /// The headers for the `mcp-proxy-headers` helper: a route to
