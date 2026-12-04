@@ -630,6 +630,10 @@ async fn serve() -> anyhow::Result<u8> {
         tracing::warn!("bot launches were still under way at shutdown");
     }
     lifecycle.begin_stopping();
+    // The same synchronous transition closes model-install admission, before
+    // the first awaited drain. A request that already resolved history is
+    // refused by the installer slot; history.stop still cancels and settles.
+    history.close_install();
     mcp_socket.stop();
     // Other hosts reconnect when this one returns.
     application.scope(async || peers.stop()).await;
