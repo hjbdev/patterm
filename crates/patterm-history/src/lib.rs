@@ -109,6 +109,17 @@ impl From<sqlx::Error> for Error {
     }
 }
 
+impl From<patterm_staging::Error> for Error {
+    /// The staging crate's refusals are import verification failures; its
+    /// SQLite errors keep the interrupt handling above.
+    fn from(error: patterm_staging::Error) -> Self {
+        match error {
+            patterm_staging::Error::Refused(message) => Self::Verification(message),
+            patterm_staging::Error::Sqlite(error) => Self::from(error),
+        }
+    }
+}
+
 impl Error {
     /// Contention with another writer, which the caller retries, not a
     /// failure.

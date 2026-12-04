@@ -20,14 +20,17 @@
 //! spent.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
+use patterm_staging::{
+    Cell, TableDigest, cells, check_free, free_bytes, lock, publish_database, refuse_aliases,
+    refuse_existing, remove_database, sidecar,
+};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
-use sqlx::{Connection, Row, Sqlite, SqliteConnection, TypeInfo, ValueRef};
+use sqlx::{Connection, Row, Sqlite, SqliteConnection};
 
 use crate::codec::{RAW_BELOW, train};
 use crate::parity::{SearchParity, check_search, check_search_redacted};
@@ -152,9 +155,9 @@ async fn import_with(
 ) -> Result<ImportReport> {
     let staging = sidecar(target, ".partial");
     let _lock = lock(target)?;
-    refuse_aliases(source, target, &staging)?;
+    refuse_aliases(source, &[target, &staging])?;
     refuse_existing(target)?;
-    check_free(target, min_free_bytes)?;
+    check_free(target, min_free_bytes, WRITE_HEADROOM)?;
     let discarded = if discard_stale {
         remove_database(&staging)?
     } else {
@@ -163,7 +166,9 @@ async fn import_with(
     };
     let outcome = run(source, &staging, selection, min_free_bytes, known_values).await;
     let outcome = match outcome {
-        Ok(report) => publish(&staging, target).map(|()| report),
+        Ok(report) => publish_database(&staging, target)
+            .map(|()| report)
+            .map_err(Error::from),
         Err(error) => Err(error),
     };
     match outcome {
@@ -176,135 +181,6 @@ async fn import_with(
             Err(error)
         }
     }
-}
-
-/// Holds `<target>.import-lock` exclusively until dropped, so two imports
-/// never share a staging. The file is kept, as unlinking it would let
-/// another import lock a different inode for the same target.
-fn lock(target: &Path) -> Result<std::fs::File> {
-    let path = sidecar(target, ".import-lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|error| {
-            Error::Verification(format!("could not open {}: {error}", path.display()))
-        })?;
-    file.try_lock().map_err(|error| {
-        Error::Verification(format!("another import holds {}: {error}", path.display()))
-    })?;
-    Ok(file)
-}
-
-/// Refuses a source that is the target, the staging or one of their
-/// sidecars, which the import would delete or overwrite.
-fn refuse_aliases(source: &Path, target: &Path, staging: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let source_meta = std::fs::metadata(source).map_err(|error| {
-        Error::Verification(format!("could not read {}: {error}", source.display()))
-    })?;
-    for base in [target, staging] {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let path = sidecar(base, suffix);
-            if let Ok(meta) = std::fs::metadata(&path)
-                && meta.dev() == source_meta.dev()
-                && meta.ino() == source_meta.ino()
-            {
-                return Err(Error::Verification(format!(
-                    "the source is {}, which the import writes",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Refuses a target that exists, or whose WAL, shared-memory or journal
-/// file does: SQLite would replay a stale WAL over the imported database.
-/// Each is named, so it can be recovered or moved deliberately.
-fn refuse_existing(target: &Path) -> Result<()> {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let path = sidecar(target, suffix);
-        if std::fs::symlink_metadata(&path).is_ok() {
-            return Err(Error::Verification(format!(
-                "{} already exists",
-                path.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Fails unless the disk holds the reserve and room for a write
-/// transaction.
-fn check_free(path: &Path, min_free_bytes: u64) -> Result<()> {
-    let free = free_bytes(path)?;
-    let needed = min_free_bytes.saturating_add(WRITE_HEADROOM);
-    if free < needed {
-        return Err(Error::Verification(format!(
-            "only {free} bytes of disk left, and the import needs {needed} free"
-        )));
-    }
-    Ok(())
-}
-
-/// Deletes a database and its WAL and shared-memory files, saying whether
-/// there was anything to delete.
-fn remove_database(path: &Path) -> Result<bool> {
-    let mut removed = false;
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        match std::fs::remove_file(sidecar(path, suffix)) {
-            Ok(()) => removed = true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(Error::Verification(format!(
-                    "could not remove the earlier staging: {error}"
-                )));
-            }
-        }
-    }
-    Ok(removed)
-}
-
-/// Links the closed, checkpointed staging into place, durably. Linking
-/// fails if the target exists, so a target created during the import is
-/// never replaced.
-fn publish(staging: &Path, target: &Path) -> Result<()> {
-    let failed = |what: &str, error: std::io::Error| {
-        Error::Verification(format!("could not {what} the staged database: {error}"))
-    };
-    for suffix in ["-wal", "-shm"] {
-        let path = sidecar(staging, suffix);
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if suffix == "-wal" && meta.len() > 0 {
-                return Err(Error::Verification(
-                    "the staged database's WAL was not checkpointed".to_owned(),
-                ));
-            }
-            std::fs::remove_file(&path).map_err(|error| failed("tidy", error))?;
-        }
-    }
-    std::fs::File::open(staging)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| failed("sync", error))?;
-    refuse_existing(target)?;
-    std::fs::hard_link(staging, target).map_err(|error| failed("publish", error))?;
-    std::fs::remove_file(staging).map_err(|error| failed("unlink", error))?;
-    let directory = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::File::open(directory)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|error| failed("sync the directory of", error))
-}
-
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
 }
 
 async fn run(
@@ -418,44 +294,6 @@ struct Import<'a> {
     redact_titles: bool,
 }
 
-/// An order-independent digest of a table's rows: their count and the sum of
-/// each row's hash over its columns by name, with each value's storage class.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct TableDigest {
-    columns: Vec<String>,
-    rows: u64,
-    sum: u128,
-}
-
-impl TableDigest {
-    fn add(&mut self, columns: &[&str], cells: &[Cell]) {
-        if self.columns.is_empty() {
-            self.columns = columns.iter().map(|c| (*c).to_owned()).collect();
-        }
-        let mut fields: Vec<(&str, &Cell)> = columns.iter().copied().zip(cells).collect();
-        fields.sort_by_key(|(name, _)| *name);
-        let mut hash = Sha256::new();
-        for (name, cell) in fields {
-            hash.update(name.as_bytes());
-            let (tag, bytes): (u8, std::borrow::Cow<'_, [u8]>) = match cell {
-                Cell::Null => (0, (&[][..]).into()),
-                Cell::Integer(value) => (1, value.to_le_bytes().to_vec().into()),
-                Cell::Real(value) => (2, value.to_bits().to_le_bytes().to_vec().into()),
-                Cell::Text(value) => (3, value.as_bytes().into()),
-                Cell::Blob(value) => (4, value.as_slice().into()),
-            };
-            hash.update([0, tag]);
-            hash.update((bytes.len() as u64).to_le_bytes());
-            hash.update(&bytes);
-        }
-        let digest = hash.finalize();
-        let mut low = [0u8; 16];
-        low.copy_from_slice(&digest[..16]);
-        self.rows += 1;
-        self.sum = self.sum.wrapping_add(u128::from_le_bytes(low));
-    }
-}
-
 /// Message columns stored compressed, read back through `history_text`.
 const PAYLOADS: &[&str] = &[
     "text",
@@ -464,41 +302,13 @@ const PAYLOADS: &[&str] = &[
     "metadata",
 ];
 
-/// A source value with its storage class, so it is written back unchanged.
-#[derive(Debug, Clone, PartialEq)]
-enum Cell {
-    Null,
-    Integer(i64),
-    Real(f64),
-    Text(String),
-    Blob(Vec<u8>),
-}
-
-fn cells(row: &SqliteRow) -> Result<Vec<Cell>> {
-    (0..row.len())
-        .map(|index| {
-            let raw = row.try_get_raw(index)?;
-            if raw.is_null() {
-                return Ok(Cell::Null);
-            }
-            let class = raw.type_info().name().to_owned();
-            Ok(match class.as_str() {
-                "INTEGER" => Cell::Integer(row.try_get(index)?),
-                "REAL" => Cell::Real(row.try_get(index)?),
-                "TEXT" => Cell::Text(row.try_get(index)?),
-                _ => Cell::Blob(row.try_get(index)?),
-            })
-        })
-        .collect()
-}
-
 impl Import<'_> {
     async fn read(&mut self, sql: &str, binds: &[&str]) -> Result<Vec<SqliteRow>> {
         read(self.source, &mut self.report, sql, binds).await
     }
 
     async fn begin(&mut self) -> Result<()> {
-        check_free(self.path, self.min_free_bytes)?;
+        check_free(self.path, self.min_free_bytes, WRITE_HEADROOM)?;
         sqlx::raw_sql("begin immediate")
             .execute(&mut *self.target)
             .await?;
@@ -997,7 +807,7 @@ impl Import<'_> {
         // A few bounded merges leave the index in fewer segments without one
         // huge optimise transaction.
         for _ in 0..16 {
-            check_free(self.path, self.min_free_bytes)?;
+            check_free(self.path, self.min_free_bytes, WRITE_HEADROOM)?;
             let before: i64 = sqlx::query_scalar("select total_changes()")
                 .fetch_one(&mut *self.target)
                 .await?;
@@ -1132,31 +942,6 @@ fn payload_bytes(message: &NewMessage) -> u64 {
         + optional(&message.tool_input_summary)
         + optional(&message.tool_output_summary)
         + message.metadata.len()) as u64
-}
-
-fn free_bytes(path: &Path) -> Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let directory = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = std::ffi::CString::new(directory.as_os_str().as_bytes())
-        .map_err(|_| Error::Verification("the target path contains a NUL byte".to_owned()))?;
-    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: a NUL-terminated path and a buffer statvfs fills on success.
-    if unsafe { libc::statvfs(name.as_ptr(), stats.as_mut_ptr()) } != 0 {
-        return Err(Error::Verification(format!(
-            "statvfs failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: statvfs returned 0, so it filled the buffer.
-    let stats = unsafe { stats.assume_init() };
-    #[allow(
-        clippy::useless_conversion,
-        reason = "narrower than u64 on some targets"
-    )]
-    Ok(u64::from(stats.f_bavail) * u64::from(stats.f_frsize))
 }
 
 /// Every carried table, so an empty one is still counted and checked.
