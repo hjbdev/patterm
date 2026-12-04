@@ -10,9 +10,9 @@ export function useHarnessLaunch() {
   const { refresh } = useWorkbench();
   function launchHarness(input: HarnessLaunchInput): void {
     // The desktop app's IPC serves launches until cutover.
-    const launch = harnessLaunches.start(input, window.patterm.runtime === 'browser'
-      ? harnessApi.launch
-      : (args) => window.patterm.call('harness_launch', args) as Promise<LaunchedAgent>);
+    const launch = harnessLaunches.start(input, window.patterm.runtime === 'desktop'
+      ? (args) => window.patterm.call('harness_launch', args) as Promise<LaunchedAgent>
+      : harnessApi.launch);
     const from = router.currentRoute.value.fullPath;
     const opened = router.push({ name: 'launch', params: { projectId: input.projectId, launchId: launch.id } })
       .then((failure) => !failure, () => false);

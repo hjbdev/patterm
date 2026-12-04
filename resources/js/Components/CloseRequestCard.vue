@@ -39,7 +39,7 @@ async function answer(decision: 'close' | 'keep_open'): Promise<void> {
   const reason = feedback.value.trim();
   try {
     const feedback = decision === 'keep_open' && reason ? reason : null;
-    if (feedback || window.patterm.runtime !== 'browser') {
+    if (feedback || window.patterm.runtime === 'desktop') {
       await agentWrite('close-answer', { process_id: props.processId, decision, ...(feedback ? { feedback } : {}) });
     } else {
       await processesApi.answerCloseRequest(props.processId, { decision });

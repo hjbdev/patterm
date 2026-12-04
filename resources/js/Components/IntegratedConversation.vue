@@ -1188,8 +1188,8 @@ async function recoverOpenCode(): Promise<void> {
       if (!controlling.value) throw new Error('Take control of this agent before recovering it.');
     }
     // The desktop app's IPC serves this until cutover.
-    if (window.patterm.runtime === 'browser') await harnessApi.restartOpenCode();
-    else await window.patterm.call('opencode_service_restart', {});
+    if (window.patterm.runtime === 'desktop') await window.patterm.call('opencode_service_restart', {});
+    else await harnessApi.restartOpenCode();
     if (token !== generation) return;
   } catch (cause) {
     if (token === generation) error.value = cause instanceof Error ? cause.message : String(cause);
