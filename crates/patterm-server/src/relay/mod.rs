@@ -16,6 +16,7 @@
 
 pub mod allowlist;
 pub mod client;
+pub mod conversations;
 pub mod ids;
 pub mod notifications;
 pub mod serve;
@@ -24,7 +25,7 @@ pub mod workbench;
 
 pub use client::socket;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,10 @@ struct Inner {
     /// Who controlled each paired host's terminal when its link closed, to
     /// have it back when the link returns.
     regrant: HashMap<String, ClientId>,
+    /// Paired hosts' Integrated conversations this host's browsers watch.
+    conversations: HashSet<String>,
+    /// Who controlled each of those when the link closed.
+    conversation_regrant: HashMap<String, ClientId>,
     workbenches: workbench::Remotes,
 }
 
@@ -143,10 +148,12 @@ pub fn connected(peers: &Peers, host_id: &str, name: &str, generation: u64) {
     }
     let peers = peers.clone();
     let host_id = host_id.to_owned();
+    let name = name.to_owned();
     notifications::reset(&peers);
     laravel::task::spawn(async move {
         workbench::refresh(&peers, &host_id).await;
         terminals::reconnected(&peers, &host_id, generation).await;
+        conversations::reconnected(&peers, &host_id, generation, &name).await;
     });
 }
 
@@ -181,6 +188,7 @@ pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
     }
     if let Some(name) = name {
         workbench::forget(peers, host_id);
+        conversations::disconnected(peers, &name);
         terminals::disconnected(peers, &name);
     }
     notifications::reset(peers);
@@ -305,7 +313,9 @@ pub async fn event(
             Ok(())
         }
         "terminal.control" => {
-            terminals::control_lost(peers, host_id, generation, payload.as_ref());
+            if !conversations::control(peers, host_id, generation, payload.as_ref()) {
+                terminals::control_lost(peers, host_id, generation, payload.as_ref());
+            }
             Ok(())
         }
         "terminal.lifecycle" => {
@@ -320,6 +330,14 @@ pub async fn event(
             workbench::data_changed(peers, payload.as_ref());
             Ok(())
         }
+        "conversation.event" => conversations::event(peers, host_id, generation, payload).await,
         _ => Ok(()),
     }
+}
+
+/// This host's last browser stopped watching these paired hosts' processes:
+/// release terminal streams and conversation subscriptions on their hosts.
+pub fn released(peers: &Peers, released: Vec<String>) {
+    let terminals = conversations::released(peers, released);
+    terminals::released(peers, terminals);
 }

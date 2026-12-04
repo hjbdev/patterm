@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Paired hosts now share the owner's notifications: unread state and history merge across visible connected hosts, read and resolve go to the host that owns each record, and live changes open the qualified remote page. Integrated agent tabs on a paired host subscribe to its conversation stream and send owner controls through the same peer link, reconnecting and asking each pane to re-read its snapshot after a link drop.
 - The Rust server's Conversation history settings let the signed-in owner install or cancel the local semantic search model, follow download and indexing progress, and turn semantic search on once the verified model is installed.
 - The M8 app importer now also checks a nonzero source assistant_inbox AUTOINCREMENT high-water against the authenticated report’s Carry digest, equal counts and sequence expectation when reusing Verified/Published output, while zero-water historical reuse stays valid.
 - The M8 app importer now reruns its hard Focus-source checks under the source lock when reusing an authenticated Verified or Published staging/output, so a report written before those checks cannot publish an ambiguous claim or a legacy `focusDigestId` held marker. Ordinary reuse remains unchanged.

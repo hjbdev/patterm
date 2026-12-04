@@ -33,6 +33,7 @@ pub async fn dispatch(
         "client.socket" => crate::relay::serve::socket(peers, caller, params).await,
         "client.tool" => crate::relay::serve::tool(peers, caller, params).await,
         "client.upload" => crate::relay::serve::upload(params).await,
+        "client.conversation" => crate::relay::serve::conversation(peers, caller, params).await,
         "workbench.read" => crate::relay::workbench::serve_read(params).await,
         "bots.read" => crate::relay::serve::bots().await,
         "notifications.state" => Ok(serde_json::to_value(
@@ -74,8 +75,6 @@ pub async fn dispatch(
                 patterm_protocol::notifications::NotificationsUpdated { updated },
             )?)
         }
-        // Seams until the M4 conversation relay.
-        "client.conversation" => Err(crate::relay::serve::not_available()),
         _ => Err(laravel::abort_with(
             StatusCode::FORBIDDEN,
             format!("Unknown peer method: {method}"),

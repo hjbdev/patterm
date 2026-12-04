@@ -454,8 +454,10 @@ live `app.db`, read-only, schema only:
   - A remote report watch made before cutover behaves as it would after a
     TS reboot.
 
-## Seams after M4 part 2
+## Implemented after M4 part 2
 
-`client.conversation`, `conversation.event`, remote Integrated control and
-the `notifications.*` relays are in the tables. Until M4 part 2 they answer
-503 "Not available yet".
+`client.conversation` and `conversation.event` carry a paired host's
+Integrated conversation, and the owner agent writes relay as `client.socket`
+operations with control checked on both hosts. `notifications.state`,
+`notifications.list`, `notifications.read` and `notifications.resolve` serve
+the owner's notification view, merged on the host the browser talks to.

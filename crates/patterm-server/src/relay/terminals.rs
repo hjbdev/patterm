@@ -354,6 +354,9 @@ pub fn disconnected(peers: &Peers, name: &str) {
     let prefix = format!("{name}:");
     let mut controllers = Vec::new();
     for (process_id, _) in sockets.subscribed_with_prefix(&prefix) {
+        if super::conversations::is(peers, &process_id) {
+            continue;
+        }
         if let Some(client) = sockets.controller(&process_id) {
             controllers.push((process_id.clone(), client));
         }
@@ -380,6 +383,9 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
     };
     let prefix = format!("{name}:");
     for (qualified, client) in sockets.subscribed_with_prefix(&prefix) {
+        if super::conversations::is(peers, &qualified) {
+            continue;
+        }
         let id = &qualified[prefix.len()..];
         let gate = subscription_gate(peers, host_id, id);
         let _turn = gate.lock().await;
@@ -472,6 +478,10 @@ pub(super) fn take_aliases(inner: &mut super::Inner, old_name: &str) -> HashSet<
         true
     });
     inner.regrant.retain(|id, _| !id.starts_with(&prefix));
+    inner.conversations.retain(|id| !id.starts_with(&prefix));
+    inner
+        .conversation_regrant
+        .retain(|id, _| !id.starts_with(&prefix));
     ids
 }
 

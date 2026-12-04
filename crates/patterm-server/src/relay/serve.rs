@@ -72,6 +72,15 @@ struct UploadRequest {
     data: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversationRequest {
+    process_id: String,
+    subscribed: bool,
+    #[serde(default)]
+    snapshot: Option<bool>,
+}
+
 fn bad_request(message: impl Into<String>) -> laravel::Error {
     laravel::abort_with(StatusCode::BAD_REQUEST, message.into())
 }
@@ -214,12 +223,6 @@ async fn run_socket(
     op: &str,
     args: Value,
 ) -> laravel::Result<Value> {
-    if allowlist::operation_seam(op) {
-        return Err(laravel::abort_with(
-            StatusCode::SERVICE_UNAVAILABLE,
-            NOT_AVAILABLE,
-        ));
-    }
     if !allowlist::operation_allowed(op) {
         return Err(forbidden(NOT_RELAYED));
     }
@@ -237,6 +240,35 @@ async fn run_socket(
     };
     let client = peer_client(peers, &sockets, caller)?;
     sockets.run(client, op, args).await
+}
+
+/// `client.conversation {process_id, subscribed, snapshot?}`: subscribes this
+/// host's peer client to the agent, so its conversation events cross the
+/// link. The same subscribe operation runs here as for a local browser.
+pub async fn conversation(
+    peers: &Peers,
+    caller: &PeerCaller,
+    params: Value,
+) -> laravel::Result<Value> {
+    let request: ConversationRequest = parse(params)?;
+    let mut args = json!({
+        "process_id": request.process_id,
+        "subscribed": request.subscribed,
+    });
+    if let Some(snapshot) = request.snapshot {
+        args["snapshot"] = Value::Bool(snapshot);
+    }
+    if ids::routes_onward(&args) {
+        return Err(bad_request(ONWARD));
+    }
+    let Some(sockets) = peers.relay().sockets().cloned() else {
+        return Err(laravel::abort_with(
+            StatusCode::SERVICE_UNAVAILABLE,
+            NOT_AVAILABLE,
+        ));
+    };
+    let client = peer_client(peers, &sockets, caller)?;
+    sockets.run(client, "patterm:agent:subscribe", args).await
 }
 
 /// This host's socket client for the caller's link generation, connected
@@ -331,6 +363,7 @@ async fn forward(
                     ),
                     Some("terminal-lifecycle") => ("terminal.lifecycle", payload),
                     Some("terminal-client-request") => ("terminal.client_request", payload),
+                    Some("conversation-events") => ("conversation.event", payload),
                     _ => continue,
                 };
                 peers.emit_on(&host_id, generation, name, Some(payload));
@@ -390,6 +423,7 @@ pub async fn tool(peers: &Peers, caller: &PeerCaller, params: Value) -> laravel:
                     "server" | "label" => "id",
                     "routine" => "routine_id",
                     "run" => "run_id",
+                    "task" => "task_id",
                     other => other,
                 };
                 match arguments.remove(key)? {
@@ -503,6 +537,19 @@ mod tests {
             name: "workstation".to_owned(),
             generation: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn a_conversation_subscription_never_names_another_host() {
+        let peers = Peers::default();
+        let error = conversation(
+            &peers,
+            &caller(),
+            json!({ "process_id": "other:process_7", "subscribed": true }),
+        )
+        .await
+        .expect_err("onward IDs are refused");
+        assert!(error.to_string().contains(ONWARD), "{error}");
     }
 
     #[tokio::test]
