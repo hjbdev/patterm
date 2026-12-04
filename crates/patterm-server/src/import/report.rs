@@ -20,6 +20,10 @@ pub struct Report {
     /// Each transform's rows, as counted in the source beforehand and as
     /// changed: the real cutover compares them with the rehearsal's.
     pub expected_vs_actual: Vec<Expectation>,
+    /// Every queued peer message the importer settled. Older verified
+    /// reports predate this field.
+    #[serde(default)]
+    pub peer_settlements: Vec<PeerSettlement>,
     pub sealed: Vec<Sealed>,
     pub files: Files,
     pub checks: Checks,
@@ -53,6 +57,15 @@ pub struct Expectation {
     pub what: String,
     pub expected: u64,
     pub actual: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerSettlement {
+    pub id: String,
+    pub direction: String,
+    pub attempts: i64,
+    /// The status the row now has: `bounced` or `uncertain`.
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

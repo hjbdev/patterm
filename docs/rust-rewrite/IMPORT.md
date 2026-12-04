@@ -141,19 +141,16 @@ tables instead of failing.
 
 | Disposition | Tables |
 |---|---|
-| **Carry, as is** (both schemas match column for column today) | assistant_memory, auto_summary_enrollments, auto_summary_memory, decisions, external_references, figure_templates, mcp_tool_permissions, memory_review_marks, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees, notifications, integrated_submissions (uncertain stays uncertain), opencode_pending_prompts (handed back to OpenCode's host on resume, which settles them against the transcript), routines, routine_runs (the routines sweep fails an interrupted run once the server starts) |
-| **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, push_subscriptions, integrated_held_prompts, todo_leases (all below) |
+| **Carry, as is** (both schemas match column for column today) | assistant_memory, auto_summary_enrollments, auto_summary_memory, decisions, external_references, figure_templates, host_identity, mcp_tool_permissions, memory_review_marks, peer_grants, project_links, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees, notifications, integrated_submissions (uncertain stays uncertain), opencode_pending_prompts (handed back to OpenCode's host on resume, which settles them against the transcript), routines, routine_runs (the routines sweep fails an interrupted run once the server starts) |
+| **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, push_subscriptions, paired_hosts, peer_messages, integrated_held_prompts, todo_leases (all below) |
 | **Rebuild** | app_artifacts_fts and its row map (from content, in bounded commits), migrations (the source ledger is recorded in the report), sqlite_sequence, sqlite_stat1, harness_installations (rediscovered on the host) |
 | **Drop if empty, otherwise refuse** | the legacy history tables (conversation_deletions, conversation_import_batches, conversation_import_files, conversation_import_watermarks, conversation_messages, conversations), diff_snapshots, revisions |
-| **Deferred: schema merged, transform pending** | Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages |
 | **Seam: rows exist, owner unmerged** | Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. Bots A2 (000600): assistant_inbox. Bots B (000610): `discord-tokens.json`, sealed into bot_discord_tokens. |
 
-A deferred table can proceed when it is empty; rows fail a real run and are
-reported by a rehearsal until its transform lands. A seam whose schema has
-since merged is refused, so it must become a carry, transform or deferred
-entry. Each seam is filled in as its owner lands. It takes the PLAN treatment
-from DISPOSITION and is verified the same way as every other table. The
-processes `auto_summary*` and `auto_status` columns and the auto-summary
+A seam whose schema has since merged is refused, so it must become a carry or
+transform entry. Each seam is filled in as its owner lands. It takes the PLAN
+treatment from DISPOSITION and is verified the same way as every other table.
+The processes `auto_summary*` and `auto_status` columns and the auto-summary
 tables are carried now that their schema has merged.
 
 ## Transforms
@@ -199,6 +196,10 @@ tables are carried now that their schema has merged.
   that were stopped follow TS's after-reboot rules when the server starts.
   The importer settles nothing itself: M4 owns the restart hand-over, so a
   timer that is overdue fires once.
+- **Paired hosts.** `host_identity`, `peer_grants` and `project_links` carry
+  as they are. `paired_hosts.credential` is sealed as a BLOB under
+  `paired_hosts/<host_id>/credential`; the source's bearer text never reaches
+  SQL. The other paired-host columns carry unchanged.
 - **`peer_messages`** are settled on the staging copy, never the source,
   per PEER-V3.md:
   - outbound, never attempted: `bounced`, "Patterm was upgraded before this
@@ -206,9 +207,13 @@ tables are carried now that their schema has merged.
   - outbound, attempted: `uncertain`;
   - inbound, still `queued`: `uncertain`.
 
-  The report lists each row by ID and outcome. Verification asserts that no
-  row is left `queued` in either direction. The live copy has none queued
-  today.
+  A queued row with a missing, non-integer or negative `attempts` value
+  refuses the run; only zero is evidence of a never-attempted send. The
+  report lists each settled row by ID, direction, attempts and outcome;
+  the `(id, direction)` pair keeps a shared ID distinct in each direction.
+  Other columns and terminal rows are left unchanged. Verification asserts
+  that no row is left `queued` in either direction. The live copy has none
+  queued today.
 - **Web Push subscriptions.** `push_subscriptions` is carried with its
   endpoint, `p256dh`, label and delivery state. `auth`, the secret that lets
   the server push to the device, is sealed as a BLOB under
@@ -303,13 +308,14 @@ Built on `patterm/rr-m8-app-import`: the command, the phases and swap, the
   skipped with `history.db`.
 - **Usage** keeps `auto_summary_usage`, `conversation_import_sources` and
   the harness rate-limit tables as seams until its slice lands.
-- **The five pairing tables** are deferred rather than seams: their Rust
-  schema has merged, but `peer_messages` settling and `paired_hosts` sealing
-  wait for pairing. Empty tables import; nonempty ones block a real run.
 - **`discord-tokens.json`** waits for bots B: each `{bot_id: token}` entry
   becomes a `bot_discord_tokens` row sealed under
   `bot_discord_tokens/<bot_id>/token`, checked to open and added to the
   plaintext scan. The file is never copied.
+
+The five paired-host tables are carried: identity, grants and project links
+as they are; the outbound credential sealed; queued messages settled once
+with their outcomes in the report. None is a seam any more.
 
 **Rehearsal boots.** A server started on a rehearsal's output reads the
 copied `server-access.json`, including remote access, and tries to set up
@@ -364,8 +370,20 @@ scan passed, 26 WAL samples taken while the staging WAL was populated
 (23 MB) held no auth plaintext, and the final WAL was absent after the
 checkpoint. `push-vapid.json` was copied byte for byte with mode 0600. The
 seed also held rows in `auto_summary_usage`, `paired_hosts` and
-`peer_messages`: the rehearsal reported them as deferred/seam and left them
-out, and a non-rehearsal run refused them. With those three tables emptied,
+`peer_messages`: that rehearsal, before this peer slice, reported them as
+seams and left them out, and a non-rehearsal run refused them. With those three tables emptied,
 the non-rehearsal run published with no seams.
+
+**Paired-host import** (4 Dec, scratch TypeScript schema): 1 identity, 1 grant,
+1 project link, 1 paired host and 88 messages came through. Of 85 queued
+messages, 22 outbound never-attempted rows bounced with the exact PEER-V3
+sentence, 21 attempted outbound rows and 42 inbound rows became `uncertain`;
+three terminal rows kept their status, error, attempts and timestamps. A
+shared ID exercised both directions, the report listed all 85 outcomes, and
+none remained queued. The credential opened with
+`paired_hosts/<host_id>/credential`; 27 staging WAL samples (23 MB) and the
+final staging files held no plaintext. A queued negative or non-integer
+attempt count refused the run; a terminal negative count carried. History and
+usage fixtures still refused.
 
 A mismatch between an expected and actual count fails verification.
