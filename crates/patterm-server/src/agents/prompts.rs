@@ -1685,6 +1685,7 @@ mod focus_tests {
             mcp_binary: data.path().join("patterm-mcp"),
             origin_from_env: false,
             supervised: false,
+            history_home: crate::history::HistoryHome::Isolated(data.path().join("history-home")),
         };
         let access = ServerAccess::load(data.path()).expect("access");
         let app = crate::configure(config, access).create();

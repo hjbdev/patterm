@@ -44,7 +44,6 @@ pub enum Transform {
     SettleHeldPrompts,
 }
 
-const USAGE: &str = "usage (patterm/rr-m7-usage)";
 const HISTORY: &str = "the history importer (patterm/rr-m8-history-import)";
 
 /// Every `app.db` table the TypeScript schema has, by name.
