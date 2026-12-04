@@ -1031,8 +1031,13 @@ impl Updates {
             "patterm-update-{}",
             laravel::time::Timestamp::now().as_millisecond()
         );
-        let plan = installer_plan(install, &staged, self.supervised, &forwarded, &unit)
-            .map_err(refused)?;
+        let plan = match installer_plan(install, &staged, self.supervised, &forwarded, &unit) {
+            Ok(plan) => plan,
+            Err(error) => {
+                remove_staged(&staged);
+                return Err(refused(error));
+            }
+        };
         // Admitted in one step, so of two confirmations only one installs,
         // and only if the release it confirmed is still the one available.
         {
@@ -1045,6 +1050,7 @@ impl Updates {
                 .as_ref()
                 .map(|signed| signed.manifest.version.as_str());
             if inner.status != UpdateStatus::Available || current != Some(version) {
+                remove_staged(&staged);
                 return Err(refused(
                     "The available release changed. Review it, then update again.".to_owned(),
                 ));
@@ -1065,6 +1071,7 @@ impl Updates {
         record.pending = Some(pending(""));
         settings::update(record).await?;
         if let Err(error) = start_installer(&plan).await {
+            remove_staged(&staged);
             self.failed(version, &started_at, &error).await?;
             return Err(refused(format!(
                 "Could not install Patterm {version}: {error}"
@@ -1190,6 +1197,15 @@ fn stage_verified(
         manifest,
         signature,
     })
+}
+
+fn remove_staged(staged: &StagedRelease) {
+    let _ = std::fs::remove_file(&staged.package);
+    let _ = std::fs::remove_file(&staged.manifest);
+    let _ = std::fs::remove_file(&staged.signature);
+    if let Some(directory) = staged.package.parent() {
+        let _ = std::fs::remove_dir(directory);
+    }
 }
 
 fn write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
