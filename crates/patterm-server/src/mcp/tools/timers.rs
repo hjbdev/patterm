@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::mcp::{Call, Registry, refused};
-use crate::timers::{OutputState, Timers};
+use crate::timers::{OutputState, ReportWatch, Timers};
 
 const IDLE_NOTES_END: [&str; 3] = [
     "Prefer idle detection callbacks over elapsed timer polling for quietness/readiness; max_wait_seconds is a rescue timeout, not a progress check.",
@@ -287,7 +287,10 @@ async fn reported(call: Call, args: Watch, kind: TimerKind) -> laravel::Result<V
     let (timer, callback) = timers
         .set_report(
             kind,
-            watched.clone(),
+            ReportWatch {
+                project_id: &call.caller.project_id,
+                processes: watched.clone(),
+            },
             owner,
             args.body,
             args.max_wait_seconds,

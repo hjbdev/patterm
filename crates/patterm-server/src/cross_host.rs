@@ -148,7 +148,15 @@ pub async fn host_named(name: &str) -> laravel::Result<hosts::Peer> {
 
 /// The project on the other host that a local project is linked to.
 pub async fn remote_project(host_id: &str, project_id: &str) -> laravel::Result<String> {
-    if let Some(remote) = projects::remote_project(host_id, project_id).await? {
+    remote_project_on(APP_READ, host_id, project_id).await
+}
+
+pub async fn remote_project_on(
+    connection: &str,
+    host_id: &str,
+    project_id: &str,
+) -> laravel::Result<String> {
+    if let Some(remote) = projects::remote_project_on(connection, host_id, project_id).await? {
         return Ok(remote);
     }
     let name = hosts::peer(host_id)

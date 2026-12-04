@@ -145,8 +145,12 @@ pub async fn linked_on(connection: &str, host_id: &str, project_id: &str) -> lar
 }
 
 /// The project on the other host a local project is linked to.
-pub async fn remote_project(host_id: &str, project_id: &str) -> laravel::Result<Option<String>> {
-    db::connection(APP_READ)?
+pub async fn remote_project_on(
+    connection: &str,
+    host_id: &str,
+    project_id: &str,
+) -> laravel::Result<Option<String>> {
+    db::connection(connection)?
         .query("select remote_project_id from project_links where host_id = ? and project_id = ?")
         .bind(host_id)
         .bind(project_id)

@@ -183,6 +183,11 @@ pub struct Message<'a> {
     pub body: &'a str,
 }
 
+pub struct ReportWatch<'a> {
+    pub project_id: &'a str,
+    pub processes: Vec<String>,
+}
+
 impl Timers {
     /// Loads saved timers. They start with [`Timers::activate`].
     pub async fn restore(&self) -> laravel::Result<()> {
@@ -295,12 +300,16 @@ impl Timers {
     pub async fn set_report(
         &self,
         kind: TimerKind,
-        watched: Vec<String>,
+        watch: ReportWatch<'_>,
         owner_process_id: Option<String>,
         body: String,
         max_wait_seconds: Option<f64>,
         label: Option<String>,
     ) -> laravel::Result<(Timer, Option<String>)> {
+        let ReportWatch {
+            project_id,
+            processes: watched,
+        } = watch;
         let now = now_ms();
         let mut report_since = HashMap::new();
         for process_id in watched.iter().filter(|watched| !watched.contains(':')) {
@@ -326,7 +335,25 @@ impl Timers {
                 return Ok((saved.timer, Some(text)));
             }
         }
-        Ok((self.register(saved).await?, None))
+        let remote_hosts: Vec<_> = saved
+            .timer
+            .watched
+            .iter()
+            .filter_map(|process_id| process_id.split_once(':').map(|(host_id, _)| host_id))
+            .collect();
+        let timer = if remote_hosts.is_empty() {
+            self.register(saved).await?
+        } else {
+            db::transaction(async |_| {
+                for host_id in remote_hosts {
+                    crate::cross_host::remote_project_on(APP, host_id, project_id).await?;
+                }
+                persist(&saved).await
+            })
+            .await?;
+            self.publish(saved).await?
+        };
+        Ok((timer, None))
     }
 
     /// Waits for literal text in a process's output, or for it to end
@@ -808,6 +835,10 @@ impl Timers {
 
     async fn register(&self, saved: Saved) -> laravel::Result<Timer> {
         persist(&saved).await?;
+        self.publish(saved).await
+    }
+
+    async fn publish(&self, saved: Saved) -> laravel::Result<Timer> {
         let timer = saved.timer.clone();
         lock(&self.state).timers.push(entry(saved));
         self.wake.notify_one();
