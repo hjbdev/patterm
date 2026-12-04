@@ -48,7 +48,9 @@ patterm-server import SOURCE_DIR TARGET_DIR --cutover --ts-stopped --swap
   left them. Reusing a `verified` or `published` marker in a real run re-runs
   the current file manifest under the source lock and refuses current seams
   before trusting the stored report, so a marker written before a file became
-  a seam cannot bypass it. Recovery
+  a seam cannot bypass it. It also refuses a stored report whose `seams` list
+  is non-empty: a rehearsal that omitted data needs a fresh TARGET, not a
+  strict reuse. Recovery
   refuses changed inputs, changed output or unexpected occupants. If a crash
   left the lock blocked after writing `swapped`, the importer verifies both
   snapshots before unblocking it. Older markers without identity pins and

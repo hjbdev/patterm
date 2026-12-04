@@ -191,7 +191,20 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
                     refuse_seams(&options, &seams)?;
                 }
                 verified.source.verify(&source, true)?;
-                (verified.clone(), load_report(&target, verified)?)
+                let report = load_report(&target, verified)?;
+                if !options.rehearsal && !report.seams.is_empty() {
+                    bail!(
+                        "the stored report records data that wasn't imported:\n- {}\n\
+                         Use a fresh TARGET rather than reusing this output.",
+                        report
+                            .seams
+                            .iter()
+                            .map(|seam| format!("{} ({}, {})", seam.what, seam.count, seam.owner))
+                            .collect::<Vec<_>>()
+                            .join("\n- ")
+                    );
+                }
+                (verified.clone(), report)
             } else {
                 build(&options, &source, &target, &partial, marker).await?
             };
