@@ -1096,10 +1096,24 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
     let cases: Vec<serde_json::Value> = serde_json::from_str(MCP_GOLDENS).expect("goldens");
     for case in cases {
         let name = case["name"].as_str().expect("case name");
+        for (file, content) in case["files"].as_object().into_iter().flatten() {
+            use base64::Engine as _;
+            let file = std::path::Path::new(&root).join(file);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("fixture directory");
+            let content = base64::engine::general_purpose::STANDARD
+                .decode(content.as_str().expect("base64"))
+                .expect("base64");
+            std::fs::write(file, content).expect("fixture file");
+        }
         if let Some(setup) = case["setup"].as_str() {
             server
                 .app
-                .scope(async || run_sql(setup).await)
+                .scope(async || {
+                    run_sql(setup).await?;
+                    // A setting changed behind the server's back, as at
+                    // start-up, which reads the figures switch.
+                    patterm_server::figures::enabled().await.map(drop)
+                })
                 .await
                 .expect("setup");
         }
@@ -1129,8 +1143,53 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         } else {
             assert_eq!(as_read(&reply), as_read(&golden), "{name}");
         }
+        if name == "html_render with local images and videos" {
+            figures_read_back(&server.app, &golden["result"]).await;
+        }
     }
     mcp.stop();
+}
+
+/// The browser reads back what `html_render` stored: the page, its video
+/// and the template pages it may draw.
+async fn figures_read_back(app: &Application, rendered: &serde_json::Value) {
+    // The MCP test's server listens on 48018.
+    let get = |path: String| app.get(path).header("host", "127.0.0.1:48018");
+    let sha256 = rendered["sha256"].as_str().expect("sha256");
+    let stored: serde_json::Value = get(format!("/api/figures/{sha256}"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(stored["page"]["id"], json!("media"));
+    assert_eq!(stored["images"], rendered["images"]);
+    assert_eq!(stored["videos"], rendered["videos"]);
+    get(format!("/api/figures/{}", "0".repeat(64)))
+        .await
+        .assert_status(404);
+    get("/api/figures/nope".into()).await.assert_status(404);
+
+    let video = rendered["videos"]["clip.mp4"].as_str().expect("video");
+    let response = get(format!("/api/figure-video/{video}")).await;
+    response
+        .assert_ok()
+        .assert_header("content-type", "video/mp4");
+    assert!(response.text().ends_with("mdatclip-mp4!"));
+    get(format!("/api/figure-video/{}", "0".repeat(64)))
+        .await
+        .assert_status(404);
+
+    get("/api/settings/figures".into())
+        .await
+        .assert_exact_json(json!({ "enabled": true }));
+    get("/api/settings/figure-templates".into())
+        .await
+        .assert_exact_json(json!({ "versions": [] }));
+    get("/api/figure-templates/page?name=Bad%20Name&version=1".into())
+        .await
+        .assert_status(422);
+    get("/api/figure-templates/page?name=status/none&version=1".into())
+        .await
+        .assert_status(404);
 }
 
 fn git(dir: &str, args: &[&str]) {

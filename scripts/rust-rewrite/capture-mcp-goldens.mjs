@@ -14,7 +14,9 @@
 // The terminal sidecar must be built first (`mbx build -p patterm-terminal`)
 // or named by PATTERM_SIDECAR. A case is
 // `{ name, request, setup? }`: `request` is the socket line without
-// `version` and `id`, and `setup` is SQL run against app.db before it.
+// `version` and `id`, `setup` is SQL run against app.db before it, and
+// `files` maps paths under the scratch directory to base64 contents written
+// before it.
 
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -73,6 +75,10 @@ try {
   const cases = JSON.parse(fs.readFileSync(path.join(goldens, 'cases.json'), 'utf8'));
   const captured = [];
   for (const entry of cases) {
+    for (const [name, content] of Object.entries(entry.files ?? {})) {
+      fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+      fs.writeFileSync(path.join(root, name), Buffer.from(content, 'base64'));
+    }
     if (entry.setup) run(path.join(data, 'app.db'), entry.setup);
     const reply = await request(socketPath, entry.request);
     delete reply.id;
