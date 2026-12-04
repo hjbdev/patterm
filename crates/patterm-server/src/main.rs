@@ -102,7 +102,9 @@ async fn import_history(args: Vec<String>) -> anyhow::Result<()> {
                 selection = patterm_history::Selection::Bucket(bucket);
             }
             "--reserve-gib" => {
-                reserve_gib = value("--reserve-gib")?.parse().context(HISTORY_IMPORT_USAGE)?;
+                reserve_gib = value("--reserve-gib")?
+                    .parse()
+                    .context(HISTORY_IMPORT_USAGE)?;
             }
             flag if flag.starts_with("--") => {
                 anyhow::bail!("unknown option {flag}\n{HISTORY_IMPORT_USAGE}")
