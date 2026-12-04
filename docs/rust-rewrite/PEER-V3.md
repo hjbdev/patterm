@@ -292,6 +292,21 @@ Common to every request, so they come in Part A.
     status are published the same way. It is never replayed.
   - The one exception is `agents.message`, whose durable queue retries with
     the same ID and is deduplicated as above.
+- **Unpairing a connected peer.** The owner's host sends the event
+  `peer.unpaired`, then closes 4003, in that order on one socket. The
+  receiver treats a `peer.unpaired` of at most 4 KiB as a control frame:
+  - It is never charged to or dropped by the ingress bounds.
+  - The link's read loop applies it inline, as TS applied it
+    synchronously: under the fence, while its generation is current, it
+    revokes, deletes the links and settles the queue, before any later
+    frame on the socket, including the close, is read.
+
+  This is chosen over an acknowledged request, which would need its own
+  deadline and fallback. If the peer is offline, or the link drops before
+  the event arrives, the unpairing host's own revoke still stands. The
+  other host's next dial gets 401, and its owner is told "<name> no longer
+  accepts this host. Pair again."; as in TS, its row and queue stay until
+  its owner unpairs there.
 - **Egress.** 64 requests in flight. More than 32 MiB buffered closes the
   link, which is then redialled.
 

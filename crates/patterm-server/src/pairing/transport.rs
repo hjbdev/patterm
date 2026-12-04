@@ -18,6 +18,8 @@ use super::{Admission, Reply};
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// A hello past this is a protocol error.
 const HELLO_MAX_BYTES: usize = 4096;
+/// A control event (`peer.unpaired`) up to this size is never refused.
+const CONTROL_MAX_BYTES: usize = 4096;
 /// Responses waiting to be handled, per socket. Past it the socket closes:
 /// they answer this host's own requests, so they can't be refused.
 const RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -59,6 +61,9 @@ pub enum Hold {
     Response(#[expect(dead_code, reason = "held for its Drop")] ResponseHold),
     /// The one small hello.
     Hello,
+    /// A small `peer.unpaired`, which the link applies in order, before any
+    /// frame after it, and never drops for pressure.
+    Control,
 }
 
 /// A response's bytes in its socket's budget, given back on drop.
@@ -88,6 +93,8 @@ struct Envelope {
     kind: String,
     #[serde(default)]
     id: Option<u64>,
+    #[serde(default)]
+    event: Option<String>,
 }
 
 /// What the reader keeps track of to decide what a frame may hold.
@@ -110,7 +117,7 @@ impl Reader {
     fn read(&mut self, text: String) -> Option<Incoming> {
         let at = Instant::now();
         let bytes = text.len();
-        let Ok(Envelope { kind, id }) = serde_json::from_str::<Envelope>(&text) else {
+        let Ok(Envelope { kind, id, event }) = serde_json::from_str::<Envelope>(&text) else {
             return Some(Incoming::Invalid);
         };
         let hold = match (kind.as_str(), id) {
@@ -125,6 +132,11 @@ impl Reader {
                 Some(admission) => Hold::Ingress(admission),
                 None => return Some(Incoming::Refused(id)),
             },
+            ("event", _)
+                if bytes <= CONTROL_MAX_BYTES && event.as_deref() == Some("peer.unpaired") =>
+            {
+                Hold::Control
+            }
             ("event", _) => Hold::Ingress((self.charges)(bytes)?),
             ("response", Some(id)) => {
                 let waited = self

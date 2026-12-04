@@ -995,6 +995,13 @@ impl Peers {
                         end.reason = "Invalid frame".to_owned();
                         link.close(CLOSE_PROTOCOL, "Invalid frame");
                     }
+                    // Unpairing commits before anything after it on this
+                    // socket, such as the close that follows it, is read.
+                    Some(Incoming::Text(received)) if matches!(received.hold, Hold::Control) => {
+                        if let Err(error) = unpaired(self.clone(), &link).await {
+                            laravel::report(error);
+                        }
+                    }
                     Some(Incoming::Text(received)) => {
                         if !self.receive(&link, received) {
                             end.code = Some(CLOSE_PROTOCOL);
@@ -1309,6 +1316,20 @@ fn shown(error: laravel::Error) -> (u16, String) {
         laravel::report(error);
         (500, "Server Error".to_owned())
     }
+}
+
+/// Applies a peer's `peer.unpaired` from `link`'s generation. A plain
+/// function returning a boxed future: unpairing refreshes the dialers,
+/// which serve links in turn, so `serve` can't name its type.
+fn unpaired(
+    peers: Peers,
+    link: &Link,
+) -> futures_util::future::BoxFuture<'static, laravel::Result<()>> {
+    let host_id = link.host_id.clone();
+    let generation = link.generation;
+    Box::pin(
+        async move { methods::event(&peers, &host_id, generation, "peer.unpaired", None).await },
+    )
 }
 
 /// Closes a link that never installed, giving the close frame a moment.
