@@ -72,6 +72,16 @@ identity match.
   the admitted grant's `host_id` (inbound) or the dialled row's `host_id`
   (outbound). Otherwise the link closes with 4003. Until then, only `hello`
   is read.
+- **Revocation fence.** Installation re-checks that the same grant (inbound)
+  or the same `paired_hosts` row and credential (outbound) is still current.
+  It does this under the lock that unpairing and re-pairing take.
+  - Unpairing revokes the grant and deletes the row. Re-pairing rotates the
+    grant.
+  - Either one also retires every installed generation for that host and
+    drops its waiting requests.
+- **Who checks what.** Inbound Host, owner-login and loopback-UID checks run
+  on the receiving host. Dials use the stored HTTPS URL and follow no
+  redirects.
 - **v3 accepting a pair request.** The version is checked first. Version 2
   gets 409 `{error: "This host runs a newer Patterm (peer v3). Upgrade the
   other host, then pair again."}`, and the code is kept. The key stays
@@ -147,15 +157,17 @@ extends owner access, through allowlists ported from TS:
 
 ## Messages
 
-**Cutover.** It follows PLAN M8 step 2: drain, then stop, then behave like a
-reboot of both hosts. What that means for messages:
-- **Drained** means no `queued` row in either direction on either host.
-- **Left over after the bounded wait**, each row is settled and logged:
+**Cutover.** It follows PLAN M8 step 2: a bounded live drain, then both
+hosts stop.
+- The importer settles rows still `queued` on the frozen staging copy, never
+  on the live TS database:
   - outbound, never attempted: `bounced` "Patterm was upgraded before this
     message was sent.";
   - outbound, attempted: `uncertain`;
-  - inbound `queued`: `uncertain`.
-- **After the cutover**, as after a TS reboot:
+  - inbound: `uncertain`.
+- The cutover log lists each outcome, and activation asserts that no row is
+  queued in either direction.
+- After that, it's a reboot of both hosts:
   - Targets that are stopped, closed, missing, not an agent, or in an
     unlinked project bounce.
   - Resumed agents are new processes.
@@ -175,24 +187,36 @@ reboot of both hosts. What that means for messages:
 - **Recording an outcome.** One transaction, guarded on `status = 'queued'`,
   so a reply and an unpair settle in whichever order they arrive. The
   first to land wins; the other is ignored.
-- **Bounce only on confirmed non-delivery:** a `bounced` reply, or a local
-  refusal before any attempt.
+- **Retries.** These leave the head queued and retry it with the same ID:
+  - a closed link or a timeout;
+  - 503 busy;
+  - a deadline refused before dispatch.
+
+  The peer's worker waits on one bounded backoff (5 s, 15 s, 60 s, then
+  every 60 s) and also wakes on connect and on a new send. TS flushes only
+  on send or connect and stops at a failed head.
+- **Permanent refusals** settle the head, even after earlier attempts:
+  target, link and ID refusals, including 409. The outcome is `bounced`
+  only on confirmed non-delivery, meaning a `bounced` reply or a local
+  refusal before any attempt. It is `uncertain` where an earlier attempt may
+  have delivered it.
 - **Unpairing** settles that host's queued rows at once, without a link:
   `bounced` if never attempted, otherwise `uncertain`, because the message
   may have arrived before the unpair. A lost acknowledgement never becomes a
   false bounce.
 
 **Receiving** (`agents.message`). Keyed by `(caller host_id, id)`:
-- **A live claim** for the same key (a delivery in progress) is joined, not
-  run again.
-- **A stored row** from another host gets 409 "That message ID belongs to
-  another host."
+- **The claim.** It inserts `(id, 'in')` atomically, and on a conflict reads
+  the winner:
+  - The same host's delivery in progress is joined, not run again.
+  - Another host's row gets 409 "That message ID belongs to another host."
 - **A stored row** from this host replays its outcome. One still `queued`
   was interrupted, so it settles and answers `uncertain`.
 - **Otherwise**, target checks as in TS:
   - bounce if missing, not an agent, not running, or not linked;
-  - else record `queued`, type the message, and settle it as `delivered`
-    or `uncertain`.
+  - else claim it as `queued`, type the message, then settle it as
+    `delivered` or `uncertain`. The outcome and its `message.received`
+    timeline row are written in one transaction.
 
 **Records.** The timeline's `message.sent`, `message.received` and
 `message.bounced` keep TS's metadata keys. Remote report watches stay in
@@ -222,7 +246,14 @@ Common to every request, so they come in Part A.
   - Closing a generation fails its own pending calls with "The link
     closed." and releases what it held: control, subscriptions and
     waiting work.
-  - Nothing is ever replayed.
+  - Anything acquired for a generation is attached only if that generation
+    is still current at publish time: control, terminal and conversation
+    subscriptions, and listeners. Otherwise it is released at once.
+  - Events are sent only on the generation they were published for.
+  - An accepted ordinary mutation may still finish after its link closes.
+    It is never replayed.
+  - The one exception is `agents.message`, whose durable queue retries with
+    the same ID and is deduplicated as above.
 - **Egress.** 64 requests in flight. More than 32 MiB buffered closes the
   link, which is then redialled.
 
@@ -273,7 +304,23 @@ Part B also needs these:
     raw bytes in base64). The executing host saves the file and returns its
     own path.
   - Until Part B lands, that case answers 409.
-- **Tab layouts** are per-host settings and are never relayed.
+- **Faults.** A remote 5xx is sanitised the way local socket faults are
+  ("Server Error", reported on the host where it happened) before its status
+  is dropped.
+- **Tab layouts** are per-host settings. The allowlist ported from TS's
+  `BROWSER_TOOLS` and `App.ts` peer set drops `settings_tab_layout_get` and
+  `settings_tab_layout_save` explicitly, so they are never relayed.
+
+**Part B parity.** Part B must also carry these, or typed replacements for
+them. Each is gated on the link generation and, where relevant, the
+subscription:
+- `bots.read`: remote bots;
+- `workbench.changed`: live refresh;
+- `terminal.lifecycle`: mouse mode;
+- `terminal.control`: control hand-over;
+- `terminal.client_request`: the clipboard.
+
+None of these is stubbed in Part A.
 
 Examples, from pc-cachy's browser to devbox:
 
