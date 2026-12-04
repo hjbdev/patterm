@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::common::attachment_data;
-use super::sessions::{Boxed, Context, Live, Sink, lock, pump};
+use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
 struct Agy {
     driver: Held,
@@ -65,31 +65,7 @@ pub(super) async fn start(
         brain,
         sink: context.sink.clone(),
     });
-    let (pumped, flushed) = (Arc::downgrade(&live), Arc::downgrade(&live));
-    context.sink.spawn(pump(
-        events,
-        context.sink.clone(),
-        move |event| {
-            let Some(live) = pumped.upgrade() else {
-                return (Vec::new(), false);
-            };
-            let snapshot = live.driver.get().ok().map(|driver| driver.snapshot());
-            let mut projection = lock(&live.projection);
-            if let Some(snapshot) = &snapshot {
-                projection.apply(&event.event, snapshot);
-            }
-            let transcript = projection.transcript();
-            (transcript.take_events(), transcript.has_appends())
-        },
-        move || {
-            flushed.upgrade().map_or_else(Vec::new, |live| {
-                let mut projection = lock(&live.projection);
-                let transcript = projection.transcript();
-                transcript.flush_appends();
-                transcript.take_events()
-            })
-        },
-    ));
+    context.sink.spawn(pump(Arc::downgrade(&live), events));
     // The server records the native session for resume, so a start returns
     // once agy has opened it, or with why it couldn't.
     let deadline = tokio::time::Instant::now() + OPEN_TIMEOUT;
@@ -293,6 +269,28 @@ impl Agy {
         driver
             .answer_form(request_id, action, content)
             .map_err(|error| error.to_string())
+    }
+}
+
+impl Pumped for Agy {
+    type Event = patterm_harness::Event<acp::AcpEvent>;
+
+    async fn apply(&self, event: Self::Event) -> bool {
+        let driver = self.driver.get().ok().map(|driver| driver.snapshot());
+        let mut projection = lock(&self.projection);
+        if let Some(driver) = &driver {
+            projection.apply(&event.event, driver);
+        }
+        let transcript = projection.transcript();
+        self.sink.send(transcript.take_events());
+        transcript.has_appends()
+    }
+
+    async fn flush(&self) {
+        let mut projection = lock(&self.projection);
+        let transcript = projection.transcript();
+        transcript.flush_appends();
+        self.sink.send(transcript.take_events());
     }
 }
 

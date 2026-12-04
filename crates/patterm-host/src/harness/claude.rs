@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::common::{Held, attachment_data, text_with_references};
-use super::sessions::{Boxed, Context, Live, Sink, lock, pump};
+use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
 struct Claude {
     driver: Held<ClaudeDriver>,
@@ -68,32 +68,7 @@ pub(super) async fn start(
         tasks,
         sink: context.sink.clone(),
     });
-    let pumped = Arc::downgrade(&live);
-    let flushed = Arc::downgrade(&live);
-    context.sink.spawn(pump(
-        events,
-        context.sink.clone(),
-        move |event| {
-            let Some(live) = pumped.upgrade() else {
-                return (Vec::new(), false);
-            };
-            let snapshot = live.driver_snapshot();
-            let mut projection = lock(&live.projection);
-            if let Some(snapshot) = &snapshot {
-                projection.apply(&event.event, snapshot);
-            }
-            let transcript = projection.transcript();
-            (transcript.take_events(), transcript.has_appends())
-        },
-        move || {
-            flushed.upgrade().map_or_else(Vec::new, |live| {
-                let mut projection = lock(&live.projection);
-                let transcript = projection.transcript();
-                transcript.flush_appends();
-                transcript.take_events()
-            })
-        },
-    ));
+    context.sink.spawn(pump(Arc::downgrade(&live), events));
     Ok(live)
 }
 
@@ -290,6 +265,28 @@ impl Claude {
         driver
             .answer_form(request_id, action, content)
             .map_err(|error| error.to_string())
+    }
+}
+
+impl Pumped for Claude {
+    type Event = patterm_harness::Event<claude::ClaudeEvent>;
+
+    async fn apply(&self, event: Self::Event) -> bool {
+        let driver = self.driver_snapshot();
+        let mut projection = lock(&self.projection);
+        if let Some(driver) = &driver {
+            projection.apply(&event.event, driver);
+        }
+        let transcript = projection.transcript();
+        self.sink.send(transcript.take_events());
+        transcript.has_appends()
+    }
+
+    async fn flush(&self) {
+        let mut projection = lock(&self.projection);
+        let transcript = projection.transcript();
+        transcript.flush_appends();
+        self.sink.send(transcript.take_events());
     }
 }
 

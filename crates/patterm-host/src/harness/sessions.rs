@@ -79,37 +79,53 @@ impl Sink {
     }
 }
 
-/// Applies driver events as they come and sends what they change, holding
-/// streamed text back up to [`APPEND_FLUSH`] so bursts go as one event.
-/// `apply` returns the events and whether streamed text is waiting.
-pub(super) async fn pump<E>(
-    mut events: mpsc::UnboundedReceiver<E>,
-    sink: Sink,
-    mut apply: impl FnMut(E) -> (Vec<Event>, bool),
-    mut flush: impl FnMut() -> Vec<Event>,
+/// A session's side of its event pump. Each sends what it publishes
+/// through its [`Sink`] while still holding its projection, so events leave
+/// in revision order whatever else reads the projection meanwhile.
+pub(super) trait Pumped: Send + Sync + 'static {
+    type Event: Send + 'static;
+    /// Applies one driver event and sends what it changed. Returns whether
+    /// streamed text is held back for [`Pumped::flush`].
+    fn apply(&self, event: Self::Event) -> impl Future<Output = bool> + Send;
+    /// Sends the streamed text held back.
+    fn flush(&self) -> impl Future<Output = ()> + Send;
+}
+
+/// Applies a session's driver events as they come, holding streamed text
+/// back up to [`APPEND_FLUSH`] so bursts go as one event. Ends with the
+/// driver's events or the session.
+pub(super) async fn pump<P: Pumped>(
+    session: Weak<P>,
+    mut events: mpsc::UnboundedReceiver<P::Event>,
 ) {
     // Set by the first held delta, never pushed back by later ones, so a
     // steady stream still goes out every APPEND_FLUSH.
     let mut flush_at: Option<tokio::time::Instant> = None;
     loop {
         let event = match flush_at {
-            Some(deadline) => tokio::select! {
-                event = events.recv() => event,
-                () = tokio::time::sleep_until(deadline) => {
-                    flush_at = None;
-                    sink.send(flush());
-                    continue;
+            Some(deadline) => {
+                tokio::select! {
+                    event = events.recv() => event,
+                    () = tokio::time::sleep_until(deadline) => {
+                        flush_at = None;
+                        match session.upgrade() {
+                            Some(session) => session.flush().await,
+                            None => return,
+                        }
+                        continue;
+                    }
                 }
-            },
+            }
             None => events.recv().await,
         };
-        let Some(event) = event else {
-            sink.send(flush());
+        let Some(session) = session.upgrade() else {
             return;
         };
-        let (sent, appending) = apply(event);
-        sink.send(sent);
-        if !appending {
+        let Some(event) = event else {
+            session.flush().await;
+            return;
+        };
+        if !session.apply(event).await {
             flush_at = None;
         } else if flush_at.is_none() {
             flush_at = Some(tokio::time::Instant::now() + APPEND_FLUSH);
