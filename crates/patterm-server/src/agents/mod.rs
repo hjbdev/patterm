@@ -485,6 +485,11 @@ impl Agents {
     ) -> laravel::Result<()> {
         self.forget(session_id);
         forget_memory(process_id).await;
+        // An ended CLI can't work its todos; reconciliation would drop
+        // these leases at the next start anyway.
+        if let Err(error) = crate::context::todos::release_process_leases(process_id).await {
+            tracing::debug!(%error, "an ended agent's todo leases could not be released");
+        }
         if let Ok(approvals) = laravel::resolve::<Approvals>().await {
             approvals.cancel_for(process_id);
         }
