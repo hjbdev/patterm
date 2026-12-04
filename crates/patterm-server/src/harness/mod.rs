@@ -299,7 +299,7 @@ impl Harnesses {
     /// One driver call. Never retried: a lost connection may or may not
     /// have delivered it.
     pub async fn command(&self, session_id: &str, command: Command) -> Result<Value, HostError> {
-        if self.stopping() && matches!(command, Command::Prompt(_)) {
+        if self.stopping() && matches!(command, Command::Prompt(_) | Command::FocusPrompt(_)) {
             return Err(HostError::Refused("Patterm is shutting down".to_owned()));
         }
         let request = CommandRequest {

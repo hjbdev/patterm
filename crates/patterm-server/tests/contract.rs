@@ -5482,6 +5482,77 @@ async fn focus_inbox_state_claims_and_recovery() {
         .expect("Focus inbox");
 }
 
+/// The server's OpenCode pending-prompt table keeps ordinary tracked text
+/// but never a Focus body: the host sends no tracked entry for a relayed
+/// Focus prompt, and an empty list clears an older mirror.
+#[tokio::test]
+async fn opencode_pending_prompts_keep_only_ordinary_mirrors() {
+    use patterm_server::agents::opencode;
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_opencode', 'OpenCode', '/tmp/opencode', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+                   ('process_opencode', 'project_opencode', 'agent', 'OpenCode', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, started_at, resume_id) values
+                   ('session_opencode', 'project_opencode', 'process_opencode', 'opencode', 'child', '2026-12-01T00:00:00.000Z', 'native_opencode')",
+            )
+            .await?;
+            let ordinary = json!([
+                {
+                    "message_id": "msg_pending",
+                    "text": "ordinary pending body",
+                    "files": 0,
+                    "state": "pending",
+                    "created_at": "2026-12-01T00:00:00.000Z",
+                },
+                {
+                    "message_id": "msg_uncertain",
+                    "text": "ordinary uncertain body",
+                    "files": 1,
+                    "state": "uncertain",
+                    "created_at": "2026-12-01T00:00:01.000Z",
+                },
+            ]);
+            opencode::save("session_opencode", ordinary.clone()).await?;
+            let restored = opencode::tracked("native_opencode").await?;
+            assert_eq!(restored.len(), 2);
+            assert_eq!(restored[0].message_id, "msg_pending");
+            assert_eq!(restored[0].text, "ordinary pending body");
+            assert_eq!(restored[1].message_id, "msg_uncertain");
+            assert_eq!(restored[1].text, "ordinary uncertain body");
+
+            // A Focus prompt reports no tracked entry of its own, so the
+            // host's saved list is the same ordinary set, not an empty
+            // replacement. Saving it must keep both ordinary mirrors and
+            // drop a historical leaked Focus body.
+            run_sql(
+                "insert into opencode_pending_prompts
+                   (session_id, message_id, process_id, text, files, state, created_at)
+                 values ('native_opencode', 'msg_leaked', 'process_opencode',
+                   'scoped focus body', 0, 'pending', '2026-12-01T00:00:02.000Z')",
+            )
+            .await?;
+            opencode::save("session_opencode", ordinary).await?;
+            let restored = opencode::tracked("native_opencode").await?;
+            assert_eq!(restored.len(), 2);
+            assert_eq!(restored[0].message_id, "msg_pending");
+            assert_eq!(restored[1].message_id, "msg_uncertain");
+            let leaked: Option<String> = laravel::db::connection(database::APP_READ)?
+                .query("select text from opencode_pending_prompts where text like '%focus%'")
+                .scalar()
+                .await?;
+            assert!(leaked.is_none());
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("OpenCode mirrors");
+}
+
 /// Status labels as Settings and an agent's menu use them, and keyword
 /// search over the timeline events they write and the sessions a rebuild
 /// indexes.

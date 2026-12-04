@@ -340,6 +340,9 @@ impl Live for Agy {
             };
             match command {
                 Command::Prompt(prompt) => self.prompt(prompt).await,
+                Command::FocusPrompt(_) => {
+                    Err("Focus prompts are only supported on OpenCode".to_owned())
+                }
                 Command::Delivery { client_message_id } => {
                     let id = Uuid::parse_str(&client_message_id)
                         .map_err(|_| "A prompt's ID must be a UUID".to_owned())?;

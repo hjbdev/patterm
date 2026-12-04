@@ -950,10 +950,14 @@ impl Agents {
         // Scope is enforced at this server-to-host prompt handoff. A host
         // driver may later hand an accepted prompt to a native-owned model
         // step (notably OpenCode steering); that later step is outside this
-        // fence, so the host protocol is deliberately not broadened here.
-        let result = harnesses
-            .command(&dispatch.session_id, Command::Prompt(prompt))
-            .await;
+        // fence. The separate FocusPrompt op is the deliberate non-mirroring
+        // path for that reason, not a generic prompt with an ignored field.
+        let command = if dispatch.harness == "opencode" {
+            Command::FocusPrompt(prompt)
+        } else {
+            Command::Prompt(prompt)
+        };
+        let result = harnesses.command(&dispatch.session_id, command).await;
         self.settle_focus(bot_id, process_id, &dispatch, result)
             .await
     }
@@ -1599,7 +1603,7 @@ mod focus_tests {
                                 }
                                 Ok(json!({}))
                             }
-                            "prompt" => {
+                            "prompt" | "focus_prompt" => {
                                 let text = command["text"].as_str().unwrap_or_default();
                                 let native_id = command["client_message_id"]
                                     .as_str()
@@ -2025,6 +2029,45 @@ mod focus_tests {
         })
         .await
         .expect("late held prompt");
+    }
+
+    #[tokio::test]
+    async fn focus_dispatch_uses_the_distinct_op_for_opencode() {
+        let (app, _data, script) = test_app().await;
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Accepted);
+        app.scope(async || {
+            seed_wake(&app).await?;
+            db::connection(APP)?
+                .query("update sessions set harness = 'opencode' where id = 'session_assistant'")
+                .statement()
+                .await?;
+            db::connection(APP)?
+                .query(
+                    "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at) values
+                       ('opencode', 'opencode', '/bin/true', '1', 'available', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+                )
+                .statement()
+                .await?;
+            let agents: Arc<Agents> = app.resolve::<Agents>().await.into();
+            agents.forget("session_assistant");
+            agents.restore_hibernated("session_assistant", "process_assistant", "opencode");
+            let digest = hold_claim("workspace", "opencode focus body").await?;
+            assert_eq!(
+                agents
+                    .focus_dispatch("assistant", "process_assistant", &digest)
+                    .await?,
+                FocusOutcome::Accepted
+            );
+            assert_eq!(count_op(&script, "focus_prompt"), 1);
+            assert_eq!(count_op(&script, "prompt"), 0);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("OpenCode Focus op");
     }
 
     #[tokio::test]

@@ -132,6 +132,9 @@ pub struct Target {
 pub struct Dispatch {
     pub digest_id: String,
     pub session_id: String,
+    /// The harness of the fenced session, read with the route in the same
+    /// writer. The dispatcher must use this, never a later in-memory lookup.
+    pub harness: String,
     pub items: Vec<Item>,
 }
 
@@ -540,9 +543,9 @@ async fn target_in(
     bot_id: &str,
     process_id: &str,
     session_id: &str,
-) -> laravel::Result<bool> {
+) -> laravel::Result<Option<String>> {
     let sql = format!(
-        "select 1 from ({}) current_route
+        "select current_route.harness from ({}) current_route
          join sessions current on current.id = current_route.session_id
          where current_route.session_id = ? and current_route.process_id = ?
            and json_extract(current.runtime_state, '$.hostKind') = 'harness'
@@ -550,15 +553,13 @@ async fn target_in(
          limit 1",
         super::CURRENT_SESSION
     );
-    Ok(tx
-        .query(db::sqlx::AssertSqlSafe(sql))
+    tx.query(db::sqlx::AssertSqlSafe(sql))
         .bind(super::role(bot_id))
         .bind(bot_id)
         .bind(session_id)
         .bind(process_id)
-        .scalar::<i64>()
-        .await?
-        .is_some())
+        .scalar()
+        .await
 }
 
 /// Admits one active digest for one exact live target and returns only the
@@ -580,7 +581,12 @@ pub async fn begin_dispatch(
             if !bot.enabled || read_focus(tx, &focus_key(bot_id)).await?.enabled {
                 return Ok(None);
             }
-            if !target_in(tx, bot_id, &target.process_id, &target.session_id).await? {
+            let Some(harness) =
+                target_in(tx, bot_id, &target.process_id, &target.session_id).await?
+            else {
+                return Ok(None);
+            };
+            if !matches!(harness.as_str(), "codex" | "claude" | "opencode" | "agy") {
                 return Ok(None);
             }
             // An ordinary held prompt goes first, checked in the same writer
@@ -667,6 +673,7 @@ pub async fn begin_dispatch(
             Ok(Some(Dispatch {
                 digest_id: digest_id.to_owned(),
                 session_id: target.session_id.clone(),
+                harness,
                 items: rows.into_iter().map(Row::item).collect(),
             }))
         })

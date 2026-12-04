@@ -253,6 +253,7 @@ fn ordered(command: &Command) -> bool {
     matches!(
         command,
         Command::Prompt(_)
+            | Command::FocusPrompt(_)
             | Command::UpdateQueued { .. }
             | Command::Configure { .. }
             | Command::Memory { .. }
@@ -452,4 +453,19 @@ fn incarnation() -> Result<String> {
     let mut random = [0_u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_focus_prompt_is_an_ordered_prompt() {
+        assert!(ordered(&Command::FocusPrompt(harness_host::Prompt {
+            client_message_id: "00000000-0000-4000-8000-000000000000".to_owned(),
+            text: "focus".to_owned(),
+            references: Vec::new(),
+            attachments: Vec::new(),
+        })));
+    }
 }
