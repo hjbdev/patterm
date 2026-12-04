@@ -210,17 +210,6 @@ pub async fn link(
         .ok_or_else(|| laravel::abort(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
-pub async fn unlink(host_id: &str, project_id: &str) -> laravel::Result<bool> {
-    Ok(db::connection(APP)?
-        .query("delete from project_links where host_id = ? and project_id = ?")
-        .bind(host_id)
-        .bind(project_id)
-        .statement()
-        .await?
-        .rows_affected()
-        > 0)
-}
-
 /// Unlinks a local project only while it is linked to `remote_project_id`
 /// there.
 pub async fn unlink_from(

@@ -452,11 +452,15 @@ pub async fn unlink(
             )
             .await;
     }
-    {
+    // Only the link that was read: a replacement made while the other host
+    // answered is left alone.
+    let removed = {
         let _fence = peers.fence().await;
-        projects::unlink(host_id, project_id).await?;
+        projects::unlink_from(host_id, project_id, &link.remote_project_id).await?
+    };
+    if removed {
+        workbench_changed().await;
     }
-    workbench_changed().await;
     projects::links(Some(host_id)).await
 }
 
@@ -574,9 +578,11 @@ pub async fn serve_unlink(
     let _fence = committing(peers, caller).await?;
     // Only the link to that remote project: one statement decides and
     // deletes.
-    projects::unlink_from(&caller.host_id, &project_id, &remote_id).await?;
+    let removed = projects::unlink_from(&caller.host_id, &project_id, &remote_id).await?;
     drop(_fence);
-    workbench_changed().await;
+    if removed {
+        workbench_changed().await;
+    }
     Ok(json!({ "ok": true }))
 }
 
