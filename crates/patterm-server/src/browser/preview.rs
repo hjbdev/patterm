@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 
 use super::cdp::{Cdp, CdpEvent};
-use super::{Browsers, STOP_WAIT, kill_group, wait_for_port};
+use super::{Browsers, GroupGuard, STOP_WAIT, kill_group, wait_for_port};
 use crate::http::frontend::{FIGURE_FRAME_CSP, FIGURE_FRAME_HTML};
 
 pub const WIDTH: (u32, u32, u32) = (240, 1600, 728);
@@ -58,14 +58,21 @@ pub async fn capture(html: String, width: u32) -> Result<Preview, String> {
 }
 
 async fn capture_owned(browsers: &Browsers, html: &str, width: u32) -> Result<Preview, String> {
-    let _slot = SLOTS
-        .acquire()
-        .await
-        .map_err(|_| "Patterm is shutting down".to_owned())?;
+    const STOPPING: &str = "Patterm is shutting down";
+    let mut stop = browsers.stop.subscribe();
+    // A preview waiting for a slot gives up when Patterm stops.
+    let _slot = tokio::select! {
+        _ = stop.wait_for(|stopped| *stopped) => return Err(STOPPING.to_owned()),
+        slot = SLOTS.acquire() => slot.map_err(|_| STOPPING.to_owned())?,
+    };
+    let _previewing = Previewing::new(browsers);
     if browsers.disposed.load(std::sync::atomic::Ordering::Acquire) {
-        return Err("Patterm is shutting down".to_owned());
+        return Err(STOPPING.to_owned());
     }
-    let chrome = browsers.installer.ensure(&|| {}).await?;
+    let chrome = tokio::select! {
+        _ = stop.wait_for(|stopped| *stopped) => return Err(STOPPING.to_owned()),
+        chrome = browsers.installer.ensure(&|| {}) => chrome?,
+    };
     let profile = browsers
         .previews()
         .join(format!("{:016x}", rand::random::<u64>()));
@@ -95,6 +102,7 @@ async fn capture_owned(browsers: &Browsers, html: &str, width: u32) -> Result<Pr
         .spawn()
         .map_err(|error| error.to_string())?;
     let pid = child.id();
+    let mut guard = GroupGuard::new(browsers, pid);
     let drawn = async {
         let (port, path) = wait_for_port(&profile.join("DevToolsActivePort"), &mut child).await?;
         let (cdp, events) = Cdp::connect(&format!("ws://127.0.0.1:{port}{path}")).await?;
@@ -109,9 +117,29 @@ async fn capture_owned(browsers: &Browsers, html: &str, width: u32) -> Result<Pr
     }
     .await;
     kill_group(pid);
-    let _ = tokio::time::timeout(STOP_WAIT, child.wait()).await;
+    if tokio::time::timeout(STOP_WAIT, child.wait()).await.is_ok() {
+        guard.disarm();
+    }
     remove(&profile).await;
     drawn
+}
+
+/// Counts a preview as drawing until it is dropped, for shutdown to wait on.
+struct Previewing<'a>(&'a Browsers);
+
+impl<'a> Previewing<'a> {
+    fn new(browsers: &'a Browsers) -> Self {
+        browsers.previewing.send_modify(|count| *count += 1);
+        Self(browsers)
+    }
+}
+
+impl Drop for Previewing<'_> {
+    fn drop(&mut self) {
+        self.0
+            .previewing
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
 }
 
 async fn remove(profile: &Path) {

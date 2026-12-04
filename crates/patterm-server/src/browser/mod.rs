@@ -131,6 +131,42 @@ pub struct Browsers {
     disposed: AtomicBool,
     idle_retire: Duration,
     stop: watch::Sender<bool>,
+    /// Process groups of Chrome still starting, or drawing a preview,
+    /// which shutdown kills.
+    children: Mutex<Vec<u32>>,
+    /// Previews drawing now, which shutdown waits for.
+    previewing: watch::Sender<usize>,
+}
+
+/// Kills a Chrome's process group if dropped while armed, such as when
+/// shutdown abandons the task that started it. Disarm it once the process
+/// is reaped or handed to a managed browser.
+struct GroupGuard<'a> {
+    browsers: &'a Browsers,
+    pid: Option<u32>,
+}
+
+impl<'a> GroupGuard<'a> {
+    fn new(browsers: &'a Browsers, pid: Option<u32>) -> Self {
+        if let (Some(pid), Ok(mut children)) = (pid, browsers.children.lock()) {
+            children.push(pid);
+        }
+        Self { browsers, pid }
+    }
+
+    fn disarm(&mut self) {
+        if let (Some(pid), Ok(mut children)) = (self.pid.take(), self.browsers.children.lock()) {
+            children.retain(|child| *child != pid);
+        }
+    }
+}
+
+impl Drop for GroupGuard<'_> {
+    fn drop(&mut self) {
+        let pid = self.pid;
+        self.disarm();
+        kill_group(pid);
+    }
 }
 
 impl Browsers {
@@ -161,6 +197,8 @@ impl Browsers {
             disposed: AtomicBool::new(false),
             idle_retire: idle_retire.unwrap_or(DEFAULT_IDLE_RETIRE),
             stop: watch::channel(false).0,
+            children: Mutex::default(),
+            previewing: watch::channel(0).0,
         }
     }
 
@@ -555,6 +593,22 @@ impl Browsers {
     pub async fn stop_all(&self) {
         self.disposed.store(true, Ordering::Release);
         self.stop.send_replace(true);
+        // Chrome still starting, or drawing a preview, stops now, so the
+        // launch and the previews waiting on it give up at once.
+        let starting: Vec<u32> = self
+            .children
+            .lock()
+            .map(|children| children.clone())
+            .unwrap_or_default();
+        for pid in starting {
+            kill_group(Some(pid));
+        }
+        let mut previewing = self.previewing.subscribe();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            previewing.wait_for(|count| *count == 0),
+        )
+        .await;
         let _launch = self.launch.lock().await;
         let running: Vec<Arc<Managed>> = self
             .browsers
@@ -631,6 +685,9 @@ impl Browsers {
         process_id: &str,
     ) -> laravel::Result<Arc<Managed>> {
         let _launch = self.launch.lock().await;
+        if self.disposed.load(Ordering::Acquire) {
+            return Err(refused("Patterm is shutting down"));
+        }
         if let Some(browser) = self.get(session_id) {
             return Ok(browser);
         }
@@ -638,13 +695,15 @@ impl Browsers {
             launching.push(session_id.to_owned());
         }
         let launched = async {
-            let chrome = self
-                .installer
-                .ensure(&|| {
+            let mut stop = self.stop.subscribe();
+            let chrome = tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => {
+                    return Err(refused("Patterm is shutting down"));
+                }
+                chrome = self.installer.ensure(&|| {
                     laravel::task::spawn(changed());
-                })
-                .await
-                .map_err(refused)?;
+                }) => chrome.map_err(refused)?,
+            };
             self.launch(session_id, process_id, &chrome).await
         }
         .await;
@@ -729,12 +788,14 @@ impl Browsers {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .process_group(0);
+            .process_group(0)
+            .kill_on_drop(true);
         if let Some(display) = &display {
             command.env("DISPLAY", display);
         }
         let mut child = command.spawn().map_err(|error| error.to_string())?;
         let pid = child.id();
+        let mut guard = GroupGuard::new(self, pid);
         let (exited_tx, exited) = watch::channel(false);
         let connected = async {
             let (port, path) =
@@ -753,14 +814,18 @@ impl Browsers {
             Ok(connected) => connected,
             Err(error) => {
                 kill_group(pid);
-                let _ = tokio::time::timeout(STOP_WAIT, child.wait()).await;
+                if tokio::time::timeout(STOP_WAIT, child.wait()).await.is_ok() {
+                    guard.disarm();
+                }
                 return Err(error);
             }
         };
         if self.disposed.load(Ordering::Acquire) || !is_live(session_id).await.unwrap_or(false) {
             cdp.close().await;
             kill_group(pid);
-            let _ = tokio::time::timeout(STOP_WAIT, child.wait()).await;
+            if tokio::time::timeout(STOP_WAIT, child.wait()).await.is_ok() {
+                guard.disarm();
+            }
             return Err("The session has ended".to_owned());
         }
         let now = Instant::now();
@@ -792,6 +857,8 @@ impl Browsers {
         if let Ok(mut browsers) = self.browsers.lock() {
             browsers.insert(session_id.to_owned(), Arc::clone(&browser));
         }
+        // Stopping the browser now kills its process group.
+        guard.disarm();
         let watched = Arc::clone(&browser);
         laravel::task::spawn(async move {
             let _ = child.wait().await;
@@ -886,10 +953,11 @@ impl Browsers {
 }
 
 /// The page checks and typing behind [`Browsers::fill_secret`], on an
-/// attached CDP session. The field is held by reference from the check to
-/// the typing, so the value goes only into the element that was checked,
-/// in the document that was checked: a reference doesn't survive the page
-/// navigating away.
+/// attached CDP session. The page's site comes from Chrome, not from the
+/// page, whose scripts can redefine what they report. The field is found,
+/// checked and typed into from an isolated world, where those scripts
+/// can't reach the DOM's methods, and held by a reference that doesn't
+/// survive the page navigating away.
 async fn type_secret(
     cdp: &Cdp,
     session: &str,
@@ -906,16 +974,39 @@ async fn type_secret(
     )
     .await
     .map_err(refused)?;
+    let shown = top_frame(cdp, session).await?;
+    let Some((host, secure)) = page_origin(&shown.url) else {
+        return Err(refused("Secrets are filled only on https pages"));
+    };
+    if !fill.allowed(&host) {
+        return Err(refused(format!(
+            "The user allowed this secret only on other sites, not {host}"
+        )));
+    }
+    if !secure {
+        return Err(refused("Secrets are filled only on https pages"));
+    }
+    let world = cdp
+        .send(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": shown.frame_id, "worldName": "patterm-fill", "grantUniveralAccess": false }),
+            Some(session),
+        )
+        .await
+        .map_err(refused)?;
+    let Some(context) = world["executionContextId"].as_i64() else {
+        return Err(refused("Could not read the page"));
+    };
     let selector_json = serde_json::to_string(selector)?;
-    // The field, focused, or the document when no field matches.
     let found = cdp
         .send(
             "Runtime.evaluate",
             json!({
+                "contextId": context,
                 "expression": format!("(() => {{
           const element = document.querySelector({selector_json});
           const editable = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element?.isContentEditable;
-          if (!editable) return document;
+          if (!editable) return null;
           element.focus();
           element.select?.();
           return element;
@@ -926,51 +1017,35 @@ async fn type_secret(
         )
         .await
         .map_err(refused)?;
-    let Some(field) = found["result"]["objectId"]
-        .as_str()
-        .filter(|_| found.get("exceptionDetails").is_none())
-    else {
+    if found.get("exceptionDetails").is_some() {
         return Err(refused("Could not read the page"));
-    };
-    let check = call_on(
-        cdp,
-        session,
-        field,
-        "function () {
-          const doc = this.ownerDocument || this;
-          return { host: doc.location.host, secure: doc.location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(doc.location.hostname), found: this !== doc };
-        }",
-        &[],
-    )
-    .await?;
-    let Some(host) = check["host"].as_str() else {
-        return Err(refused("Could not read the page"));
-    };
-    if !fill.allowed(host) {
-        let shown = if host.is_empty() { "this page" } else { host };
-        return Err(refused(format!(
-            "The user allowed this secret only on other sites, not {shown}"
-        )));
     }
-    if check["secure"] != json!(true) {
-        return Err(refused("Secrets are filled only on https pages"));
-    }
-    if check["found"] != json!(true) {
+    let Some(field) = found["result"]["objectId"].as_str() else {
         return Err(refused(format!("No text field matches {selector}")));
+    };
+    // The world belongs to the document checked above only if Chrome
+    // still shows that document.
+    let now = top_frame(cdp, session).await?;
+    if now.frame_id != shown.frame_id
+        || now.loader_id != shown.loader_id
+        || page_origin(&now.url).map(|(now, _)| now) != Some(host.clone())
+    {
+        return Err(refused(
+            "The page changed while the secret was being filled",
+        ));
     }
-    let value = fill.value(secrets, host).await?;
-    // Checked and typed in one step in the page, so focus can't move
-    // between them.
+    let value = fill.value(secrets, &host).await?;
+    // Checked and typed in one step, so focus can't move between them.
     let typed = call_on(
         cdp,
         session,
         field,
-        "function (host, value) {
+        "function (value) {
           const doc = this.ownerDocument;
-          if (!this.isConnected || doc.activeElement !== this || doc.location.host !== host) return 'moved';
+          if (!this.isConnected || doc.activeElement !== this) return 'moved';
           return doc.execCommand('insertText', false, value) ? 'typed' : 'refused';
         }",
-        &[json!(host), json!(value)],
+        &[json!(value)],
     )
     .await?;
     if typed == json!("moved") {
@@ -993,7 +1068,45 @@ async fn type_secret(
             "The field did not take the secret. Click it in the page first, or ask the user with browser_request_help.",
         ));
     }
-    Ok(host.to_owned())
+    Ok(host)
+}
+
+/// The document a tab shows, as Chrome knows it.
+struct Shown {
+    frame_id: String,
+    loader_id: String,
+    url: String,
+}
+
+async fn top_frame(cdp: &Cdp, session: &str) -> laravel::Result<Shown> {
+    let tree = cdp
+        .send("Page.getFrameTree", json!({}), Some(session))
+        .await
+        .map_err(refused)?;
+    let frame = &tree["frameTree"]["frame"];
+    let text = |key: &str| frame[key].as_str().map(str::to_owned);
+    match (text("id"), text("loaderId"), text("url")) {
+        (Some(frame_id), Some(loader_id), Some(url)) => Ok(Shown {
+            frame_id,
+            loader_id,
+            url,
+        }),
+        _ => Err(refused("Could not read the page")),
+    }
+}
+
+/// A page's `host` (with any port) and whether it is secure, as
+/// `location` gives them: https, or plain http on this machine.
+fn page_origin(url: &str) -> Option<(String, bool)> {
+    let url = url::Url::parse(url).ok()?;
+    let hostname = url.host_str()?;
+    let host = match url.port() {
+        Some(port) => format!("{hostname}:{port}"),
+        None => hostname.to_owned(),
+    };
+    let secure = url.scheme() == "https"
+        || (url.scheme() == "http" && matches!(hostname, "localhost" | "127.0.0.1"));
+    Some((host, secure))
 }
 
 /// Calls `function` on the page object `object`, returning its value. A
