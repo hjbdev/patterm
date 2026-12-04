@@ -14,6 +14,7 @@ pub mod hosts;
 pub mod http;
 pub mod lifecycle;
 pub mod mcp;
+pub mod memory;
 pub mod palette;
 pub mod paths;
 pub mod peer;
@@ -86,6 +87,8 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(workbench::Workbench::default());
             app.instance(diffs::Diffs::default());
             app.instance(timers::Timers::default());
+            app.instance(memory::review::MemoryReview::default());
+            app.instance(memory::push::MemoryPush::default());
             // Each milestone's socket operations are added here.
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);

@@ -15,6 +15,7 @@ name = "patterm-server"
 path = "src/main.rs"
 
 [dependencies]
+patterm-history = { path = "../patterm-history" }
 patterm-protocol = { workspace = true }
 
 anyhow = { workspace = true }
