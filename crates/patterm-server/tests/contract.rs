@@ -16,6 +16,7 @@ use hmac::{Hmac, Mac as _};
 
 use laravel::Application;
 use laravel::testing::prelude::*;
+use patterm_history::SummaryMask;
 use patterm_protocol::remote::{RemoteAccess, RemoteAccessMode};
 use patterm_server::access::ServerAccess;
 use patterm_server::config::ServerConfig;
@@ -2013,6 +2014,1535 @@ fn mcp_fixture(root: &str) -> String {
     )
 }
 
+/// Auto-summary history: unambiguously identifies the native conversation,
+/// seeds and invalidates the rolling cursor, builds a bounded runner context,
+/// guards the cursor write by revision, and recovers a stale thread by
+/// rebuild. Synthetic history and app rows only.
+#[tokio::test]
+async fn auto_summary_history_round_trip() {
+    use patterm_harness::auto_summary::{SummaryContext, SummaryMemory};
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, Coverage, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(&database, patterm_history::Options::default())
+        .await
+        .expect("history");
+    let rows = [
+        ("user", "Synthetic user text"),
+        ("assistant", "Synthetic assistant text"),
+    ];
+    seed_summary_history(
+        &history,
+        "summary-conversation",
+        "summary-session",
+        Some("native-summary"),
+        &rows,
+    )
+    .await;
+    publish_summary_prose(
+        &database,
+        "summary-conversation",
+        &[("User", rows[0].1), ("Assistant", rows[1].1)],
+    )
+    .await;
+    let large = format!("{}abc", "🙂".repeat(10_000));
+    seed_summary_history(
+        &history,
+        "large-conversation",
+        "large-session",
+        Some("native-large"),
+        &[("user", large.as_str())],
+    )
+    .await;
+    publish_summary_prose(&database, "large-conversation", &[("User", &large)]).await;
+    let append_rows = [("user", "First append message")];
+    seed_summary_history(
+        &history,
+        "revalidate-conversation",
+        "revalidate-session",
+        Some("native-revalidate"),
+        &append_rows,
+    )
+    .await;
+    publish_summary_prose(
+        &database,
+        "revalidate-conversation",
+        &[("User", append_rows[0].1)],
+    )
+    .await;
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "summary-session",
+            resume_id: Some("native-summary"),
+        };
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("one conversation");
+        let source = thread.source().clone();
+        let state = thread.state().clone();
+        assert_eq!(source.conversation_id, "summary-conversation");
+        assert_eq!(source.native_id, "native-summary");
+        assert_eq!(source.message_count, 2);
+        assert_eq!(
+            (state.position, state.byte_offset, state.revision),
+            (0, 0, 0)
+        );
+        assert_eq!(state.origin, "beginning");
+        assert!(!state.stale && !state.paused);
+        assert_eq!(Coverage::of(&source, &state), Coverage::CatchingUp);
+
+        let batch = summary
+            .prepare(&identity, SummaryContext::default(), &no_mask())
+            .await
+            .expect("batch")
+            .expect("new prose");
+        assert_eq!(
+            batch.text(),
+            "User: Synthetic user text\n\nAssistant: Synthetic assistant text"
+        );
+        assert_eq!(batch.cursor().position, 2);
+        assert_eq!(
+            batch.context().owner_goal.as_deref(),
+            Some("Synthetic user text")
+        );
+        assert_eq!(
+            batch
+                .context()
+                .memory
+                .as_ref()
+                .map(|memory| memory.goal.as_str()),
+            Some("")
+        );
+        assert_eq!(batch.coverage(), Coverage::Complete);
+        let memory = SummaryMemory {
+            goal: "g".into(),
+            decisions: "d".into(),
+            completed: "c".into(),
+            unresolved: "u".into(),
+        };
+        assert!(
+            summary
+                .save(&batch, &memory, &no_mask(), "2024-01-01T00:00:01Z")
+                .await
+                .expect("save")
+        );
+        assert!(
+            !summary
+                .save(&batch, &memory, &no_mask(), "2024-01-01T00:00:02Z")
+                .await
+                .expect("guarded")
+        );
+
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let saved_thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("current snapshot");
+        let saved = saved_thread.state().clone();
+        assert_eq!((saved.position, saved.revision), (2, 1));
+        assert!(saved.updated_at.is_some());
+        assert_eq!(Coverage::of(&source, &saved), Coverage::Complete);
+
+        // A changed hash under the consumed prefix invalidates the cursor.
+        change_summary_prefix(&database, "summary-conversation", 1, "changed").await;
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        assert!(snapshot.load(&identity).await.expect("load").is_none());
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let stale_thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("stale snapshot");
+        let stale = stale_thread.state().clone();
+        assert!(stale.stale);
+        assert_eq!((stale.position, stale.revision), (2, 2));
+        assert_eq!(Coverage::of(&source, &stale), Coverage::Stale);
+        assert!(
+            summary
+                .prepare(&identity, SummaryContext::default(), &no_mask())
+                .await
+                .expect("batch")
+                .is_none()
+        );
+
+        summary.rebuild(&identity).await.expect("rebuild");
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let rebuilt_thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("current snapshot");
+        let rebuilt = rebuilt_thread.state().clone();
+        assert!(!rebuilt.stale);
+        assert_eq!(
+            (rebuilt.position, rebuilt.byte_offset, rebuilt.revision),
+            (0, 0, 3)
+        );
+        assert_eq!(rebuilt.origin, "beginning");
+        assert_eq!(Coverage::of(&source, &rebuilt), Coverage::CatchingUp);
+
+        summary.cancel(&identity).await.expect("pause");
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let paused_thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("current snapshot");
+        let paused = paused_thread.state().clone();
+        assert!(paused.paused);
+        assert_eq!(Coverage::of(&source, &paused), Coverage::Paused);
+        assert!(
+            !summary
+                .save(&batch, &memory, &no_mask(), "2024-01-01T00:00:03Z")
+                .await
+                .expect("guarded")
+        );
+        summary.resume(&identity).await.expect("resume");
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        assert!(
+            !snapshot
+                .load(&identity)
+                .await
+                .expect("load")
+                .expect("current snapshot")
+                .state()
+                .paused
+        );
+
+        // A large pre-existing thread starts from a bounded recent tail and
+        // keeps its partial origin visible through later coverage.
+        let large_identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "large-session",
+            resume_id: Some("native-large"),
+        };
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let large_thread = snapshot
+            .load(&large_identity)
+            .await
+            .expect("load")
+            .expect("large conversation");
+        let large_source = large_thread.source().clone();
+        let large_state = large_thread.state().clone();
+        assert_eq!(large_state.origin, "partial");
+        assert!(large_state.byte_offset > 0);
+        assert_eq!(
+            Coverage::of(&large_source, &large_state),
+            Coverage::CatchingUp
+        );
+        let page = summary
+            .prepare(&large_identity, SummaryContext::default(), &no_mask())
+            .await
+            .expect("batch")
+            .expect("tail prose");
+        assert_eq!(page.cursor().position, large_source.message_count);
+        assert_eq!(page.coverage(), Coverage::Partial);
+        assert!(page.text().starts_with("User (continued): "));
+
+        // A provider result revalidates against a fresh snapshot. An import
+        // that only appended keeps the paid prefix valid.
+        let revalidate_identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "revalidate-session",
+            resume_id: Some("native-revalidate"),
+        };
+        let revalidate_batch = summary
+            .prepare(&revalidate_identity, SummaryContext::default(), &no_mask())
+            .await
+            .expect("batch")
+            .expect("first prose");
+        assert_eq!(revalidate_batch.coverage(), Coverage::Complete);
+        append_summary_prose(
+            &history,
+            &database,
+            "revalidate-conversation",
+            1,
+            "User",
+            "Second append message",
+        )
+        .await;
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let (current, coverage) = snapshot
+            .revalidate(&revalidate_identity, &revalidate_batch)
+            .await
+            .expect("revalidate")
+            .expect("append keeps the prefix");
+        assert_eq!(current.message_count, 2);
+        assert_eq!(coverage, Coverage::CatchingUp);
+        assert!(
+            summary
+                .save(
+                    &revalidate_batch,
+                    &memory,
+                    &no_mask(),
+                    "2024-01-01T00:00:04Z"
+                )
+                .await
+                .expect("save")
+        );
+        drop(snapshot);
+        change_summary_prefix(&database, "revalidate-conversation", 0, "changed").await;
+        assert!(
+            summary
+                .snapshot()
+                .await
+                .expect("snapshot")
+                .revalidate(&revalidate_identity, &revalidate_batch)
+                .await
+                .expect("revalidate")
+                .is_none()
+        );
+    })
+    .await;
+}
+
+fn summary_hash(text: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+async fn seed_summary_history(
+    history: &patterm_history::History,
+    id: &str,
+    session: &str,
+    native: Option<&str>,
+    messages: &[(&str, &str)],
+) {
+    history
+        .writer()
+        .upsert_conversation(&patterm_history::NewConversation {
+            id: id.to_owned(),
+            provider: "claude".into(),
+            provider_conversation_id: native.map(str::to_owned),
+            project_id: Some("summary_project".into()),
+            session_id: Some(session.into()),
+            process_id: None,
+            worktree_id: None,
+            source_file_id: None,
+            title: None,
+            cwd: None,
+            provider_version: None,
+            started_at: None,
+            updated_at: None,
+            ended_at: None,
+            status: "active".into(),
+            link_confidence: None,
+            link_reason: None,
+            metadata: "{}".into(),
+            created_at: "2024-01-01T00:00:00Z".into(),
+            imported_at: "2024-01-01T00:00:00Z".into(),
+        })
+        .await
+        .expect("conversation");
+    let rows: Vec<patterm_history::NewMessage> = messages
+        .iter()
+        .enumerate()
+        .map(|(seq, (role, text))| patterm_history::NewMessage {
+            id: format!("{id}-{seq}"),
+            seq: seq as i64,
+            role: (*role).into(),
+            kind: "message".into(),
+            text: (*text).into(),
+            metadata: "{}".into(),
+            created_at: "2024-01-01T00:00:00Z".into(),
+            ..patterm_history::NewMessage::default()
+        })
+        .collect();
+    history
+        .writer()
+        .replace_messages(id, &rows)
+        .await
+        .expect("messages");
+}
+
+async fn publish_summary_prose(
+    database: &std::path::Path,
+    conversation_id: &str,
+    rows: &[(&str, &str)],
+) {
+    use laravel::db::sqlx::Connection as _;
+    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
+            .await
+            .expect("history connection");
+    let mut prefix = String::new();
+    let mut bytes = 0;
+    for (position, (label, text)) in rows.iter().enumerate() {
+        let message_hash = summary_hash(&format!("{label}\n{text}"));
+        prefix = summary_hash(&format!("{prefix}\n{message_hash}"));
+        bytes += text.len() as i64;
+        laravel::db::sqlx::query("insert into summary_prose values (?, ?, ?, ?, ?, ?, ?)")
+            .bind(conversation_id)
+            .bind(position as i64)
+            .bind(format!("{conversation_id}-{position}"))
+            .bind(*label)
+            .bind(text.len() as i64)
+            .bind(&message_hash)
+            .bind(&prefix)
+            .execute(&mut connection)
+            .await
+            .expect("prose row");
+    }
+    laravel::db::sqlx::query("insert into summary_prose_sources values (?, 1, ?, ?, ?)")
+        .bind(conversation_id)
+        .bind(rows.len() as i64)
+        .bind(bytes)
+        .bind(&prefix)
+        .execute(&mut connection)
+        .await
+        .expect("prose source");
+}
+
+async fn append_summary_prose(
+    history: &patterm_history::History,
+    database: &std::path::Path,
+    conversation_id: &str,
+    position: i64,
+    label: &str,
+    text: &str,
+) {
+    history
+        .writer()
+        .append_messages(
+            conversation_id,
+            &[patterm_history::NewMessage {
+                id: format!("{conversation_id}-{position}"),
+                seq: position,
+                role: if label == "User" { "user" } else { "assistant" }.into(),
+                kind: "message".into(),
+                text: text.into(),
+                metadata: "{}".into(),
+                created_at: "2024-01-01T00:00:00Z".into(),
+                ..patterm_history::NewMessage::default()
+            }],
+        )
+        .await
+        .expect("appended message");
+
+    use laravel::db::sqlx::Connection as _;
+    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
+            .await
+            .expect("history connection");
+    let previous: String = laravel::db::sqlx::query_scalar(
+        "select content_hash from summary_prose_sources where conversation_id = ?",
+    )
+    .bind(conversation_id)
+    .fetch_one(&mut connection)
+    .await
+    .expect("source prefix");
+    let message_hash = summary_hash(&format!("{label}\n{text}"));
+    let prefix = summary_hash(&format!("{previous}\n{message_hash}"));
+    laravel::db::sqlx::query("insert into summary_prose values (?, ?, ?, ?, ?, ?, ?)")
+        .bind(conversation_id)
+        .bind(position)
+        .bind(format!("{conversation_id}-{position}"))
+        .bind(label)
+        .bind(text.len() as i64)
+        .bind(&message_hash)
+        .bind(&prefix)
+        .execute(&mut connection)
+        .await
+        .expect("appended prose");
+    laravel::db::sqlx::query(
+        "update summary_prose_sources set revision = revision + 1,
+          message_count = message_count + 1, total_bytes = total_bytes + ?, content_hash = ?
+         where conversation_id = ?",
+    )
+    .bind(text.len() as i64)
+    .bind(&prefix)
+    .bind(conversation_id)
+    .execute(&mut connection)
+    .await
+    .expect("appended source");
+}
+
+async fn change_summary_prefix(
+    database: &std::path::Path,
+    conversation_id: &str,
+    position: i64,
+    prefix: &str,
+) {
+    use laravel::db::sqlx::Connection as _;
+    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
+            .await
+            .expect("history connection");
+    laravel::db::sqlx::query(
+        "update summary_prose set prefix_hash = ? where conversation_id = ? and position = ?",
+    )
+    .bind(prefix)
+    .bind(conversation_id)
+    .bind(position)
+    .execute(&mut connection)
+    .await
+    .expect("changed prefix");
+}
+
+/// A rebuild of an empty projection must not leave a zero cap that blocks the
+/// text imported afterwards, and a carried zero must read as no cap.
+#[tokio::test]
+async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
+    use patterm_harness::auto_summary::SummaryContext;
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary-zero', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(&database, patterm_history::Options::default())
+        .await
+        .expect("history");
+    seed_summary_history(
+        &history,
+        "empty-conversation",
+        "empty-session",
+        Some("native-empty"),
+        &[],
+    )
+    .await;
+    publish_summary_prose(&database, "empty-conversation", &[]).await;
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "empty-session",
+            resume_id: Some("native-empty"),
+        };
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("empty conversation");
+        assert_eq!(thread.source().message_count, 0);
+        drop(snapshot);
+        summary.rebuild(&identity).await.expect("rebuild");
+
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let rebuilt = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("rebuilt conversation");
+        assert_eq!(rebuilt.state().rebuild_end, None);
+
+        append_summary_prose(
+            &history,
+            &database,
+            "empty-conversation",
+            0,
+            "User",
+            "First text after an empty rebuild",
+        )
+        .await;
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("appended conversation");
+        assert_eq!(thread.source().message_count, 1);
+        let batch = summary
+            .prepare(&identity, SummaryContext::default(), &no_mask())
+            .await
+            .expect("batch")
+            .expect("appended prose is buildable");
+        assert_eq!(batch.cursor().position, 1);
+        assert_eq!(
+            batch.coverage(),
+            patterm_server::auto_summaries::history::Coverage::Complete
+        );
+
+        run_sql(
+            "update auto_summary_memory set rebuild_end = 0
+             where project_id = 'summary_project' and provider = 'claude'
+               and native_id = 'native-empty'",
+        )
+        .await
+        .expect("carried zero");
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("carried zero conversation");
+        assert_eq!(thread.state().rebuild_end, Some(0));
+        assert!(
+            summary
+                .prepare(&identity, SummaryContext::default(), &no_mask())
+                .await
+                .expect("batch")
+                .is_some()
+        );
+    })
+    .await;
+}
+
+/// Prepare always resolves and reads on one fresh WAL snapshot. A snapshot
+/// held across a cross-project relink cannot feed its old thread to a later
+/// build, and the old project no longer resolves prose before submission.
+#[tokio::test]
+async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
+    use patterm_harness::auto_summary::SummaryContext;
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Old', '/tmp/summary-old', 'now', 'now', 'workspace'),
+               ('summary_project_b', 'New', '/tmp/summary-new', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("projects");
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(&database, patterm_history::Options::default())
+        .await
+        .expect("history");
+    seed_summary_history(
+        &history,
+        "relink-conversation",
+        "relink-session",
+        Some("native-relink"),
+        &[("user", "Old project prose")],
+    )
+    .await;
+    publish_summary_prose(
+        &database,
+        "relink-conversation",
+        &[("User", "Old project prose")],
+    )
+    .await;
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let old = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "relink-session",
+            resume_id: Some("native-relink"),
+        };
+        let new = SummaryIdentity {
+            project_id: "summary_project_b",
+            ..old
+        };
+
+        let old_batch = summary
+            .prepare(&old, SummaryContext::default(), &no_mask())
+            .await
+            .expect("prepare")
+            .expect("old prose");
+        assert_eq!(old_batch.text(), "User: Old project prose");
+
+        // Two WAL snapshots overlap: A keeps the old project's prose, while a
+        // second writer relinks the conversation and replaces its message.
+        let mut a = summary.snapshot().await.expect("snapshot");
+        assert!(a.load(&old).await.expect("load").is_some());
+        let mut history_a = history
+            .reader()
+            .summary_snapshot()
+            .await
+            .expect("history snapshot");
+        assert!(history_a.source(&old).await.expect("source").is_some());
+
+        replace_and_relink_summary(
+            &history,
+            &database,
+            "relink-conversation",
+            "summary_project_b",
+            "User",
+            "New project prose",
+        )
+        .await;
+
+        // A still sees the old snapshot. The fresh combined prepare sees the
+        // relinked conversation and its distinct prose, never A's old thread.
+        assert!(history_a.source(&old).await.expect("source").is_some());
+        assert_eq!(
+            history_a
+                .first_user_text("relink-conversation", &no_mask())
+                .await
+                .expect("first user")
+                .as_deref(),
+            Some("Old project prose")
+        );
+        assert!(a.load(&old).await.expect("load").is_some());
+        assert!(
+            summary
+                .prepare(&old, SummaryContext::default(), &no_mask())
+                .await
+                .expect("prepare")
+                .is_none()
+        );
+        let batch = summary
+            .prepare(&new, SummaryContext::default(), &no_mask())
+            .await
+            .expect("prepare")
+            .expect("relinked prose");
+        assert_eq!(batch.text(), "User: New project prose");
+        assert_eq!(
+            batch.context().owner_goal.as_deref(),
+            Some("New project prose")
+        );
+        assert_eq!(
+            batch.coverage(),
+            patterm_server::auto_summaries::history::Coverage::Complete
+        );
+        drop(a);
+
+        // A batch prepared for the old identity cannot be revalidated as the
+        // new one, even though the conversation row itself is the same.
+        let mut fresh = summary.snapshot().await.expect("snapshot");
+        assert!(
+            fresh
+                .revalidate(&new, &old_batch)
+                .await
+                .expect("revalidate")
+                .is_none()
+        );
+    })
+    .await;
+}
+
+/// Final redaction runs after shaping. A known value split by BEL joins when
+/// controls are removed, so prose, owner goal, caller fields and carried
+/// memory must be masked again at the boundary.
+#[tokio::test]
+async fn auto_summary_prepare_redacts_after_shaping() {
+    use patterm_harness::auto_summary::{SummaryContext, SummaryMemory, SummaryResult};
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary-redact', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(&database, patterm_history::Options::default())
+        .await
+        .expect("history");
+    seed_summary_history(
+        &history,
+        "redaction-conversation",
+        "redaction-session",
+        Some("native-redaction"),
+        &[("user", "Goal synthetic-\u{7}secret tail")],
+    )
+    .await;
+    // The stored projection is already shaped once: the BEL is gone and the
+    // known value is joined, but it predates the final known-value boundary.
+    publish_summary_prose(
+        &database,
+        "redaction-conversation",
+        &[("User", "Goal synthetic-secret tail")],
+    )
+    .await;
+
+    let recap = serde_json::json!({
+        "goal": "synthetic-\u{7}secret goal",
+        "decisions": "synthetic-\u{7}secret decisions",
+        "completed": "synthetic-\u{7}secret completed",
+        "unresolved": "synthetic-\u{7}secret unresolved",
+    })
+    .to_string();
+    app.scope(async || {
+        run_sql(&format!(
+            "insert into auto_summary_memory
+               (project_id, provider, native_id, position, byte_offset, prefix_hash,
+                message_hash, recap, origin, stale, paused, revision)
+             values ('summary_project', 'claude', 'native-redaction', 0, 0, '', '', '{recap}',
+                'beginning', 0, 0, 0)"
+        ))
+        .await
+    })
+    .await
+    .expect("carried memory");
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "redaction-session",
+            resume_id: Some("native-redaction"),
+        };
+        let prefix = format!("{}-", "sk");
+        let raw_pattern = format!("{prefix}\u{7}FixtureVaultSegmentSyntheticRemainderXYZ");
+        let secret_mask = SummaryMask::new(&["synthetic-secret".into()]);
+        let pattern_mask = SummaryMask::new(&["FixtureVaultSegment".into()]);
+        let save_mask =
+            SummaryMask::new(&["synthetic-secret".into(), "FixtureVaultSegment".into()]);
+        let context = SummaryContext {
+            thread_name: Some(Some("Thread synthetic-\u{7}secret name".into())),
+            previous_summary: Some(Some("Recap synthetic-\u{7}secret".into())),
+            previous_title: Some(Some("Title synthetic-\u{7}secret".into())),
+            native_title: Some(Some("Native synthetic-\u{7}secret".into())),
+            references: Some(vec!["ref synthetic-\u{7}secret".into()]),
+            todos: Some(vec!["todo synthetic-\u{7}secret".into()]),
+            ..SummaryContext::default()
+        };
+        let batch = summary
+            .prepare(&identity, context, &secret_mask)
+            .await
+            .expect("prepare")
+            .expect("prepared prose");
+        let context = batch.context();
+        for text in [
+            batch.text(),
+            context.owner_goal.as_deref().unwrap_or_default(),
+            context
+                .thread_name
+                .as_ref()
+                .and_then(|value| value.as_deref())
+                .unwrap_or_default(),
+            context
+                .previous_summary
+                .as_ref()
+                .and_then(|value| value.as_deref())
+                .unwrap_or_default(),
+            context
+                .previous_title
+                .as_ref()
+                .and_then(|value| value.as_deref())
+                .unwrap_or_default(),
+            context
+                .native_title
+                .as_ref()
+                .and_then(|value| value.as_deref())
+                .unwrap_or_default(),
+            context
+                .references
+                .as_ref()
+                .and_then(|values| values.first())
+                .map(String::as_str)
+                .unwrap_or_default(),
+            context
+                .todos
+                .as_ref()
+                .and_then(|values| values.first())
+                .map(String::as_str)
+                .unwrap_or_default(),
+        ] {
+            assert!(!text.contains("synthetic-secret"), "{text}");
+            assert!(text.contains("[REDACTED]"), "{text}");
+        }
+        let memory = context.memory.as_ref().expect("memory");
+        for text in [
+            &memory.goal,
+            &memory.decisions,
+            &memory.completed,
+            &memory.unresolved,
+        ] {
+            assert!(!text.contains("synthetic-secret"), "{text}");
+            assert!(text.contains("[REDACTED]"), "{text}");
+        }
+
+        let mut result = SummaryResult {
+            summary: "synthetic-\u{7}secret summary".into(),
+            title: Some("synthetic-\u{7}secret title".into()),
+            status: Some("synthetic-\u{7}secret status".into()),
+            memory: Some(SummaryMemory {
+                goal: "synthetic-\u{7}secret goal".into(),
+                decisions: "synthetic-\u{7}secret decisions".into(),
+                completed: "synthetic-\u{7}secret completed".into(),
+                unresolved: "synthetic-\u{7}secret unresolved".into(),
+            }),
+        };
+        summary
+            .shape_result(&mut result, &secret_mask)
+            .expect("shape result");
+        for text in [
+            result.summary.as_str(),
+            result.title.as_deref().unwrap_or_default(),
+            result.status.as_deref().unwrap_or_default(),
+            result
+                .memory
+                .as_ref()
+                .map(|memory| memory.goal.as_str())
+                .unwrap_or_default(),
+        ] {
+            assert!(!text.contains("synthetic-secret"), "{text}");
+            assert!(text.contains("[REDACTED]"), "{text}");
+        }
+
+        let mut patterned = SummaryResult {
+            summary: raw_pattern.clone(),
+            title: Some(raw_pattern.clone()),
+            status: Some(raw_pattern.clone()),
+            memory: Some(SummaryMemory {
+                goal: raw_pattern.clone(),
+                decisions: raw_pattern.clone(),
+                completed: raw_pattern.clone(),
+                unresolved: raw_pattern.clone(),
+            }),
+        };
+        summary
+            .shape_result(&mut patterned, &pattern_mask)
+            .expect("shape pattern result");
+        for text in [
+            patterned.summary.as_str(),
+            patterned.title.as_deref().unwrap_or_default(),
+            patterned.status.as_deref().unwrap_or_default(),
+            patterned
+                .memory
+                .as_ref()
+                .map(|memory| memory.goal.as_str())
+                .unwrap_or_default(),
+        ] {
+            assert!(!text.contains("FixtureVaultSegment"), "{text}");
+            assert!(!text.contains("SyntheticRemainderXYZ"), "{text}");
+        }
+
+        let mut blank = SummaryResult {
+            summary: "ok".into(),
+            title: Some("\u{1b}[31m".into()),
+            status: Some("\u{7}".into()),
+            memory: None,
+        };
+        summary
+            .shape_result(&mut blank, &secret_mask)
+            .expect("shape blank optional fields");
+        assert!(blank.title.is_none());
+        assert!(blank.status.is_none());
+
+        let mut empty = SummaryResult {
+            summary: "\u{7}".into(),
+            title: None,
+            status: None,
+            memory: None,
+        };
+        let error = summary
+            .shape_result(&mut empty, &secret_mask)
+            .expect_err("empty summary");
+        assert_eq!(error.to_string(), "Summary result was empty.");
+
+        // Typed save masks memory itself, and malformed carried memory yields
+        // a fixed error that never quotes the stored value.
+        let memory = SummaryMemory {
+            goal: "synthetic-\u{7}secret goal".into(),
+            decisions: raw_pattern.clone(),
+            completed: "synthetic-\u{7}secret completed".into(),
+            unresolved: "synthetic-\u{7}secret unresolved".into(),
+        };
+        assert!(
+            summary
+                .save(&batch, &memory, &save_mask, "2024-01-01T00:00:05Z")
+                .await
+                .expect("save")
+        );
+        let saved: String = laravel::db::connection(database::APP)
+            .expect("app")
+            .query(
+                "select recap from auto_summary_memory
+                 where project_id = 'summary_project' and provider = 'claude'
+                   and native_id = 'native-redaction'",
+            )
+            .scalar::<String>()
+            .await
+            .expect("recap")
+            .unwrap_or_default();
+        assert!(!saved.contains("synthetic-secret"), "{saved}");
+        assert!(!saved.contains("SyntheticRemainderXYZ"), "{saved}");
+
+        run_sql(
+            "update auto_summary_memory set recap = '\"synthetic-secret\"'
+             where project_id = 'summary_project' and provider = 'claude'
+               and native_id = 'native-redaction'",
+        )
+        .await
+        .expect("malformed recap");
+        let error = match summary
+            .prepare(&identity, SummaryContext::default(), &secret_mask)
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("malformed memory prepared"),
+        };
+        assert_eq!(error.to_string(), "Stored summary memory is invalid.");
+        assert!(!error.to_string().contains("synthetic-secret"));
+        run_sql(
+            "update auto_summary_memory set recap = '{}'
+             where project_id = 'summary_project' and provider = 'claude'
+               and native_id = 'native-redaction'",
+        )
+        .await
+        .expect("reset recap");
+    })
+    .await;
+}
+
+/// A final label mask can grow a page that was exactly at the escaped limit.
+/// The boundary must fail closed without advancing the stored cursor.
+#[tokio::test]
+async fn auto_summary_prepare_rejects_post_mask_label_overflow() {
+    use patterm_harness::auto_summary::SummaryContext;
+    use patterm_history::{SummaryCursor, SummarySource};
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary-overflow', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let text = "x".repeat(9_000);
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(&database, patterm_history::Options::default())
+        .await
+        .expect("history");
+    seed_summary_history(
+        &history,
+        "overflow-conversation",
+        "overflow-session",
+        Some("native-overflow"),
+        &[("user", &text)],
+    )
+    .await;
+    publish_summary_prose(&database, "overflow-conversation", &[("User", &text)]).await;
+
+    let source = SummarySource {
+        conversation_id: "overflow-conversation".into(),
+        provider: "claude".into(),
+        native_id: "native-overflow".into(),
+        revision: 1,
+        message_count: 1,
+        total_bytes: text.len() as i64,
+    };
+    let mut snapshot = history.reader().summary_snapshot().await.expect("snapshot");
+    let page = snapshot
+        .page(
+            &source,
+            &SummaryCursor {
+                position: 0,
+                byte_offset: 0,
+                prefix_hash: String::new(),
+                message_hash: String::new(),
+            },
+            1,
+            8192,
+            &SummaryMask::new(&[]),
+        )
+        .await
+        .expect("page")
+        .expect("page text");
+    assert_eq!(
+        serde_json::to_string(&page.text).expect("json").len() - 2,
+        8192
+    );
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "overflow-session",
+            resume_id: Some("native-overflow"),
+        };
+        let error = match summary
+            .prepare(
+                &identity,
+                SummaryContext::default(),
+                &SummaryMask::new(&["User".into()]),
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("post-mask overflow prepared"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "Summary text exceeded the limit after redaction."
+        );
+
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("thread");
+        assert_eq!(thread.state().position, 0);
+        assert_eq!(thread.state().byte_offset, 0);
+        assert_eq!(thread.state().revision, 0);
+    })
+    .await;
+}
+
+/// Native ingest must scan the original text before a cached literal can
+/// split a credential pattern. Import synthetic Claude transcripts, publish
+/// through the normal importer, then prepare and read the owner goal.
+#[tokio::test]
+async fn auto_summary_native_import_redaction_order() {
+    use patterm_harness::auto_summary::SummaryContext;
+    use patterm_history::{
+        History, ImportInputs, ImportRequest, LinkContext, LinkProject, LinkSession, Provider,
+        Source,
+    };
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary-native', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let prefix = format!("{}-", "sk");
+    let cached = "FixtureVaultSegment";
+    let suffix = "SyntheticRemainderXYZ";
+    let plain = "A plain goal with no credentials.";
+    let historical_escape = format!("{prefix}\u{1b}[REDACTED]{suffix}");
+    let adjacent = "\u{1b}[31m Authorization: Bearer QaRSuffix\u{1b}[0m".to_owned();
+    let plain_control = format!("\u{1b}[31m {plain}\u{1b}[0m");
+    let cases = [
+        ("contiguous", format!("{prefix}{cached}{suffix}")),
+        ("split", format!("{prefix}\u{7}{cached}{suffix}")),
+        (
+            "normal",
+            format!("prefix {prefix}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 suffix"),
+        ),
+        ("historical", format!("{prefix}[REDACTED]{suffix}")),
+        ("historical_escape", historical_escape.clone()),
+        ("bearer", format!("Authorization: Bearer Qin{cached}Tail")),
+        ("named", format!("apiKey = \"Qin{cached}Tail\"")),
+        (
+            "colour",
+            format!("Authorization: Bearer QaR\u{1b}[31m{suffix}\u{1b}[0m"),
+        ),
+        ("adjacent", adjacent.clone()),
+        (
+            "mixed",
+            format!(
+                "plain {prefix}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 and {prefix}\u{7}{cached}{suffix}"
+            ),
+        ),
+        (
+            "osc_title",
+            format!(
+                "\u{1b}]0;Authorization: Bearer QaR{suffix}\u{7} Authorization: Bearer QaR\u{1b}[31m{suffix}\u{1b}[0m"
+            ),
+        ),
+        (
+            "osc_link",
+            format!(
+                "\u{1b}]8;;https://example.invalid/Authorization: Bearer QaR{suffix}\u{7} Authorization: Bearer QaR\u{1b}[31m{suffix}\u{1b}[0m"
+            ),
+        ),
+        ("plain", plain.to_owned()),
+        ("plain_control", plain_control.clone()),
+    ];
+
+    let root = tempfile::tempdir().expect("source root");
+    let projects = root.path().join("claude/projects/-work");
+    std::fs::create_dir_all(&projects).expect("project directory");
+    for (name, text) in &cases {
+        let row = json!({
+            "type": "user",
+            "uuid": format!("{name}-u1"),
+            "timestamp": "2099-01-01T00:00:00.000Z",
+            "sessionId": name,
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        });
+        std::fs::write(projects.join(format!("{name}.jsonl")), format!("{row}\n"))
+            .expect("source transcript");
+    }
+
+    let history_db = root.path().join("history.db");
+    let history = History::open(&history_db, patterm_history::Options::default())
+        .await
+        .expect("history");
+    let inputs = ImportInputs {
+        sources: vec![Source::for_path(
+            Provider::Claude,
+            root.path().join("claude").to_str().expect("root"),
+            Some("source_native".into()),
+        )],
+        link: LinkContext {
+            sessions: cases
+                .iter()
+                .map(|(name, _)| LinkSession {
+                    id: format!("{name}-session"),
+                    project_id: "summary_project".into(),
+                    process_id: None,
+                    worktree_id: None,
+                    harness: Some("claude".into()),
+                    resume_id: Some((*name).into()),
+                    cwd: None,
+                    started_at: "2099-01-01T00:00:00.000Z".into(),
+                    exited_at: None,
+                })
+                .collect(),
+            worktrees: Vec::new(),
+            projects: vec![LinkProject {
+                id: "summary_project".into(),
+                path: root.path().to_string_lossy().into_owned(),
+            }],
+        },
+        secrets: vec![cached.into()],
+    };
+    let outcome = history
+        .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
+        .await
+        .expect("native import");
+    assert_eq!(outcome.totals.conversations_imported, 14);
+    let again = history
+        .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
+        .await
+        .expect("repeat import");
+    assert_eq!(again.totals.conversations_imported, 0);
+    assert_eq!(again.totals.messages_imported, 0);
+
+    // The normal row keeps ordinary surrounding prose and only its credential
+    // token is replaced. Overlap rows are withheld whole.
+    {
+        use laravel::db::sqlx::Connection as _;
+        use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+        let mut connection =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&history_db))
+                .await
+                .expect("history connection");
+        let query = "select text from conversation_messages m join conversations c on c.id = m.conversation_id
+                     where c.provider_conversation_id = ? limit 1";
+        for name in [
+            "normal",
+            "contiguous",
+            "split",
+            "bearer",
+            "named",
+            "mixed",
+            "historical",
+            "historical_escape",
+            "colour",
+            "adjacent",
+            "osc_title",
+            "osc_link",
+            "plain",
+            "plain_control",
+        ] {
+            let text: String = laravel::db::sqlx::query_scalar(query)
+                .bind(name)
+                .fetch_one(&mut connection)
+                .await
+                .expect("stored text");
+            match name {
+                "normal" => {
+                    assert!(text.starts_with("prefix "), "{text}");
+                    assert!(text.ends_with(" suffix"), "{text}");
+                    assert!(!text.contains("ABCDEFGHI"), "{text}");
+                }
+                "historical" => assert_eq!(text, format!("{prefix}[REDACTED]{suffix}")),
+                "historical_escape" => assert_eq!(text, historical_escape),
+                "colour" => assert_eq!(text, "[REDACTED]"),
+                "adjacent" => {
+                    assert_eq!(text, "\u{1b}[31m Authorization: Bearer [REDACTED]\u{1b}[0m");
+                }
+                "plain" => assert_eq!(text, plain),
+                "plain_control" => assert_eq!(text, plain_control),
+                _ => assert_eq!(text, "[REDACTED]"),
+            }
+        }
+    }
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let mask = SummaryMask::new(&[]);
+        for (name, _) in &cases {
+            let session_id = format!("{name}-session");
+            let identity = SummaryIdentity {
+                project_id: "summary_project",
+                provider: "claude",
+                session_id: &session_id,
+                resume_id: Some(name),
+            };
+            let batch = summary
+                .prepare(&identity, SummaryContext::default(), &mask)
+                .await
+                .expect("prepare")
+                .expect("prepared batch");
+            let mut snapshot = summary.snapshot().await.expect("snapshot");
+            let thread = snapshot
+                .load(&identity)
+                .await
+                .expect("load")
+                .expect("thread");
+            let conversation = thread.source().conversation_id.clone();
+            drop(snapshot);
+            let mut history_snapshot = history
+                .reader()
+                .summary_snapshot()
+                .await
+                .expect("history snapshot");
+            let goal = history_snapshot
+                .first_user_text(&conversation, &mask)
+                .await
+                .expect("owner goal");
+            if *name == "plain" || *name == "plain_control" {
+                assert!(batch.text().contains(plain), "{}", batch.text());
+                assert_eq!(goal.as_deref(), Some(plain));
+                continue;
+            }
+            assert!(!batch.text().contains(cached), "{}", batch.text());
+            assert!(!batch.text().contains(suffix), "{}", batch.text());
+            assert!(!batch.text().contains("Qin"), "{}", batch.text());
+            assert!(!batch.text().contains("Tail"), "{}", batch.text());
+            assert!(goal.is_none(), "{name}: {goal:?}");
+        }
+    })
+    .await;
+}
+
+/// A history snapshot older than an append must not invalidate the newer
+/// cursor it reads from app.db. The one-reader pool proves the fresh check
+/// releases the superseded snapshot before acquiring another.
+#[tokio::test]
+async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
+    use patterm_history::Options;
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, Coverage, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Race', '/tmp/race', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(
+        &database,
+        Options {
+            readers: 1,
+            ..Options::default()
+        },
+    )
+    .await
+    .expect("history");
+    let first = "First race message";
+    let second = "Second race message";
+    seed_summary_history(
+        &history,
+        "race-conversation",
+        "race-session",
+        Some("native-race"),
+        &[("user", first)],
+    )
+    .await;
+    publish_summary_prose(&database, "race-conversation", &[("User", first)]).await;
+
+    let first_hash = summary_hash(&format!("User\n{first}"));
+    let first_prefix = summary_hash(&format!("\n{first_hash}"));
+    app.scope(async || {
+        run_sql(&format!(
+            "insert into auto_summary_memory
+               (project_id, provider, native_id, position, byte_offset, prefix_hash,
+                message_hash, recap, origin, stale, paused, revision)
+             values ('summary_project', 'claude', 'native-race', 1, 0, '{first_prefix}',
+                '', '{{}}', 'beginning', 0, 0, 1)"
+        ))
+        .await
+    })
+    .await
+    .expect("state");
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "race-session",
+            resume_id: Some("native-race"),
+        };
+        // A resolves the thread at one row and keeps the pool's only reader.
+        let mut a = summary.snapshot().await.expect("snapshot");
+        let a_thread = a
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("race conversation");
+        assert_eq!(a_thread.source().message_count, 1);
+
+        // B appends and saves the newer cursor without another history reader.
+        append_summary_prose(&history, &database, "race-conversation", 1, "User", second).await;
+        let second_hash = summary_hash(&format!("User\n{second}"));
+        let second_prefix = summary_hash(&format!("{first_prefix}\n{second_hash}"));
+        run_sql(&format!(
+            "update auto_summary_memory set position = 2, byte_offset = 0,
+               prefix_hash = '{second_prefix}', message_hash = '', revision = 2,
+               updated_at = '2024-01-01T00:00:02Z'
+             where project_id = 'summary_project' and provider = 'claude'
+               and native_id = 'native-race' and revision = 1 and stale = 0 and paused = 0"
+        ))
+        .await
+        .expect("B cursor");
+
+        // A sees app position 2 against its one-row snapshot. It must abandon the
+        // superseded read and leave B's valid cursor untouched.
+        assert!(a.load(&identity).await.expect("load").is_none());
+        drop(a);
+
+        let mut check = summary.snapshot().await.expect("snapshot");
+        let current_thread = check
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("race conversation");
+        let current = current_thread.source();
+        assert_eq!(current.message_count, 2);
+        let state = current_thread.state();
+        assert_eq!(
+            (state.position, state.byte_offset, state.revision),
+            (2, 0, 2)
+        );
+        assert!(!state.stale && !state.paused);
+        assert_eq!(Coverage::of(current, state), Coverage::Complete);
+    })
+    .await;
+}
+
+async fn replace_and_relink_summary(
+    history: &patterm_history::History,
+    database: &std::path::Path,
+    conversation_id: &str,
+    project_id: &str,
+    label: &str,
+    text: &str,
+) {
+    history
+        .writer()
+        .replace_messages(
+            conversation_id,
+            &[patterm_history::NewMessage {
+                id: format!("{conversation_id}-0"),
+                seq: 0,
+                role: "user".into(),
+                kind: "message".into(),
+                text: text.into(),
+                metadata: "{}".into(),
+                created_at: "2024-01-01T00:00:00Z".into(),
+                ..patterm_history::NewMessage::default()
+            }],
+        )
+        .await
+        .expect("replaced message");
+
+    use laravel::db::sqlx::Connection as _;
+    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
+            .await
+            .expect("history connection");
+    let message_hash = summary_hash(&format!("{label}\n{text}"));
+    let prefix = summary_hash(&format!("\n{message_hash}"));
+    laravel::db::sqlx::query("insert into summary_prose values (?, 0, ?, ?, ?, ?, ?)")
+        .bind(conversation_id)
+        .bind(format!("{conversation_id}-0"))
+        .bind(label)
+        .bind(text.len() as i64)
+        .bind(&message_hash)
+        .bind(&prefix)
+        .execute(&mut connection)
+        .await
+        .expect("replaced prose");
+    laravel::db::sqlx::query(
+        "update summary_prose_sources set revision = revision + 1, message_count = 1,
+          total_bytes = ?, content_hash = ? where conversation_id = ?",
+    )
+    .bind(text.len() as i64)
+    .bind(&prefix)
+    .bind(conversation_id)
+    .execute(&mut connection)
+    .await
+    .expect("replaced source");
+    laravel::db::sqlx::query("update conversations set project_id = ? where id = ?")
+        .bind(project_id)
+        .bind(conversation_id)
+        .execute(&mut connection)
+        .await
+        .expect("relinked conversation");
+}
+
 /// Copies the synthetic transcripts into `home`, filling in `<root>`.
 fn copy_home(from: &std::path::Path, to: &std::path::Path, root: &str) {
     for entry in std::fs::read_dir(from).expect("fixture home") {
@@ -2093,6 +3623,10 @@ fn name_ids(text: &str, ids: &[(String, String)], imported: bool) -> String {
             }
         })
         .into_owned()
+}
+
+fn no_mask() -> SummaryMask {
+    SummaryMask::new(&[])
 }
 
 /// Runs `;`-separated statements against app.db.

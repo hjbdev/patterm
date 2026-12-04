@@ -13,7 +13,7 @@ pub(crate) const TOOL_INPUT_CAP: usize = 8_192;
 pub(crate) const TOOL_OUTPUT_CAP: usize = 16_384;
 pub(crate) const MESSAGE_TEXT_CAP: usize = 128_000;
 
-const REDACTED: &str = "[REDACTED]";
+pub(crate) const REDACTED: &str = "[REDACTED]";
 /// JavaScript's `\s`, which differs from Unicode White_Space at U+0085 and
 /// U+FEFF.
 const SPACE: &str =
@@ -83,6 +83,28 @@ static PATTERNS: LazyLock<Vec<(Regex, bool)>> = LazyLock::new(|| {
     .collect()
 });
 
+/// The byte range a pattern actually masks. Prefix-preserving patterns keep
+/// group 1 and group 2 and replace the text between them; other patterns
+/// replace their first capture, or the whole match when they have none.
+fn secret_bounds(
+    captures: &Captures<'_>,
+    keeps: bool,
+    whole_start: usize,
+    whole_end: usize,
+) -> (usize, usize) {
+    if !keeps {
+        return captures
+            .get(1)
+            .map_or((whole_start, whole_end), |m| (m.start(), m.end()));
+    }
+    let start = captures.get(1).map_or(whole_start, |m| m.end());
+    let end = captures
+        .get(2)
+        .filter(|m| !m.as_str().is_empty())
+        .map_or(whole_end, |m| m.start());
+    (start, end)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Redacted {
     pub text: String,
@@ -116,10 +138,131 @@ impl Redactor {
         self.revision.load(Ordering::Relaxed)
     }
 
+    /// Whether any pattern matches without consulting known values. Used
+    /// before known substitution, which can otherwise hide a credential.
+    pub(crate) fn patterns_match(&self, text: &str) -> bool {
+        PATTERNS
+            .iter()
+            .any(|(pattern, _)| pattern.is_match(text).unwrap_or(true))
+    }
+
+    /// Whether any match still carries a secret that is not already the fixed
+    /// placeholder. A prefix-preserving pattern keeps its structural groups,
+    /// so a masked match has the placeholder between them. A slice that is
+    /// exactly `[REDACTED]` is an ordinary masked credential, not a residual.
+    fn patterns_match_unmasked(&self, text: &str) -> bool {
+        let Ok(spans) = pattern_spans(text) else {
+            return true;
+        };
+        spans
+            .into_iter()
+            .any(|(start, end)| text[start..end].trim() != REDACTED)
+    }
+
     fn known(&self) -> std::sync::RwLockReadGuard<'_, Vec<String>> {
         self.known
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a known value overlaps a pattern match in a way that would
+    /// break the match or leave part of a credential behind once the value is
+    /// replaced. A known value that is exactly the whole secret portion is
+    /// safe: the normal mask still produces one placeholder in its place.
+    /// This also covers prefix-preserving patterns, whose structural prefix a
+    /// known value can disrupt.
+    pub(crate) fn patterns_overlap_known(&self, text: &str) -> bool {
+        let known = self.known();
+        if known.is_empty() {
+            return false;
+        }
+        let mut spans = Vec::new();
+        for value in known.iter() {
+            spans.extend(known_spans(text, value));
+            if spans.len() > 4_096 {
+                // Too much overlap to reason about cheaply: withhold.
+                return true;
+            }
+        }
+        if spans.is_empty() {
+            return false;
+        }
+        let Ok(matches) = pattern_match_spans(text) else {
+            return true;
+        };
+        for (whole_start, whole_end, secret_start, secret_end) in matches {
+            for &(start, end) in &spans {
+                if start >= whole_end || whole_start >= end {
+                    continue;
+                }
+                if start == secret_start && end == secret_end {
+                    continue;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether every cleaned confidential capture maps back to one contiguous
+    /// raw run and exactly matches a raw pattern secret there. A capture joined
+    /// by removed ANSI/CONTROL bytes, or backed only by a same-valued match
+    /// elsewhere, is not proven.
+    fn clean_preserves_captures(&self, raw: &str, clean: &str) -> bool {
+        let (mapped, runs) = crate::prose::clean_runs(raw);
+        if mapped != clean {
+            return false;
+        }
+        let Ok(raw_spans) = pattern_spans(raw) else {
+            return false;
+        };
+        let Ok(clean_spans) = pattern_spans(clean) else {
+            return false;
+        };
+        for (start, end) in clean_spans {
+            let Some((raw_start, raw_end)) = map_clean_span(&runs, start, end) else {
+                return false;
+            };
+            if !raw_spans.contains(&(raw_start, raw_end)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Native import redaction. Before known values can break a credential
+    /// pattern, scan the untouched raw and control-cleaned text. Fields are
+    /// withheld whole when a known value would break a pattern, when cleanup
+    /// adds or lengthens a credential capture the raw text did not expose, or
+    /// when any unmasked credential span remains after normal redaction.
+    /// Ordinary pattern-only redaction, including preserved named/bearer
+    /// prefixes, is unchanged.
+    pub(crate) fn redact_native(&self, input: Option<&str>, cap: usize) -> Redacted {
+        let Some(raw) = input else {
+            return self.redact_and_cap(None, cap);
+        };
+        let withheld = || Redacted {
+            text: REDACTED.to_owned(),
+            count: 1,
+        };
+        let clean = crate::prose::clean(raw);
+        if self.patterns_overlap_known(raw) || self.patterns_overlap_known(&clean) {
+            return withheld();
+        }
+        if clean != raw && !self.clean_preserves_captures(raw, &clean) {
+            return withheld();
+        }
+        let redacted = self.redact_and_cap(Some(raw), cap);
+        let rendered_clean = crate::prose::clean(&redacted.text);
+        if self.patterns_match_unmasked(&redacted.text)
+            || self.patterns_match_unmasked(&rendered_clean)
+        {
+            return Redacted {
+                text: REDACTED.to_owned(),
+                count: redacted.count + 1,
+            };
+        }
+        redacted
     }
 
     pub(crate) fn redact(&self, input: Option<&str>) -> Redacted {
@@ -319,6 +462,39 @@ fn pattern_spans(input: &str) -> Result<Vec<(usize, usize)>, ()> {
     Ok(spans)
 }
 
+/// Every applicable pattern match with its full match and confidential
+/// interior, so a known value that overlaps a preserved prefix is visible.
+fn pattern_match_spans(input: &str) -> Result<Vec<(usize, usize, usize, usize)>, ()> {
+    let mut spans = Vec::new();
+    for (pattern, keeps) in PATTERNS.iter() {
+        for captures in pattern.captures_iter(input) {
+            let captures = captures.map_err(|_| ())?;
+            let Some(whole) = captures.get(0) else {
+                continue;
+            };
+            let (start, end) = secret_bounds(&captures, *keeps, whole.start(), whole.end());
+            spans.push((whole.start(), whole.end(), start, end));
+        }
+    }
+    Ok(spans)
+}
+
+/// One cleaned range's exact raw coordinates, or none when it crosses a run
+/// boundary created by removed text.
+fn map_clean_span(
+    runs: &[(usize, usize, usize)],
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    let index = runs.partition_point(|(clean_start, _, len)| clean_start + len <= start);
+    let &(clean_start, raw_start, len) = runs.get(index)?;
+    if end > clean_start + len {
+        return None;
+    }
+    let offset = start - clean_start;
+    Some((raw_start + offset, raw_start + offset + end - start))
+}
+
 /// The longest eligible terminal proper prefix of a known value, as raw byte
 /// offsets into `input`.
 fn terminal_prefix(input: &str, known: &[String], minimum: usize) -> Option<(usize, usize)> {
@@ -384,6 +560,110 @@ mod tests {
     #[test]
     fn every_pattern_compiles() {
         assert_eq!(PATTERNS.len(), 7);
+    }
+
+    #[test]
+    fn native_redaction_scans_before_known_substitution() {
+        let prefix = format!("{}-", "sk");
+        let known = Redactor::default();
+        known.use_known_values(&["FixtureVaultSegment".into()]);
+        let contiguous = format!("{prefix}FixtureVaultSegmentSyntheticRemainderXYZ");
+        assert_eq!(
+            known
+                .redact_native(Some(&contiguous), MESSAGE_TEXT_CAP)
+                .text,
+            REDACTED
+        );
+        let split = format!("{prefix}\u{7}FixtureVaultSegmentSyntheticRemainderXYZ");
+        assert_eq!(
+            known.redact_native(Some(&split), MESSAGE_TEXT_CAP).text,
+            REDACTED
+        );
+
+        let normal = format!("prefix {prefix}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 suffix");
+        let normal = Redactor::default()
+            .redact_native(Some(&normal), MESSAGE_TEXT_CAP)
+            .text;
+        assert!(normal.starts_with("prefix "), "{normal}");
+        assert!(normal.ends_with(" suffix"), "{normal}");
+        assert!(!normal.contains("ABCDEFGHI"), "{normal}");
+
+        let clean_only = format!("{prefix}\u{7}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+        assert_eq!(
+            Redactor::default()
+                .redact_native(Some(&clean_only), MESSAGE_TEXT_CAP)
+                .text,
+            REDACTED
+        );
+
+        // A cached literal inside a prefix-preserving token can break the
+        // structural prefix or leave the rest of the token behind.
+        let bearer = "Authorization: Bearer QinFixtureVaultSegmentTail";
+        assert_eq!(
+            known.redact_native(Some(bearer), MESSAGE_TEXT_CAP).text,
+            REDACTED
+        );
+        let named = "apiKey = \"QinFixtureVaultSegmentTail\"";
+        assert_eq!(
+            known.redact_native(Some(named), MESSAGE_TEXT_CAP).text,
+            REDACTED
+        );
+
+        // When the cached literal is the whole secret, the ordinary mask keeps
+        // the field and its structural prefix intact.
+        let safe_named = "pass = \"FixtureVaultSegment\"";
+        assert_eq!(
+            known.redact_native(Some(safe_named), MESSAGE_TEXT_CAP).text,
+            "pass = \"[REDACTED]\""
+        );
+
+        // A plain credential must not hide a second one joined only after
+        // control removal.
+        let mixed = format!(
+            "plain {prefix}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 and {prefix}\u{7}FixtureVaultSegmentSyntheticRemainderXYZ"
+        );
+        assert_eq!(
+            known.redact_native(Some(&mixed), MESSAGE_TEXT_CAP).text,
+            REDACTED
+        );
+
+        let plain = "A plain goal with no credentials.";
+        assert_eq!(
+            known.redact_native(Some(plain), MESSAGE_TEXT_CAP).text,
+            plain
+        );
+
+        // A colour delimiter inside a Bearer token lengthens the cleaned
+        // capture past the raw one, so the field is withheld.
+        let colour = "Authorization: Bearer QaR\u{1b}[31mSyntheticRemainderXYZ\u{1b}[0m";
+        assert_eq!(
+            Redactor::default()
+                .redact_native(Some(colour), MESSAGE_TEXT_CAP)
+                .text,
+            REDACTED
+        );
+        // An escape outside the token leaves the captures equal and only the
+        // token is masked.
+        let adjacent = "\u{1b}[31m Authorization: Bearer QaRSuffix\u{1b}[0m";
+        assert_eq!(
+            Redactor::default()
+                .redact_native(Some(adjacent), MESSAGE_TEXT_CAP)
+                .text,
+            "\u{1b}[31m Authorization: Bearer [REDACTED]\u{1b}[0m"
+        );
+
+        // An OSC title or hyperlink can carry the same whole token while the
+        // visible text splits it; the removed occurrence must not stand in.
+        let osc_title = "\u{1b}]0;Authorization: Bearer QaRSyntheticFixtureRemainder\u{7} Authorization: Bearer QaR\u{1b}[31mSyntheticFixtureRemainder\u{1b}[0m";
+        assert_eq!(
+            known.redact_native(Some(osc_title), MESSAGE_TEXT_CAP).text,
+            REDACTED
+        );
+        let osc_link = "\u{1b}]8;;https://example.invalid/Authorization: Bearer QaRSyntheticFixtureRemainder\u{7} Authorization: Bearer QaR\u{1b}[31mSyntheticFixtureRemainder\u{1b}[0m";
+        assert_eq!(
+            known.redact_native(Some(osc_link), MESSAGE_TEXT_CAP).text,
+            REDACTED
+        );
     }
 
     #[test]

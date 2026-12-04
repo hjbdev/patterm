@@ -9,6 +9,8 @@
 //! summary token usage ([`record_usage`]), whose `auto_summary_usage` table
 //! usage owns, and copying generated titles into history ([`titles_changed`]).
 
+pub mod history;
+
 use laravel::db;
 use patterm_protocol::auto_summaries::{
     AutoSummaryDto, AutoSummarySettings, AutoSummarySettingsPatch, AutoSummaryStatus,

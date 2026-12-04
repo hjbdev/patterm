@@ -388,6 +388,12 @@ impl Reader {
         }
     }
 
+    /// The same redactor publication used, so summary reads normalise and
+    /// redact stored prose consistently.
+    pub(crate) fn redactor(&self) -> Arc<Redactor> {
+        self.redactor.clone()
+    }
+
     /// A read transaction, so every query in a search sees one snapshot,
     /// whose statements fail with [`crate::Error::SearchTimeout`] once the
     /// search timeout passes.

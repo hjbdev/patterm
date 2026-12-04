@@ -23,6 +23,7 @@ mod search;
 #[cfg(feature = "semantic")]
 pub mod semantic;
 mod sources;
+mod summary;
 mod titles;
 mod usage;
 mod watch;
@@ -64,6 +65,10 @@ pub fn iso_time(text: &str) -> Option<String> {
 }
 
 pub use sources::{ParsedMessage, Source, SourceKind, default_sources, transcript_messages};
+pub use summary::{
+    SummaryCursor, SummaryIdentity, SummaryMask, SummaryPage, SummarySeed, SummarySnapshot,
+    SummarySource,
+};
 pub use titles::SessionTitle;
 pub use usage::{RateLimit, RateLimitReading, SkillUses, ThreadRow, UsageGroup, UsageRow};
 pub use watch::{HistoryWatcher, SourceWatch, WatchOptions, WatchStatus};

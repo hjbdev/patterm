@@ -344,6 +344,77 @@ Adapter build notes (M0.4, M0.7):
   auto summaries; telemetry; updates; remote access and Tailscale.
 - Pairing, peer v3.
 
+Auto-summary slice 3b before-save contract (from the slice 3a review):
+- Capture the immutable settings/job and exact project/session/provider/native
+  identity before the model call. Discard on cancellation, changed settings,
+  removed project, superseded or non-enrolled thread, non-root session, or a
+  session blocked by permission/question.
+- After the provider returns, re-resolve the exact source and consumed
+  prefix/message hashes in a fresh WAL snapshot. Append-only progress remains
+  valid, and coverage comes from that fresh read rather than the batch's old
+  source.
+- Recheck eligibility and CAS the recap/title update in one APP writer
+  transaction. Leave the visible summary and title untouched while coverage is
+  catching up, and announce only after commit.
+- Order the short publication against history rewrites and removal, for example
+  on the history queue. Keep the existing history-before-APP lock order, and
+  never hold a snapshot or writer across a model call.
+- Callers supply an operation-local summary mask from fresh local vault values
+  at preparation, and fetch it again before admission. History's cached import
+  redactor still owns publication normalisation and hash coordinates.
+- Shape standalone context and carried memory by masking exact raw known values
+  (vault values can contain controls), cleaning, masking normalised forms,
+  clipping, masking the shaped value and applying the cap again. Do the same to
+  returned memory, summary, status and title; reject an empty summary with a
+  fixed message that never quotes content.
+- Mask whole prepared rows at equal byte length before page slicing. Keep the
+  seed's original char-boundary offset; whole-row masking makes an offset
+  inside a span safe. Page cuts land only on the original normalised row's
+  UTF-8 boundaries, and known spans union self-overlapping matches. Original
+  projection bytes, hashes, logical source offsets and append revalidation
+  stay intact. Above a bounded match count, when a pattern-only match remains
+  outside known spans, or when a residual known value survives inside a
+  replacement marker, withhold the whole row. Standalone and result fields use
+  the same conservative safe-character withholding.
+- After final masking, check the full runner envelope, system prompt and
+  escaped page budget. Over-budget output fails closed with no batch or save
+  and no cursor advancement; a label-mask fixture covers the exact 8192-byte
+  boundary. A stable over-budget slice needs admission-side budget reduction
+  or retry, which is not implemented.
+- Run the shared pattern predicate on untouched raw and cleaned value/row text
+  before any known-value substitution, then run it again on the rendered value.
+  Apply the same precheck in the scoped owner-goal reader. Any hit withholds
+  the field/row conservatively, so a known replacement cannot hide a separate
+  credential pattern or leave its suffix.
+- Native ingest applies the same raw/clean pattern scan before cached known
+  literal replacement. Any pattern whose full match, including a preserved
+  structural prefix, overlaps a known value withholds that stored field; a
+  known value that is exactly the whole secret portion keeps the ordinary mask
+  and prefix. Cleanup must not create a confidential capture: when a control
+  changes text, every cleaned capture must map back through the actual
+  ANSI/CONTROL/trim removals to one contiguous untouched raw range and exactly
+  match a raw capture there. A delimiter inside a token, or a removed OSC
+  occurrence elsewhere, withholds the field, while escapes or whitespace
+  outside the capture leave storage unchanged.
+  The final check scans both rendered and cleaned-rendered text for an
+  unmasked capture, treating only the fixed `[REDACTED]` placeholder as
+  already masked. Ordinary pattern-only redaction is unchanged. Legacy
+  standalone importer bytes stay untouched.
+- Page and owner-goal masking check the untouched stored row for the legacy
+  `[REDACTED]` marker before projection, so ANSI stripping cannot consume part
+  of the mark and expose a credential suffix. A marked row is withheld from
+  both reads, without a new schema or storing raw text.
+- Drop shaped-empty optional title and status fields; the required summary keeps
+  the fixed empty-result error, and memory fields may be empty. The exact UTF-8
+  and escaped envelope/page limits still fail closed after masking; bounded
+  smaller-page retry remains admission work.
+- Save typed memory through the same mask before serialising recap, so raw
+  result memory cannot reach persistence.
+- Result admission reuses the shared History-alert admission ordering across
+  whole import jobs, including prose publication. Do not add a second barrier.
+  Until that shared API is composable with the summary commit, leave admission
+  unwired.
+
 External MCP build notes (M0.3):
 - Built in M7: rmcp 3.12.1 supplies transports, the client handler and
   types. OAuth (discovery, DCR, CIMD, PKCE, exchange, refresh) is Patterm's,
