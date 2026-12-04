@@ -484,6 +484,9 @@ pub async fn write(file: &Path, entries: &[(String, String)]) -> laravel::Result
         Placed::Symlink => Err(symlink_refusal(file)),
         Placed::NotAFile => Err(fail(format!("{shown} is not a file"))),
         Placed::NotOurs => Err(fail(format!("{shown} belongs to another user"))),
+        Placed::Linked => Err(fail(format!(
+            "{shown} has other hard links, which would hold the secret too; write to a file of its own"
+        ))),
         Placed::Mode => Err(fail(format!("Could not make {shown} private to you"))),
     }
 }
@@ -494,6 +497,7 @@ enum Placed {
     Symlink,
     NotAFile,
     NotOurs,
+    Linked,
     Mode,
 }
 
@@ -525,7 +529,9 @@ async fn read_no_follow(file: &Path) -> std::io::Result<Vec<u8>> {
 /// without following symlinks. A new file is created 0600; an existing
 /// one must be a regular file of ours, and is made 0600, and checked,
 /// before it is emptied and written, so the secret is never in a file
-/// others can read.
+/// others can open from then on. A file with other hard links is refused.
+/// Someone who already had it open for reading keeps that handle: the mode
+/// guards later opens only.
 fn write_in_place(target: &Path, text: &[u8]) -> std::io::Result<Placed> {
     use std::io::Write as _;
     use std::os::unix::fs::MetadataExt as _;
@@ -561,6 +567,11 @@ fn write_in_place(target: &Path, text: &[u8]) -> std::io::Result<Placed> {
     }
     if meta.uid() != nix::unistd::geteuid().as_raw() {
         return Ok(Placed::NotOurs);
+    }
+    // Another name for the same file would get the secret too, and Git
+    // checked only this one.
+    if meta.nlink() > 1 {
+        return Ok(Placed::Linked);
     }
     // fchmod on the handle, which also makes a new file's mode exact
     // whatever the umask.
