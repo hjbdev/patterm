@@ -1393,6 +1393,25 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         let state = source.check().await.expect("state");
         assert_eq!((state.supported, state.apply_unavailable.as_deref()), (false, Some("This copy of Patterm was built from source, so it updates with git.")));
         assert_eq!(requests.lock().expect("requests").len(), before);
+
+        // Under the service, with its installer, Apply still waits for an
+        // installer that checks the signed release itself (M8).
+        std::fs::write(root.join("scripts/install-release.sh"), "#!/bin/sh\nexit 1\n").expect("installer");
+        let service = Updates::with_urls(
+            updates::detect_for(&root, "linux", "x64"),
+            true,
+            "https://releases.test",
+            "https://api.test/releases",
+        );
+        let state = service.state().await.expect("state");
+        assert_eq!(
+            (state.supported, state.can_apply, state.apply_unavailable.as_deref()),
+            (true, false, Some("Patterm can't update itself yet. Update it with install.sh --update."))
+        );
+        assert_eq!(
+            service.apply("1.4.0-rc.1").await.map(drop).map_err(|error| error.to_string()),
+            Err("Patterm can't update itself yet. Update it with install.sh --update.".to_owned())
+        );
         drop(http);
     })
     .await;

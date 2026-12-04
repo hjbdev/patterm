@@ -44,8 +44,20 @@ pub struct Preview {
 }
 
 /// Draws `html`, already prepared with the theme and bootstrap, `width`
-/// pixels wide.
-pub async fn capture(browsers: &Browsers, html: &str, width: u32) -> Result<Preview, String> {
+/// pixels wide. The service owns the capture, so a caller that gives up
+/// never leaves its Chrome or profile behind.
+pub async fn capture(html: String, width: u32) -> Result<Preview, String> {
+    laravel::task::spawn(async move {
+        let browsers = laravel::resolve::<Browsers>()
+            .await
+            .map_err(|error| error.to_string())?;
+        capture_owned(&browsers, &html, width).await
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+async fn capture_owned(browsers: &Browsers, html: &str, width: u32) -> Result<Preview, String> {
     let _slot = SLOTS
         .acquire()
         .await

@@ -583,8 +583,14 @@ impl Updates {
         let channel = settings::read::<UpdateSettings>().await?.channel;
         let generation = {
             let mut inner = self.lock()?;
-            inner.status = UpdateStatus::Checking;
-            inner.generation
+            // An install admitted since `check` looked owns the status.
+            (inner.status != UpdateStatus::Installing).then(|| {
+                inner.status = UpdateStatus::Checking;
+                inner.generation
+            })
+        };
+        let Some(generation) = generation else {
+            return self.state().await;
         };
         changed().await?;
         let found = match channel {
@@ -601,32 +607,35 @@ impl Updates {
         // `None` when the channel changed during the check.
         let announce = {
             let mut inner = self.lock()?;
-            (inner.generation == generation).then(|| {
-                inner.checked_at = Some(now_iso());
-                match found {
-                    Ok(manifest) => {
-                        inner.error = None;
-                        let newer = manifest.filter(|manifest| {
-                            compare_versions(&manifest.version, &install.version)
-                                == Ordering::Greater
-                                && (channel == UpdateChannel::Prerelease || !manifest.prerelease)
-                        });
-                        inner.status = if newer.is_some() {
-                            UpdateStatus::Available
-                        } else {
-                            UpdateStatus::UpToDate
-                        };
-                        let version = newer.as_ref().map(|manifest| manifest.version.clone());
-                        inner.manifest = newer;
-                        version
+            (inner.generation == generation && inner.status != UpdateStatus::Installing).then(
+                || {
+                    inner.checked_at = Some(now_iso());
+                    match found {
+                        Ok(manifest) => {
+                            inner.error = None;
+                            let newer = manifest.filter(|manifest| {
+                                compare_versions(&manifest.version, &install.version)
+                                    == Ordering::Greater
+                                    && (channel == UpdateChannel::Prerelease
+                                        || !manifest.prerelease)
+                            });
+                            inner.status = if newer.is_some() {
+                                UpdateStatus::Available
+                            } else {
+                                UpdateStatus::UpToDate
+                            };
+                            let version = newer.as_ref().map(|manifest| manifest.version.clone());
+                            inner.manifest = newer;
+                            version
+                        }
+                        Err(error) => {
+                            inner.status = UpdateStatus::Error;
+                            inner.error = Some(format!("Could not check for updates: {error}"));
+                            None
+                        }
                     }
-                    Err(error) => {
-                        inner.status = UpdateStatus::Error;
-                        inner.error = Some(format!("Could not check for updates: {error}"));
-                        None
-                    }
-                }
-            })
+                },
+            )
         };
         let Some(announce) = announce else {
             return self.state().await;
@@ -758,8 +767,22 @@ impl Updates {
         );
         let plan = installer_plan(install, version, self.supervised, &forwarded, &unit)
             .map_err(refused)?;
+        // Admitted in one step, so of two confirmations only one installs,
+        // and only if the release it confirmed is still the one available.
         {
             let mut inner = self.lock()?;
+            if inner.status == UpdateStatus::Installing {
+                return Err(refused("An update is already being installed".to_owned()));
+            }
+            let current = inner
+                .manifest
+                .as_ref()
+                .map(|manifest| manifest.version.as_str());
+            if inner.status != UpdateStatus::Available || current != Some(version) {
+                return Err(refused(
+                    "The available release changed. Review it, then update again.".to_owned(),
+                ));
+            }
             inner.status = UpdateStatus::Installing;
             inner.error = None;
         }
@@ -776,7 +799,7 @@ impl Updates {
         record.pending = Some(pending(""));
         settings::update(record).await?;
         if let Err(error) = start_installer(&plan).await {
-            self.failed(version, &error).await?;
+            self.failed(version, &started_at, &error).await?;
             return Err(refused(format!(
                 "Could not install Patterm {version}: {error}"
             )));
@@ -786,6 +809,7 @@ impl Updates {
         settings::update(record).await?;
         let version = version.to_owned();
         laravel::task::spawn(async move {
+            let started_at = started_at;
             let outcome = watch_installer(&plan.unit, &plan.log).await;
             let Ok(updates) = laravel::resolve::<Self>().await else {
                 return;
@@ -795,8 +819,8 @@ impl Updates {
                 Ok(Watched::Lost) => Ok(()),
                 // Finished without restarting this process; the next check
                 // shows what is installed.
-                Ok(Watched::Finished) => updates.finished().await,
-                Err(error) => updates.failed(&version, &error).await,
+                Ok(Watched::Finished) => updates.finished(&started_at).await,
+                Err(error) => updates.failed(&version, &started_at, &error).await,
             };
             if let Err(error) = result {
                 tracing::warn!(%error, "updates.record_failed");
@@ -808,24 +832,37 @@ impl Updates {
         })
     }
 
-    async fn finished(&self) -> laravel::Result<()> {
-        let mut record = settings::read::<UpdateRecord>().await?;
-        record.pending = None;
-        settings::update(record).await?;
+    async fn finished(&self, started_at: &str) -> laravel::Result<()> {
+        self.settle(started_at).await?;
         self.lock()?.status = UpdateStatus::Idle;
         changed().await
     }
 
-    async fn failed(&self, version: &str, error: &str) -> laravel::Result<()> {
-        let mut record = settings::read::<UpdateRecord>().await?;
-        record.pending = None;
-        settings::update(record).await?;
+    async fn failed(&self, version: &str, started_at: &str, error: &str) -> laravel::Result<()> {
+        self.settle(started_at).await?;
         {
             let mut inner = self.lock()?;
             inner.status = UpdateStatus::Error;
             inner.error = Some(format!("Could not install Patterm {version}: {error}"));
         }
         changed().await
+    }
+}
+
+impl Updates {
+    /// Clears the pending record the install started at `started_at` wrote,
+    /// and no other.
+    async fn settle(&self, started_at: &str) -> laravel::Result<()> {
+        let mut record = settings::read::<UpdateRecord>().await?;
+        if record
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.started_at == started_at)
+        {
+            record.pending = None;
+            settings::update(record).await?;
+        }
+        Ok(())
     }
 }
 
@@ -839,7 +876,14 @@ fn installer_unavailable(install: &ReleaseInstall, supervised: bool) -> Option<S
                 .file_name()
                 .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
         )),
-        Ok(_) => None,
+        // install-release.sh fetches the manifest again, and without the
+        // legacy Node verifier or minisign it trusts that unsigned copy. It
+        // gets only a version, not the package digest checked here. Until
+        // the M8 installer verifies fail-closed against the approved
+        // version and digest, the owner updates from the command line.
+        Ok(_) => {
+            Some("Patterm can't update itself yet. Update it with install.sh --update.".to_owned())
+        }
     }
 }
 

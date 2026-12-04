@@ -610,6 +610,26 @@ impl Browsers {
         if let Some(browser) = self.get(session_id) {
             return Ok(browser);
         }
+        // The service owns the launch, so a caller that gives up, such as
+        // a cancelled MCP call, never leaves Chrome, the display or the
+        // profile behind: the launch finishes and registers the browser,
+        // or cleans up after itself.
+        let (session_id, process_id) = (session_id.to_owned(), process_id.to_owned());
+        laravel::task::spawn(async move {
+            laravel::resolve::<Self>()
+                .await?
+                .ensure_owned(&session_id, &process_id)
+                .await
+        })
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?
+    }
+
+    async fn ensure_owned(
+        &self,
+        session_id: &str,
+        process_id: &str,
+    ) -> laravel::Result<Arc<Managed>> {
         let _launch = self.launch.lock().await;
         if let Some(browser) = self.get(session_id) {
             return Ok(browser);
@@ -866,7 +886,10 @@ impl Browsers {
 }
 
 /// The page checks and typing behind [`Browsers::fill_secret`], on an
-/// attached CDP session.
+/// attached CDP session. The field is held by reference from the check to
+/// the typing, so the value goes only into the element that was checked,
+/// in the document that was checked: a reference doesn't survive the page
+/// navigating away.
 async fn type_secret(
     cdp: &Cdp,
     session: &str,
@@ -884,24 +907,43 @@ async fn type_secret(
     .await
     .map_err(refused)?;
     let selector_json = serde_json::to_string(selector)?;
-    let check = cdp
+    // The field, focused, or the document when no field matches.
+    let found = cdp
         .send(
             "Runtime.evaluate",
             json!({
                 "expression": format!("(() => {{
           const element = document.querySelector({selector_json});
           const editable = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element?.isContentEditable;
-          if (editable) {{ element.focus(); element.select?.(); }}
-          return {{ host: location.host, secure: location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname), found: Boolean(editable) }};
+          if (!editable) return document;
+          element.focus();
+          element.select?.();
+          return element;
         }})()"),
-                "returnByValue": true
+                "returnByValue": false
             }),
             Some(session),
         )
         .await
         .map_err(refused)?;
-    let page = &check["result"]["value"];
-    let Some(host) = page["host"].as_str() else {
+    let Some(field) = found["result"]["objectId"]
+        .as_str()
+        .filter(|_| found.get("exceptionDetails").is_none())
+    else {
+        return Err(refused("Could not read the page"));
+    };
+    let check = call_on(
+        cdp,
+        session,
+        field,
+        "function () {
+          const doc = this.ownerDocument || this;
+          return { host: doc.location.host, secure: doc.location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(doc.location.hostname), found: this !== doc };
+        }",
+        &[],
+    )
+    .await?;
+    let Some(host) = check["host"].as_str() else {
         return Err(refused("Could not read the page"));
     };
     if !fill.allowed(host) {
@@ -910,35 +952,82 @@ async fn type_secret(
             "The user allowed this secret only on other sites, not {shown}"
         )));
     }
-    if page["secure"] != json!(true) {
+    if check["secure"] != json!(true) {
         return Err(refused("Secrets are filled only on https pages"));
     }
-    if page["found"] != json!(true) {
+    if check["found"] != json!(true) {
         return Err(refused(format!("No text field matches {selector}")));
     }
-    let value = fill.value(secrets).await?;
-    cdp.send("Input.insertText", json!({ "text": value }), Some(session))
-        .await
-        .map_err(refused)?;
+    let value = fill.value(secrets, host).await?;
+    // Checked and typed in one step in the page, so focus can't move
+    // between them.
+    let typed = call_on(
+        cdp,
+        session,
+        field,
+        "function (host, value) {
+          const doc = this.ownerDocument;
+          if (!this.isConnected || doc.activeElement !== this || doc.location.host !== host) return 'moved';
+          return doc.execCommand('insertText', false, value) ? 'typed' : 'refused';
+        }",
+        &[json!(host), json!(value)],
+    )
+    .await?;
+    if typed == json!("moved") {
+        return Err(refused(
+            "The field lost focus before the secret was typed. Try again, or ask the user with browser_request_help.",
+        ));
+    }
     // Compares lengths, so the value never comes back out of the page.
-    let typed = cdp
-        .send(
-            "Runtime.evaluate",
-            json!({
-                "expression": "(() => { const element = document.activeElement; return element && 'value' in element ? String(element.value).length : (element?.textContent ?? '').length; })()",
-                "returnByValue": true
-            }),
-            Some(session),
-        )
-        .await
-        .map_err(refused)?;
-    let length = value.encode_utf16().count() as u64;
-    if typed["result"]["value"].as_u64() != Some(length) {
+    let length = call_on(
+        cdp,
+        session,
+        field,
+        "function () { return 'value' in this ? String(this.value).length : (this.textContent ?? '').length; }",
+        &[],
+    )
+    .await?;
+    let expected = value.encode_utf16().count() as u64;
+    if typed != json!("typed") || length.as_u64() != Some(expected) {
         return Err(refused(
             "The field did not take the secret. Click it in the page first, or ask the user with browser_request_help.",
         ));
     }
     Ok(host.to_owned())
+}
+
+/// Calls `function` on the page object `object`, returning its value. A
+/// page that has navigated away no longer has the object, and fails.
+async fn call_on(
+    cdp: &Cdp,
+    session: &str,
+    object: &str,
+    function: &str,
+    arguments: &[Value],
+) -> laravel::Result<Value> {
+    let arguments: Vec<Value> = arguments
+        .iter()
+        .map(|value| json!({ "value": value }))
+        .collect();
+    let reply = cdp
+        .send(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object,
+                "functionDeclaration": function,
+                "arguments": arguments,
+                "returnByValue": true
+            }),
+            Some(session),
+        )
+        .await
+        .map_err(|_| refused("The page changed while the secret was being filled"))?;
+    if reply.get("exceptionDetails").is_some() {
+        return Err(refused(
+            "The page changed while the secret was being filled",
+        ));
+    }
+    Ok(reply["result"]["value"].clone())
 }
 
 /// The browser's events: its tabs and the streamed tab's frames.

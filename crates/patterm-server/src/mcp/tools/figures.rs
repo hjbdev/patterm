@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use base64::Engine as _;
 
-use crate::browser::{Browsers, preview};
+use crate::browser::preview;
 use crate::figures::{self, MAX_HTML_CHARS, TEMPLATE_NAME, TEMPLATE_NAME_MESSAGE, page, templates};
 use crate::mcp::{Call, Caller, Registry, refused};
 
@@ -361,10 +361,7 @@ async fn preview(caller: &Caller, args: &Map<String, Value>) -> laravel::Result<
         crate::settings::read::<patterm_protocol::settings::AppearanceSettings>().await?;
     let fonts = page::font_css(&appearance, &config.renderer_dir.join("figure-fonts")).await;
     let prepared = page::prepare(&page::replace_images(html, &urls), &fonts);
-    let browsers = laravel::resolve::<Browsers>().await?;
-    let drawn = preview::capture(&browsers, &prepared, width)
-        .await
-        .map_err(refused)?;
+    let drawn = preview::capture(prepared, width).await.map_err(refused)?;
     let mut reply = Map::new();
     reply.insert("width".into(), json!(drawn.width));
     reply.insert("contentHeight".into(), json!(drawn.content_height));

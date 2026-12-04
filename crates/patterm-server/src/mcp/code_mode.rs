@@ -593,6 +593,10 @@ struct Run {
 }
 
 type Trace = Arc<Mutex<Run>>;
+/// Images the run's tools returned, Patterm's (such as html_preview's
+/// screenshot) and external servers', in call order. Harnesses show images
+/// only at the top of a tool's result, so `execute` lifts them out of the
+/// program's value.
 type Images = Arc<Mutex<Vec<ExternalImage>>>;
 
 /// `execute`'s result: the program's value or error, its logs, and the
@@ -612,7 +616,7 @@ struct Executed {
     #[serde(skip_serializing_if = "Option::is_none")]
     warnings: Option<Box<RawValue>>,
     calls: Vec<Traced>,
-    /// External tools' images; the helper turns them into image content.
+    /// The run's images; the helper turns them into image content.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     mcp_images: Vec<ExternalImage>,
 }
@@ -645,7 +649,13 @@ pub async fn execute(
     let externals = external_servers().await?;
     let mut globals = vec![(
         PATTERM_SERVER.to_owned(),
-        patterm_namespace(call, names, Arc::clone(&trace), context.clone()),
+        patterm_namespace(
+            call,
+            names,
+            Arc::clone(&trace),
+            Arc::clone(&images),
+            context.clone(),
+        ),
     )];
     if !externals.is_empty() {
         let hub = External::resolve().await?.hub.clone();
@@ -766,6 +776,7 @@ fn patterm_namespace(
     call: Call,
     names: Vec<&'static str>,
     trace: Trace,
+    images: Images,
     context: Context,
 ) -> Namespace {
     let listed = names.clone();
@@ -798,10 +809,20 @@ fn patterm_namespace(
                         .suggestions(suggestions(first, &names)),
                 );
             };
-            let (call, trace, context) = (call.clone(), Arc::clone(&trace), context.clone());
+            let (call, trace, images, context) = (
+                call.clone(),
+                Arc::clone(&trace),
+                Arc::clone(&images),
+                context.clone(),
+            );
             HostFunction::new_async(move |args, _| {
-                let (call, trace, context) = (call.clone(), Arc::clone(&trace), context.clone());
-                context.scope(async move { run_tool(call, name, args, trace).await })
+                let (call, trace, images, context) = (
+                    call.clone(),
+                    Arc::clone(&trace),
+                    Arc::clone(&images),
+                    context.clone(),
+                );
+                context.scope(async move { run_tool(call, name, args, trace, images).await })
             })
             .into()
         },
@@ -986,6 +1007,7 @@ async fn run_tool(
     name: &'static str,
     args: Vec<HostValue>,
     trace: Trace,
+    images: Images,
 ) -> psychoscript::HostResult {
     let label = format!("{PATTERM_SERVER}.{name}");
     let args = Value::Object(arguments(&args, &label)?);
@@ -1026,6 +1048,8 @@ async fn run_tool(
             if name == "html_render" {
                 take_figure(&mut value, &mut run.figures);
             }
+            drop(run);
+            take_images(&mut value, &images);
             Ok(HostValue::from_json(&value))
         }
         Err((kind, message)) => Err(Failure::new(kind, message).into()),
@@ -1059,6 +1083,26 @@ fn take_figure(reply: &mut Value, figures: &mut Vec<FigureRef>) {
         });
     }
     fields.remove("sha256");
+}
+
+/// Moves the images in a reply's `mcp_images` into the run's.
+fn take_images(reply: &mut Value, images: &Images) {
+    let Some(fields) = reply.as_object_mut() else {
+        return;
+    };
+    if !fields.get("mcp_images").is_some_and(Value::is_array) {
+        return;
+    }
+    let Some(Value::Array(items)) = fields.remove("mcp_images") else {
+        return;
+    };
+    let mut images = images.lock().unwrap_or_else(PoisonError::into_inner);
+    images.extend(items.iter().filter_map(|item| {
+        Some(ExternalImage {
+            data: item.get("data")?.as_str()?.to_owned(),
+            mime_type: item.get("mimeType")?.as_str()?.to_owned(),
+        })
+    }));
 }
 
 /// What a program sees of a failed call: the message of one it caused, or

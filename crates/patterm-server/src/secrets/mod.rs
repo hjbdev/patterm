@@ -935,16 +935,24 @@ impl BrowserFill {
         host_allowed(&self.secret.allowed_hosts, page_host)
     }
 
-    pub async fn value(&self, secrets: &Secrets) -> laravel::Result<String> {
-        Ok(secrets
+    /// The value for a page on `page_host`, checked against the secret as
+    /// it is now: the owner may have changed its value or its sites since
+    /// [`browser_fill`] read it.
+    pub async fn value(&self, secrets: &Secrets, page_host: &str) -> laravel::Result<String> {
+        let (current, value) = secrets
             .reveal(
                 &self.session_id,
                 &self.secret.name,
                 SecretUse::Browser,
                 self.field.as_deref(),
             )
-            .await?
-            .1)
+            .await?;
+        if !host_allowed(&current.allowed_hosts, page_host) {
+            return Err(fail(format!(
+                "The user allowed this secret only on other sites, not {page_host}"
+            )));
+        }
+        Ok(value)
     }
 
     /// The tool's reply message once the value is typed.
