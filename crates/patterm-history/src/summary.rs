@@ -54,7 +54,10 @@ impl SummaryMask {
     /// withheld with a safe repeated character.
     pub fn shape(&self, text: &str, max: usize) -> String {
         let clean = crate::prose::clean(text);
-        if self.redactor.patterns_match(text) || self.redactor.patterns_match(&clean) {
+        if self.redactor.patterns_match(text)
+            || self.redactor.patterns_match(&clean)
+            || self.joins_known(text, &clean)
+        {
             return self.withheld(text.len().min(max));
         }
         let shaped = crate::prose::shape(&self.redactor, text, max);
@@ -91,6 +94,78 @@ impl SummaryMask {
         }
         let shaped = self.shape(&folded_clean, max);
         (!shaped.is_empty()).then_some(shaped)
+    }
+
+    /// A known value wholly present only after cleanup would lose its raw
+    /// prefix to a shorter known substitution before cleanup joins the rest.
+    /// Count occurrences so one exact raw occurrence cannot vouch for a
+    /// second split one.
+    fn joins_known(&self, raw: &str, clean: &str) -> bool {
+        // With no raw known form, the ordinary pass reaches cleanup before
+        // any substitution, so every cleaned occurrence is masked safely.
+        if !self.values.iter().any(|form| raw.contains(form)) {
+            return false;
+        }
+        let (cleaned, runs) = crate::prose::clean_runs(raw);
+        if cleaned != clean {
+            return true;
+        }
+        for value in &self.values {
+            if value.is_empty() {
+                continue;
+            }
+            let mut at = 0;
+            while at <= clean.len() {
+                let Some(found) = clean[at..].find(value) else {
+                    break;
+                };
+                let start = at + found;
+                let end = start + value.len();
+                if !self.raw_range_proven(raw, &runs, start, end) {
+                    return true;
+                }
+                let Some(character) = clean[start..].chars().next() else {
+                    break;
+                };
+                at = start + character.len_utf8();
+            }
+        }
+        false
+    }
+
+    /// Whether a cleaned literal span maps to one exact raw known form,
+    /// including any removed controls inside the span. A literal that only
+    /// exists after cleanup, or one whose cleaned occurrence came from a
+    /// different raw region, is not proven.
+    fn raw_range_proven(
+        &self,
+        raw: &str,
+        runs: &[(usize, usize, usize)],
+        start: usize,
+        end: usize,
+    ) -> bool {
+        if start >= end {
+            return false;
+        }
+        let first = runs.partition_point(|(clean_start, _, len)| clean_start + len <= start);
+        let Some(&(clean_start, raw_start, len)) = runs.get(first) else {
+            return false;
+        };
+        if start < clean_start || start >= clean_start + len {
+            return false;
+        }
+        let raw_from = raw_start + (start - clean_start);
+        let last = runs.partition_point(|(clean_start, _, len)| clean_start + len < end);
+        let Some(&(last_clean, last_raw, last_len)) = runs.get(last) else {
+            return false;
+        };
+        if end > last_clean + last_len {
+            return false;
+        }
+        let raw_to = last_raw + (end - last_clean);
+        self.values
+            .iter()
+            .any(|form| form == &raw[raw_from..raw_to])
     }
 
     fn folded_secret(&self, text: &str, clean: &str) -> bool {
@@ -1249,6 +1324,38 @@ mod tests {
         let shaped = raw.visible_line(&long, 80).expect("visible");
         assert!(shaped.len() <= 80, "{}", shaped.len());
         assert!(!shaped.contains("review"), "{shaped}");
+    }
+
+    #[test]
+    fn shape_withholds_a_longer_value_split_by_cleanup() {
+        let mask = SummaryMask::new(&[
+            "ReviewFixtureHead".into(),
+            "ReviewFixtureHeadSyntheticRemainder".into(),
+        ]);
+        for text in [
+            "ReviewFixtureHead\rSyntheticRemainder",
+            "ReviewFixtureHead\u{1b}[31mSyntheticRemainder",
+        ] {
+            let shaped = mask.shape(text, 600);
+            assert!(!shaped.contains("ReviewFixtureHead"), "{shaped}");
+            assert!(!shaped.contains("SyntheticRemainder"), "{shaped}");
+            assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+        }
+
+        // A full literal hidden in stripped OSC cannot vouch for a visible
+        // CR/ANSI-split occurrence at a different raw position.
+        let osc = "\u{1b}]0;ReviewFixtureHeadSyntheticRemainder\u{7} ReviewFixtureHead\rSyntheticRemainder";
+        let shaped = mask.shape(osc, 600);
+        assert!(!shaped.contains("ReviewFixtureHead"), "{shaped}");
+        assert!(!shaped.contains("SyntheticRemainder"), "{shaped}");
+        assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+
+        // Exact raw values still mask normally.
+        let exact = mask.shape("ReviewFixtureHeadSyntheticRemainder", 600);
+        assert!(!exact.contains("ReviewFixtureHead"), "{exact}");
+        assert!(exact.contains("[REDACTED]"), "{exact}");
+        let short = mask.shape("ReviewFixtureHead", 600);
+        assert!(short.contains("[REDACTED]"), "{short}");
     }
 
     #[test]

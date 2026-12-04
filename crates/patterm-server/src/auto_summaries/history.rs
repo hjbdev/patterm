@@ -3,7 +3,7 @@
 //! writes that move that cursor. History is read in one snapshot; the cursor
 //! and recap live in app.db's `auto_summary_memory`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use laravel::db;
@@ -180,7 +180,41 @@ pub struct SummaryTarget<'a> {
 pub struct SummaryAdmission {
     facts: Box<SummaryAdmissionFacts>,
     result: Arc<Mutex<Option<SummaryResult>>>,
-    cancelled: Arc<AtomicBool>,
+    cancellation: SummaryCancellation,
+}
+
+/// Cancellation and the commit claim share one atomic state, so exactly one
+/// wins. Before the claim, cancellation stops the write; after it, the result
+/// is already committed and later cancellation cannot roll it back.
+#[derive(Clone, Default)]
+pub struct SummaryCancellation(Arc<AtomicU8>);
+
+const OPEN: u8 = 0;
+const CANCELLED: u8 = 1;
+const COMMITTING: u8 = 2;
+
+impl SummaryCancellation {
+    pub fn cancel(&self) {
+        let _ = self
+            .0
+            .compare_exchange(OPEN, CANCELLED, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == CANCELLED
+    }
+
+    /// The linearisation point: false when cancellation won first. A second
+    /// claim is also true, so only the first caller here decides.
+    fn claim_commit(&self) -> bool {
+        match self
+            .0
+            .compare_exchange(OPEN, COMMITTING, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) | Err(COMMITTING) => true,
+            Err(_) => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -193,7 +227,7 @@ struct SummaryAdmissionFacts {
     harness: String,
     resume_id: Option<String>,
     settings: AutoSummarySettings,
-    settings_updated_at: Option<String>,
+    settings_stamp: Option<String>,
     revision: i64,
     cursor: SummaryCursor,
     origin: String,
@@ -234,7 +268,7 @@ impl SummaryAdmission {
         batch: &SummaryBatch,
         target: SummaryTarget<'_>,
         settings: AutoSummarySettings,
-        settings_updated_at: Option<String>,
+        settings_stamp: Option<String>,
         result: SummaryResult,
     ) -> Option<Self> {
         // The target must be the session the batch was prepared for, even if
@@ -258,20 +292,21 @@ impl SummaryAdmission {
                 harness: target.harness.to_owned(),
                 resume_id: target.resume_id.map(str::to_owned),
                 settings,
-                settings_updated_at,
+                settings_stamp,
                 revision: state.revision,
                 cursor: batch.cursor.clone(),
                 origin: state.origin.clone(),
             }),
             result: Arc::new(Mutex::new(Some(result))),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancellation: SummaryCancellation::default(),
         })
     }
 
     /// Cancels every clone, including one already waiting in the history
-    /// queue. Admission drops the result without a write.
+    /// queue. Admission drops the result without a write unless the commit
+    /// claim has already won.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancellation.cancel();
     }
 
     pub fn project_id(&self) -> &str {
@@ -306,8 +341,8 @@ impl SummaryAdmission {
         &self.facts.settings
     }
 
-    pub(crate) fn settings_updated_at(&self) -> Option<&str> {
-        self.facts.settings_updated_at.as_deref()
+    pub(crate) fn settings_stamp(&self) -> Option<&str> {
+        self.facts.settings_stamp.as_deref()
     }
 
     pub(crate) fn revision(&self) -> i64 {
@@ -323,7 +358,12 @@ impl SummaryAdmission {
     }
 
     pub(crate) fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.cancellation.cancelled()
+    }
+
+    /// Takes the commit decision atomically against cancellation.
+    pub(crate) fn claim_commit(&self) -> bool {
+        self.cancellation.claim_commit()
     }
 
     pub(crate) fn take_result(&self) -> Option<SummaryResult> {
@@ -845,5 +885,23 @@ fn empty_memory() -> SummaryMemory {
         decisions: String::new(),
         completed: String::new(),
         unresolved: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_linearises_at_the_commit_claim() {
+        let token = SummaryCancellation::default();
+        assert!(token.claim_commit());
+        token.cancel();
+        assert!(!token.cancelled());
+
+        let token = SummaryCancellation::default();
+        token.cancel();
+        assert!(token.cancelled());
+        assert!(!token.claim_commit());
     }
 }

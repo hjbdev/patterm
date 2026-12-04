@@ -3533,7 +3533,7 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
     .await
     .expect("settings");
     let (settings, updated) = app
-        .scope(async || patterm_server::auto_summaries::settings_with_updated_at().await)
+        .scope(async || patterm_server::auto_summaries::settings_with_stamp().await)
         .await
         .expect("settings pair");
 
@@ -3793,6 +3793,93 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
     assert!(!status.contains('\n'), "{status}");
     assert!(status.chars().all(|c| c == '#'), "{status}");
 
+    // A short ready vault value can otherwise mask the raw prefix and hide a
+    // longer value joined by CR or ANSI. Both the visible summary and the
+    // typed recap must withhold the whole field.
+    app.scope(async || {
+        let secrets = laravel::resolve::<patterm_server::secrets::Secrets>().await?;
+        let vault = secrets.vault();
+        for (id, value) in [
+            ("overlap_short", "ReviewFixtureHead"),
+            ("overlap_long", "ReviewFixtureHeadSyntheticRemainder"),
+        ] {
+            let sealed = vault
+                .seal(id, &serde_json::json!({"value": value}).to_string())
+                .expect("seal fixture");
+            laravel::db::connection(database::APP)?
+                .query(
+                    "insert into session_secrets (id, project_id, session_id, name, kind, purpose,
+                      status, allowed_hosts, uses, injection, ciphertext, expires_at, created_at,
+                      updated_at)
+                     values (?, 'summary_project', 'summary_session', ?, 'api_key', '', 'ready',
+                       '[]', '[\"env\"]', null, ?, null, '2024-01-01T00:00:00Z',
+                       '2024-01-01T00:00:00Z')",
+                )
+                .bind(id)
+                .bind(id)
+                .bind(sealed)
+                .statement()
+                .await?;
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("ready vault values");
+
+    append_summary_prose(
+        &history,
+        &database,
+        "admission-conversation",
+        4,
+        "User",
+        "Fifth message",
+    )
+    .await;
+    let batch = app
+        .scope(async || {
+            AutoSummaryHistory::new(&history)
+                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
+                .await
+        })
+        .await
+        .expect("prepare")
+        .expect("batch");
+    let admission = SummaryAdmission::from_batch(
+        &batch,
+        target,
+        settings.clone(),
+        updated.clone(),
+        result(
+            "ReviewFixtureHead\rSyntheticRemainder",
+            "Plain status",
+            "Plain title",
+            "ReviewFixtureHead\u{1b}[31mSyntheticRemainder",
+        ),
+    )
+    .expect("admission");
+    let outcome = app
+        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+        .await
+        .expect("admit");
+    assert_eq!(outcome["admitted"], json!(true), "{outcome}");
+    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    let visible_summary = visible.0.as_deref().unwrap_or_default();
+    assert!(
+        !visible_summary.contains("ReviewFixtureHead"),
+        "{visible_summary}"
+    );
+    assert!(
+        !visible_summary.contains("SyntheticRemainder"),
+        "{visible_summary}"
+    );
+    assert!(
+        visible_summary.chars().all(|c| c == '#'),
+        "{visible_summary}"
+    );
+    let (_, recap, _) = summary_memory(app, "native-admission").await;
+    assert!(!recap.contains("ReviewFixtureHead"), "{recap}");
+    assert!(!recap.contains("SyntheticRemainder"), "{recap}");
+
     queue.stop();
     worker.await.expect("queue worker");
 }
@@ -3803,7 +3890,10 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
 #[tokio::test]
 async fn auto_summary_admission_refuses_stale_and_invalid_results() {
     use patterm_harness::auto_summary::{SummaryContext, SummaryMemory, SummaryResult};
-    use patterm_protocol::auto_summaries::AutoSummarySettings;
+    use patterm_protocol::auto_summaries::{
+        AutoSummarySettings, AutoSummarySettingsPatch, SummaryModelsPatch, SummaryProvider,
+        SummaryReasoningPatch,
+    };
     use patterm_server::auto_summaries::history::{
         AutoSummaryHistory, SummaryAdmission, SummaryIdentity, SummaryTarget,
     };
@@ -3813,7 +3903,10 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
     let app = &server.app;
     app.scope(async || {
         run_sql(
-            "insert into projects (id, name, path, created_at, updated_at, kind) values
+            "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at)
+             values ('harness_codex', 'codex', '/usr/bin/codex', '1', 'available',
+               '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+             insert into projects (id, name, path, created_at, updated_at, kind) values
                ('summary_project', 'Summary', '/tmp/summary-refuse', 'now', 'now', 'workspace')",
         )
         .await
@@ -3837,6 +3930,7 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
 
     let settings = AutoSummarySettings {
         enabled: true,
+        provider: SummaryProvider::Codex,
         titles: true,
         ..AutoSummarySettings::default()
     };
@@ -3848,9 +3942,10 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
     .await
     .expect("settings");
     let (settings, updated) = app
-        .scope(async || patterm_server::auto_summaries::settings_with_updated_at().await)
+        .scope(async || patterm_server::auto_summaries::settings_with_stamp().await)
         .await
         .expect("settings pair");
+    let stamp = std::cell::RefCell::new(updated);
 
     let history_dir = tempfile::tempdir().expect("history directory");
     let database = history_dir.path().join("history.db");
@@ -3928,7 +4023,7 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
                 ..target
             },
             settings.clone(),
-            updated.clone(),
+            stamp.borrow().clone(),
             result(),
         )
         .is_none()
@@ -3941,7 +4036,7 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
                 ..target
             },
             settings.clone(),
-            updated.clone(),
+            stamp.borrow().clone(),
             result(),
         )
         .is_none()
@@ -3954,15 +4049,36 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
                 ..target
             },
             settings.clone(),
-            updated.clone(),
+            stamp.borrow().clone(),
             result(),
         )
         .is_none()
     );
 
     let admission = || {
-        SummaryAdmission::from_batch(&batch, target, settings.clone(), updated.clone(), result())
-            .expect("admission")
+        SummaryAdmission::from_batch(
+            &batch,
+            target,
+            settings.clone(),
+            stamp.borrow().clone(),
+            result(),
+        )
+        .expect("admission")
+    };
+    let patch = || AutoSummarySettingsPatch {
+        enabled: Some(settings.enabled),
+        provider: Some(settings.provider),
+        models: Some(SummaryModelsPatch {
+            claude: Some(settings.models.claude.clone()),
+            codex: Some(settings.models.codex.clone()),
+            opencode: Some(settings.models.opencode.clone()),
+        }),
+        reasoning: Some(SummaryReasoningPatch {
+            claude: Some(settings.reasoning.claude.clone()),
+            codex: Some(settings.reasoning.codex.clone()),
+        }),
+        interval_seconds: Some(settings.interval_seconds),
+        titles: Some(settings.titles),
     };
 
     let original = admission();
@@ -3970,6 +4086,24 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
     original.cancel();
     refuse_summary_admission(&queue, queued).await;
     assert_eq!(summary_memory(app, "native-refuse").await.2, 0);
+
+    // A real identical save still invalidates, and so does a second fast save.
+    for _ in 0..2 {
+        let before = stamp.borrow().clone();
+        let saved = app
+            .scope(async || patterm_server::auto_summaries::update(patch()).await)
+            .await
+            .expect("identical settings save");
+        assert_eq!(saved, settings);
+        let (_, after) = app
+            .scope(async || patterm_server::auto_summaries::settings_with_stamp().await)
+            .await
+            .expect("save stamp");
+        assert_ne!(before, after);
+        refuse_summary_admission(&queue, admission()).await;
+        assert_eq!(summary_memory(app, "native-refuse").await.2, 0);
+        *stamp.borrow_mut() = after;
+    }
 
     app.scope(async || {
         let changed = AutoSummarySettings {
@@ -4085,7 +4219,7 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
         &batch,
         target,
         settings.clone(),
-        updated.clone(),
+        stamp.borrow().clone(),
         SummaryResult {
             title: Some("Secret title".to_owned()),
             status: Some("Secret status".to_owned()),

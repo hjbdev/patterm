@@ -415,18 +415,27 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   no APP writer or snapshot spans a provider call. The job re-reads the exact
   source and consumed cursor, releases the WAL snapshot, then rechecks scope,
   eligibility (enrollment, exact process/project/session, and a newer session
-  for the same native resume ID), settings and their write time, and the
-  stale/paused revision. The update's WHERE is the CAS. It commits the cursor
+  for the same native resume ID), the settings value and its save stamp, and
+  the stale/paused revision. Every successful settings save, even one that
+  keeps the value identical, bumps a small monotonic auto-summary stamp in
+  the same writer transaction; admission reads the value and stamp in one
+  statement and fails closed on an invalid or exhausted stamp. The update's
+  WHERE is the CAS. It commits the cursor
   and recap together, and for complete or partial coverage replaces the
   visible summary, status and title in the same APP transaction; catching up
   advances the internal recap only. Admission reads the vault's ready values
-  on that writer transaction, shapes the parsed result again, checks raw,
-  cleaned and whitespace-folded title/status before the bounded shape (a
-  stored value containing whitespace can join on folding), ends the visible
-  summary with a final bounded shape, and rejects an empty visible summary.
-  A shared cancellation token is rechecked before the writes and rolls back if
-  set; a batch binds its prepared session/resume/provider so a later relink
-  cannot retarget it. Events follow the commit and are best-effort; queue
+  on that writer transaction, shapes the parsed result again, and checks
+  cleaned known literals through actual cleanup runs so an OSC-stripped copy
+  cannot vouch for a split visible one; raw-only masking stays normal. Title
+  and status are checked raw, cleaned and whitespace-folded before the bounded
+  shape (a stored value containing whitespace can join on folding); the
+  visible summary ends with a final bounded shape, and an empty visible
+  summary is rejected.
+  A shared cancellation token claims the commit atomically after the last
+  write, immediately before returning to COMMIT: cancellation that wins before
+  the claim rolls the transaction back, and cancellation after it cannot undo
+  a committed result. A batch binds its prepared session/resume/provider so a
+  later relink cannot retarget it. Events follow the commit and are best-effort; queue
   diagnostics keep only scalars and a fixed text-free admission error. The
   scheduler and provider wiring stay off.
 
