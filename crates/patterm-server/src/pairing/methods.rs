@@ -11,7 +11,7 @@ use crate::time::now_iso;
 
 /// Runs one request from `caller`, a host authenticated by its link.
 pub async fn dispatch(
-    _peers: &Peers,
+    peers: &Peers,
     caller: &PeerCaller,
     method: &str,
     params: Value,
@@ -23,8 +23,8 @@ pub async fn dispatch(
             Ok(json!({ "host_id": me.host_id, "name": me.name, "at": now_iso() }))
         }
         "projects.list" => Ok(serde_json::to_value(super::projects::projects().await?)?),
-        "projects.link" => actions::serve_link(caller, params).await,
-        "projects.unlink" => actions::serve_unlink(caller, params).await,
+        "projects.link" => actions::serve_link(peers, caller, params).await,
+        "projects.unlink" => actions::serve_unlink(peers, caller, params).await,
         // Agent plane.
         "agents.read" => crate::cross_host::serve_read(caller, params).await,
         "agents.routine" => crate::cross_host::serve_routine(caller, params).await,
@@ -36,12 +36,14 @@ pub async fn dispatch(
     }
 }
 
-/// Handles one event from an installed link's current generation.
+/// Handles one event from an installed link's `generation`; it takes
+/// effect only while that generation is current.
 pub async fn event(
     peers: &Peers,
     host_id: &str,
+    generation: u64,
     event: &str,
     payload: Option<Value>,
 ) -> laravel::Result<()> {
-    actions::event(peers, host_id, event, payload).await
+    actions::event(peers, host_id, generation, event, payload).await
 }

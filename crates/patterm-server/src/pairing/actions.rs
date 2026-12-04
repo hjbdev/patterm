@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::hosts;
-use super::{CLOSE_UNPAIRED, PEER_PAIR_PATH, PROTOCOL_VERSION, PeerCaller, Peers, projects};
+use super::{
+    CLOSE_UNPAIRED, PEER_PAIR_PATH, PROTOCOL_VERSION, PeerCaller, PeerError, Peers, projects,
+};
 
 const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
 /// Management reads wait as long as the other reads.
@@ -279,16 +281,29 @@ pub async fn accept_pairing(peers: &Peers, body: Value) -> laravel::Result<PairA
 /// is offline keeps its entry and can no longer connect.
 pub async fn unpair(peers: &Peers, host_id: &str) -> laravel::Result<HostOverview> {
     peers.emit(host_id, "peer.unpaired", None);
-    forget(peers, host_id, "Unpaired").await?;
+    forget(peers, host_id, "Unpaired", None).await?;
     overview(peers).await
 }
 
 /// Removes a host under the fence, closes its link and settles the
-/// messages still waiting for it.
-async fn forget(peers: &Peers, host_id: &str, reason: &str) -> laravel::Result<()> {
+/// messages still waiting for it. With `generation`, only while that link
+/// generation is current: a late `peer.unpaired` from a retired link must
+/// not revoke the pairing that replaced it.
+async fn forget(
+    peers: &Peers,
+    host_id: &str,
+    reason: &str,
+    generation: Option<u64>,
+) -> laravel::Result<()> {
     let peer = hosts::peer(host_id).await?;
     {
-        let _fence = peers.fence().await;
+        let _fence = match generation {
+            Some(generation) => match peers.commit(host_id, generation).await {
+                Some(fence) => fence,
+                None => return Ok(()),
+            },
+            None => peers.fence().await,
+        };
         hosts::remove_peer(host_id).await?;
         peers.retire(host_id, CLOSE_UNPAIRED, reason);
     }
@@ -377,8 +392,8 @@ pub async fn link(
         .ok_or_else(|| {
             laravel::abort_with(StatusCode::NOT_FOUND, "That project does not exist.")
         })?;
-    peers
-        .request(
+    let (_, generation) = peers
+        .request_on(
             host_id,
             "projects.link",
             Some(json!({
@@ -390,7 +405,15 @@ pub async fn link(
         )
         .await
         .map_err(|error| error.for_owner(&peer.name))?;
-    projects::link(host_id, &local.id, &remote.id, &remote.name).await?;
+    {
+        // An unpair or re-pair since the other host answered retired the
+        // generation; recording the link now would outlive the pairing.
+        let _fence = peers
+            .commit(host_id, generation)
+            .await
+            .ok_or_else(|| PeerError::Closed.for_owner(&peer.name))?;
+        projects::link(host_id, &local.id, &remote.id, &remote.name).await?;
+    }
     workbench_changed().await;
     projects::links(Some(host_id)).await
 }
@@ -418,9 +441,28 @@ pub async fn unlink(
             )
             .await;
     }
-    projects::unlink(host_id, project_id).await?;
+    {
+        let _fence = peers.fence().await;
+        projects::unlink(host_id, project_id).await?;
+    }
     workbench_changed().await;
     projects::links(Some(host_id)).await
+}
+
+/// The fence, while the generation `caller` arrived on is current.
+async fn committing<'a>(
+    peers: &'a Peers,
+    caller: &PeerCaller,
+) -> laravel::Result<tokio::sync::MutexGuard<'a, ()>> {
+    peers
+        .commit(&caller.host_id, caller.generation)
+        .await
+        .ok_or_else(|| {
+            laravel::abort_with(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The link closed; try again.",
+            )
+        })
 }
 
 async fn require_peer(host_id: &str) -> laravel::Result<hosts::Peer> {
@@ -489,7 +531,11 @@ fn only_fields(value: &Value, fields: &[&str]) -> laravel::Result<()> {
 }
 
 /// `projects.link`: the peer links one of this host's projects to its own.
-pub async fn serve_link(caller: &PeerCaller, params: Value) -> laravel::Result<Value> {
+pub async fn serve_link(
+    peers: &Peers,
+    caller: &PeerCaller,
+    params: Value,
+) -> laravel::Result<Value> {
     only_fields(
         &params,
         &["project_id", "remote_project_id", "remote_project_name"],
@@ -497,16 +543,24 @@ pub async fn serve_link(caller: &PeerCaller, params: Value) -> laravel::Result<V
     let project_id = peer_id(&params, "project_id")?;
     let remote_id = peer_id(&params, "remote_project_id")?;
     let remote_name = peer_id(&params, "remote_project_name")?;
-    let link = projects::link(&caller.host_id, &project_id, &remote_id, &remote_name).await?;
+    let link = {
+        let _fence = committing(peers, caller).await?;
+        projects::link(&caller.host_id, &project_id, &remote_id, &remote_name).await?
+    };
     workbench_changed().await;
     Ok(json!({ "project_name": link.project_name }))
 }
 
 /// `projects.unlink`.
-pub async fn serve_unlink(caller: &PeerCaller, params: Value) -> laravel::Result<Value> {
+pub async fn serve_unlink(
+    peers: &Peers,
+    caller: &PeerCaller,
+    params: Value,
+) -> laravel::Result<Value> {
     only_fields(&params, &["project_id", "remote_project_id"])?;
     let project_id = peer_id(&params, "project_id")?;
     let remote_id = peer_id(&params, "remote_project_id")?;
+    let _fence = committing(peers, caller).await?;
     if projects::local_project_for(&caller.host_id, &remote_id)
         .await?
         .as_deref()
@@ -514,6 +568,7 @@ pub async fn serve_unlink(caller: &PeerCaller, params: Value) -> laravel::Result
     {
         projects::unlink(&caller.host_id, &project_id).await?;
     }
+    drop(_fence);
     workbench_changed().await;
     Ok(json!({ "ok": true }))
 }
@@ -522,11 +577,12 @@ pub async fn serve_unlink(caller: &PeerCaller, params: Value) -> laravel::Result
 pub async fn event(
     peers: &Peers,
     host_id: &str,
+    generation: u64,
     event: &str,
     payload: Option<Value>,
 ) -> laravel::Result<()> {
     match event {
-        "peer.unpaired" => forget(peers, host_id, "Unpaired").await,
+        "peer.unpaired" => forget(peers, host_id, "Unpaired", Some(generation)).await,
         "peer.renamed" => {
             let Some(name) = payload
                 .as_ref()
@@ -534,7 +590,13 @@ pub async fn event(
             else {
                 return Ok(());
             };
-            if hosts::update_peer_name(host_id, name).await? {
+            let renamed = {
+                let Some(_fence) = peers.commit(host_id, generation).await else {
+                    return Ok(());
+                };
+                hosts::update_peer_name(host_id, name).await?
+            };
+            if renamed {
                 super::changed().await;
             }
             Ok(())

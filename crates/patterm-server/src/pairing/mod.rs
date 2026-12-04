@@ -75,6 +75,9 @@ const WAITED: &str = "The request waited too long; try again.";
 pub struct PeerCaller {
     pub host_id: String,
     pub name: String,
+    /// The link generation the request arrived on. Writes commit only
+    /// while it is still current; see [`Peers::commit`].
+    pub generation: u64,
 }
 
 /// Why a call to another host didn't get an answer, or the answer was a
@@ -526,6 +529,20 @@ impl Peers {
         params: Option<Value>,
         timeout: Duration,
     ) -> Reply {
+        self.request_on(host_id, method, params, timeout)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// [`Peers::request`], also giving the generation that answered, for
+    /// a write that must commit only while it is current.
+    pub async fn request_on(
+        &self,
+        host_id: &str,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<(Value, u64), PeerError> {
         let Some(link) = lock(&self.inner.state).links.get(host_id).cloned() else {
             return Err(PeerError::NotConnected);
         };
@@ -548,7 +565,7 @@ impl Peers {
             return Err(PeerError::Closed);
         }
         match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(reply)) => reply,
+            Ok(Ok(reply)) => reply.map(|reply| (reply, link.generation)),
             Ok(Err(_)) => Err(PeerError::Closed),
             Err(_) => {
                 lock(&link.pending).remove(&id);
@@ -577,6 +594,21 @@ impl Peers {
         if let Some(link) = link {
             link.close(code, reason);
         }
+    }
+
+    /// Takes the fence if `generation` is still the host's open link, so
+    /// a write it guards can't land after an unpair or re-pair retired it.
+    pub async fn commit(
+        &self,
+        host_id: &str,
+        generation: u64,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let fence = self.fence().await;
+        let current = lock(&self.inner.state)
+            .links
+            .get(host_id)
+            .is_some_and(|link| link.generation == generation && !*link.closed.borrow());
+        current.then_some(fence)
     }
 
     fn is_current(&self, link: &Link) -> bool {
@@ -861,6 +893,9 @@ impl Peers {
             Installed::Lost => {
                 return finish(transport, CLOSE_REPLACED, "Replaced", end).await;
             }
+            Installed::Blocked => {
+                return finish(transport, CLOSE_PROTOCOL, "Pairing is off", end).await;
+            }
         };
         end.installed = true;
         self.connected_now(&link, &name).await;
@@ -948,7 +983,7 @@ impl Peers {
         // The password may have been removed since the upgrade was admitted.
         match pairing_blocked().await {
             Ok(None) => {}
-            Ok(Some(_)) => return None,
+            Ok(Some(_)) => return Some(Installed::Blocked),
             Err(error) => {
                 laravel::report(error);
                 return None;
@@ -988,7 +1023,12 @@ impl Peers {
         Some(Installed::Link(link))
     }
 
+    /// Records the hello's name and publishes the link, unless it was
+    /// retired since it was installed.
     async fn connected_now(&self, link: &Arc<Link>, name: &str) {
+        let Some(_fence) = self.commit(&link.host_id, link.generation).await else {
+            return;
+        };
         if let Err(error) = hosts::update_peer_name(&link.host_id, name).await {
             laravel::report(error);
         }
@@ -1052,8 +1092,10 @@ impl Peers {
                 if self.is_current(link) {
                     let peers = self.clone();
                     let host_id = link.host_id.clone();
+                    let generation = link.generation;
                     laravel::task::spawn(async move {
-                        if let Err(error) = methods::event(&peers, &host_id, &event, payload).await
+                        if let Err(error) =
+                            methods::event(&peers, &host_id, generation, &event, payload).await
                         {
                             laravel::report(error);
                         }
@@ -1115,6 +1157,7 @@ impl Peers {
                 Ok(Some(peer)) => PeerCaller {
                     host_id: peer.host_id,
                     name: peer.name,
+                    generation: link.generation,
                 },
                 Ok(None) => {
                     link.respond(id, Err((403, format!("Unknown peer method: {method}"))));
@@ -1125,7 +1168,16 @@ impl Peers {
                     return;
                 }
             };
-            // Once started, a request runs to completion.
+            // The lookup awaited; look again before starting it.
+            if !peers.is_current(&link) || *link.closed.borrow() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                link.respond(id, Err((503, WAITED.to_owned())));
+                return;
+            }
+            // Once started, a request runs to completion; its writes commit
+            // only while its generation is current.
             let reply = methods::dispatch(&peers, &caller, &method, params.unwrap_or(Value::Null))
                 .await
                 .map_err(shown);
@@ -1160,6 +1212,8 @@ impl Peers {
 
 enum Installed {
     Link(Arc<Link>),
+    /// Pairing became blocked after the socket was admitted.
+    Blocked,
     /// A link the lower host ID opened is already installed.
     Lost,
 }
