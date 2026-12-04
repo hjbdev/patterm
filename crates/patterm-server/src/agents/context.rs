@@ -1,6 +1,7 @@
 //! The instructions each agent launches with, worded as the TypeScript
-//! `AgentContextService` wrote them. Shared memory joins the text with M5;
-//! bots' own contexts with the bots (M7).
+//! `AgentContextService` wrote them. A project agent's shared-memory
+//! snapshot joins the text in `launch::with_memory`; bots' own contexts
+//! come with the bots (M7).
 
 /// The project agent's context. `code_mode` harnesses reach peripheral
 /// tools through `help` and `execute`; `figures` is whether `html_render`

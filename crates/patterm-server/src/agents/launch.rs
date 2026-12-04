@@ -25,6 +25,7 @@ use crate::config::ServerConfig;
 use crate::database::{APP, APP_READ};
 use crate::harness::Harnesses;
 use crate::hosts::{Supervisor, child_environment};
+use crate::memory::{MemoryCaller, Role};
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
@@ -95,6 +96,42 @@ pub fn context_for(role: &str, project_id: &str, harness: &str, figures: bool) -
     }
 }
 
+/// The most a launch context holds with its memory, as JSON.
+const CONTEXT_BYTES: usize = 7900;
+
+/// A project agent's context with as much of the shared-memory snapshot as
+/// fits (TypeScript `withMemory`). JSON escaping grows notes, so the limit
+/// shrinks until the whole text fits. The assistant, bots and routines get
+/// theirs another way.
+async fn with_memory(plan: &Plan, text: String) -> laravel::Result<String> {
+    if matches!(plan.session_role.as_str(), "assistant" | "bot" | "routine") {
+        return Ok(text);
+    }
+    let caller = MemoryCaller {
+        role: Role::Agent,
+        bot: None,
+        project_id: Some(plan.project_id.clone()),
+        session_id: None,
+        name: None,
+        harness: Some(plan.harness.clone()),
+    };
+    let json_len = |value: &str| serde_json::to_string(value).map_or(usize::MAX, |json| json.len());
+    let room = CONTEXT_BYTES.saturating_sub(json_len(&text).saturating_add(2));
+    let mut limit = room.min(4000);
+    while limit >= 1000 {
+        let snapshot = crate::memory::snapshot(&caller, Some(limit)).await?;
+        if snapshot.is_empty() {
+            break;
+        }
+        let joined = format!("{text}\n\n{snapshot}");
+        if json_len(&joined) <= CONTEXT_BYTES {
+            return Ok(joined);
+        }
+        limit -= 500;
+    }
+    Ok(text)
+}
+
 /// Registers the agent and starts it. Returns once the harness host holds
 /// the session; its first prompt is the caller's to send.
 pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
@@ -130,7 +167,12 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
         let saved = saved_settings(&plan, &launched.session_id).await?;
         // Agents hear about html_render only while figures are on.
         let figures = crate::figures::enabled().await?;
-        let mut launch = assemble(&config, &plan, &files, &identity, &saved, figures)?;
+        let context = with_memory(
+            &plan,
+            context_for(&plan.session_role, &plan.project_id, &plan.harness, figures),
+        )
+        .await?;
+        let mut launch = assemble(&config, &plan, &files, &identity, &saved, context)?;
         // A resumed OpenCode session goes on settling what it was tracking.
         if let (Launch::OpenCode(opencode), Some(resume)) = (&mut launch, &plan.resume) {
             opencode.tracked = super::opencode::tracked(&resume.resume_id).await?;
@@ -166,7 +208,7 @@ fn assemble(
     files: &SessionFiles,
     identity: &str,
     saved: &serde_json::Value,
-    figures: bool,
+    context: String,
 ) -> laravel::Result<Launch> {
     let saved_text = |key: &str| {
         saved
@@ -183,7 +225,6 @@ fn assemble(
     let helper = Helper::of(config);
     let cwd = PathBuf::from(&plan.cwd);
     let env: Vec<(String, String)> = child_environment().into_iter().collect();
-    let context = context_for(&plan.session_role, &plan.project_id, &plan.harness, figures);
     let resume_id = plan.resume.as_ref().map(|resume| resume.resume_id.clone());
     let io =
         |error: std::io::Error| failed(format!("the agent's files could not be written: {error}"));
