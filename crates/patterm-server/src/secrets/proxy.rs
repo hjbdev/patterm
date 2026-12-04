@@ -32,7 +32,9 @@ use tokio::sync::Notify;
 use super::{Secrets, default_injection, host_allowed, latin1, normalise_host};
 
 /// Request headers that belong to one hop, or that would let a caller steer
-/// the upstream connection. Responses drop them too.
+/// the upstream connection. Responses drop them too, with
+/// `RESPONSE_HOP_HEADERS`; both directions also drop the headers their
+/// `Connection` header names.
 const HOP_HEADERS: [&str; 11] = [
     "host",
     "connection",
@@ -46,6 +48,29 @@ const HOP_HEADERS: [&str; 11] = [
     "origin",
     "referer",
 ];
+
+/// Response headers for the proxy's own hop, dropped besides `HOP_HEADERS`.
+const RESPONSE_HOP_HEADERS: [&str; 1] = ["proxy-authenticate"];
+
+/// The headers worth passing on: not the hop's own, nor those its
+/// `Connection` header names.
+fn end_to_end<'a>(
+    headers: &'a HeaderMap,
+    also: &'a [&'a str],
+) -> impl Iterator<Item = (&'a HeaderName, &'a HeaderValue)> {
+    let named: Vec<String> = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    headers.iter().filter(move |(name, _)| {
+        let name = name.as_str();
+        !HOP_HEADERS.contains(&name) && !also.contains(&name) && !named.iter().any(|n| n == name)
+    })
+}
 
 /// When a secret stops working, in milliseconds; 0 without an expiry.
 fn deadline_of(secret: &SessionSecret) -> i64 {
@@ -388,10 +413,8 @@ impl Forwarder {
         let injection = secret.injection.clone().unwrap_or_else(default_injection);
         let credential = format!("{}{value}", injection.prefix);
         let mut headers = HeaderMap::new();
-        for (name, header) in &parts.headers {
-            if !HOP_HEADERS.contains(&name.as_str()) {
-                headers.append(name.clone(), header.clone());
-            }
+        for (name, header) in end_to_end(&parts.headers, &[]) {
+            headers.append(name.clone(), header.clone());
         }
         match injection.place {
             InjectionPlace::Header => {
@@ -456,10 +479,8 @@ impl Forwarder {
             }
         };
         let mut response = Response::builder().status(reply.status());
-        for (name, header) in reply.headers() {
-            if !HOP_HEADERS.contains(&name.as_str()) {
-                response = response.header(name, header);
-            }
+        for (name, header) in end_to_end(reply.headers(), &RESPONSE_HOP_HEADERS) {
+            response = response.header(name, header);
         }
         let (sender, receiver) =
             tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
