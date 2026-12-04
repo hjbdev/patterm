@@ -1271,6 +1271,10 @@ async fn receive_once(
         status: String,
         error: Option<String>,
     }
+    enum Admission {
+        Reply(Value),
+        Deliver(String, Deliver),
+    }
     let connection = db::connection(APP)?;
     let me = hosts::identity().await?.name;
     // A stored row replays its outcome; one still queued was interrupted
@@ -1310,23 +1314,17 @@ async fn receive_once(
             Some(error.to_owned()),
         )))
     };
-    if let Some(answer) = known().await? {
-        return Ok(answer);
-    }
-    // Claims the ID with `status`, or answers as the row that got there
-    // first.
     let claim = async |status: MessageStatus,
                        error: Option<&str>,
                        project_id: Option<&str>|
-           -> laravel::Result<Option<Value>> {
+           -> laravel::Result<()> {
         let stamp = now_iso();
-        let inserted = connection
+        connection
             .query(
                 "insert into peer_messages
                    (id, direction, host_id, project_id, from_process_id, to_process_id, body,
                     status, error, created_at, updated_at)
-                 values (?, 'in', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 on conflict (id, direction) do nothing",
+                 values (?, 'in', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&input.peer_message_id)
             .bind(&caller.host_id)
@@ -1339,78 +1337,76 @@ async fn receive_once(
             .bind(&stamp)
             .bind(&stamp)
             .statement()
-            .await?
-            .rows_affected();
-        if inserted == 1 {
-            Ok(None)
-        } else {
-            Ok(Some(
-                known()
-                    .await?
-                    .unwrap_or_else(|| reply(MessageStatus::Uncertain, None)),
-            ))
+            .await?;
+        Ok(())
+    };
+    let bounce = async |error: String, project_id: Option<&str>| -> laravel::Result<Admission> {
+        claim(MessageStatus::Bounced, Some(&error), project_id).await?;
+        Ok(Admission::Reply(reply(MessageStatus::Bounced, Some(error))))
+    };
+    // Authorise and claim on the writer before handing off to terminal input.
+    let admission = db::transaction(async |_| {
+        if let Some(answer) = known().await? {
+            return Ok(Admission::Reply(answer));
         }
+        if !projects::linked_on(APP, &caller.host_id, &input.project_id).await? {
+            return bounce(format!("That project is no longer linked with {me}."), None).await;
+        }
+        // Only agents receive messages. Typing one into a shell or command
+        // would run it, which would let another host control this one.
+        #[derive(db::FromRow)]
+        struct Target {
+            status: String,
+            kind: String,
+            exited_at: Option<String>,
+            session_id: Option<String>,
+        }
+        let target = connection
+            .query(
+                "select processes.status, processes.kind, sessions.exited_at, sessions.id as session_id
+                 from processes left join sessions on sessions.process_id = processes.id
+                 where processes.id = ? and processes.project_id = ?
+                 order by sessions.started_at desc limit 1",
+            )
+            .bind(&input.to_process_id)
+            .bind(&input.project_id)
+            .select_one_as::<Target>()
+            .await?;
+        let to = &input.to_process_id;
+        let project = Some(input.project_id.as_str());
+        let Some(target) = target else {
+            return bounce(
+                format!("{me} has no process {to} in this project."),
+                project,
+            )
+            .await;
+        };
+        let Some(session_id) = target.session_id.filter(|_| target.kind == "agent") else {
+            return bounce(
+                format!("{me}:{to} is not an agent. Messages only reach agents."),
+                project,
+            )
+            .await;
+        };
+        if target.status != "running" || target.exited_at.is_some() {
+            return bounce(format!("{me}:{to} has exited."), project).await;
+        }
+        let Some(deliver) = peers.messaging().deliver.get().cloned() else {
+            // The sender keeps it queued and tries again.
+            return Err(laravel::abort_with(
+                StatusCode::SERVICE_UNAVAILABLE,
+                NOT_AVAILABLE,
+            ));
+        };
+        claim(MessageStatus::Queued, None, project).await?;
+        Ok(Admission::Deliver(session_id, deliver))
+    })
+    .await?;
+    let (session_id, deliver) = match admission {
+        Admission::Reply(answer) => return Ok(answer),
+        Admission::Deliver(session_id, deliver) => (session_id, deliver),
     };
-    let bounce = async |error: String, project_id: Option<&str>| -> laravel::Result<Value> {
-        Ok(
-            match claim(MessageStatus::Bounced, Some(&error), project_id).await? {
-                Some(winner) => winner,
-                None => reply(MessageStatus::Bounced, Some(error)),
-            },
-        )
-    };
-    if !projects::linked(&caller.host_id, &input.project_id).await? {
-        return bounce(format!("That project is no longer linked with {me}."), None).await;
-    }
-    // Only agents receive messages. Typing one into a shell or command
-    // would run it, which would let another host control this one.
-    #[derive(db::FromRow)]
-    struct Target {
-        status: String,
-        kind: String,
-        exited_at: Option<String>,
-        session_id: Option<String>,
-    }
-    let target = connection
-        .query(
-            "select processes.status, processes.kind, sessions.exited_at, sessions.id as session_id
-             from processes left join sessions on sessions.process_id = processes.id
-             where processes.id = ? and processes.project_id = ?
-             order by sessions.started_at desc limit 1",
-        )
-        .bind(&input.to_process_id)
-        .bind(&input.project_id)
-        .select_one_as::<Target>()
-        .await?;
     let to = &input.to_process_id;
-    let project = Some(input.project_id.as_str());
-    let Some(target) = target else {
-        return bounce(
-            format!("{me} has no process {to} in this project."),
-            project,
-        )
-        .await;
-    };
-    let Some(session_id) = target.session_id.filter(|_| target.kind == "agent") else {
-        return bounce(
-            format!("{me}:{to} is not an agent. Messages only reach agents."),
-            project,
-        )
-        .await;
-    };
-    if target.status != "running" || target.exited_at.is_some() {
-        return bounce(format!("{me}:{to} has exited."), project).await;
-    }
-    let Some(deliver) = peers.messaging().deliver.get().cloned() else {
-        // The sender keeps it queued and tries again.
-        return Err(laravel::abort_with(
-            StatusCode::SERVICE_UNAVAILABLE,
-            NOT_AVAILABLE,
-        ));
-    };
-    if let Some(winner) = claim(MessageStatus::Queued, None, project).await? {
-        return Ok(winner);
-    }
     let from = format!("{}:{}", caller.name, input.from_process_id);
     let text = format!(
         "[message from {from}]\n{}\n\n(Reply with send_message target_process_id \"{from}\".)",

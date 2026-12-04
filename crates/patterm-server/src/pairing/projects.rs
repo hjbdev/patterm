@@ -131,7 +131,11 @@ impl LinkRow {
 
 /// Whether `project_id` is linked with the host.
 pub async fn linked(host_id: &str, project_id: &str) -> laravel::Result<bool> {
-    Ok(db::connection(APP_READ)?
+    linked_on(APP_READ, host_id, project_id).await
+}
+
+pub async fn linked_on(connection: &str, host_id: &str, project_id: &str) -> laravel::Result<bool> {
+    Ok(db::connection(connection)?
         .query("select 1 from project_links where host_id = ? and project_id = ?")
         .bind(host_id)
         .bind(project_id)
