@@ -116,6 +116,34 @@ pub struct Claim {
     pub digest_id: String,
 }
 
+/// The exact live route a digest may be admitted to. The process and session
+/// are bound together, so a caller that supplies a digest cannot redirect it
+/// to another live session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub process_id: String,
+    pub session_id: String,
+}
+
+/// A fenced digest, ready for one native prompt on the acknowledged session.
+/// Rendering stays with the dispatcher: the inbox owns the marker and items,
+/// not persisted prompt text.
+#[derive(Clone, Debug)]
+pub struct Dispatch {
+    pub digest_id: String,
+    pub session_id: String,
+    pub items: Vec<Item>,
+}
+
+/// Who asks for a Focus change. The owner may change any bot; a session may
+/// change only its own bot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusAuthority<'a> {
+    Owner,
+    Assistant(&'a str),
+    Bot(&'a str),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recovery {
     pub released: u64,
@@ -201,15 +229,62 @@ pub struct StoredFocusView {
 pub async fn set_focus(bot_id: &str, enabled: bool) -> laravel::Result<StoredFocusView> {
     let key = focus_key(bot_id);
     db::connection(APP)?
+        .transaction(async |tx| write_focus_in(tx, &key, enabled).await)
+        .await
+}
+
+async fn write_focus_in(
+    tx: &mut AnyTransaction<'_>,
+    key: &str,
+    enabled: bool,
+) -> laravel::Result<StoredFocusView> {
+    let current = read_focus(tx, key).await?;
+    if current.enabled == enabled {
+        return Ok(current);
+    }
+    let since = enabled.then(now_iso);
+    let value = json!({ "enabled": enabled, "since": since });
+    crate::settings::write_raw_in(tx, key, &value.to_string()).await?;
+    Ok(StoredFocusView { enabled, since })
+}
+
+/// The owner and self-bot control seam. The capability and the flag write
+/// share one APP writer, so a capability change between a caller's consent
+/// read and the write cannot slip through. Enabling needs the bot's Focus
+/// capability; turning it off is always allowed so a backlog can be
+/// released after a capability change. This is not registered as a public
+/// tool until native digest delivery lands.
+pub async fn set_focus_as(
+    bot_id: &str,
+    enabled: bool,
+    authority: FocusAuthority<'_>,
+) -> laravel::Result<StoredFocusView> {
+    let key = focus_key(bot_id);
+    db::connection(APP)?
         .transaction(async |tx| {
-            let current = read_focus(tx, &key).await?;
-            if current.enabled == enabled {
-                return Ok(current);
+            let bot = super::settings::bot_in(tx, bot_id)
+                .await?
+                .ok_or_else(|| crate::mcp::refused(format!("unknown bot: {bot_id}")))?;
+            let permitted = match authority {
+                FocusAuthority::Owner => true,
+                FocusAuthority::Assistant(caller) => {
+                    bot_id == patterm_protocol::bots::ASSISTANT_BOT_ID
+                        && caller == patterm_protocol::bots::ASSISTANT_BOT_ID
+                }
+                FocusAuthority::Bot(caller) => bot_id == caller,
+            };
+            if !permitted {
+                return Err(crate::mcp::refused(
+                    "Focus mode can only be changed by the owner or by the bot itself",
+                ));
             }
-            let since = enabled.then(now_iso);
-            let value = json!({ "enabled": enabled, "since": since });
-            crate::settings::write_raw_in(tx, &key, &value.to_string()).await?;
-            Ok(StoredFocusView { enabled, since })
+            if enabled && !bot.focus {
+                return Err(crate::mcp::refused(format!(
+                    "{} doesn't use Focus mode. Turn it on in Settings › Bots.",
+                    bot.name
+                )));
+            }
+            write_focus_in(tx, &key, enabled).await
         })
         .await
 }
@@ -431,18 +506,59 @@ pub async fn claim(bot_id: &str) -> laravel::Result<Option<Claim>> {
     Ok((claimed > 0).then_some(Claim { digest_id }))
 }
 
-/// Admits one active digest for dispatch and returns only the still-scoped
-/// payload once its dispatch fence is taken. Current bot enablement, Focus
-/// and purview are re-read in the writer transaction; revoked rows are
-/// dropped before the fence, and a settled, uncertain or already-started
-/// digest is never admitted. This is the placeholder recheck seam.
-pub async fn begin_dispatch(bot_id: &str, digest_id: &str) -> laravel::Result<Option<Vec<Item>>> {
+/// Whether `process_id` and `session_id` are the same live session and are
+/// the bot's current running session, using the same selection Bots uses for
+/// `current_process`. The session must carry the host's acknowledged
+/// `hostKind: "harness"` marker and must not still be hibernated; a woken
+/// session clears `hibernatedAt` before admission. The process and session
+/// are checked together in the writer that fences, so a digest cannot be
+/// redirected to an older or arbitrary process.
+async fn target_in(
+    tx: &mut AnyTransaction<'_>,
+    bot_id: &str,
+    process_id: &str,
+    session_id: &str,
+) -> laravel::Result<bool> {
+    let sql = format!(
+        "select 1 from ({}) current_route
+         join sessions current on current.id = current_route.session_id
+         where current_route.session_id = ? and current_route.process_id = ?
+           and json_extract(current.runtime_state, '$.hostKind') = 'harness'
+           and json_extract(current.runtime_state, '$.hibernatedAt') is null
+         limit 1",
+        super::CURRENT_SESSION
+    );
+    Ok(tx
+        .query(db::sqlx::AssertSqlSafe(sql))
+        .bind(super::role(bot_id))
+        .bind(bot_id)
+        .bind(session_id)
+        .bind(process_id)
+        .scalar::<i64>()
+        .await?
+        .is_some())
+}
+
+/// Admits one active digest for one exact live target and returns only the
+/// still-scoped payload once its dispatch fence is taken. Current bot
+/// enablement, Focus, purview and the target session are re-read in the
+/// writer transaction; revoked rows are dropped before the fence, and a
+/// settled, uncertain or already-started digest is never admitted. The
+/// returned session is the one the native command must use.
+pub async fn begin_dispatch(
+    bot_id: &str,
+    target: &Target,
+    digest_id: &str,
+) -> laravel::Result<Option<Dispatch>> {
     db::connection(APP)?
         .transaction(async |tx| {
             let Some(bot) = super::settings::bot_in(tx, bot_id).await? else {
                 return Ok(None);
             };
             if !bot.enabled || read_focus(tx, &focus_key(bot_id)).await?.enabled {
+                return Ok(None);
+            }
+            if !target_in(tx, bot_id, &target.process_id, &target.session_id).await? {
                 return Ok(None);
             }
             let active: Option<i64> = tx
@@ -512,7 +628,11 @@ pub async fn begin_dispatch(bot_id: &str, digest_id: &str) -> laravel::Result<Op
                 .bind(visible)
                 .select_as()
                 .await?;
-            Ok(Some(rows.into_iter().map(Row::item).collect()))
+            Ok(Some(Dispatch {
+                digest_id: digest_id.to_owned(),
+                session_id: target.session_id.clone(),
+                items: rows.into_iter().map(Row::item).collect(),
+            }))
         })
         .await
 }

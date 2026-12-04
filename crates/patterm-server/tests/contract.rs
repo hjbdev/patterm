@@ -4995,7 +4995,11 @@ async fn focus_dispatch_rechecks_bot_purview_after_claim() {
             run_sql(
                 "insert into projects (id, name, path, created_at, updated_at, kind) values
                    ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
-                   ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+                   ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+                   ('process_helper', 'project_a', 'agent', 'Helper', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
+                   ('session_helper', 'project_a', 'process_helper', 'codex', 'bot', 'helper', '2026-12-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
             )
             .await?;
             save_helper_purview(&["project_a", "project_b"]).await?;
@@ -5015,6 +5019,10 @@ async fn focus_dispatch_rechecks_bot_purview_after_claim() {
                 inbox::hold_for("helper", item("project:project_b", "project B body")).await?
             );
             let claim = inbox::claim("helper").await?.expect("claim");
+            let target = inbox::Target {
+                process_id: "process_helper".to_owned(),
+                session_id: "session_helper".to_owned(),
+            };
             save_helper_purview(&["project_a"]).await?;
             inbox::set_focus("helper", false).await?;
 
@@ -5028,12 +5036,13 @@ async fn focus_dispatch_rechecks_bot_purview_after_claim() {
             assert_eq!(count_only.total, 1);
             assert!(count_only.items.is_empty());
 
-            let payload = inbox::begin_dispatch("helper", &claim.digest_id)
+            let payload = inbox::begin_dispatch("helper", &target, &claim.digest_id)
                 .await?
                 .expect("dispatch payload");
-            assert_eq!(payload.len(), 1);
-            assert_eq!(payload[0].source_scope.as_deref(), Some("project:project_a"));
-            assert_eq!(payload[0].body, "project A body");
+            assert_eq!(payload.session_id, "session_helper");
+            assert_eq!(payload.items.len(), 1);
+            assert_eq!(payload.items[0].source_scope.as_deref(), Some("project:project_a"));
+            assert_eq!(payload.items[0].body, "project A body");
             Ok::<_, laravel::Error>(())
         })
         .await
@@ -5083,6 +5092,76 @@ async fn focus_hold_rechecks_capability_in_the_writer() {
         })
         .await
         .expect("capability guard");
+}
+
+/// Focus controls are limited to the owner and the bot itself, require the
+/// bot's capability when enabling, still allow turning off after a
+/// capability change, and stay unexposed in this gated pin.
+#[tokio::test]
+async fn focus_control_requires_owner_or_self_and_capability() {
+    use patterm_server::bots::inbox::{self, FocusAuthority};
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            set_assistant_focus_capability(false).await?;
+            assert!(
+                inbox::set_focus_as("assistant", true, FocusAuthority::Owner)
+                    .await
+                    .is_err(),
+                "enabling needs the bot's Focus capability"
+            );
+            assert!(!inbox::focus("assistant").await?.enabled);
+
+            set_assistant_focus_capability(true).await?;
+            assert!(
+                inbox::set_focus_as("assistant", true, FocusAuthority::Owner)
+                    .await?
+                    .enabled
+            );
+            assert!(
+                !inbox::set_focus_as("assistant", false, FocusAuthority::Assistant("assistant"))
+                    .await?
+                    .enabled
+            );
+            assert!(
+                inbox::set_focus_as("assistant", true, FocusAuthority::Bot("helper"))
+                    .await
+                    .is_err(),
+                "a different bot cannot change the assistant"
+            );
+
+            save_helper_purview(&["project_a"]).await?;
+            assert!(
+                inbox::set_focus_as("helper", true, FocusAuthority::Assistant("assistant"))
+                    .await
+                    .is_err(),
+                "the assistant is not the owner of another bot"
+            );
+            assert!(
+                inbox::set_focus_as("helper", true, FocusAuthority::Bot("helper"))
+                    .await?
+                    .enabled
+            );
+            assert!(
+                !inbox::set_focus_as("helper", false, FocusAuthority::Owner)
+                    .await?
+                    .enabled
+            );
+
+            inbox::set_focus_as("assistant", true, FocusAuthority::Owner).await?;
+            set_assistant_focus_capability(false).await?;
+            assert!(
+                !inbox::set_focus_as("assistant", false, FocusAuthority::Owner)
+                    .await?
+                    .enabled,
+                "turning off is allowed after capability is revoked"
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("Focus controls");
 }
 
 /// An empty string is a valid pending dedupe key, so recovery must fold a
@@ -5140,9 +5219,18 @@ async fn focus_inbox_state_claims_and_recovery() {
                 "insert into projects (id, name, path, created_at, updated_at, kind) values
                    ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
                    ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
-                   ('project_c', 'C', '/tmp/c', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+                   ('project_c', 'C', '/tmp/c', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+                   ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+                   ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
+                   ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
             )
             .await?;
+            let target = inbox::Target {
+                process_id: "process_assistant".to_owned(),
+                session_id: "session_assistant".to_owned(),
+            };
             let raw = || async {
                 let count: Option<i64> = laravel::db::connection(database::APP_READ)?
                     .query(
@@ -5218,10 +5306,75 @@ async fn focus_inbox_state_claims_and_recovery() {
                 inbox::claim("assistant").await?.is_none(),
                 "one in-flight digest at a time"
             );
+            // The fence is bound to this exact live session. An arbitrary
+            // process, an older session, a session without the host's
+            // acknowledgement, and a newer session that is not running are
+            // all refused without starting the digest.
+            let wrong_process = inbox::Target {
+                process_id: "process_other".to_owned(),
+                session_id: "session_assistant".to_owned(),
+            };
+            assert!(
+                inbox::begin_dispatch("assistant", &wrong_process, &claim.digest_id)
+                    .await?
+                    .is_none()
+            );
+            let wrong_session = inbox::Target {
+                process_id: "process_assistant".to_owned(),
+                session_id: "session_other".to_owned(),
+            };
+            assert!(
+                inbox::begin_dispatch("assistant", &wrong_session, &claim.digest_id)
+                    .await?
+                    .is_none()
+            );
+            run_sql(
+                "insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+                   ('process_older', 'project_assistant', 'agent', 'Older', 'running', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z'),
+                   ('process_newer', 'project_assistant', 'agent', 'Newer', 'exited', '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
+                   ('session_older', 'project_assistant', 'process_older', 'codex', 'assistant', 'assistant', '2026-11-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}'),
+                   ('session_newer', 'project_assistant', 'process_newer', 'codex', 'assistant', 'assistant', '2026-12-02T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
+            )
+            .await?;
+            let older = inbox::Target {
+                process_id: "process_older".to_owned(),
+                session_id: "session_older".to_owned(),
+            };
+            assert!(
+                inbox::begin_dispatch("assistant", &older, &claim.digest_id)
+                    .await?
+                    .is_none(),
+                "an older live session is not the current route"
+            );
+            run_sql(
+                "update sessions set runtime_state = '{}' where id = 'session_assistant'",
+            )
+            .await?;
+            assert!(
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                    .await?
+                    .is_none(),
+                "a session without the host acknowledgement is not admitted"
+            );
+            run_sql(
+                "update sessions set runtime_state = '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-02T00:00:00.000Z\"}' where id = 'session_assistant'",
+            )
+            .await?;
+            assert!(
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                    .await?
+                    .is_none(),
+                "a still-hibernated session is not admitted"
+            );
+            run_sql(
+                "update sessions set runtime_state = '{\"hostKind\":\"harness\"}' where id = 'session_assistant'",
+            )
+            .await?;
             // Focus turning on between claim and dispatch blocks admission
             // without starting the digest.
             assert!(
-                inbox::begin_dispatch("assistant", &claim.digest_id)
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
                     .await?
                     .is_none()
             );
@@ -5251,18 +5404,19 @@ async fn focus_inbox_state_claims_and_recovery() {
             assert!(waiting.items[0].delivery.is_none());
 
             let claim = inbox::claim("assistant").await?.expect("claim");
-            let payload = inbox::begin_dispatch("assistant", &claim.digest_id)
+            let payload = inbox::begin_dispatch("assistant", &target, &claim.digest_id)
                 .await?
                 .expect("dispatch payload");
-            assert_eq!(payload.len(), 1);
+            assert_eq!(payload.session_id, "session_assistant");
+            assert_eq!(payload.items.len(), 1);
             assert_eq!(
-                payload[0].source_scope.as_deref(),
+                payload.items[0].source_scope.as_deref(),
                 Some("project:project_a")
             );
-            assert!(payload[0].dispatch_started_at.is_some());
-            assert!(payload[0].delivery.is_none());
+            assert!(payload.items[0].dispatch_started_at.is_some());
+            assert!(payload.items[0].delivery.is_none());
             assert!(
-                inbox::begin_dispatch("assistant", &claim.digest_id)
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
                     .await?
                     .is_none(),
                 "a second start marker is refused"
@@ -5270,7 +5424,7 @@ async fn focus_inbox_state_claims_and_recovery() {
             let recovered = inbox::recover().await?;
             assert_eq!(recovered.uncertain, 1);
             assert!(
-                inbox::begin_dispatch("assistant", &claim.digest_id)
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
                     .await?
                     .is_none(),
                 "a settled uncertain digest is not dispatchable"
@@ -5285,7 +5439,7 @@ async fn focus_inbox_state_claims_and_recovery() {
             inbox::set_focus("assistant", false).await?;
             let claim = inbox::claim("assistant").await?.expect("claim");
             assert!(
-                inbox::begin_dispatch("assistant", &claim.digest_id)
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
                     .await?
                     .is_some()
             );
@@ -5293,7 +5447,7 @@ async fn focus_inbox_state_claims_and_recovery() {
             let recovered = inbox::recover().await?;
             assert_eq!(recovered.uncertain, 0);
             assert!(
-                inbox::begin_dispatch("assistant", &claim.digest_id)
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
                     .await?
                     .is_none()
             );
@@ -5306,14 +5460,14 @@ async fn focus_inbox_state_claims_and_recovery() {
             inbox::set_focus("assistant", false).await?;
             let claim = inbox::claim("assistant").await?.expect("claim");
             assert!(
-                inbox::begin_dispatch("assistant", &claim.digest_id)
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
                     .await?
                     .is_some()
             );
             assert_eq!(inbox::release("assistant", &claim.digest_id).await?, 1);
             let claim = inbox::claim("assistant").await?.expect("reclaim");
             assert!(
-                inbox::begin_dispatch("assistant", &claim.digest_id)
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
                     .await?
                     .is_some(),
                 "release cleared the dispatch marker"
