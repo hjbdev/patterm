@@ -317,12 +317,21 @@ impl Bots {
             .filter(|bot| bot.enabled)
             .map(|bot| bot.id.clone())
             .collect();
-        let live: Vec<String> = db::connection(APP_READ)?
+        // Bots that are live, or that still own a persisted output watch
+        // after their native process ended by itself.
+        let candidates: Vec<String> = db::connection(APP_READ)?
             .query(
                 "select distinct sessions.bot_id from sessions
                  join processes on processes.id = sessions.process_id
                  where sessions.session_role in ('assistant', 'bot') and sessions.bot_id is not null
-                   and sessions.exited_at is null and processes.status = 'running'",
+                   and (
+                     (sessions.exited_at is null and processes.status = 'running')
+                     or sessions.process_id in (
+                       select json_extract(record, '$.ownerProcessId')
+                       from runtime_timers
+                       where json_extract(record, '$.kind') = 'output'
+                     )
+                   )",
             )
             .select_as::<(String,)>()
             .await?
@@ -333,7 +342,7 @@ impl Bots {
         // A bot whose launch failed has no live row and no queued work, but
         // its held output watches still need an explicit stop to end.
         let retained: Vec<String> = lock(&self.held).keys().cloned().collect();
-        let mut removed: Vec<String> = live
+        let mut removed: Vec<String> = candidates
             .into_iter()
             .chain(queued)
             .chain(retained)
