@@ -61,7 +61,8 @@ async fn read_on<S: Setting>(connection: &str) -> laravel::Result<S> {
 /// Changes part of a setting: reads it, applies `change` and writes it back
 /// in one writer transaction, so a change made meanwhile is never
 /// overwritten. Returns the value before and after; clients hear of it only
-/// when it changed.
+/// when it changed. Call it outside any open `APP` transaction: nested, it
+/// commits only a savepoint, and clients would hear before the outer commit.
 pub async fn modify<S: Setting + PartialEq>(
     change: impl FnOnce(&S) -> S + Send,
 ) -> laravel::Result<(S, S)> {
