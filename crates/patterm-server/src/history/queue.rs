@@ -38,7 +38,10 @@ pub enum Action {
 
 /// The alert facts needed for an admission job. Attribution is computed
 /// outside the queue; this job only re-reads the project and inserts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Debug names only the tenant and conversation: a private job must not put
+/// its message text into logs or job diagnostics.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AlertAdmission {
     pub conversation_id: String,
     /// The project the cached attribution named, including `None`.
@@ -46,6 +49,15 @@ pub struct AlertAdmission {
     pub dedupe_key: String,
     pub harness: String,
     pub body: String,
+}
+
+impl std::fmt::Debug for AlertAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlertAdmission")
+            .field("conversation_id", &self.conversation_id)
+            .field("project_id", &self.project_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Action {
