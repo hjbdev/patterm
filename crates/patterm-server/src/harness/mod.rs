@@ -120,6 +120,7 @@ impl Harnesses {
             let older = generation != current;
             let connection = self.connect(supervisor, &generation, older).await?;
             let listed: Sessions = decode(connection.request("harness.list", json!({})).await?)?;
+            let empty = listed.sessions.is_empty();
             {
                 let mut routes = lock(&self.routes);
                 for session in listed.sessions {
@@ -131,6 +132,10 @@ impl Harnesses {
             // has answered. Nothing starts on an older generation meanwhile.
             if older {
                 connection.request("harness.drain", json!({})).await?;
+                // It exits now; nothing is left to reach on it.
+                if empty {
+                    continue;
+                }
             }
             if generation == current {
                 state.current = Some(generation.id.clone());
@@ -308,6 +313,17 @@ impl Harnesses {
             return Err(error);
         }
         lock(&self.streams).remove(session_id);
+        // An older generation exits with its last session: stop holding it.
+        if let Some(generation) = generation {
+            let mut state = self.state.lock().await;
+            let retired = state.current.as_ref() != Some(&generation)
+                && !lock(&self.routes)
+                    .values()
+                    .any(|route| *route == generation);
+            if retired {
+                state.hosts.remove(&generation);
+            }
+        }
         Ok(())
     }
 

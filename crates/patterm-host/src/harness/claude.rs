@@ -284,8 +284,9 @@ impl Claude {
 impl Pumped for Claude {
     type Event = patterm_harness::Event<claude::ClaudeEvent>;
 
-    fn ends(event: &Self::Event) -> bool {
-        matches!(event.event, claude::ClaudeEvent::Exited { .. })
+    /// Never: the next prompt relaunches an exited CLI with `--resume`.
+    fn ends(_: &Self::Event) -> bool {
+        false
     }
 
     async fn apply(&self, event: Self::Event) -> bool {
