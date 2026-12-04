@@ -253,13 +253,14 @@ pub fn render(options: &Options, environment: &Environment) -> Result<Rendered, 
         .to_str()
         .ok_or_else(|| ServiceError::Invalid("the data directory is not valid UTF-8".to_owned()))?;
     let port = options.port.to_string();
+    let origin = crate::config::canonical_origin(&options.public_origin);
     let pairs = [
         ("HOME", environment.home.as_str()),
         ("SHELL", environment.shell.as_str()),
         ("PATH", environment.path.as_str()),
         ("PATTERM_DATA_DIR", data_dir),
         ("PATTERM_PORT", port.as_str()),
-        ("PATTERM_PUBLIC_ORIGIN", options.public_origin.as_str()),
+        ("PATTERM_PUBLIC_ORIGIN", origin.as_str()),
     ];
     let mut config = String::new();
     for (name, value) in pairs {
@@ -366,12 +367,13 @@ fn check_data_dir(app_root: &Path, data: &Path) -> Result<(), ServiceError> {
     Ok(())
 }
 
-/// An absolute path with `..` resolved by name and every existing symlink
-/// followed, including a link whose target is missing. The deepest existing
-/// prefix is canonicalised; the missing tail stays as named.
+/// Resolve an absolute path component by component in filesystem order.
+/// `..` is applied to the path resolved so far, after any symlink target was
+/// substituted, including a target that itself contains `..`. A missing
+/// terminal suffix stays as named; the deepest existing prefix is
+/// canonicalised at the end.
 fn resolve_path(path: &Path) -> PathBuf {
-    let normal = crate::paths::normalise(path);
-    let mut parts: VecDeque<_> = normal
+    let mut parts: VecDeque<_> = path
         .components()
         .map(|component| component.as_os_str().to_owned())
         .collect();
@@ -380,6 +382,13 @@ fn resolve_path(path: &Path) -> PathBuf {
     while let Some(name) = parts.pop_front() {
         if name == OsStr::new("/") {
             current.push(Path::new("/"));
+            continue;
+        }
+        if name == OsStr::new(".") {
+            continue;
+        }
+        if name == OsStr::new("..") {
+            current.pop();
             continue;
         }
         let candidate = current.join(&name);
@@ -393,25 +402,21 @@ fn resolve_path(path: &Path) -> PathBuf {
         }
         followed += 1;
         if followed > 64 {
-            return normal;
+            return path.to_path_buf();
         }
         let Ok(target) = std::fs::read_link(&candidate) else {
             current = candidate;
             continue;
         };
-        let target = if target.is_absolute() {
-            target
-        } else {
-            current.join(target)
-        };
-        let target = crate::paths::normalise(&target);
         let mut target_parts: VecDeque<_> = target
             .components()
             .map(|component| component.as_os_str().to_owned())
             .collect();
+        if target.is_absolute() {
+            current = PathBuf::new();
+        }
         target_parts.extend(parts);
         parts = target_parts;
-        current = PathBuf::new();
     }
     std::fs::canonicalize(&current).unwrap_or(current)
 }
@@ -664,10 +669,22 @@ mod tests {
             .path()
             .join("other/../patterm/versions/1.2.0/state");
         let error = render(
-            &options(directory.path().join("preview"), version, alias),
+            &options(directory.path().join("preview"), version.clone(), alias),
             &environment(),
         )
         .expect_err("a dot-dot alias is refused");
+        assert!(
+            error.to_string().contains("outside the application"),
+            "{error}"
+        );
+        let nested = directory.path().join("nested-link");
+        symlink(version.join("nested"), &nested).expect("the nested link");
+        let through = directory.path().join("nested-link/../child");
+        let error = render(
+            &options(directory.path().join("preview"), version, through),
+            &environment(),
+        )
+        .expect_err("a link followed by dot-dot is refused");
         assert!(
             error.to_string().contains("outside the application"),
             "{error}"
@@ -793,7 +810,14 @@ mod tests {
         );
         options.port = 80;
         options.public_origin = "http://127.0.0.1:80".to_owned();
-        assert!(render(&options, &environment()).is_ok());
+        let rendered = render(&options, &environment()).expect("port 80 renders");
+        assert!(
+            rendered
+                .config
+                .contains("PATTERM_PUBLIC_ORIGIN=\"http://127.0.0.1\"\n"),
+            "{}",
+            rendered.config
+        );
         options.public_origin = "http://localhost".to_owned();
         assert!(render(&options, &environment()).is_ok());
         options.public_origin = "http://127.0.0.1:8787".to_owned();

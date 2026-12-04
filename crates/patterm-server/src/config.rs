@@ -93,7 +93,7 @@ impl ServerConfig {
         let origin_from_env = env_origin.is_some();
         let public_origin = match env_origin {
             Some(origin) => checked_origin(origin)?,
-            None => format!("http://127.0.0.1:{port}"),
+            None => canonical_origin(&format!("http://127.0.0.1:{port}")),
         };
         let app_root = match var("PATTERM_APP_ROOT")? {
             Some(dir) => absolute(Path::new(&dir)),
@@ -128,18 +128,18 @@ impl ServerConfig {
 
     /// Takes the Remote access plan: its origin, owner and extra addresses.
     pub fn apply(&mut self, plan: &crate::remote::Plan) {
-        self.public_origin.clone_from(&plan.origin);
+        self.public_origin = canonical_origin(&plan.origin);
         self.owner_login.clone_from(&plan.owner_login);
         self.listen.extend(plan.listen.iter().copied());
     }
 
     /// Origins a browser may send: the public one, and the loopback ones a
-    /// browser on this machine uses.
+    /// browser on this machine uses. Browsers omit the default HTTP port.
     pub fn allowed_origins(&self) -> [String; 3] {
         [
-            self.public_origin.clone(),
-            format!("http://127.0.0.1:{}", self.port),
-            format!("http://localhost:{}", self.port),
+            canonical_origin(&self.public_origin),
+            canonical_origin(&format!("http://127.0.0.1:{}", self.port)),
+            canonical_origin(&format!("http://localhost:{}", self.port)),
         ]
     }
 
@@ -178,6 +178,23 @@ impl ServerConfig {
     }
 }
 
+/// A browser's spelling of an origin: an HTTP port 80 or HTTPS port 443 is
+/// omitted, as browsers omit it from `Host` and `Origin`.
+pub fn canonical_origin(origin: &str) -> String {
+    let (prefix, port) = if origin.starts_with("http://") {
+        ("http://", ":80")
+    } else if origin.starts_with("https://") {
+        ("https://", ":443")
+    } else {
+        return origin.to_owned();
+    };
+    let rest = &origin[prefix.len()..];
+    match rest.strip_suffix(port) {
+        Some(host) if !host.is_empty() => format!("{prefix}{host}"),
+        _ => origin.to_owned(),
+    }
+}
+
 /// The `host[:port]` part of an origin.
 pub fn host_of(origin: &str) -> &str {
     origin.split_once("://").map_or(origin, |(_, host)| host)
@@ -213,7 +230,7 @@ pub(crate) fn checked_origin(origin: String) -> Result<String, ConfigError> {
         .is_some_and(|authority| !authority.as_str().contains('@'));
     let plain = !origin.ends_with('/') && origin == origin.to_ascii_lowercase();
     if scheme_ok && authority_ok && plain && uri.path() == "/" && uri.query().is_none() {
-        Ok(origin)
+        Ok(canonical_origin(&origin))
     } else {
         Err(ConfigError::Origin)
     }
@@ -230,4 +247,74 @@ fn install_root() -> Result<PathBuf, ConfigError> {
                 "the binary is not in target/<profile>/",
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn server_config(port: u16, origin: &str) -> ServerConfig {
+        ServerConfig {
+            data_dir: PathBuf::from("/tmp/data"),
+            port,
+            public_origin: origin.to_owned(),
+            owner_login: None,
+            renderer_dir: PathBuf::from("/tmp/renderer"),
+            listen: vec![Ipv4Addr::LOCALHOST.into()],
+            host_binary: PathBuf::from("/tmp/patterm-host"),
+            mcp_binary: PathBuf::from("/tmp/patterm-mcp"),
+            origin_from_env: false,
+            supervised: false,
+            app_root: PathBuf::from("/tmp/app"),
+            browser_idle_retire: None,
+            service_data_dir: false,
+        }
+    }
+
+    #[test]
+    fn browsers_spell_default_ports_without_the_port() {
+        assert_eq!(canonical_origin("http://127.0.0.1:80"), "http://127.0.0.1");
+        assert_eq!(
+            canonical_origin("https://patterm.example.com:443"),
+            "https://patterm.example.com"
+        );
+        assert_eq!(
+            canonical_origin("http://127.0.0.1:9876"),
+            "http://127.0.0.1:9876"
+        );
+        assert_eq!(
+            checked_origin("http://127.0.0.1:80".to_owned()).expect("the origin"),
+            "http://127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn port_80_origins_match_browser_hosts_and_origins() {
+        let config = server_config(80, "http://127.0.0.1");
+        assert_eq!(config.public_host(), "127.0.0.1");
+        assert!(config.allowed_origins().contains(&config.public_origin));
+        assert!(
+            config
+                .allowed_origins()
+                .contains(&"http://127.0.0.1".to_owned())
+        );
+        assert!(
+            config
+                .allowed_origins()
+                .contains(&"http://localhost".to_owned())
+        );
+        let config = server_config(9876, "http://127.0.0.1:9876");
+        assert_eq!(config.public_host(), "127.0.0.1:9876");
+        assert!(
+            config
+                .allowed_origins()
+                .contains(&"http://127.0.0.1:9876".to_owned())
+        );
+        assert!(
+            !config
+                .allowed_origins()
+                .contains(&"http://127.0.0.1".to_owned())
+        );
+    }
 }

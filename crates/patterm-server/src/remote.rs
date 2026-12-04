@@ -305,7 +305,7 @@ pub async fn plan(
             )
         })
         .map_or_else(
-            || format!("http://127.0.0.1:{}", config.port),
+            || crate::config::canonical_origin(&format!("http://127.0.0.1:{}", config.port)),
             str::to_owned,
         );
     let legacy_tailnet =
