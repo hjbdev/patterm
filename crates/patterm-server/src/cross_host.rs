@@ -555,7 +555,7 @@ pub async fn send(
     };
     let detail = match status {
         MessageStatus::Queued if peers.connected(&target.host_id) => Some(format!(
-            "{} could not take the message yet. It stays queued and will be sent again.",
+            "{} has not taken the message yet. It is queued for retry.",
             target.name
         )),
         MessageStatus::Queued => Some(format!(
