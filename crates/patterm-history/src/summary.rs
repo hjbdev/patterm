@@ -50,14 +50,38 @@ impl SummaryMask {
     }
 
     /// Clean, mask raw and normalised forms, clip, and cap after the final
-    /// mask. Redaction may expand, so the cap is applied again at the end.
+    /// mask. A residual known value (for example a marker collision) is
+    /// withheld with a safe repeated character.
     pub fn shape(&self, text: &str, max: usize) -> String {
-        crate::prose::shape(&self.redactor, text, max)
+        let shaped = crate::prose::shape(&self.redactor, text, max);
+        if self.contains_known(&shaped) {
+            self.withheld(shaped.len().min(max))
+        } else {
+            shaped
+        }
     }
 
     /// Mask an already-shaped value without changing its shape.
     pub fn redact(&self, text: &str) -> String {
-        self.redactor.redact(Some(text)).text
+        let redacted = self.redactor.redact(Some(text)).text;
+        if self.contains_known(&redacted) {
+            self.withheld(text.len())
+        } else {
+            redacted
+        }
+    }
+
+    pub(crate) fn contains_known(&self, text: &str) -> bool {
+        self.values.iter().any(|value| text.contains(value))
+    }
+
+    fn withheld(&self, len: usize) -> String {
+        for safe in ['#', '*', '~', '='] {
+            if !self.values.iter().any(|value| value.contains(safe)) {
+                return safe.to_string().repeat(len);
+            }
+        }
+        String::new()
     }
 
     /// A same-byte-length row with every known span replaced, so slicing can
@@ -72,10 +96,10 @@ impl SummaryMask {
             at = end;
         }
         masked.push_str(&text[at..]);
-        if self.redactor.redact(Some(&masked)).text != masked {
-            // A pattern-only match remains outside the known-value spans.
-            // Withhold the whole row rather than risk splitting it.
-            return " ".repeat(text.len());
+        if self.redactor.redact(Some(&masked)).text != masked || self.contains_known(&masked) {
+            // A pattern-only match or marker-collision residual remains
+            // outside the known-value spans. Withhold the whole row.
+            return self.withheld(text.len());
         }
         masked
     }
@@ -1063,6 +1087,15 @@ mod tests {
         let shaped = growth.shape(&format!("{}ABCDEF", "x".repeat(74)), 80);
         assert!(shaped.len() <= 80, "{}", shaped.len());
         assert!(!shaped.contains("ABCDEF"), "{shaped}");
+
+        let collision = SummaryMask::new(&["REDACT".into()]);
+        let shaped = collision.shape(&format!("{}REDACT", "x".repeat(70)), 80);
+        assert!(shaped.len() <= 80, "{}", shaped.len());
+        assert!(!shaped.contains("REDACT"), "{shaped}");
+        let row = "before REDACT after".to_owned();
+        let masked = collision.mask_row(&row);
+        assert_eq!(masked.len(), row.len());
+        assert!(!masked.contains("REDACT"), "{masked}");
     }
 
     #[test]
@@ -1080,7 +1113,8 @@ mod tests {
         );
         let withheld = pattern.mask_row(&row);
         assert_eq!(withheld.len(), row.len());
-        assert!(withheld.chars().all(|ch| ch == ' '), "{withheld}");
+        assert!(!withheld.contains("PRIVATE"), "{withheld}");
+        assert!(withheld.chars().all(|ch| ch == '#'), "{withheld}");
     }
 
     #[tokio::test]

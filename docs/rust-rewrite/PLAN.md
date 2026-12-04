@@ -372,8 +372,10 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   inside a span safe. Page cuts land only on the original normalised row's
   UTF-8 boundaries, and known spans union self-overlapping matches. Original
   projection bytes, hashes, logical source offsets and append revalidation
-  stay intact. Above a bounded match count, or when a pattern-only match
-  remains outside known spans, withhold the whole row.
+  stay intact. Above a bounded match count, when a pattern-only match remains
+  outside known spans, or when a residual known value survives inside a
+  replacement marker, withhold the whole row. Standalone and result fields use
+  the same conservative safe-character withholding.
 - After final masking, check the full runner envelope, system prompt and
   escaped page budget. Over-budget output fails closed with no batch or save
   and no cursor advancement. A stable over-budget slice needs admission-side
