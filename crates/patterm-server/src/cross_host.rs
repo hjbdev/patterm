@@ -332,7 +332,10 @@ pub struct State {
     deliver: OnceLock<Deliver>,
     routine: OnceLock<ServeRoutine>,
     workers: Mutex<HashMap<String, Arc<Worker>>>,
-    receiving: Mutex<HashMap<(String, String), Receiving>>,
+    /// Deliveries in progress by (host, message ID), each with the token
+    /// of the task that owns the entry.
+    receiving: Mutex<HashMap<(String, String), (u64, Receiving)>>,
+    tokens: std::sync::atomic::AtomicU64,
 }
 
 struct Worker {
@@ -1020,11 +1023,21 @@ pub async fn receive(caller: &PeerCaller, params: Value) -> laravel::Result<Valu
     let task = {
         let mut receiving = lock(&peers.messaging().receiving);
         match receiving.get(&key) {
-            Some(task) => task.clone(),
+            Some((_, task)) => task.clone(),
             None => {
                 let caller = caller.clone();
                 let running = peers.clone();
+                let token = peers.messaging().tokens.fetch_add(1, Ordering::Relaxed);
+                let owned = key.clone();
+                // The delivery owns its entry: it runs to the end even if
+                // every waiter goes, and only it removes the entry, so a
+                // queued row with no entry was interrupted.
                 let handle = laravel::task::spawn(async move {
+                    let _entry = Entry {
+                        peers: Peers::clone(&running),
+                        key: owned,
+                        token,
+                    };
                     receive_once(&running, &caller, input).await.map_err(shown)
                 });
                 let task: Pin<Box<dyn Future<Output = _> + Send>> = Box::pin(async move {
@@ -1033,14 +1046,33 @@ pub async fn receive(caller: &PeerCaller, params: Value) -> laravel::Result<Valu
                         .unwrap_or_else(|_| Err((500, "Server Error".to_owned())))
                 });
                 let task = task.shared();
-                receiving.insert(key.clone(), task.clone());
+                receiving.insert(key.clone(), (token, task.clone()));
                 task
             }
         }
     };
-    let result = task.await;
-    lock(&peers.messaging().receiving).remove(&key);
-    result.map_err(|(status, message)| laravel::abort_with(status, message))
+    task.await
+        .map_err(|(status, message)| laravel::abort_with(status, message))
+}
+
+/// A delivery's entry in [`State::receiving`], removed when the delivery
+/// ends, even by a panic, unless a later one replaced it.
+struct Entry {
+    peers: Peers,
+    key: (String, String),
+    token: u64,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        let mut receiving = lock(&self.peers.messaging().receiving);
+        if receiving
+            .get(&self.key)
+            .is_some_and(|(current, _)| *current == self.token)
+        {
+            receiving.remove(&self.key);
+        }
+    }
 }
 
 /// The status a peer sees for a failure, as the link's replies show it.
@@ -1218,7 +1250,11 @@ async fn receive_once(
         Ok(delivery) => delivery,
         Err(error) => {
             let error = format!("Delivery to {me}:{to} failed: {}", error);
-            settle_in(&input.peer_message_id, MessageStatus::Bounced, Some(&error)).await?;
+            if !settle_in(&input.peer_message_id, MessageStatus::Bounced, Some(&error)).await? {
+                return Ok(known()
+                    .await?
+                    .unwrap_or_else(|| reply(MessageStatus::Uncertain, None)));
+            }
             return Ok(reply(MessageStatus::Bounced, Some(error)));
         }
     };
@@ -1239,8 +1275,12 @@ async fn receive_once(
     if delivery == Delivery::Uncertain {
         metadata["delivery"] = json!("uncertain");
     }
-    db::transaction(async |_| {
-        settle_in(&input.peer_message_id, status, error.as_deref()).await?;
+    // Only the claim that is still queued records the outcome; anything
+    // else settled it first and its answer stands.
+    let settled = db::transaction(async |_| {
+        if !settle_in(&input.peer_message_id, status, error.as_deref()).await? {
+            return Ok(false);
+        }
         TimelineEvent {
             event_type: "message.received",
             project_id: Some(&input.project_id),
@@ -1254,14 +1294,20 @@ async fn receive_once(
         }
         .append()
         .await?;
-        Ok(())
+        Ok(true)
     })
     .await?;
+    if !settled {
+        return Ok(known()
+            .await?
+            .unwrap_or_else(|| reply(MessageStatus::Uncertain, None)));
+    }
     Ok(reply(status, error))
 }
 
-async fn settle_in(id: &str, status: MessageStatus, error: Option<&str>) -> laravel::Result<()> {
-    db::connection(APP)?
+/// Settles a claimed incoming message; false if it was no longer queued.
+async fn settle_in(id: &str, status: MessageStatus, error: Option<&str>) -> laravel::Result<bool> {
+    Ok(db::connection(APP)?
         .query(
             "update peer_messages set status = ?, error = ?, updated_at = ?
              where id = ? and direction = 'in' and status = 'queued'",
@@ -1271,8 +1317,9 @@ async fn settle_in(id: &str, status: MessageStatus, error: Option<&str>) -> lara
         .bind(now_iso())
         .bind(id)
         .statement()
-        .await?;
-    Ok(())
+        .await?
+        .rows_affected()
+        == 1)
 }
 
 #[derive(Deserialize)]
