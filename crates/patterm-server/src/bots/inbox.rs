@@ -109,10 +109,11 @@ pub struct Item {
     pub delivery: Option<Delivery>,
 }
 
-#[derive(Clone, Debug)]
+/// An opaque claim. Payloads are read only through a guarded dispatch or a
+/// scoped page; the identity is for confirm/release.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
     pub digest_id: String,
-    pub items: Vec<Item>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -233,12 +234,12 @@ fn focus_key(bot_id: &str) -> String {
 /// on, or an earlier backlog must still be waiting. The decision and the
 /// insert share one writer transaction.
 pub async fn hold_for(bot_id: &str, input: Input) -> laravel::Result<bool> {
-    let allowed = super::settings::bot(bot_id)
-        .await?
-        .is_some_and(|bot| bot.focus);
     let key = focus_key(bot_id);
     db::connection(APP)?
         .transaction(async |tx| {
+            let allowed = super::settings::bot_in(tx, bot_id)
+                .await?
+                .is_some_and(|bot| bot.enabled && bot.focus);
             let focus = read_focus(tx, &key).await?;
             let pending: i64 = tx
                 .query(
@@ -271,7 +272,7 @@ async fn scope_exists(tx: &mut AnyTransaction<'_>, scope: &str) -> laravel::Resu
         return Ok(false);
     };
     Ok(tx
-        .query("select 1 from projects where id = ?")
+        .query("select 1 from projects where id = ? and kind in ('workspace', 'personal')")
         .bind(project_id)
         .scalar::<i64>()
         .await?
@@ -318,62 +319,99 @@ async fn enqueue_in(
     Ok(())
 }
 
-/// Every pending item, or one digest's items, oldest first.
-pub async fn items(bot_id: &str, digest_id: Option<&str>) -> laravel::Result<Vec<Item>> {
-    let rows: Vec<Row> = if let Some(digest_id) = digest_id {
-        db::connection(APP_READ)?
-            .query(db::sqlx::AssertSqlSafe(format!(
-                "{SELECT} where bot_id = ? and digest_id = ? order by seq"
-            )))
-            .bind(bot_id)
-            .bind(digest_id)
-            .select_as()
-            .await?
-    } else {
-        db::connection(APP_READ)?
-            .query(db::sqlx::AssertSqlSafe(format!(
-                "{SELECT} where bot_id = ? and delivered_at is null order by seq"
-            )))
-            .bind(bot_id)
-            .select_as()
-            .await?
+fn scope_predicate(bot: &Bot) -> (String, i64, i64, String) {
+    let all = i64::from(bot.purview == BotPurview::All);
+    let visible = match &bot.purview {
+        BotPurview::Projects { project_ids } => {
+            serde_json::to_string(project_ids).unwrap_or_else(|_| "[]".to_owned())
+        }
+        _ => "[]".to_owned(),
     };
-    Ok(rows.into_iter().map(Row::item).collect())
+    (
+        "coalesce(
+           (source_scope = 'workspace' and ?)
+           or source_scope in (
+             select 'project:' || id from projects
+             where kind in ('workspace', 'personal')
+               and (? or id in (select value from json_each(?)))
+           ), 0)"
+            .to_owned(),
+        all,
+        all,
+        visible,
+    )
 }
 
-/// Items in the bot's current purview, filtered before counting or paging.
+/// A purview-filtered page: one read transaction snapshots the policy,
+/// count and page, the count and page are filtered in SQL before offset, and
+/// only the page's bodies are loaded. A zero limit runs the count only.
 pub async fn list(
     bot_id: &str,
     digest_id: Option<&str>,
     limit: usize,
     offset: usize,
 ) -> laravel::Result<Listed> {
-    let bot = super::settings::bot(bot_id).await?;
-    let mut items = items(bot_id, digest_id).await?;
-    if let Some(bot) = &bot {
-        let mut allowed = Vec::with_capacity(items.len());
-        for item in items {
-            if in_purview(bot, &item).await? {
-                allowed.push(item);
+    db::connection(APP_READ)?
+        .transaction(async |tx| {
+            let Some(bot) = super::settings::bot_in(tx, bot_id).await? else {
+                return Ok(Listed {
+                    items: Vec::new(),
+                    total: 0,
+                });
+            };
+            let (scope, workspace, all, visible) = scope_predicate(&bot);
+            let mut filter = format!("bot_id = ? and {scope}");
+            if digest_id.is_some() {
+                filter.push_str(" and digest_id = ?");
+            } else {
+                filter.push_str(" and delivered_at is null");
             }
-        }
-        items = allowed;
-    } else {
-        items.clear();
-    }
-    let total = items.len();
-    Ok(Listed {
-        items: items.into_iter().skip(offset).take(limit).collect(),
-        total,
-    })
+            let count_sql = format!("select count(*) from assistant_inbox where {filter}");
+            let mut count = tx
+                .query(db::sqlx::AssertSqlSafe(count_sql))
+                .bind(bot_id)
+                .bind(workspace)
+                .bind(all)
+                .bind(visible.clone());
+            if let Some(digest_id) = digest_id {
+                count = count.bind(digest_id);
+            }
+            let total: i64 = count.scalar().await?.unwrap_or(0);
+            let total = usize::try_from(total).unwrap_or(0);
+            if limit == 0 {
+                return Ok(Listed {
+                    items: Vec::new(),
+                    total,
+                });
+            }
+            let page_sql = format!("{SELECT} where {filter} order by seq limit ? offset ?");
+            let mut page = tx
+                .query(db::sqlx::AssertSqlSafe(page_sql))
+                .bind(bot_id)
+                .bind(workspace)
+                .bind(all)
+                .bind(visible);
+            if let Some(digest_id) = digest_id {
+                page = page.bind(digest_id);
+            }
+            page = page
+                .bind(i64::try_from(limit.min(100)).unwrap_or(100))
+                .bind(i64::try_from(offset).unwrap_or(i64::MAX));
+            let rows: Vec<Row> = page.select_as().await?;
+            Ok(Listed {
+                items: rows.into_iter().map(Row::item).collect(),
+                total,
+            })
+        })
+        .await
 }
 
 /// Claims every unclaimed pending item under one digest, oldest first.
 pub async fn claim(bot_id: &str) -> laravel::Result<Option<Claim>> {
     let digest_id = format!("digest_{}", laravel::str::uuid());
-    db::connection(APP)?
+    let claimed = db::connection(APP)?
         .transaction(async |tx| {
-            let claimed = tx
+            Ok(tx
                 .query(
                     "update assistant_inbox set digest_id = ?
                      where bot_id = ? and digest_id is null and delivered_at is null
@@ -387,41 +425,96 @@ pub async fn claim(bot_id: &str) -> laravel::Result<Option<Claim>> {
                 .bind(bot_id)
                 .statement()
                 .await?
-                .rows_affected();
-            if claimed == 0 {
-                return Ok(None);
-            }
-            let rows: Vec<Row> = tx
-                .query(db::sqlx::AssertSqlSafe(format!(
-                    "{SELECT} where digest_id = ? order by seq"
-                )))
-                .bind(&digest_id)
-                .select_as()
-                .await?;
-            Ok(Some(Claim {
-                digest_id,
-                items: rows.into_iter().map(Row::item).collect(),
-            }))
+                .rows_affected())
         })
-        .await
+        .await?;
+    Ok((claimed > 0).then_some(Claim { digest_id }))
 }
 
-/// Records that native I/O is starting for this digest. Recovery treats such
-/// a claim as uncertain instead of releasing it.
-pub async fn dispatch_started(bot_id: &str, digest_id: &str) -> laravel::Result<bool> {
-    Ok(db::connection(APP)?
-        .query(
-            "update assistant_inbox set dispatch_started_at = ?
-             where bot_id = ? and digest_id = ? and delivered_at is null
-               and dispatch_started_at is null",
-        )
-        .bind(now_iso())
-        .bind(bot_id)
-        .bind(digest_id)
-        .statement()
-        .await?
-        .rows_affected()
-        > 0)
+/// Admits one active digest for dispatch and returns only the still-scoped
+/// payload once its dispatch fence is taken. Current bot enablement, Focus
+/// and purview are re-read in the writer transaction; revoked rows are
+/// dropped before the fence, and a settled, uncertain or already-started
+/// digest is never admitted. This is the placeholder recheck seam.
+pub async fn begin_dispatch(bot_id: &str, digest_id: &str) -> laravel::Result<Option<Vec<Item>>> {
+    db::connection(APP)?
+        .transaction(async |tx| {
+            let Some(bot) = super::settings::bot_in(tx, bot_id).await? else {
+                return Ok(None);
+            };
+            if !bot.enabled || read_focus(tx, &focus_key(bot_id)).await?.enabled {
+                return Ok(None);
+            }
+            let active: Option<i64> = tx
+                .query(
+                    "select 1 from assistant_inbox
+                     where bot_id = ? and digest_id = ? and delivered_at is null
+                       and dispatch_started_at is null and delivery is null
+                       and not exists (
+                         select 1 from assistant_inbox started
+                         where started.bot_id = ? and started.digest_id = ?
+                           and started.dispatch_started_at is not null
+                       ) limit 1",
+                )
+                .bind(bot_id)
+                .bind(digest_id)
+                .bind(bot_id)
+                .bind(digest_id)
+                .scalar()
+                .await?;
+            if active.is_none() {
+                return Ok(None);
+            }
+            let (scope, workspace, all, visible) = scope_predicate(&bot);
+            let delete_sql = format!(
+                "delete from assistant_inbox
+                 where bot_id = ? and digest_id = ? and delivered_at is null
+                   and dispatch_started_at is null and ({scope}) = 0"
+            );
+            tx.query(db::sqlx::AssertSqlSafe(delete_sql))
+                .bind(bot_id)
+                .bind(digest_id)
+                .bind(workspace)
+                .bind(all)
+                .bind(visible.clone())
+                .statement()
+                .await?;
+            let fence_sql = format!(
+                "update assistant_inbox set dispatch_started_at = ?
+                 where bot_id = ? and digest_id = ? and delivered_at is null
+                   and dispatch_started_at is null and delivery is null and ({scope}) = 1"
+            );
+            let fenced = tx
+                .query(db::sqlx::AssertSqlSafe(fence_sql))
+                .bind(now_iso())
+                .bind(bot_id)
+                .bind(digest_id)
+                .bind(workspace)
+                .bind(all)
+                .bind(visible.clone())
+                .statement()
+                .await?
+                .rows_affected();
+            if fenced == 0 {
+                return Ok(None);
+            }
+            let payload_sql = format!(
+                "{SELECT} where bot_id = ? and digest_id = ?
+                 and dispatch_started_at is not null and delivered_at is null
+                 and delivery is null and ({scope}) = 1 order by seq"
+            );
+            let rows: Vec<Row> = tx
+                .query(db::sqlx::AssertSqlSafe(payload_sql))
+                .bind(bot_id)
+                .bind(digest_id)
+                .bind(workspace)
+                .bind(all)
+                .bind(visible)
+                .select_as()
+                .await?;
+            Ok(Some(rows.into_iter().map(Row::item).collect()))
+        })
+        .await
 }
 
 /// A digest reached the bot, or may have. Either way it is never sent again.
@@ -573,28 +666,6 @@ pub async fn drop_items(ids: &[String]) -> laravel::Result<u64> {
 
 /// New items always carry an explicit workspace or project scope. Legacy
 /// rows without one are hidden rather than guessed from live process state.
-async fn in_purview(bot: &Bot, item: &Item) -> laravel::Result<bool> {
-    let Some(scope) = item.source_scope.as_deref() else {
-        return Ok(false);
-    };
-    scope_allowed(bot, scope).await
-}
-
-async fn scope_allowed(bot: &Bot, scope: &str) -> laravel::Result<bool> {
-    if scope == "workspace" {
-        return Ok(bot.purview == BotPurview::All);
-    }
-    let Some(project_id) = scope.strip_prefix("project:").filter(|id| !id.is_empty()) else {
-        return Ok(false);
-    };
-    let kind: Option<String> = db::connection(APP_READ)?
-        .query("select kind from projects where id = ?")
-        .bind(project_id)
-        .scalar()
-        .await?;
-    Ok(kind.is_some() && bot.purview.allows(project_id))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
