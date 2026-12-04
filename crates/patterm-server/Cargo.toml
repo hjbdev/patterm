@@ -16,11 +16,13 @@ path = "src/main.rs"
 
 [dependencies]
 patterm-history = { path = "../patterm-history" }
+patterm-mcp-client = { path = "../patterm-mcp-client" }
 patterm-protocol = { workspace = true }
 
 # The vault reads the TypeScript server's AES-256-GCM secrets as they are.
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
 anyhow = { workspace = true }
+async-trait = "0.1.89"
 axum = { workspace = true }
 base64 = { workspace = true }
 bytes = "1.12"
@@ -44,6 +46,7 @@ serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 tokio = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }

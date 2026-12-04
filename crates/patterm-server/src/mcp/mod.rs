@@ -7,6 +7,7 @@
 
 pub mod callers;
 pub mod code_mode;
+pub mod external;
 pub mod listing;
 pub mod permissions;
 pub mod registry;

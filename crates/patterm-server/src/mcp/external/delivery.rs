@@ -1,0 +1,354 @@
+//! The user's MCP servers in each harness's own configuration (TypeScript
+//! `McpDelivery`). Remote servers never carry upstream secrets here: Claude
+//! and Codex reach a managed server through Patterm's HTTP proxy with a
+//! header helper, and Antigravity and OpenCode through the stdio bridge.
+//!
+//! The launch assembles Patterm's own `patterm` entry; these entries join it.
+//! [`Shim`] is Patterm's helper as that harness runs it. Its environment
+//! holds only paths and, for OpenCode, the bridge token, which reaches
+//! OpenCode through its API, never a process's arguments.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use patterm_mcp_client::{ServerConfig, Transport};
+use serde_json::{Map, Value, json};
+
+/// A public marker, never a credential. Supplying a bearer turns off Codex's
+/// own OAuth lookup; the helper authenticates the proxy in its own header.
+pub const CODEX_PROXY_ENV: (&str, &str) = ("PATTERM_MCP_PROXY", "patterm-managed");
+
+/// Patterm's helper, reused in another mode.
+#[derive(Clone, Debug)]
+pub struct Shim {
+    pub command: String,
+    /// The helper's environment: the socket and the identity file's path,
+    /// or OpenCode's bridge token.
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Bridge,
+    Exec,
+    ProxyHeaders,
+}
+
+impl Mode {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Bridge => "--mcp-bridge",
+            Self::Exec => "--mcp-exec",
+            Self::ProxyHeaders => "--mcp-proxy-headers",
+        }
+    }
+}
+
+impl Shim {
+    fn args(&self, mode: Mode, server_id: &str) -> Vec<String> {
+        vec![mode.flag().to_owned(), server_id.to_owned()]
+    }
+
+    /// A header helper as Claude and Codex run it, through `sh -c`. Neither
+    /// gives the helper the server's environment, so it sets its own.
+    fn headers_helper(&self, server_id: &str) -> String {
+        self.env
+            .iter()
+            .map(|(key, value)| format!("{key}={}", shell_quote(value)))
+            .chain(
+                std::iter::once(self.command.as_str())
+                    .chain([Mode::ProxyHeaders.flag(), server_id])
+                    .map(shell_quote),
+            )
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// The proxy URL for one server.
+fn proxied(proxy: &str, server_id: &str) -> String {
+    format!(
+        "{proxy}/{}",
+        percent_encoding::utf8_percent_encode(server_id, percent_encoding::NON_ALPHANUMERIC)
+    )
+}
+
+/// Claude's `mcpServers` entries, by name. With `http_native` off (for
+/// Antigravity), remote servers with managed headers use the stdio bridge.
+pub fn claude_servers(
+    servers: &[ServerConfig],
+    shim: &Shim,
+    proxy: Option<&str>,
+    http_native: bool,
+) -> Map<String, Value> {
+    servers
+        .iter()
+        .map(|server| {
+            let entry = match &server.transport {
+                Transport::Stdio { command, args, env } => {
+                    json!({ "command": command, "args": args, "env": env })
+                }
+                Transport::Http { url, .. } if http_native && !server.managed_headers() => {
+                    json!({ "type": "http", "url": url })
+                }
+                Transport::Http { .. } => match proxy.filter(|_| http_native) {
+                    Some(proxy) => json!({
+                        "type": "http",
+                        "url": proxied(proxy, &server.id),
+                        "headersHelper": shim.headers_helper(&server.id),
+                    }),
+                    None => json!({
+                        "command": shim.command,
+                        "args": shim.args(Mode::Bridge, &server.id),
+                        "env": shim.env,
+                    }),
+                },
+            };
+            (server.name.clone(), entry)
+        })
+        .collect()
+}
+
+/// Antigravity's ACP `mcpServers`: stdio only, so remote servers use the
+/// bridge.
+pub fn agy_servers(servers: &[ServerConfig], shim: &Shim) -> Vec<Value> {
+    claude_servers(servers, shim, None, false)
+        .into_iter()
+        .map(|(name, entry)| {
+            let env: Vec<Value> = entry["env"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect();
+            json!({ "name": name, "command": entry["command"], "args": entry["args"], "env": env })
+        })
+        .collect()
+}
+
+/// OpenCode's configs, by name. It takes unmanaged remote servers natively
+/// and bridges the rest.
+pub fn opencode_servers(servers: &[ServerConfig], shim: &Shim) -> Vec<(String, Value)> {
+    servers
+        .iter()
+        .map(|server| {
+            let config = match &server.transport {
+                Transport::Stdio { command, args, env } => json!({
+                    "type": "local",
+                    "command": std::iter::once(command).chain(args).collect::<Vec<_>>(),
+                    "environment": env,
+                    "disabled": false,
+                }),
+                Transport::Http { url, .. } if !server.managed_headers() => {
+                    json!({ "type": "remote", "url": url, "disabled": false })
+                }
+                Transport::Http { .. } => json!({
+                    "type": "local",
+                    "command": std::iter::once(shim.command.clone())
+                        .chain(shim.args(Mode::Bridge, &server.id))
+                        .collect::<Vec<_>>(),
+                    "environment": shim.env,
+                    "disabled": false,
+                }),
+            };
+            (server.name.clone(), config)
+        })
+        .collect()
+}
+
+/// Names and transports in Codex's own `config.toml` layers, read only.
+#[derive(Debug, Default)]
+pub struct CodexNative {
+    transports: HashMap<String, BTreeSet<&'static str>>,
+    names: BTreeSet<String>,
+}
+
+impl CodexNative {
+    /// The system, user and project layers, as Codex merges them.
+    pub fn read(codex_home: &Path, cwd: Option<&Path>) -> Self {
+        let mut native = Self::default();
+        let mut seen = BTreeSet::new();
+        let system = Path::new("/etc/codex");
+        let mut files = vec![
+            system.join("config.toml"),
+            system.join("managed_config.toml"),
+            codex_home.join("config.toml"),
+        ];
+        if let Some(cwd) = cwd {
+            let mut project: Vec<PathBuf> = cwd
+                .ancestors()
+                .map(|directory| directory.join(".codex").join("config.toml"))
+                .collect();
+            project.reverse();
+            files.extend(project);
+        }
+        for file in files {
+            if seen.insert(file.clone()) {
+                native.ingest(&file);
+            }
+        }
+        native
+    }
+
+    fn ingest(&mut self, file: &Path) {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return;
+        };
+        let Ok(parsed) = text.parse::<toml::Table>() else {
+            return;
+        };
+        let Some(servers) = parsed.get("mcp_servers").and_then(toml::Value::as_table) else {
+            return;
+        };
+        for (name, entry) in servers {
+            self.names.insert(name.clone());
+            let Some(entry) = entry.as_table() else {
+                continue;
+            };
+            let given = |key: &str| {
+                entry
+                    .get(key)
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty())
+            };
+            let found: Vec<&'static str> = [("url", "http"), ("command", "stdio")]
+                .into_iter()
+                .filter(|(key, _)| given(key))
+                .map(|(_, transport)| transport)
+                .collect();
+            if !found.is_empty() {
+                self.transports
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(found);
+            }
+        }
+    }
+}
+
+/// Codex's `-c` overrides. They reach `ps` and Patterm's process records,
+/// so nothing here is secret: a local server with environment runs through
+/// `--mcp-exec`, which fetches it from Patterm, and the helper reads the
+/// socket and identity file's path from app-server's environment by name.
+/// `enabled = true` wins over a same-named native entry that is turned
+/// off. A native entry with the other transport would merge `command` and
+/// `url` field by field, so Patterm's server goes under `patterm_<name>`.
+pub fn codex_overrides(
+    servers: &[ServerConfig],
+    shim: &Shim,
+    proxy: Option<&str>,
+    native: &CodexNative,
+) -> Result<Vec<String>, String> {
+    let mut used: BTreeSet<String> = std::iter::once("patterm".to_owned())
+        .chain(servers.iter().map(|server| server.name.clone()))
+        .chain(native.names.iter().cloned())
+        .collect();
+    let mut overrides = Vec::new();
+    for server in servers {
+        let transport = match server.transport {
+            Transport::Stdio { .. } => "stdio",
+            Transport::Http { .. } => "http",
+        };
+        let collides = native
+            .transports
+            .get(&server.name)
+            .is_some_and(|found| found.iter().any(|other| *other != transport));
+        let name = if collides {
+            unique_name(&server.name, &mut used)
+        } else {
+            server.name.clone()
+        };
+        let key = format!("mcp_servers.{name}");
+        match &server.transport {
+            Transport::Http { .. } => {
+                let proxy = proxy.ok_or("Patterm's MCP HTTP proxy is unavailable")?;
+                overrides.extend([
+                    format!("{key}.url={}", toml_string(&proxied(proxy, &server.id))),
+                    format!("{key}.enabled=true"),
+                    format!("{key}.bearer_token_env_var={}", toml_string(CODEX_PROXY_ENV.0)),
+                    format!(
+                        "{key}.http_headers_helper={}",
+                        toml_string(&shim.headers_helper(&server.id))
+                    ),
+                ]);
+            }
+            Transport::Stdio { command, args, env } if env.is_empty() => overrides.extend([
+                format!("{key}.command={}", toml_string(command)),
+                format!("{key}.args={}", toml_array(args)),
+                format!("{key}.enabled=true"),
+            ]),
+            Transport::Stdio { .. } => overrides.extend([
+                format!("{key}.command={}", toml_string(&shim.command)),
+                format!("{key}.args={}", toml_array(&shim.args(Mode::Exec, &server.id))),
+                format!(
+                    "{key}.env_vars={}",
+                    toml_array(&shim.env.keys().cloned().collect::<Vec<_>>())
+                ),
+                format!("{key}.enabled=true"),
+            ]),
+        }
+    }
+    Ok(overrides)
+}
+
+fn unique_name(name: &str, used: &mut BTreeSet<String>) -> String {
+    let mut candidate = format!("patterm_{name}");
+    let mut index = 2;
+    while used.contains(&candidate) {
+        candidate = format!("patterm_{name}_{index}");
+        index += 1;
+    }
+    used.insert(candidate.clone());
+    candidate
+}
+
+/// TOML basic strings take JSON's escapes for every character JSON escapes.
+fn toml_string(value: &str) -> String {
+    Value::String(value.to_owned()).to_string()
+}
+
+fn toml_array(values: &[String]) -> String {
+    format!(
+        "[{}]",
+        values
+            .iter()
+            .map(|value| toml_string(value))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn shell_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+    if plain {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+}
+
+/// What Patterm tells the user when Codex couldn't start one of these.
+/// Patterm owns their sign-in, so Codex's own login advice never applies.
+pub fn codex_startup_notice(server: &ServerConfig, error: &str) -> (String, String) {
+    let reason = if error.is_empty() {
+        "Codex could not start this MCP server."
+    } else {
+        error
+    };
+    static AUTH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)oauth|authenticat|not logged in|refresh|sign.?in").expect("valid")
+    });
+    let auth = matches!(server.transport, Transport::Http { .. }) && AUTH.is_match(error);
+    let body = if auth {
+        format!(
+            "Test {} in Patterm's MCP server settings and sign in there if needed, then restart the agent.",
+            server.name
+        )
+    } else {
+        format!("{reason}\n\nThe agent runs without its tools until it restarts.")
+    };
+    (format!("{} did not start in Codex", server.name), body)
+}
