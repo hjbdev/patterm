@@ -140,6 +140,15 @@ export type InputCapabilities = { steering: boolean, nativeQueue: boolean, confi
 export type InteractionCapabilities = { permissions: boolean, questions: boolean, forms: boolean, };
 
 /**
+ * OpenCode's shared server, restarted with the installed CLI.
+ */
+export type OpenCodeServiceRestarted = {
+/**
+ * The version the server runs now, which matches the CLI's.
+ */
+version: string, };
+
+/**
  * The little character that stands for a preset in the launch menu. Every
  * part names one the client knows how to draw.
  */

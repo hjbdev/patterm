@@ -5,6 +5,7 @@
 //! - `GET /api/harnesses`, `POST /api/harnesses/discover`
 //! - `GET` and `PUT /api/settings/harness-presets`
 //! - `GET /api/harnesses/models`, `POST /api/harnesses/models/refresh`
+//! - `POST /api/harnesses/opencode/restart` (`opencode_service_restart`)
 //! - `GET /api/transcript-images/{sha256}`
 
 use axum::http::StatusCode;
@@ -12,7 +13,8 @@ use laravel::container::Inject;
 use laravel::http::Json;
 use laravel::routing::{Params, Router};
 use patterm_protocol::harnesses::{
-    Discovery, HarnessList, HarnessModelCatalog, HarnessPresetSettings, TranscriptImage,
+    Discovery, HarnessList, HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted,
+    TranscriptImage,
 };
 
 use super::ApiJson;
@@ -26,6 +28,7 @@ pub fn routes(route: &mut Router) {
     route.post("/harnesses/discover", discover);
     route.get("/harnesses/models", models);
     route.post("/harnesses/models/refresh", refresh_models);
+    route.post("/harnesses/opencode/restart", restart_opencode);
     route.get("/settings/harness-presets", presets);
     route.put("/settings/harness-presets", replace_presets);
     route.get("/transcript-images/{sha256}", transcript_image);
@@ -50,6 +53,11 @@ async fn refresh_models(
     catalog: Inject<ModelCatalog>,
 ) -> laravel::Result<Json<HarnessModelCatalog>> {
     Ok(Json(catalog.refresh().await?))
+}
+
+/// Interrupts every running OpenCode turn, including outside Patterm.
+async fn restart_opencode() -> laravel::Result<Json<OpenCodeServiceRestarted>> {
+    Ok(Json(crate::agents::opencode::restart_service().await?))
 }
 
 async fn presets() -> laravel::Result<Json<HarnessPresetSettings>> {

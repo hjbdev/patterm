@@ -653,6 +653,15 @@ async fn record_started(
 /// Keeps the launch fields a session changed (`SessionInfo::saved`) for
 /// its next launch, and the model, effort and tier the workbench shows.
 pub async fn save_settings(session_id: &str, saved: &serde_json::Value) -> laravel::Result<()> {
+    // OpenCode's tracked prompts keep their own table, by native session.
+    let mut saved = saved.clone();
+    if let Some(tracked) = saved
+        .as_object_mut()
+        .and_then(|saved| saved.remove("tracked"))
+        && let Err(error) = super::opencode::save(session_id, tracked).await
+    {
+        tracing::warn!(%error, session_id, "OpenCode's tracked prompts could not be saved");
+    }
     let text = |key: &str| saved.get(key).and_then(serde_json::Value::as_str);
     db::connection(APP)?
         .query(

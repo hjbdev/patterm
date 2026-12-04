@@ -363,7 +363,7 @@ import { conversationFailure } from '../lib/conversationFailure';
 import { harnessLabel } from '../lib/harnessLabels';
 import { isOpenCodeVersionMismatch, OPENCODE_VERSION_MISMATCH } from '../../../app/Services/OpenCodeServiceErrors';
 import { agentWrite, canStream, onConversationEvents, readControls as readAgentControls, readConversation as readAgentConversation, readDelivery, readOlder, subscribeControl, subscribeConversation, typedAgentApi, type AgentEventBatch, type AgentStreamEvent } from '../lib/agentConversation';
-import type { AgentOperation, AgentOperations } from '../api/client';
+import { harnessApi, type AgentOperation, type AgentOperations } from '../api/client';
 
 // `embedded` conversations live outside the workbench main area, such as a routine run's dialog.
 // `onLaunched` is a prop rather than an emit: /new and /resume close this tab
@@ -1187,7 +1187,7 @@ async function recoverOpenCode(): Promise<void> {
       if (token !== generation) return;
       if (!controlling.value) throw new Error('Take control of this agent before recovering it.');
     }
-    await window.patterm.call('opencode_service_restart', {});
+    await harnessApi.restartOpenCode();
     if (token !== generation) return;
   } catch (cause) {
     if (token === generation) error.value = cause instanceof Error ? cause.message : String(cause);

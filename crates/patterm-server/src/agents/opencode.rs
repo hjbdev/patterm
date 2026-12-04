@@ -1,5 +1,6 @@
-//! The server's half of OpenCode prompt tracking (TypeScript
-//! `OpenCodeServerService`'s `opencode_pending_prompts`).
+//! The server's half of OpenCode: prompt tracking (TypeScript
+//! `OpenCodeServerService`'s `opencode_pending_prompts`) and restarting its
+//! shared server ([`restart_service`]).
 //!
 //! OpenCode accepts a prompt into its inbox and shows it in the transcript
 //! only at the next step boundary. The host tracks each accepted prompt
@@ -10,23 +11,28 @@
 //! session, so a restarted or resumed agent goes on settling them
 //! (`OpenCodeLaunch::tracked`).
 //!
-//! The list is saved after every prompt outcome, queue change and delivery
-//! check, and when a turn ends, where the host settles against a fresh
-//! read. Saving is best effort, as in TypeScript: the prompt was admitted
-//! whatever happens to its tracking.
+//! The host sends the list in `SessionInfo::saved` (`{ tracked: [...] }`)
+//! whenever it changes, and `launch::save_settings` hands it here. Saving
+//! is best effort, as in TypeScript: the prompt was admitted whatever
+//! happens to its tracking.
 //!
 //! The prompt ledger needs nothing from it: a dropped prompt's submission
 //! stays accepted, as in TypeScript, and the user resends or dismisses it
 //! from the queue.
 
-use laravel::db;
-use laravel::event::Event;
-use patterm_protocol::harness_host::{Command, TrackedPrompt, TrackedState};
+use std::path::PathBuf;
 
-use super::Agents;
+use laravel::db;
+use laravel::http::StatusCode;
+use patterm_protocol::harness_host::{OpenCodeRestart, TrackedPrompt, TrackedState};
+use patterm_protocol::harnesses::OpenCodeServiceRestarted;
+
+use super::delivery::Helper;
+use crate::config::ServerConfig;
 use crate::database::{APP, APP_READ};
-use crate::events::ActivityChanged;
 use crate::harness::Harnesses;
+use crate::hosts::{Supervisor, child_environment};
+use crate::timeline::{Actor, TimelineEvent};
 
 /// Accepted prompts tracked per native session until the transcript shows
 /// them.
@@ -64,46 +70,23 @@ pub async fn tracked(native_session_id: &str) -> laravel::Result<Vec<TrackedProm
         .collect())
 }
 
-/// Saves the host's tracked prompts for an OpenCode agent in the
-/// background. Other harnesses, and agents no host holds, have none.
-pub fn save_later(agents: &Agents, process_id: &str) {
-    let Some(session_id) = agents.session_of(process_id) else {
-        return;
-    };
-    let process_id = process_id.to_owned();
-    laravel::task::spawn(async move {
-        if let Err(error) = save(&process_id, &session_id).await {
-            tracing::debug!(%error, process = process_id, "OpenCode's tracked prompts could not be saved");
-        }
-    });
-}
-
-async fn save(process_id: &str, session_id: &str) -> laravel::Result<()> {
-    let Some(native) = native_session(process_id).await? else {
+/// Saves the prompts an OpenCode session reported tracking, under its
+/// native session. Sessions of other harnesses have none.
+pub async fn save(session_id: &str, tracked: serde_json::Value) -> laravel::Result<()> {
+    let prompts: Vec<TrackedPrompt> = serde_json::from_value(tracked)?;
+    let _saving = SAVING.lock().await;
+    let row = db::connection(APP_READ)?
+        .query(
+            "select process_id, resume_id from sessions
+             where id = ? and harness = 'opencode' and resume_id is not null",
+        )
+        .bind(session_id)
+        .select_one_as::<(String, String)>()
+        .await?;
+    let Some((process_id, native)) = row else {
         return Ok(());
     };
-    let _saving = SAVING.lock().await;
-    let value = laravel::resolve::<Harnesses>()
-        .await?
-        .command(session_id, Command::Tracked)
-        .await
-        .map_err(|error| laravel::Error::msg(error.to_string()))?;
-    let prompts: Vec<TrackedPrompt> = serde_json::from_value(value)?;
-    replace(process_id, &native, &prompts).await
-}
-
-/// The native session of a live OpenCode agent.
-async fn native_session(process_id: &str) -> laravel::Result<Option<String>> {
-    db::connection(APP_READ)?
-        .query(
-            "select resume_id from sessions
-             where process_id = ? and harness = 'opencode' and exited_at is null
-               and resume_id is not null
-             order by started_at desc limit 1",
-        )
-        .bind(process_id)
-        .scalar()
-        .await
+    replace(&process_id, &native, &prompts).await
 }
 
 /// The host's list replaces the saved one: prompts it no longer tracks
@@ -166,10 +149,53 @@ async fn replace(process_id: &str, native: &str, prompts: &[TrackedPrompt]) -> l
         .await
 }
 
-/// A turn that ends has been read afresh: what the host settled against
-/// that read is saved.
-pub async fn turn_ended(event: Event<ActivityChanged>, agents: laravel::container::Inject<Agents>) {
-    if matches!(event.activity.as_str(), "idle" | "error") {
-        save_later(&agents, &event.process_id);
+/// Restarts OpenCode's shared background server with the installed CLI, so
+/// a launch blocked by a CLI and server version mismatch can go ahead
+/// (TypeScript `RestartOpenCodeServiceAction`). It interrupts every running
+/// turn on that server, including sessions outside Patterm; Patterm's own
+/// sessions reconnect their streams.
+pub async fn restart_service() -> laravel::Result<OpenCodeServiceRestarted> {
+    let executable: Option<String> = db::connection(APP_READ)?
+        .query(
+            "select executable_path from harness_installations
+             where harness = 'opencode' and status = 'available'
+             order by last_checked_at desc limit 1",
+        )
+        .scalar()
+        .await?;
+    let Some(executable) = executable.filter(|path| !path.is_empty()) else {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "OpenCode is not installed",
+        ));
+    };
+    let config = laravel::resolve::<ServerConfig>().await?;
+    let supervisor = laravel::resolve::<Supervisor>().await?;
+    let helper = Helper::of(&config);
+    let daemon =
+        super::launch::opencode_daemon(&config, &helper, child_environment().into_iter().collect());
+    let restarted = laravel::resolve::<Harnesses>()
+        .await?
+        .opencode_restart(
+            &supervisor,
+            OpenCodeRestart {
+                executable: PathBuf::from(executable),
+                daemon,
+            },
+        )
+        .await
+        .map_err(|error| laravel::abort_with(StatusCode::CONFLICT, error.to_string()))?;
+    TimelineEvent {
+        event_type: "opencode.service_restarted",
+        project_id: None,
+        session_id: None,
+        process_id: None,
+        actor: &Actor::user(),
+        metadata: serde_json::json!({ "version": restarted.version }),
     }
+    .append()
+    .await?;
+    Ok(OpenCodeServiceRestarted {
+        version: restarted.version,
+    })
 }

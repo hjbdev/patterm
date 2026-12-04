@@ -139,6 +139,8 @@ function createHarness({ processId = 'process_a', exited = false, restartable = 
     },
     ...helpers,
     ...agentApiFor(windowMock),
+    // The restart is a typed route; recorded with the tool calls it replaced.
+    harnessApi: { restartOpenCode: () => windowMock.patterm.call('opencode_service_restart', {}) },
     readAgentConversation: (...args) => { globalThis.window = windowMock; return agentApi.readConversation(...args); },
     readAgentControls: (...args) => { globalThis.window = windowMock; return agentApi.readControls(...args); }
   };

@@ -6,7 +6,8 @@ import type { OlderPage } from './generated/conversation';
 import type { ApiError } from './generated/error';
 import type { LaunchAgent, LaunchedAgent } from './generated/agents';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
-import type { HarnessModelCatalog, HarnessPresetSettings, TranscriptImage } from './generated/harnesses';
+import type { CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, NotificationPage, NotificationRead, NotificationResolve, NotificationState, NotificationsUpdated } from './generated/notifications';
+import type { HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted, TranscriptImage } from './generated/harnesses';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
@@ -113,6 +114,9 @@ export const harnessApi = {
   updatePresets: (value: HarnessPresetSettings) => apiRequest<HarnessPresetSettings>('PUT', '/api/settings/harness-presets', value),
   models: () => apiRequest<HarnessModelCatalog>('GET', '/api/harnesses/models'),
   refreshModels: () => apiRequest<HarnessModelCatalog>('POST', '/api/harnesses/models/refresh'),
+  // Restarts OpenCode's shared server with the installed CLI, interrupting
+  // every running OpenCode turn.
+  restartOpenCode: () => apiRequest<OpenCodeServiceRestarted>('POST', '/api/harnesses/opencode/restart'),
   // A stored Integrated transcript image by its hash.
   transcriptImage: (sha256: string) => apiRequest<TranscriptImage>('GET', `/api/transcript-images/${id(sha256)}`)
 };

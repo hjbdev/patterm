@@ -102,6 +102,7 @@ fn export_bindings() {
             harnesses::HarnessProviderCatalog,
             harnesses::CatalogProviders,
             harnesses::HarnessModelCatalog,
+            harnesses::OpenCodeServiceRestarted,
             harnesses::TranscriptImage,
             palette::CommandContext,
             palette::CommandList,

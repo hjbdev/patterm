@@ -786,6 +786,14 @@ impl CatalogProviders {
     }
 }
 
+/// OpenCode's shared server, restarted with the installed CLI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "harnesses.ts")]
+pub struct OpenCodeServiceRestarted {
+    /// The version the server runs now, which matches the CLI's.
+    pub version: String,
+}
+
 /// Every harness's cached models (`harness.models.v1`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default)]

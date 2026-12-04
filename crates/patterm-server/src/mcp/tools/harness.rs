@@ -5,7 +5,8 @@
 //! service.
 
 use patterm_protocol::harnesses::{
-    Discovery, HarnessList, HarnessModelCatalog, HarnessPresetSettings, TranscriptImage,
+    Discovery, HarnessList, HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted,
+    TranscriptImage,
 };
 use patterm_protocol::settings::IdleCompactionSettings;
 use schemars::JsonSchema;
@@ -172,6 +173,20 @@ pub fn register(registry: &mut Registry) {
         .handle(
             async |_call: Call, _args: NoArgs| -> laravel::Result<HarnessModelCatalog> {
                 laravel::resolve::<ModelCatalog>().await?.refresh().await
+            },
+        );
+
+    registry
+        .tool(
+            "opencode_service_restart",
+            "harness",
+            "Restart OpenCode's shared background server with the installed CLI. Interrupts every running OpenCode turn, including sessions outside Patterm.",
+        )
+        .hidden()
+        .changes(&[])
+        .handle(
+            async |_call: Call, _args: NoArgs| -> laravel::Result<OpenCodeServiceRestarted> {
+                crate::agents::opencode::restart_service().await
             },
         );
 

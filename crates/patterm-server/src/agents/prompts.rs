@@ -326,12 +326,7 @@ impl Agents {
         resolved: &Resolved,
         hash: Option<&str>,
     ) -> laravel::Result<AgentSent> {
-        let sent = self.native_send(process_id, message_id, resolved).await;
-        if matches!(sent, Ok(()) | Err(Failed::Uncertain(_))) {
-            // OpenCode tracks what it accepted, or may have.
-            super::opencode::save_later(self, process_id);
-        }
-        match sent {
+        match self.native_send(process_id, message_id, resolved).await {
             Ok(()) => {
                 let sent = accepted(message_id);
                 self.admitted(process_id, resolved).await;
@@ -800,10 +795,8 @@ impl Agents {
                 steer,
             },
         )
-        .await?;
-        // A cancelled or dismissed OpenCode prompt is no longer tracked.
-        super::opencode::save_later(self, process_id);
-        Ok(())
+        .await
+        .map(drop)
     }
 
     /// Native evidence that a prompt arrived. Absence from one read is
@@ -815,8 +808,6 @@ impl Agents {
     ) -> laravel::Result<DeliveryState> {
         self.live(process_id)?;
         let state = self.confirm_delivery(process_id, message_id).await;
-        // OpenCode settles an uncertain send found arrived or waiting.
-        super::opencode::save_later(self, process_id);
         if state == DeliveryState::Accepted {
             self.settle_unconfirmed(process_id, message_id).await?;
         }
