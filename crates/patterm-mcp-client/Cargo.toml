@@ -1,0 +1,25 @@
+[package]
+name = "patterm-mcp-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Patterm's client for the user's external MCP servers: OAuth sign-in and
+# refresh, and connections through rmcp. Storage stays with the server,
+# behind `CredentialStore`.
+
+[dependencies]
+async-trait = "0.1.89"
+rmcp = { version = "=3.12.1", default-features = false, features = ["client", "auth", "reqwest", "transport-streamable-http-client-reqwest", "transport-child-process", "elicitation"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2.5"
+
+[lints]
+workspace = true
