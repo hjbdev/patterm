@@ -248,9 +248,15 @@ struct Relay<'a> {
 
 impl Relay<'_> {
     async fn send(&self, op: &str, args: Value) -> Result<Value, String> {
-        let reply = self
+        self.send_on(op, args).await.map(|(reply, _)| reply)
+    }
+
+    /// Also gives the link generation that answered, to fence what the
+    /// reply grants on it.
+    async fn send_on(&self, op: &str, args: Value) -> Result<(Value, u64), String> {
+        let (reply, generation) = self
             .peers
-            .request(
+            .request_on(
                 self.host_id,
                 "client.socket",
                 Some(json!({ "op": op, "args": self.view.unqualify(args) })),
@@ -258,7 +264,13 @@ impl Relay<'_> {
             )
             .await
             .map_err(|error| socket_message(error, self.name))?;
-        Ok(self.view.qualify(reply))
+        Ok((self.view.qualify(reply), generation))
+    }
+
+    /// Whether the generation that answered is still the host's link: once
+    /// it closes, the other host has forgotten what it granted on it.
+    fn current(&self, generation: u64) -> bool {
+        self.peers.generation(self.host_id) == Some(generation)
     }
 
     /// The other host says whether this host may control its process; this
@@ -291,8 +303,8 @@ impl Relay<'_> {
             }
         }
         terminals::watch(self.peers, &process_id);
-        let subscribed = self.send("patterm:terminal:subscribe", subscribe).await;
-        let reply = match subscribed {
+        let subscribed = self.send_on("patterm:terminal:subscribe", subscribe).await;
+        let (reply, generation) = match subscribed {
             Ok(reply) => reply,
             Err(error) => {
                 if added {
@@ -301,8 +313,11 @@ impl Relay<'_> {
                 return Err(error);
             }
         };
+        // A reply from a link that has since closed grants nothing; the
+        // reconnect subscribes again.
         let granted = wants_control
             && reply["controlling"] == Value::Bool(true)
+            && self.current(generation)
             && sockets.grant_remote(caller.client, &process_id);
         let resized = granted && reply["resized"] == Value::Bool(true);
         Ok(json!({
@@ -321,11 +336,15 @@ impl Relay<'_> {
         if !caller.sockets.subscribed(&process_id) {
             return Err("Subscribe before taking terminal control".to_owned());
         }
-        self.send(
-            "patterm:terminal:take-control",
-            json!({ "process_id": process_id }),
-        )
-        .await?;
+        let (_, generation) = self
+            .send_on(
+                "patterm:terminal:take-control",
+                json!({ "process_id": process_id }),
+            )
+            .await?;
+        if !self.current(generation) {
+            return Err(PeerError::Closed.message(self.name));
+        }
         caller
             .sockets
             .take_control(caller.client, &process_id)

@@ -1241,9 +1241,8 @@ impl Peers {
         lock(&self.inner.lanes).retain(|(host_id, generation, _), _| {
             host_id != &link.host_id || *generation != link.generation
         });
-        if current {
-            crate::relay::disconnected(self, &link.host_id);
-        }
+        // Also for a generation `retire` already removed.
+        crate::relay::disconnected(self, &link.host_id, link.generation);
         if current && !self.has_dialer(&link.host_id) {
             self.set_status(&link.host_id, PeerLinkState::Offline, None)
                 .await;

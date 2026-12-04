@@ -231,7 +231,7 @@ pub fn control_lost(peers: &Peers, host_id: &str, payload: Option<&Value>) {
     if payload.is_some_and(|payload| payload["controlling"] == Value::Bool(true)) {
         return;
     }
-    let Some(name) = peers.relay().lock().connected.get(host_id).cloned() else {
+    let Some(name) = super::name_of(peers, host_id) else {
         return;
     };
     sockets.revoke(&format!("{name}:{process_id}"));
@@ -242,7 +242,7 @@ pub fn lifecycle(peers: &Peers, host_id: &str, payload: Option<Value>) {
     let (Some(sockets), Some(payload)) = (peers.relay().sockets().cloned(), payload) else {
         return;
     };
-    let Some(name) = peers.relay().lock().connected.get(host_id).cloned() else {
+    let Some(name) = super::name_of(peers, host_id) else {
         return;
     };
     let Some(process_id) = payload["processId"].as_str() else {
@@ -269,7 +269,7 @@ pub fn client_request(peers: &Peers, host_id: &str, payload: Option<Value>) {
     let (Some(sockets), Some(payload)) = (peers.relay().sockets().cloned(), payload) else {
         return;
     };
-    let Some(name) = peers.relay().lock().connected.get(host_id).cloned() else {
+    let Some(name) = super::name_of(peers, host_id) else {
         return;
     };
     let (Some(process_id), Some(text)) = (payload["processId"].as_str(), payload["text"].as_str()) else {
@@ -320,7 +320,7 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
     let Some(sockets) = peers.relay().sockets().cloned() else {
         return;
     };
-    let Some(name) = peers.relay().lock().connected.get(host_id).cloned() else {
+    let Some(name) = super::name_of(peers, host_id) else {
         return;
     };
     let prefix = format!("{name}:");
@@ -333,8 +333,9 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
         // in step.
         watch(peers, &qualified);
         let reply = peers
-            .request(
+            .request_via(
                 host_id,
+                generation,
                 "client.socket",
                 Some(json!({
                     "op": "patterm:terminal:subscribe",
@@ -349,6 +350,7 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
                 // has left, to one still watching.
                 let previous = peers.relay().lock().regrant.remove(&qualified);
                 if reply["controlling"] == Value::Bool(true)
+                    && peers.generation(host_id) == Some(generation)
                     && !sockets.controlled(&qualified)
                     && !previous.is_some_and(|previous| sockets.grant_remote(previous, &qualified))
                 {

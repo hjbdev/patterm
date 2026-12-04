@@ -59,8 +59,9 @@ struct Inner {
     /// This host's client for each paired host's link generation
     /// (`serve`), by host ID.
     peer_clients: HashMap<String, (u64, ClientId)>,
-    /// Connected hosts' names, by host ID, as their hellos gave them.
-    connected: HashMap<String, String>,
+    /// Connected hosts' names and link generations, by host ID, as their
+    /// hellos gave them.
+    connected: HashMap<String, (String, u64)>,
     /// Paired hosts by name, and this host's name, read at most every
     /// [`NAMES_TTL`].
     names: Option<(Instant, Names)>,
@@ -113,7 +114,7 @@ pub fn connected(peers: &Peers, host_id: &str, name: &str, generation: u64) {
         let mut inner = peers.relay().lock();
         inner
             .connected
-            .insert(host_id.to_owned(), name.to_owned());
+            .insert(host_id.to_owned(), (name.to_owned(), generation));
         inner.names = None;
     }
     let peers = peers.clone();
@@ -124,14 +125,19 @@ pub fn connected(peers: &Peers, host_id: &str, name: &str, generation: u64) {
     });
 }
 
-/// The host's current generation closed. What it held here is dropped:
-/// its records leave the workbench, and this host's browsers lose control
-/// of its processes.
-pub fn disconnected(peers: &Peers, host_id: &str) {
+/// A link generation closed, whether it ended or was retired by an unpair
+/// or re-pair. If it is the one this host last connected, what it held
+/// here is dropped: its records leave the workbench, and this host's
+/// browsers lose control of its processes. A newer generation keeps its
+/// own.
+pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
     let name = {
         let mut inner = peers.relay().lock();
+        if inner.connected.get(host_id).map(|(_, current)| *current) != Some(generation) {
+            return;
+        }
         inner.names = None;
-        inner.connected.remove(host_id)
+        inner.connected.remove(host_id).map(|(name, _)| name)
     };
     workbench::forget(peers, host_id);
     if let Some(name) = name {
@@ -139,9 +145,19 @@ pub fn disconnected(peers: &Peers, host_id: &str) {
     }
 }
 
+/// A connected host's name.
+pub(crate) fn name_of(peers: &Peers, host_id: &str) -> Option<String> {
+    peers
+        .relay()
+        .lock()
+        .connected
+        .get(host_id)
+        .map(|(name, _)| name.clone())
+}
+
 /// A binary frame from a connected host, in arrival order.
 pub fn receive_frame(peers: &Peers, host_id: &str, frame: Bytes) {
-    let name = peers.relay().lock().connected.get(host_id).cloned();
+    let name = name_of(peers, host_id);
     if let Some(name) = name {
         terminals::receive(peers, host_id, &name, frame);
     }

@@ -77,7 +77,13 @@ pub async fn refresh(peers: &Peers, host_id: &str) {
     }
 }
 
+/// One read, on the host's link generation now. What it brings applies
+/// only while that generation is current, so a late reply can't put back
+/// records its link's close removed.
 async fn read(peers: &Peers, host_id: &str) -> Result<bool, crate::pairing::PeerError> {
+    let Some(generation) = peers.generation(host_id) else {
+        return Ok(false);
+    };
     let since = {
         let state = peers.relay();
         let inner = state.lock();
@@ -88,25 +94,23 @@ async fn read(peers: &Peers, host_id: &str) -> Result<bool, crate::pairing::Peer
             .map_or(Value::Null, |remote| json!({ "epoch": remote.epoch, "version": remote.version }))
     };
     let (workbench, bots) = tokio::join!(
-        peers.request(host_id, "workbench.read", Some(json!({ "bots": true, "since": since })), READ_TIMEOUT),
-        peers.request(host_id, "bots.read", None, READ_TIMEOUT),
+        peers.request_via(host_id, generation, "workbench.read", Some(json!({ "bots": true, "since": since })), READ_TIMEOUT),
+        peers.request_via(host_id, generation, "bots.read", None, READ_TIMEOUT),
     );
     let workbench = workbench?;
-    if !peers.connected(host_id) {
-        return Ok(false);
-    }
-    let mut changed = match apply(peers, host_id, &workbench) {
+    let mut changed = match apply(peers, host_id, generation, &workbench) {
         Applied::Resync => {
             peers.relay().lock().workbenches.hosts.remove(host_id);
             let full = peers
-                .request(
+                .request_via(
                     host_id,
+                    generation,
                     "workbench.read",
                     Some(json!({ "bots": true, "since": null })),
                     READ_TIMEOUT,
                 )
                 .await?;
-            peers.connected(host_id) && matches!(apply(peers, host_id, &full), Applied::Changed)
+            matches!(apply(peers, host_id, generation, &full), Applied::Changed)
         }
         Applied::Changed => true,
         Applied::Unchanged => false,
@@ -118,6 +122,9 @@ async fn read(peers: &Peers, host_id: &str) -> Result<bool, crate::pairing::Peer
     let bots_changed = {
         let state = peers.relay();
         let mut inner = state.lock();
+        if peers.generation(host_id) != Some(generation) {
+            return Ok(changed);
+        }
         let previous = inner.workbenches.bots.get(host_id).cloned().unwrap_or_default();
         if bots.is_empty() {
             inner.workbenches.bots.remove(host_id);
@@ -141,12 +148,17 @@ async fn read(peers: &Peers, host_id: &str) -> Result<bool, crate::pairing::Peer
     Ok(changed)
 }
 
-fn apply(peers: &Peers, host_id: &str, read: &Value) -> Applied {
+fn apply(peers: &Peers, host_id: &str, generation: u64, read: &Value) -> Applied {
     let (Some(epoch), Some(version)) = (read["epoch"].as_str(), read["version"].as_u64()) else {
         return Applied::Unchanged;
     };
     let state = peers.relay();
     let mut inner = state.lock();
+    // Under the lock `forget` takes, so a closed generation's reply can't
+    // land after its records were removed.
+    if peers.generation(host_id) != Some(generation) {
+        return Applied::Unchanged;
+    }
     let hosts = &mut inner.workbenches.hosts;
     if read["current"] == Value::Bool(true) {
         let Some(remote) = hosts.get_mut(host_id) else {
