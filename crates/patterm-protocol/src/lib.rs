@@ -16,6 +16,7 @@ pub mod error;
 pub mod figures;
 pub mod harness_host;
 pub mod harnesses;
+pub mod hosts;
 pub mod mcp;
 pub mod mcp_servers;
 pub mod notifications;
