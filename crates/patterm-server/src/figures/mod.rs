@@ -55,7 +55,7 @@ pub const TEMPLATE_NAME_MESSAGE: &str =
 /// The stores a figure's local files are copied into.
 #[derive(Debug)]
 pub struct Figures {
-    images: FigureImages,
+    pub images: FigureImages,
     pub videos: FigureVideos,
 }
 

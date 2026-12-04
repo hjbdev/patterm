@@ -2,7 +2,8 @@
 //! (`GET`/`PUT /api/settings/figures`), every saved template version
 //! (`GET /api/settings/figure-templates`), stored pages
 //! (`GET /api/figures/{sha256}`), template pages
-//! (`GET /api/figure-templates/page?name=&version=`) and figure videos
+//! (`GET /api/figure-templates/page?name=&version=`), figure images
+//! (`GET /api/figure-images/{sha256}`) and figure videos
 //! (`GET /api/figure-video/{sha256}`).
 
 use axum::body::Body;
@@ -25,6 +26,7 @@ pub fn routes(route: &mut Router) {
     route.get("/settings/figure-templates", history);
     route.get("/figures/{sha256}", stored);
     route.get("/figure-templates/page", template_page);
+    route.get("/figure-images/{sha256}", image);
     route.get("/figure-video/{sha256}", video);
 }
 
@@ -75,6 +77,30 @@ async fn template_page(
                 ),
             )
         })
+}
+
+/// A figure's local image, as bytes the client puts inside the page: the
+/// frame can't read anything from Patterm. TS served these through the
+/// hidden `integrated_image` tool, which waits for M4's transcript images.
+async fn image(
+    figures: Inject<Figures>,
+    Params(sha256): Params<String>,
+) -> laravel::Result<Response> {
+    let (bytes, mime) = figures.images.read(&sha256).await.ok_or_else(|| {
+        laravel::abort_with(StatusCode::NOT_FOUND, "This image is no longer stored")
+    })?;
+    let mut response = Response::new(Body::from(bytes));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    Ok(response)
 }
 
 const CHUNK: usize = 256 * 1024;

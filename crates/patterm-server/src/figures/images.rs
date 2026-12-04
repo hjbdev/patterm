@@ -90,6 +90,42 @@ impl FigureImages {
     }
 }
 
+const TYPES: [(&str, &str); 4] = [
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+];
+
+impl FigureImages {
+    /// The stored image with this hash and its content type, while it's
+    /// still kept. Its bytes are hashed again, so a replaced file is never
+    /// served as something else.
+    pub async fn read(&self, sha256: &str) -> Option<(Vec<u8>, &'static str)> {
+        if sha256.len() != 64
+            || !sha256
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        for (extension, mime) in TYPES {
+            let filename = self.directory.join(format!("{sha256}.{extension}"));
+            let Ok(metadata) = tokio::fs::symlink_metadata(&filename).await else {
+                continue;
+            };
+            if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
+                return None;
+            }
+            let bytes = tokio::fs::read(&filename).await.ok()?;
+            let intact = image_extension(&bytes) == Some(extension)
+                && super::hex(&Sha256::digest(&bytes)) == sha256;
+            return intact.then_some((bytes, mime));
+        }
+        None
+    }
+}
+
 /// The stored extension for an image's content type.
 fn image_extension(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

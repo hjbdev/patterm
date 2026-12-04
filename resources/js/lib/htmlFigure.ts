@@ -56,14 +56,24 @@ export function guardFigureFocus(): void {
 }
 const TYPING_MS = 2000;
 
+function blobDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => typeof reader.result === 'string' && reader.result.startsWith('data:image/') ? resolve(reader.result) : reject(new Error('Not an image'));
+    reader.onerror = () => reject(reader.error ?? new Error('Image read failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 // A page's stored local images as data URLs; the frame cannot read anything
 // from Patterm, so each image travels inside the page.
 export async function figureImageUrls(images: Record<string, string>): Promise<Map<string, string>> {
   const urls = new Map<string, string>();
   await Promise.all(Object.entries(images).map(async ([requested, sha256]) => {
     try {
-      const image = await transcriptImageData(sha256);
-      urls.set(requested, `data:${image.mime};base64,${image.data}`);
+      urls.set(requested, window.patterm.figureImage
+        ? await blobDataUrl(await window.patterm.figureImage(sha256))
+        : await transcriptImageData(sha256).then((image) => `data:${image.mime};base64,${image.data}`));
     } catch {
       // A pruned image stays a broken image in the page.
     }

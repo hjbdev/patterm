@@ -254,6 +254,13 @@ impl FigureVideos {
         None
     }
 
+    /// Removes copies that expired while the server was stopped, as TS did
+    /// at start.
+    pub async fn prune(&self) {
+        let _store = self.exclusive.lock().await;
+        self.sweep(SystemTime::now()).await;
+    }
+
     /// Removes expired copies, then the oldest past the budget. The caller
     /// holds `exclusive`.
     async fn sweep(&self, now: SystemTime) {

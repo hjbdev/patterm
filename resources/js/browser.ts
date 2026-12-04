@@ -285,6 +285,11 @@ function createBrowserApi(): Window['patterm'] {
       if (!response.ok) throw new Error(result.message ?? 'Upload failed');
       return result.path;
     },
+    figureImage: async (sha256) => {
+      const response = await fetch(`/api/figure-images/${encodeURIComponent(sha256)}`);
+      if (!response.ok) throw new Error('This image is no longer stored');
+      return response.blob();
+    },
     figureVideo: async (sha256) => {
       const response = await fetch(`/api/figure-video/${encodeURIComponent(sha256)}`);
       if (!response.ok) throw new Error('This video is no longer stored');

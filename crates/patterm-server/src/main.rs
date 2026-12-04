@@ -107,6 +107,10 @@ async fn serve() -> anyhow::Result<u8> {
         .scope(async || patterm_server::figures::enabled().await)
         .await
         .map_err(failed("the figures setting could not be read"))?;
+    let figures = application
+        .resolve::<patterm_server::figures::Figures>()
+        .await;
+    tokio::spawn(async move { figures.videos.prune().await });
     let lifecycle = application.resolve::<Lifecycle>().await;
     let sockets = application.resolve::<Sockets>().await;
     let terminals = application.resolve::<Terminals>().await;

@@ -1150,8 +1150,8 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
     mcp.stop();
 }
 
-/// The browser reads back what `html_render` stored: the page, its video
-/// and the template pages it may draw.
+/// The browser reads back what `html_render` stored: the page, its image,
+/// its video and the template pages it may draw.
 async fn figures_read_back(app: &Application, rendered: &serde_json::Value) {
     // The MCP test's server listens on 48018.
     let get = |path: String| app.get(path).header("host", "127.0.0.1:48018");
@@ -1167,6 +1167,19 @@ async fn figures_read_back(app: &Application, rendered: &serde_json::Value) {
         .await
         .assert_status(404);
     get("/api/figures/nope".into()).await.assert_status(404);
+
+    let image = rendered["images"]["pic.png"].as_str().expect("image");
+    let response = get(format!("/api/figure-images/{image}")).await;
+    response
+        .assert_ok()
+        .assert_header("content-type", "image/png");
+    assert!(response.text().starts_with("\u{fffd}PNG\r\n"));
+    get(format!("/api/figure-images/{}", "0".repeat(64)))
+        .await
+        .assert_status(404);
+    get("/api/figure-images/nope".into())
+        .await
+        .assert_status(404);
 
     let video = rendered["videos"]["clip.mp4"].as_str().expect("video");
     let response = get(format!("/api/figure-video/{video}")).await;
