@@ -471,22 +471,30 @@ pub async fn write(file: &Path, entries: &[(String, String)]) -> laravel::Result
     }
     let mut text = lines.join("\n");
     text.push('\n');
-    // The secret goes into a new file only this user can read, which then
-    // replaces the old one, so it is never in a file others can read, and
-    // a symlink put in place meanwhile is replaced rather than followed.
+    // Git leaves the file out before any secret is in it.
+    let written = exclude_from_git(file).await?;
     let target = file.to_path_buf();
-    let replaced = tokio::task::spawn_blocking(move || replace(&target, text.as_bytes()))
+    let outcome = tokio::task::spawn_blocking(move || write_in_place(&target, text.as_bytes()))
         .await
         .map_err(std::io::Error::other)
-        .and_then(|replaced| replaced)
+        .and_then(|outcome| outcome)
         .map_err(|error| io_failure(file, &error))?;
-    if !replaced {
-        return Err(match std::fs::symlink_metadata(file) {
-            Ok(meta) if !meta.file_type().is_symlink() => fail(format!("{shown} is not a file")),
-            _ => symlink_refusal(file),
-        });
+    match outcome {
+        Placed::Written => Ok(written),
+        Placed::Symlink => Err(symlink_refusal(file)),
+        Placed::NotAFile => Err(fail(format!("{shown} is not a file"))),
+        Placed::NotOurs => Err(fail(format!("{shown} belongs to another user"))),
+        Placed::Mode => Err(fail(format!("Could not make {shown} private to you"))),
     }
-    exclude_from_git(file).await
+}
+
+/// How `write_in_place` went.
+enum Placed {
+    Written,
+    Symlink,
+    NotAFile,
+    NotOurs,
+    Mode,
 }
 
 fn symlink_refusal(file: &Path) -> laravel::Error {
@@ -513,43 +521,57 @@ async fn read_no_follow(file: &Path) -> std::io::Result<Vec<u8>> {
     .map_err(std::io::Error::other)?
 }
 
-/// Writes `text` to a new 0600 file beside `target`, synced, and renames it
-/// over `target`. False, with nothing changed, when `target` has become a
-/// symlink or something other than a file.
-fn replace(target: &Path, text: &[u8]) -> std::io::Result<bool> {
+/// Writes `text` into `target` in place, through one handle opened
+/// without following symlinks. A new file is created 0600; an existing
+/// one must be a regular file of ours, and is made 0600, and checked,
+/// before it is emptied and written, so the secret is never in a file
+/// others can read.
+fn write_in_place(target: &Path, text: &[u8]) -> std::io::Result<Placed> {
     use std::io::Write as _;
-    let folder = target.parent().unwrap_or_else(|| Path::new("."));
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temporary = folder.join(format!(".{name}.{}.tmp", laravel::str::uuid()));
-    let written = (|| {
-        let mut out = std::fs::OpenOptions::new()
+    use std::os::unix::fs::MetadataExt as _;
+    let open = |create: bool| {
+        let mut options = std::fs::OpenOptions::new();
+        options
             .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(&temporary)?;
-        // The mode at creation passes through the umask; this makes it exact.
-        out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        out.write_all(text)?;
-        out.sync_all()?;
-        match std::fs::symlink_metadata(target) {
-            Ok(meta) if !meta.is_file() => return Ok(false),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+        if create {
+            options.create_new(true).mode(0o600);
         }
-        std::fs::rename(&temporary, target)?;
-        // The rename itself lasts once the folder is synced.
-        std::fs::File::open(folder)?.sync_all()?;
-        Ok(true)
-    })();
-    if !matches!(written, Ok(true)) {
-        let _ = std::fs::remove_file(&temporary);
+        options.open(target)
+    };
+    let opened = match open(false) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match open(true) {
+            // Created meanwhile: open it as an existing file.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => open(false),
+            other => other,
+        },
+        other => other,
+    };
+    let mut out = match opened {
+        Ok(out) => out,
+        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => return Ok(Placed::Symlink),
+        Err(error) if error.raw_os_error() == Some(nix::libc::EISDIR) => {
+            return Ok(Placed::NotAFile);
+        }
+        Err(error) => return Err(error),
+    };
+    let meta = out.metadata()?;
+    if !meta.is_file() {
+        return Ok(Placed::NotAFile);
     }
-    written
+    if meta.uid() != nix::unistd::geteuid().as_raw() {
+        return Ok(Placed::NotOurs);
+    }
+    // fchmod on the handle, which also makes a new file's mode exact
+    // whatever the umask.
+    out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    if out.metadata()?.mode() & 0o7777 != 0o600 {
+        return Ok(Placed::Mode);
+    }
+    out.set_len(0)?;
+    out.write_all(text)?;
+    out.sync_all()?;
+    Ok(Placed::Written)
 }
 
 fn io_failure(path: &Path, error: &std::io::Error) -> laravel::Error {
