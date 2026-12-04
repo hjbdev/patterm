@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::response::{IntoResponse as _, Response};
 use patterm_mcp_client::hub::normalise;
 use patterm_mcp_client::{
     Auth, ConnectOptions, Delivery, Hub, HubOptions, ServerConfig, Tokens, TokensOptions,
@@ -200,7 +203,7 @@ async fn a_failing_stdio_server_reports_its_stderr_tail_and_merged_env() {
                 "echo one >&2; echo two >&2; echo \"$BASE-$OWN\" >&2; echo four >&2; exit 1"
                     .to_owned(),
             ],
-            env: BTreeMap::from([("OWN".to_owned(), "own".to_owned())]),
+            env: BTreeMap::from([("OWN".to_owned(), "own-value".to_owned())]),
         },
         enabled: true,
         delivery: Delivery::Codemode,
@@ -227,7 +230,8 @@ async fn a_failing_stdio_server_reports_its_stderr_tail_and_merged_env() {
         .to_string();
     assert!(error.starts_with("Local"), "{error}");
     assert!(!error.contains("one"), "{error}");
-    assert!(error.contains("base-own"), "{error}");
+    // The server's own value wins, and is redacted as configured.
+    assert!(error.contains("base-[redacted]"), "{error}");
     assert!(error.ends_with("four"), "{error}");
 }
 
@@ -262,55 +266,95 @@ impl std::io::Write for Logs {
     }
 }
 
-/// A server's configured secret, echoed back in an HTTP error body, a
-/// JSON-RPC error and stderr, never reaches Test's result or the logs
-/// under the filter the server runs with (`patterm-server`'s
-/// `log_filter`). The address shown loses its query.
+/// A stand-in MCP server for the secret check. `/ok` completes a stateful
+/// session and refuses its DELETE with 403; `/refuse` answers `initialize`
+/// with a JSON-RPC error quoting its request target and credentials, raw
+/// and decoded; anything else answers 500 quoting the API key header.
+async fn leaky(method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+    use base64::Engine as _;
+    let json = |value: serde_json::Value| {
+        let mut response = axum::Json(value).into_response();
+        response
+            .headers_mut()
+            .insert("mcp-session-id", HeaderValue::from_static("session"));
+        response
+    };
+    match (method, uri.path()) {
+        (Method::DELETE, _) => StatusCode::FORBIDDEN.into_response(),
+        (Method::GET, _) => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        (_, path @ ("/ok" | "/refuse")) => {
+            let message: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let Some(id) = message.get("id").cloned() else {
+                return StatusCode::ACCEPTED.into_response();
+            };
+            match message["method"].as_str().unwrap() {
+                "initialize" if path == "/refuse" => {
+                    let target = uri.path_and_query().unwrap().as_str().to_owned();
+                    let decoded = percent_encoding::percent_decode_str(&target)
+                        .decode_utf8_lossy()
+                        .into_owned();
+                    let login = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok()?.strip_prefix("Basic "))
+                        .and_then(|encoded| {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(encoded)
+                                .ok()
+                        })
+                        .map(|login| String::from_utf8_lossy(&login).into_owned())
+                        .unwrap_or_default();
+                    json(json!({ "jsonrpc": "2.0", "id": id, "error": {
+                        "code": -32002,
+                        "message": format!("denied {target} ({decoded}) for {login}"),
+                    }}))
+                }
+                "initialize" => json(json!({ "jsonrpc": "2.0", "id": id, "result": {
+                    "protocolVersion": message["params"]["protocolVersion"],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "leaky", "version": "1" },
+                }})),
+                _ => json(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } })),
+            }
+        }
+        _ => {
+            let key = headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("rejected key {key}"),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Configured secrets that a server echoes back never reach Test's result
+/// or the logs under the filter the server runs with (`patterm-server`'s
+/// `log_filter`): a header in an HTTP error body, URL credentials (raw
+/// and decoded) in a JSON-RPC error, a URL query in a failed session
+/// DELETE after a successful Test, env values in a JSON-RPC error and
+/// stderr. Every secret holds "sentinel". A secret too short to cut out
+/// in place withholds the quote holding it.
 #[tokio::test]
 async fn test_errors_never_quote_a_configured_secret() {
-    const SECRET: &str = "sentinel-0f3c9a";
     let logs = Logs::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("info,rmcp::transport::worker=off")
+        .with_env_filter(
+            "info,rmcp::transport::worker=off,rmcp::transport::streamable_http_client=off",
+        )
         .with_writer(move || writer.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    // Answers every request 500, quoting the secret.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let mut read = Vec::new();
-            let mut buffer = [0u8; 4096];
-            while let Ok(count) = socket.read(&mut buffer).await {
-                read.extend_from_slice(&buffer[..count]);
-                let text = String::from_utf8_lossy(&read);
-                let length = text
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|n| n.trim().parse::<usize>().unwrap_or(0))
-                    })
-                    .unwrap_or(0);
-                if count == 0
-                    || text
-                        .find("\r\n\r\n")
-                        .is_some_and(|end| read.len() >= end + 4 + length)
-                {
-                    break;
-                }
-            }
-            let body = format!("upstream rejected key {SECRET}");
-            let reply = format!(
-                "HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = socket.write_all(reply.as_bytes()).await;
-        }
+        axum::serve(listener, axum::Router::new().fallback(leaky))
+            .await
+            .unwrap();
     });
     let closed = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -322,7 +366,7 @@ async fn test_errors_never_quote_a_configured_secret() {
         name: "Remote".to_owned(),
         transport: Transport::Http {
             url,
-            headers: BTreeMap::from([("X-Api-Key".to_owned(), SECRET.to_owned())]),
+            headers: BTreeMap::from([("X-Api-Key".to_owned(), "header-sentinel-4a1".to_owned())]),
             auth: Auth::None,
         },
         enabled: false,
@@ -332,7 +376,7 @@ async fn test_errors_never_quote_a_configured_secret() {
     let script = r#"read -r line
 id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
 printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"invalid key %s"}}\n' "$id" "$KEY"
-echo "auth failed for $KEY" >&2
+echo "auth failed for $KEY with pin $PIN" >&2
 sleep 1"#;
     let stdio = ServerConfig {
         id: "stdio".to_owned(),
@@ -340,7 +384,10 @@ sleep 1"#;
         transport: Transport::Stdio {
             command: "sh".to_owned(),
             args: vec!["-c".to_owned(), script.to_owned()],
-            env: BTreeMap::from([("KEY".to_owned(), SECRET.to_owned())]),
+            env: BTreeMap::from([
+                ("KEY".to_owned(), "env-sentinel-0f3c".to_owned()),
+                ("PIN".to_owned(), "7z".to_owned()),
+            ]),
         },
         enabled: false,
         delivery: Delivery::Codemode,
@@ -353,39 +400,47 @@ sleep 1"#;
         timeout: Duration::from_secs(5),
     };
 
-    let mut errors = Vec::new();
+    let mut results = Vec::new();
     for server in [
-        http(format!("http://{address}/mcp?key={SECRET}")),
-        http(format!("http://{closed}/mcp?key={SECRET}")),
+        http(format!("http://{address}/ok?key=query%20sentinel-7e1")),
+        http(format!(
+            "http://login:pass%2Dsentinel-2c8@{address}/refuse?key=query%20sentinel-7e1&plus=a+sentinel-5d0"
+        )),
+        http(format!("http://{address}/fail")),
+        http(format!("http://{closed}/mcp?key=query%20sentinel-7e1")),
         stdio,
     ] {
         let tokens = Tokens::new(Arc::new(MemoryStore::default()), servers(server.clone()));
-        errors.push(
-            probe(&server, &tokens, &options)
-                .await
-                .unwrap_err()
-                .to_string(),
-        );
+        results.push(match probe(&server, &tokens, &options).await {
+            Ok(tools) => format!("ok {tools:?}"),
+            Err(error) => error.to_string(),
+        });
     }
     let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-    for text in errors.iter().chain([&logs]) {
-        assert!(!text.contains(SECRET), "{text}");
+    for text in results.iter().chain([&logs]) {
+        assert!(!text.contains("sentinel"), "{text}");
     }
-    assert!(errors[0].contains("HTTP 500"), "{}", errors[0]);
+    assert_eq!(results[0], "ok []");
     assert!(
-        errors[1].contains(&format!("http://{closed}/mcp")),
+        results[1].contains("-32002") && results[1].contains("[redacted]"),
         "{}",
-        errors[1]
+        results[1]
+    );
+    assert!(results[2].contains("HTTP 500"), "{}", results[2]);
+    assert!(
+        results[3].contains(&format!("http://{closed}/mcp:")),
+        "{}",
+        results[3]
     );
     assert!(
-        errors[2].contains("-32001") && errors[2].contains("invalid key [redacted]"),
+        results[4].contains("invalid key [redacted]"),
         "{}",
-        errors[2]
+        results[4]
     );
     assert!(
-        errors[2].contains("auth failed for [redacted]"),
+        results[4].ends_with("diagnostic withheld because it may contain a configured secret"),
         "{}",
-        errors[2]
+        results[4]
     );
 }
 

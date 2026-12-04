@@ -360,25 +360,43 @@ fn unreachable_http(error: &reqwest::Error) -> String {
 }
 
 /// Cuts every secret configured for a server out of text the server
-/// wrote, before it goes into an error: env and header values, an OAuth
-/// client secret, and the tokens Patterm holds.
+/// wrote, before it goes into an error: env and header values, credentials
+/// in its URL, an OAuth client secret, and the tokens Patterm holds.
 struct Redactor(Vec<String>);
 
 impl Redactor {
-    /// Values this short aren't credentials, and cutting them would
-    /// mangle ordinary words.
+    /// Secrets shorter than this aren't cut out in place: redacting a PIN
+    /// of `1` would mangle every `1`. Text holding one is withheld whole.
     const SHORTEST: usize = 4;
+    const WITHHELD: &str = "diagnostic withheld because it may contain a configured secret";
 
     async fn of(server: &ServerConfig, tokens: &Tokens) -> Self {
         let mut secrets = tokens.held(&server.id).await;
         match &server.transport {
             Transport::Stdio { env, .. } => secrets.extend(env.values().cloned()),
-            Transport::Http { headers, auth, .. } => {
+            Transport::Http { url, headers, auth } => {
                 for value in headers.values() {
                     secrets.push(value.clone());
                     // `Bearer <token>` and the like: the token alone too.
                     if let Some((_, credential)) = value.split_once(char::is_whitespace) {
                         secrets.push(credential.trim().to_owned());
+                    }
+                }
+                if let Ok(url) = url::Url::parse(url) {
+                    let raw = url
+                        .query()
+                        .into_iter()
+                        .flat_map(|query| query.split('&'))
+                        .filter_map(|pair| pair.split_once('=').map(|(_, value)| value))
+                        .chain([url.username()])
+                        .chain(url.password());
+                    for value in raw {
+                        secrets.push(value.to_owned());
+                        let decoded = percent_encoding::percent_decode_str(value)
+                            .decode_utf8_lossy()
+                            .into_owned();
+                        secrets.push(decoded.replace('+', " "));
+                        secrets.push(decoded);
                     }
                 }
                 if let Auth::Oauth {
@@ -390,17 +408,23 @@ impl Redactor {
                 }
             }
         }
-        secrets.retain(|secret| secret.chars().count() >= Self::SHORTEST);
+        secrets.retain(|secret| !secret.is_empty());
         // Longest first, so a secret that contains another goes whole.
-        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.dedup();
         Self(secrets)
     }
 
     /// `text` without the secrets, cut to its first `limit` characters.
     fn quote(&self, text: &str, limit: usize) -> String {
+        const CUT: &str = "[redacted]";
         let mut text = text.to_owned();
         for secret in &self.0 {
-            text = text.replace(secret.as_str(), "[redacted]");
+            if secret.chars().count() >= Self::SHORTEST {
+                text = text.replace(secret.as_str(), CUT);
+            } else if text.replace(CUT, "").contains(secret.as_str()) {
+                return Self::WITHHELD.to_owned();
+            }
         }
         match text.char_indices().nth(limit) {
             Some((at, _)) => format!("{}…", &text[..at]),

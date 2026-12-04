@@ -4719,6 +4719,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "futures-util",
+ "percent-encoding",
  "rand 0.9.5",
  "regex",
  "reqwest",

@@ -89,10 +89,11 @@ fn laravel_env(config: &ServerConfig) -> Env {
 }
 
 /// `RUST_LOG`, else `LOG_LEVEL`, else `info`, as Laravel would choose, with
-/// rmcp's transport worker silenced: when an MCP server fails to start, it
-/// logs the failure at `error` with the reply's body, which can hold
-/// anything the server or a proxy sent. Patterm reports those failures in
-/// its own words.
+/// two rmcp targets silenced. Its transport worker logs a server's failed
+/// start at `error` with the reply's body, and its Streamable HTTP client
+/// logs failed requests (a session's DELETE, a stream's GET) with
+/// reqwest's error, which holds the full URL and any credential in its
+/// query. Patterm reports those failures in its own words.
 fn log_filter() -> String {
     let set = |name| {
         std::env::var(name)
@@ -102,7 +103,7 @@ fn log_filter() -> String {
     let chosen = set("RUST_LOG")
         .or_else(|| set("LOG_LEVEL"))
         .unwrap_or_else(|| "info".to_owned());
-    format!("{chosen},rmcp::transport::worker=off")
+    format!("{chosen},rmcp::transport::worker=off,rmcp::transport::streamable_http_client=off")
 }
 
 pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuilder {
