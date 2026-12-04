@@ -208,6 +208,17 @@ impl History {
         &self.reader
     }
 
+    /// Final summary boundary: controls removed, clipped to `max` UTF-8
+    /// bytes, then masked. Redaction is last because it can expand the text.
+    pub fn shape_summary_text(&self, text: &str, max: usize) -> String {
+        crate::prose::shape(&self.redactor, text, max)
+    }
+
+    /// Mask an already-shaped summary field without changing its shape.
+    pub fn redact_summary_text(&self, text: &str) -> String {
+        self.redactor.redact(Some(text)).text
+    }
+
     /// Retitles conversations from their sessions, masking stored values in
     /// the titles before they are written and indexed.
     pub async fn sync_session_titles(&self, sessions: &[SessionTitle]) -> Result<Vec<String>> {

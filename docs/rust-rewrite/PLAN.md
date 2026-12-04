@@ -361,6 +361,14 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   never hold a snapshot or writer across a model call.
 - Normalise and redact supplied context before the provider uses it, and
   returned memory, summary and title before persistence.
+- Shape caller context and carried memory by stripping controls, clipping,
+  then masking; the runner envelope plus system prompt is checked again after
+  masking because redaction can expand text. Shape and mask returned memory,
+  summary, status and title before persistence too.
+- Result admission reuses the shared History-alert admission ordering across
+  whole import jobs, including prose publication. Do not add a second barrier.
+  Until that shared API is composable with the summary commit, leave admission
+  unwired.
 
 External MCP build notes (M0.3):
 - Built in M7: rmcp 3.12.1 supplies transports, the client handler and

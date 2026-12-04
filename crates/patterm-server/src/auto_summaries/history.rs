@@ -6,7 +6,7 @@
 use laravel::db;
 use patterm_harness::auto_summary::{
     SUMMARY_INPUT_BYTES, SUMMARY_SYSTEM_PROMPT, SummaryContext, SummaryCoverage, SummaryMemory,
-    input_envelope,
+    SummaryResult, input_envelope,
 };
 pub use patterm_history::SummaryIdentity;
 use patterm_history::{History, SummaryCursor, SummarySeed, SummarySource};
@@ -16,6 +16,9 @@ use crate::database::APP;
 /// The largest prose slice sent to a provider, before context overhead.
 const PAGE_BYTES: i64 = 8 * 1024;
 const OWNER_GOAL_BYTES: usize = 1000;
+const SHAPED_FIELD_BYTES: usize = 160;
+const PREVIOUS_SUMMARY_BYTES: usize = 600;
+const MEMORY_FIELD_BYTES: usize = 500;
 const SUMMARY_MEMORY: &str = "{}";
 
 /// Where a thread's coverage stands. `Stale` and `Paused` never produce a
@@ -186,6 +189,25 @@ impl<'a> AutoSummaryHistory<'a> {
         snapshot.batch(&thread, context).await
     }
 
+    /// Final result shape before persistence: clean, clip and mask every
+    /// returned field. No text-bearing error or Debug form is produced.
+    pub fn shape_result(&self, result: &mut SummaryResult) -> laravel::Result<()> {
+        result.summary = self.history.shape_summary_text(&result.summary, 600);
+        if let Some(title) = result.title.as_mut() {
+            *title = self.history.shape_summary_text(title, 80);
+        }
+        if let Some(status) = result.status.as_mut() {
+            *status = self.history.shape_summary_text(status, 120);
+        }
+        if let Some(memory) = result.memory.as_mut() {
+            memory.goal = self.history.shape_summary_text(&memory.goal, 500);
+            memory.decisions = self.history.shape_summary_text(&memory.decisions, 500);
+            memory.completed = self.history.shape_summary_text(&memory.completed, 500);
+            memory.unresolved = self.history.shape_summary_text(&memory.unresolved, 500);
+        }
+        Ok(())
+    }
+
     /// Resets coverage to the beginning, or resumes a previous rebuild from
     /// its bounded tail, then exposes the rebuild up to the current end.
     pub async fn rebuild(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
@@ -301,6 +323,14 @@ pub struct SummarySnapshot<'a> {
 impl SummarySnapshot<'_> {
     fn history(&mut self) -> laravel::Result<&mut patterm_history::SummarySnapshot> {
         self.history.as_mut().ok_or_else(snapshot_released)
+    }
+
+    fn shape(&mut self, text: &str, max: usize) -> laravel::Result<String> {
+        Ok(self.history()?.shape(text, max))
+    }
+
+    fn redact(&mut self, text: &str) -> laravel::Result<String> {
+        Ok(self.history()?.redact(text))
     }
 
     async fn source(
@@ -452,10 +482,36 @@ impl SummarySnapshot<'_> {
         if state.updated_at.as_deref().is_some_and(|at| !at.is_empty()) {
             context.previous_summary = None;
         }
-        context.memory = Some(memory(&state.recap)?);
-        context.owner_goal = Some(first.as_deref().map_or_else(String::new, |text| {
-            head_utf8(text, OWNER_GOAL_BYTES).to_owned()
-        }));
+        if let Some(Some(text)) = context.thread_name.as_mut() {
+            *text = self.shape(text, SHAPED_FIELD_BYTES)?;
+        }
+        if let Some(Some(text)) = context.previous_summary.as_mut() {
+            *text = self.shape(text, PREVIOUS_SUMMARY_BYTES)?;
+        }
+        if let Some(Some(text)) = context.previous_title.as_mut() {
+            *text = self.shape(text, SHAPED_FIELD_BYTES)?;
+        }
+        if let Some(Some(text)) = context.native_title.as_mut() {
+            *text = self.shape(text, SHAPED_FIELD_BYTES)?;
+        }
+        if let Some(references) = context.references.as_mut() {
+            for text in references {
+                *text = self.shape(text, SHAPED_FIELD_BYTES)?;
+            }
+        }
+        if let Some(todos) = context.todos.as_mut() {
+            for text in todos {
+                *text = self.shape(text, SHAPED_FIELD_BYTES)?;
+            }
+        }
+        let mut memory = memory(&state.recap)?;
+        memory.goal = self.shape(&memory.goal, MEMORY_FIELD_BYTES)?;
+        memory.decisions = self.shape(&memory.decisions, MEMORY_FIELD_BYTES)?;
+        memory.completed = self.shape(&memory.completed, MEMORY_FIELD_BYTES)?;
+        memory.unresolved = self.shape(&memory.unresolved, MEMORY_FIELD_BYTES)?;
+        context.memory = Some(memory);
+        context.owner_goal =
+            Some(self.shape(first.as_deref().unwrap_or_default(), OWNER_GOAL_BYTES)?);
         context.coverage = Some(SummaryCoverage::CatchingUp);
 
         let overhead =
@@ -479,10 +535,17 @@ impl SummarySnapshot<'_> {
             &state.origin,
         );
         context.coverage = coverage.context();
+        let text = self.redact(&page.text)?;
+        let input = input_envelope(&context, &text)?;
+        if input.len() + SUMMARY_SYSTEM_PROMPT.len() > SUMMARY_INPUT_BYTES {
+            return Err(laravel::Error::msg(
+                "Summary input exceeded the limit after redaction.",
+            ));
+        }
         Ok(Some(SummaryBatch {
             thread: thread.clone(),
             context,
-            text: page.text,
+            text,
             cursor: page.cursor,
             coverage,
         }))
@@ -558,11 +621,4 @@ fn empty_memory() -> SummaryMemory {
         completed: String::new(),
         unresolved: String::new(),
     }
-}
-
-fn head_utf8(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    &text[..text.floor_char_boundary(max)]
 }

@@ -84,6 +84,16 @@ impl Reader {
 }
 
 impl SummarySnapshot {
+    /// Final boundary shape: clean, clip and mask, with redaction last.
+    pub fn shape(&self, text: &str, max: usize) -> String {
+        crate::prose::shape(&self.redactor, text, max)
+    }
+
+    /// Mask an already-shaped field without changing its shape.
+    pub fn redact(&self, text: &str) -> String {
+        self.redactor.redact(Some(text)).text
+    }
+
     /// The one conversation this thread unambiguously names, with a complete
     /// prose projection. A conflicting native identity is never a fallback,
     /// and an ambiguous session-only link is not evidence to spend usage.

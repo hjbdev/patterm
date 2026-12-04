@@ -126,6 +126,25 @@ pub(crate) fn text(redactor: &Redactor, text: &str) -> String {
     js::trim(&CONTROL.replace_all(&redacted, "")).to_owned()
 }
 
+/// Controls and terminal escapes removed, then trimmed, without redaction.
+pub(crate) fn clean(text: &str) -> String {
+    let stripped = if text.contains(['\u{1b}', '\u{9b}']) {
+        ANSI.replace_all(text, "")
+    } else {
+        text.into()
+    };
+    js::trim(&CONTROL.replace_all(&stripped, "")).to_owned()
+}
+
+/// A final boundary shape: clean, clip to `max` bytes at a UTF-8 boundary,
+/// then mask. Redaction runs last because it can expand the text.
+pub(crate) fn shape(redactor: &Redactor, text: &str, max: usize) -> String {
+    let clean = clean(text);
+    redactor
+        .redact(Some(&clean[..clean.floor_char_boundary(max)]))
+        .text
+}
+
 /// Rewrites a conversation's prose rows and bumps its revision when they
 /// changed.
 pub(crate) async fn publish(

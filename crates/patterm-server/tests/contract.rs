@@ -2711,6 +2711,186 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
     .await;
 }
 
+/// Final redaction runs after shaping. A known value split by BEL joins when
+/// controls are removed, so prose, owner goal, caller fields and carried
+/// memory must be masked again at the boundary.
+#[tokio::test]
+async fn auto_summary_prepare_redacts_after_shaping() {
+    use patterm_harness::auto_summary::{SummaryContext, SummaryMemory, SummaryResult};
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary-redact', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(&database, patterm_history::Options::default())
+        .await
+        .expect("history");
+    seed_summary_history(
+        &history,
+        "redaction-conversation",
+        "redaction-session",
+        Some("native-redaction"),
+        &[("user", "Goal synthetic-\u{7}secret tail")],
+    )
+    .await;
+    // The stored projection is already shaped once: the BEL is gone and the
+    // known value is joined, but it predates the final known-value boundary.
+    publish_summary_prose(
+        &database,
+        "redaction-conversation",
+        &[("User", "Goal synthetic-secret tail")],
+    )
+    .await;
+    history
+        .redact_titles(&["synthetic-secret".into()])
+        .await
+        .expect("known values");
+
+    let recap = serde_json::json!({
+        "goal": "synthetic-\u{7}secret goal",
+        "decisions": "synthetic-\u{7}secret decisions",
+        "completed": "synthetic-\u{7}secret completed",
+        "unresolved": "synthetic-\u{7}secret unresolved",
+    })
+    .to_string();
+    app.scope(async || {
+        run_sql(&format!(
+            "insert into auto_summary_memory
+               (project_id, provider, native_id, position, byte_offset, prefix_hash,
+                message_hash, recap, origin, stale, paused, revision)
+             values ('summary_project', 'claude', 'native-redaction', 0, 0, '', '', '{recap}',
+                'beginning', 0, 0, 0)"
+        ))
+        .await
+    })
+    .await
+    .expect("carried memory");
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "redaction-session",
+            resume_id: Some("native-redaction"),
+        };
+        let context = SummaryContext {
+            thread_name: Some(Some("Thread synthetic-\u{7}secret name".into())),
+            previous_summary: Some(Some("Recap synthetic-\u{7}secret".into())),
+            previous_title: Some(Some("Title synthetic-\u{7}secret".into())),
+            native_title: Some(Some("Native synthetic-\u{7}secret".into())),
+            references: Some(vec!["ref synthetic-\u{7}secret".into()]),
+            todos: Some(vec!["todo synthetic-\u{7}secret".into()]),
+            ..SummaryContext::default()
+        };
+        let batch = summary
+            .prepare(&identity, context)
+            .await
+            .expect("prepare")
+            .expect("prepared prose");
+        let context = batch.context();
+        for text in [
+            batch.text(),
+            context.owner_goal.as_deref().unwrap_or_default(),
+            context
+                .thread_name
+                .as_ref()
+                .and_then(|value| value.as_deref())
+                .unwrap_or_default(),
+            context
+                .previous_summary
+                .as_ref()
+                .and_then(|value| value.as_deref())
+                .unwrap_or_default(),
+            context
+                .previous_title
+                .as_ref()
+                .and_then(|value| value.as_deref())
+                .unwrap_or_default(),
+            context
+                .native_title
+                .as_ref()
+                .and_then(|value| value.as_deref())
+                .unwrap_or_default(),
+            context
+                .references
+                .as_ref()
+                .and_then(|values| values.first())
+                .map(String::as_str)
+                .unwrap_or_default(),
+            context
+                .todos
+                .as_ref()
+                .and_then(|values| values.first())
+                .map(String::as_str)
+                .unwrap_or_default(),
+        ] {
+            assert!(!text.contains("synthetic-secret"), "{text}");
+            assert!(text.contains("[REDACTED]"), "{text}");
+        }
+        let memory = context.memory.as_ref().expect("memory");
+        for text in [
+            &memory.goal,
+            &memory.decisions,
+            &memory.completed,
+            &memory.unresolved,
+        ] {
+            assert!(!text.contains("synthetic-secret"), "{text}");
+            assert!(text.contains("[REDACTED]"), "{text}");
+        }
+
+        let mut result = SummaryResult {
+            summary: "synthetic-\u{7}secret summary".into(),
+            title: Some("synthetic-\u{7}secret title".into()),
+            status: Some("synthetic-\u{7}secret status".into()),
+            memory: Some(SummaryMemory {
+                goal: "synthetic-\u{7}secret goal".into(),
+                decisions: "synthetic-\u{7}secret decisions".into(),
+                completed: "synthetic-\u{7}secret completed".into(),
+                unresolved: "synthetic-\u{7}secret unresolved".into(),
+            }),
+        };
+        summary.shape_result(&mut result).expect("shape result");
+        for text in [
+            result.summary.as_str(),
+            result.title.as_deref().unwrap_or_default(),
+            result.status.as_deref().unwrap_or_default(),
+            result
+                .memory
+                .as_ref()
+                .map(|memory| memory.goal.as_str())
+                .unwrap_or_default(),
+        ] {
+            assert!(!text.contains("synthetic-secret"), "{text}");
+            assert!(text.contains("[REDACTED]"), "{text}");
+        }
+
+        // A short known value can expand shaped fields past the input budget.
+        // The boundary must reject it rather than building an oversized call.
+        history
+            .redact_titles(&["a".into()])
+            .await
+            .expect("known values");
+        let context = SummaryContext {
+            references: Some((0..20).map(|_| "a".repeat(160)).collect()),
+            ..SummaryContext::default()
+        };
+        assert!(summary.prepare(&identity, context).await.is_err());
+    })
+    .await;
+}
+
 /// A history snapshot older than an append must not invalidate the newer
 /// cursor it reads from app.db. The one-reader pool proves the fresh check
 /// releases the superseded snapshot before acquiring another.
