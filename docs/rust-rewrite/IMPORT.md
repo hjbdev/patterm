@@ -45,9 +45,10 @@ patterm-server import SOURCE_DIR TARGET_DIR --cutover --ts-stopped --swap
   SQLite lock file. Keep the TypeScript service stopped throughout cutover.
 - **Recovery.** Rerun with the original arguments. The importer identifies
   the source and output by their recorded identities, wherever the exchange
-  left them. Reusing a `verified` or `published` marker re-runs the current
-  file manifest and refuses current seams before trusting the stored report,
-  so a marker written before a file became a seam cannot bypass it. Recovery
+  left them. Reusing a `verified` or `published` marker in a real run re-runs
+  the current file manifest under the source lock and refuses current seams
+  before trusting the stored report, so a marker written before a file became
+  a seam cannot bypass it. Recovery
   refuses changed inputs, changed output or unexpected occupants. If a crash
   left the lock blocked after writing `swapped`, the importer verifies both
   snapshots before unblocking it. Older markers without identity pins and

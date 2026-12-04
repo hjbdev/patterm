@@ -126,17 +126,6 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
     }
     let _lock = patterm_staging::lock(&target)?;
     let marker = read_phase::<Marker>(&target)?;
-    // A marker written before a file became a seam could otherwise be reused
-    // on its old fingerprint. Check the current files before any source digest
-    // comparison or output mutation, so an orphaned history sidecar is named
-    // rather than surfacing as a mismatch or a stale empty seam list.
-    if matches!(
-        &marker,
-        Some(Marker::Verified { .. } | Marker::Published { .. })
-    ) {
-        let seams = files::seams(&files::plan(&source)?);
-        refuse_seams(&options, &seams)?;
-    }
     let report = match marker {
         Some(Marker::Swapping { verified, swap }) => {
             finish_swap(&options, &source, &target, &live, &verified, &swap, false)?
@@ -193,6 +182,14 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
             let published = matches!(&marker, Some(Marker::Published { .. }));
             let reusing = verified_state.is_some();
             let (verified, report) = if let Some(verified) = verified_state {
+                // A marker written before a file became a seam could otherwise
+                // be reused on its old fingerprint. The source lock now keeps
+                // the cooperating runtime out through both this check and the
+                // digest. Rehearsal reuse keeps its old behaviour.
+                if !options.rehearsal {
+                    let seams = files::seams(&files::plan(&source)?);
+                    refuse_seams(&options, &seams)?;
+                }
                 verified.source.verify(&source, true)?;
                 (verified.clone(), load_report(&target, verified)?)
             } else {
