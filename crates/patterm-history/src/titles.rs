@@ -36,7 +36,7 @@ fn display_name(harness: &str) -> Option<&'static str> {
 /// Codex and OpenCode terminals title themselves after the directory or the
 /// app, and every harness starts with its product name, so those say
 /// nothing about the conversation.
-fn candidates(session: &SessionTitle) -> Vec<String> {
+fn candidates(session: &SessionTitle) -> Vec<(String, bool)> {
     let native = session.last_title.as_deref().map(|title| {
         let spinner = title
             .chars()
@@ -50,16 +50,24 @@ fn candidates(session: &SessionTitle) -> Vec<String> {
             && !(session.interface_mode == "tui" && session.harness != "claude")
     });
     [
-        session.display_name.as_deref().map(js::trim),
-        session.auto_title.as_deref().map(js::trim),
-        useful,
+        (session.display_name.as_deref().map(js::trim), false),
+        (session.auto_title.as_deref().map(js::trim), false),
+        (useful, true),
     ]
     .into_iter()
-    .flatten()
-    .filter(|title| !title.is_empty())
-    .map(str::to_owned)
+    .filter_map(|(title, learned)| title.map(|title| (title.to_owned(), learned)))
+    .filter(|(title, _)| !title.is_empty())
     .collect()
 }
+
+/// TypeScript clips a provider-learned `last_title` at this many UTF-16 units
+/// before ConversationTitleSync copies it into history.
+pub(crate) const LEARNED_TITLE_CAP: usize = 500;
+
+/// A stored legacy learned title has no clipping provenance. The shortest
+/// terminal proper prefix of a known value we will treat as clipped; shorter
+/// matches could be ordinary words. The boot repair shares this rule.
+pub(crate) const LEARNED_TITLE_PREFIX_MIN: usize = 8;
 
 /// The cap each parser cuts a first-line title at.
 fn title_cap(provider: &str) -> Option<usize> {
@@ -68,6 +76,13 @@ fn title_cap(provider: &str) -> Option<usize> {
         "agy" => Some(160),
         _ => None,
     }
+}
+
+/// The exact learned-title length TypeScript's 500-unit clip produces.
+pub(crate) fn learned_title_cap(title: Option<&str>) -> Option<usize> {
+    title
+        .filter(|title| js::len16(title) == LEARNED_TITLE_CAP)
+        .map(|_| LEARNED_TITLE_CAP)
 }
 
 #[derive(sqlx::FromRow)]
@@ -116,7 +131,7 @@ impl Writer {
                         .is_some_and(|title| js::len16(title) == *cap)
                 });
                 let new_title = redactor.title(title.as_deref(), cap);
-                let new_session = redactor.learned_title(session_title.as_deref());
+                let new_session = redactor.legacy_learned_title(session_title.as_deref());
                 if new_title == title && new_session == session_title {
                     continue;
                 }
@@ -149,7 +164,13 @@ impl Writer {
         for session in sessions {
             let candidates: Vec<String> = candidates(session)
                 .into_iter()
-                .filter_map(|title| redactor.learned_title(Some(&title)))
+                .filter_map(|(title, learned)| {
+                    if learned {
+                        redactor.legacy_learned_title(Some(&title))
+                    } else {
+                        redactor.title(Some(&title), None)
+                    }
+                })
                 .filter(|title| !title.is_empty())
                 .collect();
             if !candidates.is_empty() {
@@ -219,13 +240,13 @@ mod tests {
     fn skips_titles_that_say_nothing() {
         assert_eq!(
             candidates(&session("claude", "tui", "\u{2733} Fix the build")),
-            ["Fix the build"]
+            [("Fix the build".to_owned(), true)]
         );
         assert!(candidates(&session("claude", "tui", "\u{2810} Claude Code")).is_empty());
         assert!(candidates(&session("codex", "tui", "repo")).is_empty());
         assert_eq!(
             candidates(&session("codex", "integrated", "Plan")),
-            ["Plan"]
+            [("Plan".to_owned(), true)]
         );
     }
 }
