@@ -160,7 +160,12 @@ pub async fn list() -> laravel::Result<Vec<Row>> {
 }
 
 pub async fn find(id: &str) -> laravel::Result<Option<Row>> {
-    db::connection(APP_READ)?
+    find_on(APP_READ, id).await
+}
+
+/// On `connection`: a write transaction reads its own rows on `APP`.
+async fn find_on(connection: &str, id: &str) -> laravel::Result<Option<Row>> {
+    db::connection(connection)?
         .query(select!("where id = ?"))
         .bind(id)
         .select_one_as::<Row>()
@@ -168,13 +173,21 @@ pub async fn find(id: &str) -> laravel::Result<Option<Row>> {
 }
 
 pub async fn get(id: &str) -> laravel::Result<Row> {
-    find(id)
+    get_on(APP_READ, id).await
+}
+
+async fn get_on(connection: &str, id: &str) -> laravel::Result<Row> {
+    find_on(connection, id)
         .await?
         .ok_or_else(|| refused(format!("Unknown MCP server: {id}")))
 }
 
 pub async fn find_by_name(name: &str) -> laravel::Result<Option<Row>> {
-    db::connection(APP_READ)?
+    find_by_name_on(APP_READ, name).await
+}
+
+async fn find_by_name_on(connection: &str, name: &str) -> laravel::Result<Option<Row>> {
+    db::connection(connection)?
         .query(select!("where name = ? collate nocase"))
         .bind(name)
         .select_one_as::<Row>()
@@ -354,10 +367,10 @@ pub async fn save(input: SaveMcpServer) -> laravel::Result<(Row, bool)> {
     db::transaction(async |_| {
         let connection = db::connection(APP)?;
         let existing = match &id {
-            Some(id) => Some(get(id).await?),
+            Some(id) => Some(get_on(APP, id).await?),
             None => None,
         };
-        if let Some(clash) = find_by_name(&checked.name).await?
+        if let Some(clash) = find_by_name_on(APP, &checked.name).await?
             && existing
                 .as_ref()
                 .is_none_or(|existing| existing.id != clash.id)
@@ -417,7 +430,7 @@ pub async fn save(input: SaveMcpServer) -> laravel::Result<(Row, bool)> {
                 .statement()
                 .await?;
         }
-        Ok((get(&id).await?, reset))
+        Ok((get_on(APP, &id).await?, reset))
     })
     .await
 }
