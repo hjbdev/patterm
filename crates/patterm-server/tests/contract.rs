@@ -8075,6 +8075,12 @@ async fn semantic_search_routes_admit_the_owner_and_do_not_start_on_boot() {
             .await
             .assert_status(401);
     }
+    app.put("/api/settings/semantic-search")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "enabled": false }))
+        .await
+        .assert_status(401);
 
     // The owner signs in as the TypeScript server's password does.
     let response = app
@@ -8135,6 +8141,26 @@ async fn semantic_search_routes_admit_the_owner_and_do_not_start_on_boot() {
     .await
     .expect("installer state");
 
+    // Enabling needs a verified model; turning off is always allowed.
+    app.put("/api/settings/semantic-search")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", &cookie)
+        .json(json!({ "enabled": true }))
+        .await
+        .assert_status(422)
+        .assert_exact_json(json!({
+            "message": "Install the embedding model before turning on semantic search"
+        }));
+    app.put("/api/settings/semantic-search")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", &cookie)
+        .json(json!({ "enabled": false }))
+        .await
+        .assert_ok()
+        .assert_json_path("enabled", false);
+
     // A verified file and marker, created without downloading the model,
     // reports as installed. The sparse file keeps the fixture small on disk.
     std::fs::create_dir_all(&model_dir).expect("model directory");
@@ -8159,6 +8185,31 @@ async fn semantic_search_routes_admit_the_owner_and_do_not_start_on_boot() {
         .assert_ok()
         .assert_json_path("model.install.status", "installed")
         .assert_json_path("index.state", "off");
+
+    // With a verified model, the owner can turn search on, and can always turn
+    // it off again. The worker is woken, not given a download.
+    app.put("/api/settings/semantic-search")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", &cookie)
+        .json(json!({ "enabled": true }))
+        .await
+        .assert_ok()
+        .assert_json_path("enabled", true);
+    app.get("/api/settings/semantic-search")
+        .header("host", HOST)
+        .header("cookie", &cookie)
+        .await
+        .assert_ok()
+        .assert_json_path("enabled", true);
+    app.put("/api/settings/semantic-search")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", &cookie)
+        .json(json!({ "enabled": false }))
+        .await
+        .assert_ok()
+        .assert_json_path("enabled", false);
 
     // Install is a no-op for the verified model, and cancel leaves it alone;
     // both stay offline because there is nothing to download.

@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use axum::http::StatusCode;
 use laravel::http::Json;
 use laravel::routing::Router;
 use patterm_history::semantic::{
@@ -12,7 +13,7 @@ use patterm_history::semantic::{
 };
 use patterm_protocol::semantic::{
     SemanticIndexCounts, SemanticIndexState, SemanticIndexStatus, SemanticModelInstall,
-    SemanticModelRequest, SemanticModelStatus, SemanticSearchStatus,
+    SemanticModelRequest, SemanticModelStatus, SemanticSearchStatus, SemanticSearchUpdate,
 };
 
 use super::ApiJson;
@@ -22,6 +23,7 @@ use crate::history::{HistoryService, Running};
 
 pub fn routes(route: &mut Router) {
     route.get("/settings/semantic-search", show);
+    route.put("/settings/semantic-search", update);
     route.post("/settings/semantic-search/install", install);
     route.post("/settings/semantic-search/cancel", cancel);
 }
@@ -50,6 +52,27 @@ async fn cancel(
 ) -> laravel::Result<Json<SemanticSearchStatus>> {
     let running = running().await?;
     running.semantic.installer().cancel();
+    Ok(Json(status(&running).await?))
+}
+
+/// Turns semantic search on only with a verified model; turning it off is
+/// always allowed. The existing settings writer announces the change after
+/// its write, and the running worker is woken without downloading anything.
+async fn update(
+    ApiJson(input): ApiJson<SemanticSearchUpdate>,
+) -> laravel::Result<Json<SemanticSearchStatus>> {
+    let running = running().await?;
+    if input.enabled && !running.semantic.installer().installed() {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Install the embedding model before turning on semantic search",
+        ));
+    }
+    crate::settings::update(SemanticSearchSettings {
+        enabled: input.enabled,
+    })
+    .await?;
+    running.semantic.wake();
     Ok(Json(status(&running).await?))
 }
 

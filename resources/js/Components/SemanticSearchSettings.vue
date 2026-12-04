@@ -3,6 +3,7 @@
     <SettingsRow label="Embedding model">
       <template #description>{{ modelDescription }}</template>
       <Button v-if="install?.status === 'downloading'" type="button" size="sm" variant="outline" :disabled="busy" @click="run(() => cancelEmbeddingModelInstall(host))">Cancel</Button>
+      <Button v-else-if="install?.status === 'installed' && typedLocal" type="button" size="sm" variant="outline" disabled>Installed</Button>
       <Button v-else-if="install?.status === 'installed'" type="button" size="sm" variant="outline" class="text-destructive hover:text-destructive" :disabled="busy" @click="remove">Remove…</Button>
       <Button v-else type="button" size="sm" variant="outline" :disabled="busy || !state || install?.status === 'verifying'" @click="run(() => installEmbeddingModel(host))">{{ install?.status === 'error' ? 'Retry' : 'Install' }}</Button>
       <template v-if="install?.status === 'downloading' || install?.status === 'error'" #below>
@@ -19,7 +20,8 @@
 
     <SettingsRow v-if="installed || counts?.indexed" label="Index">
       <template #description>{{ indexDescription }}</template>
-      <Button type="button" size="sm" variant="outline" :disabled="busy || !ready" @click="rebuild">Rebuild…</Button>
+      <Button v-if="!typedLocal" type="button" size="sm" variant="outline" :disabled="busy || !ready" @click="rebuild">Rebuild…</Button>
+      <span v-else class="text-xs text-muted-foreground">Rebuild is not available yet.</span>
       <template v-if="indexError" #below>
         <p role="alert" class="text-xs text-destructive">{{ indexError }}</p>
       </template>
@@ -34,10 +36,12 @@ import { Button } from './ui/button';
 import { Switch } from './ui/switch';
 import SettingsRow from './settings/SettingsRow.vue';
 import SettingsSection from './settings/SettingsSection.vue';
+import { typedApi } from '../api/client';
 import { useSettingsHost } from './settings/settingsHost';
 import { cancelEmbeddingModelInstall, installEmbeddingModel, rebuildSemanticIndex, removeEmbeddingModel, setSemanticSearchEnabled, useSemanticSearch, type SemanticSearchState } from '../lib/semanticSearch';
 
 const host = useSettingsHost().value;
+const typedLocal = !host && typedApi();
 const { state } = useSemanticSearch(host);
 const busy = ref(false);
 const error = ref('');
