@@ -86,3 +86,27 @@ pub struct BrowserAgentMessage {
     pub process_id: String,
     pub text: String,
 }
+
+/// A routine's notice for the owner. M4 raises it as the TypeScript
+/// server's `RoutineService` did: source `runtime`, with this kind, title,
+/// body and dedupe key, for `process_id` (a run's agent) or else
+/// `project_id`.
+#[derive(Clone, Debug, Event)]
+pub struct RoutineNotice {
+    pub process_id: Option<String>,
+    pub project_id: Option<String>,
+    pub kind: RoutineNoticeKind,
+    pub title: String,
+    pub body: String,
+    pub dedupe_key: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutineNoticeKind {
+    /// A run reported.
+    Message,
+    /// A run reported that it was blocked or failed.
+    Attention,
+    /// A run couldn't start, or ended without reporting.
+    Failure,
+}

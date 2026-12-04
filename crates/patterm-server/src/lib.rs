@@ -30,6 +30,7 @@ pub mod processes;
 pub mod projects;
 pub mod quit;
 pub mod remote;
+pub mod routines;
 pub mod runtime_lock;
 pub mod search;
 pub mod secrets;
@@ -123,6 +124,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
                 updates::detect(&config.app_root),
                 config.supervised,
             ));
+            app.instance(routines::Routines::new(&config.data_dir));
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());

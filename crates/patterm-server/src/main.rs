@@ -28,6 +28,7 @@ use patterm_server::secrets::{self, Secrets, proxy::Proxy};
 use patterm_server::socket::Sockets;
 
 use patterm_server::browser::Browsers;
+use patterm_server::routines::Routines;
 use patterm_server::terminals::{self, Terminals, frames};
 use patterm_server::timers::Timers;
 use patterm_server::updates::Updates;
@@ -197,7 +198,13 @@ async fn serve() -> anyhow::Result<u8> {
             }
             agents.reconcile(held).await?;
             // Turns running before this start count from their last change.
-            patterm_server::notifications::activity::resume_turns().await
+            patterm_server::notifications::activity::resume_turns().await?;
+            // Routines start once agents are reconciled, so runs see which
+            // agents survived and overdue ones can launch theirs.
+            let routines = laravel::resolve::<Routines>().await?;
+            routines.activate();
+            laravel::task::spawn(Routines::run(routines));
+            Ok::<_, laravel::Error>(())
         })
         .await
         .map_err(failed("reconciling agents failed"))?;
@@ -287,6 +294,7 @@ async fn serve() -> anyhow::Result<u8> {
     secret_proxy.stop().await;
     external.stop().await;
     application.resolve::<Updates>().await.stop();
+    application.resolve::<Routines>().await.stop();
     let browsers = application.resolve::<Browsers>().await;
     let stopped = application.scope(async || browsers.stop_all().await);
     if tokio::time::timeout(DRAIN, stopped).await.is_err() {
