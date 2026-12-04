@@ -3783,7 +3783,23 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
         .await
         .assert_status(404);
 
-    // Timers: a reminder with the default message.
+    // Timers: a reminder with the default message. The owner is a real
+    // process row so the registration guard accepts it.
+    let timer_project = project.clone();
+    app.scope(async || {
+        laravel::db::connection(database::APP)?
+            .query(
+                "insert into processes (id, project_id, kind, name, status, created_at, updated_at)
+                 values ('process_1', ?, 'command', 'shell', 'closed',
+                   '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+            )
+            .bind(&timer_project)
+            .statement()
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
     send(
         "POST",
         "/api/timers".into(),
