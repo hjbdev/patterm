@@ -21,7 +21,7 @@ export function hasContextDraft(projectId: string, kind: ContextKind, id: string
 export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>, recordId: Ref<string>, options: { onChanged?: () => void } = {}) {
   const record = ref<Todo | Scratchpad | null>(null), title = ref(''), body = ref(''), status = ref(''), priority = ref('medium');
   const error = ref(''), saveError = ref(''), saving = ref(false), dirty = ref(false);
-  const todo = computed(() => record.value && 'notes' in record.value ? record.value : null);
+  const todo = computed(() => record.value && 'priority' in record.value ? record.value : null);
   const isTodo = computed(() => kind.value === 'todo');
   // `edits` counts changes made in this tab, so a refresh that started before
   // one can tell its response is out of date.
@@ -79,7 +79,7 @@ export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>,
       // change it.
       const read = fresh ? contextCall : contextRead;
       const result = { ...await read<Todo | Scratchpad>(`${namespace}_get`, project, { [`${namespace}_id`]: id, ...(namespace === 'scratchpad' ? { mode: 'full', limit: 1000 } : {}) }) };
-      if (!('notes' in result) && result.total_lines && result.total_lines > 1000) {
+      if (!('priority' in result) && result.total_lines && result.total_lines > 1000) {
         const chunks = [result.body ?? ''];
         for (let start = 1000; start < result.total_lines; start += 1000) {
           if (generation !== readGeneration) return;
@@ -95,7 +95,7 @@ export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>,
       loadedFrom = { project, namespace };
       record.value = result;
       title.value = result.title;
-      body.value = 'notes' in result ? result.notes : result.body ?? '';
+      body.value = 'priority' in result ? result.notes ?? '' : result.body ?? '';
       status.value = result.status;
       priority.value = 'priority' in result ? result.priority : 'medium';
       const draft = readDraft();
@@ -124,7 +124,7 @@ export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>,
     if (loading || !record.value) return;
     edits++;
     const original = record.value;
-    dirty.value = title.value !== original.title || body.value !== ('notes' in original ? original.notes : original.body ?? '') || status.value !== original.status || ('priority' in original && priority.value !== original.priority);
+    dirty.value = title.value !== original.title || body.value !== ('priority' in original ? original.notes ?? '' : original.body ?? '') || status.value !== original.status || ('priority' in original && priority.value !== original.priority);
     if (!dirty.value) {
       removeDraft();
       clearTimeout(timer);

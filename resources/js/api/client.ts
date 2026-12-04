@@ -108,6 +108,14 @@ export const worktreesApi = {
   diffFile: (worktreeId: string, scope: DiffScope, path: string) => apiRequest<DiffFileContents>('GET', `/api/worktrees/${id(worktreeId)}/diff/file${query({ path, scope })}`)
 };
 
+// The project context operations, such as `todo_create` or
+// `session_context`, run as the owner. Their arguments and replies are the
+// MCP tools' (see ./generated/context).
+export const contextApi = {
+  run: <T>(projectId: string, operation: string, args: Record<string, unknown> = {}) =>
+    apiRequest<T>('POST', `/api/projects/${id(projectId)}/context/${id(operation)}`, args)
+};
+
 export const timersApi = {
   set: (input: SetTimer) => apiRequest<Timer>('POST', '/api/timers', input)
 };

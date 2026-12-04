@@ -2,15 +2,26 @@ import { onScopeDispose, ref, watch } from 'vue';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { latestQueryData, queryClient } from './serverQuery';
 
-export interface Reference { id: string; url: string; provider: string; resource_type: string; identifier: string | null; title: string | null; revision: number }
-export interface Scratchpad { id: string; title: string; body?: string; status: 'active' | 'archived'; revision: number; total_lines?: number; created_at?: string; updated_at?: string }
-export interface Todo { id: string; title: string; notes: string; status: string; priority: string; revision: number; assignments: string[]; blockers: { id: string; title: string; status: string }[]; blocked: boolean; lease: { holder_actor: string; holder_session_id: string | null; expires_at: number } | null; created_at?: string; updated_at?: string; completed_at?: string | null }
-export interface Page<T> { items: T[]; total: number }
-// `own` marks the worktree the session runs in; it cannot be detached.
-export interface SessionWorktree { id: string; branch: string | null; worktree_path: string; repo_path: string; linked_at: string | null; own: boolean }
-export interface SessionContext { todos: Page<Todo>; scratchpads: Page<Scratchpad>; references: Page<Reference>; worktrees: Page<SessionWorktree> }
+import { contextApi } from '../api/client';
+import type { Page, Reference, Scratchpad, SessionContext, SessionWorktree, Todo } from '../api/generated/context';
 
+export type { Page, Reference, Scratchpad, SessionContext, SessionWorktree, Todo };
+
+// The operations the server's context route runs.
+const CONTEXT_OPERATIONS = new Set([
+  'todo_create', 'todo_list', 'todo_get', 'todo_update', 'todo_delete', 'todo_assign', 'todo_unassign',
+  'todo_dependency_add', 'todo_dependency_remove', 'todo_lease_acquire', 'todo_lease_renew', 'todo_lease_release', 'todo_lease_revoke',
+  'scratchpad_create', 'scratchpad_list', 'scratchpad_get', 'scratchpad_update', 'scratchpad_append', 'scratchpad_delete',
+  'scratchpad_attach', 'scratchpad_detach',
+  'reference_attach', 'reference_list', 'reference_update', 'reference_detach',
+  'session_context', 'store_decision', 'list_decisions'
+]);
+
+// A context operation in a project. A paired host's project, whose ID
+// names its host, still goes through the generic call until hosts are
+// ported.
 export function contextCall<T>(name: string, projectId: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (CONTEXT_OPERATIONS.has(name) && !projectId.includes(':')) return contextApi.run<T>(projectId, name, args);
   return window.patterm.call(name, { project_id: projectId, ...args }) as Promise<T>;
 }
 
