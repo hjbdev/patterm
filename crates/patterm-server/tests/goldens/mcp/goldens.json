@@ -17838,5 +17838,1435 @@
     ]
    }
   }
+ },
+ {
+  "name": "todo_list orchestrator",
+  "setup": "insert into todos (id, project_id, title, notes, status, priority, revision, created_at, updated_at, completed_at, created_by_actor) values ('todo_a', 'project_alpha', 'Write the parser', 'Use the grammar', 'open', 'high', 1, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z', null, 'user'), ('todo_b', 'project_alpha', 'Review the parser', '', 'backlog', 'medium', 3, '2026-12-01T02:00:01.000Z', '2026-12-01T02:00:05.000Z', null, 'session_orch'), ('todo_c', 'project_alpha', 'Ship it', '', 'completed', 'low', 2, '2026-12-01T02:00:02.000Z', '2026-12-01T02:00:03.000Z', '2026-12-01T02:00:03.000Z', 'user'), ('todo_beta', 'project_beta', 'Beta work', '', 'open', 'medium', 1, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z', null, 'user'); insert into todo_dependencies (todo_id, blocker_id) values ('todo_b', 'todo_a'); insert into todo_assignments (todo_id, assignee_id, session_id) values ('todo_a', 'session_orch', 'session_orch'), ('todo_a', 'user', null); insert into todo_leases (todo_id, holder_actor, holder_session_id, token, expires_at) values ('todo_a', 'session_orch', 'session_orch', '11111111-1111-1111-1111-111111111111', 4102444800000); insert into scratchpads (id, project_id, title, body, status, revision, created_at, updated_at, created_by_actor) values ('scratchpad_a', 'project_alpha', 'Plan', '# Plan' || char(10) || 'intro' || char(10) || '## Steps' || char(10) || 'one' || char(10) || 'two' || char(10) || '####### not a heading', 'active', 2, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:04.000Z', 'user'), ('scratchpad_b', 'project_alpha', 'Old notes', 'old', 'archived', 1, '2026-12-01T02:00:01.000Z', '2026-12-01T02:00:01.000Z', 'session_orch'); insert into session_scratchpads (session_id, scratchpad_id) values ('session_orch', 'scratchpad_a'); insert into external_references (id, project_id, url, provider, resource_type, external_id, identifier, title, revision, created_at, updated_at) values ('reference_a', 'project_alpha', 'https://github.com/o/r/pull/1', 'github', 'pull_request', null, '#1', 'The PR', 1, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z'); insert into session_references (session_id, reference_id) values ('session_orch', 'reference_a'); insert into decisions (id, project_id, session_id, created_by_actor, phase, decision, why, evidence, result, supersedes_id, created_at) values ('decision_a', 'project_alpha', 'session_orch', 'session_orch', 'plan', 'Use FTS5', 'It is fast', 'src/search.rs:10', 'kept', null, '2026-12-01T02:00:00.000Z'), ('decision_b', 'project_alpha', null, 'user', 'review', 'Keep the API', 'Clients use it', 'https://example.com/review', 'kept', null, '2026-12-01T02:00:01.000Z')",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "items": [
+     {
+      "id": "todo_a",
+      "project_id": "project_alpha",
+      "title": "Write the parser",
+      "status": "open",
+      "priority": "high",
+      "revision": 1,
+      "created_at": "2026-12-01T02:00:00.000Z",
+      "updated_at": "2026-12-01T02:00:00.000Z",
+      "completed_at": null,
+      "assignments": [
+       "session_orch",
+       "user"
+      ],
+      "blockers": [],
+      "lease": {
+       "holder_actor": "session_orch",
+       "holder_session_id": "session_orch",
+       "expires_at": 4102444800000
+      },
+      "blocked": false
+     },
+     {
+      "id": "todo_b",
+      "project_id": "project_alpha",
+      "title": "Review the parser",
+      "status": "backlog",
+      "priority": "medium",
+      "revision": 3,
+      "created_at": "2026-12-01T02:00:01.000Z",
+      "updated_at": "2026-12-01T02:00:05.000Z",
+      "completed_at": null,
+      "assignments": [],
+      "blockers": [
+       {
+        "id": "todo_a",
+        "title": "Write the parser",
+        "status": "open"
+       }
+      ],
+      "lease": null,
+      "blocked": true
+     },
+     {
+      "id": "todo_c",
+      "project_id": "project_alpha",
+      "title": "Ship it",
+      "status": "completed",
+      "priority": "low",
+      "revision": 2,
+      "created_at": "2026-12-01T02:00:02.000Z",
+      "updated_at": "2026-12-01T02:00:03.000Z",
+      "completed_at": "2026-12-01T02:00:03.000Z",
+      "assignments": [],
+      "blockers": [],
+      "lease": null,
+      "blocked": false
+     }
+    ],
+    "total": 3
+   }
+  }
+ },
+ {
+  "name": "todo_list blocked",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "blocked": true
+   }
+  },
+  "reply": {
+   "result": {
+    "items": [
+     {
+      "id": "todo_b",
+      "project_id": "project_alpha",
+      "title": "Review the parser",
+      "status": "backlog",
+      "priority": "medium",
+      "revision": 3,
+      "created_at": "2026-12-01T02:00:01.000Z",
+      "updated_at": "2026-12-01T02:00:05.000Z",
+      "completed_at": null,
+      "assignments": [],
+      "blockers": [
+       {
+        "id": "todo_a",
+        "title": "Write the parser",
+        "status": "open"
+       }
+      ],
+      "lease": null,
+      "blocked": true
+     }
+    ],
+    "total": 1
+   }
+  }
+ },
+ {
+  "name": "todo_list filtered",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "assignee_id": "user",
+    "query": "PARSER",
+    "status": "open",
+    "priority": "high"
+   }
+  },
+  "reply": {
+   "result": {
+    "items": [
+     {
+      "id": "todo_a",
+      "project_id": "project_alpha",
+      "title": "Write the parser",
+      "status": "open",
+      "priority": "high",
+      "revision": 1,
+      "created_at": "2026-12-01T02:00:00.000Z",
+      "updated_at": "2026-12-01T02:00:00.000Z",
+      "completed_at": null,
+      "assignments": [
+       "session_orch",
+       "user"
+      ],
+      "blockers": [],
+      "lease": {
+       "holder_actor": "session_orch",
+       "holder_session_id": "session_orch",
+       "expires_at": 4102444800000
+      },
+      "blocked": false
+     }
+    ],
+    "total": 1
+   }
+  }
+ },
+ {
+  "name": "todo_list page",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 1,
+    "offset": 1
+   }
+  },
+  "reply": {
+   "result": {
+    "items": [
+     {
+      "id": "todo_b",
+      "project_id": "project_alpha",
+      "title": "Review the parser",
+      "status": "backlog",
+      "priority": "medium",
+      "revision": 3,
+      "created_at": "2026-12-01T02:00:01.000Z",
+      "updated_at": "2026-12-01T02:00:05.000Z",
+      "completed_at": null,
+      "assignments": [],
+      "blockers": [
+       {
+        "id": "todo_a",
+        "title": "Write the parser",
+        "status": "open"
+       }
+      ],
+      "lease": null,
+      "blocked": true
+     }
+    ],
+    "total": 3
+   }
+  }
+ },
+ {
+  "name": "todo_get with a blocker",
+  "request": {
+   "tool": "todo_get",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "todo_b",
+    "project_id": "project_alpha",
+    "title": "Review the parser",
+    "notes": "",
+    "status": "backlog",
+    "priority": "medium",
+    "revision": 3,
+    "created_at": "2026-12-01T02:00:01.000Z",
+    "updated_at": "2026-12-01T02:00:05.000Z",
+    "completed_at": null,
+    "created_by_actor": "session_orch",
+    "assignments": [],
+    "blockers": [
+     {
+      "id": "todo_a",
+      "title": "Write the parser",
+      "status": "open"
+     }
+    ],
+    "lease": null,
+    "blocked": true
+   }
+  }
+ },
+ {
+  "name": "todo_get with a lease",
+  "request": {
+   "tool": "todo_get",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a"
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "todo_a",
+    "project_id": "project_alpha",
+    "title": "Write the parser",
+    "notes": "Use the grammar",
+    "status": "open",
+    "priority": "high",
+    "revision": 1,
+    "created_at": "2026-12-01T02:00:00.000Z",
+    "updated_at": "2026-12-01T02:00:00.000Z",
+    "completed_at": null,
+    "created_by_actor": "user",
+    "assignments": [
+     "session_orch",
+     "user"
+    ],
+    "blockers": [],
+    "lease": {
+     "holder_actor": "session_orch",
+     "holder_session_id": "session_orch",
+     "expires_at": 4102444800000
+    },
+    "blocked": false
+   }
+  }
+ },
+ {
+  "name": "todo_get another project's todo",
+  "request": {
+   "tool": "todo_get",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_beta"
+   }
+  },
+  "reply": {
+   "error": "todos record not found in this project"
+  }
+ },
+ {
+  "name": "todo_update stale revision",
+  "request": {
+   "tool": "todo_update",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "revision": 5,
+    "title": "x"
+   }
+  },
+  "reply": {
+   "error": "Revision conflict: latest revision is 1; reload and preserve your draft before retrying"
+  }
+ },
+ {
+  "name": "todo_dependency_add cycle",
+  "request": {
+   "tool": "todo_dependency_add",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "blocker_id": "todo_b"
+   }
+  },
+  "reply": {
+   "error": "Dependency would create a cycle"
+  }
+ },
+ {
+  "name": "todo_dependency_add itself",
+  "request": {
+   "tool": "todo_dependency_add",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "blocker_id": "todo_a"
+   }
+  },
+  "reply": {
+   "error": "A todo cannot block itself"
+  }
+ },
+ {
+  "name": "todo_delete a blocker",
+  "request": {
+   "tool": "todo_delete",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "revision": 1
+   }
+  },
+  "reply": {
+   "error": "Remove dependencies on this todo before deleting it"
+  }
+ },
+ {
+  "name": "todo_update complete",
+  "request": {
+   "tool": "todo_update",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "revision": 1,
+    "status": "completed",
+    "title": "  Write the parser  "
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "todo_a",
+    "project_id": "project_alpha",
+    "title": "Write the parser",
+    "notes": "Use the grammar",
+    "status": "completed",
+    "priority": "high",
+    "revision": 2,
+    "created_at": "2026-12-01T02:00:00.000Z",
+    "updated_at": "2026-12-04T00:05:27.628Z",
+    "completed_at": "2026-12-04T00:05:27.628Z",
+    "created_by_actor": "user",
+    "assignments": [
+     "session_orch",
+     "user"
+    ],
+    "blockers": [],
+    "lease": null,
+    "blocked": false
+   }
+  }
+ },
+ {
+  "name": "todo_lease_acquire completed",
+  "request": {
+   "tool": "todo_lease_acquire",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a"
+   }
+  },
+  "reply": {
+   "error": "Reopen a completed todo before acquiring its lease"
+  }
+ },
+ {
+  "name": "todo_lease_acquire",
+  "request": {
+   "tool": "todo_lease_acquire",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "ttl_seconds": 60
+   }
+  },
+  "reply": {
+   "result": {
+    "token": "6c227518-395f-4eb6-a325-7c0580ce76d7",
+    "holder_actor": "session_orch",
+    "holder_session_id": "session_orch",
+    "expires_at": 1796342787630
+   }
+  }
+ },
+ {
+  "name": "todo_lease_acquire held",
+  "request": {
+   "tool": "todo_lease_acquire",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  },
+  "reply": {
+   "error": "Lease conflict: held by session_orch until 2026-12-04T00:06:27.630Z"
+  }
+ },
+ {
+  "name": "todo_lease_release wrong token",
+  "request": {
+   "tool": "todo_lease_release",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "token": "22222222-2222-2222-2222-222222222222"
+   }
+  },
+  "reply": {
+   "error": "Lease is expired, replaced, or owned by another actor"
+  }
+ },
+ {
+  "name": "todo_lease_release bad token",
+  "request": {
+   "tool": "todo_lease_release",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "token": "nope"
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"validation\": \"uuid\",\n    \"code\": \"invalid_string\",\n    \"message\": \"Invalid uuid\",\n    \"path\": [\n      \"token\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "todo_lease_revoke by an agent",
+  "request": {
+   "tool": "todo_lease_revoke",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  },
+  "reply": {
+   "error": "unknown MCP tool todo_lease_revoke"
+  }
+ },
+ {
+  "name": "todo_create blank title",
+  "request": {
+   "tool": "todo_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": "   "
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"type\": \"string\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"String must contain at least 1 character(s)\",\n    \"path\": [\n      \"title\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "todo_create assigned in another project",
+  "request": {
+   "tool": "todo_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": "Lost",
+    "assignee_id": "session_beta"
+   }
+  },
+  "reply": {
+   "error": "sessions record not found in this project"
+  }
+ },
+ {
+  "name": "todo_create",
+  "request": {
+   "tool": "todo_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": " New ",
+    "priority": "high",
+    "assignee_id": "user",
+    "notes": "n"
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "todo_2b231427-75d0-4c0e-a734-54e5a9099f3d",
+    "project_id": "project_alpha",
+    "title": "New",
+    "notes": "n",
+    "status": "open",
+    "priority": "high",
+    "revision": 2,
+    "created_at": "2026-12-04T00:05:27.639Z",
+    "updated_at": "2026-12-04T00:05:27.641Z",
+    "completed_at": null,
+    "created_by_actor": "session_orch",
+    "assignments": [
+     "user"
+    ],
+    "blockers": [],
+    "lease": null,
+    "blocked": false
+   }
+  }
+ },
+ {
+  "name": "todo_assign self",
+  "request": {
+   "tool": "todo_assign",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "todo_b",
+    "project_id": "project_alpha",
+    "title": "Review the parser",
+    "notes": "",
+    "status": "backlog",
+    "priority": "medium",
+    "revision": 4,
+    "created_at": "2026-12-01T02:00:01.000Z",
+    "updated_at": "2026-12-04T00:05:27.642Z",
+    "completed_at": null,
+    "created_by_actor": "session_orch",
+    "assignments": [
+     "session_orch"
+    ],
+    "blockers": [
+     {
+      "id": "todo_a",
+      "title": "Write the parser",
+      "status": "completed"
+     }
+    ],
+    "lease": {
+     "holder_actor": "session_orch",
+     "holder_session_id": "session_orch",
+     "expires_at": 1796342787630
+    },
+    "blocked": false
+   }
+  }
+ },
+ {
+  "name": "todo_unassign nobody",
+  "request": {
+   "tool": "todo_unassign",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "assignee_id": "session_child"
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "todo_b",
+    "project_id": "project_alpha",
+    "title": "Review the parser",
+    "notes": "",
+    "status": "backlog",
+    "priority": "medium",
+    "revision": 4,
+    "created_at": "2026-12-01T02:00:01.000Z",
+    "updated_at": "2026-12-04T00:05:27.642Z",
+    "completed_at": null,
+    "created_by_actor": "session_orch",
+    "assignments": [
+     "session_orch"
+    ],
+    "blockers": [
+     {
+      "id": "todo_a",
+      "title": "Write the parser",
+      "status": "completed"
+     }
+    ],
+    "lease": {
+     "holder_actor": "session_orch",
+     "holder_session_id": "session_orch",
+     "expires_at": 1796342787630
+    },
+    "blocked": false
+   }
+  }
+ },
+ {
+  "name": "todo_list after creating",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 100
+   }
+  },
+  "reply": {
+   "result": {
+    "items": [
+     {
+      "id": "todo_2b231427-75d0-4c0e-a734-54e5a9099f3d",
+      "project_id": "project_alpha",
+      "title": "New",
+      "status": "open",
+      "priority": "high",
+      "revision": 2,
+      "created_at": "2026-12-04T00:05:27.639Z",
+      "updated_at": "2026-12-04T00:05:27.641Z",
+      "completed_at": null,
+      "assignments": [
+       "user"
+      ],
+      "blockers": [],
+      "lease": null,
+      "blocked": false
+     },
+     {
+      "id": "todo_a",
+      "project_id": "project_alpha",
+      "title": "Write the parser",
+      "status": "completed",
+      "priority": "high",
+      "revision": 2,
+      "created_at": "2026-12-01T02:00:00.000Z",
+      "updated_at": "2026-12-04T00:05:27.628Z",
+      "completed_at": "2026-12-04T00:05:27.628Z",
+      "assignments": [
+       "session_orch",
+       "user"
+      ],
+      "blockers": [],
+      "lease": null,
+      "blocked": false
+     },
+     {
+      "id": "todo_b",
+      "project_id": "project_alpha",
+      "title": "Review the parser",
+      "status": "backlog",
+      "priority": "medium",
+      "revision": 4,
+      "created_at": "2026-12-01T02:00:01.000Z",
+      "updated_at": "2026-12-04T00:05:27.642Z",
+      "completed_at": null,
+      "assignments": [
+       "session_orch"
+      ],
+      "blockers": [
+       {
+        "id": "todo_a",
+        "title": "Write the parser",
+        "status": "completed"
+       }
+      ],
+      "lease": {
+       "holder_actor": "session_orch",
+       "holder_session_id": "session_orch",
+       "expires_at": 1796342787630
+      },
+      "blocked": false
+     },
+     {
+      "id": "todo_c",
+      "project_id": "project_alpha",
+      "title": "Ship it",
+      "status": "completed",
+      "priority": "low",
+      "revision": 2,
+      "created_at": "2026-12-01T02:00:02.000Z",
+      "updated_at": "2026-12-01T02:00:03.000Z",
+      "completed_at": "2026-12-01T02:00:03.000Z",
+      "assignments": [],
+      "blockers": [],
+      "lease": null,
+      "blocked": false
+     }
+    ],
+    "total": 4
+   }
+  }
+ },
+ {
+  "name": "scratchpad_list",
+  "request": {
+   "tool": "scratchpad_list",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "items": [
+     {
+      "id": "scratchpad_a",
+      "project_id": "project_alpha",
+      "title": "Plan",
+      "status": "active",
+      "revision": 2,
+      "created_at": "2026-12-01T02:00:00.000Z",
+      "updated_at": "2026-12-01T02:00:04.000Z"
+     },
+     {
+      "id": "scratchpad_b",
+      "project_id": "project_alpha",
+      "title": "Old notes",
+      "status": "archived",
+      "revision": 1,
+      "created_at": "2026-12-01T02:00:01.000Z",
+      "updated_at": "2026-12-01T02:00:01.000Z"
+     }
+    ],
+    "total": 2
+   }
+  }
+ },
+ {
+  "name": "scratchpad_list archived",
+  "request": {
+   "tool": "scratchpad_list",
+   "identity": "identity-orch",
+   "args": {
+    "status": "archived",
+    "query": "OLD"
+   }
+  },
+  "reply": {
+   "result": {
+    "items": [
+     {
+      "id": "scratchpad_b",
+      "project_id": "project_alpha",
+      "title": "Old notes",
+      "status": "archived",
+      "revision": 1,
+      "created_at": "2026-12-01T02:00:01.000Z",
+      "updated_at": "2026-12-01T02:00:01.000Z"
+     }
+    ],
+    "total": 1
+   }
+  }
+ },
+ {
+  "name": "scratchpad_get headings",
+  "request": {
+   "tool": "scratchpad_get",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "mode": "headings",
+    "limit": 1
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "scratchpad_a",
+    "project_id": "project_alpha",
+    "title": "Plan",
+    "body": "# Plan",
+    "status": "active",
+    "revision": 2,
+    "created_at": "2026-12-01T02:00:00.000Z",
+    "updated_at": "2026-12-01T02:00:04.000Z",
+    "created_by_actor": "user",
+    "total_lines": 2,
+    "offset": 0,
+    "truncated": true
+   }
+  }
+ },
+ {
+  "name": "scratchpad_get content page",
+  "request": {
+   "tool": "scratchpad_get",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "mode": "content",
+    "offset": 1,
+    "limit": 2
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "scratchpad_a",
+    "project_id": "project_alpha",
+    "title": "Plan",
+    "body": "intro\n## Steps",
+    "status": "active",
+    "revision": 2,
+    "created_at": "2026-12-01T02:00:00.000Z",
+    "updated_at": "2026-12-01T02:00:04.000Z",
+    "created_by_actor": "user",
+    "total_lines": 6,
+    "offset": 1,
+    "truncated": true
+   }
+  }
+ },
+ {
+  "name": "scratchpad_get past the end",
+  "request": {
+   "tool": "scratchpad_get",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "offset": 50
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "scratchpad_a",
+    "project_id": "project_alpha",
+    "title": "Plan",
+    "body": "",
+    "status": "active",
+    "revision": 2,
+    "created_at": "2026-12-01T02:00:00.000Z",
+    "updated_at": "2026-12-01T02:00:04.000Z",
+    "created_by_actor": "user",
+    "total_lines": 6,
+    "offset": 50,
+    "truncated": false
+   }
+  }
+ },
+ {
+  "name": "scratchpad_append",
+  "request": {
+   "tool": "scratchpad_append",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "body": "\nthree"
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "scratchpad_a",
+    "project_id": "project_alpha",
+    "title": "Plan",
+    "body": "# Plan\nintro\n## Steps\none\ntwo\n####### not a heading\nthree",
+    "status": "active",
+    "revision": 3,
+    "created_at": "2026-12-01T02:00:00.000Z",
+    "updated_at": "2026-12-04T00:05:27.655Z",
+    "created_by_actor": "user"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_update stale revision",
+  "request": {
+   "tool": "scratchpad_update",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "revision": 2,
+    "status": "archived"
+   }
+  },
+  "reply": {
+   "error": "Revision conflict: latest revision is 3; reload and preserve your draft before retrying"
+  }
+ },
+ {
+  "name": "scratchpad_update archive",
+  "request": {
+   "tool": "scratchpad_update",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "revision": 3,
+    "status": "archived",
+    "title": "Plan v2"
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "scratchpad_a",
+    "project_id": "project_alpha",
+    "title": "Plan v2",
+    "body": "# Plan\nintro\n## Steps\none\ntwo\n####### not a heading\nthree",
+    "status": "archived",
+    "revision": 4,
+    "created_at": "2026-12-01T02:00:00.000Z",
+    "updated_at": "2026-12-04T00:05:27.657Z",
+    "created_by_actor": "user"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_attach",
+  "request": {
+   "tool": "scratchpad_attach",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_b"
+   }
+  },
+  "reply": {
+   "result": {
+    "attached": true
+   }
+  }
+ },
+ {
+  "name": "scratchpad_detach",
+  "request": {
+   "tool": "scratchpad_detach",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a"
+   }
+  },
+  "reply": {
+   "result": {
+    "attached": false
+   }
+  }
+ },
+ {
+  "name": "scratchpad_create for another project's session",
+  "request": {
+   "tool": "scratchpad_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": "Lost",
+    "session_id": "session_beta"
+   }
+  },
+  "reply": {
+   "error": "sessions record not found in this project"
+  }
+ },
+ {
+  "name": "scratchpad_delete stale revision",
+  "request": {
+   "tool": "scratchpad_delete",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_b",
+    "revision": 9
+   }
+  },
+  "reply": {
+   "error": "Revision conflict: latest revision is 1; reload and preserve your draft before retrying"
+  }
+ },
+ {
+  "name": "scratchpad_delete",
+  "request": {
+   "tool": "scratchpad_delete",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_b",
+    "revision": 1
+   }
+  },
+  "reply": {
+   "result": {
+    "deleted": true
+   }
+  }
+ },
+ {
+  "name": "reference_attach canonical URL",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "HTTPS://Example.COM:443/a/../b?q=1#frag",
+    "resource_type": "preview",
+    "title": "Preview"
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "reference_b0ff2b27-4401-4225-af9c-581571dbebf8",
+    "project_id": "project_alpha",
+    "url": "https://example.com/b?q=1#frag",
+    "provider": "generic",
+    "resource_type": "preview",
+    "external_id": null,
+    "identifier": null,
+    "title": "Preview",
+    "revision": 1,
+    "created_at": "2026-12-04T00:05:27.667Z",
+    "updated_at": "2026-12-04T00:05:27.667Z"
+   }
+  }
+ },
+ {
+  "name": "reference_attach same URL to a todo",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "todo",
+    "target_id": "todo_b",
+    "url": "https://example.com/b?q=1#frag",
+    "title": "Ignored"
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "reference_b0ff2b27-4401-4225-af9c-581571dbebf8",
+    "project_id": "project_alpha",
+    "url": "https://example.com/b?q=1#frag",
+    "provider": "generic",
+    "resource_type": "preview",
+    "external_id": null,
+    "identifier": null,
+    "title": "Preview",
+    "revision": 1,
+    "created_at": "2026-12-04T00:05:27.667Z",
+    "updated_at": "2026-12-04T00:05:27.667Z"
+   }
+  }
+ },
+ {
+  "name": "reference_attach FTP",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "ftp://example.com/x"
+   }
+  },
+  "reply": {
+   "error": "References require an HTTP(S) URL without credentials"
+  }
+ },
+ {
+  "name": "reference_attach credentials",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "https://user:pw@example.com/"
+   }
+  },
+  "reply": {
+   "error": "References require an HTTP(S) URL without credentials"
+  }
+ },
+ {
+  "name": "reference_attach not a URL",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "not a url"
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"validation\": \"url\",\n    \"code\": \"invalid_string\",\n    \"message\": \"Invalid url\",\n    \"path\": [\n      \"url\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "reference_attach todo without target",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "todo",
+    "url": "https://example.com/"
+   }
+  },
+  "reply": {
+   "error": "target_id is required for todo targets"
+  }
+ },
+ {
+  "name": "reference_list session",
+  "request": {
+   "tool": "reference_list",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session"
+   }
+  },
+  "reply": {
+   "result": {
+    "items": [
+     {
+      "id": "reference_a",
+      "project_id": "project_alpha",
+      "url": "https://github.com/o/r/pull/1",
+      "provider": "github",
+      "resource_type": "pull_request",
+      "external_id": null,
+      "identifier": "#1",
+      "title": "The PR",
+      "revision": 1,
+      "created_at": "2026-12-01T02:00:00.000Z",
+      "updated_at": "2026-12-01T02:00:00.000Z"
+     },
+     {
+      "id": "reference_b0ff2b27-4401-4225-af9c-581571dbebf8",
+      "project_id": "project_alpha",
+      "url": "https://example.com/b?q=1#frag",
+      "provider": "generic",
+      "resource_type": "preview",
+      "external_id": null,
+      "identifier": null,
+      "title": "Preview",
+      "revision": 1,
+      "created_at": "2026-12-04T00:05:27.667Z",
+      "updated_at": "2026-12-04T00:05:27.667Z"
+     }
+    ],
+    "total": 2
+   }
+  }
+ },
+ {
+  "name": "reference_update taken URL",
+  "request": {
+   "tool": "reference_update",
+   "identity": "identity-orch",
+   "args": {
+    "reference_id": "reference_a",
+    "revision": 1,
+    "url": "https://EXAMPLE.com/b?q=1#frag"
+   }
+  },
+  "reply": {
+   "error": "Another reference in this project already uses that URL"
+  }
+ },
+ {
+  "name": "reference_update",
+  "request": {
+   "tool": "reference_update",
+   "identity": "identity-orch",
+   "args": {
+    "reference_id": "reference_a",
+    "revision": 1,
+    "title": "Renamed",
+    "identifier": "#2"
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "reference_a",
+    "project_id": "project_alpha",
+    "url": "https://github.com/o/r/pull/1",
+    "provider": "github",
+    "resource_type": "pull_request",
+    "external_id": null,
+    "identifier": "#2",
+    "title": "Renamed",
+    "revision": 2,
+    "created_at": "2026-12-01T02:00:00.000Z",
+    "updated_at": "2026-12-04T00:05:27.676Z"
+   }
+  }
+ },
+ {
+  "name": "reference_detach",
+  "request": {
+   "tool": "reference_detach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "reference_id": "reference_a"
+   }
+  },
+  "reply": {
+   "result": {
+    "detached": true
+   }
+  }
+ },
+ {
+  "name": "session_context with sections",
+  "request": {
+   "tool": "session_context",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 1
+   }
+  },
+  "reply": {
+   "result": {
+    "session_id": "session_orch",
+    "todos": {
+     "items": [
+      {
+       "id": "todo_a",
+       "project_id": "project_alpha",
+       "title": "Write the parser",
+       "status": "completed",
+       "priority": "high",
+       "revision": 2,
+       "created_at": "2026-12-01T02:00:00.000Z",
+       "updated_at": "2026-12-04T00:05:27.628Z",
+       "completed_at": "2026-12-04T00:05:27.628Z",
+       "assignments": [
+        "session_orch",
+        "user"
+       ],
+       "blockers": [],
+       "lease": null,
+       "blocked": false
+      }
+     ],
+     "total": 2
+    },
+    "scratchpads": {
+     "items": [],
+     "total": 0
+    },
+    "references": {
+     "items": [
+      {
+       "id": "reference_b0ff2b27-4401-4225-af9c-581571dbebf8",
+       "project_id": "project_alpha",
+       "url": "https://example.com/b?q=1#frag",
+       "provider": "generic",
+       "resource_type": "preview",
+       "external_id": null,
+       "identifier": null,
+       "title": "Preview",
+       "revision": 1,
+       "created_at": "2026-12-04T00:05:27.667Z",
+       "updated_at": "2026-12-04T00:05:27.667Z"
+      }
+     ],
+     "total": 1
+    },
+    "worktrees": {
+     "items": [
+      {
+       "id": "worktree_alpha",
+       "branch": "main",
+       "worktree_path": "/srv/alpha",
+       "repo_path": "/srv/alpha",
+       "linked_at": null,
+       "own": true
+      }
+     ],
+     "total": 1
+    }
+   }
+  }
+ },
+ {
+  "name": "session_context another project's session",
+  "request": {
+   "tool": "session_context",
+   "identity": "identity-orch",
+   "args": {
+    "session_id": "session_beta"
+   }
+  },
+  "reply": {
+   "error": "sessions record not found in this project"
+  }
+ },
+ {
+  "name": "store_decision without evidence",
+  "request": {
+   "tool": "store_decision",
+   "identity": "identity-orch",
+   "args": {
+    "phase": "plan",
+    "decision": "Do it",
+    "why": "Because",
+    "evidence": "trust me",
+    "result": "kept"
+   }
+  },
+  "reply": {
+   "error": "evidence must include a concrete pointer (commit SHA, URL, file:line, path, or command/exit summary)"
+  }
+ },
+ {
+  "name": "store_decision superseding",
+  "request": {
+   "tool": "store_decision",
+   "identity": "identity-orch",
+   "args": {
+    "phase": " plan ",
+    "decision": "Use SQLite FTS",
+    "why": "Simpler",
+    "evidence": "commit abc1234",
+    "result": "kept",
+    "supersedes_id": "decision_a"
+   }
+  },
+  "reply": {
+   "result": {
+    "id": "decision_bda75444-6a73-49a4-869c-9c6c8635e2fe",
+    "created_at": "2026-12-04T00:05:27.683Z"
+   }
+  }
+ },
+ {
+  "name": "store_decision unknown supersedes",
+  "request": {
+   "tool": "store_decision",
+   "identity": "identity-orch",
+   "args": {
+    "phase": "plan",
+    "decision": "x",
+    "why": "y",
+    "evidence": "#12",
+    "result": "kept",
+    "supersedes_id": "decision_missing"
+   }
+  },
+  "reply": {
+   "error": "decisions record not found in this project"
+  }
+ },
+ {
+  "name": "list_decisions session",
+  "request": {
+   "tool": "list_decisions",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "items": [
+     {
+      "id": "decision_a",
+      "project_id": "project_alpha",
+      "session_id": "session_orch",
+      "created_by_actor": "session_orch",
+      "phase": "plan",
+      "decision": "Use FTS5",
+      "why": "It is fast",
+      "evidence": "src/search.rs:10",
+      "result": "kept",
+      "supersedes_id": null,
+      "created_at": "2026-12-01T02:00:00.000Z"
+     },
+     {
+      "id": "decision_bda75444-6a73-49a4-869c-9c6c8635e2fe",
+      "project_id": "project_alpha",
+      "session_id": "session_orch",
+      "created_by_actor": "session_orch",
+      "phase": "plan",
+      "decision": "Use SQLite FTS",
+      "why": "Simpler",
+      "evidence": "commit abc1234",
+      "result": "kept",
+      "supersedes_id": "decision_a",
+      "created_at": "2026-12-04T00:05:27.683Z"
+     }
+    ],
+    "total": 2
+   }
+  }
+ },
+ {
+  "name": "list_decisions project",
+  "request": {
+   "tool": "list_decisions",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_alpha",
+    "limit": 2
+   }
+  },
+  "reply": {
+   "result": {
+    "items": [
+     {
+      "id": "decision_a",
+      "project_id": "project_alpha",
+      "session_id": "session_orch",
+      "created_by_actor": "session_orch",
+      "phase": "plan",
+      "decision": "Use FTS5",
+      "why": "It is fast",
+      "evidence": "src/search.rs:10",
+      "result": "kept",
+      "supersedes_id": null,
+      "created_at": "2026-12-01T02:00:00.000Z"
+     },
+     {
+      "id": "decision_b",
+      "project_id": "project_alpha",
+      "session_id": null,
+      "created_by_actor": "user",
+      "phase": "review",
+      "decision": "Keep the API",
+      "why": "Clients use it",
+      "evidence": "https://example.com/review",
+      "result": "kept",
+      "supersedes_id": null,
+      "created_at": "2026-12-01T02:00:01.000Z"
+     }
+    ],
+    "total": 3
+   }
+  }
+ },
+ {
+  "name": "list_decisions another project",
+  "request": {
+   "tool": "list_decisions",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_beta"
+   }
+  },
+  "reply": {
+   "error": "Project is outside the caller scope"
+  }
  }
 ]

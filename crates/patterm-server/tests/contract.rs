@@ -949,7 +949,9 @@ fn advertised(schema: &serde_json::Value) -> serde_json::Value {
 
 /// What agents read of a reply: schemas as advertised, call timings as 0,
 /// psychoscript's diagnostics without their `Error: ` prefix and source
-/// location, which M0.1 found differ between its releases.
+/// location, which M0.1 found differ between its releases. What each run
+/// makes anew reads the same in both: generated UUIDs as `<uuid>`, the
+/// current time as `<time>` and lease expiries as 0.
 fn as_read(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(fields) => serde_json::Value::Object(
@@ -961,6 +963,7 @@ fn as_read(value: &serde_json::Value) -> serde_json::Value {
                     let value = match key.as_str() {
                         "inputSchema" => advertised(value),
                         "ms" => json!(0),
+                        "expires_at" if value.is_number() => json!(0),
                         "message" => value
                             .as_str()
                             .map_or_else(|| value.clone(), |text| json!(diagnostic(text))),
@@ -973,8 +976,30 @@ fn as_read(value: &serde_json::Value) -> serde_json::Value {
         serde_json::Value::Array(items) => {
             serde_json::Value::Array(items.iter().map(as_read).collect())
         }
+        serde_json::Value::String(text) => json!(made_anew(text)),
         other => other.clone(),
     }
+}
+
+/// `text` with its generated UUIDs and times other than the fixture's
+/// (December 2026's first) replaced.
+fn made_anew(text: &str) -> String {
+    static UUID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+            .expect("UUID pattern")
+    });
+    static TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z").expect("time pattern")
+    });
+    let text = UUID.replace_all(text, "<uuid>");
+    TIME.replace_all(&text, |time: &regex::Captures<'_>| {
+        if time[0].starts_with("2026-12-01T") {
+            time[0].to_owned()
+        } else {
+            "<time>".to_owned()
+        }
+    })
+    .into_owned()
 }
 
 fn diagnostic(message: &str) -> String {

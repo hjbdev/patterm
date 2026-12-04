@@ -616,5 +616,617 @@
     "kind": "command"
    }
   }
+ },
+ {
+  "name": "todo_list orchestrator",
+  "setup": "insert into todos (id, project_id, title, notes, status, priority, revision, created_at, updated_at, completed_at, created_by_actor) values ('todo_a', 'project_alpha', 'Write the parser', 'Use the grammar', 'open', 'high', 1, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z', null, 'user'), ('todo_b', 'project_alpha', 'Review the parser', '', 'backlog', 'medium', 3, '2026-12-01T02:00:01.000Z', '2026-12-01T02:00:05.000Z', null, 'session_orch'), ('todo_c', 'project_alpha', 'Ship it', '', 'completed', 'low', 2, '2026-12-01T02:00:02.000Z', '2026-12-01T02:00:03.000Z', '2026-12-01T02:00:03.000Z', 'user'), ('todo_beta', 'project_beta', 'Beta work', '', 'open', 'medium', 1, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z', null, 'user'); insert into todo_dependencies (todo_id, blocker_id) values ('todo_b', 'todo_a'); insert into todo_assignments (todo_id, assignee_id, session_id) values ('todo_a', 'session_orch', 'session_orch'), ('todo_a', 'user', null); insert into todo_leases (todo_id, holder_actor, holder_session_id, token, expires_at) values ('todo_a', 'session_orch', 'session_orch', '11111111-1111-1111-1111-111111111111', 4102444800000); insert into scratchpads (id, project_id, title, body, status, revision, created_at, updated_at, created_by_actor) values ('scratchpad_a', 'project_alpha', 'Plan', '# Plan' || char(10) || 'intro' || char(10) || '## Steps' || char(10) || 'one' || char(10) || 'two' || char(10) || '####### not a heading', 'active', 2, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:04.000Z', 'user'), ('scratchpad_b', 'project_alpha', 'Old notes', 'old', 'archived', 1, '2026-12-01T02:00:01.000Z', '2026-12-01T02:00:01.000Z', 'session_orch'); insert into session_scratchpads (session_id, scratchpad_id) values ('session_orch', 'scratchpad_a'); insert into external_references (id, project_id, url, provider, resource_type, external_id, identifier, title, revision, created_at, updated_at) values ('reference_a', 'project_alpha', 'https://github.com/o/r/pull/1', 'github', 'pull_request', null, '#1', 'The PR', 1, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z'); insert into session_references (session_id, reference_id) values ('session_orch', 'reference_a'); insert into decisions (id, project_id, session_id, created_by_actor, phase, decision, why, evidence, result, supersedes_id, created_at) values ('decision_a', 'project_alpha', 'session_orch', 'session_orch', 'plan', 'Use FTS5', 'It is fast', 'src/search.rs:10', 'kept', null, '2026-12-01T02:00:00.000Z'), ('decision_b', 'project_alpha', null, 'user', 'review', 'Keep the API', 'Clients use it', 'https://example.com/review', 'kept', null, '2026-12-01T02:00:01.000Z')",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "todo_list blocked",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "blocked": true
+   }
+  }
+ },
+ {
+  "name": "todo_list filtered",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "assignee_id": "user",
+    "query": "PARSER",
+    "status": "open",
+    "priority": "high"
+   }
+  }
+ },
+ {
+  "name": "todo_list page",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 1,
+    "offset": 1
+   }
+  }
+ },
+ {
+  "name": "todo_get with a blocker",
+  "request": {
+   "tool": "todo_get",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  }
+ },
+ {
+  "name": "todo_get with a lease",
+  "request": {
+   "tool": "todo_get",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a"
+   }
+  }
+ },
+ {
+  "name": "todo_get another project's todo",
+  "request": {
+   "tool": "todo_get",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_beta"
+   }
+  }
+ },
+ {
+  "name": "todo_update stale revision",
+  "request": {
+   "tool": "todo_update",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "revision": 5,
+    "title": "x"
+   }
+  }
+ },
+ {
+  "name": "todo_dependency_add cycle",
+  "request": {
+   "tool": "todo_dependency_add",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "blocker_id": "todo_b"
+   }
+  }
+ },
+ {
+  "name": "todo_dependency_add itself",
+  "request": {
+   "tool": "todo_dependency_add",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "blocker_id": "todo_a"
+   }
+  }
+ },
+ {
+  "name": "todo_delete a blocker",
+  "request": {
+   "tool": "todo_delete",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "revision": 1
+   }
+  }
+ },
+ {
+  "name": "todo_update complete",
+  "request": {
+   "tool": "todo_update",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a",
+    "revision": 1,
+    "status": "completed",
+    "title": "  Write the parser  "
+   }
+  }
+ },
+ {
+  "name": "todo_lease_acquire completed",
+  "request": {
+   "tool": "todo_lease_acquire",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_a"
+   }
+  }
+ },
+ {
+  "name": "todo_lease_acquire",
+  "request": {
+   "tool": "todo_lease_acquire",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "ttl_seconds": 60
+   }
+  }
+ },
+ {
+  "name": "todo_lease_acquire held",
+  "request": {
+   "tool": "todo_lease_acquire",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  }
+ },
+ {
+  "name": "todo_lease_release wrong token",
+  "request": {
+   "tool": "todo_lease_release",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "token": "22222222-2222-2222-2222-222222222222"
+   }
+  }
+ },
+ {
+  "name": "todo_lease_release bad token",
+  "request": {
+   "tool": "todo_lease_release",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "token": "nope"
+   }
+  }
+ },
+ {
+  "name": "todo_lease_revoke by an agent",
+  "request": {
+   "tool": "todo_lease_revoke",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  }
+ },
+ {
+  "name": "todo_create blank title",
+  "request": {
+   "tool": "todo_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": "   "
+   }
+  }
+ },
+ {
+  "name": "todo_create assigned in another project",
+  "request": {
+   "tool": "todo_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": "Lost",
+    "assignee_id": "session_beta"
+   }
+  }
+ },
+ {
+  "name": "todo_create",
+  "request": {
+   "tool": "todo_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": " New ",
+    "priority": "high",
+    "assignee_id": "user",
+    "notes": "n"
+   }
+  }
+ },
+ {
+  "name": "todo_assign self",
+  "request": {
+   "tool": "todo_assign",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b"
+   }
+  }
+ },
+ {
+  "name": "todo_unassign nobody",
+  "request": {
+   "tool": "todo_unassign",
+   "identity": "identity-orch",
+   "args": {
+    "todo_id": "todo_b",
+    "assignee_id": "session_child"
+   }
+  }
+ },
+ {
+  "name": "todo_list after creating",
+  "request": {
+   "tool": "todo_list",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 100
+   }
+  }
+ },
+ {
+  "name": "scratchpad_list",
+  "request": {
+   "tool": "scratchpad_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "scratchpad_list archived",
+  "request": {
+   "tool": "scratchpad_list",
+   "identity": "identity-orch",
+   "args": {
+    "status": "archived",
+    "query": "OLD"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_get headings",
+  "request": {
+   "tool": "scratchpad_get",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "mode": "headings",
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "scratchpad_get content page",
+  "request": {
+   "tool": "scratchpad_get",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "mode": "content",
+    "offset": 1,
+    "limit": 2
+   }
+  }
+ },
+ {
+  "name": "scratchpad_get past the end",
+  "request": {
+   "tool": "scratchpad_get",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "offset": 50
+   }
+  }
+ },
+ {
+  "name": "scratchpad_append",
+  "request": {
+   "tool": "scratchpad_append",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "body": "\nthree"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_update stale revision",
+  "request": {
+   "tool": "scratchpad_update",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "revision": 2,
+    "status": "archived"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_update archive",
+  "request": {
+   "tool": "scratchpad_update",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a",
+    "revision": 3,
+    "status": "archived",
+    "title": "Plan v2"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_attach",
+  "request": {
+   "tool": "scratchpad_attach",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_b"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_detach",
+  "request": {
+   "tool": "scratchpad_detach",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_a"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_create for another project's session",
+  "request": {
+   "tool": "scratchpad_create",
+   "identity": "identity-orch",
+   "args": {
+    "title": "Lost",
+    "session_id": "session_beta"
+   }
+  }
+ },
+ {
+  "name": "scratchpad_delete stale revision",
+  "request": {
+   "tool": "scratchpad_delete",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_b",
+    "revision": 9
+   }
+  }
+ },
+ {
+  "name": "scratchpad_delete",
+  "request": {
+   "tool": "scratchpad_delete",
+   "identity": "identity-orch",
+   "args": {
+    "scratchpad_id": "scratchpad_b",
+    "revision": 1
+   }
+  }
+ },
+ {
+  "name": "reference_attach canonical URL",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "HTTPS://Example.COM:443/a/../b?q=1#frag",
+    "resource_type": "preview",
+    "title": "Preview"
+   }
+  }
+ },
+ {
+  "name": "reference_attach same URL to a todo",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "todo",
+    "target_id": "todo_b",
+    "url": "https://example.com/b?q=1#frag",
+    "title": "Ignored"
+   }
+  }
+ },
+ {
+  "name": "reference_attach FTP",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "ftp://example.com/x"
+   }
+  }
+ },
+ {
+  "name": "reference_attach credentials",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "https://user:pw@example.com/"
+   }
+  }
+ },
+ {
+  "name": "reference_attach not a URL",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "url": "not a url"
+   }
+  }
+ },
+ {
+  "name": "reference_attach todo without target",
+  "request": {
+   "tool": "reference_attach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "todo",
+    "url": "https://example.com/"
+   }
+  }
+ },
+ {
+  "name": "reference_list session",
+  "request": {
+   "tool": "reference_list",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session"
+   }
+  }
+ },
+ {
+  "name": "reference_update taken URL",
+  "request": {
+   "tool": "reference_update",
+   "identity": "identity-orch",
+   "args": {
+    "reference_id": "reference_a",
+    "revision": 1,
+    "url": "https://EXAMPLE.com/b?q=1#frag"
+   }
+  }
+ },
+ {
+  "name": "reference_update",
+  "request": {
+   "tool": "reference_update",
+   "identity": "identity-orch",
+   "args": {
+    "reference_id": "reference_a",
+    "revision": 1,
+    "title": "Renamed",
+    "identifier": "#2"
+   }
+  }
+ },
+ {
+  "name": "reference_detach",
+  "request": {
+   "tool": "reference_detach",
+   "identity": "identity-orch",
+   "args": {
+    "target_type": "session",
+    "reference_id": "reference_a"
+   }
+  }
+ },
+ {
+  "name": "session_context with sections",
+  "request": {
+   "tool": "session_context",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "session_context another project's session",
+  "request": {
+   "tool": "session_context",
+   "identity": "identity-orch",
+   "args": {
+    "session_id": "session_beta"
+   }
+  }
+ },
+ {
+  "name": "store_decision without evidence",
+  "request": {
+   "tool": "store_decision",
+   "identity": "identity-orch",
+   "args": {
+    "phase": "plan",
+    "decision": "Do it",
+    "why": "Because",
+    "evidence": "trust me",
+    "result": "kept"
+   }
+  }
+ },
+ {
+  "name": "store_decision superseding",
+  "request": {
+   "tool": "store_decision",
+   "identity": "identity-orch",
+   "args": {
+    "phase": " plan ",
+    "decision": "Use SQLite FTS",
+    "why": "Simpler",
+    "evidence": "commit abc1234",
+    "result": "kept",
+    "supersedes_id": "decision_a"
+   }
+  }
+ },
+ {
+  "name": "store_decision unknown supersedes",
+  "request": {
+   "tool": "store_decision",
+   "identity": "identity-orch",
+   "args": {
+    "phase": "plan",
+    "decision": "x",
+    "why": "y",
+    "evidence": "#12",
+    "result": "kept",
+    "supersedes_id": "decision_missing"
+   }
+  }
+ },
+ {
+  "name": "list_decisions session",
+  "request": {
+   "tool": "list_decisions",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "list_decisions project",
+  "request": {
+   "tool": "list_decisions",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_alpha",
+    "limit": 2
+   }
+  }
+ },
+ {
+  "name": "list_decisions another project",
+  "request": {
+   "tool": "list_decisions",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_beta"
+   }
+  }
  }
 ]
