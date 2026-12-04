@@ -32,6 +32,10 @@ pub use operations::{Access, Caller, Lane, Operations};
 const MAX_CLIENTS: usize = 32;
 /// Bytes waiting for one client before it counts as too slow.
 const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
+/// Bytes waiting for a paired host's client. Its messages go straight on to
+/// the link, which has its own egress bound, so it holds what one frame
+/// carries: a screen that fits a browser here fits this.
+const MAX_PEER_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 /// Messages waiting for one client, whatever their size.
 const MAX_QUEUED_MESSAGES: usize = 1024;
 /// Processes one client may subscribe to at once.
@@ -275,9 +279,15 @@ impl Sockets {
         lock(&self.0.control).owners.get(process_id) == Some(&client)
     }
 
+    /// The client that controls a process, if any.
+    pub fn controller(&self, process_id: &str) -> Option<ClientId> {
+        lock(&self.0.control).owners.get(process_id).copied()
+    }
+
     /// Gives a subscribed client control of a paired host's process, which
-    /// that host granted, and tells the subscribers.
-    pub fn grant_remote(&self, client: ClientId, process_id: &str) {
+    /// that host granted, and tells the subscribers. False when the client
+    /// no longer watches it.
+    pub fn grant_remote(&self, client: ClientId, process_id: &str) -> bool {
         let changes = {
             let mut control = lock(&self.0.control);
             if !control
@@ -285,12 +295,13 @@ impl Sockets {
                 .get(&client)
                 .is_some_and(|subscriptions| subscriptions.contains(process_id))
             {
-                return;
+                return false;
             }
             control.owners.insert(process_id.to_owned(), client);
             control.changes(process_id)
         };
         self.deliver(changes);
+        true
     }
 
     /// The paired host that runs a process gave its control to someone
@@ -588,7 +599,8 @@ impl Outbox {
     fn push(&self, message: Message) {
         let size = message_size(&message);
         let queued = self.queued_bytes.fetch_add(size, Ordering::Relaxed) + size;
-        if queued > MAX_QUEUED_BYTES || self.messages.try_send(message).is_err() {
+        let bound = if self.peer { MAX_PEER_QUEUED_BYTES } else { MAX_QUEUED_BYTES };
+        if queued > bound || self.messages.try_send(message).is_err() {
             self.end(Shutdown::Terminate);
         }
     }

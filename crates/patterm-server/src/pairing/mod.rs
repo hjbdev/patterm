@@ -688,6 +688,20 @@ impl Peers {
         link.generation == generation && link.send_binary(frame)
     }
 
+    /// Closes the host's link if `generation` is still current, as one that
+    /// fell behind: it is redialled, and what it held here is released.
+    pub fn fell_behind(&self, host_id: &str, generation: u64) {
+        let link = lock(&self.inner.state)
+            .links
+            .get(host_id)
+            .filter(|link| link.generation == generation)
+            .cloned();
+        if let Some(link) = link {
+            tracing::warn!(host = %host_id, "a peer link fell behind; closing it");
+            link.terminate();
+        }
+    }
+
     /// Resolves when `generation` of the host's link closes, or at once
     /// when it is no longer current.
     pub fn generation_closed(&self, host_id: &str, generation: u64) -> impl Future<Output = ()> + Send + 'static {

@@ -165,19 +165,20 @@ fn mark_unsynced(peers: &Peers, qualified: &str) {
     }
 }
 
-/// Asks for a full snapshot, unless one is already on its way.
+/// Asks for a full snapshot, unless one is already on its way, and drops
+/// damage until it arrives.
 pub fn resync(peers: &Peers, host_id: &str, id: &str, qualified: &str) {
     {
         let state = peers.relay();
         let mut inner = state.lock();
         let stream = inner.terminals.0.entry(qualified.to_owned()).or_default();
+        stream.synced = false;
         if stream
             .refreshing
             .is_some_and(|asked| asked.elapsed() < REFRESH_PATIENCE)
         {
             return;
         }
-        stream.synced = false;
         stream.refreshing = Some(Instant::now());
     }
     let peers = peers.clone();
@@ -202,16 +203,20 @@ pub fn resync(peers: &Peers, host_id: &str, id: &str, qualified: &str) {
     });
 }
 
-/// Starts keeping a terminal in step, as a browser here subscribes to it.
-pub fn watch(peers: &Peers, host_id: &str, id: &str, qualified: &str) {
-    let fresh = {
-        let state = peers.relay();
-        let mut inner = state.lock();
-        let stream = inner.terminals.0.entry(qualified.to_owned()).or_default();
-        !stream.synced
-    };
-    if fresh {
-        resync(peers, host_id, id, qualified);
+/// A browser here is subscribing to a paired host's terminal. The other
+/// host's subscribe sends a snapshot, which counts as the refresh
+/// outstanding: asking for another would send every browser the screen
+/// twice, and a large screen twice overflows their outboxes. If it doesn't
+/// come, the next damage asks again once the wait runs out.
+pub fn watch(peers: &Peers, qualified: &str) {
+    let state = peers.relay();
+    let mut inner = state.lock();
+    let stream = inner.terminals.0.entry(qualified.to_owned()).or_default();
+    if stream
+        .refreshing
+        .is_none_or(|asked| asked.elapsed() >= REFRESH_PATIENCE)
+    {
+        stream.refreshing = Some(Instant::now());
     }
 }
 
@@ -292,11 +297,16 @@ pub fn disconnected(peers: &Peers, name: &str) {
         return;
     };
     let prefix = format!("{name}:");
+    let mut controllers = Vec::new();
     for (process_id, _) in sockets.subscribed_with_prefix(&prefix) {
+        if let Some(client) = sockets.controller(&process_id) {
+            controllers.push((process_id.clone(), client));
+        }
         sockets.revoke(&process_id);
     }
     let state = peers.relay();
     let mut inner = state.lock();
+    inner.regrant.extend(controllers);
     for (process_id, stream) in &mut inner.terminals.0 {
         if process_id.starts_with(&prefix) {
             *stream = Stream::default();
@@ -319,6 +329,9 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
             return;
         }
         let id = &qualified[prefix.len()..];
+        // Its subscribe sends the snapshot that brings the terminal back
+        // in step.
+        watch(peers, &qualified);
         let reply = peers
             .request(
                 host_id,
@@ -332,10 +345,15 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
             .await;
         match reply {
             Ok(reply) => {
-                if reply["controlling"] == Value::Bool(true) && !sockets.controlled(&qualified) {
+                // Control goes back to the browser that had it, or, if it
+                // has left, to one still watching.
+                let previous = peers.relay().lock().regrant.remove(&qualified);
+                if reply["controlling"] == Value::Bool(true)
+                    && !sockets.controlled(&qualified)
+                    && !previous.is_some_and(|previous| sockets.grant_remote(previous, &qualified))
+                {
                     sockets.grant_remote(client, &qualified);
                 }
-                resync(peers, host_id, id, &qualified);
             }
             Err(error) => {
                 tracing::debug!(process_id = qualified, ?error, "a paired host's terminal could not be watched again");
@@ -355,6 +373,7 @@ pub fn released(peers: &Peers, released: Vec<String>) {
         let mut inner = state.lock();
         for process_id in &released {
             inner.terminals.0.remove(process_id);
+            inner.regrant.remove(process_id);
         }
     }
     let peers = peers.clone();

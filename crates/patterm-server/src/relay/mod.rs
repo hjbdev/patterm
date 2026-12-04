@@ -65,6 +65,9 @@ struct Inner {
     /// [`NAMES_TTL`].
     names: Option<(Instant, Names)>,
     terminals: terminals::Streams,
+    /// Who controlled each paired host's terminal when its link closed, to
+    /// have it back when the link returns.
+    regrant: HashMap<String, ClientId>,
     workbenches: workbench::Remotes,
 }
 

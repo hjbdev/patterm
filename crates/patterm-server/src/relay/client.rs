@@ -268,7 +268,6 @@ impl Relay<'_> {
             .as_str()
             .ok_or("process_id is required")?
             .to_owned();
-        let id = self.view.unqualify_id(&process_id);
         let sockets = &caller.sockets;
         if args["subscribed"] != Value::Bool(true) {
             sockets.unsubscribe(caller.client, &process_id);
@@ -280,13 +279,19 @@ impl Relay<'_> {
         let added = sockets
             .subscribe_remote(caller.client, &process_id)
             .map_err(|error| error.to_string())?;
+        // The other host sizes the terminal as it subscribes, as a local
+        // subscribe does, only for the browser that will control it.
         let wants_control = !sockets.controlled(&process_id);
-        let subscribed = self
-            .send(
-                "patterm:terminal:subscribe",
-                json!({ "process_id": process_id, "subscribed": true }),
-            )
-            .await;
+        let mut subscribe = json!({ "process_id": process_id, "subscribed": true });
+        if wants_control {
+            for key in ["cols", "rows", "cell_width", "cell_height", "resize_seq"] {
+                if !args[key].is_null() {
+                    subscribe[key] = args[key].clone();
+                }
+            }
+        }
+        terminals::watch(self.peers, &process_id);
+        let subscribed = self.send("patterm:terminal:subscribe", subscribe).await;
         let reply = match subscribed {
             Ok(reply) => reply,
             Err(error) => {
@@ -296,24 +301,10 @@ impl Relay<'_> {
                 return Err(error);
             }
         };
-        if wants_control && reply["controlling"] == Value::Bool(true) {
-            sockets.grant_remote(caller.client, &process_id);
-        }
-        let mut resized = false;
-        if sockets.controls(caller.client, &process_id)
-            && args["cols"].is_number()
-            && args["rows"].is_number()
-        {
-            let mut resize = json!({ "process_id": process_id });
-            for key in ["cols", "rows", "cell_width", "cell_height", "resize_seq"] {
-                if !args[key].is_null() {
-                    resize[key] = args[key].clone();
-                }
-            }
-            self.send("patterm:terminal:resize", resize).await?;
-            resized = true;
-        }
-        terminals::watch(self.peers, self.host_id, &id, &process_id);
+        let granted = wants_control
+            && reply["controlling"] == Value::Bool(true)
+            && sockets.grant_remote(caller.client, &process_id);
+        let resized = granted && reply["resized"] == Value::Bool(true);
         Ok(json!({
             "ok": true,
             "process_id": process_id,

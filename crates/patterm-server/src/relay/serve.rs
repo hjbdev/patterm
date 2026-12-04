@@ -272,7 +272,14 @@ async fn forward(
             () = &mut closed => break,
             message = inbox.next() => match message {
                 Some(message) => message,
-                None => break,
+                None => {
+                    // The client fell behind and was dropped, with the
+                    // subscriptions and control the other host thinks it
+                    // holds. Closing the link makes it subscribe again and
+                    // resync, as when the link itself falls behind.
+                    peers.fell_behind(&host_id, generation);
+                    break;
+                }
             },
         };
         match message {
