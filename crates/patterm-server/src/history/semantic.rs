@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::history::model_installer::Installer;
 use crate::settings::Setting;
 
 const IDLE_POLL: Duration = Duration::from_secs(15);
@@ -63,6 +64,7 @@ struct State {
 pub struct Semantic {
     history: Arc<History>,
     model: PathBuf,
+    installer: Arc<Installer>,
     threads: u16,
     passages: PassageIndex,
     state: Mutex<State>,
@@ -75,9 +77,11 @@ pub struct Semantic {
 impl Semantic {
     pub fn new(history: Arc<History>, data_dir: &std::path::Path) -> Arc<Self> {
         let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
+        let installer = Arc::new(Installer::new(data_dir));
         Arc::new(Self {
             history,
-            model: patterm_history::semantic::model_path(data_dir),
+            model: installer.path().to_path_buf(),
+            installer,
             threads: u16::try_from((parallelism / 4).clamp(1, 4)).unwrap_or(1),
             passages: PassageIndex::default(),
             state: Mutex::new(State {
@@ -99,7 +103,16 @@ impl Semantic {
     }
 
     pub fn installed(&self) -> bool {
-        self.model.is_file()
+        self.installer.installed()
+    }
+
+    /// The one model installer this host's history owns.
+    pub fn installer(&self) -> &Arc<Installer> {
+        &self.installer
+    }
+
+    pub fn threads(&self) -> u16 {
+        self.threads
     }
 
     async fn enabled(&self) -> bool {
@@ -112,6 +125,7 @@ impl Semantic {
     /// Ends the embedding loop after the conversation it is embedding.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.installer.cancel();
         self.wake.notify_one();
     }
 

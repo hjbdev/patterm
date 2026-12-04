@@ -217,6 +217,15 @@ impl Running {
         if joined.is_err() {
             tracing::warn!("history's tasks were still running after {STOP_WAIT:?}");
         }
+        let installer = self.semantic.installer().clone();
+        // A request could have started an install after `semantic.stop`.
+        installer.cancel();
+        if tokio::time::timeout(STOP_WAIT, installer.settled())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the model install was still running after {STOP_WAIT:?}");
+        }
     }
 
     /// Closes history.db once requests have drained.

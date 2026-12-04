@@ -198,6 +198,38 @@ impl Installer {
         Self::follow(operation.done.subscribe()).await
     }
 
+    /// Starts an install without waiting for it, for the owner's route. A
+    /// valid install is left alone, and the work is owned by a Laravel task.
+    pub fn start(&self, changed: impl Fn() + Send + Sync + 'static) {
+        if self.installed() {
+            return;
+        }
+        let _ = self.begin(Arc::new(changed));
+    }
+
+    /// Waits until the install that is running now settles. Used when
+    /// history stops so a download cannot outlive the service.
+    pub async fn settled(&self) {
+        let done = self
+            .inner
+            .operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|operation| operation.done.subscribe());
+        let Some(mut done) = done else {
+            return;
+        };
+        if done.borrow().is_some() {
+            return;
+        }
+        while done.changed().await.is_ok() {
+            if done.borrow().is_some() {
+                return;
+            }
+        }
+    }
+
     /// Stops the shared install; the worker removes its partial file and
     /// settles the state as `Absent`.
     pub fn cancel(&self) {
@@ -234,6 +266,16 @@ impl Installer {
         });
         *slot = Some(Arc::clone(&operation));
         drop(slot);
+        // Report the download the caller just started before the worker
+        // polls, as the TypeScript installer does, so a polling client keeps
+        // reading progress.
+        self.inner.set(
+            InstallState::Downloading {
+                received_bytes: 0,
+                total_bytes: self.inner.manifest.bytes,
+            },
+            &operation,
+        );
         let guard = OperationGuard {
             inner: Arc::clone(&self.inner),
             operation: Arc::clone(&operation),
@@ -1593,5 +1635,62 @@ mod tests {
             assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
         })
         .await;
+    }
+    #[tokio::test]
+    async fn settled_waits_for_a_cancelled_install() {
+        let directory = tempfile::tempdir().expect("directory");
+        let body = b"a-download-that-keeps-writing".repeat(64);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (url, task) = server(
+            body.clone(),
+            None,
+            Some((16, Duration::from_millis(500))),
+            hits.clone(),
+        )
+        .await;
+        let installer = installer(directory.path(), manifest(url, &body));
+        let app = application();
+        let install = app.scope(async || installer.install(|| {}).await);
+        tokio::pin!(install);
+        tokio::select! {
+            result = &mut install => panic!("the install returned early: {result:?}"),
+            () = wait_hits(&hits, 1) => {}
+        }
+        installer.cancel();
+        let settled = tokio::time::timeout(Duration::from_secs(2), installer.settled());
+        let (result, settled) = tokio::join!(&mut install, settled);
+        settled.expect("the install settles before the deadline");
+        task.await.expect("server");
+        assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
+        assert_eq!(installer.state(), InstallState::Absent);
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn start_reports_downloading_before_the_worker_polls() {
+        let directory = tempfile::tempdir().expect("directory");
+        let installer = installer(
+            directory.path(),
+            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"never-fetched"),
+        );
+        application()
+            .scope(async || {
+                installer.start(|| {});
+                assert!(
+                    matches!(
+                        installer.state(),
+                        InstallState::Downloading {
+                            received_bytes: 0,
+                            total_bytes: 13
+                        }
+                    ),
+                    "{:?}",
+                    installer.state()
+                );
+                installer.cancel();
+                tokio::time::timeout(Duration::from_secs(2), installer.settled())
+                    .await
+                    .expect("the cancelled install settles");
+                assert_eq!(installer.state(), InstallState::Absent);
+            })
+            .await;
     }
 }
