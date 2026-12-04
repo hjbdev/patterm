@@ -88,27 +88,32 @@ pub(super) async fn pump<E>(
     mut apply: impl FnMut(E) -> (Vec<Event>, bool),
     mut flush: impl FnMut() -> Vec<Event>,
 ) {
-    let mut waiting = false;
+    // Set by the first held delta, never pushed back by later ones, so a
+    // steady stream still goes out every APPEND_FLUSH.
+    let mut flush_at: Option<tokio::time::Instant> = None;
     loop {
-        let event = if waiting {
-            tokio::select! {
+        let event = match flush_at {
+            Some(deadline) => tokio::select! {
                 event = events.recv() => event,
-                () = tokio::time::sleep(APPEND_FLUSH) => {
-                    waiting = false;
+                () = tokio::time::sleep_until(deadline) => {
+                    flush_at = None;
                     sink.send(flush());
                     continue;
                 }
-            }
-        } else {
-            events.recv().await
+            },
+            None => events.recv().await,
         };
         let Some(event) = event else {
             sink.send(flush());
             return;
         };
         let (sent, appending) = apply(event);
-        waiting = appending;
         sink.send(sent);
+        if !appending {
+            flush_at = None;
+        } else if flush_at.is_none() {
+            flush_at = Some(tokio::time::Instant::now() + APPEND_FLUSH);
+        }
     }
 }
 
