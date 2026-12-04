@@ -41,7 +41,8 @@ pub enum Transform {
 const PAIRING: &str = "pairing (patterm/rr-m7-pairing)";
 const USAGE: &str = "usage (patterm/rr-m7-usage)";
 const BOTS_A2: &str = "bots A2 (patterm/rr-m7-bots-a2)";
-const UNASSIGNED: &str = "no branch yet (M7)";
+const AUTO_SUMMARIES: &str = "auto summaries (process_4677, after terminal bounds)";
+const ATTENTION: &str = "attention batch: snooze and Web Push (migrations 000650-000699)";
 
 /// Every `app.db` table the TypeScript schema has, by name.
 pub const TABLES: &[(&str, Table)] = &[
@@ -54,8 +55,8 @@ pub const TABLES: &[(&str, Table)] = &[
     ("app_artifacts_fts_rows", Table::Rebuild),
     ("assistant_inbox", Table::Seam(BOTS_A2)),
     ("assistant_memory", Table::Carry),
-    ("auto_summary_enrollments", Table::Seam(UNASSIGNED)),
-    ("auto_summary_memory", Table::Seam(UNASSIGNED)),
+    ("auto_summary_enrollments", Table::Seam(AUTO_SUMMARIES)),
+    ("auto_summary_memory", Table::Seam(AUTO_SUMMARIES)),
     ("auto_summary_usage", Table::Seam(USAGE)),
     ("conversation_deletions", Table::DropIfEmpty),
     ("conversation_import_batches", Table::DropIfEmpty),
@@ -98,7 +99,7 @@ pub const TABLES: &[(&str, Table)] = &[
     ("processes", Table::Transform(Transform::ExitProcesses)),
     ("project_links", Table::Seam(PAIRING)),
     ("projects", Table::Carry),
-    ("push_subscriptions", Table::Seam(UNASSIGNED)),
+    ("push_subscriptions", Table::Seam(ATTENTION)),
     ("rendered_figures", Table::Carry),
     ("revisions", Table::DropIfEmpty),
     ("routine_runs", Table::Carry),
@@ -132,7 +133,7 @@ pub const TABLES: &[(&str, Table)] = &[
 /// Source columns the Rust schema doesn't have yet, by table. Each is a
 /// seam: empty (null, or its declared default) everywhere is fine.
 pub const SEAM_COLUMNS: &[(&str, &[&str], &str)] = &[
-    ("projects", &["snoozed_until"], UNASSIGNED),
+    ("projects", &["snoozed_until"], ATTENTION),
     (
         "processes",
         &[
@@ -142,11 +143,10 @@ pub const SEAM_COLUMNS: &[(&str, &[&str], &str)] = &[
             "auto_summary_coverage",
             "auto_summary_model",
             "auto_summary_provider",
-            "snooze_reminder",
-            "snoozed_at",
         ],
-        UNASSIGNED,
+        AUTO_SUMMARIES,
     ),
+    ("processes", &["snooze_reminder", "snoozed_at"], ATTENTION),
 ];
 
 /// Rows a rebuild rewrites, by table, key column and key: they are left out
