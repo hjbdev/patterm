@@ -43,6 +43,10 @@ pub type Unavailable = fn(Option<&Caller>) -> Option<String>;
 /// A description that depends on the caller, such as `help`'s in code mode.
 pub type Describe = fn(Option<&Caller>) -> &'static str;
 
+/// A refusal for arguments, given before they're checked against the
+/// schema, such as `routine_run_now`'s for a `host` it doesn't advertise.
+pub type Precheck = fn(&Value) -> Option<&'static str>;
+
 /// One registered tool.
 pub struct Tool {
     pub name: &'static str,
@@ -235,6 +239,7 @@ impl Registry {
             changes: None,
             unavailable: None,
             describe: None,
+            precheck: None,
         }
     }
 }
@@ -252,6 +257,7 @@ pub struct ToolBuilder<'a> {
     changes: Option<&'static [ChangeTopic]>,
     unavailable: Option<Unavailable>,
     describe: Option<Describe>,
+    precheck: Option<Precheck>,
 }
 
 impl ToolBuilder<'_> {
@@ -303,6 +309,11 @@ impl ToolBuilder<'_> {
         self
     }
 
+    pub fn precheck(mut self, precheck: Precheck) -> Self {
+        self.precheck = Some(precheck);
+        self
+    }
+
     /// Registers the tool. `A` is its arguments: its JSON Schema is the
     /// tool's input schema, every call is checked against it, then serde
     /// reads it. Absent arguments read as `{}`.
@@ -323,6 +334,7 @@ impl ToolBuilder<'_> {
             self.name
         );
         let name = self.name;
+        let precheck = self.precheck;
         let handler = Arc::new(handler);
         let input_schema = Arc::new(schema::input_schema::<A>());
         let tool = Tool {
@@ -346,6 +358,9 @@ impl ToolBuilder<'_> {
                     } else {
                         args
                     };
+                    if let Some(refusal) = precheck.and_then(|precheck| precheck(&args)) {
+                        return Err(refused(refusal));
+                    }
                     schema::validate(&input_schema, &args).map_err(|problem| {
                         refused(format!("invalid arguments for {name}: {problem}"))
                     })?;

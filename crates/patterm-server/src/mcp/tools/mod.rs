@@ -12,6 +12,7 @@ pub mod meta;
 pub mod processes;
 pub mod project;
 pub mod requests;
+pub mod routines;
 pub mod search;
 pub mod secrets;
 pub mod session;

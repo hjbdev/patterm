@@ -33036,5 +33036,1605 @@
   "reply": {
    "error": "Only a running agent has a browser"
   }
+ },
+ {
+  "name": "routine_list empty",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "routines": []
+   }
+  }
+ },
+ {
+  "name": "routine_list orchestrator",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "setup": "\ninsert into routines (id, project_id, name, enabled, days, time, timezone, prompt, harness, preset, model, reasoning, service_tier, delivery, created_by_type, created_by_id, next_run_at, created_at, updated_at, run_at, worktree_id, created_by_remote_name, created_by_remote_process_id, delivery_bot_id) values\n  ('routine_alpha', 'project_alpha', 'Alpha digest', 0, '[1,3]', '08:30', 'Europe/London', 'Summarise {{date}}', 'codex', null, 'gpt-5', 'high', 'priority', 'notification', 'agent', 'session_orch', null, '2026-12-01T03:00:00.000Z', '2026-12-01T03:00:00.000Z', null, null, null, null, null),\n  ('routine_beta', 'project_beta', 'Beta check', 0, '[5]', '17:00', 'America/New_York', '', 'claude', null, null, null, null, 'none', 'user', null, null, '2026-12-01T03:00:01.000Z', '2026-12-01T03:00:01.000Z', null, null, null, null, null),\n  ('routine_workspace', null, 'Morning brief', 0, '[1,2,3,4,5]', '07:00', 'UTC', 'Brief', 'claude', null, null, null, null, 'assistant', 'agent', 'laptop:session_9', null, '2026-12-01T03:00:02.000Z', '2026-12-01T03:00:02.000Z', null, null, 'Helper on laptop', 'laptop:process_9', null);\ninsert into routine_runs (id, routine_id, scheduled_for, started_at, reported_at, finished_at, project_id, session_id, process_id, status, report_status, excerpt, created_at, report) values\n  ('routine_run_a1', 'routine_alpha', '2026-12-01T04:00:00.000Z', '2026-12-01T04:00:01.000Z', '2026-12-01T04:10:00.000Z', '2026-12-01T04:20:00.000Z', 'project_alpha', 'session_child', 'process_11', 'reported', 'completed', 'Done: all good', '2026-12-01T04:00:00.000Z', 'Done' || char(10) || char(10) || 'all good'),\n  ('routine_run_a2', 'routine_alpha', '2026-12-01T05:00:00.000Z', '2026-12-01T05:00:01.000Z', null, null, 'project_alpha', 'session_child', 'process_11', 'running', null, null, '2026-12-01T05:00:00.000Z', null),\n  ('routine_run_a3', 'routine_alpha', '2026-12-01T06:00:00.000Z', null, null, '2026-12-01T06:00:00.000Z', 'project_alpha', null, null, 'skipped', null, 'The previous run was still going.', '2026-12-01T06:00:00.000Z', null),\n  ('routine_run_a4', 'routine_alpha', '2026-12-01T03:30:00.000Z', null, null, '2026-12-01T03:30:05.000Z', 'project_beta', null, null, 'failed', null, 'Could not start: no harness', '2026-12-01T03:30:00.000Z', null),\n  ('routine_run_w1', 'routine_workspace', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:01.000Z', '2026-12-01T02:05:00.000Z', '2026-12-01T02:15:00.000Z', null, null, null, 'reported', 'no_findings', 'Nothing new', '2026-12-01T02:00:00.000Z', 'Nothing new');\ninsert into settings (key, value, updated_at) values ('bots.v1', '{\"bots\":[{\"id\":\"helper\",\"name\":\"Helper\",\"avatar\":{\"look\":{\"color\":\"graphite\",\"shape\":\"circle\",\"finish\":\"soft\",\"marking\":\"none\",\"eyes\":\"sparkle\",\"mouth\":\"smile\",\"cheeks\":false,\"hat\":\"none\",\"accent\":\"violet\",\"idle\":\"blink\"}},\"purview\":{\"kind\":\"projects\",\"projectIds\":[\"project_alpha\"]}}]}', '2026-12-01T00:00:00.000Z')\n  on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at;\n",
+  "reply": {
+   "result": {
+    "routines": [
+     {
+      "routine_id": "routine_alpha",
+      "name": "Alpha digest",
+      "enabled": false,
+      "project_id": "project_alpha",
+      "project_name": "Alpha",
+      "days": [
+       1,
+       3
+      ],
+      "time": "08:30",
+      "timezone": "Europe/London",
+      "prompt": "Summarise {{date}}",
+      "harness": "codex",
+      "preset": null,
+      "model": "gpt-5",
+      "reasoning": "high",
+      "service_tier": "priority",
+      "delivery": "notification",
+      "delivery_bot_id": null,
+      "run_at": null,
+      "worktree_id": null,
+      "created_by": {
+       "type": "agent",
+       "id": "session_orch",
+       "name": "Orchestrator"
+      },
+      "next_run_at": null,
+      "last_run": {
+       "run_id": "routine_run_a3",
+       "routine_id": "routine_alpha",
+       "scheduled_for": "2026-12-01T06:00:00.000Z",
+       "started_at": null,
+       "reported_at": null,
+       "finished_at": "2026-12-01T06:00:00.000Z",
+       "status": "skipped",
+       "report_status": null,
+       "needs_you": false,
+       "excerpt": "The previous run was still going.",
+       "report": null,
+       "live": false,
+       "session_id": null,
+       "process_id": null,
+       "project_id": "project_alpha"
+      },
+      "waiting_run": null,
+      "created_at": "2026-12-01T03:00:00.000Z",
+      "updated_at": "2026-12-01T03:00:00.000Z"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "routine_list assistant",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-assistant",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "routines": [
+     {
+      "routine_id": "routine_alpha",
+      "name": "Alpha digest",
+      "enabled": false,
+      "project_id": "project_alpha",
+      "project_name": "Alpha",
+      "days": [
+       1,
+       3
+      ],
+      "time": "08:30",
+      "timezone": "Europe/London",
+      "prompt": "Summarise {{date}}",
+      "harness": "codex",
+      "preset": null,
+      "model": "gpt-5",
+      "reasoning": "high",
+      "service_tier": "priority",
+      "delivery": "notification",
+      "delivery_bot_id": null,
+      "run_at": null,
+      "worktree_id": null,
+      "created_by": {
+       "type": "agent",
+       "id": "session_orch",
+       "name": "Orchestrator"
+      },
+      "next_run_at": null,
+      "last_run": {
+       "run_id": "routine_run_a3",
+       "routine_id": "routine_alpha",
+       "scheduled_for": "2026-12-01T06:00:00.000Z",
+       "started_at": null,
+       "reported_at": null,
+       "finished_at": "2026-12-01T06:00:00.000Z",
+       "status": "skipped",
+       "report_status": null,
+       "needs_you": false,
+       "excerpt": "The previous run was still going.",
+       "report": null,
+       "live": false,
+       "session_id": null,
+       "process_id": null,
+       "project_id": "project_alpha"
+      },
+      "waiting_run": null,
+      "created_at": "2026-12-01T03:00:00.000Z",
+      "updated_at": "2026-12-01T03:00:00.000Z"
+     },
+     {
+      "routine_id": "routine_beta",
+      "name": "Beta check",
+      "enabled": false,
+      "project_id": "project_beta",
+      "project_name": "Beta",
+      "days": [
+       5
+      ],
+      "time": "17:00",
+      "timezone": "America/New_York",
+      "prompt": "",
+      "harness": "claude",
+      "preset": null,
+      "model": null,
+      "reasoning": null,
+      "service_tier": null,
+      "delivery": "none",
+      "delivery_bot_id": null,
+      "run_at": null,
+      "worktree_id": null,
+      "created_by": {
+       "type": "user",
+       "id": null,
+       "name": null
+      },
+      "next_run_at": null,
+      "last_run": null,
+      "waiting_run": null,
+      "created_at": "2026-12-01T03:00:01.000Z",
+      "updated_at": "2026-12-01T03:00:01.000Z"
+     },
+     {
+      "routine_id": "routine_workspace",
+      "name": "Morning brief",
+      "enabled": false,
+      "project_id": null,
+      "project_name": null,
+      "days": [
+       1,
+       2,
+       3,
+       4,
+       5
+      ],
+      "time": "07:00",
+      "timezone": "UTC",
+      "prompt": "Brief",
+      "harness": "claude",
+      "preset": null,
+      "model": null,
+      "reasoning": null,
+      "service_tier": null,
+      "delivery": "assistant",
+      "delivery_bot_id": null,
+      "run_at": null,
+      "worktree_id": null,
+      "created_by": {
+       "type": "agent",
+       "id": "laptop:session_9",
+       "name": "Helper on laptop"
+      },
+      "next_run_at": null,
+      "last_run": {
+       "run_id": "routine_run_w1",
+       "routine_id": "routine_workspace",
+       "scheduled_for": "2026-12-01T02:00:00.000Z",
+       "started_at": "2026-12-01T02:00:01.000Z",
+       "reported_at": "2026-12-01T02:05:00.000Z",
+       "finished_at": "2026-12-01T02:15:00.000Z",
+       "status": "reported",
+       "report_status": "no_findings",
+       "needs_you": false,
+       "excerpt": "Nothing new",
+       "report": "Nothing new",
+       "live": false,
+       "session_id": null,
+       "process_id": null,
+       "project_id": null
+      },
+      "waiting_run": null,
+      "created_at": "2026-12-01T03:00:02.000Z",
+      "updated_at": "2026-12-01T03:00:02.000Z"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "routine_list assistant one project",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-assistant",
+   "args": {
+    "project_id": "project_beta"
+   }
+  },
+  "reply": {
+   "result": {
+    "routines": [
+     {
+      "routine_id": "routine_beta",
+      "name": "Beta check",
+      "enabled": false,
+      "project_id": "project_beta",
+      "project_name": "Beta",
+      "days": [
+       5
+      ],
+      "time": "17:00",
+      "timezone": "America/New_York",
+      "prompt": "",
+      "harness": "claude",
+      "preset": null,
+      "model": null,
+      "reasoning": null,
+      "service_tier": null,
+      "delivery": "none",
+      "delivery_bot_id": null,
+      "run_at": null,
+      "worktree_id": null,
+      "created_by": {
+       "type": "user",
+       "id": null,
+       "name": null
+      },
+      "next_run_at": null,
+      "last_run": null,
+      "waiting_run": null,
+      "created_at": "2026-12-01T03:00:01.000Z",
+      "updated_at": "2026-12-01T03:00:01.000Z"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "routine_list ignores project_id for a project agent",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-beta",
+   "args": {
+    "project_id": "project_alpha"
+   }
+  },
+  "reply": {
+   "result": {
+    "routines": [
+     {
+      "routine_id": "routine_beta",
+      "name": "Beta check",
+      "enabled": false,
+      "project_id": "project_beta",
+      "project_name": "Beta",
+      "days": [
+       5
+      ],
+      "time": "17:00",
+      "timezone": "America/New_York",
+      "prompt": "",
+      "harness": "claude",
+      "preset": null,
+      "model": null,
+      "reasoning": null,
+      "service_tier": null,
+      "delivery": "none",
+      "delivery_bot_id": null,
+      "run_at": null,
+      "worktree_id": null,
+      "created_by": {
+       "type": "user",
+       "id": null,
+       "name": null
+      },
+      "next_run_at": null,
+      "last_run": null,
+      "waiting_run": null,
+      "created_at": "2026-12-01T03:00:01.000Z",
+      "updated_at": "2026-12-01T03:00:01.000Z"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "routine_get another project's routine",
+  "request": {
+   "tool": "routine_get",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_beta"
+   }
+  },
+  "reply": {
+   "error": "routine is outside the current caller scope"
+  }
+ },
+ {
+  "name": "routine_get unknown routine",
+  "request": {
+   "tool": "routine_get",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_nope"
+   }
+  },
+  "reply": {
+   "error": "unknown routine: routine_nope"
+  }
+ },
+ {
+  "name": "routine_get workspace routine",
+  "request": {
+   "tool": "routine_get",
+   "identity": "identity-assistant",
+   "args": {
+    "routine_id": "routine_workspace"
+   }
+  },
+  "reply": {
+   "result": {
+    "routine_id": "routine_workspace",
+    "name": "Morning brief",
+    "enabled": false,
+    "project_id": null,
+    "project_name": null,
+    "days": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "time": "07:00",
+    "timezone": "UTC",
+    "prompt": "Brief",
+    "harness": "claude",
+    "preset": null,
+    "model": null,
+    "reasoning": null,
+    "service_tier": null,
+    "delivery": "assistant",
+    "delivery_bot_id": null,
+    "run_at": null,
+    "worktree_id": null,
+    "created_by": {
+     "type": "agent",
+     "id": "laptop:session_9",
+     "name": "Helper on laptop"
+    },
+    "next_run_at": null,
+    "last_run": {
+     "run_id": "routine_run_w1",
+     "routine_id": "routine_workspace",
+     "scheduled_for": "2026-12-01T02:00:00.000Z",
+     "started_at": "2026-12-01T02:00:01.000Z",
+     "reported_at": "2026-12-01T02:05:00.000Z",
+     "finished_at": "2026-12-01T02:15:00.000Z",
+     "status": "reported",
+     "report_status": "no_findings",
+     "needs_you": false,
+     "excerpt": "Nothing new",
+     "report": "Nothing new",
+     "live": false,
+     "session_id": null,
+     "process_id": null,
+     "project_id": null
+    },
+    "waiting_run": null,
+    "created_at": "2026-12-01T03:00:02.000Z",
+    "updated_at": "2026-12-01T03:00:02.000Z"
+   }
+  }
+ },
+ {
+  "name": "routine_runs orchestrator",
+  "request": {
+   "tool": "routine_runs",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_alpha"
+   }
+  },
+  "reply": {
+   "result": {
+    "runs": [
+     {
+      "run_id": "routine_run_a3",
+      "routine_id": "routine_alpha",
+      "scheduled_for": "2026-12-01T06:00:00.000Z",
+      "started_at": null,
+      "reported_at": null,
+      "finished_at": "2026-12-01T06:00:00.000Z",
+      "status": "skipped",
+      "report_status": null,
+      "needs_you": false,
+      "excerpt": "The previous run was still going.",
+      "report": null,
+      "live": false,
+      "session_id": null,
+      "process_id": null,
+      "project_id": "project_alpha"
+     },
+     {
+      "run_id": "routine_run_a2",
+      "routine_id": "routine_alpha",
+      "scheduled_for": "2026-12-01T05:00:00.000Z",
+      "started_at": "2026-12-01T05:00:01.000Z",
+      "reported_at": null,
+      "finished_at": null,
+      "status": "running",
+      "report_status": null,
+      "needs_you": false,
+      "excerpt": null,
+      "report": null,
+      "live": true,
+      "session_id": "session_child",
+      "process_id": "process_11",
+      "project_id": "project_alpha"
+     },
+     {
+      "run_id": "routine_run_a1",
+      "routine_id": "routine_alpha",
+      "scheduled_for": "2026-12-01T04:00:00.000Z",
+      "started_at": "2026-12-01T04:00:01.000Z",
+      "reported_at": "2026-12-01T04:10:00.000Z",
+      "finished_at": "2026-12-01T04:20:00.000Z",
+      "status": "reported",
+      "report_status": "completed",
+      "needs_you": false,
+      "excerpt": "Done: all good",
+      "report": "Done\n\nall good",
+      "live": true,
+      "session_id": "session_child",
+      "process_id": "process_11",
+      "project_id": "project_alpha"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "routine_runs assistant with a limit",
+  "request": {
+   "tool": "routine_runs",
+   "identity": "identity-assistant",
+   "args": {
+    "routine_id": "routine_alpha",
+    "limit": 2
+   }
+  },
+  "reply": {
+   "result": {
+    "runs": [
+     {
+      "run_id": "routine_run_a3",
+      "routine_id": "routine_alpha",
+      "scheduled_for": "2026-12-01T06:00:00.000Z",
+      "started_at": null,
+      "reported_at": null,
+      "finished_at": "2026-12-01T06:00:00.000Z",
+      "status": "skipped",
+      "report_status": null,
+      "needs_you": false,
+      "excerpt": "The previous run was still going.",
+      "report": null,
+      "live": false,
+      "session_id": null,
+      "process_id": null,
+      "project_id": "project_alpha"
+     },
+     {
+      "run_id": "routine_run_a2",
+      "routine_id": "routine_alpha",
+      "scheduled_for": "2026-12-01T05:00:00.000Z",
+      "started_at": "2026-12-01T05:00:01.000Z",
+      "reported_at": null,
+      "finished_at": null,
+      "status": "running",
+      "report_status": null,
+      "needs_you": false,
+      "excerpt": null,
+      "report": null,
+      "live": true,
+      "session_id": "session_child",
+      "process_id": "process_11",
+      "project_id": "project_alpha"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "routine_runs bad limit",
+  "request": {
+   "tool": "routine_runs",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_alpha",
+    "limit": 0
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"type\": \"number\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"Number must be greater than or equal to 1\",\n    \"path\": [\n      \"limit\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "routine_log orchestrator",
+  "request": {
+   "tool": "routine_log",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "runs": [
+     {
+      "run_id": "routine_run_a2",
+      "routine_id": "routine_alpha",
+      "scheduled_for": "2026-12-01T05:00:00.000Z",
+      "started_at": "2026-12-01T05:00:01.000Z",
+      "reported_at": null,
+      "finished_at": null,
+      "status": "running",
+      "report_status": null,
+      "needs_you": false,
+      "excerpt": null,
+      "report": null,
+      "live": true,
+      "session_id": "session_child",
+      "process_id": "process_11",
+      "project_id": "project_alpha"
+     },
+     {
+      "run_id": "routine_run_a1",
+      "routine_id": "routine_alpha",
+      "scheduled_for": "2026-12-01T04:00:00.000Z",
+      "started_at": "2026-12-01T04:00:01.000Z",
+      "reported_at": "2026-12-01T04:10:00.000Z",
+      "finished_at": "2026-12-01T04:20:00.000Z",
+      "status": "reported",
+      "report_status": "completed",
+      "needs_you": false,
+      "excerpt": "Done: all good",
+      "report": "Done\n\nall good",
+      "live": true,
+      "session_id": "session_child",
+      "process_id": "process_11",
+      "project_id": "project_alpha"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "routine_log assistant page",
+  "request": {
+   "tool": "routine_log",
+   "identity": "identity-assistant",
+   "args": {
+    "limit": 2,
+    "offset": 1
+   }
+  },
+  "reply": {
+   "result": {
+    "runs": [
+     {
+      "run_id": "routine_run_a1",
+      "routine_id": "routine_alpha",
+      "scheduled_for": "2026-12-01T04:00:00.000Z",
+      "started_at": "2026-12-01T04:00:01.000Z",
+      "reported_at": "2026-12-01T04:10:00.000Z",
+      "finished_at": "2026-12-01T04:20:00.000Z",
+      "status": "reported",
+      "report_status": "completed",
+      "needs_you": false,
+      "excerpt": "Done: all good",
+      "report": "Done\n\nall good",
+      "live": true,
+      "session_id": "session_child",
+      "process_id": "process_11",
+      "project_id": "project_alpha"
+     },
+     {
+      "run_id": "routine_run_a4",
+      "routine_id": "routine_alpha",
+      "scheduled_for": "2026-12-01T03:30:00.000Z",
+      "started_at": null,
+      "reported_at": null,
+      "finished_at": "2026-12-01T03:30:05.000Z",
+      "status": "failed",
+      "report_status": null,
+      "needs_you": false,
+      "excerpt": "Could not start: no harness",
+      "report": null,
+      "live": false,
+      "session_id": null,
+      "process_id": null,
+      "project_id": "project_beta"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "routine_log one routine",
+  "request": {
+   "tool": "routine_log",
+   "identity": "identity-assistant",
+   "args": {
+    "routine_id": "routine_workspace"
+   }
+  },
+  "reply": {
+   "result": {
+    "runs": [
+     {
+      "run_id": "routine_run_w1",
+      "routine_id": "routine_workspace",
+      "scheduled_for": "2026-12-01T02:00:00.000Z",
+      "started_at": "2026-12-01T02:00:01.000Z",
+      "reported_at": "2026-12-01T02:05:00.000Z",
+      "finished_at": "2026-12-01T02:15:00.000Z",
+      "status": "reported",
+      "report_status": "no_findings",
+      "needs_you": false,
+      "excerpt": "Nothing new",
+      "report": "Nothing new",
+      "live": false,
+      "session_id": null,
+      "process_id": null,
+      "project_id": null
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "routine_log another project's routine",
+  "request": {
+   "tool": "routine_log",
+   "identity": "identity-beta",
+   "args": {
+    "routine_id": "routine_alpha"
+   }
+  },
+  "reply": {
+   "error": "routine is outside the current caller scope"
+  }
+ },
+ {
+  "name": "routine_run",
+  "request": {
+   "tool": "routine_run",
+   "identity": "identity-orch",
+   "args": {
+    "run_id": "routine_run_a1"
+   }
+  },
+  "reply": {
+   "result": {
+    "run_id": "routine_run_a1",
+    "routine_id": "routine_alpha",
+    "scheduled_for": "2026-12-01T04:00:00.000Z",
+    "started_at": "2026-12-01T04:00:01.000Z",
+    "reported_at": "2026-12-01T04:10:00.000Z",
+    "finished_at": "2026-12-01T04:20:00.000Z",
+    "status": "reported",
+    "report_status": "completed",
+    "needs_you": false,
+    "excerpt": "Done: all good",
+    "report": "Done\n\nall good",
+    "live": true,
+    "session_id": "session_child",
+    "process_id": "process_11",
+    "project_id": "project_alpha"
+   }
+  }
+ },
+ {
+  "name": "routine_run from where the routine moved",
+  "request": {
+   "tool": "routine_run",
+   "identity": "identity-orch",
+   "args": {
+    "run_id": "routine_run_a4"
+   }
+  },
+  "reply": {
+   "error": "routine run is outside the current caller scope"
+  }
+ },
+ {
+  "name": "routine_run unknown run",
+  "request": {
+   "tool": "routine_run",
+   "identity": "identity-orch",
+   "args": {
+    "run_id": "routine_run_nope"
+   }
+  },
+  "reply": {
+   "error": "routine run not found"
+  }
+ },
+ {
+  "name": "routine_create by a bot",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-nobot",
+   "args": {
+    "name": "Nope"
+   }
+  },
+  "reply": {
+   "error": "Bots can't manage routines yet"
+  }
+ },
+ {
+  "name": "routine_create in another project",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Elsewhere",
+    "project_id": "project_beta"
+   }
+  },
+  "reply": {
+   "error": "Agents can only create routines in their own project"
+  }
+ },
+ {
+  "name": "routine_create workspace routine by a project agent",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Everywhere",
+    "project_id": null
+   }
+  },
+  "reply": {
+   "error": "Agents can only create routines in their own project"
+  }
+ },
+ {
+  "name": "routine_create blank name",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "   "
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"type\": \"string\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"String must contain at least 1 character(s)\",\n    \"path\": [\n      \"name\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "routine_create bad time",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Late",
+    "time": "25:00"
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"validation\": \"regex\",\n    \"code\": \"invalid_string\",\n    \"message\": \"time must be HH:MM in 24-hour time\",\n    \"path\": [\n      \"time\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "routine_create unknown time zone",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Lost",
+    "timezone": "Nope/Zone"
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"custom\",\n    \"message\": \"unknown time zone\",\n    \"path\": [\n      \"timezone\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "routine_create bad day",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Someday",
+    "days": [
+     7
+    ]
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_big\",\n    \"maximum\": 6,\n    \"type\": \"number\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"Number must be less than or equal to 6\",\n    \"path\": [\n      \"days\",\n      0\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "routine_create preset and model",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Both",
+    "preset": "fast",
+    "model": "gpt-5"
+   }
+  },
+  "reply": {
+   "error": "Choose a preset or a model, not both"
+  }
+ },
+ {
+  "name": "routine_create effort without a model",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Effort",
+    "reasoning": "high"
+   }
+  },
+  "reply": {
+   "error": "Effort and speed need a model"
+  }
+ },
+ {
+  "name": "routine_create speed for Claude",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Speedy",
+    "harness": "claude",
+    "model": "opus",
+    "service_tier": "priority"
+   }
+  },
+  "reply": {
+   "error": "Only Codex routines choose a speed"
+  }
+ },
+ {
+  "name": "routine_create bot delivery without a bot",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Filtered",
+    "delivery": "bot"
+   }
+  },
+  "reply": {
+   "error": "delivery_bot_id is required when delivery is bot"
+  }
+ },
+ {
+  "name": "routine_create bot without bot delivery",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Filtered",
+    "delivery_bot_id": "helper"
+   }
+  },
+  "reply": {
+   "error": "delivery_bot_id can only be set when delivery is bot"
+  }
+ },
+ {
+  "name": "routine_create unknown bot",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Filtered",
+    "delivery": "bot",
+    "delivery_bot_id": "nobody"
+   }
+  },
+  "reply": {
+   "error": "unknown bot: nobody"
+  }
+ },
+ {
+  "name": "routine_create bot outside its purview",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-assistant",
+   "args": {
+    "name": "Filtered",
+    "project_id": null,
+    "delivery": "bot",
+    "delivery_bot_id": "helper"
+   }
+  },
+  "reply": {
+   "error": "that bot cannot access this routine's project"
+  }
+ },
+ {
+  "name": "routine_create unknown worktree",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Tree",
+    "worktree_id": "worktree_nope"
+   }
+  },
+  "reply": {
+   "error": "unknown worktree in this project: worktree_nope"
+  }
+ },
+ {
+  "name": "routine_create unknown project",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-assistant",
+   "args": {
+    "name": "Nowhere",
+    "project_id": "project_nope"
+   }
+  },
+  "reply": {
+   "error": "unknown project: project_nope"
+  }
+ },
+ {
+  "name": "routine_create",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": " Weekly review ",
+    "days": [
+     5,
+     1,
+     1
+    ],
+    "time": "09:15",
+    "timezone": "europe/london",
+    "prompt": "Review {{date}}",
+    "harness": "codex",
+    "model": "gpt-5",
+    "reasoning": "high",
+    "service_tier": "priority",
+    "delivery": "bot",
+    "delivery_bot_id": "helper",
+    "worktree_id": "worktree_alpha2"
+   }
+  },
+  "reply": {
+   "result": {
+    "routine_id": "routine_e5afe00b-ece3-4ea3-9564-fec1678408af",
+    "name": "Weekly review",
+    "enabled": true,
+    "project_id": "project_alpha",
+    "project_name": "Alpha",
+    "days": [
+     1,
+     5
+    ],
+    "time": "09:15",
+    "timezone": "europe/london",
+    "prompt": "Review {{date}}",
+    "harness": "codex",
+    "preset": null,
+    "model": "gpt-5",
+    "reasoning": "high",
+    "service_tier": "priority",
+    "delivery": "bot",
+    "delivery_bot_id": "helper",
+    "run_at": null,
+    "worktree_id": "worktree_alpha2",
+    "created_by": {
+     "type": "agent",
+     "id": "session_orch",
+     "name": "Orchestrator"
+    },
+    "next_run_at": "2026-12-04T09:15:00.000Z",
+    "last_run": null,
+    "waiting_run": null,
+    "created_at": "2026-12-04T03:04:35.062Z",
+    "updated_at": "2026-12-04T03:04:35.062Z"
+   }
+  }
+ },
+ {
+  "name": "routine_create paused workspace routine",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-assistant",
+   "args": {
+    "name": "Quiet",
+    "project_id": null,
+    "enabled": false,
+    "days": [],
+    "delivery": "none",
+    "timezone": "UTC"
+   }
+  },
+  "reply": {
+   "result": {
+    "routine_id": "routine_f11fe5f1-f367-4aa8-9976-733d282a9dc3",
+    "name": "Quiet",
+    "enabled": false,
+    "project_id": null,
+    "project_name": null,
+    "days": [],
+    "time": "09:00",
+    "timezone": "UTC",
+    "prompt": "",
+    "harness": "claude",
+    "preset": null,
+    "model": null,
+    "reasoning": null,
+    "service_tier": null,
+    "delivery": "none",
+    "delivery_bot_id": null,
+    "run_at": null,
+    "worktree_id": null,
+    "created_by": {
+     "type": "agent",
+     "id": "session_assistant",
+     "name": "Assistant"
+    },
+    "next_run_at": null,
+    "last_run": null,
+    "waiting_run": null,
+    "created_at": "2026-12-04T03:04:35.065Z",
+    "updated_at": "2026-12-04T03:04:35.065Z"
+   }
+  }
+ },
+ {
+  "name": "routine_schedule_once in the past",
+  "request": {
+   "tool": "routine_schedule_once",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Old",
+    "prompt": "x",
+    "run_at": "2020-01-01T00:00:00Z"
+   }
+  },
+  "reply": {
+   "error": "run_at must be in the future"
+  }
+ },
+ {
+  "name": "routine_schedule_once too far ahead",
+  "request": {
+   "tool": "routine_schedule_once",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Far",
+    "prompt": "x",
+    "run_at": "2099-01-01T00:00:00+01:00"
+   }
+  },
+  "reply": {
+   "error": "run_at must be within a year"
+  }
+ },
+ {
+  "name": "routine_schedule_once bad run_at",
+  "request": {
+   "tool": "routine_schedule_once",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Soon",
+    "prompt": "x",
+    "run_at": "tomorrow"
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"invalid_string\",\n    \"validation\": \"datetime\",\n    \"message\": \"Invalid datetime\",\n    \"path\": [\n      \"run_at\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "routine_schedule_once impossible offset",
+  "request": {
+   "tool": "routine_schedule_once",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Soon",
+    "prompt": "x",
+    "run_at": "2026-12-01T09:00:00+24:00"
+   }
+  },
+  "reply": {
+   "error": "Invalid time value"
+  }
+ },
+ {
+  "name": "routine_update another project's routine",
+  "request": {
+   "tool": "routine_update",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_beta",
+    "name": "Mine"
+   }
+  },
+  "reply": {
+   "error": "routine is outside the current caller scope"
+  }
+ },
+ {
+  "name": "routine_update moves to another project",
+  "request": {
+   "tool": "routine_update",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_alpha",
+    "project_id": "project_beta"
+   }
+  },
+  "reply": {
+   "error": "Agents can only create routines in their own project"
+  }
+ },
+ {
+  "name": "routine_update bad time",
+  "request": {
+   "tool": "routine_update",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_alpha",
+    "time": "8:30"
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"validation\": \"regex\",\n    \"code\": \"invalid_string\",\n    \"message\": \"time must be HH:MM in 24-hour time\",\n    \"path\": [\n      \"time\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "routine_update harness",
+  "request": {
+   "tool": "routine_update",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_alpha",
+    "harness": "claude"
+   }
+  },
+  "reply": {
+   "result": {
+    "routine_id": "routine_alpha",
+    "name": "Alpha digest",
+    "enabled": false,
+    "project_id": "project_alpha",
+    "project_name": "Alpha",
+    "days": [
+     1,
+     3
+    ],
+    "time": "08:30",
+    "timezone": "Europe/London",
+    "prompt": "Summarise {{date}}",
+    "harness": "claude",
+    "preset": null,
+    "model": null,
+    "reasoning": null,
+    "service_tier": null,
+    "delivery": "notification",
+    "delivery_bot_id": null,
+    "run_at": null,
+    "worktree_id": null,
+    "created_by": {
+     "type": "agent",
+     "id": "session_orch",
+     "name": "Orchestrator"
+    },
+    "next_run_at": null,
+    "last_run": {
+     "run_id": "routine_run_a3",
+     "routine_id": "routine_alpha",
+     "scheduled_for": "2026-12-01T06:00:00.000Z",
+     "started_at": null,
+     "reported_at": null,
+     "finished_at": "2026-12-01T06:00:00.000Z",
+     "status": "skipped",
+     "report_status": null,
+     "needs_you": false,
+     "excerpt": "The previous run was still going.",
+     "report": null,
+     "live": false,
+     "session_id": null,
+     "process_id": null,
+     "project_id": "project_alpha"
+    },
+    "waiting_run": null,
+    "created_at": "2026-12-01T03:00:00.000Z",
+    "updated_at": "2026-12-04T03:04:35.070Z"
+   }
+  }
+ },
+ {
+  "name": "routine_update name and prompt",
+  "request": {
+   "tool": "routine_update",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_alpha",
+    "name": " Alpha summary ",
+    "prompt": "Summarise {{weekday}}"
+   }
+  },
+  "reply": {
+   "result": {
+    "routine_id": "routine_alpha",
+    "name": "Alpha summary",
+    "enabled": false,
+    "project_id": "project_alpha",
+    "project_name": "Alpha",
+    "days": [
+     1,
+     3
+    ],
+    "time": "08:30",
+    "timezone": "Europe/London",
+    "prompt": "Summarise {{weekday}}",
+    "harness": "claude",
+    "preset": null,
+    "model": null,
+    "reasoning": null,
+    "service_tier": null,
+    "delivery": "notification",
+    "delivery_bot_id": null,
+    "run_at": null,
+    "worktree_id": null,
+    "created_by": {
+     "type": "agent",
+     "id": "session_orch",
+     "name": "Orchestrator"
+    },
+    "next_run_at": null,
+    "last_run": {
+     "run_id": "routine_run_a3",
+     "routine_id": "routine_alpha",
+     "scheduled_for": "2026-12-01T06:00:00.000Z",
+     "started_at": null,
+     "reported_at": null,
+     "finished_at": "2026-12-01T06:00:00.000Z",
+     "status": "skipped",
+     "report_status": null,
+     "needs_you": false,
+     "excerpt": "The previous run was still going.",
+     "report": null,
+     "live": false,
+     "session_id": null,
+     "process_id": null,
+     "project_id": "project_alpha"
+    },
+    "waiting_run": null,
+    "created_at": "2026-12-01T03:00:00.000Z",
+    "updated_at": "2026-12-04T03:04:35.070Z"
+   }
+  }
+ },
+ {
+  "name": "routine_update delivery",
+  "request": {
+   "tool": "routine_update",
+   "identity": "identity-assistant",
+   "args": {
+    "routine_id": "routine_workspace",
+    "delivery": "notification"
+   }
+  },
+  "reply": {
+   "result": {
+    "routine_id": "routine_workspace",
+    "name": "Morning brief",
+    "enabled": false,
+    "project_id": null,
+    "project_name": null,
+    "days": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "time": "07:00",
+    "timezone": "UTC",
+    "prompt": "Brief",
+    "harness": "claude",
+    "preset": null,
+    "model": null,
+    "reasoning": null,
+    "service_tier": null,
+    "delivery": "notification",
+    "delivery_bot_id": null,
+    "run_at": null,
+    "worktree_id": null,
+    "created_by": {
+     "type": "agent",
+     "id": "laptop:session_9",
+     "name": "Helper on laptop"
+    },
+    "next_run_at": null,
+    "last_run": {
+     "run_id": "routine_run_w1",
+     "routine_id": "routine_workspace",
+     "scheduled_for": "2026-12-01T02:00:00.000Z",
+     "started_at": "2026-12-01T02:00:01.000Z",
+     "reported_at": "2026-12-01T02:05:00.000Z",
+     "finished_at": "2026-12-01T02:15:00.000Z",
+     "status": "reported",
+     "report_status": "no_findings",
+     "needs_you": false,
+     "excerpt": "Nothing new",
+     "report": "Nothing new",
+     "live": false,
+     "session_id": null,
+     "process_id": null,
+     "project_id": null
+    },
+    "waiting_run": null,
+    "created_at": "2026-12-01T03:00:02.000Z",
+    "updated_at": "2026-12-04T03:04:35.071Z"
+   }
+  }
+ },
+ {
+  "name": "routine_run_now on another host",
+  "request": {
+   "tool": "routine_run_now",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_alpha",
+    "host": "laptop"
+   }
+  },
+  "reply": {
+   "error": "routine_run_now cannot start a run on another host. Routines there run on their schedule; ask the user to run one now."
+  }
+ },
+ {
+  "name": "routine_run_now another project's routine",
+  "request": {
+   "tool": "routine_run_now",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_beta"
+   }
+  },
+  "reply": {
+   "error": "routine is outside the current caller scope"
+  }
+ },
+ {
+  "name": "routine_delete another project's routine",
+  "request": {
+   "tool": "routine_delete",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_beta"
+   }
+  },
+  "reply": {
+   "error": "routine is outside the current caller scope"
+  }
+ },
+ {
+  "name": "routine_delete",
+  "request": {
+   "tool": "routine_delete",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_alpha"
+   }
+  },
+  "reply": {
+   "result": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "name": "routine_runs after delete",
+  "request": {
+   "tool": "routine_runs",
+   "identity": "identity-orch",
+   "args": {
+    "routine_id": "routine_alpha"
+   }
+  },
+  "reply": {
+   "error": "unknown routine: routine_alpha"
+  }
+ },
+ {
+  "name": "routine_list after changes",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-assistant",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "routines": [
+     {
+      "routine_id": "routine_beta",
+      "name": "Beta check",
+      "enabled": false,
+      "project_id": "project_beta",
+      "project_name": "Beta",
+      "days": [
+       5
+      ],
+      "time": "17:00",
+      "timezone": "America/New_York",
+      "prompt": "",
+      "harness": "claude",
+      "preset": null,
+      "model": null,
+      "reasoning": null,
+      "service_tier": null,
+      "delivery": "none",
+      "delivery_bot_id": null,
+      "run_at": null,
+      "worktree_id": null,
+      "created_by": {
+       "type": "user",
+       "id": null,
+       "name": null
+      },
+      "next_run_at": null,
+      "last_run": null,
+      "waiting_run": null,
+      "created_at": "2026-12-01T03:00:01.000Z",
+      "updated_at": "2026-12-01T03:00:01.000Z"
+     },
+     {
+      "routine_id": "routine_workspace",
+      "name": "Morning brief",
+      "enabled": false,
+      "project_id": null,
+      "project_name": null,
+      "days": [
+       1,
+       2,
+       3,
+       4,
+       5
+      ],
+      "time": "07:00",
+      "timezone": "UTC",
+      "prompt": "Brief",
+      "harness": "claude",
+      "preset": null,
+      "model": null,
+      "reasoning": null,
+      "service_tier": null,
+      "delivery": "notification",
+      "delivery_bot_id": null,
+      "run_at": null,
+      "worktree_id": null,
+      "created_by": {
+       "type": "agent",
+       "id": "laptop:session_9",
+       "name": "Helper on laptop"
+      },
+      "next_run_at": null,
+      "last_run": {
+       "run_id": "routine_run_w1",
+       "routine_id": "routine_workspace",
+       "scheduled_for": "2026-12-01T02:00:00.000Z",
+       "started_at": "2026-12-01T02:00:01.000Z",
+       "reported_at": "2026-12-01T02:05:00.000Z",
+       "finished_at": "2026-12-01T02:15:00.000Z",
+       "status": "reported",
+       "report_status": "no_findings",
+       "needs_you": false,
+       "excerpt": "Nothing new",
+       "report": "Nothing new",
+       "live": false,
+       "session_id": null,
+       "process_id": null,
+       "project_id": null
+      },
+      "waiting_run": null,
+      "created_at": "2026-12-01T03:00:02.000Z",
+      "updated_at": "2026-12-04T03:04:35.071Z"
+     },
+     {
+      "routine_id": "routine_e5afe00b-ece3-4ea3-9564-fec1678408af",
+      "name": "Weekly review",
+      "enabled": true,
+      "project_id": "project_alpha",
+      "project_name": "Alpha",
+      "days": [
+       1,
+       5
+      ],
+      "time": "09:15",
+      "timezone": "europe/london",
+      "prompt": "Review {{date}}",
+      "harness": "codex",
+      "preset": null,
+      "model": "gpt-5",
+      "reasoning": "high",
+      "service_tier": "priority",
+      "delivery": "bot",
+      "delivery_bot_id": "helper",
+      "run_at": null,
+      "worktree_id": "worktree_alpha2",
+      "created_by": {
+       "type": "agent",
+       "id": "session_orch",
+       "name": "Orchestrator"
+      },
+      "next_run_at": "2026-12-04T09:15:00.000Z",
+      "last_run": null,
+      "waiting_run": null,
+      "created_at": "2026-12-04T03:04:35.062Z",
+      "updated_at": "2026-12-04T03:04:35.062Z"
+     },
+     {
+      "routine_id": "routine_f11fe5f1-f367-4aa8-9976-733d282a9dc3",
+      "name": "Quiet",
+      "enabled": false,
+      "project_id": null,
+      "project_name": null,
+      "days": [],
+      "time": "09:00",
+      "timezone": "UTC",
+      "prompt": "",
+      "harness": "claude",
+      "preset": null,
+      "model": null,
+      "reasoning": null,
+      "service_tier": null,
+      "delivery": "none",
+      "delivery_bot_id": null,
+      "run_at": null,
+      "worktree_id": null,
+      "created_by": {
+       "type": "agent",
+       "id": "session_assistant",
+       "name": "Assistant"
+      },
+      "next_run_at": null,
+      "last_run": null,
+      "waiting_run": null,
+      "created_at": "2026-12-04T03:04:35.065Z",
+      "updated_at": "2026-12-04T03:04:35.065Z"
+     }
+    ]
+   }
+  }
  }
 ]
