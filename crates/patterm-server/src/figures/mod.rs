@@ -9,6 +9,7 @@
 //! `/figure-frame`.
 
 pub mod images;
+pub mod page;
 pub mod templates;
 pub mod videos;
 
@@ -148,44 +149,9 @@ pub async fn render(caller: &Caller, args: &Map<String, Value>) -> laravel::Resu
         return Ok(Value::Object(reply));
     }
     let html = input.html.unwrap_or_default();
-    let figures = laravel::resolve::<Figures>().await?;
-    let roots = Roots::of(caller).await;
-    let mut errors = Vec::new();
-    let mut images = Map::new();
-    for requested in image_paths(&html) {
-        let Some(file) = roots.file(&requested).await else {
-            errors.push(outside(&requested));
-            continue;
-        };
-        match figures.images.from_file(&file).await {
-            Some(sha256) => {
-                images.insert(requested, json!(sha256));
-            }
-            None => errors.push(format!(
-                "\"{requested}\" is not a PNG, JPEG, GIF or WebP image under 10 MB"
-            )),
-        }
-    }
-    let mut videos = Map::new();
-    for requested in video_paths(&html) {
-        let Some(file) = roots.file(&requested).await else {
-            errors.push(outside(&requested));
-            continue;
-        };
-        match figures
-            .videos
-            .from_file(&file, |real| roots.contains(real))
-            .await
-        {
-            Some(video) => {
-                videos.insert(requested, json!(video.sha256));
-            }
-            None => errors.push(format!(
-                "\"{requested}\" is not an MP4 or WebM video under {} MB",
-                MAX_VIDEO_BYTES / 1024 / 1024
-            )),
-        }
-    }
+    let local = store_local(caller, &html).await?;
+    let (images, videos) = (local.images, local.videos);
+    let errors = [local.image_errors, local.video_errors].concat();
     if !errors.is_empty() {
         return Err(rejected(&errors));
     }
@@ -203,6 +169,64 @@ pub async fn render(caller: &Caller, args: &Map<String, Value>) -> laravel::Resu
     let sha256 = save(Value::Object(stored)).await?;
     reply.insert("sha256".into(), json!(sha256));
     Ok(Value::Object(reply))
+}
+
+/// The local images and videos a page shows, copied into the figure
+/// stores, with what couldn't be.
+pub struct StoredLocal {
+    /// Each requested path's image hash.
+    pub images: Map<String, Value>,
+    pub videos: Map<String, Value>,
+    pub image_errors: Vec<String>,
+    pub video_errors: Vec<String>,
+}
+
+pub async fn store_local(caller: &Caller, html: &str) -> laravel::Result<StoredLocal> {
+    let figures = laravel::resolve::<Figures>().await?;
+    let roots = Roots::of(caller).await;
+    let mut image_errors = Vec::new();
+    let mut images = Map::new();
+    for requested in image_paths(html) {
+        let Some(file) = roots.file(&requested).await else {
+            image_errors.push(outside(&requested));
+            continue;
+        };
+        match figures.images.from_file(&file).await {
+            Some(sha256) => {
+                images.insert(requested, json!(sha256));
+            }
+            None => image_errors.push(format!(
+                "\"{requested}\" is not a PNG, JPEG, GIF or WebP image under 10 MB"
+            )),
+        }
+    }
+    let mut video_errors = Vec::new();
+    let mut videos = Map::new();
+    for requested in video_paths(html) {
+        let Some(file) = roots.file(&requested).await else {
+            video_errors.push(outside(&requested));
+            continue;
+        };
+        match figures
+            .videos
+            .from_file(&file, |real| roots.contains(real))
+            .await
+        {
+            Some(video) => {
+                videos.insert(requested, json!(video.sha256));
+            }
+            None => video_errors.push(format!(
+                "\"{requested}\" is not an MP4 or WebM video under {} MB",
+                MAX_VIDEO_BYTES / 1024 / 1024
+            )),
+        }
+    }
+    Ok(StoredLocal {
+        images,
+        videos,
+        image_errors,
+        video_errors,
+    })
 }
 
 fn outside(requested: &str) -> String {

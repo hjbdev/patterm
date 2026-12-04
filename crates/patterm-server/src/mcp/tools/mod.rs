@@ -1,5 +1,6 @@
 //! The tools whose services the Rust server has, by area.
 
+pub mod browser;
 pub mod figures;
 pub mod memory;
 pub mod meta;

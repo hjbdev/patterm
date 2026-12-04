@@ -28,6 +28,14 @@ fn export_bindings() {
     export!(
         &config,
         [
+            browser::BrowserState,
+            browser::BrowserFrame,
+            browser::BrowserFrameQuery,
+            browser::BrowserInputRequest,
+            browser::BrowserNavigate,
+            browser::BrowserNavigated,
+            browser::BrowserSelectTab,
+            browser::BrowserHelpReply,
             changes::ChangeTopic,
             remote::RemoteAccessMode,
             remote::RemoteAccess,

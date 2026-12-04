@@ -110,6 +110,12 @@ pub enum TerminalFontPreset {
 #[serde(transparent)]
 pub struct FontFamily(String);
 
+impl FontFamily {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl<'de> Deserialize<'de> for FontFamily {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let family = String::deserialize(deserializer)?.trim().to_owned();

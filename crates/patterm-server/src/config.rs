@@ -51,6 +51,9 @@ pub struct ServerConfig {
     /// The install: a release package, which updates itself, or a source
     /// checkout, which doesn't.
     pub app_root: PathBuf,
+    /// How long an idle agent browser runs (`PATTERM_BROWSER_IDLE_MS`; zero
+    /// keeps it), or the default.
+    pub browser_idle_retire: Option<std::time::Duration>,
 }
 
 impl ServerConfig {
@@ -96,6 +99,9 @@ impl ServerConfig {
             origin_from_env,
             supervised: var("INVOCATION_ID")?.is_some(),
             app_root,
+            browser_idle_retire: var("PATTERM_BROWSER_IDLE_MS")?
+                .and_then(|ms| ms.parse::<u64>().ok())
+                .map(std::time::Duration::from_millis),
         })
     }
 

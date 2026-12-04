@@ -184,7 +184,8 @@ nothing it owns is edited concurrently.
   `PATTERM_PUBLIC_ORIGIN`, `PATTERM_OWNER_LOGIN`, `PATTERM_APP_ROOT` (the
   install, default `<root>`, where the binary runs from
   `<root>/target/<profile>/`) and `PATTERM_RENDERER_DIR` (default
-  `<root>/dist/renderer`). Add new settings there, validated, not as
+  `<root>/dist/renderer`). `PATTERM_BROWSER_IDLE_MS` sets how long an idle
+  agent browser runs (default 20 minutes; 0 keeps it). Add new settings there, validated, not as
   scattered `std::env::var` calls.
 - Log with `tracing` through Laravel's logger, to stderr (journald under
   systemd). `RUST_LOG`, `LOG_LEVEL` and `LOG_FORMAT` pass through. Fields, not

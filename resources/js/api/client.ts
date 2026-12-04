@@ -3,6 +3,7 @@
 // patterm-protocol` rewrites.
 import type { RemoteAccess, RemoteAccessSaved, RemoteAccessView } from './generated/remote';
 import type { UpdateApplied, UpdateSettingsChange, UpdateState } from './generated/updates';
+import type { BrowserFrame, BrowserState } from './generated/browser';
 import type { ApiError } from './generated/error';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
 import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
@@ -196,4 +197,10 @@ export const updatesApi = {
   updateSettings: (change: UpdateSettingsChange) => apiRequest<UpdateState>('PUT', '/api/settings/updates', change),
   check: () => apiRequest<UpdateState>('POST', '/api/updates/check'),
   apply: (version: string) => apiRequest<UpdateApplied>('POST', '/api/updates/apply', { confirmed: true, version })
+};
+
+// An agent's browser. Acting in it goes over the socket (lib/browser.ts).
+export const browserApi = {
+  state: (processId: string) => apiRequest<BrowserState>('GET', `/api/browser/${id(processId)}/state`),
+  frame: (processId: string, after: number) => apiRequest<BrowserFrame>('GET', `/api/browser/${id(processId)}/frame?after=${after}`)
 };

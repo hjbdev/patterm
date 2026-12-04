@@ -25,6 +25,7 @@ use patterm_server::runtime_lock::RuntimeLock;
 use patterm_server::secrets::{self, Secrets, proxy::Proxy};
 use patterm_server::socket::Sockets;
 
+use patterm_server::browser::Browsers;
 use patterm_server::terminals::{self, Terminals, frames};
 use patterm_server::timers::Timers;
 use patterm_server::updates::Updates;
@@ -256,6 +257,11 @@ async fn serve() -> anyhow::Result<u8> {
     secret_proxy.stop().await;
     external.stop().await;
     application.resolve::<Updates>().await.stop();
+    let browsers = application.resolve::<Browsers>().await;
+    let stopped = application.scope(async || browsers.stop_all().await);
+    if tokio::time::timeout(DRAIN, stopped).await.is_err() {
+        tracing::warn!("agent browsers did not stop in time");
+    }
     stop.send_replace(true);
     let drained = tokio::time::timeout(DRAIN, async {
         sockets.stop().await;
@@ -313,6 +319,10 @@ async fn start_terminals(
             timers.restore().await?;
             timers.activate();
             laravel::task::spawn(Timers::run(timers));
+            let browsers = laravel::resolve::<Browsers>().await?;
+            browsers.reap().await?;
+            patterm_server::browser::preview::clear(&browsers).await;
+            laravel::task::spawn(async move { browsers.run().await });
             let updates = laravel::resolve::<Updates>().await?;
             updates.confirm_pending().await?;
             laravel::task::spawn(async move { updates.run().await });

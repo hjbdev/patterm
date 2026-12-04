@@ -36,3 +36,29 @@ pub struct SecretAgentMessage {
     pub process_id: String,
     pub text: String,
 }
+
+/// An agent asked the owner to take over its browser. M4 raises the
+/// notification from it, as the TypeScript server did: source `mcp`, kind
+/// `attention`, urgency `high`, title "Needs you in its browser", body the
+/// reason, dedupe key `browser-help`.
+#[derive(Clone, Debug, Event)]
+pub struct BrowserHelpRequested {
+    pub process_id: String,
+    pub reason: String,
+}
+
+/// The owner finished or declined, or the browser stopped. M4 resolves the
+/// notification with dedupe key `browser-help` for `process_id`.
+#[derive(Clone, Debug, Event)]
+pub struct BrowserHelpSettled {
+    pub process_id: String,
+}
+
+/// Text for an agent, starting `[browser] `. M4 sends it as the agent's
+/// input, submitted, leaving its other requests open, as the TypeScript
+/// server's `sendAgentInput` with `preserve_attention` did.
+#[derive(Clone, Debug, Event)]
+pub struct BrowserAgentMessage {
+    pub process_id: String,
+    pub text: String,
+}

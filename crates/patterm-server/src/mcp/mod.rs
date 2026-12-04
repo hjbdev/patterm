@@ -43,4 +43,5 @@ pub fn register(registry: &mut Registry) {
     tools::search::register(registry);
     tools::figures::register(registry);
     tools::secrets::register(registry);
+    tools::browser::register(registry);
 }

@@ -19,9 +19,9 @@ pub const FIGURE_FRAME_PATH: &str = "/figure-frame";
 /// Agent pages are written into this document once the client sends them.
 /// Its policy lets them run inline and CDN scripts; the sandbox gives the frame
 /// an opaque origin, so a page can't reach Patterm's API, storage or window.
-const FIGURE_FRAME_HTML: &str = include_str!("figure-frame.html");
+pub(crate) const FIGURE_FRAME_HTML: &str = include_str!("figure-frame.html");
 /// No popups, and never `allow-same-origin`.
-const FIGURE_FRAME_CSP: &str = "sandbox allow-scripts allow-forms; default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+pub(crate) const FIGURE_FRAME_CSP: &str = "sandbox allow-scripts allow-forms; default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
 
 /// Client routes, which all load `index.html`.
 static PAGE: LazyLock<[Regex; 2]> = LazyLock::new(|| {

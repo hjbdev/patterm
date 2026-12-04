@@ -28,6 +28,7 @@ base64 = { workspace = true }
 bytes = "1.12"
 futures-util = { workspace = true }
 hmac = { workspace = true }
+md-5 = { workspace = true }
 # Figure templates' data schemas: drafts 7, 2019-09 and 2020-12, never
 # fetching remote references.
 jsonschema = { version = "0.64", default-features = false }
@@ -52,16 +53,17 @@ subtle = { workspace = true }
 thiserror = { workspace = true }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 unicode-normalization = { workspace = true }
 url = "2.5"
+zip = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }
 ring = { workspace = true }
 tempfile = { workspace = true }
-tokio-tungstenite = { workspace = true }
 
 [lints]
 workspace = true

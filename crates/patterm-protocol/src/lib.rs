@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod bindings;
 mod bounded;
+pub mod browser;
 pub mod changes;
 pub mod context;
 pub mod conversation;

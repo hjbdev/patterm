@@ -2793,5 +2793,58 @@
     }
    }
   }
+ },
+ {
+  "name": "browser_fill_secret without a browser",
+  "request": {
+   "tool": "browser_fill_secret",
+   "identity": "identity-orch",
+   "args": {
+    "secret": "demo_proxy",
+    "selector": "#api-key"
+   }
+  },
+  "setup": "update session_secrets set uses = '[\"proxy\",\"browser\"]' where name = 'demo_proxy';"
+ },
+ {
+  "name": "browser_fill_secret not allowed in the browser",
+  "request": {
+   "tool": "browser_fill_secret",
+   "identity": "identity-orch",
+   "args": {
+    "secret": "demo_token",
+    "selector": "#api-key"
+   }
+  }
+ },
+ {
+  "name": "browser_fill_secret unknown field",
+  "request": {
+   "tool": "browser_fill_secret",
+   "identity": "identity-orch",
+   "args": {
+    "secret": "demo_proxy",
+    "field": "pin",
+    "selector": "#api-key"
+   }
+  }
+ },
+ {
+  "name": "browser_request_help blank reason",
+  "request": {
+   "tool": "browser_request_help",
+   "identity": "identity-orch",
+   "args": {
+    "reason": "   "
+   }
+  }
+ },
+ {
+  "name": "browser_open without a process",
+  "request": {
+   "tool": "browser_open",
+   "identity": "identity-assistant",
+   "args": {}
+  }
  }
 ]

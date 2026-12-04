@@ -61,6 +61,7 @@ async fn server_with(
         owner_login: None,
         renderer_dir: data.path().join("renderer"),
         app_root: data.path().join("app"),
+        browser_idle_retire: None,
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
         origin_from_env: false,
@@ -798,6 +799,7 @@ async fn remote_access_plans_routes_and_owner_checks() {
         owner_login: None,
         renderer_dir: data.path().join("renderer"),
         app_root: data.path().join("app"),
+        browser_idle_retire: None,
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
         origin_from_env: false,
@@ -1275,6 +1277,7 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         origin_from_env: false,
         supervised: false,
         app_root: data.path().join("app"),
+        browser_idle_retire: None,
     };
     let access = ServerAccess::load(data.path()).expect("access");
     let service = Updates::with_urls(
@@ -1684,6 +1687,32 @@ fn registered_only(
     reply
 }
 
+/// The golden with the PLAN's intentional MCP contract changes made:
+/// `browser_open` no longer offers a `patchright` path, so its usage drops
+/// the note about it.
+fn planned_changes(mut golden: serde_json::Value) -> serde_json::Value {
+    fn walk(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                if fields.get("name") == Some(&json!("browser_open"))
+                    && let Some(serde_json::Value::Array(notes)) = fields.get_mut("usageNotes")
+                {
+                    notes.retain(|note| {
+                        !note
+                            .as_str()
+                            .is_some_and(|note| note.contains("`patchright` path"))
+                    });
+                }
+                fields.values_mut().for_each(walk);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    walk(&mut golden);
+    golden
+}
+
 /// Catalogue entries by name: the order isn't part of the contract.
 fn by_name(list: &serde_json::Value) -> std::collections::BTreeMap<String, serde_json::Value> {
     list.as_array()
@@ -1736,7 +1765,13 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         .resolve::<patterm_server::memory::review::MemoryReview>()
         .await
         .set_history(Some(std::sync::Arc::new(history)));
-    let registered: Vec<String> = tools.offered().map(str::to_owned).collect();
+    // Only the TypeScript desktop app offered html_preview, so the server's
+    // goldens lack it (PLAN: server-side html_preview); it is checked below.
+    let registered: Vec<String> = tools
+        .offered()
+        .filter(|name| *name != "html_preview")
+        .map(str::to_owned)
+        .collect();
 
     let cases: Vec<serde_json::Value> = serde_json::from_str(MCP_GOLDENS).expect("goldens");
     for case in cases {
@@ -1765,7 +1800,20 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         let reply = mcp_request(&socket, &case["request"]).await;
         let reply: serde_json::Value =
             serde_json::from_str(&reply.to_string().replace(&root, "<root>")).expect("reply");
-        let golden = registered_only(name, &case["reply"], &registered);
+        if name == "catalog for a code-mode harness" {
+            let preview = reply["result"]
+                .as_array()
+                .and_then(|tools| {
+                    tools
+                        .iter()
+                        .find(|tool| tool["name"] == json!("html_preview"))
+                })
+                .expect("html_preview is offered");
+            assert_eq!(preview["inputSchema"]["required"], json!(["html"]));
+            assert_eq!(preview["annotations"]["readOnlyHint"], json!(false));
+        }
+        let reply = registered_only(name, &reply, &registered);
+        let golden = planned_changes(registered_only(name, &case["reply"], &registered));
         if let Some(error) = golden["error"]
             .as_str()
             .filter(|error| error.starts_with("[\n"))
@@ -2162,4 +2210,73 @@ async fn status_labels_and_search_round_trip() {
         assert_eq!(pin().await, (None, None));
     })
     .await;
+}
+
+#[tokio::test]
+async fn agent_browsers_answer_before_they_start_and_unpack_chrome_safely() {
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+             insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+               ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+             insert into sessions (id, project_id, process_id, harness, session_role, started_at) values
+               ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z')",
+        )
+        .await?;
+        let get = |path: &'static str| app.get(path).header("host", HOST);
+        get("/api/browser/process_1/state").await.assert_ok().assert_exact_json(json!({
+            "running": false,
+            "headed": false,
+            "version": null,
+            "install": { "status": "absent" },
+            "tabs": [],
+            "activeTargetId": null,
+            "help": null
+        }));
+        get("/api/browser/process_1/frame?after=7&wait_ms=0")
+            .await
+            .assert_ok()
+            .assert_exact_json(json!({ "seq": 7, "data": null }));
+        get("/api/browser/process_1/frame?wait_ms=25001")
+            .await
+            .assert_status(422);
+        get("/api/browser/process_9/state")
+            .await
+            .assert_status(422)
+            .assert_exact_json(json!({ "message": "That agent is not running" }));
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("browser routes");
+
+    // An archive entry may not climb out of the folder Chrome unpacks into.
+    use std::io::Write as _;
+    let scratch = tempfile::tempdir().expect("scratch");
+    let pack = |entries: &[&str]| {
+        let path = scratch.path().join("chrome.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("zip"));
+        for name in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .expect("entry");
+            zip.write_all(b"chrome").expect("write");
+        }
+        zip.finish().expect("finish");
+        path
+    };
+    let into = scratch.path().join("out");
+    let archive = pack(&["chrome-linux64/chrome", "chrome-linux64/locales/en-GB.pak"]);
+    patterm_server::browser::chrome::extract_zip(&archive, &into).expect("extract");
+    assert_eq!(
+        std::fs::read(into.join("chrome-linux64/locales/en-GB.pak")).expect("unpacked"),
+        b"chrome"
+    );
+    let archive = pack(&["chrome-linux64/chrome", "../escaped"]);
+    assert!(
+        patterm_server::browser::chrome::extract_zip(&archive, &scratch.path().join("bad"))
+            .is_err()
+    );
+    assert!(!scratch.path().join("escaped").exists());
 }

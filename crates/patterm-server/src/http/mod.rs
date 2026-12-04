@@ -5,10 +5,11 @@
 //! `/figure-frame` and the client's files) carry no group.
 
 mod body;
+pub(crate) mod browser;
 mod context;
 mod events;
 mod figures;
-mod frontend;
+pub(crate) mod frontend;
 mod mcp_servers;
 mod palette;
 mod processes;
@@ -63,6 +64,7 @@ pub fn api_routes(route: &mut Router) {
         route.get("/events", events::connect);
         route.post("/access/password", session::change_password);
         remote::routes(route);
+        browser::routes(route);
         updates::routes(route);
         settings::routes(route);
         projects::routes(route);

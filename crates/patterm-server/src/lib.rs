@@ -3,6 +3,7 @@
 
 pub mod access;
 pub mod backup;
+pub mod browser;
 pub mod config;
 pub mod context;
 pub mod database;
@@ -97,6 +98,10 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
                 Vec::new(),
             ));
             app.instance(remote::Tailscale::default());
+            app.instance(browser::Browsers::new(
+                &config.data_dir.join("browser"),
+                config.browser_idle_retire,
+            ));
             app.instance(updates::Updates::new(
                 updates::detect(&config.app_root),
                 config.supervised,
@@ -115,6 +120,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);
             secrets::socket::register(&mut operations);
+            browser::socket::register(&mut operations);
             app.instance(Sockets::new(operations));
             app.instance(mcp::Tools::build(mcp::register));
         })
@@ -122,6 +128,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(http::send_data_changes);
             events.listen(workbench::invalidate_on_change);
             events.listen(secrets::reap_on_change);
+            events.listen(browser::reap_on_change);
         })
         .with_middleware(|middleware, _| {
             // The API takes JSON as sent: no trimming, no "" -> null.

@@ -32087,5 +32087,73 @@
     "excluded_by": null
    }
   }
+ },
+ {
+  "name": "browser_fill_secret without a browser",
+  "request": {
+   "tool": "browser_fill_secret",
+   "identity": "identity-orch",
+   "args": {
+    "secret": "demo_proxy",
+    "selector": "#api-key"
+   }
+  },
+  "setup": "update session_secrets set uses = '[\"proxy\",\"browser\"]' where name = 'demo_proxy';",
+  "reply": {
+   "error": "Your browser is not running. Call browser_open and load the sign-in page first."
+  }
+ },
+ {
+  "name": "browser_fill_secret not allowed in the browser",
+  "request": {
+   "tool": "browser_fill_secret",
+   "identity": "identity-orch",
+   "args": {
+    "secret": "demo_token",
+    "selector": "#api-key"
+   }
+  },
+  "reply": {
+   "error": "The user did not allow \"demo_token\" in the browser"
+  }
+ },
+ {
+  "name": "browser_fill_secret unknown field",
+  "request": {
+   "tool": "browser_fill_secret",
+   "identity": "identity-orch",
+   "args": {
+    "secret": "demo_proxy",
+    "field": "pin",
+    "selector": "#api-key"
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"received\": \"pin\",\n    \"code\": \"invalid_enum_value\",\n    \"options\": [\n      \"value\",\n      \"username\",\n      \"password\"\n    ],\n    \"path\": [\n      \"field\"\n    ],\n    \"message\": \"Invalid enum value. Expected 'value' | 'username' | 'password', received 'pin'\"\n  }\n]"
+  }
+ },
+ {
+  "name": "browser_request_help blank reason",
+  "request": {
+   "tool": "browser_request_help",
+   "identity": "identity-orch",
+   "args": {
+    "reason": "   "
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"type\": \"string\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"String must contain at least 1 character(s)\",\n    \"path\": [\n      \"reason\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "browser_open without a process",
+  "request": {
+   "tool": "browser_open",
+   "identity": "identity-assistant",
+   "args": {}
+  },
+  "reply": {
+   "error": "Only a running agent has a browser"
+  }
  }
 ]

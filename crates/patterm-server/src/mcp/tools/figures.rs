@@ -12,7 +12,10 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::figures::{self, MAX_HTML_CHARS, TEMPLATE_NAME, TEMPLATE_NAME_MESSAGE, templates};
+use base64::Engine as _;
+
+use crate::browser::{Browsers, preview};
+use crate::figures::{self, MAX_HTML_CHARS, TEMPLATE_NAME, TEMPLATE_NAME_MESSAGE, page, templates};
 use crate::mcp::{Call, Caller, Registry, refused};
 
 const LAYOUT_GUIDE: &str = "The page sits inside the reply, on the transcript background: no page background, no outer padding, no card or title banner (the title is shown for you), and fluid width (the column is 320 to 900 px). The frame grows to fit the page, so give charts a fixed pixel height and never size anything to the viewport: no vh units, window.innerHeight, or height:100% on html or body. Never set preserveAspectRatio=\"none\": it stretches text. Size SVG to its width (redraw on resize) and keep labels inside it. Boxes that need their own surface use var(--muted) or a 1px var(--border) with border-radius var(--radius) and 16px padding. Keep text 13 to 14 px; use muted text, not colour, for secondary detail.";
@@ -40,6 +43,19 @@ pub fn register(registry: &mut Registry) {
         .handle(async |call: Call, args: RenderArgs| {
             switched_on("html_render").await?;
             figures::render(&call.caller, &args.0).await
+        });
+    registry
+        .tool(
+            "html_preview",
+            "cli.ui",
+            "Screenshot an HTML page as html_render would show it, with its height and console output, before you render it. The user never sees a preview.",
+        )
+        .usage(&["Check a new or changed page once before html_render: fix console errors, overflow, and clipped text. Try width 360 for phones."])
+        .changes(&[])
+        .unavailable(|caller| off(caller, "html_preview"))
+        .handle(async |call: Call, args: PreviewArgs| {
+            switched_on("html_preview").await?;
+            preview(&call.caller, &args.0).await
         });
     registry
         .tool(
@@ -235,6 +251,18 @@ loose_arguments!(RenderArgs, {
     }
 });
 
+loose_arguments!(PreviewArgs, {
+    "type": "object",
+    "required": ["html"],
+    "properties": {
+        "html": {
+            "type": "string",
+            "description": "A complete, self-contained HTML document, up to 512000 characters. Inline <style> and <script>; CDN scripts load. Local images in <img src> or CSS url(), and local MP4 (H.264) or WebM videos in <video src> or <source src> (up to 100 MB each; add controls), must be in your working directory."
+        },
+        "width": { "type": "integer", "description": "Viewport width in px (240-1600, default 728, the reply column)." }
+    }
+});
+
 loose_arguments!(ListArgs, { "type": "object", "properties": {} });
 
 loose_arguments!(GetArgs, {
@@ -260,3 +288,104 @@ loose_arguments!(PublishArgs, {
         "example": { "description": "Example data. It must match the schema; template_get shows it to agents." }
     }
 });
+
+/// `html_preview`: shows the agent its page as the user would see it,
+/// before it renders it. Local images and videos are stored as
+/// `html_render` would store them; nothing else is kept, and the user never
+/// sees it.
+async fn preview(caller: &Caller, args: &Map<String, Value>) -> laravel::Result<Value> {
+    let (min, max, initial) = preview::WIDTH;
+    let mut issues = Vec::new();
+    let html = args.get("html").and_then(Value::as_str).unwrap_or_default();
+    if html.is_empty() {
+        issues.push("html: send the page as html".to_owned());
+    } else if html.encode_utf16().count() > MAX_HTML_CHARS {
+        issues.push(format!(
+            "html: keep the page under {MAX_HTML_CHARS} characters"
+        ));
+    }
+    let width = args.get("width").and_then(Value::as_f64);
+    if let Some(width) = width {
+        if width.fract() != 0.0 {
+            issues.push("width: Expected integer, received float".to_owned());
+        }
+        if width < f64::from(min) {
+            issues.push(format!(
+                "width: Number must be greater than or equal to {min}"
+            ));
+        } else if width > f64::from(max) {
+            issues.push(format!("width: Number must be less than or equal to {max}"));
+        }
+    }
+    let unknown: Vec<String> = args
+        .keys()
+        .filter(|key| !["html", "width"].contains(&key.as_str()))
+        .map(|key| format!("'{key}'"))
+        .collect();
+    if !unknown.is_empty() {
+        issues.push(format!(
+            "input: Unrecognized key(s) in object: {}",
+            unknown.join(", ")
+        ));
+    }
+    if !issues.is_empty() {
+        issues.truncate(8);
+        return Err(refused(format!("html_preview: {}", issues.join("; "))));
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked to be in range"
+    )]
+    let width = width.map_or(initial, |width| width as u32);
+    let local = figures::store_local(caller, html).await?;
+    let stores = laravel::resolve::<figures::Figures>().await?;
+    let mut urls = Vec::new();
+    for (requested, sha256) in &local.images {
+        if let Some((bytes, mime)) = stores
+            .images
+            .read(sha256.as_str().unwrap_or_default())
+            .await
+        {
+            urls.push((
+                requested.clone(),
+                format!(
+                    "data:{mime};base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                ),
+            ));
+        }
+    }
+    let config = laravel::resolve::<crate::config::ServerConfig>().await?;
+    let appearance =
+        crate::settings::read::<patterm_protocol::settings::AppearanceSettings>().await?;
+    let fonts = page::font_css(&appearance, &config.renderer_dir.join("figure-fonts")).await;
+    let prepared = page::prepare(&page::replace_images(html, &urls), &fonts);
+    let browsers = laravel::resolve::<Browsers>().await?;
+    let drawn = preview::capture(&browsers, &prepared, width)
+        .await
+        .map_err(refused)?;
+    let mut reply = Map::new();
+    reply.insert("width".into(), json!(drawn.width));
+    reply.insert("contentHeight".into(), json!(drawn.content_height));
+    reply.insert("capturedHeight".into(), json!(drawn.captured_height));
+    reply.insert("consoleMessages".into(), json!(drawn.console));
+    if !local.image_errors.is_empty() {
+        reply.insert("missingImages".into(), json!(local.image_errors));
+    }
+    if !local.video_errors.is_empty() {
+        reply.insert("missingVideos".into(), json!(local.video_errors));
+    }
+    if !local.videos.is_empty() {
+        reply.insert(
+            "videos".into(),
+            json!("Videos are not drawn in previews; a poster image shows in their place."),
+        );
+    }
+    // The MCP shim sends these as image content, not text.
+    reply.insert(
+        "mcp_images".into(),
+        json!([{ "mimeType": "image/png", "data": drawn.png }]),
+    );
+    Ok(Value::Object(reply))
+}
