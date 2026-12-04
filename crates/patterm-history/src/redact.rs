@@ -171,6 +171,34 @@ impl Redactor {
         }
     }
 
+    /// A title with every stored value and pattern redacted. A title the
+    /// parser cut short can end with the start of a stored value, so its
+    /// remaining suffix is hidden rather than exposed.
+    pub(crate) fn title(&self, input: Option<&str>, truncated_at: Option<usize>) -> Option<String> {
+        let input = input?;
+        let mut text = self.redact(Some(input)).text;
+        if let Some(cap) = truncated_at {
+            let mut longest = 0;
+            for value in self.known().iter() {
+                let max = js::len16(&text).min(js::len16(value));
+                for length in (longest + 1..=max).rev() {
+                    if text.ends_with(js::slice16(value, 0, length).as_ref()) {
+                        longest = length;
+                        break;
+                    }
+                }
+            }
+            if longest > 0 {
+                let end = js::len16(&text);
+                let suffix = js::slice16(&text, end - longest, end).into_owned();
+                text.truncate(text.len() - suffix.len());
+                text.push_str("[REDACTED]");
+            }
+            text = js::slice16(&text, 0, cap).into_owned();
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
     /// Stored secret values anywhere in structured data. Patterns are left
     /// to the text fields.
     pub(crate) fn mask_known(&self, value: &Value) -> Value {

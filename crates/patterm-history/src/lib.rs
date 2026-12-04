@@ -199,6 +199,14 @@ impl History {
         &self.reader
     }
 
+    /// Retitles conversations from their sessions, masking stored values in
+    /// the titles before they are written and indexed.
+    pub async fn sync_session_titles(&self, sessions: &[SessionTitle]) -> Result<Vec<String>> {
+        self.writer
+            .sync_session_titles(sessions, &self.redactor)
+            .await
+    }
+
     /// Checks that the keyword index holds exactly what the rows project.
     pub async fn check_index(&self) -> Result<()> {
         check_index(&mut *self.writer.pool.acquire().await?).await

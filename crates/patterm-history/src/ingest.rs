@@ -1039,12 +1039,16 @@ impl Run<'_, '_> {
         .fetch_optional(self.pool())
         .await?;
         let Some(row) = row else { return Ok(false) };
+        let title = self
+            .history
+            .redactor
+            .title(conversation.title.as_deref(), conversation.title_truncated);
         let count = conversation.messages.len() as i64;
         let same = row.project_id == link.project_id
             && row.session_id == link.session_id
             && row.process_id == link.process_id
             && row.worktree_id == link.worktree_id
-            && row.title == conversation.title
+            && row.title == title
             && row.cwd == conversation.cwd
             && row.provider_version == conversation.provider_version
             && row.updated_at == conversation.updated_at
@@ -1107,6 +1111,10 @@ impl Run<'_, '_> {
         } else {
             MessageWrite::Replace(&rows)
         };
+        let title = self
+            .history
+            .redactor
+            .title(conversation.title.as_deref(), conversation.title_truncated);
         let row = NewConversation {
             id: id.clone(),
             provider: conversation.provider.as_str().to_owned(),
@@ -1116,7 +1124,7 @@ impl Run<'_, '_> {
             process_id: link.process_id.clone(),
             worktree_id: link.worktree_id.clone(),
             source_file_id: Some(file_id.to_owned()),
-            title: conversation.title.clone(),
+            title,
             cwd: conversation.cwd.clone(),
             provider_version: conversation.provider_version.clone(),
             started_at: conversation.started_at.clone(),

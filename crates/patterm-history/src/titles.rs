@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+use crate::redact::Redactor;
 use crate::write::Documents;
 use crate::{Result, Writer, js};
 
@@ -64,10 +65,17 @@ impl Writer {
     /// Retitles conversations from their sessions, given oldest first so a
     /// conversation takes its newest session's title. Returns the
     /// conversations whose title changed.
-    pub async fn sync_session_titles(&self, sessions: &[SessionTitle]) -> Result<Vec<String>> {
+    pub(crate) async fn sync_session_titles(
+        &self,
+        sessions: &[SessionTitle],
+        redactor: &Redactor,
+    ) -> Result<Vec<String>> {
         let mut titles: HashMap<(&str, &str), Vec<String>> = HashMap::new();
         for session in sessions {
-            let candidates = candidates(session);
+            let candidates: Vec<String> = candidates(session)
+                .into_iter()
+                .filter_map(|title| redactor.title(Some(&title), None))
+                .collect();
             if !candidates.is_empty() {
                 titles.insert(
                     (session.harness.as_str(), session.resume_id.as_str()),

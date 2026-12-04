@@ -560,6 +560,7 @@ pub(super) fn parse(path: &str, quiet_replies: Option<&Path>) -> std::io::Result
     let mut cwd = None;
     let mut provider_version = None;
     let mut title: Option<String> = None;
+    let mut title_truncated: Option<usize> = None;
     let mut seq: i64 = 0;
     let mut started_at = None;
     let mut updated_at = None;
@@ -698,7 +699,9 @@ pub(super) fn parse(path: &str, quiet_replies: Option<&Path>) -> std::io::Result
                 && !text.is_empty()
                 && !is_command
             {
-                title = Some(first_line(&text));
+                let (line, truncated) = first_line(&text);
+                title = Some(line);
+                title_truncated = truncated;
             }
             let mut metadata = Map::new();
             let content_type = item.content_type.clone().map_or(Value::Null, Value::String);
@@ -804,6 +807,7 @@ pub(super) fn parse(path: &str, quiet_replies: Option<&Path>) -> std::io::Result
         provider: Provider::Claude,
         provider_conversation_id: conversation_id,
         title,
+        title_truncated,
         cwd,
         provider_version,
         started_at,

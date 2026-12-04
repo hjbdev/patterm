@@ -185,7 +185,7 @@ async fn apply(history: &History, edit: &Value) {
                 display_name: Some(text("title")),
                 ..SessionTitle::default()
             };
-            writer.sync_session_titles(&[session]).await.unwrap();
+            history.sync_session_titles(&[session]).await.unwrap();
         }
         "delete" => assert!(
             writer
