@@ -1,0 +1,611 @@
+//! `patterm-server import`: turns a stopped TypeScript data directory into
+//! a Rust one (PLAN M8 steps 4–5, IMPORT.md).
+//!
+pub mod app;
+pub mod files;
+mod legacy;
+pub mod manifest;
+pub mod report;
+mod snapshot;
+mod swap;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context as _, bail, ensure};
+use laravel::db::sqlx::Connection as _;
+use laravel::db::sqlx::sqlite::SqliteConnection;
+use patterm_staging::{phase_path, read_phase, rename_no_replace, sidecar, write_phase};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use snapshot::{Identity, Snapshot, directory, metadata};
+use swap::{LOCK_NAME, SourceLock, Swap};
+
+use crate::access::ServerAccess;
+use crate::config::ServerConfig;
+use crate::secrets::vault::Vault;
+use report::Report;
+
+/// Search artifacts per transaction in the staged rebuild.
+const SEARCH_BATCH: usize = 512;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    /// The data directory a server would use, which only `--cutover
+    /// --ts-stopped` may touch.
+    pub live: PathBuf,
+    /// Free disk the import never eats into.
+    pub reserve_bytes: u64,
+    /// Report seams instead of failing on them. A rehearsal is never
+    /// swapped in.
+    pub rehearsal: bool,
+    pub cutover: bool,
+    pub ts_stopped: bool,
+    pub swap: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum Marker {
+    Staging {
+        source: PathBuf,
+        source_tree: Identity,
+        tree: Identity,
+        owner: String,
+    },
+    Verified {
+        verified: Verified,
+    },
+    Published {
+        verified: Verified,
+    },
+    Swapping {
+        verified: Verified,
+        swap: Swap,
+    },
+    Swapped {
+        verified: Verified,
+        swap: Swap,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Verified {
+    source_path: PathBuf,
+    source: Snapshot,
+    output: Snapshot,
+    report_hash: [u8; 32],
+}
+
+const OWNER_FILE: &str = ".import-owner";
+
+pub async fn run(options: Options) -> anyhow::Result<Report> {
+    let started = Instant::now();
+    let source = fs::canonicalize(&options.source)?;
+    let target = resolve(&options.target)?;
+    let live_path = resolve(&options.live).or_else(|_| std::path::absolute(&options.live))?;
+    let live = fs::canonicalize(&live_path).unwrap_or_else(|_| live_path.clone());
+    check_flags(&options, &source, &target, &live)?;
+    ensure!(
+        !options.swap || live_path == live,
+        "an atomic swap requires the live pathname to be a real directory"
+    );
+
+    let partial = sidecar(&target, ".partial");
+    let phase = phase_path(&target);
+    let lock = sidecar(&target, ".import-lock");
+    let report_path = report_path(&target);
+    let phase_next = sidecar(&phase, ".next");
+    let source_tree = directory(&source)?.context("SOURCE must be a directory")?;
+    for path in [&target, &partial] {
+        ensure!(
+            !directories_overlap(&source, path)?,
+            "SOURCE overlaps {}",
+            path.display()
+        );
+    }
+    for path in [&lock, &phase, &phase_next, &report_path] {
+        ensure!(
+            !paths_overlap(&source, path),
+            "SOURCE overlaps {}",
+            path.display()
+        );
+        check_sidecar(path)?;
+    }
+    ensure!(
+        options.cutover && options.ts_stopped || !directories_overlap(&partial, &live)?,
+        "{} overlaps the live data directory",
+        partial.display()
+    );
+
+    if options.swap {
+        swap::check_placement(&live, &target)?;
+    }
+    let _lock = patterm_staging::lock(&target)?;
+    let marker = read_phase::<Marker>(&target)?;
+    let report = match marker {
+        Some(Marker::Swapping { verified, swap }) => {
+            finish_swap(&options, &source, &target, &live, &verified, &swap, false)?
+        }
+        Some(Marker::Swapped { verified, swap }) => {
+            finish_swap(&options, &source, &target, &live, &verified, &swap, true)?
+        }
+        marker => {
+            let fresh = marker.is_none();
+            let verified_state = match &marker {
+                Some(Marker::Verified { verified } | Marker::Published { verified }) => {
+                    Some(verified)
+                }
+                _ => None,
+            };
+            if let Some(verified) = verified_state {
+                ensure!(
+                    verified.source_path == source && verified.source.tree == source_tree,
+                    "SOURCE does not match the recorded import"
+                );
+            }
+            if let Some(Marker::Staging {
+                source: staged_source,
+                source_tree: staged_tree,
+                ..
+            }) = &marker
+            {
+                ensure!(
+                    *staged_source == source && *staged_tree == source_tree,
+                    "SOURCE does not own this staging"
+                );
+            }
+            if fresh {
+                ensure!(
+                    metadata(&partial)?.is_none(),
+                    "{} is unowned staging",
+                    partial.display()
+                );
+                ensure!(
+                    metadata(&report_path)?.is_none(),
+                    "{} already exists",
+                    report_path.display()
+                );
+            }
+            if verified_state.is_none() {
+                ensure!(
+                    directory(&target)?.is_none(),
+                    "{} already exists",
+                    target.display()
+                );
+            }
+            let source_lock = SourceLock::acquire(&source, fresh)?;
+            source_lock.require_unblocked()?;
+            let published = matches!(&marker, Some(Marker::Published { .. }));
+            let reusing = verified_state.is_some();
+            let (verified, report) = if let Some(verified) = verified_state {
+                // A marker written before a file became a seam could otherwise
+                // be reused on its old fingerprint. The source lock now keeps
+                // the cooperating runtime out through both this check and the
+                // digest. Rehearsal reuse keeps its old behaviour.
+                if !options.rehearsal {
+                    let seams = files::seams(&files::plan(&source)?);
+                    refuse_seams(&options, &seams)?;
+                }
+                verified.source.verify(&source, true)?;
+                (verified.clone(), load_report(&target, verified)?)
+            } else {
+                build(&options, &source, &target, &partial, marker).await?
+            };
+            let output = match (directory(&partial)?, directory(&target)?) {
+                (Some(tree), None) if !published && tree == verified.output.tree => &partial,
+                (None, Some(tree)) if tree == verified.output.tree => &target,
+                _ => bail!("the staging and target directories do not match the verified import"),
+            };
+            ensure!(
+                metadata(&output.join(LOCK_NAME))?.is_none(),
+                "the verified output already has a runtime lock"
+            );
+            if reusing {
+                verified.output.verify(output, false)?;
+            }
+            if !published {
+                if output == &partial {
+                    rename_no_replace(&partial, &target)?;
+                }
+                // Also makes a publish inferred on retry durable before recording it.
+                patterm_staging::sync_dir(target.parent().context("TARGET has no parent")?)?;
+                write_phase(
+                    &target,
+                    &Marker::Published {
+                        verified: verified.clone(),
+                    },
+                )?;
+            }
+            if options.swap {
+                ensure!(
+                    !report.rehearsal && report.seams.is_empty(),
+                    "a rehearsal can't be swapped in"
+                );
+                let swap = Swap::start(&live, &target, &source_lock)?;
+                write_phase(
+                    &target,
+                    &Marker::Swapping {
+                        verified: verified.clone(),
+                        swap: swap.clone(),
+                    },
+                )?;
+                swap.finish(&live, &target, &verified, false, Some(&source_lock))?;
+            }
+            report
+        }
+    };
+    Ok(Report {
+        phase: if options.swap { "swapped" } else { "published" }.into(),
+        seconds: started.elapsed().as_secs_f64(),
+        ..report
+    })
+}
+
+fn finish_swap(
+    options: &Options,
+    source: &Path,
+    target: &Path,
+    live: &Path,
+    verified: &Verified,
+    swap: &Swap,
+    committed: bool,
+) -> anyhow::Result<Report> {
+    ensure!(
+        options.swap && verified.source_path == source,
+        "finish the recorded swap with the original SOURCE and --cutover --ts-stopped --swap"
+    );
+    let report = load_report(target, verified)?;
+    swap.finish(live, target, verified, committed, None)?;
+    Ok(report)
+}
+
+/// Canonicalise the parent while preserving a possibly absent leaf.
+fn resolve(path: &Path) -> anyhow::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        bail!("{} has no parent directory", path.display());
+    };
+    let parent =
+        fs::canonicalize(parent).with_context(|| format!("reading {}", parent.display()))?;
+    Ok(parent.join(name))
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+fn directories_overlap(left: &Path, right: &Path) -> anyhow::Result<bool> {
+    if paths_overlap(left, right) {
+        return Ok(true);
+    }
+    for (root, child) in [(left, right), (right, left)] {
+        if let Some(tree) = directory(root)? {
+            for ancestor in child.ancestors() {
+                if directory(ancestor)? == Some(tree) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn check_sidecar(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    if let Some(meta) = metadata(path)? {
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "{} must be a regular, unaliased file",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn check_flags(options: &Options, source: &Path, target: &Path, live: &Path) -> anyhow::Result<()> {
+    let cutover = options.cutover && options.ts_stopped;
+    ensure!(
+        !options.swap || (cutover && !options.rehearsal),
+        "--swap needs --cutover and --ts-stopped and can't be used with --rehearsal"
+    );
+    if !cutover && (directories_overlap(source, live)? || directories_overlap(target, live)?) {
+        bail!(
+            "{} is the live data directory. Import from a copy, or follow the M8 runbook, which passes --cutover --ts-stopped",
+            live.display()
+        );
+    }
+    ensure!(
+        !options.swap || source == live,
+        "SOURCE must be the live directory for --swap"
+    );
+    Ok(())
+}
+
+async fn build(
+    options: &Options,
+    source: &Path,
+    target: &Path,
+    partial: &Path,
+    marker: Option<Marker>,
+) -> anyhow::Result<(Verified, Report)> {
+    let snapshot = Snapshot::capture(source, true)?;
+    let mut report = Report {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        rehearsal: options.rehearsal,
+        started_at: crate::time::now_iso(),
+        ..Report::default()
+    };
+    if let Some(Marker::Staging { tree, owner, .. }) = marker {
+        ensure!(
+            directory(partial)? == Some(tree)
+                && metadata(&partial.join(OWNER_FILE))?.is_some_and(|meta| meta.is_file())
+                && fs::read_to_string(partial.join(OWNER_FILE))? == owner,
+            "{} is not the staging directory owned by this marker",
+            partial.display()
+        );
+        clear_staging(partial)?;
+        report.discarded_staging = true;
+    } else {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(partial)?;
+        let owner = uuid::Uuid::new_v4().to_string();
+        use std::io::Write as _;
+        let mut token = fs::File::create_new(partial.join(OWNER_FILE))?;
+        token.write_all(owner.as_bytes())?;
+        token.sync_all()?;
+        let tree = directory(partial)?.context("created staging directory disappeared")?;
+        patterm_staging::sync_dir(partial)?;
+        write_phase(
+            target,
+            &Marker::Staging {
+                source: source.to_owned(),
+                source_tree: snapshot.tree,
+                tree,
+                owner,
+            },
+        )?;
+    }
+
+    if let Err(error) = stage(options, source, partial, &mut report).await {
+        // Keep ownership available for a retry, with the partial files cleared.
+        if let Err(cleanup) = clear_staging(partial) {
+            return Err(error.context(format!("could not clear staging: {cleanup:#}")));
+        }
+        return Err(error);
+    }
+    snapshot.verify(source, true)?;
+    let verified = Verified {
+        source_path: source.to_owned(),
+        source: snapshot,
+        output: Snapshot::capture(partial, false)?,
+        report_hash: write_report(target, &report)?,
+    };
+    write_phase(
+        target,
+        &Marker::Verified {
+            verified: verified.clone(),
+        },
+    )?;
+    Ok((verified, report))
+}
+
+fn clear_staging(partial: &Path) -> anyhow::Result<()> {
+    let mount = swap::mount_id(partial.parent().context("staging has no parent")?)?;
+    check_staging_mount(partial, mount)?;
+    widen_owned_directories(partial)?;
+    for entry in fs::read_dir(partial)? {
+        let entry = entry?;
+        if entry.file_name() == OWNER_FILE {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Copied directories keep their source's modes, so an interrupted copy can
+/// leave a read-only directory that `remove_dir_all` cannot empty. Add the
+/// owner's write and search bits to real directories only, inside the staging
+/// directory already proved to be ours. O_NOFOLLOW refuses a symlink rather
+/// than changing whatever it points at, and the mount guard has already
+/// covered every directory here.
+fn widen_owned_directories(directory: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
+        .open(directory)?;
+    let mode = handle.metadata()?.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        handle.set_permissions(fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    let mut children = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            children.push(entry.path());
+        }
+    }
+    for child in children {
+        widen_owned_directories(&child)?;
+    }
+    Ok(())
+}
+
+fn check_staging_mount(path: &Path, mount: u64) -> anyhow::Result<()> {
+    ensure!(
+        swap::mount_id(path)? == mount,
+        "{} is on a different mount from its staging parent",
+        path.display()
+    );
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            check_staging_mount(&entry.path(), mount)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fails a real run on data whose owner's import handling hasn't merged.
+fn refuse_seams(options: &Options, seams: &[report::Seam]) -> anyhow::Result<()> {
+    if seams.is_empty() || options.rehearsal {
+        return Ok(());
+    }
+    bail!(
+        "data waits for an owner's import transform, so it can't be imported yet:\n- {}\n\
+         Run with --rehearsal to report it and import the rest.",
+        seams
+            .iter()
+            .map(|seam| format!("{} ({}, {})", seam.what, seam.count, seam.owner))
+            .collect::<Vec<_>>()
+            .join("\n- ")
+    );
+}
+
+async fn stage(
+    options: &Options,
+    source: &Path,
+    partial: &Path,
+    report: &mut Report,
+) -> anyhow::Result<()> {
+    patterm_staging::check_free(partial, options.reserve_bytes, app::WRITE_HEADROOM)?;
+    let planned = files::plan(source)?;
+    let source_db = source.join("app.db");
+    let mut source_app = SqliteConnection::connect_with(&app::read_only(&source_db))
+        .await
+        .with_context(|| format!("opening {} read-only", source_db.display()))?;
+
+    // The Rust schema, by the server's own migrations.
+    let application = staging_application(partial)?;
+    application
+        .boot()
+        .await
+        .map_err(|error| anyhow::anyhow!("booting the staging application: {error:#}"))?;
+    let migrations = crate::database::migrations();
+    application
+        .scope(async || crate::database::migrate(&migrations).await)
+        .await
+        .map_err(|error| anyhow::anyhow!("migrating the staged app.db: {error:#}"))?;
+
+    let vault = Vault::new(partial.join("secrets.key"));
+    let now = crate::time::now_iso();
+    let mut import = app::Import::new(
+        &mut source_app,
+        partial.to_owned(),
+        &vault,
+        now,
+        options.reserve_bytes,
+        report,
+    );
+    let plan = import.preflight().await?;
+    let mut seams: Vec<report::Seam> = plan.seams().to_vec();
+    seams.extend(files::seams(&planned));
+    refuse_seams(options, &seams)?;
+    files::copy(
+        source,
+        partial,
+        &planned,
+        options.reserve_bytes,
+        import.report,
+    )?;
+    import.copy(&plan).await?;
+    let artifacts = application
+        .scope(async || crate::search::rebuild_index_in_batches(SEARCH_BATCH).await)
+        .await
+        .map_err(|error| anyhow::anyhow!("rebuilding app search: {error:#}"))?;
+    application
+        .resolve::<laravel::db::DatabaseManager>()
+        .await
+        .shutdown()
+        .await;
+    import.verify(plan).await?;
+    if import.report.checks.search_artifacts != artifacts as u64 {
+        bail!(
+            "app search indexed {artifacts} artifacts, but {} are mapped",
+            import.report.checks.search_artifacts
+        );
+    }
+    drop(import);
+    source_app.close().await?;
+    report.seams = seams;
+    // Everything written to the staging is durable before it is verified.
+    patterm_staging::sync_filesystem(partial)?;
+    Ok(())
+}
+
+/// A Laravel application on the staging directory: its migrations and its
+/// search rebuild are the server's own. Nothing listens.
+fn staging_application(partial: &Path) -> anyhow::Result<laravel::Application> {
+    let config = ServerConfig {
+        data_dir: partial.to_owned(),
+        port: 1,
+        public_origin: "http://127.0.0.1:1".into(),
+        owner_login: None,
+        renderer_dir: partial.join("renderer"),
+        listen: Vec::new(),
+        host_binary: std::env::current_exe()?.with_file_name("patterm-host"),
+        origin_from_env: false,
+        supervised: false,
+        app_root: partial.to_owned(),
+        browser_idle_retire: None,
+        // The staging app never runs a server, so never touches Serve.
+        service_data_dir: false,
+        mcp_binary: std::env::current_exe()?.with_file_name("patterm-mcp"),
+    };
+    let access = ServerAccess::load(partial)?;
+    Ok(crate::configure(config, access).create())
+}
+
+/// `YYYYMMDD-HHMMSS` in UTC, from the server's ISO time.
+fn chrono_stamp() -> String {
+    crate::time::now_iso()
+        .chars()
+        .filter(char::is_ascii_digit)
+        .take(14)
+        .enumerate()
+        .flat_map(|(i, c)| (i == 8).then_some('-').into_iter().chain([c]))
+        .collect()
+}
+
+fn report_path(target: &Path) -> PathBuf {
+    sidecar(target, ".import-report.json")
+}
+
+fn write_report(target: &Path, report: &Report) -> anyhow::Result<[u8; 32]> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = report_path(target);
+    let _ = std::fs::remove_file(&path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let bytes = serde_json::to_vec_pretty(report)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(Sha256::digest(&bytes).into())
+}
+
+fn load_report(target: &Path, verified: &Verified) -> anyhow::Result<Report> {
+    let path = report_path(target);
+    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    ensure!(
+        digest == verified.report_hash,
+        "{} does not match the verified report",
+        path.display()
+    );
+    Ok(serde_json::from_slice(&bytes)?)
+}

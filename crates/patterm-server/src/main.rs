@@ -3,6 +3,8 @@
 //! - `patterm-server` serves.
 //! - `patterm-server migrate` backs up `app.db` and runs its pending migrations.
 //! - `patterm-server migrate:status` lists what has run and what is pending.
+//! - `patterm-server import SOURCE TARGET` imports a TypeScript data
+//!   directory (PLAN M8, IMPORT.md) and prints its report.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -57,8 +59,9 @@ fn main() -> ExitCode {
             None | Some("serve") => serve().await,
             Some("migrate") => migrate().await.map(|()| 0),
             Some("migrate:status") => migration_status().await.map(|()| 0),
+            Some("import") => import(std::env::args().skip(2).collect()).await.map(|()| 0),
             Some(other) => Err(anyhow::anyhow!(
-                "unknown command `{other}`; use serve, migrate or migrate:status"
+                "unknown command `{other}`; use serve, migrate, migrate:status or import"
             )),
         }
     });
@@ -462,5 +465,55 @@ async fn migration_status() -> anyhow::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+const IMPORT_USAGE: &str = "usage: patterm-server import SOURCE TARGET [--reserve-gib N] [--rehearsal]\n\
+     \x20      patterm-server import SOURCE TARGET --cutover --ts-stopped [--swap]  (the live data directory, M8 runbook)";
+
+/// `import`: imports a stopped TypeScript data directory into TARGET, which
+/// must not exist for a fresh import. With `--swap`, the live directory is
+/// atomically exchanged with the verified output.
+async fn import(args: Vec<String>) -> anyhow::Result<()> {
+    let mut paths = Vec::new();
+    let mut options = patterm_server::import::Options {
+        source: Default::default(),
+        target: Default::default(),
+        live: ServerConfig::data_dir_from_process()?,
+        // 8 GiB, PLAN M8's operating reserve.
+        reserve_bytes: 8 << 30,
+        rehearsal: false,
+        cutover: false,
+        ts_stopped: false,
+        swap: false,
+    };
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--rehearsal" => options.rehearsal = true,
+            "--cutover" => options.cutover = true,
+            "--ts-stopped" => options.ts_stopped = true,
+            "--swap" => options.swap = true,
+            "--reserve-gib" => {
+                let gib: u64 = args
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("--reserve-gib takes a number\n{IMPORT_USAGE}")
+                    })?;
+                options.reserve_bytes = gib << 30;
+            }
+            flag if flag.starts_with("--") => {
+                anyhow::bail!("unknown option {flag}\n{IMPORT_USAGE}")
+            }
+            _ => paths.push(std::path::PathBuf::from(arg)),
+        }
+    }
+    let [source, target] = <[std::path::PathBuf; 2]>::try_from(paths)
+        .map_err(|_| anyhow::anyhow!("{IMPORT_USAGE}"))?;
+    options.source = source;
+    options.target = target;
+    let report = patterm_server::import::run(options).await?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

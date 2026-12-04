@@ -217,6 +217,53 @@ pub async fn forget_project(project_id: &str) -> laravel::Result<()> {
     Ok(())
 }
 
+/// [`rebuild_index`] in transactions of at most `batch` artifacts, for the
+/// M8 importer's private staging database, which nothing else reads or
+/// writes meanwhile. The version is written last, so an interrupted rebuild
+/// runs again. Returns how many artifacts it indexed.
+pub async fn rebuild_index_in_batches(batch: usize) -> laravel::Result<usize> {
+    let connection = db::connection(APP)?;
+    db::transaction(async |_| {
+        connection
+            .query("delete from settings where key = ?")
+            .bind(VERSION_KEY)
+            .statement()
+            .await?;
+        connection
+            .query("delete from app_artifacts_fts")
+            .statement()
+            .await?;
+        connection
+            .query("delete from app_artifacts_fts_rows")
+            .statement()
+            .await?;
+        Ok(())
+    })
+    .await?;
+    let mut artifacts = session_artifacts(None).await?;
+    artifacts.extend(timeline_artifacts(None).await?);
+    for chunk in artifacts.chunks(batch.max(1)) {
+        db::transaction(async |_| {
+            for artifact in chunk {
+                insert(artifact).await?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    connection
+        .query(
+            "insert into settings (key, value, updated_at) values (?, ?, ?)
+             on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(VERSION_KEY)
+        .bind(VERSION)
+        .bind(crate::time::now_iso())
+        .statement()
+        .await?;
+    Ok(artifacts.len())
+}
+
 /// Indexes every session and timeline event afresh, in one transaction.
 pub async fn rebuild_index() -> laravel::Result<()> {
     db::transaction(async |_| {

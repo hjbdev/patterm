@@ -83,6 +83,13 @@ pub fn claude_servers(
         .iter()
         .map(|server| {
             let entry = match &server.transport {
+                // Claude reads these from a file, so a server's environment,
+                // which may hold secrets, is fetched by `--mcp-exec` instead.
+                Transport::Stdio { env, .. } if !env.is_empty() && http_native => json!({
+                    "command": shim.command,
+                    "args": shim.args(Mode::Exec, &server.id),
+                    "env": shim.env,
+                }),
                 Transport::Stdio { command, args, env } => {
                     json!({ "command": command, "args": args, "env": env })
                 }

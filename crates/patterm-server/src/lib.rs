@@ -22,6 +22,7 @@ pub mod harness;
 pub mod harnesses;
 pub mod hosts;
 pub mod http;
+pub mod import;
 pub mod lifecycle;
 pub mod mcp;
 pub mod memory;

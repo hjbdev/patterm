@@ -44,8 +44,8 @@ use crate::time::now_iso;
 use webpush::{MAX_PLAINTEXT, Vapid};
 
 const KEYS_FILE: &str = "push-vapid.json";
-const TABLE: &str = "push_subscriptions";
-const SEALED_COLUMN: &str = "auth";
+pub(crate) const TABLE: &str = "push_subscriptions";
+pub(crate) const SEALED_COLUMN: &str = "auth";
 /// Browsers only hand out endpoints on their vendor's push service.
 const PUSH_HOSTS: &[&str] = &[
     "fcm.googleapis.com",
