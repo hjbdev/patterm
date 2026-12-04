@@ -122,6 +122,35 @@ pub const ROUTES: &[Route] = &[
     ),
     route("GET", "/api/projects/{project}/media", "media_list"),
     route("GET", "/api/projects/{project}/media/{sha256}", "media_get"),
+    // BROWSER_TOOLS: Integrated agent reads and a new agent in a linked
+    // project, and the answer to a close request.
+    route("POST", "/api/agents", "harness_launch"),
+    route(
+        "GET",
+        "/api/agents/{process}/conversation",
+        "integrated_get, integrated_controls",
+    ),
+    route("GET", "/api/agents/{process}/older", "integrated_history"),
+    route(
+        "GET",
+        "/api/agents/{process}/delivery",
+        "integrated_delivery",
+    ),
+    route(
+        "GET",
+        "/api/agents/{process}/tasks/{task}/output",
+        "integrated_task_output",
+    ),
+    route(
+        "GET",
+        "/api/agents/{process}/files",
+        "integrated_files_search",
+    ),
+    route(
+        "POST",
+        "/api/processes/{process}/close-request",
+        "close_request_answer",
+    ),
     // BROWSER_TOOLS: search.
     route("GET", "/api/search", "search"),
     // BROWSER_TOOLS: figures.
@@ -294,16 +323,25 @@ pub const OPERATIONS: &[Operation] = &[
     operation("patterm:terminal:scroll", "patterm:terminal:scroll"),
     operation("patterm:terminal:wheel", "patterm:terminal:wheel"),
     operation("patterm:terminal:mouse", "patterm:terminal:mouse"),
+    // BROWSER_TOOLS: Integrated agent writes, the Rust equivalents of the
+    // hidden integrated_* tools. The executing host checks control again.
+    operation("patterm:agent:send", "integrated_send"),
+    operation("patterm:agent:configure", "integrated_configure"),
+    operation("patterm:agent:command", "integrated_command"),
+    operation("patterm:agent:goal", "integrated_goal"),
+    operation("patterm:agent:interrupt", "integrated_interrupt"),
+    operation("patterm:agent:permission", "integrated_permission_reply"),
+    operation("patterm:agent:question", "integrated_question_reply"),
+    operation("patterm:agent:form", "integrated_form_reply"),
+    operation("patterm:agent:queue", "integrated_queue_update"),
+    operation("patterm:agent:task-stop", "integrated_task_stop"),
+    operation("patterm:agent:compact", "integrated_command (compact)"),
+    operation("patterm:agent:restart", "integrated_restart"),
+    operation("patterm:agent:new", "integrated_new"),
+    operation("patterm:agent:close-answer", "close_request_answer"),
     // allowedTools extras: SECRET_CONTROL_TOOLS.
     operation("patterm:secrets:save", "secret_save"),
     operation("patterm:secrets:remove", "secret_remove"),
-];
-
-/// Socket operations that are in the tables but wait for M4 part 2, and
-/// answer 503 "Not available yet" (PEER-V3, "Seams after M4 part 2").
-pub const SEAMS: &[Operation] = &[
-    operation("patterm:conversation:subscribe", "client.conversation"),
-    operation("patterm:integrated:call", "INTEGRATED_CONTROL_TOOLS"),
 ];
 
 /// What a TypeScript tool became on the Rust server.
@@ -345,17 +383,6 @@ const fn later(tool: &'static str, milestone: &'static str) -> Tool {
         replacement: Replacement::NotYet(milestone),
     }
 }
-
-/// Implemented on the Rust server but held back from paired hosts, by
-/// Part B's scope; names why.
-const fn seam(tool: &'static str, reason: &'static str) -> Tool {
-    Tool {
-        tool,
-        replacement: Replacement::NotYet(reason),
-    }
-}
-
-const INTEGRATED: &str = "seam: remote Integrated control (after M4 part 2)";
 
 const CONTEXT: &str = "/api/projects/{project}/context/{tool}";
 
@@ -413,7 +440,7 @@ pub const TOOLS: &[Tool] = &[
     api("project_rename", "PUT", "/api/projects/{project}/name"),
     api("project_remove", "DELETE", "/api/projects/{project}"),
     // BROWSER_TOOLS: harnesses.
-    seam("harness_launch", INTEGRATED),
+    api("harness_launch", "POST", "/api/agents"),
     api("harness_list", "GET", "/api/harnesses"),
     api("harness_discover", "POST", "/api/harnesses/discover"),
     api("harness_presets", "GET", "/api/settings/harness-presets"),
@@ -438,25 +465,45 @@ pub const TOOLS: &[Tool] = &[
         "POST",
         "/api/harnesses/opencode/restart",
     ),
-    // BROWSER_TOOLS: Integrated agents (the M4 part 2 seam).
-    seam("integrated_get", INTEGRATED),
-    seam("integrated_history", INTEGRATED),
+    // BROWSER_TOOLS: Integrated agents, the Rust typed and socket routes.
+    api(
+        "integrated_get",
+        "GET",
+        "/api/agents/{process}/conversation",
+    ),
+    api("integrated_history", "GET", "/api/agents/{process}/older"),
     api("integrated_image", "GET", "/api/transcript-images/{sha256}"),
-    seam("integrated_send", INTEGRATED),
-    seam("integrated_controls", INTEGRATED),
-    seam("integrated_files_search", INTEGRATED),
-    seam("integrated_delivery", INTEGRATED),
-    seam("integrated_configure", INTEGRATED),
-    seam("integrated_command", INTEGRATED),
-    seam("integrated_goal", INTEGRATED),
-    seam("integrated_interrupt", INTEGRATED),
-    seam("integrated_permission_reply", INTEGRATED),
-    seam("integrated_question_reply", INTEGRATED),
-    seam("integrated_form_reply", INTEGRATED),
-    seam("integrated_task_stop", INTEGRATED),
-    seam("integrated_task_output", INTEGRATED),
-    seam("integrated_queue_update", INTEGRATED),
-    seam("integrated_new", INTEGRATED),
+    socket("integrated_send", "patterm:agent:send"),
+    api(
+        "integrated_controls",
+        "GET",
+        "/api/agents/{process}/conversation",
+    ),
+    api(
+        "integrated_files_search",
+        "GET",
+        "/api/agents/{process}/files",
+    ),
+    api(
+        "integrated_delivery",
+        "GET",
+        "/api/agents/{process}/delivery",
+    ),
+    socket("integrated_configure", "patterm:agent:configure"),
+    socket("integrated_command", "patterm:agent:command"),
+    socket("integrated_goal", "patterm:agent:goal"),
+    socket("integrated_interrupt", "patterm:agent:interrupt"),
+    socket("integrated_permission_reply", "patterm:agent:permission"),
+    socket("integrated_question_reply", "patterm:agent:question"),
+    socket("integrated_form_reply", "patterm:agent:form"),
+    socket("integrated_task_stop", "patterm:agent:task-stop"),
+    api(
+        "integrated_task_output",
+        "GET",
+        "/api/agents/{process}/tasks/{task}/output",
+    ),
+    socket("integrated_queue_update", "patterm:agent:queue"),
+    socket("integrated_new", "patterm:agent:new"),
     // BROWSER_TOOLS: figures.
     api("settings_figures_get", "GET", "/api/settings/figures"),
     api("settings_figures_update", "PUT", "/api/settings/figures"),
@@ -617,11 +664,10 @@ pub const TOOLS: &[Tool] = &[
     ),
     api("stop_process", "POST", "/api/processes/{process}/stop"),
     api("close_process", "POST", "/api/processes/{process}/close"),
-    // POST /api/processes/{process}/close-request exists; held back with
-    // the notifications seam, whose close requests it answers.
-    seam(
+    api(
         "close_request_answer",
-        "seam: notifications.* (Part B scope)",
+        "POST",
+        "/api/processes/{process}/close-request",
     ),
     api("rename_process", "PUT", "/api/processes/{process}/name"),
     later("agent_snooze", "M5"),
@@ -672,7 +718,7 @@ pub const TOOLS: &[Tool] = &[
         "M3 (MCP tool and palette only; no owner route)",
     ),
     // allowedTools extras: socket-only for browsers.
-    seam("integrated_restart", INTEGRATED),
+    socket("integrated_restart", "patterm:agent:restart"),
     later("bot_restart", "M7"),
     socket("secret_save", "patterm:secrets:save"),
     socket("secret_remove", "patterm:secrets:remove"),
@@ -741,10 +787,6 @@ pub fn operation_allowed(channel: &str) -> bool {
     OPERATIONS
         .iter()
         .any(|operation| operation.channel == channel)
-}
-
-pub fn operation_seam(channel: &str) -> bool {
-    SEAMS.iter().any(|operation| operation.channel == channel)
 }
 
 pub fn tool(name: &str) -> Option<&'static Tool> {
@@ -870,6 +912,58 @@ mod tests {
         assert!(route_for("GET", "/api/projects//history").is_none());
         assert!(route_for("GET", "/api/history/conversations/").is_none());
         assert!(route_for("GET", "/api/projects/project_a/media/").is_none());
+    }
+
+    #[test]
+    fn integrated_agents_relay_their_owner_routes_and_writes() {
+        for (method, path) in [
+            ("POST", "/api/agents"),
+            ("GET", "/api/agents/process_7/conversation"),
+            ("GET", "/api/agents/process_7/older"),
+            ("GET", "/api/agents/process_7/delivery"),
+            ("GET", "/api/agents/process_7/tasks/task_1/output"),
+            ("GET", "/api/agents/process_7/files"),
+            ("POST", "/api/processes/process_7/close-request"),
+        ] {
+            assert!(
+                route_for(method, path).is_some(),
+                "{method} {path} should be relayed"
+            );
+        }
+        for channel in [
+            "patterm:agent:send",
+            "patterm:agent:configure",
+            "patterm:agent:command",
+            "patterm:agent:goal",
+            "patterm:agent:interrupt",
+            "patterm:agent:permission",
+            "patterm:agent:question",
+            "patterm:agent:form",
+            "patterm:agent:queue",
+            "patterm:agent:task-stop",
+            "patterm:agent:compact",
+            "patterm:agent:restart",
+            "patterm:agent:new",
+            "patterm:agent:close-answer",
+        ] {
+            assert!(operation_allowed(channel), "{channel} should be relayed");
+        }
+        for name in [
+            "integrated_get",
+            "integrated_history",
+            "integrated_send",
+            "integrated_controls",
+            "integrated_files_search",
+            "integrated_delivery",
+            "integrated_task_output",
+            "integrated_queue_update",
+            "integrated_new",
+            "integrated_restart",
+            "close_request_answer",
+        ] {
+            assert!(tool(name).is_some(), "{name} should be relayed");
+        }
+        assert!(route_for("DELETE", "/api/agents/process_7/conversation").is_none());
     }
 
     #[test]

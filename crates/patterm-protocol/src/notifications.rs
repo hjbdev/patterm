@@ -91,6 +91,10 @@ pub struct NotificationRecord {
     /// deleted.
     pub project_name: Option<String>,
     pub process_name: Option<String>,
+    /// The paired host it was relayed from; absent for this host's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host: Option<String>,
 }
 
 /// `GET /api/notifications`: newest activity first. Pass the previous
@@ -216,6 +220,9 @@ pub enum NotificationChange {
     },
     /// Unread totals changed, such as when a project was snoozed or woke.
     Counts,
+    /// Cached notification views are stale: a paired host connected, left,
+    /// was renamed, or its visibility changed. Read the list again.
+    Reset,
 }
 
 /// Off, in the app only, or in the app plus desktop and push.

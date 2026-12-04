@@ -60,3 +60,21 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for ApiQuery<T> {
             })
     }
 }
+
+/// Whether this request was relayed by a paired host's `client.api`. A
+/// merged view never merges again on the host that owns the records.
+#[derive(Debug)]
+pub struct PeerRelayed(pub bool);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerRelayed {
+    type Rejection = laravel::Error;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<crate::relay::serve::Relayed>()
+                .is_some(),
+        ))
+    }
+}

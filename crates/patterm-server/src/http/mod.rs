@@ -48,7 +48,7 @@ use patterm_protocol::error::ApiError;
 use crate::access::ServerAccess;
 use crate::config::ServerConfig;
 
-pub use body::{ApiJson, ApiQuery};
+pub use body::{ApiJson, ApiQuery, PeerRelayed};
 pub use events::send_data_changes;
 
 /// The client's own policy. The figure frame sets a looser one of its own.

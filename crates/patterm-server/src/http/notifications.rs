@@ -17,14 +17,12 @@ use patterm_protocol::push::{
     PushPublicKey, PushSubscribe, PushSubscriptionSummary, PushUnsubscribe, PushUnsubscribed,
 };
 
-use super::{ApiJson, ApiQuery};
+use super::{ApiJson, ApiQuery, PeerRelayed};
 use crate::agent_messages::AgentMessages;
 use crate::notifications::{self, Selection, close_requests};
+use crate::pairing::Peers;
 use crate::push::Push;
 use crate::terminals::Terminals;
-
-/// The most records one read or resolve may name, as in TypeScript.
-const MAX_IDS: usize = 200;
 
 pub fn routes(route: &mut Router) {
     route.get("/notifications", list);
@@ -75,57 +73,69 @@ async fn push_unsubscribe(
     }))
 }
 
-async fn state() -> laravel::Result<Json<NotificationState>> {
-    Ok(Json(NotificationState {
-        unread: notifications::unread().await?,
-    }))
+async fn state(
+    PeerRelayed(relayed): PeerRelayed,
+    peers: Inject<Peers>,
+) -> laravel::Result<Json<NotificationState>> {
+    let unread = if relayed {
+        notifications::unread().await?
+    } else {
+        crate::relay::notifications::unread(&peers).await?
+    };
+    Ok(Json(NotificationState { unread }))
 }
 
 async fn list(
+    PeerRelayed(relayed): PeerRelayed,
+    peers: Inject<Peers>,
     ApiQuery(query): ApiQuery<NotificationListQuery>,
 ) -> laravel::Result<Json<NotificationPage>> {
-    Ok(Json(notifications::list(&query).await?))
+    let page = if relayed {
+        notifications::list(&query).await?
+    } else {
+        crate::relay::notifications::list(&peers, &query).await?
+    };
+    Ok(Json(page))
 }
 
 async fn read(
+    PeerRelayed(relayed): PeerRelayed,
+    peers: Inject<Peers>,
     ApiJson(input): ApiJson<NotificationRead>,
 ) -> laravel::Result<Json<NotificationsUpdated>> {
-    let ids = checked_ids(input.ids.as_deref())?;
-    let updated = notifications::mark_read(Selection {
-        ids,
-        process_id: input.process_id.as_deref(),
-        session_id: input.session_id.as_deref(),
-        all: input.all.unwrap_or(false),
-        ..Selection::default()
-    })
-    .await?;
+    notifications::checked_ids(input.ids.as_deref())?;
+    let updated = if relayed {
+        notifications::mark_read(Selection {
+            ids: input.ids.as_deref().unwrap_or_default(),
+            process_id: input.process_id.as_deref(),
+            session_id: input.session_id.as_deref(),
+            all: input.all.unwrap_or(false),
+            ..Selection::default()
+        })
+        .await?
+    } else {
+        crate::relay::notifications::read(&peers, &input).await?
+    };
     Ok(Json(NotificationsUpdated { updated }))
 }
 
 async fn resolve(
+    PeerRelayed(relayed): PeerRelayed,
+    peers: Inject<Peers>,
     ApiJson(input): ApiJson<NotificationResolve>,
 ) -> laravel::Result<Json<NotificationsUpdated>> {
-    let ids = checked_ids(input.ids.as_deref())?;
-    let updated = notifications::resolve(Selection {
-        ids,
-        process_id: input.process_id.as_deref(),
-        ..Selection::default()
-    })
-    .await?;
+    notifications::checked_ids(input.ids.as_deref())?;
+    let updated = if relayed {
+        notifications::resolve(Selection {
+            ids: input.ids.as_deref().unwrap_or_default(),
+            process_id: input.process_id.as_deref(),
+            ..Selection::default()
+        })
+        .await?
+    } else {
+        crate::relay::notifications::resolve(&peers, &input).await?
+    };
     Ok(Json(NotificationsUpdated { updated }))
-}
-
-fn checked_ids(ids: Option<&[String]>) -> laravel::Result<&[String]> {
-    let ids = ids.unwrap_or_default();
-    if ids.len() > MAX_IDS {
-        return Err(crate::mcp::refused(format!(
-            "ids: at most {MAX_IDS} notifications at a time"
-        )));
-    }
-    if ids.iter().any(|id| id.is_empty() || id.len() > 200) {
-        return Err(crate::mcp::refused("ids: each ID is 1 to 200 characters"));
-    }
-    Ok(ids)
 }
 
 async fn answer_close_request(

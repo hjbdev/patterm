@@ -201,6 +201,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(http::send_data_changes);
             events.listen(workbench::invalidate_on_change);
             events.listen(notifications::notifications_changed);
+            events.listen(crate::relay::notifications::forward);
             events.listen(push::delivery::notification_raised);
             events.listen(notifications::peer_message_bounced);
             events.listen(notifications::peer_refused);

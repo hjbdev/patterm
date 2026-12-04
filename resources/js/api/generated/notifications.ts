@@ -29,7 +29,7 @@ export type NotificationAudience = "user" | "parent";
  * A change to notification records, sent to every client as
  * `notifications-changed`.
  */
-export type NotificationChange = { "type": "raised", notification: NotificationRecord, } | { "type": "updated", notification: NotificationRecord, } | { "type": "read", ids: Array<string>, } | { "type": "resolved", ids: Array<string>, } | { "type": "counts" };
+export type NotificationChange = { "type": "raised", notification: NotificationRecord, } | { "type": "updated", notification: NotificationRecord, } | { "type": "read", ids: Array<string>, } | { "type": "resolved", ids: Array<string>, } | { "type": "counts" } | { "type": "reset" };
 
 /**
  * Where a notification shows: only in the app, or also on the desktop and
@@ -68,7 +68,11 @@ url: string,
  * Where it came from, for history lists. Null once the process is
  * deleted.
  */
-project_name: string | null, process_name: string | null, };
+project_name: string | null, process_name: string | null,
+/**
+ * The paired host it was relayed from; absent for this host's own.
+ */
+host?: string, };
 
 /**
  * `POST /api/notifications/resolve`.

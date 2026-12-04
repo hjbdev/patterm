@@ -24,10 +24,11 @@ use super::allowlist;
 use super::ids::{self, View};
 use super::serve::percent_decode;
 use super::{
-    NOT_AVAILABLE, NOT_RELAYED, Names, RELAY_TIMEOUT, UPLOAD_TIMEOUT, names, terminals, view,
+    NOT_RELAYED, Names, RELAY_TIMEOUT, UPLOAD_TIMEOUT, conversations, names, terminals, view,
 };
 use crate::pairing::{PeerError, Peers};
 use crate::socket::{Caller, RemoteGrant};
+use patterm_protocol::agents::{AgentSubscribe, AgentSubscribed};
 
 /// A request body the typed API reads: at most 1 MiB, as `ApiJson`.
 const MAX_BODY: usize = 1024 * 1024;
@@ -223,10 +224,7 @@ pub async fn socket(caller: &Caller, channel: &str, args: &Value) -> Option<Resu
         Ok(None) => return None,
         Err(error) => return Some(Err(error.to_string())),
     };
-    if allowlist::operation_seam(channel) {
-        return Some(Err(NOT_AVAILABLE.to_owned()));
-    }
-    if !allowlist::operation_allowed(channel) {
+    if channel != "patterm:agent:subscribe" && !allowlist::operation_allowed(channel) {
         return Some(Err(NOT_RELAYED.to_owned()));
     }
     // A controller-gated operation goes only from the browser here that
@@ -250,6 +248,7 @@ pub async fn socket(caller: &Caller, channel: &str, args: &Value) -> Option<Resu
         view: &view,
     };
     Some(match channel {
+        "patterm:agent:subscribe" => relay.conversation(caller, args).await,
         "patterm:terminal:subscribe" => relay.subscribe(caller, args).await,
         "patterm:terminal:take-control" => relay.take_control(caller, args).await,
         _ => relay.send(channel, args.clone()).await,
@@ -296,6 +295,110 @@ impl Relay<'_> {
     /// it closes, the other host has forgotten what it granted on it.
     fn current(&self, generation: u64) -> bool {
         super::current_name(self.peers, self.host_id, generation, self.name)
+    }
+
+    /// A browser here subscribes to a paired host's Integrated conversation.
+    /// The remote peer's socket client holds the subscription; this host
+    /// passes its events to the browsers watching the qualified process.
+    async fn conversation(&self, caller: &Caller, args: &Value) -> Result<Value, String> {
+        let request: AgentSubscribe =
+            serde_json::from_value(args.clone()).map_err(|error| error.to_string())?;
+        let process_id = request.process_id;
+        let sockets = &caller.sockets;
+        if !request.subscribed {
+            // Local membership goes first: an offline or replaced link must
+            // not leave a subscriber that reconnects later. The owning host
+            // decides control; this branch never hands it to another viewer.
+            let released = conversations::leave(self.peers, caller.client, &process_id);
+            if released && let Some(generation) = self.peers.generation(self.host_id) {
+                let _ = self
+                    .send_conversation_on(
+                        generation,
+                        self.view.unqualify_id(&process_id),
+                        false,
+                        None,
+                    )
+                    .await;
+            }
+            return serde_json::to_value(AgentSubscribed {
+                controlling: false,
+                conversation: None,
+                snapshot_error: None,
+            })
+            .map_err(|error| error.to_string());
+        }
+        let generation = self
+            .peers
+            .generation(self.host_id)
+            .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
+        if !self.current(generation) {
+            return Err(PeerError::Closed.message(self.name));
+        }
+        let added = sockets
+            .subscribe_remote(caller.client, &process_id, || self.current(generation))
+            .map_err(|error| error.to_string())?;
+        conversations::remember(self.peers, &process_id);
+        let reply = match self
+            .send_conversation(self.view.unqualify_id(&process_id), true, request.snapshot)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                sockets.unsubscribe(caller.client, &process_id);
+                if added && !sockets.subscribed(&process_id) {
+                    conversations::forget(self.peers, &process_id);
+                }
+                return Err(error);
+            }
+        };
+        let mut reply = self.view.qualify(reply);
+        let current = || self.current(generation);
+        if reply["controlling"] == Value::Bool(true) {
+            if sockets.controller(&process_id).is_none() {
+                sockets.grant_remote(caller.client, &process_id, true, current);
+            }
+        } else {
+            sockets.revoke(&process_id);
+        }
+        reply["controlling"] = Value::Bool(sockets.controls(caller.client, &process_id));
+        Ok(reply)
+    }
+
+    async fn send_conversation(
+        &self,
+        process_id: String,
+        subscribed: bool,
+        snapshot: Option<bool>,
+    ) -> Result<Value, String> {
+        let generation = self
+            .peers
+            .generation(self.host_id)
+            .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
+        self.send_conversation_on(generation, process_id, subscribed, snapshot)
+            .await
+    }
+
+    async fn send_conversation_on(
+        &self,
+        generation: u64,
+        process_id: String,
+        subscribed: bool,
+        snapshot: Option<bool>,
+    ) -> Result<Value, String> {
+        let mut params = json!({ "process_id": process_id, "subscribed": subscribed });
+        if let Some(snapshot) = snapshot {
+            params["snapshot"] = Value::Bool(snapshot);
+        }
+        self.peers
+            .request_via(
+                self.host_id,
+                generation,
+                "client.conversation",
+                Some(params),
+                RELAY_TIMEOUT,
+            )
+            .await
+            .map_err(|error| socket_message(error, self.name))
     }
 
     /// The other host says whether this host may control its process; this

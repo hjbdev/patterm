@@ -1,7 +1,7 @@
 import { computed, watchEffect } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { harnessApi } from '../api/client';
-import type { LaunchedAgent } from '../api/generated/agents';
+import type { LaunchAgent, LaunchedAgent } from '../api/generated/agents';
 import { harnessLaunches, type HarnessLaunchInput } from '../lib/harnessLaunches';
 import { useWorkbench } from './useWorkbench';
 
@@ -9,10 +9,12 @@ export function useHarnessLaunch() {
   const router = useRouter();
   const { refresh } = useWorkbench();
   function launchHarness(input: HarnessLaunchInput): void {
-    // The desktop app's IPC serves launches until cutover.
+    // The desktop app's IPC serves launches until cutover. The browser's
+    // typed route names the linked peer explicitly; the body still carries
+    // the qualified target project and the reply's session ID is qualified.
     const launch = harnessLaunches.start(input, window.patterm.runtime === 'desktop'
       ? (args) => window.patterm.call('harness_launch', args) as Promise<LaunchedAgent>
-      : harnessApi.launch);
+      : (args) => harnessApi.launch(args as unknown as LaunchAgent, input.host));
     const from = router.currentRoute.value.fullPath;
     const opened = router.push({ name: 'launch', params: { projectId: input.projectId, launchId: launch.id } })
       .then((failure) => !failure, () => false);

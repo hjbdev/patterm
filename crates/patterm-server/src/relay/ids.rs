@@ -92,6 +92,7 @@ fn is_record_id(value: &str) -> bool {
 }
 
 /// One paired host as a request or reply is rewritten for it.
+#[derive(Clone)]
 pub struct View {
     /// The paired host's name.
     pub peer: String,

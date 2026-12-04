@@ -24,7 +24,7 @@ test('launch tabs open before native readiness; independent completions preserve
     export { useWorkbench } from './resources/js/Composables/useWorkbench';`, resolveDir: process.cwd() },
     outfile: output, bundle: true, platform: 'node', format: 'cjs', external: ['vue', 'vue-router'],
     plugins: [{ name: 'page-stubs', setup(builder) { builder.onLoad({ filter: /\.vue$/ }, () => ({ contents: 'export default {}', loader: 'js' })); } }] });
-  const calls = [], native = [];
+  const calls = [], urls = [], native = [];
   let failRefresh = false, refreshGate = null;
   const projects = ['p1', 'p2'].map(id => ({ project: { id }, projectSessions: [], processes: [] }));
   globalThis.window = { patterm: {
@@ -33,8 +33,8 @@ test('launch tabs open before native readiness; independent completions preserve
   // Launches go to the server's typed route; a rejection is a dropped connection.
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
-    assert.equal(url, '/api/agents'); assert.equal(init.method, 'POST');
-    const pending = deferred(); calls.push(JSON.parse(init.body)); native.push(pending);
+    assert.equal(init.method, 'POST');
+    const pending = deferred(); calls.push(JSON.parse(init.body)); urls.push(url); native.push(pending);
     const value = await pending.promise;
     return { ok: true, status: 200, json: async () => value };
   };
@@ -67,6 +67,7 @@ test('launch tabs open before native readiness; independent completions preserve
     assert.equal(router.currentRoute.value.name, 'launch');
     assert.equal(router.currentRoute.value.params.launchId, firstId);
     assert.equal(calls.length, 1);
+    assert.equal(urls[0], '/api/agents', 'A local launch names no host');
     assert.equal(sidebarLayout.drawerOpen, false, 'Project-to-launch navigation closes the narrow sidebar');
     assert.equal(fixture.lastProjectLocation('p1').name, 'project', 'Temporary routes do not become saved project locations');
 
@@ -96,6 +97,7 @@ test('launch tabs open before native readiness; independent completions preserve
     // A paired-host target still opens in the initiating project's merged view.
     launchHarness({ projectId: 'p1', targetProjectId: 'workstation:remote', harness: 'claude', host: 'workstation' }); await tick();
     assert.equal(calls[4].project_id, 'workstation:remote');
+    assert.equal(urls[4], '/api/agents?host=workstation', 'The selected linked peer is explicit');
     assert.equal(router.currentRoute.value.params.projectId, 'p1');
     await settle(4, 'workstation:claude');
     assert.equal(router.currentRoute.value.params.sessionId, 'workstation:claude');

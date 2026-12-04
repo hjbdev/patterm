@@ -33,19 +33,59 @@ pub async fn dispatch(
         "client.socket" => crate::relay::serve::socket(peers, caller, params).await,
         "client.tool" => crate::relay::serve::tool(peers, caller, params).await,
         "client.upload" => crate::relay::serve::upload(params).await,
+        "client.conversation" => crate::relay::serve::conversation(peers, caller, params).await,
         "workbench.read" => crate::relay::workbench::serve_read(params).await,
         "bots.read" => crate::relay::serve::bots().await,
-        // Seams until the M4 conversation relay.
-        "client.conversation"
-        | "notifications.state"
-        | "notifications.list"
-        | "notifications.read"
-        | "notifications.resolve" => Err(crate::relay::serve::not_available()),
+        "notifications.state" => Ok(serde_json::to_value(
+            patterm_protocol::notifications::NotificationState {
+                unread: crate::notifications::unread().await?,
+            },
+        )?),
+        "notifications.list" => {
+            let query = read::<patterm_protocol::notifications::NotificationListQuery>(params)?;
+            Ok(serde_json::to_value(
+                crate::notifications::list(&query).await?,
+            )?)
+        }
+        "notifications.read" => {
+            let input = read::<patterm_protocol::notifications::NotificationRead>(params)?;
+            let ids = crate::notifications::checked_ids(input.ids.as_deref())?;
+            let updated = crate::notifications::mark_read(crate::notifications::Selection {
+                ids,
+                process_id: input.process_id.as_deref(),
+                session_id: input.session_id.as_deref(),
+                all: input.all.unwrap_or(false),
+                ..crate::notifications::Selection::default()
+            })
+            .await?;
+            Ok(serde_json::to_value(
+                patterm_protocol::notifications::NotificationsUpdated { updated },
+            )?)
+        }
+        "notifications.resolve" => {
+            let input = read::<patterm_protocol::notifications::NotificationResolve>(params)?;
+            let ids = crate::notifications::checked_ids(input.ids.as_deref())?;
+            let updated = crate::notifications::resolve(crate::notifications::Selection {
+                ids,
+                process_id: input.process_id.as_deref(),
+                ..crate::notifications::Selection::default()
+            })
+            .await?;
+            Ok(serde_json::to_value(
+                patterm_protocol::notifications::NotificationsUpdated { updated },
+            )?)
+        }
         _ => Err(laravel::abort_with(
             StatusCode::FORBIDDEN,
             format!("Unknown peer method: {method}"),
         )),
     }
+}
+
+fn read<T: serde::de::DeserializeOwned>(params: Value) -> laravel::Result<T> {
+    serde_json::from_value(params).map_err(|error| {
+        laravel::abort_with(StatusCode::BAD_REQUEST, format!("Invalid request: {error}"))
+    })
 }
 
 /// Handles one event from an installed link's `generation`; it takes
@@ -60,6 +100,9 @@ pub async fn event(
     match event {
         "peer.unpaired" | "peer.renamed" => {
             actions::event(peers, host_id, generation, event, payload).await
+        }
+        "notifications.changed" => {
+            crate::relay::notifications::changed(peers, host_id, generation, payload).await
         }
         _ => crate::relay::event(peers, host_id, generation, event, payload).await,
     }

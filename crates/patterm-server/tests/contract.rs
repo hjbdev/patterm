@@ -6685,6 +6685,16 @@ async fn notifications_round_trip() {
     assert_eq!(record["url"], "/projects/project_alpha/agents/session_orch");
     assert_eq!(record["process_name"], "Orchestrator");
 
+    // An ID selected alongside a process wins, as the base selection rules
+    // say: the second notice stays unread.
+    let other = call(
+        "identity-orch",
+        "notify_user",
+        json!({ "title": "Another decision" }),
+    )
+    .await;
+    assert_eq!(other["result"]["status"], "raised", "{other}");
+
     // A child's request goes to its parent, whose host isn't running here.
     let routed = call("identity-child", "notify_user", json!({ "title": "Stuck" })).await;
     assert_eq!(
@@ -6708,6 +6718,15 @@ async fn notifications_round_trip() {
         .assert_status(422);
     post(
         "/api/notifications/read",
+        json!({ "ids": [id], "process_id": "process_10" }),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("updated", 1);
+    let state: serde_json::Value = get("/api/notifications/state").await.assert_ok().json();
+    assert_eq!(state["unread"][0]["count"], 1, "{state}");
+    post(
+        "/api/notifications/read",
         json!({ "process_id": "process_10" }),
     )
     .await
@@ -6715,14 +6734,24 @@ async fn notifications_round_trip() {
     .assert_json_path("updated", 1);
     let state: serde_json::Value = get("/api/notifications/state").await.assert_ok().json();
     assert_eq!(state, json!({ "unread": [] }));
-    post("/api/notifications/resolve", json!({ "ids": [id] }))
-        .await
-        .assert_ok()
-        .assert_json_path("updated", 1);
+    post(
+        "/api/notifications/resolve",
+        json!({ "ids": [id], "process_id": "process_10" }),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("updated", 1);
+    post(
+        "/api/notifications/resolve",
+        json!({ "process_id": "process_10" }),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("updated", 1);
     get("/api/notifications?include_resolved=true")
         .await
         .assert_ok()
-        .assert_json_path("total", 1);
+        .assert_json_path("total", 2);
     get("/api/notifications")
         .await
         .assert_ok()

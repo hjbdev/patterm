@@ -242,7 +242,7 @@ pub fn release_on_leave(
     sockets.on_released(move |released| {
         let (remote, released): (Vec<String>, Vec<String>) =
             released.into_iter().partition(|id| id.contains(':'));
-        crate::relay::terminals::released(&peers, remote);
+        crate::relay::released(&peers, remote);
         let terminals = terminals.clone();
         let sockets = watcher.clone();
         tokio::spawn(async move {

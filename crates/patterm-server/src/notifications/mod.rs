@@ -763,8 +763,26 @@ impl RecordRow {
             resolved_at: self.resolved_at,
             url,
             project_name: self.project_name,
+            host: None,
         })
     }
+}
+
+/// The most records one read or resolve may name, as in TypeScript.
+pub const MAX_IDS: usize = 200;
+
+/// Checks a read or resolve's `ids` the way the protocol route does.
+pub fn checked_ids(ids: Option<&[String]>) -> laravel::Result<&[String]> {
+    let ids = ids.unwrap_or_default();
+    if ids.len() > MAX_IDS {
+        return Err(crate::mcp::refused(format!(
+            "ids: at most {MAX_IDS} notifications at a time"
+        )));
+    }
+    if ids.iter().any(|id| id.is_empty() || id.len() > 200) {
+        return Err(crate::mcp::refused("ids: each ID is 1 to 200 characters"));
+    }
+    Ok(ids)
 }
 
 pub async fn get(id: &str) -> laravel::Result<Option<NotificationRecord>> {

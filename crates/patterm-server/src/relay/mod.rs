@@ -16,14 +16,16 @@
 
 pub mod allowlist;
 pub mod client;
+pub mod conversations;
 pub mod ids;
+pub mod notifications;
 pub mod serve;
 pub mod terminals;
 pub mod workbench;
 
 pub use client::socket;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -70,6 +72,10 @@ struct Inner {
     /// Who controlled each paired host's terminal when its link closed, to
     /// have it back when the link returns.
     regrant: HashMap<String, ClientId>,
+    /// Paired hosts' Integrated conversations this host's browsers watch.
+    conversations: HashSet<String>,
+    /// Who controlled each of those when the link closed.
+    conversation_regrant: HashMap<String, ClientId>,
     workbenches: workbench::Remotes,
 }
 
@@ -142,9 +148,12 @@ pub fn connected(peers: &Peers, host_id: &str, name: &str, generation: u64) {
     }
     let peers = peers.clone();
     let host_id = host_id.to_owned();
+    let name = name.to_owned();
+    notifications::reset(&peers);
     laravel::task::spawn(async move {
         workbench::refresh(&peers, &host_id).await;
         terminals::reconnected(&peers, &host_id, generation).await;
+        conversations::reconnected(&peers, &host_id, generation, &name).await;
     });
 }
 
@@ -179,8 +188,10 @@ pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
     }
     if let Some(name) = name {
         workbench::forget(peers, host_id);
+        conversations::disconnected(peers, &name);
         terminals::disconnected(peers, &name);
     }
+    notifications::reset(peers);
 }
 
 /// Whether `generation` is still the link this host last connected to
@@ -216,6 +227,7 @@ pub fn renamed(peers: &Peers, host_id: &str, generation: u64, name: String) {
         (old_name, ids)
     };
     terminals::renamed(peers, host_id, generation, &old_name, ids);
+    notifications::reset(peers);
 }
 
 /// A binary frame from a connected generation, in arrival order.
@@ -230,9 +242,17 @@ pub fn receive_frame(peers: &Peers, host_id: &str, generation: u64, frame: Bytes
     }
 }
 
-/// The process a `client.socket` request's ordered lane is for.
-pub fn lane_process(params: &Value) -> Option<String> {
-    params["args"]["process_id"].as_str().map(str::to_owned)
+/// The lane a `client.socket` request waits in. Interrupt runs beside the
+/// process's ordered lane, as `Lane::Interrupt` does locally, so Stop can
+/// reach a prompt still waiting for its native acknowledgement. Interrupts
+/// for one process still wait for each other.
+pub fn lane_key(params: &Value) -> Option<String> {
+    let process_id = params["args"]["process_id"].as_str()?;
+    if params["op"].as_str() == Some("patterm:agent:interrupt") {
+        Some(format!("{process_id}\u{1f}interrupt"))
+    } else {
+        Some(process_id.to_owned())
+    }
 }
 
 /// Paired hosts' names, and this host's.
@@ -266,6 +286,7 @@ pub async fn names(peers: &Peers) -> laravel::Result<Names> {
 /// Forgets routing names and visibility after a pairing setting changes.
 pub fn names_changed(peers: &Peers) {
     peers.relay().lock().invalidate_names();
+    notifications::reset(peers);
 }
 
 /// How requests and replies are rewritten for one paired host.
@@ -300,7 +321,9 @@ pub async fn event(
             Ok(())
         }
         "terminal.control" => {
-            terminals::control_lost(peers, host_id, generation, payload.as_ref());
+            if !conversations::control(peers, host_id, generation, payload.as_ref()) {
+                terminals::control_lost(peers, host_id, generation, payload.as_ref());
+            }
             Ok(())
         }
         "terminal.lifecycle" => {
@@ -315,6 +338,41 @@ pub async fn event(
             workbench::data_changed(peers, payload.as_ref());
             Ok(())
         }
+        "conversation.event" => conversations::event(peers, host_id, generation, payload).await,
         _ => Ok(()),
+    }
+}
+
+/// This host's last browser stopped watching these paired hosts' processes:
+/// release terminal streams and conversation subscriptions on their hosts.
+pub fn released(peers: &Peers, released: Vec<String>) {
+    let terminals = conversations::released(peers, released);
+    terminals::released(peers, terminals);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn interrupt_takes_its_own_lane() {
+        let key = |op: &str| {
+            lane_key(&json!({
+                "op": op,
+                "args": { "process_id": "process_7" },
+            }))
+        };
+        assert_eq!(key("patterm:agent:send").as_deref(), Some("process_7"));
+        assert_eq!(
+            key("patterm:agent:permission").as_deref(),
+            Some("process_7"),
+            "ordinary same-process commands keep their order"
+        );
+        assert_eq!(
+            key("patterm:agent:interrupt").as_deref(),
+            Some("process_7\u{1f}interrupt")
+        );
+        assert_ne!(key("patterm:agent:send"), key("patterm:agent:interrupt"));
     }
 }
