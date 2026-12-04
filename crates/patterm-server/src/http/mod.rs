@@ -26,6 +26,7 @@ mod remote;
 mod routines;
 mod search;
 mod secrets;
+mod semantic;
 mod session;
 mod settings;
 mod telemetry;
@@ -79,6 +80,8 @@ pub fn api_routes(route: &mut Router) {
             route.get("/events", events::connect);
             route.post("/access/password", session::change_password);
             remote::routes(route);
+            // Owner-local: the model and index never leave this host.
+            semantic::routes(route);
             bots::routes(route);
             hosts::routes(route);
             uploads::routes(route);

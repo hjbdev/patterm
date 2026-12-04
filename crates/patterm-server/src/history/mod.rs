@@ -5,6 +5,7 @@
 //! runs its long work on tasks of its own.
 
 pub mod checkpoints;
+pub mod model_installer;
 pub mod queue;
 pub mod semantic;
 pub mod sources;
@@ -187,6 +188,14 @@ impl Running {
         }
     }
 
+    /// Closes model-install admission without waiting. The server calls this
+    /// at the global shutdown transition, before any drain awaits, so a
+    /// request that already resolved this running service cannot start a
+    /// worker. [`stop`](Self::stop) still cancels and waits.
+    pub fn close_install(&self) {
+        self.semantic.installer().close();
+    }
+
     /// Stops watching, takes no more jobs, and waits for the queue, the
     /// embedding loop and the startup import to end, so nothing writes
     /// history.db once the server releases its lock. An import cut short is
@@ -215,6 +224,15 @@ impl Running {
         .await;
         if joined.is_err() {
             tracing::warn!("history's tasks were still running after {STOP_WAIT:?}");
+        }
+        let installer = self.semantic.installer().clone();
+        // Idempotent: admission is already closed by the global transition.
+        self.close_install();
+        if tokio::time::timeout(STOP_WAIT, installer.settled())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the model install was still running after {STOP_WAIT:?}");
         }
     }
 

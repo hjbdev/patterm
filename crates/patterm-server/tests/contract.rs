@@ -6498,3 +6498,311 @@ async fn agent_browsers_answer_before_they_start_and_unpack_chrome_safely() {
     );
     assert!(!scratch.path().join("escaped").exists());
 }
+
+/// The semantic-search routes are owner-local: sign-in is required, a boot or
+/// status read never starts a download, and a verified model reports as
+/// installed without touching the network.
+#[tokio::test]
+async fn semantic_search_routes_admit_the_owner_and_do_not_start_on_boot() {
+    use patterm_history::semantic::{MODEL_BYTES, MODEL_ID, MODEL_SHA256, model_path};
+    use patterm_server::history::model_installer::InstallState;
+    use patterm_server::history::{HistoryHome, HistoryService};
+
+    let server = server(Some(node_access())).await;
+    let app = &server.app;
+    let home = tempfile::tempdir().expect("history home");
+    let data_dir = server._data.path().to_path_buf();
+    let history = app.resolve::<HistoryService>().await;
+    app.scope(async || {
+        history
+            .start(
+                &data_dir,
+                &HistoryHome::Isolated(home.path().to_path_buf()),
+                false,
+            )
+            .await
+    })
+    .await
+    .expect("history");
+
+    // Without a cookie, the status, install and cancel routes are refused.
+    app.get("/api/settings/semantic-search")
+        .header("host", HOST)
+        .await
+        .assert_status(401);
+    for path in [
+        "/api/settings/semantic-search/install",
+        "/api/settings/semantic-search/cancel",
+    ] {
+        app.post(path)
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(json!({}))
+            .await
+            .assert_status(401);
+    }
+
+    // The owner signs in as the TypeScript server's password does.
+    let response = app
+        .post("/api/login")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "password": "correct horse fi" }))
+        .await;
+    response.assert_ok();
+    let set_cookie = response
+        .header("set-cookie")
+        .expect("set-cookie")
+        .to_owned();
+    let token = set_cookie
+        .strip_prefix("patterm_session=")
+        .and_then(|rest| rest.split_once(';'))
+        .map(|(token, _)| token)
+        .expect("cookie value");
+    let cookie = format!("patterm_session={token}");
+
+    let model = model_path(&data_dir);
+    let model_dir = model.parent().expect("model directory").to_path_buf();
+
+    // Missing on boot, and neither boot nor a status read creates the model
+    // directory or starts an operation.
+    assert!(!model_dir.exists());
+    app.get("/api/settings/semantic-search")
+        .header("host", HOST)
+        .header("cookie", &cookie)
+        .await
+        .assert_ok()
+        .assert_json_path("enabled", false)
+        .assert_json_path("model.label", "EmbeddingGemma 2")
+        .assert_json_path("model.quantization", "Q8_0")
+        .assert_json_path("model.bytes", MODEL_BYTES)
+        .assert_json_path("model.license", "Apache-2.0")
+        .assert_json_path("model.dimensions", 512)
+        .assert_json_path("model.install.status", "absent")
+        .assert_json_path("index.state", "off")
+        .assert_json_path_where("threads", |threads: u16| (1..=4).contains(&threads));
+    app.get("/api/settings/semantic-search")
+        .header("host", HOST)
+        .header("cookie", &cookie)
+        .await
+        .assert_ok()
+        .assert_json_path("model.install.status", "absent");
+    assert!(!model_dir.exists());
+    app.scope(async || -> laravel::Result<()> {
+        let running = laravel::resolve::<HistoryService>().await?.get()?;
+        assert_eq!(
+            running.semantic.installer().state(),
+            InstallState::Absent,
+            "boot and GET must not start an install"
+        );
+        assert!(!running.semantic.installed());
+        Ok(())
+    })
+    .await
+    .expect("installer state");
+
+    // A verified file and marker, created without downloading the model,
+    // reports as installed. The sparse file keeps the fixture small on disk.
+    std::fs::create_dir_all(&model_dir).expect("model directory");
+    let file = std::fs::File::create(&model).expect("model");
+    file.set_len(MODEL_BYTES).expect("sparse model");
+    std::fs::write(
+        model_dir.join("installed.json"),
+        json!({
+            "id": MODEL_ID,
+            "sha256": MODEL_SHA256,
+            "bytes": MODEL_BYTES,
+            "installedAt": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .expect("marker");
+
+    app.get("/api/settings/semantic-search")
+        .header("host", HOST)
+        .header("cookie", &cookie)
+        .await
+        .assert_ok()
+        .assert_json_path("model.install.status", "installed")
+        .assert_json_path("index.state", "off");
+
+    // Install is a no-op for the verified model, and cancel leaves it alone;
+    // both stay offline because there is nothing to download.
+    app.post("/api/settings/semantic-search/install")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", &cookie)
+        .json(json!({}))
+        .await
+        .assert_ok()
+        .assert_json_path("model.install.status", "installed");
+    app.post("/api/settings/semantic-search/cancel")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", &cookie)
+        .json(json!({}))
+        .await
+        .assert_ok()
+        .assert_json_path("model.install.status", "installed");
+
+    for entry in std::fs::read_dir(&model_dir).expect("model directory") {
+        let name = entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !name.ends_with(".partial") && !name.ends_with(".tmp"),
+            "a route left a temporary file: {name}"
+        );
+    }
+}
+
+/// Signs the owner in for the semantic-search route tests.
+async fn semantic_owner_cookie(app: &Application) -> String {
+    let response = app
+        .post("/api/login")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "password": "correct horse fi" }))
+        .await;
+    response.assert_ok();
+    let set_cookie = response
+        .header("set-cookie")
+        .expect("set-cookie")
+        .to_owned();
+    let token = set_cookie
+        .strip_prefix("patterm_session=")
+        .and_then(|rest| rest.split_once(';'))
+        .map(|(token, _)| token)
+        .expect("cookie value");
+    format!("patterm_session={token}")
+}
+
+/// The status checks the disk rather than trusting a cached Installed, and a
+/// late install is refused once history has closed admission.
+#[tokio::test]
+async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
+    use patterm_history::semantic::{MODEL_BYTES, MODEL_ID, MODEL_SHA256, model_path};
+    use patterm_server::history::model_installer::InstallState;
+    use patterm_server::history::{HistoryHome, HistoryService};
+
+    let server = server(Some(node_access())).await;
+    let app = &server.app;
+    let data_dir = server._data.path().to_path_buf();
+    let model = model_path(&data_dir);
+    let model_dir = model.parent().expect("model directory").to_path_buf();
+    std::fs::create_dir_all(&model_dir).expect("model directory");
+    std::fs::File::create(&model)
+        .expect("model")
+        .set_len(MODEL_BYTES)
+        .expect("sparse model");
+    let marker = model_dir.join("installed.json");
+    let marker_json = json!({
+        "id": MODEL_ID,
+        "sha256": MODEL_SHA256,
+        "bytes": MODEL_BYTES,
+        "installedAt": "2026-01-01T00:00:00Z"
+    })
+    .to_string();
+    std::fs::write(&marker, &marker_json).expect("marker");
+
+    // Build history only after the files exist, so the installer's cached
+    // state starts as Installed.
+    let home = tempfile::tempdir().expect("history home");
+    let history = app.resolve::<HistoryService>().await;
+    let running = app
+        .scope(async || {
+            history
+                .start(
+                    &data_dir,
+                    &HistoryHome::Isolated(home.path().to_path_buf()),
+                    false,
+                )
+                .await
+        })
+        .await
+        .expect("history");
+    let cookie = semantic_owner_cookie(app).await;
+    let get = || {
+        app.get("/api/settings/semantic-search")
+            .header("host", HOST)
+            .header("cookie", cookie.clone())
+    };
+
+    get()
+        .await
+        .assert_ok()
+        .assert_json_path("model.install.status", "installed");
+
+    // A cached Installed is not trusted after the marker disappears.
+    std::fs::remove_file(&marker).expect("marker");
+    get()
+        .await
+        .assert_ok()
+        .assert_json_path("model.install.status", "absent");
+
+    // Nor after the model disappears while the marker remains.
+    std::fs::write(&marker, &marker_json).expect("marker");
+    std::fs::remove_file(&model).expect("model");
+    get()
+        .await
+        .assert_ok()
+        .assert_json_path("model.install.status", "absent");
+
+    // The cached state itself is still Installed; the route checks the disk.
+    app.scope(async || -> laravel::Result<()> {
+        let running = laravel::resolve::<HistoryService>().await?.get()?;
+        assert_eq!(
+            running.semantic.installer().state(),
+            InstallState::Installed
+        );
+        Ok(())
+    })
+    .await
+    .expect("cached state");
+
+    // The global shutdown transition closes admission synchronously, before
+    // any drain awaits. A delayed caller already holding this Running is
+    // refused, and an authenticated POST that resolves it afterwards cannot
+    // spawn a worker either.
+    running.close_install();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !running.semantic.installer().start(|| {}),
+        "the transition-closed installer refuses a delayed start"
+    );
+    assert_eq!(
+        running.semantic.installer().state(),
+        InstallState::Installed,
+        "refusal does not start progress"
+    );
+    app.post("/api/settings/semantic-search/install")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", &cookie)
+        .json(json!({}))
+        .await
+        .assert_ok()
+        .assert_json_path("model.install.status", "absent");
+    // The eventual stop still closes, cancels and settles.
+    app.scope(async || running.stop().await).await;
+    assert!(
+        !running.semantic.installer().start(|| {}),
+        "the stopped installer refuses a start"
+    );
+
+    // No worker created a model or a temporary file.
+    assert!(!model.exists());
+    for entry in std::fs::read_dir(&model_dir).expect("model directory") {
+        let name = entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !name.ends_with(".partial") && !name.ends_with(".tmp"),
+            "a late install left {name}"
+        );
+    }
+}
