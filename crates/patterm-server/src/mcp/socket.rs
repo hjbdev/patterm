@@ -323,13 +323,16 @@ fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Se
     let Some(tool) = request.tool.clone() else {
         return refuse("request is missing a \"tool\" name");
     };
-    if request.opencode_bridge.is_some() || request.opencode_session_id.is_some() {
-        // OpenCode's per-session bridge arrives with the harness drivers.
-        return refuse("OpenCode bridge is unavailable");
-    }
-    let Some(identity) = request.identity().map(str::to_owned) else {
+    // OpenCode's shared bridge names the session; its agent is looked up.
+    let bridged = request.opencode_bridge.is_some() || request.opencode_session_id.is_some();
+    let identity = request.identity().map(str::to_owned);
+    if !bridged && identity.is_none() {
         return refuse("MCP call has no Patterm agent identity. Start the agent from Patterm.");
-    };
+    }
+    let bridge = (
+        request.opencode_bridge.clone(),
+        request.opencode_session_id.clone(),
+    );
     let key = key(&id);
     let mut running = lock(calls);
     if running.len() >= MAX_CALLS {
@@ -344,6 +347,10 @@ fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Se
     let mine = Arc::clone(&settled);
     let task = laravel::task::spawn(async move {
         let result = async {
+            let identity = match identity.filter(|_| !bridged) {
+                Some(identity) => identity,
+                None => super::opencode::identity(bridge.0.as_ref(), bridge.1.as_ref()).await?,
+            };
             let caller = Arc::new(Caller::resolve(&identity).await?);
             let call = Call {
                 caller,
