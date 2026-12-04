@@ -42,6 +42,7 @@ pub mod routines;
 pub mod runtime_lock;
 pub mod search;
 pub mod secrets;
+pub mod service;
 pub mod session_worktrees;
 pub mod settings;
 pub mod shell_environment;

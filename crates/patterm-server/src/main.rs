@@ -5,6 +5,8 @@
 //! - `patterm-server migrate:status` lists what has run and what is pending.
 //! - `patterm-server import SOURCE TARGET` imports a TypeScript data
 //!   directory (PLAN M8, IMPORT.md) and prints its report.
+//! - `patterm-server install-service --output-dir DIR` renders the systemd
+//!   user unit and environment file for a Rust server install.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -60,8 +62,13 @@ fn main() -> ExitCode {
             Some("migrate") => migrate().await.map(|()| 0),
             Some("migrate:status") => migration_status().await.map(|()| 0),
             Some("import") => import(std::env::args().skip(2).collect()).await.map(|()| 0),
+            Some("install-service") => {
+                patterm_server::service::install(std::env::args().skip(2).collect())
+                    .map(|()| 0)
+                    .map_err(Into::into)
+            }
             Some(other) => Err(anyhow::anyhow!(
-                "unknown command `{other}`; use serve, migrate, migrate:status or import"
+                "unknown command `{other}`; use serve, migrate, migrate:status, import or install-service"
             )),
         }
     });
