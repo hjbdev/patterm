@@ -126,12 +126,14 @@ impl<'a> AutoSummaryHistory<'a> {
 
     /// Resets coverage to the beginning, or resumes a previous rebuild from
     /// its bounded tail, then exposes the rebuild up to the current end.
-    pub async fn rebuild(
-        &self,
-        identity: &SummaryIdentity<'_>,
-        source: &SummarySource,
-    ) -> laravel::Result<()> {
-        self.snapshot().await?.state(identity, source).await?;
+    pub async fn rebuild(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
+        let mut snapshot = self.snapshot().await?;
+        let source = snapshot
+            .source(identity)
+            .await?
+            .ok_or_else(history_not_ready)?;
+        snapshot.state(identity, &source).await?;
+        drop(snapshot);
         db::connection(APP)?
             .query(
                 "update auto_summary_memory set position = 0, byte_offset = 0, prefix_hash = '',
@@ -149,8 +151,11 @@ impl<'a> AutoSummaryHistory<'a> {
         Ok(())
     }
 
-    /// Moves the cursor only if the source it summarised is still at the
-    /// revision the batch was built from and nobody paused or invalidated it.
+    /// Moves the app-side cursor only when its observed revision is unchanged
+    /// and the thread is neither stale nor paused. It does not re-read
+    /// history: callers revalidate the source and consumed cursor with
+    /// [`SummarySnapshot::revalidate`] after the provider returns, so an
+    /// append-only import keeps its paid prefix valid.
     pub async fn save(
         &self,
         batch: &SummaryBatch,
@@ -254,24 +259,39 @@ impl SummarySnapshot {
                     .ok_or_else(state_missing)?
             }
         };
-        if !state.stale && !self.history.valid(source, &state.cursor()).await? {
-            db::connection(APP)?
+        loop {
+            if state.stale {
+                return Ok(state);
+            }
+            if self.history.valid(source, &state.cursor()).await? {
+                return Ok(state);
+            }
+            // Another writer may rebuild or save while the history check ran.
+            // Marking stale only against the revision we checked means a newer
+            // cursor survives; a lost guard re-reads and evaluates that state.
+            let marked = db::connection(APP)?
                 .query(
                     "update auto_summary_memory set stale = 1, rebuild_end = null,
                       revision = revision + 1
-                     where project_id = ? and provider = ? and native_id = ?",
+                     where project_id = ? and provider = ? and native_id = ?
+                      and revision = ? and stale = 0",
                 )
                 .bind(identity.project_id)
                 .bind(&source.provider)
                 .bind(&source.native_id)
+                .bind(state.revision)
                 .statement()
-                .await?;
+                .await?
+                .rows_affected()
+                > 0;
             state = self
                 .read_state(identity.project_id, source)
                 .await?
                 .ok_or_else(state_missing)?;
+            if marked {
+                return Ok(state);
+            }
         }
-        Ok(state)
     }
 
     pub async fn valid(
@@ -280,6 +300,37 @@ impl SummarySnapshot {
         cursor: &SummaryCursor,
     ) -> laravel::Result<bool> {
         Ok(self.history.valid(source, cursor).await?)
+    }
+
+    /// Re-resolves the thread's source and checks the consumed cursor against
+    /// that same conversation. An append while the provider ran remains
+    /// valid; a changed consumed prefix, a different conversation or a missing
+    /// projection returns None. Callers use this after a provider result and
+    /// before [`AutoSummaryHistory::save`].
+    pub async fn revalidate(
+        &mut self,
+        identity: &SummaryIdentity<'_>,
+        batch: &SummaryBatch,
+    ) -> laravel::Result<Option<(SummarySource, Coverage)>> {
+        let Some(current) = self.source(identity).await? else {
+            return Ok(None);
+        };
+        if current.provider != batch.source.provider
+            || current.native_id != batch.source.native_id
+            || current.conversation_id != batch.source.conversation_id
+            || !self.history.valid(&current, &batch.cursor).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            current.clone(),
+            Coverage::at(
+                &current,
+                batch.cursor.position,
+                batch.cursor.byte_offset,
+                &batch.state.origin,
+            ),
+        )))
     }
 
     /// The next bounded slice with the runner's context filled in. None when
@@ -397,6 +448,10 @@ impl SummarySnapshot {
 
 fn state_missing() -> laravel::Error {
     laravel::Error::msg("automatic summary state was not stored")
+}
+
+fn history_not_ready() -> laravel::Error {
+    laravel::Error::msg("imported conversation history is not ready")
 }
 
 fn memory(recap: &str) -> serde_json::Result<SummaryMemory> {

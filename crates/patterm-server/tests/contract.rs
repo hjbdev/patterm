@@ -1871,6 +1871,21 @@ async fn auto_summary_history_round_trip() {
     )
     .await;
     publish_summary_prose(&database, "large-conversation", &[("User", &large)]).await;
+    let append_rows = [("user", "First append message")];
+    seed_summary_history(
+        &history,
+        "revalidate-conversation",
+        "revalidate-session",
+        Some("native-revalidate"),
+        &append_rows,
+    )
+    .await;
+    publish_summary_prose(
+        &database,
+        "revalidate-conversation",
+        &[("User", append_rows[0].1)],
+    )
+    .await;
 
     app.scope(async || {
         let summary = AutoSummaryHistory::new(&history);
@@ -1958,7 +1973,7 @@ async fn auto_summary_history_round_trip() {
                 .is_none()
         );
 
-        summary.rebuild(&identity, &source).await.expect("rebuild");
+        summary.rebuild(&identity).await.expect("rebuild");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let rebuilt = snapshot.state(&identity, &source).await.expect("state");
@@ -2026,6 +2041,71 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(page.cursor.position, large_source.message_count);
         assert_eq!(page.coverage, Coverage::Partial);
         assert!(page.text.starts_with("User (continued): "));
+
+        // A provider result revalidates against a fresh snapshot. An import
+        // that only appended keeps the paid prefix valid.
+        let revalidate_identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "revalidate-session",
+            resume_id: Some("native-revalidate"),
+        };
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let revalidate_source = snapshot
+            .source(&revalidate_identity)
+            .await
+            .expect("source")
+            .expect("revalidate conversation");
+        let revalidate_state = snapshot
+            .state(&revalidate_identity, &revalidate_source)
+            .await
+            .expect("state");
+        let revalidate_batch = snapshot
+            .batch(
+                &revalidate_source,
+                &revalidate_state,
+                SummaryContext::default(),
+            )
+            .await
+            .expect("batch")
+            .expect("first prose");
+        assert_eq!(revalidate_batch.coverage, Coverage::Complete);
+        drop(snapshot);
+        append_summary_prose(
+            &history,
+            &database,
+            "revalidate-conversation",
+            1,
+            "User",
+            "Second append message",
+        )
+        .await;
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let (current, coverage) = snapshot
+            .revalidate(&revalidate_identity, &revalidate_batch)
+            .await
+            .expect("revalidate")
+            .expect("append keeps the prefix");
+        assert_eq!(current.message_count, 2);
+        assert_eq!(coverage, Coverage::CatchingUp);
+        assert!(
+            summary
+                .save(&revalidate_batch, recap, "2024-01-01T00:00:04Z")
+                .await
+                .expect("save")
+        );
+        drop(snapshot);
+        change_summary_prefix(&database, "revalidate-conversation", 0, "changed").await;
+        assert!(
+            summary
+                .snapshot()
+                .await
+                .expect("snapshot")
+                .revalidate(&revalidate_identity, &revalidate_batch)
+                .await
+                .expect("revalidate")
+                .is_none()
+        );
     })
     .await;
 }
@@ -2130,6 +2210,72 @@ async fn publish_summary_prose(
         .execute(&mut connection)
         .await
         .expect("prose source");
+}
+
+async fn append_summary_prose(
+    history: &patterm_history::History,
+    database: &std::path::Path,
+    conversation_id: &str,
+    position: i64,
+    label: &str,
+    text: &str,
+) {
+    history
+        .writer()
+        .append_messages(
+            conversation_id,
+            &[patterm_history::NewMessage {
+                id: format!("{conversation_id}-{position}"),
+                seq: position,
+                role: if label == "User" { "user" } else { "assistant" }.into(),
+                kind: "message".into(),
+                text: text.into(),
+                metadata: "{}".into(),
+                created_at: "2024-01-01T00:00:00Z".into(),
+                ..patterm_history::NewMessage::default()
+            }],
+        )
+        .await
+        .expect("appended message");
+
+    use laravel::db::sqlx::Connection as _;
+    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
+            .await
+            .expect("history connection");
+    let previous: String = laravel::db::sqlx::query_scalar(
+        "select content_hash from summary_prose_sources where conversation_id = ?",
+    )
+    .bind(conversation_id)
+    .fetch_one(&mut connection)
+    .await
+    .expect("source prefix");
+    let message_hash = summary_hash(&format!("{label}\n{text}"));
+    let prefix = summary_hash(&format!("{previous}\n{message_hash}"));
+    laravel::db::sqlx::query("insert into summary_prose values (?, ?, ?, ?, ?, ?, ?)")
+        .bind(conversation_id)
+        .bind(position)
+        .bind(format!("{conversation_id}-{position}"))
+        .bind(label)
+        .bind(text.len() as i64)
+        .bind(&message_hash)
+        .bind(&prefix)
+        .execute(&mut connection)
+        .await
+        .expect("appended prose");
+    laravel::db::sqlx::query(
+        "update summary_prose_sources set revision = revision + 1,
+          message_count = message_count + 1, total_bytes = total_bytes + ?, content_hash = ?
+         where conversation_id = ?",
+    )
+    .bind(text.len() as i64)
+    .bind(&prefix)
+    .bind(conversation_id)
+    .execute(&mut connection)
+    .await
+    .expect("appended source");
 }
 
 async fn change_summary_prefix(

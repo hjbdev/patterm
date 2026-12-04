@@ -2,6 +2,8 @@
 //! cursor is seeded, and the bounded next page of prose. All reads happen in
 //! one snapshot, so a source, its hashes and its text agree.
 
+use std::sync::Arc;
+
 use sqlx::{Sqlite, Transaction};
 
 use crate::redact::Redactor;
@@ -69,12 +71,14 @@ struct SummaryProseRow {
 /// One history transaction, shared by all reads for a batch.
 pub struct SummarySnapshot {
     tx: Transaction<'static, Sqlite>,
+    redactor: Arc<Redactor>,
 }
 
 impl Reader {
     pub async fn summary_snapshot(&self) -> Result<SummarySnapshot> {
         Ok(SummarySnapshot {
             tx: self.pool.begin().await?,
+            redactor: self.redactor(),
         })
     }
 }
@@ -156,15 +160,20 @@ impl SummarySnapshot {
                 position = at;
                 bytes += size;
             }
-            if let Some(row) = self.row(&source.conversation_id, position).await?
-                && row.text_bytes > SEED_TAIL_BYTES
-            {
-                let end = row.text.len();
-                byte_offset = end - SEED_TAIL_BYTES as usize;
-                while byte_offset < end && !row.text.is_char_boundary(byte_offset) {
-                    byte_offset += 1;
+            if let Some(row) = self.row(&source.conversation_id, position).await? {
+                let normalized = self.normalized(&row).ok_or_else(|| {
+                    crate::Error::Verification(
+                        "summary prose does not match its stored projection".into(),
+                    )
+                })?;
+                if row.text_bytes > SEED_TAIL_BYTES {
+                    let end = normalized.len();
+                    byte_offset = end - SEED_TAIL_BYTES as usize;
+                    while byte_offset < end && !normalized.is_char_boundary(byte_offset) {
+                        byte_offset += 1;
+                    }
+                    message_hash = row.message_hash;
                 }
-                message_hash = row.message_hash;
             }
         }
         let prefix_hash = if position > 0 {
@@ -183,18 +192,30 @@ impl SummarySnapshot {
         })
     }
 
-    /// The first user prose, the owner's original goal.
+    /// The first user prose, the owner's original goal. None when its stored
+    /// projection no longer matches the message, so a stale row cannot carry
+    /// unredacted text into a prompt.
     pub async fn first_user_text(&mut self, conversation_id: &str) -> Result<Option<String>> {
-        let row: Option<(String,)> = sqlx::query_as(
-            "select history_text(m.text, m.dict_id) from summary_prose p
-             join conversation_messages m on m.id = p.message_id
+        let row: Option<(String, i64, String, String, String)> = sqlx::query_as(
+            "select p.label, p.text_bytes, p.message_hash, p.prefix_hash,
+              history_text(m.text, m.dict_id)
+             from summary_prose p join conversation_messages m on m.id = p.message_id
              where p.conversation_id = ? and p.label = 'User'
              order by p.position limit 1",
         )
         .bind(conversation_id)
         .fetch_optional(&mut *self.tx)
         .await?;
-        Ok(row.map(|(text,)| text))
+        let row = row.map(
+            |(label, text_bytes, message_hash, prefix_hash, text)| SummaryProseRow {
+                label,
+                text_bytes,
+                message_hash,
+                prefix_hash,
+                text,
+            },
+        );
+        Ok(row.and_then(|row| self.normalized(&row)))
     }
 
     /// Whether the cursor still names an unchanged prefix. A changed message
@@ -243,10 +264,9 @@ impl SummarySnapshot {
             let Some(row) = self.row(&source.conversation_id, position).await? else {
                 return Ok(None);
             };
-            let normalized = crate::prose::text(&Redactor::default(), &row.text);
-            if sha256_hex(format!("{}\n{normalized}", row.label).as_bytes()) != row.message_hash {
+            let Some(normalized) = self.normalized(&row) else {
                 return Ok(None);
-            }
+            };
             let Some(body) = normalized.get(byte_offset as usize..) else {
                 return Ok(None);
             };
@@ -298,6 +318,15 @@ impl SummarySnapshot {
                 message_hash,
             },
         }))
+    }
+
+    /// The stored prose as publication would have written it, or none when
+    /// the message, its hash and its byte count no longer agree.
+    fn normalized(&self, row: &SummaryProseRow) -> Option<String> {
+        let text = crate::prose::text(&self.redactor, &row.text);
+        (text.len() as i64 == row.text_bytes
+            && sha256_hex(format!("{}\n{text}", row.label).as_bytes()) == row.message_hash)
+            .then_some(text)
     }
 
     async fn row(
@@ -777,5 +806,96 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn prose_reads_normalise_redact_and_verify_the_stored_projection() {
+        let scratch = Scratch::new("normalise");
+        let history = database(&scratch).await;
+        let redactor = history.reader().redactor();
+        redactor.use_known_values(&["synthetic-secret".into()]);
+
+        let raw = " \u{1b}[31m  synthetic-secret goal \u{7}  ";
+        let normalised = crate::prose::text(&redactor, raw);
+        assert!(!normalised.contains("synthetic-secret"));
+        conversation(
+            &history,
+            "normal",
+            "s1",
+            Some("native-normal"),
+            "2024-01-01",
+            &[("user", raw)],
+        )
+        .await;
+        publish(&history, "normal", &[("User", &normalised)]).await;
+
+        let raw_large = format!(
+            " \u{1b}[31m {} synthetic-secret tail \u{7} ",
+            "🙂".repeat(10_000)
+        );
+        let large = crate::prose::text(&redactor, &raw_large);
+        assert!(!large.contains("synthetic-secret"));
+        conversation(
+            &history,
+            "large",
+            "s2",
+            Some("native-large"),
+            "2024-01-01",
+            &[("user", &raw_large)],
+        )
+        .await;
+        publish(&history, "large", &[("User", &large)]).await;
+
+        let mut snapshot = history.reader().summary_snapshot().await.unwrap();
+        assert_eq!(
+            snapshot.first_user_text("normal").await.unwrap().as_deref(),
+            Some(normalised.as_str())
+        );
+        let seeded = snapshot
+            .seed(&source("large", 1, large.len() as i64))
+            .await
+            .unwrap();
+        assert_eq!(seeded.origin, "partial");
+        assert!(seeded.byte_offset > 0 && seeded.byte_offset < large.len() as i64);
+        let mut expected = large.len() - 6 * 1024;
+        while !large.is_char_boundary(expected) {
+            expected += 1;
+        }
+        assert_eq!(seeded.byte_offset, expected as i64);
+        drop(snapshot);
+
+        sqlx::query(
+            "update summary_prose set message_hash = 'changed' where conversation_id = 'normal'",
+        )
+        .execute(&history.writer().pool)
+        .await
+        .unwrap();
+        assert!(
+            history
+                .reader()
+                .summary_snapshot()
+                .await
+                .unwrap()
+                .first_user_text("normal")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        sqlx::query(
+            "update summary_prose set message_hash = 'changed' where conversation_id = 'large'",
+        )
+        .execute(&history.writer().pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            history
+                .reader()
+                .summary_snapshot()
+                .await
+                .unwrap()
+                .seed(&source("large", 1, large.len() as i64))
+                .await,
+            Err(crate::Error::Verification(_))
+        ));
     }
 }
