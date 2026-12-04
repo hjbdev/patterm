@@ -204,6 +204,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(notifications::activity::activity_changed);
             // After the notifications, which read a compaction's notice.
             events.listen(agents::compaction::activity_changed);
+            events.listen(history::checkpoints::activity_changed);
             events.listen(agents::requests::pending_changed);
             events.listen(secrets::reap_on_change);
             events.listen(browser::reap_on_change);

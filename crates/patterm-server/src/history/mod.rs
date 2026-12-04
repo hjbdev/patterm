@@ -4,6 +4,7 @@
 //! The crate owns history.db; this module feeds it what app.db knows and
 //! runs its long work on tasks of its own.
 
+pub mod checkpoints;
 pub mod queue;
 pub mod semantic;
 pub mod sources;
@@ -156,6 +157,19 @@ impl HistoryService {
 }
 
 impl Running {
+    /// Asks the watcher to import a provider's sources now, as an Integrated
+    /// turn ends. The watcher coalesces with its own pending import, and the
+    /// queue runs it in the background.
+    pub fn flush(&self, provider: patterm_history::Provider) {
+        let watcher = self
+            .watcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(watcher) = watcher.as_ref() {
+            watcher.flush(provider);
+        }
+    }
+
     /// Stops watching, takes no more jobs, and waits for the queue, the
     /// embedding loop and the startup import to end, so nothing writes
     /// history.db once the server releases its lock. An import cut short is
