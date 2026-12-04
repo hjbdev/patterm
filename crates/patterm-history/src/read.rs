@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use ts_rs::TS;
 
+use crate::link::RESUME_REASON;
 use crate::redact::Redactor;
 use crate::{Result, prose};
 
@@ -606,6 +607,25 @@ impl Reader {
         provider: Option<&str>,
         resume_id: Option<&str>,
     ) -> Result<Option<String>> {
+        let mut connection = self.pool.acquire().await?;
+        self.conversation_id_for_session_in(
+            &mut connection,
+            project_id,
+            session_id,
+            provider,
+            resume_id,
+        )
+        .await
+    }
+
+    async fn conversation_id_for_session_in(
+        &self,
+        connection: &mut SqliteConnection,
+        project_id: &str,
+        session_id: &str,
+        provider: Option<&str>,
+        resume_id: Option<&str>,
+    ) -> Result<Option<String>> {
         Ok(sqlx::query_scalar(
             "select id from conversations where project_id = ?1 and (session_id = ?2 or (provider = ?3 and provider_conversation_id = ?4))
             order by (provider = ?3 and provider_conversation_id = ?4) desc, updated_at desc limit 1",
@@ -614,7 +634,7 @@ impl Reader {
         .bind(session_id)
         .bind(provider.unwrap_or_default())
         .bind(resume_id.unwrap_or_default())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *connection)
         .await?)
     }
 
@@ -627,7 +647,75 @@ impl Reader {
         before_seq: Option<i64>,
     ) -> Result<Tail> {
         let mut snapshot = self.pool.begin().await?;
-        let Some(conversation) = self.conversation_in(&mut snapshot, conversation_id).await? else {
+        self.tail_in(&mut snapshot, conversation_id, limit, before_seq)
+            .await
+    }
+
+    /// A bounded read transaction for one non-live output request. The
+    /// identity and every history batch are read from this same snapshot, so
+    /// a writer commit between batches cannot mix versions.
+    pub async fn tail_view(&self) -> Result<TailView<'_>> {
+        Ok(TailView {
+            reader: self,
+            transaction: self.search_snapshot().await?,
+        })
+    }
+
+    /// A session's imported conversation and its newest visible messages,
+    /// resolved and read in one snapshot. This is the convenience form; one
+    /// output request uses [`Reader::tail_view`] to keep the whole request on
+    /// one snapshot.
+    pub async fn tail_for_session(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        provider: Option<&str>,
+        resume_id: Option<&str>,
+        limit: i64,
+        before_seq: Option<i64>,
+    ) -> Result<Tail> {
+        self.tail_view()
+            .await?
+            .tail_for_session(
+                project_id, session_id, provider, resume_id, limit, before_seq,
+            )
+            .await
+    }
+
+    async fn output_conversation_id_in(
+        &self,
+        connection: &mut SqliteConnection,
+        project_id: &str,
+        session_id: &str,
+        provider: Option<&str>,
+        resume_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "select id from conversations
+             where project_id = ?1
+               and (
+                 (?4 <> '' and ?3 <> '' and provider = ?3 and provider_conversation_id = ?4)
+                 or (?4 = '' and session_id = ?2 and link_confidence = 1 and link_reason = ?5)
+               )
+             order by updated_at desc limit 1",
+        )
+        .bind(project_id)
+        .bind(session_id)
+        .bind(provider.unwrap_or_default())
+        .bind(resume_id.unwrap_or_default())
+        .bind(RESUME_REASON)
+        .fetch_optional(&mut *connection)
+        .await?)
+    }
+
+    async fn tail_in(
+        &self,
+        snapshot: &mut SqliteConnection,
+        conversation_id: &str,
+        limit: i64,
+        before_seq: Option<i64>,
+    ) -> Result<Tail> {
+        let Some(conversation) = self.conversation_in(snapshot, conversation_id).await? else {
             return Ok(Tail {
                 conversation: None,
                 messages: Vec::new(),
@@ -648,7 +736,7 @@ impl Reader {
         let has_more = messages.len() as i64 > limit;
         messages.truncate(limit.max(0) as usize);
         messages.reverse();
-        attach_media(&mut snapshot, conversation_id, &mut messages).await?;
+        attach_media(snapshot, conversation_id, &mut messages).await?;
         Ok(Tail {
             conversation: Some(conversation),
             messages,
@@ -828,6 +916,59 @@ impl Reader {
         .fetch_all(&self.pool)
         .await?;
         Ok(ImportStatus { batches, files })
+    }
+}
+
+/// One bounded read transaction for a non-live output request.
+pub struct TailView<'a> {
+    reader: &'a Reader,
+    transaction: Transaction<'static, Sqlite>,
+}
+
+impl TailView<'_> {
+    /// A session's imported conversation and its newest visible messages,
+    /// scoped by exact project plus native ID, or a canonical session link.
+    pub async fn tail_for_session(
+        &mut self,
+        project_id: &str,
+        session_id: &str,
+        provider: Option<&str>,
+        resume_id: Option<&str>,
+        limit: i64,
+        before_seq: Option<i64>,
+    ) -> Result<Tail> {
+        let id = self
+            .reader
+            .output_conversation_id_in(
+                &mut self.transaction,
+                project_id,
+                session_id,
+                provider,
+                resume_id,
+            )
+            .await?;
+        let Some(id) = id else {
+            return Ok(Tail {
+                conversation: None,
+                messages: Vec::new(),
+                has_more: false,
+            });
+        };
+        self.reader
+            .tail_in(&mut self.transaction, &id, limit, before_seq)
+            .await
+    }
+
+    /// A pinned conversation's newest visible messages in this view.
+    pub async fn tail(
+        &mut self,
+        conversation_id: &str,
+        limit: i64,
+        before_seq: Option<i64>,
+    ) -> Result<Tail> {
+        self.reader
+            .tail_in(&mut self.transaction, conversation_id, limit, before_seq)
+            .await
     }
 }
 

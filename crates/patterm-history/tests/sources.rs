@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime};
 
 use patterm_history::{
     ArchiveQuery, ArtifactSearch, FamiliesQuery, History, ImportInputs, ImportRequest, LinkContext,
-    MediaQuery, MessageSearch, Options, ParentLink, ProseQuery, ResumedConversation, SessionTitle,
-    Source,
+    MediaQuery, MessageSearch, NewMessage, Options, ParentLink, ProseQuery, ResumedConversation,
+    SessionTitle, Source,
 };
 use serde_json::{Map, Value, json};
 use sqlx::{Column, Row, TypeInfo, ValueRef};
@@ -436,6 +436,100 @@ async fn imports_and_reads_like_typescript() {
         }
     }
     history.check_index().await.unwrap();
+
+    // One TailView snapshot keeps identity and every page on the same
+    // version, even when another writer commits between reads of that view.
+    let conversation_id = history
+        .reader()
+        .conversation_for_session(
+            "proj-app",
+            "sess-resumed",
+            Some("claude"),
+            Some("22222222-2222-4222-8222-222222222222"),
+        )
+        .await
+        .unwrap()
+        .expect("the resumed conversation");
+    let existing = history
+        .reader()
+        .tail(&conversation_id, 1000, None)
+        .await
+        .unwrap()
+        .messages;
+    let oldest = existing.first().expect("an oldest message").clone();
+    let before;
+    {
+        let mut view = history.reader().tail_view().await.unwrap();
+        let first = view
+            .tail_for_session(
+                "proj-app",
+                "sess-resumed",
+                Some("claude"),
+                Some("22222222-2222-4222-8222-222222222222"),
+                1,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            first
+                .conversation
+                .as_ref()
+                .map(|conversation| conversation.id.as_str()),
+            Some(conversation_id.as_str())
+        );
+        before = first.messages[0].seq;
+        let replacements: Vec<NewMessage> = existing
+            .iter()
+            .map(|message| NewMessage {
+                id: message.id.clone(),
+                provider_message_id: message.provider_message_id.clone(),
+                parent_provider_message_id: message.parent_provider_message_id.clone(),
+                turn_id: message.turn_id.clone(),
+                seq: message.seq,
+                role: message.role.clone(),
+                kind: message.kind.clone(),
+                text: if message.id == oldest.id {
+                    "rewritten by another writer".to_owned()
+                } else {
+                    message.text.clone()
+                },
+                tool_name: message.tool_name.clone(),
+                tool_status: message.tool_status.clone(),
+                tool_input_summary: message.tool_input_summary.clone(),
+                tool_output_summary: message.tool_output_summary.clone(),
+                redaction_count: message.redaction_count,
+                token_count: message.token_count,
+                provider_created_at: message.provider_created_at.clone(),
+                metadata: message.metadata.0.to_string(),
+                created_at: message.created_at.clone(),
+            })
+            .collect();
+        history
+            .writer()
+            .replace_messages(&conversation_id, &replacements)
+            .await
+            .unwrap();
+        let second = view.tail(&conversation_id, 10, Some(before)).await.unwrap();
+        let kept = second
+            .messages
+            .iter()
+            .find(|message| message.id == oldest.id)
+            .expect("the oldest message in the same view");
+        assert_eq!(kept.text, oldest.text, "the view keeps its first version");
+    }
+    let after = history
+        .reader()
+        .tail(&conversation_id, 10, Some(before))
+        .await
+        .unwrap();
+    let rewritten = after
+        .messages
+        .iter()
+        .find(|message| message.id == oldest.id)
+        .expect("the oldest message in a new view");
+    assert_eq!(rewritten.text, "rewritten by another writer");
+
     history.close().await;
     let _ = fs::remove_dir_all(&work);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
