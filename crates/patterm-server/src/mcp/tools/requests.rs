@@ -226,15 +226,7 @@ async fn handles_requests(bot_id: Option<&str>) -> laravel::Result<bool> {
     let Some(bot_id) = bot_id else {
         return Ok(false);
     };
-    let Some(saved) = crate::settings::read_raw("bots.v1").await? else {
-        return Ok(false);
-    };
-    let settings: Value = serde_json::from_str(&saved).unwrap_or(Value::Null);
-    Ok(settings["bots"].as_array().is_some_and(|bots| {
-        bots.iter().any(|bot| {
-            bot["id"] == bot_id
-                && bot["enabled"] == Value::Bool(true)
-                && bot["requests"] == Value::Bool(true)
-        })
-    }))
+    Ok(crate::bots::settings::bot(bot_id)
+        .await?
+        .is_some_and(|bot| bot.enabled && bot.requests))
 }

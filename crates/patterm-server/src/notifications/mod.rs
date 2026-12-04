@@ -1107,6 +1107,38 @@ pub async fn reported(process_id: &str) -> laravel::Result<u64> {
     .await
 }
 
+/// Unread turn-finished replies of a bot's replaced sessions follow it to
+/// `to`, its new session, where it reads them.
+pub async fn transfer_unread_replies(from: &[String], to: &str) -> laravel::Result<u64> {
+    if from.is_empty() {
+        return Ok(0);
+    }
+    let Some(to) = process_context(to).await? else {
+        return Ok(0);
+    };
+    let sql = format!(
+        "update notifications set process_id = ?, session_id = ?
+         where process_id in ({}) and kind = 'turn_finished' and read_at is null and resolved_at is null",
+        placeholders(from.len())
+    );
+    let mut query = db::connection(APP)?
+        .query(db::sqlx::AssertSqlSafe(sql))
+        .bind(&to.id)
+        .bind(&to.session_id);
+    for process_id in from {
+        query = query.bind(process_id);
+    }
+    let moved = query.statement().await?.rows_affected();
+    if moved > 0 {
+        NotificationsChanged {
+            change: NotificationChange::Counts,
+        }
+        .dispatch()
+        .await?;
+    }
+    Ok(moved)
+}
+
 /// Why an Integrated agent waits on the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Waiting {

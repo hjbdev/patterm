@@ -16,6 +16,7 @@ use std::time::Duration;
 use laravel::container::Inject;
 use laravel::db::{self, AnyTransaction};
 use laravel::http::StatusCode;
+use patterm_protocol::bots::BotPurview;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{AgentCapabilities, HarnessId};
 use patterm_protocol::notifications::{NotificationKind, NotificationSource};
@@ -24,7 +25,6 @@ use patterm_protocol::routines::{
     RoutineRecord, RoutineReportStatus, RoutineRunRecord, RoutineRunStatus,
 };
 use regex::Regex;
-use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Notify, OwnedRwLockReadGuard, RwLock};
 use tokio::time::Instant;
@@ -32,7 +32,7 @@ use tokio::time::Instant;
 use crate::agent_messages::AgentMessages;
 use crate::database::{APP, APP_READ};
 use crate::events::DataChanged;
-use crate::mcp::callers::{Purview, is_user_project};
+use crate::mcp::callers::is_user_project;
 use crate::memory::{ASSISTANT_BOT_ID, ASSISTANT_PROJECT_ID};
 use crate::notifications::{self, Dedupe, Raise};
 use crate::timeline::{Actor as TimelineActor, ActorKind, TimelineEvent};
@@ -2085,7 +2085,7 @@ async fn validate_delivery(
             "delivery_bot_id is required when delivery is bot".to_owned(),
         ));
     };
-    let Some(bot) = bots().await?.into_iter().find(|bot| bot.id == bot_id) else {
+    let Some(bot) = crate::bots::settings::bot(&bot_id).await? else {
         return Err(Problem::Refused(format!("unknown bot: {bot_id}")));
     };
     if !purview_covers(&bot.purview, project_id) {
@@ -2097,83 +2097,17 @@ async fn validate_delivery(
 }
 
 async fn bot_can_receive(bot_id: &str, project_id: Option<&str>) -> laravel::Result<bool> {
-    Ok(bots()
+    Ok(crate::bots::settings::bot(bot_id)
         .await?
-        .into_iter()
-        .find(|bot| bot.id == bot_id)
         .is_some_and(|bot| bot.enabled && purview_covers(&bot.purview, project_id)))
 }
 
 /// A workspace routine needs a bot that reaches every project.
-fn purview_covers(purview: &Purview, project_id: Option<&str>) -> bool {
+fn purview_covers(purview: &BotPurview, project_id: Option<&str>) -> bool {
     match project_id {
-        None => matches!(purview, Purview::All),
+        None => matches!(purview, BotPurview::All),
         Some(project_id) => purview.allows(project_id),
     }
-}
-
-#[derive(Deserialize)]
-struct StoredBot {
-    id: String,
-    #[serde(default = "enabled")]
-    enabled: bool,
-    #[serde(default)]
-    purview: Purview,
-}
-
-fn enabled() -> bool {
-    true
-}
-
-/// The configured bots, as `readBotSettings` reads `bots.v1`: entries
-/// without an ID are dropped, and the assistant is always there, reaching
-/// every project, on unless it or the assistant's settings before bots say
-/// otherwise.
-async fn bots() -> laravel::Result<Vec<StoredBot>> {
-    #[derive(Default, Deserialize)]
-    struct Stored {
-        #[serde(default)]
-        bots: Vec<serde_json::Value>,
-    }
-    let connection = db::connection(APP_READ)?;
-    let stored: Option<String> = connection
-        .query("select value from settings where key = 'bots.v1'")
-        .scalar()
-        .await?;
-    let stored: Stored = stored
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
-    let mut bots: Vec<StoredBot> = stored
-        .bots
-        .into_iter()
-        .filter_map(|bot| serde_json::from_value::<StoredBot>(bot).ok())
-        .filter(|bot| {
-            let length = utf16_len(js_trim(&bot.id));
-            (1..=80).contains(&length)
-        })
-        .collect();
-    match bots.iter_mut().find(|bot| bot.id == ASSISTANT_BOT_ID) {
-        Some(assistant) => assistant.purview = Purview::All,
-        None => {
-            let legacy: Option<String> = connection
-                .query("select value from settings where key = 'assistant.settings.v1'")
-                .scalar()
-                .await?;
-            let enabled = legacy
-                .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-                .and_then(|settings| settings.get("enabled").and_then(serde_json::Value::as_bool))
-                .unwrap_or(true);
-            bots.insert(
-                0,
-                StoredBot {
-                    id: ASSISTANT_BOT_ID.to_owned(),
-                    enabled,
-                    purview: Purview::All,
-                },
-            );
-        }
-    }
-    Ok(bots)
 }
 
 fn once_time(run_at: &str, timezone: &str) -> String {

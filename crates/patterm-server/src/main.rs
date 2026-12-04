@@ -27,6 +27,7 @@ use patterm_server::runtime_lock::RuntimeLock;
 use patterm_server::secrets::{self, Secrets, proxy::Proxy};
 use patterm_server::socket::Sockets;
 
+use patterm_server::bots::Bots;
 use patterm_server::browser::Browsers;
 use patterm_server::pairing::Peers;
 use patterm_server::routines::Routines;
@@ -211,12 +212,17 @@ async fn serve() -> anyhow::Result<u8> {
     let catalog = application.resolve::<ModelCatalog>().await;
     application
         .scope(async || {
-            // Routines start once agents are reconciled and the installed
-            // CLIs are found, so runs see which agents survived and overdue
-            // ones can launch theirs.
+            // Routines and bots start once agents are reconciled and the
+            // installed CLIs are found, so runs see which agents survived,
+            // overdue ones can launch theirs, and bots that are still
+            // running are kept.
             let routines = laravel::resolve::<Routines>().await?;
+            let bots = laravel::resolve::<Bots>().await?;
             laravel::task::spawn(Routines::run(laravel::container::Inject::clone(&routines)));
-            patterm_server::harnesses::start(catalog, move || routines.ready());
+            patterm_server::harnesses::start(catalog, move || {
+                routines.ready();
+                bots.ready();
+            });
             Ok::<_, laravel::Error>(())
         })
         .await
@@ -302,9 +308,18 @@ async fn serve() -> anyhow::Result<u8> {
     // the MCP socket and secrets they're given still work. A stuck harness
     // could hold one, so the wait is bounded.
     let routines = application.resolve::<Routines>().await;
+    let bots = application.resolve::<Bots>().await;
     routines.shut_down();
-    if tokio::time::timeout(DRAIN, routines.drain()).await.is_err() {
+    bots.shut_down();
+    let drained = tokio::join!(
+        tokio::time::timeout(DRAIN, routines.drain()),
+        tokio::time::timeout(DRAIN, bots.drain()),
+    );
+    if drained.0.is_err() {
         tracing::warn!("routine launches were still under way at shutdown");
+    }
+    if drained.1.is_err() {
+        tracing::warn!("bot launches were still under way at shutdown");
     }
     lifecycle.begin_stopping();
     mcp_socket.stop();
@@ -376,6 +391,11 @@ async fn start_terminals(
             // watchers see them as they are, and overdue ones fire now.
             let timers = laravel::resolve::<Timers>().await?;
             timers.restore().await?;
+            // A bot's overdue timer waits for the session that adopts it.
+            laravel::resolve::<Bots>()
+                .await?
+                .hold_at_start(&timers)
+                .await?;
             timers.activate();
             laravel::task::spawn(Timers::run(timers));
             // A project wake that fell due while the server was down happens

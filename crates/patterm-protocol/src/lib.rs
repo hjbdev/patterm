@@ -6,6 +6,7 @@ pub mod agents;
 pub mod auto_summaries;
 #[cfg(test)]
 mod bindings;
+pub mod bots;
 mod bounded;
 pub mod browser;
 pub mod changes;

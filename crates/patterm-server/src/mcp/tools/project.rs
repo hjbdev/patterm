@@ -122,12 +122,20 @@ async fn overviews(keep: impl Fn(&str) -> bool) -> laravel::Result<Vec<Overview>
     Ok(overviews)
 }
 
-/// The assistant's and workspace routines' view: every project. Open
-/// notifications join it when notifications are ported.
-async fn workspace_overview(caller: &Caller) -> laravel::Result<Value> {
+/// The assistant's and workspace routines' view: every project, with the
+/// notifications still open.
+pub(super) async fn workspace_overview(caller: &Caller) -> laravel::Result<Value> {
+    let open =
+        crate::notifications::list(&patterm_protocol::notifications::NotificationListQuery {
+            include_resolved: Some(false),
+            limit: Some(50),
+            ..Default::default()
+        })
+        .await?;
     Ok(json!({
         "current_process_id": caller.process_id.clone().unwrap_or_default(),
         "projects": overviews(|_| true).await?,
+        "open_notifications": open.items,
     }))
 }
 

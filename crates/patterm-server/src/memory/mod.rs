@@ -23,10 +23,7 @@ use crate::time::now_iso;
 
 /// The settings key holding the store's revision.
 pub const MEMORY_REVISION_KEY: &str = "assistant.memory.revision.v1";
-const BOT_SETTINGS_KEY: &str = "bots.v1";
-const ASSISTANT_SETTINGS_KEY: &str = "assistant.settings.v1";
-/// The assistant's entry in `bots.v1`.
-pub const ASSISTANT_BOT_ID: &str = "assistant";
+pub use patterm_protocol::bots::ASSISTANT_BOT_ID;
 /// The assistant's own hidden project, never a memory label.
 pub const ASSISTANT_PROJECT_ID: &str = "project_assistant";
 const DEFAULT_BUDGET_TOKENS: i64 = 4000;
@@ -213,7 +210,6 @@ pub struct WriteInput {
 // The memory parts of the bot settings.
 #[derive(Clone, Debug)]
 struct BotMemory {
-    id: String,
     memory: bool,
     budget_tokens: i64,
 }
@@ -876,77 +872,12 @@ fn js_number(value: &str) -> i64 {
 }
 
 /// The memory switch and budget of a bot, or `None` when it isn't
-/// configured. The assistant is always configured: settings saved before it
-/// was a bot read its legacy switch.
+/// configured. The assistant always is.
 async fn bot(bot_id: &str) -> laravel::Result<Option<BotMemory>> {
-    let stored: Option<String> = db::connection(APP_READ)?
-        .query("select value from settings where key = ?")
-        .bind(BOT_SETTINGS_KEY)
-        .scalar()
-        .await?;
-    let saved: serde_json::Value = stored
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or(serde_json::Value::Null);
-    // Each bot reads on its own, so one this version can't read is left out.
-    let found = saved
-        .get("bots")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(read_bot)
-        .find(|bot| bot.id == bot_id);
-    if found.is_some() || bot_id != ASSISTANT_BOT_ID {
-        return Ok(found);
-    }
-    Ok(Some(legacy_assistant().await?))
-}
-
-fn read_bot(value: &serde_json::Value) -> Option<BotMemory> {
-    let id = value.get("id")?.as_str()?.trim();
-    if id.is_empty() || id.chars().count() > 80 {
-        return None;
-    }
-    let memory = match value.get("memory") {
-        None => true,
-        Some(serde_json::Value::Bool(memory)) => *memory,
-        Some(_) => return None,
-    };
-    let budget_tokens = match value.get("memoryBudgetTokens") {
-        None => DEFAULT_BUDGET_TOKENS,
-        Some(budget) => match budget.as_i64() {
-            Some(budget @ (2000 | 4000 | 8000)) => budget,
-            _ => return None,
-        },
-    };
-    Some(BotMemory {
-        id: id.to_owned(),
-        memory,
-        budget_tokens,
-    })
-}
-
-/// The assistant from its settings before it was a bot.
-async fn legacy_assistant() -> laravel::Result<BotMemory> {
-    let stored: Option<String> = db::connection(APP_READ)?
-        .query("select value from settings where key = ?")
-        .bind(ASSISTANT_SETTINGS_KEY)
-        .scalar()
-        .await?;
-    let saved: serde_json::Value = stored
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or(serde_json::Value::Null);
-    Ok(BotMemory {
-        id: ASSISTANT_BOT_ID.to_owned(),
-        memory: saved
-            .get("memoryEnabled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true),
-        budget_tokens: match saved
-            .get("memoryBudgetTokens")
-            .and_then(serde_json::Value::as_i64)
-        {
-            Some(budget @ (2000 | 4000 | 8000)) => budget,
-            _ => DEFAULT_BUDGET_TOKENS,
-        },
-    })
+    Ok(crate::bots::settings::bot(bot_id)
+        .await?
+        .map(|bot| BotMemory {
+            memory: bot.memory,
+            budget_tokens: i64::from(bot.memory_budget_tokens),
+        }))
 }

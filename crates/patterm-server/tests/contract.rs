@@ -3291,6 +3291,64 @@ async fn routines_round_trip() {
         .assert_exact_json(json!({ "routines": [] }));
 }
 
+/// Settings › Bots and the client's bot reads: the assistant always leads
+/// the list, and a saved bot's state follows its settings.
+#[tokio::test]
+async fn bots_round_trip() {
+    let server = server(None).await;
+    let app = &server.app;
+    let get = |path: &str| app.get(path).header("host", HOST);
+    let put = |body: serde_json::Value| {
+        app.put("/api/settings/bots")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(&body)
+    };
+
+    let overview: serde_json::Value = get("/api/settings/bots").await.json();
+    assert_eq!(overview["bots"][0]["id"], json!("assistant"));
+    assert_eq!(overview["bots"][0]["purview"], json!({ "kind": "all" }));
+    assert_eq!(overview["voices"].as_array().map(Vec::len), Some(9));
+    assert_eq!(overview["remote"], json!([]));
+    assert_eq!(overview["states"][0]["bot_id"], json!("assistant"));
+
+    put(json!({ "bots": "everyone" })).await.assert_status(422);
+
+    // Leaving the assistant out keeps it.
+    let saved: serde_json::Value = put(json!({
+        "bots": [{
+            "id": "helper", "name": "Helper", "enabled": false, "harness": "codex",
+            "avatar": { "kind": "emoji", "emoji": "🦊", "look": {
+                "color": "graphite", "shape": "circle", "finish": "soft", "marking": "none", "eyes": "sparkle",
+                "mouth": "smile", "cheeks": false, "hat": "none", "accent": "violet", "idle": "blink",
+            } },
+        }],
+        "userName": "Sam",
+    }))
+    .await
+    .json();
+    let ids: Vec<&str> = saved["bots"]
+        .as_array()
+        .expect("bots")
+        .iter()
+        .filter_map(|bot| bot["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["assistant", "helper"]);
+    assert_eq!(saved["userName"], json!("Sam"));
+
+    let states: serde_json::Value = get("/api/bots/state").await.json();
+    assert_eq!(states["bots"].as_array().map(Vec::len), Some(2));
+    get("/api/bots/helper/state")
+        .await
+        .assert_exact_json(json!({
+            "bot_id": "helper",
+            "enabled": false,
+            "process_id": null,
+            "voice": { "available": false, "active": false },
+            "focus": { "enabled": false, "since": null, "pending": 0, "allowed": false },
+        }));
+}
+
 /// Status labels as Settings and an agent's menu use them, and keyword
 /// search over the timeline events they write and the sessions a rebuild
 /// indexes.

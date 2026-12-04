@@ -1,6 +1,7 @@
 //! The tools whose services the Rust server has, by area.
 
 pub mod agents;
+pub mod assistant;
 pub mod attention;
 pub mod browser;
 pub mod conversation;
