@@ -125,6 +125,8 @@ impl Threads {
     }
 }
 
+/// Start-up statuses held before the thread is known; one per server.
+const EARLY_MCP: usize = 64;
 impl State {
     pub(super) fn receive_notification(&mut self, method: String, params: Value) {
         let mut derived = Vec::new();
@@ -172,6 +174,11 @@ impl State {
             ("account/rateLimits/updated", _) => {
                 self.record_limits(&params["rateLimits"]);
                 derived.push(CodexEvent::Usage);
+            }
+            ("mcpServer/startupStatus/updated", Some(_)) if self.thread_id.is_empty() => {
+                if self.early_mcp.len() < EARLY_MCP {
+                    self.early_mcp.push(params.clone());
+                }
             }
             ("mcpServer/startupStatus/updated", Some(_)) if own => {
                 if let Some(server) = params["name"].as_str() {

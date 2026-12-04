@@ -184,6 +184,7 @@ impl AcpProjection {
             goal: None,
             controls: views::controls(&driver.controls, self.controls_revision),
             last_turn_boundary_at: driver.last_turn_boundary_at.map(iso),
+            mcp_failures: Vec::new(),
         }
     }
 

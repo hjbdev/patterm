@@ -60,6 +60,11 @@ export type GoalStatus = "active" | "paused" | "blocked" | "limited" | "complete
 export type GoalSupport = { canPause: boolean, canResume: boolean, canEdit: boolean, canBudget: boolean, };
 
 /**
+ * An MCP server the harness couldn't start, named as the harness knows it.
+ */
+export type McpFailure = { server: string, error: string, };
+
+/**
  * One transcript row.
  */
 export type Message = { id: string,
@@ -161,7 +166,13 @@ messages: Array<Message>,
 /**
  * Reads the page before `messages`; none at the start of the session.
  */
-historyCursor?: string, permissions: Array<Permission>, questions: Array<QuestionRequest>, forms: Array<FormRequest>, usage?: Usage, tasks: Array<Task>, queue: Array<QueuedMessage>, goal?: Goal, controls: Controls, lastTurnBoundaryAt?: string, };
+historyCursor?: string, permissions: Array<Permission>, questions: Array<QuestionRequest>, forms: Array<FormRequest>, usage?: Usage, tasks: Array<Task>, queue: Array<QueuedMessage>, goal?: Goal, controls: Controls, lastTurnBoundaryAt?: string,
+/**
+ * MCP servers the harness couldn't start, as `Change::McpFailed`
+ * reported them, so a subscriber that missed those events still hears
+ * of them. Codex reports these.
+ */
+mcpFailures?: Array<McpFailure>, };
 
 /**
  * Work beside or after a turn: background shells, workflows, monitors and

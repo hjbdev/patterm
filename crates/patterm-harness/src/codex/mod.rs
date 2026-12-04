@@ -424,6 +424,10 @@ struct State {
     usage: CodexUsage,
     goal: Option<Option<CodexGoal>>,
     mcp_failures: Vec<(String, String)>,
+    // MCP start-up statuses that arrived before the thread ID did: Codex
+    // starts the servers, and can report them failed, while thread/start
+    // is still in flight. Replayed once the thread is known.
+    early_mcp: Vec<Value>,
     reported_mcp: BoundedSet,
     memory_stale: bool,
     models: Option<Value>,

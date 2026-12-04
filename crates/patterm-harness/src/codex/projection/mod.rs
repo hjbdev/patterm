@@ -18,8 +18,8 @@ use serde_json::Value;
 use super::{CodexDriver, CodexError, CodexEvent, CodexSnapshot, CollaborationMode, RequestKind};
 use crate::goals::GoalLog;
 use crate::projection::{
-    Change, Controls, DeliveryStatus, ImageStore, Limits, Message, MessageKind, OlderPage, Role,
-    Snapshot, Transcript, now_iso,
+    Change, Controls, DeliveryStatus, ImageStore, Limits, McpFailure, Message, MessageKind,
+    OlderPage, Role, Snapshot, Transcript, now_iso,
 };
 use crate::task_output::{self, TaskOutput};
 use crate::{BoundedSet, Event, lock};
@@ -320,6 +320,16 @@ impl CodexProjection {
             goal: driver.goal.clone().flatten().as_ref().map(views::goal),
             controls: self.controls.clone(),
             last_turn_boundary_at: self.last_turn_boundary_at.clone(),
+            // Servers fail within a second of the thread starting, before
+            // anyone subscribes.
+            mcp_failures: driver
+                .mcp_failures
+                .iter()
+                .map(|(server, error)| McpFailure {
+                    server: server.clone(),
+                    error: error.clone(),
+                })
+                .collect(),
         }
     }
 

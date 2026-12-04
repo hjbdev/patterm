@@ -210,6 +210,7 @@ impl OpenCodeProjection {
             goal,
             controls: self.controls.clone(),
             last_turn_boundary_at: self.last_turn_boundary_at.clone(),
+            mcp_failures: Vec::new(),
         }
     }
 

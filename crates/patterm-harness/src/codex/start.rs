@@ -46,6 +46,7 @@ impl CodexDriver {
                 usage: CodexUsage::default(),
                 goal: None,
                 mcp_failures: Vec::new(),
+                early_mcp: Vec::new(),
                 reported_mcp: BoundedSet::default(),
                 memory_stale: false,
                 models: None,
@@ -249,7 +250,13 @@ impl CodexDriver {
                 "Codex app-server did not return a thread ID".into(),
             ));
         };
-        lock(&self.state).thread_id = thread.to_owned();
+        {
+            let mut state = lock(&self.state);
+            state.thread_id = thread.to_owned();
+            for params in std::mem::take(&mut state.early_mcp) {
+                state.receive_notification("mcpServer/startupStatus/updated".to_owned(), params);
+            }
+        }
         if launch.resume_id.is_some() && launch.settings.model.is_none() {
             self.adopt_thread_settings(thread).await;
         }

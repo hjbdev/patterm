@@ -87,6 +87,7 @@ fn export_bindings() {
             updates::UpdateApplied,
             conversation::Snapshot,
             conversation::OlderPage,
+            conversation::McpFailure,
             conversation::TaskOutput,
             conversation::Event,
             directories::DirectoryQuery,

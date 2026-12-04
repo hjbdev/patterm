@@ -641,6 +641,20 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub last_turn_boundary_at: Option<String>,
+    /// MCP servers the harness couldn't start, as `Change::McpFailed`
+    /// reported them, so a subscriber that missed those events still hears
+    /// of them. Codex reports these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<McpFailure>>")]
+    pub mcp_failures: Vec<McpFailure>,
+}
+
+/// An MCP server the harness couldn't start, named as the harness knows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "conversation.ts")]
+pub struct McpFailure {
+    pub server: String,
+    pub error: String,
 }
 
 /// A page of rows before a cursor.

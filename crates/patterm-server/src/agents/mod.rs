@@ -180,6 +180,16 @@ impl Agents {
         }
         self.mark_snapshot(&process_id, session_id, &subscribed.snapshot)
             .await?;
+        // Failures from before this subscription; each server's notice is
+        // raised once while it stays open, as TS's seed replay was.
+        for failure in &subscribed.snapshot.mcp_failures {
+            crate::mcp::external::delivery::codex_failed(
+                &process_id,
+                &failure.server,
+                &failure.error,
+            )
+            .await?;
+        }
         if !early.is_empty() {
             self.forward(&process_id, &subscribed.epoch, &early).await;
             self.apply(session_id, &process_id, &early).await?;
