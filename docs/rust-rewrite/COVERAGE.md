@@ -541,7 +541,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
 | `shim.ts` | 576 | JS stdio MCP shim, core-tool filter, --mcp-headers/--mcp-exec helpers | dropped | — | todo | PLAN: mcp/shim.ts deleted at cutover; the same behaviour already lives in patterm_mcp.rs → patterm-mcp-shim (M3/M7). Today it is the fallback when the native shim is absent |
-| `shim.ts` |  | --mcp-bridge streamable-HTTP relay (exec'd by native shim) | M7 | patterm-mcp-shim | todo | PLAN: native --mcp-bridge replaces it; this is the reference behaviour |
+| `shim.ts` |  | --mcp-bridge streamable-HTTP relay (exec'd by native shim) | M7 | patterm-mcp-shim | done | `bridge.rs`: a transparent ureq relay (JSON and SSE, GET stream with `Last-Event-ID` resumption, 401 refresh, DELETE on close). The native shim no longer runs Node. |
 
 ## `routes/`
 
@@ -663,7 +663,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `bin/patterm_mcp.rs` | 1715 | Native stdio MCP shim: socket client, catalogue refresh, core-tool filter | M3 | patterm-mcp-shim | partial | Moved to `crates/patterm-mcp-shim` (binary `patterm-mcp`); `CORE_TOOLS` shared from `patterm_protocol::mcp`. Windows named-pipe IPC carried for post-cutover Windows (PLAN Platforms) |
 | `bin/patterm_mcp.rs` |  | Caller identity from PATTERM_MCP_IDENTITY env | M3 | patterm-mcp-shim | done | Reads `PATTERM_MCP_IDENTITY_FILE`, refusing a file readable by group or others; the env variable stays as a fallback. PLAN: PATTERM_MCP_IDENTITY_FILE (0600) instead of argv/env token (M0.7); Codex launch sites in M4 |
 | `bin/patterm_mcp.rs` |  | --mcp-headers, --mcp-proxy-headers, --mcp-exec helpers | M7 | patterm-mcp-shim | todo | PLAN: helper ops checked against servers delivered to the caller |
-| `bin/patterm_mcp.rs` |  | --mcp-bridge execs Node JS shim | M7 | patterm-mcp-shim | todo | PLAN: native streamable-HTTP bridge |
+| `bin/patterm_mcp.rs` |  | --mcp-bridge execs Node JS shim | M7 | patterm-mcp-shim | done | Native bridge in `bridge.rs`; `PATTERM_MCP_JS_SHIM` and `PATTERM_NODE` are no longer read. |
 | `lifecycle_tests.rs` | 380 | Tests: terminal output, stop/close, exit retention, output benchmark | M2 | patterm-terminal | done | Carried in `crates/patterm-terminal`. |
 | `main.rs` | 137 | Sidecar entry: stdio or --socket host mode, request dispatch | M2 | patterm-host | done | `patterm-terminal`'s `lib.rs` (`run_stdio`, `run_socket_host`); `patterm-host terminal --socket .. --host-id ..` runs the socket host. `host.handshake` answers with `role`. |
 | `notify_scan.rs` | 446 | Capture OSC 9/777/99 notifications from raw PTY output | M2 | patterm-terminal | done | Feeds notification records (M4/M5). Carried in `crates/patterm-terminal`; notifications reach records in M4/M5. |

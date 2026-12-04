@@ -1,4 +1,5 @@
-//! Native Patterm MCP stdio shim, header helper, exec wrapper, and URL opener.
+//! Native Patterm MCP stdio shim, header helper, exec wrapper, and stdio
+//! bridge to external servers' Streamable HTTP.
 //!
 //! Speaks protocol v2 over Patterm's local MCP socket (Unix domain socket on
 //! POSIX, user-private named pipe on Windows) with a persistent connection in
@@ -20,6 +21,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
+mod bridge;
+
 const DISCONNECTED_MESSAGE: &str =
     "Patterm disconnected before responding. The command may have run and was not retried.";
 
@@ -31,8 +34,6 @@ struct EnvConfig {
     gateway: bool,
     catalogue_refresh_ms: u64,
     relist_grace_ms: u64,
-    js_shim: Option<String>,
-    node_path: String,
 }
 
 /// The agent's MCP identity: from the private file the server names in
@@ -87,13 +88,6 @@ impl EnvConfig {
             .filter(|&v| v > 0)
             .unwrap_or(60_000);
         let relist_grace_ms = catalogue_refresh_ms.min(10_000);
-        let js_shim = env::var("PATTERM_MCP_JS_SHIM")
-            .ok()
-            .filter(|s| !s.is_empty());
-        let node_path = env::var("PATTERM_NODE")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "node".to_string());
         Self {
             socket_path,
             identity,
@@ -101,8 +95,6 @@ impl EnvConfig {
             gateway,
             catalogue_refresh_ms,
             relist_grace_ms,
-            js_shim,
-            node_path,
         }
     }
 }
@@ -930,60 +922,6 @@ fn run_mcp_exec(cfg: &EnvConfig, args: &[String]) -> Result<()> {
     }
 }
 
-fn run_mcp_bridge(cfg: &EnvConfig, args: &[String]) -> Result<()> {
-    let server_id = args
-        .first()
-        .ok_or_else(|| anyhow!("missing MCP server ID"))?;
-    let js_shim = cfg.js_shim.clone().or_else(|| {
-        let exe = env::current_exe().ok()?;
-        let dir = exe.parent()?;
-        for candidate in [
-            dir.join("patterm-mcp.js"),
-            dir.join("..").join("mcp").join("patterm-mcp.js"),
-            dir.join("..")
-                .join("..")
-                .join("..")
-                .join("..")
-                .join("dist")
-                .join("mcp")
-                .join("patterm-mcp.js"),
-        ] {
-            if candidate.exists() {
-                return Some(candidate.to_string_lossy().into_owned());
-            }
-        }
-        None
-    });
-    let Some(shim_path) = js_shim else {
-        bail!("--mcp-bridge requires PATTERM_MCP_JS_SHIM");
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let err = Command::new(&cfg.node_path)
-            .arg(&shim_path)
-            .arg("--mcp-bridge")
-            .arg(server_id)
-            .env("ELECTRON_RUN_AS_NODE", "1")
-            .exec();
-        bail!("failed to exec JS MCP bridge {}: {err}", cfg.node_path);
-    }
-    #[cfg(windows)]
-    {
-        enable_kill_on_exit_job();
-        let status = Command::new(&cfg.node_path)
-            .arg(&shim_path)
-            .arg("--mcp-bridge")
-            .arg(server_id)
-            .env("ELECTRON_RUN_AS_NODE", "1")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()?;
-        process::exit(status.code().unwrap_or(1));
-    }
-}
-
 // --- Stdio MCP server mode ---
 
 #[derive(Clone)]
@@ -1749,7 +1687,7 @@ fn main() {
         "--mcp-headers" => run_print_headers(&cfg, "mcp-headers", rest),
         "--mcp-proxy-headers" => run_print_headers(&cfg, "mcp-proxy-headers", rest),
         "--mcp-exec" => run_mcp_exec(&cfg, rest),
-        "--mcp-bridge" => run_mcp_bridge(&cfg, rest),
+        "--mcp-bridge" => bridge::run(&cfg, rest),
         _ => run_stdio_server(cfg),
     };
 
