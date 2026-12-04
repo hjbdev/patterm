@@ -31,6 +31,13 @@ pub enum Action {
     },
     DeleteConversation(String),
     DeleteProjectHistory(String),
+    /// Purges a project's history and deletes its app records in one job, so
+    /// no import can start between them.
+    RemoveProject {
+        project_id: String,
+        project_name: String,
+        actor: crate::timeline::Actor,
+    },
 }
 
 impl Action {
@@ -40,6 +47,7 @@ impl Action {
             Self::ResetImports { .. } => "reset_imports",
             Self::DeleteConversation(_) => "delete_conversation",
             Self::DeleteProjectHistory(_) => "delete_project_history",
+            Self::RemoveProject { .. } => "remove_project",
         }
     }
 
@@ -135,6 +143,7 @@ impl Job {
             project_id: match &self.action {
                 Action::Import(request) => request.project_id.clone(),
                 Action::DeleteProjectHistory(project_id) => Some(project_id.clone()),
+                Action::RemoveProject { project_id, .. } => Some(project_id.clone()),
                 _ => None,
             },
             queued_at: self.queued_at.clone(),
@@ -472,6 +481,21 @@ impl ImportQueue {
                     .await
                     .map_err(|e| message(&e))?;
                 Ok(json!({ "deletedConversations": deleted }))
+            }
+            Action::RemoveProject {
+                project_id,
+                project_name,
+                actor,
+            } => {
+                let deleted = history
+                    .writer()
+                    .delete_project_history(project_id)
+                    .await
+                    .map_err(|e| message(&e))?;
+                crate::projects::delete_records(project_id, project_name, actor)
+                    .await
+                    .map_err(|e| message(&e))?;
+                Ok(json!({ "deletedConversations": deleted, "removed": true }))
             }
         }
     }
