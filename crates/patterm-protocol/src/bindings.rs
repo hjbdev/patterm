@@ -202,6 +202,7 @@ fn export_bindings() {
             socket::ServerEvent,
             socket::ControlChange,
             socket::TerminalMouseMode,
+            socket::TerminalStreamFailed,
             socket::MouseReporting,
             socket::TerminalClipboard,
             mcp_servers::McpServerList,

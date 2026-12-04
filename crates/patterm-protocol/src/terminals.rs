@@ -42,6 +42,14 @@ pub struct TerminalSubscribed {
     pub process_id: String,
     pub controlling: bool,
     pub resized: bool,
+    /// The size the terminal took when `resized`: smaller than asked when
+    /// the request was over the cell limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cols: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rows: Option<u16>,
 }
 
 /// `patterm:terminal:resize`.

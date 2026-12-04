@@ -32,4 +32,9 @@ export type TerminalSize = { cols: number, rows: number, cell_width?: number, ce
  */
 export type TerminalSubscribe = { process_id: string, subscribed: boolean, };
 
-export type TerminalSubscribed = { ok: boolean, process_id: string, controlling: boolean, resized: boolean, };
+export type TerminalSubscribed = { ok: boolean, process_id: string, controlling: boolean, resized: boolean,
+/**
+ * The size the terminal took when `resized`: smaller than asked when
+ * the request was over the cell limit.
+ */
+cols?: number, rows?: number, };

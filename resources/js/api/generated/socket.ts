@@ -14,7 +14,7 @@ export type MouseReporting = { click: boolean, drag: boolean, motion: boolean, s
 /**
  * Something that happened on the server, sent to every client it concerns.
  */
-export type ServerEvent = { "event": "data-changed", "payload": { topics: Array<ChangeTopic>, } } | { "event": "application-stopped" } | { "event": "workbench-patch", "payload": WorkbenchPatch } | { "event": "terminal-control", "payload": ControlChange } | { "event": "terminal-lifecycle", "payload": TerminalMouseMode } | { "event": "terminal-client-request", "payload": TerminalClipboard } | { "event": "conversation-events", "payload": ConversationEvents } | { "event": "notifications-changed", "payload": NotificationChange };
+export type ServerEvent = { "event": "data-changed", "payload": { topics: Array<ChangeTopic>, } } | { "event": "application-stopped" } | { "event": "workbench-patch", "payload": WorkbenchPatch } | { "event": "terminal-control", "payload": ControlChange } | { "event": "terminal-lifecycle", "payload": TerminalMouseMode } | { "event": "terminal-lifecycle", "payload": TerminalStreamFailed } | { "event": "terminal-client-request", "payload": TerminalClipboard } | { "event": "conversation-events", "payload": ConversationEvents } | { "event": "notifications-changed", "payload": NotificationChange };
 
 /**
  * The reply to one request: its result, or an error to show.
@@ -37,3 +37,9 @@ export type TerminalMouseMode = { processId: string,
  * Always `mouse_mode`.
  */
 event: string, mouse: MouseReporting, };
+
+export type TerminalStreamFailed = { processId: string,
+/**
+ * Always `stream_failed`.
+ */
+event: string, message: string, };

@@ -327,3 +327,123 @@ fn crashed_host_reclaims_stale_socket_with_a_new_incarnation() {
     request(&mut controller, "terminal.host.shutdown", json!({}));
     host.wait_for_exit();
 }
+
+// Reads frames until a lifecycle frame (0x06) arrives, skipping damage.
+#[cfg(unix)]
+fn next_lifecycle(stream: &mut Stream) -> Value {
+    loop {
+        let mut length = [0_u8; 4];
+        stream.read_exact(&mut length).unwrap();
+        let length = u32::from_le_bytes(length) as usize;
+        let mut frame = vec![0_u8; length];
+        stream.read_exact(&mut frame).unwrap();
+        if frame[0] == 6 {
+            return serde_json::from_slice(&frame[1..]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn clamps_a_size_past_the_cell_limit_keeping_its_shape() {
+    let host = Host::start();
+    let mut controller = host.connect();
+    request(&mut controller, "terminal.host.handshake", json!({}));
+    let (params, _) = reading_command();
+    let id = request(&mut controller, "terminal.process.spawn", params)["process_id"].clone();
+    let applied = request(
+        &mut controller,
+        "terminal.process.resize",
+        json!({ "process_id": id, "cols": 1000, "rows": 1000 }),
+    );
+    assert_eq!(
+        (applied["cols"].clone(), applied["rows"].clone()),
+        (json!(346), json!(346))
+    );
+    // Wide but short fits as asked.
+    let applied = request(
+        &mut controller,
+        "terminal.process.resize",
+        json!({ "process_id": id, "cols": 1000, "rows": 100 }),
+    );
+    assert_eq!(
+        (applied["cols"].clone(), applied["rows"].clone()),
+        (json!(1000), json!(100))
+    );
+    let applied = request(
+        &mut controller,
+        "terminal.process.resize",
+        json!({ "process_id": id, "cols": 1000, "rows": 500 }),
+    );
+    let (cols, rows) = (
+        applied["cols"].as_u64().unwrap(),
+        applied["rows"].as_u64().unwrap(),
+    );
+    assert!(
+        cols * rows <= 120_000 && cols >= 2 * rows - 1 && cols <= 2 * rows + 1,
+        "{applied}"
+    );
+    let status = request(
+        &mut controller,
+        "terminal.process.status",
+        json!({ "process_id": id }),
+    );
+    assert_eq!(
+        (status["cols"].as_u64(), status["rows"].as_u64()),
+        (Some(cols), Some(rows))
+    );
+}
+
+// A screen of long, distinct hyperlinks makes a snapshot past the frame
+// limit. Only that terminal's stream stops; the controller stays connected.
+#[cfg(unix)]
+#[test]
+fn an_oversized_frame_stops_only_its_terminal() {
+    let host = Host::start();
+    let mut controller = host.connect();
+    request(&mut controller, "terminal.host.handshake", json!({}));
+    let script = "for i in $(seq 1 60); do printf '\\033]8;;https://example.test/%s/%060000d\\033\\\\x\\033]8;;\\033\\\\\\n' $i 0; done; sleep 30";
+    let id = request(
+        &mut controller,
+        "terminal.process.spawn",
+        json!({ "command": "/bin/sh", "args": ["-c", script], "cols": 80, "rows": 70 }),
+    )["process_id"]
+        .clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !request(
+        &mut controller,
+        "terminal.process.output",
+        json!({ "process_id": id }),
+    )["screen"]
+        .as_str()
+        .unwrap()
+        .contains(&"x\n".repeat(59))
+    {
+        assert!(Instant::now() < deadline, "the links were printed");
+        thread::sleep(Duration::from_millis(20));
+    }
+    request(
+        &mut controller,
+        "terminal.process.subscribe",
+        json!({ "process_id": id }),
+    );
+    let lifecycle = next_lifecycle(&mut controller);
+    assert_eq!(lifecycle["event"], "stream_failed", "{lifecycle}");
+    assert_eq!(lifecycle["process_id"], id);
+    assert!(lifecycle["bytes"].as_u64().unwrap() > lifecycle["limit"].as_u64().unwrap());
+    assert_eq!(
+        request(&mut controller, "terminal.ping", json!({}))["ok"],
+        true
+    );
+    // A smaller terminal still streams alongside it.
+    let (params, _) = reading_command();
+    let other = request(&mut controller, "terminal.process.spawn", params)["process_id"].clone();
+    request(
+        &mut controller,
+        "terminal.process.subscribe",
+        json!({ "process_id": other }),
+    );
+    assert_eq!(
+        request(&mut controller, "terminal.ping", json!({}))["ok"],
+        true
+    );
+}

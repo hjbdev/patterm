@@ -136,6 +136,8 @@ async fn subscribe(
             process_id,
             controlling: false,
             resized: false,
+            cols: None,
+            rows: None,
         });
     }
     // A client can already subscribe to this process as an agent. A refused
@@ -144,28 +146,43 @@ async fn subscribe(
     let controlling = caller.sockets.subscribe(caller.client, &process_id)?;
     let sized = request.size.filter(|_| controlling);
     let subscribed = async {
-        if let Some(size) = &sized {
-            resize(&terminals, &process_id, size).await?;
-        }
+        let applied = match &sized {
+            Some(size) => Some(resize(&terminals, &process_id, size).await?),
+            None => None,
+        };
         // The host refuses an unknown terminal, which also checks the ID.
-        sync(&terminals, &caller.sockets, &process_id).await
+        sync(&terminals, &caller.sockets, &process_id).await?;
+        Ok::<_, laravel::Error>(applied)
     }
     .await;
-    if let Err(error) = subscribed {
-        if !held {
-            caller.sockets.unsubscribe(caller.client, &process_id);
+    let applied = match subscribed {
+        Ok(applied) => applied,
+        Err(error) => {
+            if !held {
+                caller.sockets.unsubscribe(caller.client, &process_id);
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
+    let dimension = |name: &str| {
+        applied
+            .as_ref()
+            .and_then(|applied| applied.get(name)?.as_u64())
+            .and_then(|value| u16::try_from(value).ok())
+    };
     Ok(TerminalSubscribed {
         ok: true,
         process_id,
         controlling,
         resized: sized.is_some(),
+        cols: dimension("cols"),
+        rows: dimension("rows"),
     })
 }
 
-/// Sizes a terminal, within 1 to 1000 cells and pixels.
+/// Sizes a terminal, within 1 to 1000 cells and pixels a side. The host
+/// shrinks a size past its cell limit, keeping the shape, and replies with
+/// the `cols` and `rows` it took.
 async fn resize(
     terminals: &Terminals,
     process_id: &str,

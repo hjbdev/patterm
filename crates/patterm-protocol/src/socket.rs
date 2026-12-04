@@ -55,6 +55,10 @@ pub enum ServerEvent {
     TerminalControl(ControlChange),
     /// A terminal's mouse reporting changed. Sent to its subscribers.
     TerminalLifecycle(TerminalMouseMode),
+    /// A terminal's screen was too large to send, so the host stopped
+    /// streaming it. Sent to its subscribers, which subscribe again to retry.
+    #[serde(rename = "terminal-lifecycle")]
+    TerminalStreamFailed(TerminalStreamFailed),
     /// Text a terminal program copied (OSC 52). Sent only to the client
     /// controlling the terminal, since it acts on that person's clipboard.
     TerminalClientRequest(TerminalClipboard),
@@ -80,6 +84,16 @@ pub struct TerminalMouseMode {
     /// Always `mouse_mode`.
     pub event: String,
     pub mouse: MouseReporting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "socket.ts")]
+pub struct TerminalStreamFailed {
+    pub process_id: String,
+    /// Always `stream_failed`.
+    pub event: String,
+    pub message: String,
 }
 
 /// Which mouse events the terminal program asked for.

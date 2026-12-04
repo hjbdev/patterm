@@ -40,6 +40,16 @@ const FOCUS_SYNC_INTERVAL: Duration = Duration::from_millis(100);
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_millis(8);
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(2);
 const MAX_FRAME_INTERVAL: Duration = Duration::from_millis(200);
+/// The most cells a terminal may have, such as 346×346 or 1000×120. A
+/// snapshot costs 16 bytes a cell, so the largest is about 1.83 MiB. Two
+/// fit in a browser's 4 MiB send queue, as after a resize straight after
+/// subscribing, and both bounds stay well under the host's 8 MiB output.
+const MAX_CELLS: u32 = 120_000;
+/// The largest damage frame sent: a full snapshot plus about 80 KB of
+/// hyperlinks. Each link span can add up to 64 KiB, so a frame past this
+/// stops its terminal's stream instead of overflowing either bound above
+/// and dropping every terminal with it.
+const MAX_DAMAGE_FRAME_BYTES: usize = 2_000_000;
 const TERMINAL_FOREGROUND: Rgb = Rgb {
     r: 0xfa,
     g: 0xfa,
@@ -267,8 +277,10 @@ impl TerminalManager {
             .and_then(Value::as_str)
             .unwrap_or("terminal")
             .to_string();
-        let cols = optional_u16(&params, "cols", 100).max(2);
-        let rows = optional_u16(&params, "rows", 30).max(1);
+        let (cols, rows) = fit_area(
+            optional_u16(&params, "cols", 100).max(2),
+            optional_u16(&params, "rows", 30).max(1),
+        );
         let cell_width = optional_u16(&params, "cell_width", 8).max(1);
         let cell_height = optional_u16(&params, "cell_height", 16).max(1);
         let cwd = params.get("cwd").and_then(Value::as_str).map(PathBuf::from);
@@ -430,8 +442,10 @@ impl TerminalManager {
 
     pub fn resize(&mut self, params: Value) -> Result<Value> {
         let process_id = required_string(&params, "process_id")?;
-        let cols = optional_u16(&params, "cols", 100).max(2);
-        let rows = optional_u16(&params, "rows", 30).max(1);
+        let (cols, rows) = fit_area(
+            optional_u16(&params, "cols", 100).max(2),
+            optional_u16(&params, "rows", 30).max(1),
+        );
         let cell_width = optional_u16(&params, "cell_width", 8).max(1);
         let cell_height = optional_u16(&params, "cell_height", 16).max(1);
         let resize_seq = optional_u32(&params, "resize_seq", 0);
@@ -994,7 +1008,7 @@ impl TerminalManager {
                     if session.damage_subscribed {
                         let payload = session.damage_payload(&event.process_id)?;
                         if !payload.is_empty() {
-                            write_frame(writer, FRAME_TERMINAL_DAMAGE, &payload)?;
+                            session.send_damage(writer, &event.process_id, &payload)?;
                         }
                     }
                 }
@@ -1500,9 +1514,35 @@ impl TerminalSession {
         if payload.is_empty() {
             return Ok(());
         }
+        self.send_damage(writer, process_id, &payload)
+    }
 
-        write_frame(writer, FRAME_TERMINAL_DAMAGE, &payload)?;
-        Ok(())
+    /// Sends a damage frame, or, past [`MAX_DAMAGE_FRAME_BYTES`], stops
+    /// streaming this terminal and says why. Its subscribers subscribe
+    /// again to retry, which starts from a snapshot.
+    fn send_damage<W: Write>(
+        &mut self,
+        writer: &mut W,
+        process_id: &str,
+        payload: &[u8],
+    ) -> Result<()> {
+        if payload.len() <= MAX_DAMAGE_FRAME_BYTES {
+            write_frame(writer, FRAME_TERMINAL_DAMAGE, payload)?;
+            return Ok(());
+        }
+        self.damage_subscribed = false;
+        self.frame_dirty = false;
+        self.frame_deadline = None;
+        self.next_frame_kind = TerminalFrameKind::Snapshot;
+        write_lifecycle_frame(
+            writer,
+            serde_json::json!({
+                "process_id": process_id,
+                "event": "stream_failed",
+                "bytes": payload.len(),
+                "limit": MAX_DAMAGE_FRAME_BYTES,
+            }),
+        )
     }
 
     fn damage_payload(&mut self, process_id: &str) -> Result<Vec<u8>> {
@@ -2062,6 +2102,30 @@ fn program_for_command_line(command: &str) -> String {
 #[cfg(not(windows))]
 fn program_for_command_line(command: &str) -> String {
     command.to_string()
+}
+
+/// `cols` × `rows`, or the largest size of about the same shape within
+/// [`MAX_CELLS`].
+fn fit_area(cols: u16, rows: u16) -> (u16, u16) {
+    let area = u32::from(cols) * u32::from(rows);
+    if area <= MAX_CELLS {
+        return (cols, rows);
+    }
+    let scale = (f64::from(MAX_CELLS) / f64::from(area)).sqrt();
+    // Truncation keeps the product within the cap; the loop covers
+    // rounding in the square root.
+    let mut fitted = (
+        ((f64::from(cols) * scale) as u16).max(2),
+        ((f64::from(rows) * scale) as u16).max(1),
+    );
+    while u32::from(fitted.0) * u32::from(fitted.1) > MAX_CELLS {
+        if u32::from(fitted.0) * u32::from(rows) >= u32::from(fitted.1) * u32::from(cols) {
+            fitted.0 -= 1;
+        } else {
+            fitted.1 -= 1;
+        }
+    }
+    fitted
 }
 
 fn optional_u16(params: &Value, key: &str, default: u16) -> u16 {

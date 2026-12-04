@@ -30,6 +30,9 @@ const PROTOCOL_VERSION: u32 = 1;
 #[cfg(not(unix))]
 const POLL_INTERVAL: Duration = Duration::from_millis(4);
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// A reply past this is replaced by an error, so one request can't
+/// overflow [`MAX_OUTPUT_BYTES`] and drop the controller.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const IO_BUDGET: usize = 64 * 1024;
 const FLUSH_BUDGET: usize = 2 * 1024 * 1024;
@@ -108,11 +111,14 @@ pub fn run(path: &Path, host_id: &str) -> Result<()> {
                 }
                 Err(error) => CoreResponse::error(None, error),
             };
-            write_frame(
-                &mut transport,
-                FRAME_CONTROL_RESPONSE,
-                &serde_json::to_vec(&response)?,
-            )?;
+            let mut encoded = serde_json::to_vec(&response)?;
+            if encoded.len() > MAX_RESPONSE_BYTES {
+                encoded = serde_json::to_vec(&CoreResponse::error(
+                    response.id,
+                    "The terminal's reply was too large to send".to_owned(),
+                ))?;
+            }
+            write_frame(&mut transport, FRAME_CONTROL_RESPONSE, &encoded)?;
             if shutdown && response.error.is_none() {
                 transport.flush()?;
                 return Ok(());

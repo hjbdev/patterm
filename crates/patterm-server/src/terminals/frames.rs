@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use laravel::container::Inject;
-use patterm_protocol::socket::{MouseReporting, ServerEvent, TerminalClipboard, TerminalMouseMode};
+use patterm_protocol::socket::{
+    MouseReporting, ServerEvent, TerminalClipboard, TerminalMouseMode, TerminalStreamFailed,
+};
 use serde::Deserialize;
 use tokio::sync::{Notify, mpsc};
 
@@ -33,6 +35,7 @@ struct Lifecycle {
     activity: Option<String>,
     mouse: Option<MouseReporting>,
     text: Option<String>,
+    bytes: Option<u64>,
 }
 
 /// Runs until every host connection has closed. Call it inside the
@@ -75,6 +78,25 @@ pub async fn consume(
                     mouse: lifecycle.mouse.unwrap_or_default(),
                 }),
             ),
+            // Only this terminal stopped; its subscribers hear why.
+            ("stream_failed", _) => {
+                let megabytes = lifecycle.bytes.unwrap_or_default() as f64 / 1_000_000.0;
+                tracing::warn!(
+                    process_id = lifecycle.process_id,
+                    megabytes,
+                    "a terminal's screen was too large to send"
+                );
+                sockets.send_to_subscribers(
+                    &lifecycle.process_id,
+                    &ServerEvent::TerminalStreamFailed(TerminalStreamFailed {
+                        process_id: lifecycle.process_id.clone(),
+                        event: lifecycle.event.clone(),
+                        message: format!(
+                            "This terminal's screen ({megabytes:.1} MB) was too large to send, so it stopped updating here. Reopen the terminal to try again"
+                        ),
+                    }),
+                );
+            }
             ("clipboard", _) => {
                 if let Some(text) = lifecycle.text {
                     sockets.send_to_controller(
