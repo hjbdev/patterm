@@ -124,6 +124,10 @@ struct Inner {
     manifest: Manifest,
     current: Mutex<InstallState>,
     operation: Mutex<Option<Arc<Operation>>>,
+    /// A test pause inside the bounded installed probe, so the ordering
+    /// between a probe and the guarded slot transition can be observed.
+    #[cfg(test)]
+    probe: Mutex<Option<Callback>>,
 }
 
 pub struct Installer {
@@ -153,6 +157,8 @@ impl Installer {
                 manifest,
                 current: Mutex::new(current),
                 operation: Mutex::new(None),
+                #[cfg(test)]
+                probe: Mutex::new(None),
             }),
         }
     }
@@ -255,6 +261,15 @@ impl Installer {
 
 impl Inner {
     fn installed(&self) -> bool {
+        #[cfg(test)]
+        if let Some(probe) = self
+            .probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            probe();
+        }
         installed_on_disk(&self.directory, &self.path, &self.manifest)
     }
 
@@ -539,10 +554,17 @@ impl Inner {
     }
 
     /// Settles an operation whose worker was dropped before it could finish,
-    /// including one that was never polled. The slot is released only when it
-    /// still names this operation, and the abort is stored for current and
-    /// late followers alike.
+    /// including one that was never polled. The bounded disk probe runs first,
+    /// while this operation still owns the slot; the terminal state and the
+    /// release then happen together under one identity check, so a retry
+    /// cannot start and be overwritten by a stale abort. Callbacks run after
+    /// the lock, and the abort is stored for current and late followers.
     fn abort(&self, operation: &Arc<Operation>) {
+        let state = if self.installed() {
+            InstallState::Installed
+        } else {
+            InstallState::Absent
+        };
         let owned = {
             let mut slot = self
                 .operation
@@ -553,18 +575,25 @@ impl Inner {
                 .is_some_and(|current| Arc::ptr_eq(current, operation))
             {
                 slot.take();
+                *self
+                    .current
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
                 true
             } else {
                 false
             }
         };
         if owned {
-            let state = if self.installed() {
-                InstallState::Installed
-            } else {
-                InstallState::Absent
-            };
-            self.set(state, operation);
+            let callbacks = operation
+                .callbacks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            for callback in callbacks {
+                // A UI callback must not take the shared worker down with it.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
+            }
         }
         operation
             .done
@@ -1500,5 +1529,69 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(std::fs::read(installer.path()).expect("model"), body);
         assert!(installer.installed());
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_retry_cannot_start_before_the_aborted_state_is_settled() {
+        use std::sync::mpsc;
+
+        let directory = tempfile::tempdir().expect("directory");
+        let installer = installer(
+            directory.path(),
+            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
+        );
+        let app = application();
+        app.scope(async || {
+            let aborted = operation();
+            *installer.inner.operation.lock().expect("slot") = Some(Arc::clone(&aborted));
+            *installer.inner.current.lock().expect("state") = InstallState::Downloading {
+                received_bytes: 1,
+                total_bytes: 2,
+            };
+            let (reached, reached_rx) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            *installer.inner.probe.lock().expect("probe") = Some(Arc::new(move || {
+                let _ = reached.send(());
+                let _ = release_rx.lock().expect("release").recv();
+            }));
+            let inner = Arc::clone(&installer.inner);
+            let operation = Arc::clone(&aborted);
+            let abort = std::thread::spawn(move || inner.abort(&operation));
+            reached_rx.recv().expect("the abort reached its probe");
+            // The slot must still name the aborting operation, so a request
+            // arriving during the probe joins it instead of creating a retry
+            // that the old ordering could overwrite after releasing the slot.
+            let shared = installer.begin(Arc::new(|| {}));
+            assert!(
+                Arc::ptr_eq(&shared, &aborted),
+                "a retry must not start before the aborted state settles"
+            );
+            let _ = release.send(());
+            abort.join().expect("abort");
+            assert!(installer.inner.operation.lock().expect("slot").is_none());
+            assert_eq!(installer.state(), InstallState::Absent);
+            let receiver = aborted.done.subscribe();
+            assert!(
+                matches!(
+                    receiver.borrow().as_ref().cloned(),
+                    Some(Err(InstallError::Aborted))
+                ),
+                "the abort is stored"
+            );
+            *installer.inner.probe.lock().expect("probe") = None;
+            // With the slot settled, a new explicit request starts its own
+            // operation rather than reusing the abort.
+            let retry = installer.begin(Arc::new(|| {}));
+            assert!(!Arc::ptr_eq(&retry, &aborted));
+            retry.cancel.send_replace(true);
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                Installer::follow(retry.done.subscribe()),
+            )
+            .await
+            .expect("the retry settles");
+            assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
+        })
+        .await;
     }
 }
