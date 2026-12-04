@@ -218,8 +218,8 @@ impl Running {
             tracing::warn!("history's tasks were still running after {STOP_WAIT:?}");
         }
         let installer = self.semantic.installer().clone();
-        // A request could have started an install after `semantic.stop`.
-        installer.cancel();
+        // Idempotent: admission is already closed by `semantic.stop`.
+        installer.close();
         if tokio::time::timeout(STOP_WAIT, installer.settled())
             .await
             .is_err()

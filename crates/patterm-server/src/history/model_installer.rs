@@ -74,6 +74,8 @@ pub enum InstallError {
     Cancelled,
     #[error("the model install stopped before it finished")]
     Aborted,
+    #[error("the model installer is closed")]
+    Closed,
     #[error("the model download failed: {0}")]
     Http(String),
     #[error("the model download failed with HTTP {0}")]
@@ -118,12 +120,20 @@ struct Operation {
     callbacks: Arc<Mutex<Vec<Callback>>>,
 }
 
+#[derive(Default)]
+struct Slot {
+    operation: Option<Arc<Operation>>,
+    /// Closed once history stops, so a resolved service can never start a
+    /// later install.
+    closed: bool,
+}
+
 struct Inner {
     directory: PathBuf,
     path: PathBuf,
     manifest: Manifest,
     current: Mutex<InstallState>,
-    operation: Mutex<Option<Arc<Operation>>>,
+    operation: Mutex<Slot>,
     /// A test pause inside the bounded installed probe, so the ordering
     /// between a probe and the guarded slot transition can be observed.
     #[cfg(test)]
@@ -156,7 +166,7 @@ impl Installer {
                 path,
                 manifest,
                 current: Mutex::new(current),
-                operation: Mutex::new(None),
+                operation: Mutex::new(Slot::default()),
                 #[cfg(test)]
                 probe: Mutex::new(None),
             }),
@@ -194,17 +204,21 @@ impl Installer {
         if self.installed() {
             return Ok(());
         }
-        let operation = self.begin(Arc::new(changed));
+        let Some(operation) = self.begin(Arc::new(changed)) else {
+            return Err(InstallError::Closed);
+        };
         Self::follow(operation.done.subscribe()).await
     }
 
     /// Starts an install without waiting for it, for the owner's route. A
     /// valid install is left alone, and the work is owned by a Laravel task.
-    pub fn start(&self, changed: impl Fn() + Send + Sync + 'static) {
+    /// Returns whether an operation was begun (or joined); a closed installer
+    /// refuses even when the caller already holds this instance.
+    pub fn start(&self, changed: impl Fn() + Send + Sync + 'static) -> bool {
         if self.installed() {
-            return;
+            return false;
         }
-        let _ = self.begin(Arc::new(changed));
+        self.begin(Arc::new(changed)).is_some()
     }
 
     /// Waits until the install that is running now settles. Used when
@@ -215,6 +229,7 @@ impl Installer {
             .operation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .operation
             .as_ref()
             .map(|operation| operation.done.subscribe());
         let Some(mut done) = done else {
@@ -230,32 +245,50 @@ impl Installer {
         }
     }
 
-    /// Stops the shared install; the worker removes its partial file and
-    /// settles the state as `Absent`.
-    pub fn cancel(&self) {
-        let operation = self
-            .inner
-            .operation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(operation) = operation.as_ref() {
-            operation.cancel.send_replace(true);
-        }
-    }
-
-    fn begin(&self, changed: Callback) -> Arc<Operation> {
+    /// Closes admission and cancels the running install atomically, so a
+    /// request holding an already resolved service cannot begin after the
+    /// shutdown has started. Existing `cancel` and `settled` still work.
+    pub(crate) fn close(&self) {
         let mut slot = self
             .inner
             .operation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(operation) = slot.as_ref() {
+        slot.closed = true;
+        if let Some(operation) = slot.operation.as_ref() {
+            operation.cancel.send_replace(true);
+        }
+    }
+
+    /// Stops the shared install; the worker removes its partial file and
+    /// settles the state as `Absent`.
+    pub fn cancel(&self) {
+        let slot = self
+            .inner
+            .operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(operation) = slot.operation.as_ref() {
+            operation.cancel.send_replace(true);
+        }
+    }
+
+    fn begin(&self, changed: Callback) -> Option<Arc<Operation>> {
+        let mut slot = self
+            .inner
+            .operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.closed {
+            return None;
+        }
+        if let Some(operation) = slot.operation.as_ref() {
             operation
                 .callbacks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(changed);
-            return Arc::clone(operation);
+            return Some(Arc::clone(operation));
         }
         let (cancel, _) = watch::channel(false);
         let (done, _) = watch::channel::<Option<InstallResult>>(None);
@@ -264,7 +297,7 @@ impl Installer {
             done,
             callbacks: Arc::new(Mutex::new(vec![changed])),
         });
-        *slot = Some(Arc::clone(&operation));
+        slot.operation = Some(Arc::clone(&operation));
         drop(slot);
         // Report the download the caller just started before the worker
         // polls, as the TypeScript installer does, so a polling client keeps
@@ -286,7 +319,7 @@ impl Installer {
         drop(laravel::task::spawn(async move {
             inner.run(worker, guard).await;
         }));
-        operation
+        Some(operation)
     }
 
     async fn follow(mut done: watch::Receiver<Option<InstallResult>>) -> InstallResult {
@@ -613,10 +646,11 @@ impl Inner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if slot
+                .operation
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, operation))
             {
-                slot.take();
+                slot.operation.take();
                 *self
                     .current
                     .lock()
@@ -648,10 +682,11 @@ impl Inner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot
+            .operation
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, operation))
         {
-            slot.take();
+            slot.operation.take();
         }
         drop(slot);
         operation.done.send_replace(Some(result));
@@ -1374,7 +1409,7 @@ mod tests {
             .scope(async || {
                 // The worker is spawned but cannot run until this task
                 // yields, so the cancel lands with no receiver yet.
-                let operation = installer.begin(Arc::new(|| {}));
+                let operation = installer.begin(Arc::new(|| {})).expect("operation");
                 installer.cancel();
                 tokio::time::timeout(
                     Duration::from_secs(2),
@@ -1401,7 +1436,7 @@ mod tests {
         );
         application()
             .scope(async || {
-                let operation = installer.begin(Arc::new(|| {}));
+                let operation = installer.begin(Arc::new(|| {})).expect("operation");
                 wait_state(&installer, InstallState::Installed).await;
                 // The worker has finished and left its result in the watch;
                 // subscribing now must still receive it.
@@ -1456,7 +1491,7 @@ mod tests {
         );
         let first = operation();
         let second = operation();
-        *installer.inner.operation.lock().expect("slot") = Some(Arc::clone(&second));
+        installer.inner.operation.lock().expect("slot").operation = Some(Arc::clone(&second));
         drop(OperationGuard {
             inner: Arc::clone(&installer.inner),
             operation: Arc::clone(&first),
@@ -1468,6 +1503,7 @@ mod tests {
                 .operation
                 .lock()
                 .expect("slot")
+                .operation
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &second))
         );
@@ -1491,11 +1527,21 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let operation = runtime.block_on(app.scope(async || installer.begin(Arc::new(|| {}))));
+        let operation = runtime
+            .block_on(app.scope(async || installer.begin(Arc::new(|| {}))))
+            .expect("operation");
         // The worker was spawned but never polled; dropping the runtime drops
         // the future and its operation guard.
         drop(runtime);
-        assert!(installer.inner.operation.lock().expect("slot").is_none());
+        assert!(
+            installer
+                .inner
+                .operation
+                .lock()
+                .expect("slot")
+                .operation
+                .is_none()
+        );
         assert_eq!(installer.state(), InstallState::Absent);
         assert!(!installer.path().exists());
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1530,7 +1576,8 @@ mod tests {
         let operation = operation();
         let handle = app
             .scope(async || {
-                *installer.inner.operation.lock().expect("slot") = Some(Arc::clone(&operation));
+                installer.inner.operation.lock().expect("slot").operation =
+                    Some(Arc::clone(&operation));
                 let guard = OperationGuard {
                     inner: Arc::clone(&installer.inner),
                     operation: Arc::clone(&operation),
@@ -1552,7 +1599,15 @@ mod tests {
         assert!(!directory.path().join(MARKER).exists());
         assert!(marker_temps(directory.path()).is_empty());
         assert_eq!(installer.state(), InstallState::Absent);
-        assert!(installer.inner.operation.lock().expect("slot").is_none());
+        assert!(
+            installer
+                .inner
+                .operation
+                .lock()
+                .expect("slot")
+                .operation
+                .is_none()
+        );
         let result = tokio::time::timeout(
             Duration::from_secs(2),
             Installer::follow(operation.done.subscribe()),
@@ -1584,7 +1639,7 @@ mod tests {
         let app = application();
         app.scope(async || {
             let aborted = operation();
-            *installer.inner.operation.lock().expect("slot") = Some(Arc::clone(&aborted));
+            installer.inner.operation.lock().expect("slot").operation = Some(Arc::clone(&aborted));
             *installer.inner.current.lock().expect("state") = InstallState::Downloading {
                 received_bytes: 1,
                 total_bytes: 2,
@@ -1603,14 +1658,22 @@ mod tests {
             // The slot must still name the aborting operation, so a request
             // arriving during the probe joins it instead of creating a retry
             // that the old ordering could overwrite after releasing the slot.
-            let shared = installer.begin(Arc::new(|| {}));
+            let shared = installer.begin(Arc::new(|| {})).expect("joined");
             assert!(
                 Arc::ptr_eq(&shared, &aborted),
                 "a retry must not start before the aborted state settles"
             );
             let _ = release.send(());
             abort.join().expect("abort");
-            assert!(installer.inner.operation.lock().expect("slot").is_none());
+            assert!(
+                installer
+                    .inner
+                    .operation
+                    .lock()
+                    .expect("slot")
+                    .operation
+                    .is_none()
+            );
             assert_eq!(installer.state(), InstallState::Absent);
             let receiver = aborted.done.subscribe();
             assert!(
@@ -1623,7 +1686,7 @@ mod tests {
             *installer.inner.probe.lock().expect("probe") = None;
             // With the slot settled, a new explicit request starts its own
             // operation rather than reusing the abort.
-            let retry = installer.begin(Arc::new(|| {}));
+            let retry = installer.begin(Arc::new(|| {})).expect("retry");
             assert!(!Arc::ptr_eq(&retry, &aborted));
             retry.cancel.send_replace(true);
             let result = tokio::time::timeout(
@@ -1636,8 +1699,36 @@ mod tests {
         })
         .await;
     }
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_closed_installer_refuses_a_start_before_any_worker() {
+        let directory = tempfile::tempdir().expect("directory");
+        let body = b"never-fetched".to_vec();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (url, task) = stalled_server(hits.clone()).await;
+        let installer = installer(directory.path(), manifest(url, &body));
+        // Hold the instance as a resolved service would, then close it.
+        installer.close();
+        assert!(!installer.start(|| {}));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "no request may start");
+        assert_eq!(installer.state(), InstallState::Absent);
+        assert!(
+            installer
+                .inner
+                .operation
+                .lock()
+                .expect("slot")
+                .operation
+                .is_none()
+        );
+        assert!(!installer.path().exists());
+        let error = install(&installer).await.expect_err("closed install");
+        assert!(matches!(error, InstallError::Closed), "{error}");
+        task.abort();
+    }
+
     #[tokio::test]
-    async fn settled_waits_for_a_cancelled_install() {
+    async fn close_cancels_and_settles_a_running_install() {
         let directory = tempfile::tempdir().expect("directory");
         let body = b"a-download-that-keeps-writing".repeat(64);
         let hits = Arc::new(AtomicUsize::new(0));
@@ -1656,7 +1747,7 @@ mod tests {
             result = &mut install => panic!("the install returned early: {result:?}"),
             () = wait_hits(&hits, 1) => {}
         }
-        installer.cancel();
+        installer.close();
         let settled = tokio::time::timeout(Duration::from_secs(2), installer.settled());
         let (result, settled) = tokio::join!(&mut install, settled);
         settled.expect("the install settles before the deadline");

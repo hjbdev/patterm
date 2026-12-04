@@ -41,7 +41,7 @@ async fn install(
     ApiJson(_): ApiJson<SemanticModelRequest>,
 ) -> laravel::Result<Json<SemanticSearchStatus>> {
     let running = running().await?;
-    running.semantic.installer().start(|| {});
+    let _ = running.semantic.installer().start(|| {});
     Ok(Json(status(&running).await?))
 }
 
@@ -72,13 +72,7 @@ async fn status(running: &Running) -> laravel::Result<SemanticSearchStatus> {
 }
 
 fn model_status(installer: &Installer) -> SemanticModelStatus {
-    // A verified file wins over a stale progress state, as after a TypeScript
-    // install this process has not downloaded.
-    let install = if installer.installed() {
-        SemanticModelInstall::Installed
-    } else {
-        installer.state().into()
-    };
+    let install = install_status(installer.installed(), installer.state());
     SemanticModelStatus {
         label: MODEL_LABEL.to_owned(),
         quantization: MODEL_QUANTIZATION.to_owned(),
@@ -87,6 +81,20 @@ fn model_status(installer: &Installer) -> SemanticModelStatus {
         model_card_url: MODEL_CARD_URL.to_owned(),
         dimensions: MODEL_DIMENSIONS,
         install,
+    }
+}
+
+/// A verified file wins over a stale progress state, as after a TypeScript
+/// install this process has not downloaded. A cached `Installed` is not
+/// trusted once the disk check says otherwise; live progress and errors are
+/// reported as they are.
+fn install_status(installed: bool, state: InstallState) -> SemanticModelInstall {
+    if installed {
+        return SemanticModelInstall::Installed;
+    }
+    match state {
+        InstallState::Installed => SemanticModelInstall::Absent,
+        other => other.into(),
     }
 }
 
@@ -129,5 +137,54 @@ fn index_counts(counts: EmbeddingCounts) -> SemanticIndexCounts {
         failed: counts.failed,
         passages: counts.passages,
         last_error: counts.last_error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_installed_state_without_a_model_reads_as_absent() {
+        assert!(matches!(
+            install_status(false, InstallState::Installed),
+            SemanticModelInstall::Absent
+        ));
+        assert!(matches!(
+            install_status(
+                false,
+                InstallState::Downloading {
+                    received_bytes: 3,
+                    total_bytes: 5,
+                }
+            ),
+            SemanticModelInstall::Downloading {
+                received_bytes: 3,
+                total_bytes: 5,
+            }
+        ));
+        assert!(matches!(
+            install_status(false, InstallState::Verifying),
+            SemanticModelInstall::Verifying
+        ));
+        assert!(matches!(
+            install_status(
+                false,
+                InstallState::Error {
+                    error: "bad".to_owned(),
+                }
+            ),
+            SemanticModelInstall::Error { .. }
+        ));
+        // A verified file wins over an error left by an earlier attempt.
+        assert!(matches!(
+            install_status(
+                true,
+                InstallState::Error {
+                    error: "old".to_owned(),
+                }
+            ),
+            SemanticModelInstall::Installed
+        ));
     }
 }

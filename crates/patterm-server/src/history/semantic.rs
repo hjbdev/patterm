@@ -125,7 +125,9 @@ impl Semantic {
     /// Ends the embedding loop after the conversation it is embedding.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        self.installer.cancel();
+        // Close admission under the install slot before cancelling, so a
+        // request that already resolved this service cannot start one later.
+        self.installer.close();
         self.wake.notify_one();
     }
 
