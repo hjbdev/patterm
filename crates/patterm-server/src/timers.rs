@@ -1031,6 +1031,63 @@ async fn report_states(
     Ok(states)
 }
 
+/// An agent on a paired host, stored as `host_<uuid>:process_id`, answers
+/// a report timer only by messaging its owner. Its exit isn't seen here, so
+/// only the message or the rescue timeout fires the timer. A host no longer
+/// paired counts as missing.
+async fn remote_report_state(saved: &Saved, address: &str) -> laravel::Result<Watched> {
+    let peer = match address.split_once(':') {
+        Some((host_id, process_id)) => crate::pairing::hosts::peer(host_id)
+            .await?
+            .map(|peer| (peer, process_id)),
+        None => None,
+    };
+    let Some((peer, process_id)) = peer else {
+        return Ok(Watched::Missing {
+            process_id: address.to_owned(),
+        });
+    };
+    let label = format!("{}:{process_id}", peer.name);
+    let timer = &saved.timer;
+    #[derive(db::FromRow)]
+    struct Event {
+        metadata: String,
+        created_at: String,
+    }
+    let event = db::connection(APP_READ)?
+        .query(
+            "select metadata, created_at from timeline_events
+             where event_type = 'message.received' and created_at >= ?
+               and json_extract(metadata, '$.from_host_id') = ?
+               and json_extract(metadata, '$.from_process_id') = ?
+               and json_extract(metadata, '$.to_process_id') = ?
+               and json_extract(metadata, '$.delivery') is null
+             order by created_at asc limit 1",
+        )
+        .bind(iso_ms(timer.created_at_unix_ms))
+        .bind(&peer.host_id)
+        .bind(process_id)
+        .bind(timer.owner_process_id.as_deref().unwrap_or(""))
+        .select_one_as::<Event>()
+        .await?;
+    Ok(match event {
+        Some(event) => {
+            let metadata: Value = serde_json::from_str(&event.metadata).unwrap_or(Value::Null);
+            Watched::Messaged {
+                process_id: label.clone(),
+                name: label,
+                excerpt: excerpt(metadata["body"].as_str().unwrap_or_default()),
+                at: event.created_at,
+            }
+        }
+        None => Watched::Waiting {
+            process_id: label.clone(),
+            name: label,
+            activity: "remote".to_owned(),
+        },
+    })
+}
+
 /// A report since the owner last gave the process work, or a message to
 /// the owner since the timer started. Messages count so agents outside the
 /// owner's tree, which can't report to it, can still answer.
@@ -1040,10 +1097,7 @@ async fn report_state(
     message: Option<Message<'_>>,
 ) -> laravel::Result<Watched> {
     if process_id.contains(':') {
-        // An agent on a paired host (M7) answers only by messaging.
-        return Ok(Watched::Missing {
-            process_id: process_id.to_owned(),
-        });
+        return remote_report_state(saved, process_id).await;
     }
     let Some(row) = watched_process(process_id).await? else {
         return Ok(Watched::Missing {

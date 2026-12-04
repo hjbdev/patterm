@@ -123,6 +123,9 @@ impl Caller {
     /// A process the caller names, refused when it is outside the
     /// caller's projects. Workspace callers reach any that exists.
     pub async fn process_for(&self, process_id: &str) -> laravel::Result<String> {
+        // An ID written with this host's own name, as a peer's prompt
+        // would, is local.
+        let process_id = &crate::cross_host::local_process_id(process_id).await?;
         let project: Option<String> = db::connection(APP_READ)?
             .query("select project_id from processes where id = ?")
             .bind(process_id)

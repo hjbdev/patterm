@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::meta::{Identity, ProjectMeta};
 use crate::database::APP_READ;
 use crate::mcp::callers::bot_purview;
-use crate::mcp::listing::{self, Active, Listed};
+use crate::mcp::listing::{self, Active};
 use crate::mcp::{Call, Caller, Registry};
 
 pub fn register(registry: &mut Registry) {
@@ -48,23 +48,41 @@ async fn project_status(call: Call, args: StatusArgs) -> laravel::Result<Value> 
     };
     let processes =
         listing::project_status(project_id.as_deref(), caller.process_id.as_deref()).await?;
-    Ok(serde_json::to_value(Status {
+    let (remote, unavailable) =
+        super::hosts::remote_rows(caller, Some(&caller.project_id), json!({})).await?;
+    let mut processes = processes
+        .into_iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    processes.extend(remote);
+    // Another host's agents read without an identity here, as the
+    // TypeScript server's external caller.
+    let identity = if caller.session_role == "remote" {
+        json!({ "process_id": "", "name": "external", "role": "orchestrator", "project": null })
+    } else {
+        serde_json::to_value(Identity::of(caller))?
+    };
+    let mut status = serde_json::to_value(Status {
         project: match project_id.as_deref() {
             Some(project_id) => project_meta(project_id).await?,
             None => None,
         },
-        caller: Identity::of(caller),
+        caller: identity,
         current_process_id: caller.process_id.clone().unwrap_or_default(),
         processes,
-    })?)
+    })?;
+    if !unavailable.is_empty() {
+        status["unavailable_hosts"] = json!(unavailable);
+    }
+    Ok(status)
 }
 
 #[derive(Serialize)]
 struct Status {
     project: Option<ProjectMeta>,
-    caller: Identity,
+    caller: Value,
     current_process_id: String,
-    processes: Vec<Listed>,
+    processes: Vec<Value>,
 }
 
 async fn project_meta(project_id: &str) -> laravel::Result<Option<ProjectMeta>> {

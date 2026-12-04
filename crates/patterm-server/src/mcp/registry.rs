@@ -200,6 +200,10 @@ impl Tools {
         call: Call,
     ) -> laravel::Result<Box<RawValue>> {
         let tool = self.public(name, &call.caller)?;
+        // A read of an agent on a paired host runs there.
+        if let Some(routed) = super::tools::hosts::route(name, &args, &call.caller).await {
+            return Ok(serde_json::value::to_raw_value(&routed?)?);
+        }
         let result = tool.run(call, args).await?;
         if !tool.changes().is_empty() {
             DataChanged {

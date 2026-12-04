@@ -2,9 +2,8 @@
 //! `secret_write`. `browser_fill_secret` arrives with the browser service
 //! (see `secrets::browser_fill`).
 //!
-//! The TypeScript server also refused calls from a paired host's agents
-//! ("Secrets belong to agents on their own host"). Calls from other hosts
-//! arrive with peer v3 (M7), which must keep that refusal.
+//! A paired host's agents are refused, as on the TypeScript server, both
+//! here and by their absence from the peer method table.
 
 use std::collections::BTreeMap;
 
@@ -45,6 +44,7 @@ pub fn register(registry: &mut Registry) {
         )
         .reads()
         .handle(async |call: Call, _args: NoArgs| {
+            local_only(&call)?;
             let secrets = laravel::resolve::<Secrets>().await?;
             let session = secrets.live_session(&call.caller.session_id).await?;
             let listed: Vec<Value> = secrets.list(&session.id).await?.iter().map(view).collect();
@@ -139,8 +139,18 @@ fn api_key() -> Kind {
     Kind::ApiKey
 }
 
+/// Secrets belong to agents on this host, never another host's.
+fn local_only(call: &Call) -> laravel::Result<()> {
+    if call.caller.session_role == "remote" {
+        Err(refused("Secrets belong to agents on their own host"))
+    } else {
+        Ok(())
+    }
+}
+
 async fn request(call: Call, args: RequestArgs) -> laravel::Result<Value> {
     let tool = "secret_request";
+    local_only(&call)?;
     let purpose = js_trim(&args.purpose).to_owned();
     if purpose.is_empty() {
         return Err(invalid(tool, "purpose must be at least 1 character"));
@@ -280,6 +290,7 @@ fn default_run_seconds() -> i64 {
 
 async fn run(call: Call, args: RunArgs) -> laravel::Result<runner::RunResult> {
     let tool = "secret_run";
+    local_only(&call)?;
     if !(1..=20_000).contains(&args.command.encode_utf16().count()) {
         return Err(invalid(
             tool,
@@ -355,6 +366,7 @@ struct WriteArgs {
 
 async fn write(call: Call, args: WriteArgs) -> laravel::Result<Value> {
     let tool = "secret_write";
+    local_only(&call)?;
     if !(1..=4096).contains(&args.path.encode_utf16().count()) {
         return Err(invalid(tool, "path must be between 1 and 4096 characters"));
     }

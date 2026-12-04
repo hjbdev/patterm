@@ -53,4 +53,5 @@ pub fn register(registry: &mut Registry) {
     tools::secrets::register(registry);
     tools::browser::register(registry);
     tools::routines::register(registry);
+    tools::hosts::register(registry);
 }

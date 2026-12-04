@@ -222,10 +222,29 @@ async fn owner(call: &Call, owner_process_id: Option<&str>) -> laravel::Result<O
     }
 }
 
-async fn watched(call: &Call, watched: &[String]) -> laravel::Result<Vec<String>> {
+/// The watched processes, in the caller's scope. Report timers may watch
+/// agents on paired hosts, which answer by message; each is stored by its
+/// host's ID, so renaming the host keeps the watch.
+async fn watched(call: &Call, watched: &[String], report: bool) -> laravel::Result<Vec<String>> {
     let mut scoped = Vec::with_capacity(watched.len());
     for process_id in watched {
-        scoped.push(call.caller.process_for(process_id).await?);
+        let Some(remote) = crate::cross_host::parse_address(process_id).await? else {
+            scoped.push(call.caller.process_for(process_id).await?);
+            continue;
+        };
+        if !report {
+            return Err(refused(format!(
+                "Idle timers cannot watch {} on another host. Use timer_fire_when_reported_any, which fires when it messages you.",
+                remote.address
+            )));
+        }
+        if call.caller.has_workspace_scope() || call.caller.session_role == "remote" {
+            return Err(refused(
+                "Only agents in a linked project can watch agents on other hosts.",
+            ));
+        }
+        crate::cross_host::remote_project(&remote.host_id, &call.caller.project_id).await?;
+        scoped.push(format!("{}:{}", remote.host_id, remote.process_id));
     }
     Ok(scoped)
 }
@@ -246,7 +265,7 @@ async fn set(call: Call, args: Set) -> laravel::Result<Value> {
 
 async fn idle(call: Call, args: Watch, kind: TimerKind) -> laravel::Result<Value> {
     let owner = owner(&call, args.owner_process_id.as_deref()).await?;
-    let watched = watched(&call, &args.watched).await?;
+    let watched = watched(&call, &args.watched, false).await?;
     let timers = laravel::resolve::<Timers>().await?;
     let timer = timers
         .set_idle(
@@ -263,7 +282,7 @@ async fn idle(call: Call, args: Watch, kind: TimerKind) -> laravel::Result<Value
 
 async fn reported(call: Call, args: Watch, kind: TimerKind) -> laravel::Result<Value> {
     let owner = owner(&call, args.owner_process_id.as_deref()).await?;
-    let watched = watched(&call, &args.watched).await?;
+    let watched = watched(&call, &args.watched, true).await?;
     let timers = laravel::resolve::<Timers>().await?;
     let (timer, callback) = timers
         .set_report(

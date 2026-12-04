@@ -639,7 +639,7 @@ async fn list(call: Call, args: List) -> laravel::Result<Value> {
             "list_processes: pass a project_id; assistant_overview lists every project",
         ));
     };
-    let (processes, total) = page(
+    let (local, total) = page(
         &project_id,
         args.kind.as_deref(),
         args.status == ListStatus::Running,
@@ -647,6 +647,21 @@ async fn list(call: Call, args: List) -> laravel::Result<Value> {
         args.limit,
     )
     .await?;
+    let mut arguments = json!({ "status": args.status, "limit": args.limit });
+    if let Some(kind) = &args.kind {
+        arguments["kind"] = json!(kind);
+    }
+    let (remote, unavailable) =
+        super::hosts::remote_rows(caller, Some(&project_id), arguments).await?;
+    let total = total + remote.len() as i64;
+    let mut processes = local
+        .into_iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    for row in remote {
+        processes.push(row);
+    }
+    processes.truncate(args.limit.max(0) as usize);
     let mut reply = json!({
         "current_process_id": caller.process_id.clone().unwrap_or_default(),
         "processes": processes,
@@ -654,6 +669,9 @@ async fn list(call: Call, args: List) -> laravel::Result<Value> {
     let shown = reply["processes"].as_array().map_or(0, Vec::len) as i64;
     if total > shown {
         reply["omitted"] = json!(total - shown);
+    }
+    if !unavailable.is_empty() {
+        reply["unavailable_hosts"] = json!(unavailable);
     }
     Ok(reply)
 }

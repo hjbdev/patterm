@@ -7,6 +7,7 @@ pub mod conversation;
 pub mod coordination;
 pub mod figures;
 pub mod harness;
+pub mod hosts;
 pub mod memory;
 pub mod meta;
 pub mod processes;
