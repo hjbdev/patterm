@@ -71,7 +71,7 @@ pub use summary::{
 };
 pub use titles::SessionTitle;
 pub use usage::{RateLimit, RateLimitReading, SkillUses, ThreadRow, UsageGroup, UsageRow};
-pub use watch::{HistoryWatcher, SourceWatch, WatchOptions, WatchStatus};
+pub use watch::{HistoryWatcher, WatchOptions};
 pub use write::{NewConversation, NewMessage, Writer};
 
 #[derive(Debug, thiserror::Error)]

@@ -4,18 +4,15 @@
 //! nearest existing ancestor until it appears.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::ingest::{ImportRequest, Trigger};
-use crate::js;
 use crate::read::Provider;
-use crate::sources::{Source, SourceKind, path_string};
+use crate::sources::{Source, SourceKind};
 
 /// A changed root is checked again after this, in case it moved.
 const RESCAN_DELAY: Duration = Duration::from_secs(5);
@@ -40,33 +37,9 @@ impl Default for WatchOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SourceWatch {
-    pub provider: Provider,
-    pub path: String,
-    pub exists: bool,
-    pub watched_paths: Vec<String>,
-    pub missing: bool,
-    pub degraded: bool,
-    pub last_event_at: Option<String>,
-    pub last_scheduled_at: Option<String>,
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WatchStatus {
-    pub source_count: usize,
-    pub watched_path_count: usize,
-    pub missing_count: usize,
-    pub degraded_count: usize,
-    pub sources: Vec<SourceWatch>,
-}
-
 enum Signal {
     Changed(usize),
-    Failed(usize, String),
+    Failed(usize),
     Flush(Provider),
 }
 
@@ -74,7 +47,6 @@ enum Signal {
 /// with; the server queues them.
 pub struct HistoryWatcher {
     signals: mpsc::UnboundedSender<Signal>,
-    status: Arc<Mutex<Vec<SourceWatch>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -87,24 +59,17 @@ impl HistoryWatcher {
         options: WatchOptions,
     ) -> Self {
         let (signals, receiver) = mpsc::unbounded_channel();
-        let status = Arc::new(Mutex::new(Vec::new()));
         let mut state = State {
             watched: sources.into_iter().map(Watched::new).collect(),
             signals: signals.clone(),
-            status: status.clone(),
             imports,
             options,
         };
         for index in 0..state.watched.len() {
             state.install(index);
         }
-        state.publish();
         let task = tokio::spawn(state.run(receiver));
-        Self {
-            signals,
-            status,
-            task,
-        }
+        Self { signals, task }
     }
 
     /// Imports a provider's sources now, when an Integrated turn ends and its
@@ -112,24 +77,6 @@ impl HistoryWatcher {
     /// runs, since a harness can finish writing after it reports the end.
     pub fn flush(&self, provider: Provider) {
         let _ = self.signals.send(Signal::Flush(provider));
-    }
-
-    pub fn status(&self) -> WatchStatus {
-        let sources = self
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        WatchStatus {
-            source_count: sources.len(),
-            watched_path_count: sources
-                .iter()
-                .map(|source| source.watched_paths.len())
-                .sum(),
-            missing_count: sources.iter().filter(|source| source.missing).count(),
-            degraded_count: sources.iter().filter(|source| source.degraded).count(),
-            sources,
-        }
     }
 }
 
@@ -144,10 +91,6 @@ struct Watched {
     watcher: Option<RecommendedWatcher>,
     root: Option<PathBuf>,
     recursive: bool,
-    degraded: bool,
-    last_error: Option<String>,
-    last_event_at: Option<String>,
-    last_scheduled_at: Option<String>,
     import_at: Option<Instant>,
     pending_since: Option<Instant>,
     rescan_at: Option<Instant>,
@@ -160,10 +103,6 @@ impl Watched {
             watcher: None,
             root: None,
             recursive: false,
-            degraded: false,
-            last_error: None,
-            last_event_at: None,
-            last_scheduled_at: None,
             import_at: None,
             pending_since: None,
             rescan_at: None,
@@ -174,7 +113,6 @@ impl Watched {
 struct State {
     watched: Vec<Watched>,
     signals: mpsc::UnboundedSender<Signal>,
-    status: Arc<Mutex<Vec<SourceWatch>>>,
     imports: mpsc::UnboundedSender<ImportRequest>,
     options: WatchOptions,
 }
@@ -208,9 +146,6 @@ impl State {
                     if !watched.recursive || !Path::new(&watched.source.path).exists() {
                         watched.rescan_at = Some(now + RESCAN_DELAY);
                     }
-                    let stamp = Some(js::now_iso());
-                    watched.last_event_at.clone_from(&stamp);
-                    watched.last_scheduled_at = stamp;
                     let since = *watched.pending_since.get_or_insert(now);
                     let debounce = match (watched.source.kind, self.options.opencode_debounce) {
                         (SourceKind::OpencodeDb, Some(debounce)) => debounce,
@@ -219,12 +154,10 @@ impl State {
                     let latest = since + self.options.max_wait;
                     watched.import_at = Some((now + debounce).min(latest.max(now)));
                 }
-                Signal::Failed(index, error) => {
+                Signal::Failed(index) => {
                     let watched = &mut self.watched[index];
                     watched.watcher = None;
                     watched.root = None;
-                    watched.degraded = true;
-                    watched.last_error = Some(error);
                     watched.rescan_at = Some(now + RESCAN_DELAY);
                 }
                 Signal::Flush(provider) => {
@@ -236,7 +169,6 @@ impl State {
                     }
                 }
             }
-            self.publish();
         }
     }
 
@@ -253,7 +185,6 @@ impl State {
                 self.install(index);
             }
         }
-        self.publish();
     }
 
     fn request(&self, index: usize) {
@@ -289,7 +220,7 @@ impl State {
                 // Reads, including the importer's own, are not changes.
                 Ok(event) if matches!(event.kind, EventKind::Access(_)) => return,
                 Ok(_) => Signal::Changed(index),
-                Err(error) => Signal::Failed(index, error.to_string()),
+                Err(_) => Signal::Failed(index),
             };
             let _ = signals.send(signal);
         };
@@ -305,45 +236,10 @@ impl State {
                 watched.watcher = Some(watcher);
                 watched.root = Some(root);
                 watched.recursive = recursive;
-                watched.degraded = false;
-                watched.last_error = None;
             }
             // Watching is best effort; manual and startup imports still run.
-            Err(error) => {
-                watched.degraded = true;
-                watched.last_error = Some(error.to_string());
-            }
+            Err(_) => {}
         }
-    }
-
-    fn publish(&self) {
-        let sources = self
-            .watched
-            .iter()
-            .map(|watched| {
-                let exists = Path::new(&watched.source.path).exists();
-                SourceWatch {
-                    provider: watched.source.provider,
-                    path: watched.source.path.clone(),
-                    exists,
-                    watched_paths: watched
-                        .root
-                        .as_deref()
-                        .map(path_string)
-                        .into_iter()
-                        .collect(),
-                    missing: !exists,
-                    degraded: watched.degraded,
-                    last_event_at: watched.last_event_at.clone(),
-                    last_scheduled_at: watched.last_scheduled_at.clone(),
-                    last_error: watched.last_error.clone(),
-                }
-            })
-            .collect();
-        *self
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = sources;
     }
 }
 
