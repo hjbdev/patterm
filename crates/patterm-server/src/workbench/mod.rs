@@ -210,6 +210,7 @@ impl Workbench {
                 project: WorkbenchProject {
                     context_revision: revisions.get(&project.id).copied().unwrap_or_default(),
                     project,
+                    remotes: Vec::new(),
                 },
                 project_sessions,
             });

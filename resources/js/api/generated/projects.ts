@@ -47,9 +47,15 @@ path: string,
  */
 logo: string | null, kind: ProjectKind,
 /**
+<<<<<<< HEAD
  * Snoozed until this time, holding its notifications.
  */
 snoozedUntil: string | null, };
+=======
+ * The paired host the project is on; absent for this host's own.
+ */
+host?: string, };
+>>>>>>> 914fd0f1 (feat(protocol): mark paired hosts' projects, processes and worktrees)
 
 export type ProjectKind = "workspace" | "personal";
 

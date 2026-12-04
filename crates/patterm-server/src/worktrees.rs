@@ -36,6 +36,7 @@ impl From<Row> for Worktree {
             repo_path: row.repo_path,
             worktree_path: row.worktree_path,
             branch: row.branch,
+            host: None,
         }
     }
 }

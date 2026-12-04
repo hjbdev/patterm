@@ -12,6 +12,10 @@ pub struct Worktree {
     pub repo_path: String,
     pub worktree_path: String,
     pub branch: Option<String>,
+    /// The paired host it's on; absent for this host's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host: Option<String>,
 }
 
 /// `POST /api/projects/{id}/worktrees`: a new worktree on a new branch,

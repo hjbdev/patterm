@@ -3,7 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
 /// A project the owner works in.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "projects.ts")]
 pub struct Project {
@@ -16,9 +16,13 @@ pub struct Project {
     pub kind: ProjectKind,
     /// Snoozed until this time, holding its notifications.
     pub snoozed_until: Option<String>,
+    /// The paired host the project is on; absent for this host's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
 #[ts(export_to = "projects.ts")]
 pub enum ProjectKind {

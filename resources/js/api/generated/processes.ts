@@ -43,7 +43,11 @@ ptyProcessId: string | null,
 /**
  * The worktree it started in, while the project keeps it.
  */
-worktreeId: string | null, autoRestart: boolean, exitedAt: string | null, exitCode: number | null, };
+worktreeId: string | null, autoRestart: boolean, exitedAt: string | null, exitCode: number | null,
+/**
+ * The paired host that runs it; absent for this host's own.
+ */
+host?: string, };
 
 export type ProcessKind = "command" | "agent";
 

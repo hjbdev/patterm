@@ -84,6 +84,7 @@ impl Row {
             auto_restart: self.auto_restart,
             exited_at: self.exited_at,
             exit_code: self.exit_code,
+            host: None,
         })
     }
 

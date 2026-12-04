@@ -32,6 +32,10 @@ export type LinkWorktree = { worktree_path: string, repo_path?: string,
  */
 branch?: string | null, };
 
-export type Worktree = { id: string, repoPath: string, worktreePath: string, branch: string | null, };
+export type Worktree = { id: string, repoPath: string, worktreePath: string, branch: string | null,
+/**
+ * The paired host it's on; absent for this host's own.
+ */
+host?: string, };
 
 export type WorktreeList = { worktrees: Array<Worktree>, };

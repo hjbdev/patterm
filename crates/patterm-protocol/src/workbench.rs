@@ -26,13 +26,14 @@ pub struct WorkbenchSnapshot {
 }
 
 /// A project and what clients show inside it.
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "workbench.ts")]
 pub struct ProjectWorkbench {
     pub project: WorkbenchProject,
     /// Agent sessions running, ended within the last day, or behind a
     /// running agent, oldest first.
+    #[serde(default)]
     pub project_sessions: Vec<SessionDto>,
     /// Shells and commands running, or ended within the last day.
     pub processes: Vec<Process>,
@@ -41,7 +42,7 @@ pub struct ProjectWorkbench {
     pub timers: Vec<Timer>,
 }
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "workbench.ts")]
 pub struct WorkbenchProject {
@@ -49,6 +50,22 @@ pub struct WorkbenchProject {
     pub project: Project,
     /// Counts writes to the project's context: todos, scratchpads, links
     /// and worktrees. Clients key cached context reads by it.
+    #[ts(type = "number")]
+    pub context_revision: i64,
+    /// Paired hosts' projects linked to this one, whose records it shows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<RemoteProject>>", optional)]
+    pub remotes: Vec<RemoteProject>,
+}
+
+/// A paired host's project linked to one of this host's.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "workbench.ts")]
+pub struct RemoteProject {
+    pub host: String,
+    /// Qualified with the host's name.
+    pub project_id: String,
     #[ts(type = "number")]
     pub context_revision: i64,
 }
@@ -261,6 +278,10 @@ pub struct SessionDto {
     pub reasoning: Option<String>,
     pub started_at: String,
     pub exited_at: Option<String>,
+    /// The paired host that runs it; absent for this host's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host: Option<String>,
 }
 
 /// Shown once the turn that asked has finished.
