@@ -629,11 +629,12 @@ async fn serve() -> anyhow::Result<u8> {
     if drained.1.is_err() {
         tracing::warn!("bot launches were still under way at shutdown");
     }
-    lifecycle.begin_stopping();
-    // The same synchronous transition closes model-install admission, before
-    // the first awaited drain. A request that already resolved history is
-    // refused by the installer slot; history.stop still cancels and settles.
+    // Close model-install admission before publishing the stopping flag and
+    // before the first awaited drain, so a Tokio worker that sees `stopping`
+    // cannot acquire the slot in between. history.stop still cancels and
+    // settles.
     history.close_install();
+    lifecycle.begin_stopping();
     mcp_socket.stop();
     // Other hosts reconnect when this one returns.
     application.scope(async || peers.stop()).await;
