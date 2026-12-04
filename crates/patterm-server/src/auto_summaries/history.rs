@@ -3,6 +3,9 @@
 //! writes that move that cursor. History is read in one snapshot; the cursor
 //! and recap live in app.db's `auto_summary_memory`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
 use laravel::db;
 use patterm_harness::auto_summary::{
     SUMMARY_INPUT_BYTES, SUMMARY_SYSTEM_PROMPT, SummaryContext, SummaryCoverage, SummaryMemory,
@@ -10,6 +13,7 @@ use patterm_harness::auto_summary::{
 };
 pub use patterm_history::SummaryIdentity;
 use patterm_history::{History, SummaryCursor, SummaryMask, SummarySeed, SummarySource};
+use patterm_protocol::auto_summaries::AutoSummarySettings;
 
 use crate::database::APP;
 
@@ -106,6 +110,8 @@ impl SummaryState {
 /// state and cursor stay private so a caller cannot persist a mixed batch.
 pub struct SummaryBatch {
     thread: SummaryThread,
+    prepared_session: String,
+    prepared_resume: Option<String>,
     context: SummaryContext,
     text: String,
     cursor: SummaryCursor,
@@ -156,6 +162,178 @@ impl SummaryThread {
     }
 }
 
+/// The process and session a prepared batch belongs to. The caller resolves
+/// these from its own thread query and supplies them with the settings
+/// snapshot it captured before the provider call.
+#[derive(Clone, Copy, Debug)]
+pub struct SummaryTarget<'a> {
+    pub process_id: &'a str,
+    pub session_id: &'a str,
+    pub harness: &'a str,
+    pub resume_id: Option<&'a str>,
+}
+
+/// One prepared result waiting for ordered admission. Facts name the exact
+/// thread and the revision observed at preparation; the result rides in a
+/// single-use cell, so queue diagnostics keep only scalars.
+#[derive(Clone)]
+pub struct SummaryAdmission {
+    facts: Box<SummaryAdmissionFacts>,
+    result: Arc<Mutex<Option<SummaryResult>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct SummaryAdmissionFacts {
+    project_id: String,
+    process_id: String,
+    session_id: String,
+    provider: String,
+    source: SummarySource,
+    harness: String,
+    resume_id: Option<String>,
+    settings: AutoSummarySettings,
+    settings_updated_at: Option<String>,
+    revision: i64,
+    cursor: SummaryCursor,
+    origin: String,
+}
+
+impl std::fmt::Debug for SummaryAdmission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SummaryAdmission")
+            .field("project_id", &self.facts.project_id)
+            .field("process_id", &self.facts.process_id)
+            .field("provider", &self.facts.provider)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Equality is for the queue's action shape only; the payload cell is
+/// deliberately ignored.
+impl PartialEq for SummaryAdmission {
+    fn eq(&self, other: &Self) -> bool {
+        self.facts.project_id == other.facts.project_id
+            && self.facts.process_id == other.facts.process_id
+            && self.facts.session_id == other.facts.session_id
+            && self.facts.provider == other.facts.provider
+            && self.facts.source.native_id == other.facts.source.native_id
+            && self.facts.revision == other.facts.revision
+    }
+}
+
+impl Eq for SummaryAdmission {}
+
+impl SummaryAdmission {
+    /// Captures the immutable thread and settings facts with the parsed
+    /// result. The caller must not hold an APP writer or history snapshot;
+    /// admission re-reads both through the history queue. None when `target`
+    /// is not the session the batch was prepared for.
+    pub fn from_batch(
+        batch: &SummaryBatch,
+        target: SummaryTarget<'_>,
+        settings: AutoSummarySettings,
+        settings_updated_at: Option<String>,
+        result: SummaryResult,
+    ) -> Option<Self> {
+        // The target must be the session the batch was prepared for, even if
+        // a later relink leaves the same native source. The harness is the
+        // history provider it was prepared from.
+        if target.session_id != batch.prepared_session
+            || target.resume_id != batch.prepared_resume.as_deref()
+            || target.harness != batch.thread.source.provider
+        {
+            return None;
+        }
+        let state = batch.thread.state();
+        let source = batch.thread.source();
+        Some(Self {
+            facts: Box::new(SummaryAdmissionFacts {
+                project_id: state.project_id.clone(),
+                process_id: target.process_id.to_owned(),
+                session_id: target.session_id.to_owned(),
+                provider: source.provider.clone(),
+                source: source.clone(),
+                harness: target.harness.to_owned(),
+                resume_id: target.resume_id.map(str::to_owned),
+                settings,
+                settings_updated_at,
+                revision: state.revision,
+                cursor: batch.cursor.clone(),
+                origin: state.origin.clone(),
+            }),
+            result: Arc::new(Mutex::new(Some(result))),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Cancels every clone, including one already waiting in the history
+    /// queue. Admission drops the result without a write.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn project_id(&self) -> &str {
+        &self.facts.project_id
+    }
+
+    pub(crate) fn process_id(&self) -> &str {
+        &self.facts.process_id
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.facts.session_id
+    }
+
+    pub(crate) fn provider(&self) -> &str {
+        &self.facts.provider
+    }
+
+    pub(crate) fn source(&self) -> &SummarySource {
+        &self.facts.source
+    }
+
+    pub(crate) fn harness(&self) -> &str {
+        &self.facts.harness
+    }
+
+    pub(crate) fn resume_id(&self) -> Option<&str> {
+        self.facts.resume_id.as_deref()
+    }
+
+    pub(crate) fn settings(&self) -> &AutoSummarySettings {
+        &self.facts.settings
+    }
+
+    pub(crate) fn settings_updated_at(&self) -> Option<&str> {
+        self.facts.settings_updated_at.as_deref()
+    }
+
+    pub(crate) fn revision(&self) -> i64 {
+        self.facts.revision
+    }
+
+    pub(crate) fn cursor(&self) -> &SummaryCursor {
+        &self.facts.cursor
+    }
+
+    pub(crate) fn origin(&self) -> &str {
+        &self.facts.origin
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn take_result(&self) -> Option<SummaryResult> {
+        self.result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
 /// The app-side history reader for one open history database.
 pub struct AutoSummaryHistory<'a> {
     history: &'a History,
@@ -187,7 +365,12 @@ impl<'a> AutoSummaryHistory<'a> {
         let Some(thread) = snapshot.load(identity).await? else {
             return Ok(None);
         };
-        snapshot.batch(&thread, context, mask).await
+        let Some(mut batch) = snapshot.batch(&thread, context, mask).await? else {
+            return Ok(None);
+        };
+        batch.prepared_session = identity.session_id.to_owned();
+        batch.prepared_resume = identity.resume_id.map(str::to_owned);
+        Ok(Some(batch))
     }
 
     /// Final result shape before persistence: clean, clip and mask every
@@ -446,28 +629,42 @@ impl SummarySnapshot<'_> {
         identity: &SummaryIdentity<'_>,
         batch: &SummaryBatch,
     ) -> laravel::Result<Option<(SummarySource, Coverage)>> {
-        if identity.project_id != batch.thread.project_id() {
+        self.revalidate_consumed(
+            batch.thread.project_id(),
+            identity,
+            batch.thread.source(),
+            &batch.cursor,
+            &batch.thread.state().origin,
+        )
+        .await
+    }
+
+    /// The same check from carried identity, source, cursor and origin, with
+    /// no batch prose. Admission uses it after the provider returns.
+    pub async fn revalidate_consumed(
+        &mut self,
+        project_id: &str,
+        identity: &SummaryIdentity<'_>,
+        source: &SummarySource,
+        cursor: &SummaryCursor,
+        origin: &str,
+    ) -> laravel::Result<Option<(SummarySource, Coverage)>> {
+        if identity.project_id != project_id {
             return Ok(None);
         }
         let Some(current) = self.source(identity).await? else {
             return Ok(None);
         };
-        let source = batch.thread.source();
         if current.provider != source.provider
             || current.native_id != source.native_id
             || current.conversation_id != source.conversation_id
-            || !self.history()?.valid(&current, &batch.cursor).await?
+            || !self.history()?.valid(&current, cursor).await?
         {
             return Ok(None);
         }
         Ok(Some((
             current.clone(),
-            Coverage::at(
-                &current,
-                batch.cursor.position,
-                batch.cursor.byte_offset,
-                &batch.thread.state().origin,
-            ),
+            Coverage::at(&current, cursor.position, cursor.byte_offset, origin),
         )))
     }
 
@@ -570,6 +767,8 @@ impl SummarySnapshot<'_> {
         }
         Ok(Some(SummaryBatch {
             thread: thread.clone(),
+            prepared_session: String::new(),
+            prepared_resume: None,
             context,
             text,
             cursor: page.cursor,

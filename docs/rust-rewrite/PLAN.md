@@ -410,10 +410,23 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   smaller-page retry remains admission work.
 - Save typed memory through the same mask before serialising recap, so raw
   result memory cannot reach persistence.
-- Result admission reuses the shared History-alert admission ordering across
-  whole import jobs, including prose publication. Do not add a second barrier.
-  Until that shared API is composable with the summary commit, leave admission
-  unwired.
+- Result admission is one private History queue action on the same ordering
+  as alert admission and whole import jobs, so there is no second barrier and
+  no APP writer or snapshot spans a provider call. The job re-reads the exact
+  source and consumed cursor, releases the WAL snapshot, then rechecks scope,
+  eligibility (enrollment, exact process/project/session, and a newer session
+  for the same native resume ID), settings and their write time, and the
+  stale/paused revision. The update's WHERE is the CAS. It commits the cursor
+  and recap together, and for complete or partial coverage replaces the
+  visible summary, status and title in the same APP transaction; catching up
+  advances the internal recap only. Admission reads the vault's ready values
+  on that writer transaction, shapes the parsed result again, folds title and
+  status before the bounded shape, and rejects an empty visible summary.
+  A shared cancellation token is rechecked before the writes and rolls back if
+  set; a batch binds its prepared session/resume/provider so a later relink
+  cannot retarget it. Events follow the commit and are best-effort; queue
+  diagnostics keep only scalars and a fixed text-free admission error. The
+  scheduler and provider wiring stay off.
 
 External MCP build notes (M0.3):
 - Built in M7: rmcp 3.12.1 supplies transports, the client handler and

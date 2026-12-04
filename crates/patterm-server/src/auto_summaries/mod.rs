@@ -12,12 +12,15 @@
 pub mod history;
 
 use laravel::db;
+use laravel::db::AnyTransaction;
+use patterm_history::{History, SummaryMask};
 use patterm_protocol::auto_summaries::{
     AutoSummaryDto, AutoSummarySettings, AutoSummarySettingsPatch, AutoSummaryStatus,
     SummaryProvider, SummaryProviderStatus,
 };
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::HarnessId;
+use serde_json::{Value, json};
 
 use crate::database::{APP, APP_READ};
 use crate::events::DataChanged;
@@ -146,6 +149,290 @@ fn merged(
 
 fn refused(message: String) -> laravel::Error {
     laravel::abort_with(laravel::http::StatusCode::UNPROCESSABLE_ENTITY, message)
+}
+
+/// The validated setting and its write time, captured before a provider call
+/// so a later save can be detected even when the value is unchanged.
+pub async fn settings_with_updated_at() -> laravel::Result<(AutoSummarySettings, Option<String>)> {
+    let (stored, updated) =
+        crate::settings::read_raw_with_updated_at(AutoSummarySettings::KEY).await?;
+    Ok((decode(stored), updated))
+}
+
+/// Admits one prepared result inside a whole history job: fresh history
+/// revalidation, then one APP writer transaction for the eligibility, stale
+/// CAS, cursor, recap and visible fields. The caller has already dropped its
+/// history and APP readers; no provider work runs here.
+pub(crate) async fn admit(
+    history: &History,
+    admission: &history::SummaryAdmission,
+) -> laravel::Result<Value> {
+    let unchanged = || json!({ "admitted": false, "visibleChanged": false, "titled": false });
+    let Some(result) = admission.take_result() else {
+        return Ok(unchanged());
+    };
+    if admission.cancelled() {
+        return Ok(unchanged());
+    }
+    let (stored, updated) =
+        crate::settings::read_raw_with_updated_at(AutoSummarySettings::KEY).await?;
+    if !same_settings(&decode(stored), updated.as_deref(), admission) || admission.cancelled() {
+        return Ok(unchanged());
+    }
+
+    // Fresh history first, then release the WAL snapshot before APP writes.
+    let summary = history::AutoSummaryHistory::new(history);
+    let identity = patterm_history::SummaryIdentity {
+        project_id: admission.project_id(),
+        provider: admission.provider(),
+        session_id: admission.session_id(),
+        resume_id: admission.resume_id(),
+    };
+    let coverage = {
+        let mut snapshot = summary.snapshot().await?;
+        match snapshot
+            .revalidate_consumed(
+                admission.project_id(),
+                &identity,
+                admission.source(),
+                admission.cursor(),
+                admission.origin(),
+            )
+            .await?
+        {
+            Some((_, coverage)) => coverage,
+            None => return Ok(unchanged()),
+        }
+    };
+    if admission.cancelled() {
+        return Ok(unchanged());
+    }
+
+    let secrets = laravel::resolve::<crate::secrets::Secrets>().await?;
+    let now = crate::time::now_iso();
+    let (admitted, visible_changed, titled) = db::transaction(async move |tx| {
+        // Settings can be saved again while the job waits. Re-read inside the
+        // writer so the comparison is against the row this commit keeps.
+        let (stored, updated) =
+            crate::settings::read_raw_with_updated_at_in(tx, AutoSummarySettings::KEY).await?;
+        let settings = decode(stored);
+        if !same_settings(&settings, updated.as_deref(), admission) || admission.cancelled() {
+            return Ok((false, false, false));
+        }
+        if !eligible(tx, admission).await? || admission.cancelled() {
+            return Ok((false, false, false));
+        }
+
+        // The operation's fresh mask, on the writer transaction that commits
+        // beside it. No provider call is in flight and no lock spans one.
+        let known = secrets.known_values_in(tx).await?;
+        let mask = SummaryMask::new(&known);
+        let mut result = result;
+        let raw_summary = result.summary.clone();
+        let raw_title = result.title.clone();
+        let raw_status = result.status.clone();
+        summary.shape_result(&mut result, &mask)?;
+        let Some(memory) = result.memory.clone() else {
+            return Err(no_recap());
+        };
+        let recap = serde_json::to_string(&memory)
+            .map_err(|_| laravel::Error::msg("Summary memory could not be stored."))?;
+        let visible = visible_summary(&raw_summary, &mask);
+        if visible.is_empty() {
+            return Err(empty_summary());
+        }
+        let status = raw_status
+            .as_deref()
+            .and_then(|text| one_line(text, &mask, 120));
+        let title = raw_title
+            .as_deref()
+            .and_then(|text| one_line(text, &mask, 80));
+        if admission.cancelled() {
+            return Ok((false, false, false));
+        }
+
+        // The update's WHERE is the stale/paused/revision CAS; no extra read.
+        let stored = tx
+            .query(
+                "update auto_summary_memory set position = ?, byte_offset = ?, prefix_hash = ?,
+                  message_hash = ?, recap = ?, revision = revision + 1, updated_at = ?,
+                  rebuild_end = case when ? >= rebuild_end and ? = 0 then null else rebuild_end end
+                 where project_id = ? and provider = ? and native_id = ? and revision = ?
+                  and stale = 0 and paused = 0",
+            )
+            .bind(admission.cursor().position)
+            .bind(admission.cursor().byte_offset)
+            .bind(&admission.cursor().prefix_hash)
+            .bind(&admission.cursor().message_hash)
+            .bind(&recap)
+            .bind(&now)
+            .bind(admission.cursor().position)
+            .bind(admission.cursor().byte_offset)
+            .bind(admission.project_id())
+            .bind(admission.provider())
+            .bind(&admission.source().native_id)
+            .bind(admission.revision())
+            .statement()
+            .await?
+            .rows_affected();
+        if stored == 0 {
+            return Ok((false, false, false));
+        }
+        if matches!(coverage, history::Coverage::CatchingUp) {
+            if admission.cancelled() {
+                return Err(cancelled());
+            }
+            return Ok((true, false, false));
+        }
+        tx.query(
+            "update processes set auto_summary = ?, auto_status = ?, auto_summary_at = ?,
+              auto_summary_provider = ?, auto_summary_model = ?, auto_summary_coverage = ?
+             where id = ?",
+        )
+        .bind(&visible)
+        .bind(status.as_deref())
+        .bind(&now)
+        .bind(settings.provider.as_str())
+        .bind(settings.models.of(settings.provider))
+        .bind(coverage.as_str())
+        .bind(admission.process_id())
+        .statement()
+        .await?;
+        let titled = if settings.titles {
+            match title.as_deref() {
+                Some(title) => {
+                    tx.query(
+                        "update sessions set auto_title = ?
+                         where id = ? and auto_title is not ?",
+                    )
+                    .bind(title)
+                    .bind(admission.session_id())
+                    .bind(title)
+                    .statement()
+                    .await?
+                    .rows_affected()
+                        > 0
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        if admission.cancelled() {
+            return Err(cancelled());
+        }
+        Ok((true, true, titled))
+    })
+    .await?;
+
+    if admitted {
+        // The commit already happened; a failed notification is a warning, not
+        // a failed result.
+        if let Err(error) = (DataChanged {
+            topics: vec![ChangeTopic::Workbench],
+        })
+        .dispatch()
+        .await
+        {
+            tracing::warn!(%error, "summary admission event failed");
+        }
+        if titled {
+            titles_changed();
+            if let Err(error) = (DataChanged {
+                topics: vec![ChangeTopic::History],
+            })
+            .dispatch()
+            .await
+            {
+                tracing::warn!(%error, "summary title event failed");
+            }
+        }
+    }
+    Ok(json!({
+        "admitted": admitted,
+        "visibleChanged": visible_changed,
+        "titled": titled
+    }))
+}
+
+fn no_recap() -> laravel::Error {
+    laravel::Error::msg("Summary returned no internal recap.")
+}
+
+fn empty_summary() -> laravel::Error {
+    laravel::Error::msg("Summary result was empty.")
+}
+
+fn cancelled() -> laravel::Error {
+    laravel::Error::msg("Summary cancelled.")
+}
+
+fn same_settings(
+    settings: &AutoSummarySettings,
+    updated: Option<&str>,
+    admission: &history::SummaryAdmission,
+) -> bool {
+    settings.enabled
+        && settings == admission.settings()
+        && admission.settings_updated_at() == updated
+}
+
+/// The exact thread scope from the TypeScript eligible query, plus the
+/// enrollment and newer-session checks its thread sweep applies: only an
+/// enrolled agent counts, and a newer session for the same project, harness
+/// and native resume ID supersedes this one even in another process.
+async fn eligible(
+    tx: &mut AnyTransaction<'_>,
+    admission: &history::SummaryAdmission,
+) -> laravel::Result<bool> {
+    let found: Option<i64> = tx
+        .query(
+            "select 1 from processes p join sessions s on s.process_id = p.id
+             where p.id = ? and p.project_id = ? and s.project_id = p.project_id
+               and p.kind = 'agent'
+               and p.parent_process_id is null and p.status != 'closed'
+               and p.activity not in ('permission', 'question')
+               and exists (select 1 from auto_summary_enrollments e where e.process_id = p.id)
+               and s.id = ? and s.resume_id is ? and s.harness = ?
+               and s.id = (select id from sessions where process_id = p.id
+                            order by started_at desc, rowid desc limit 1)
+               and not exists (
+                 select 1 from sessions newer
+                 where s.resume_id is not null and newer.resume_id = s.resume_id
+                   and newer.project_id = s.project_id and newer.harness = s.harness
+                   and (newer.started_at > s.started_at
+                     or (newer.started_at = s.started_at and newer.rowid > s.rowid)))",
+        )
+        .bind(admission.process_id())
+        .bind(admission.project_id())
+        .bind(admission.session_id())
+        .bind(admission.resume_id())
+        .bind(admission.harness())
+        .scalar()
+        .await?;
+    Ok(found.is_some())
+}
+
+/// The TypeScript visible title/status shape: fold the original first, then
+/// use the bounded shape, so a match joined by folding is checked before any
+/// substitution and the final field keeps its cap.
+fn one_line(text: &str, mask: &SummaryMask, cap: usize) -> Option<String> {
+    let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shaped = mask.shape(&folded, cap);
+    (!shaped.is_empty()).then_some(shaped)
+}
+
+/// The TypeScript visible summary shape: shape the original, keep its last
+/// hundred lines, then mask the trimmed tail.
+fn visible_summary(text: &str, mask: &SummaryMask) -> String {
+    let shaped = mask.shape(text, 600);
+    let lines: Vec<&str> = shaped.split('\n').collect();
+    let tail = if lines.len() > 100 {
+        lines[lines.len() - 100..].join("\n")
+    } else {
+        shaped
+    };
+    mask.redact(tail.trim())
 }
 
 /// A session's recap from its process's columns, when it has one.

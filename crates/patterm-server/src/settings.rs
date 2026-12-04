@@ -113,6 +113,40 @@ async fn read_raw_on(connection: &str, key: &str) -> laravel::Result<Option<Stri
         .await
 }
 
+/// The stored JSON and its write time, so a queued result can tell whether a
+/// setting was saved again even when its value is unchanged.
+pub(crate) async fn read_raw_with_updated_at(
+    key: &str,
+) -> laravel::Result<(Option<String>, Option<String>)> {
+    read_raw_with_updated_at_on(APP_READ, key).await
+}
+
+async fn read_raw_with_updated_at_on(
+    connection: &str,
+    key: &str,
+) -> laravel::Result<(Option<String>, Option<String>)> {
+    Ok(db::connection(connection)?
+        .query("select value, updated_at from settings where key = ?")
+        .bind(key)
+        .select_one_as::<(Option<String>, Option<String>)>()
+        .await?
+        .unwrap_or((None, None)))
+}
+
+/// The stored JSON and its write time, read in an open writer transaction so
+/// admission compares the same row it later commits against.
+pub(crate) async fn read_raw_with_updated_at_in(
+    tx: &mut AnyTransaction<'_>,
+    key: &str,
+) -> laravel::Result<(Option<String>, Option<String>)> {
+    Ok(tx
+        .query("select value, updated_at from settings where key = ?")
+        .bind(key)
+        .select_one_as::<(Option<String>, Option<String>)>()
+        .await?
+        .unwrap_or((None, None)))
+}
+
 /// The stored JSON text for `key`, read in the writer's transaction that
 /// decides what to write.
 pub async fn read_raw_in(
