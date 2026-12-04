@@ -128,10 +128,14 @@ pub async fn in_project(project_id: &str, process_id: &str) -> laravel::Result<O
         .transpose()
 }
 
-pub async fn create(
-    terminals: &Terminals,
-    input: CreateProcess,
-) -> laravel::Result<CreatedProcess> {
+pub async fn create(input: CreateProcess) -> laravel::Result<CreatedProcess> {
+    // The host can start the terminal after its caller disconnects. Keep
+    // registration and cleanup attached to the launch.
+    laravel::task::spawn(create_command(input)).await?
+}
+
+async fn create_command(input: CreateProcess) -> laravel::Result<CreatedProcess> {
+    let terminals = laravel::resolve::<Terminals>().await?;
     let project_path = crate::projects::find(&input.project_id).await?.path;
     let _entry = enter(&input.project_id).await?;
     let command = input
@@ -165,7 +169,7 @@ pub async fn create(
         .filter(|cwd| !cwd.trim().is_empty())
         .or_else(|| worktree.map(|worktree| worktree.worktree_path))
         .unwrap_or(project_path);
-    let pty = spawn(terminals, &name, &argv, Some(&cwd)).await?;
+    let pty = spawn(&terminals, &name, &argv, Some(&cwd)).await?;
     let now = now_iso();
     let inserted = db::connection(APP)?
         .transaction(async |tx| {

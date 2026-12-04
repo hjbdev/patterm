@@ -37,9 +37,13 @@ pub struct Request {
     pub resume: Option<Resume>,
 }
 
-/// Launches the agent and sends its first prompt. A first prompt the agent
-/// refuses ends the agent, as the TypeScript launcher did.
+/// Launches the agent and sends its first prompt. Closing a parent can drop
+/// the MCP call that started its child, so the launch owns its cleanup.
 pub async fn start(request: Request) -> laravel::Result<Launched> {
+    laravel::task::spawn(start_agent(request)).await?
+}
+
+async fn start_agent(request: Request) -> laravel::Result<Launched> {
     let role = request.session_role.as_str();
     if role == "bot" && request.bot_id.is_none() {
         return Err(unprocessable(

@@ -63,11 +63,8 @@ async fn dismiss_reminder(Params(id): Params<String>) -> laravel::Result<Json<Re
     }))
 }
 
-async fn create(
-    terminals: Inject<Terminals>,
-    ApiJson(input): ApiJson<CreateProcess>,
-) -> laravel::Result<Json<CreatedProcess>> {
-    Ok(Json(processes::create(&terminals, input).await?))
+async fn create(ApiJson(input): ApiJson<CreateProcess>) -> laravel::Result<Json<CreatedProcess>> {
+    Ok(Json(processes::create(input).await?))
 }
 
 async fn update(

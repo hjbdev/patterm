@@ -182,7 +182,7 @@ pub async fn run(
             ..CommandResult::default()
         });
     }
-    if let Some(result) = run_worktree_command(terminals, &request).await? {
+    if let Some(result) = run_worktree_command(&request).await? {
         return Ok(result);
     }
     let spawn = match id {
@@ -204,13 +204,10 @@ pub async fn run(
             .context
             .active_project_id
             .ok_or_else(|| refused("No active project"))?;
-        let created = processes::create(
-            terminals,
-            CreateProcess {
-                project_id: project_id.clone(),
-                ..input
-            },
-        )
+        let created = processes::create(CreateProcess {
+            project_id: project_id.clone(),
+            ..input
+        })
         .await?;
         return Ok(CommandResult {
             navigate: Some(Navigate {
@@ -227,10 +224,7 @@ pub async fn run(
 
 /// `worktree:create`, `worktree:link`, `worktree:shell:<id>` and
 /// `worktree:abandon:<id>`; `None` for any other command.
-async fn run_worktree_command(
-    terminals: &Terminals,
-    request: &RunCommand,
-) -> laravel::Result<Option<CommandResult>> {
+async fn run_worktree_command(request: &RunCommand) -> laravel::Result<Option<CommandResult>> {
     let id = request.id.as_str();
     if !id.starts_with("worktree:") {
         return Ok(None);
@@ -297,14 +291,11 @@ async fn run_worktree_command(
             let worktree_id = id
                 .strip_prefix("worktree:shell:")
                 .ok_or_else(|| refused(&format!("unknown command {id}")))?;
-            let created = processes::create(
-                terminals,
-                CreateProcess {
-                    project_id: project_id.clone(),
-                    worktree_id: Some(worktree_id.to_owned()),
-                    ..CreateProcess::default()
-                },
-            )
+            let created = processes::create(CreateProcess {
+                project_id: project_id.clone(),
+                worktree_id: Some(worktree_id.to_owned()),
+                ..CreateProcess::default()
+            })
             .await?;
             Ok(Some(opened(Some(created.pty_process_id))))
         }

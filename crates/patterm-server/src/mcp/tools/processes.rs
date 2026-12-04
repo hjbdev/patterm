@@ -573,18 +573,15 @@ async fn spawn(call: Call, args: Spawn) -> laravel::Result<Value> {
     } else {
         caller.process_id.clone()
     };
-    let created = processes::create(
-        &*terminals().await?,
-        CreateProcess {
-            project_id,
-            parent_process_id: parent_process_id.clone(),
-            name: args.name.clone(),
-            command: command.clone(),
-            cwd: args.working_dir,
-            worktree_id,
-            auto_restart: None,
-        },
-    )
+    let created = processes::create(CreateProcess {
+        project_id,
+        parent_process_id: parent_process_id.clone(),
+        name: args.name.clone(),
+        command: command.clone(),
+        cwd: args.working_dir,
+        worktree_id,
+        auto_restart: None,
+    })
     .await?;
     let mut info = json!({
         "process_id": created.process_id,
