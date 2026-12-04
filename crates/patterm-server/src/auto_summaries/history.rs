@@ -99,17 +99,37 @@ impl SummaryState {
     }
 }
 
+/// One bounded slice and the exact thread target it belongs to. Identity,
+/// state and cursor stay private so a caller cannot persist a mixed batch.
 pub struct SummaryBatch {
-    pub source: SummarySource,
-    pub state: SummaryState,
-    pub context: SummaryContext,
-    pub text: String,
-    pub cursor: SummaryCursor,
-    pub coverage: Coverage,
+    thread: SummaryThread,
+    context: SummaryContext,
+    text: String,
+    cursor: SummaryCursor,
+    coverage: Coverage,
+}
+
+impl SummaryBatch {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn context(&self) -> &SummaryContext {
+        &self.context
+    }
+
+    pub fn coverage(&self) -> Coverage {
+        self.coverage
+    }
+
+    pub fn cursor(&self) -> &SummaryCursor {
+        &self.cursor
+    }
 }
 
 /// A source and its app cursor resolved together for one thread. Only a
 /// snapshot's `load` constructs it, so batch calls cannot mix identities.
+#[derive(Clone)]
 pub struct SummaryThread {
     source: SummarySource,
     state: SummaryState,
@@ -126,6 +146,10 @@ impl SummaryThread {
 
     pub fn coverage(&self) -> Coverage {
         Coverage::of(&self.source, &self.state)
+    }
+
+    fn project_id(&self) -> &str {
+        &self.state.project_id
     }
 }
 
@@ -189,7 +213,8 @@ impl<'a> AutoSummaryHistory<'a> {
         now: &str,
     ) -> laravel::Result<bool> {
         let cursor = &batch.cursor;
-        let state = &batch.state;
+        let thread = &batch.thread;
+        let state = thread.state();
         Ok(db::connection(APP)?
             .query(
                 "update auto_summary_memory set position = ?, byte_offset = ?, prefix_hash = ?,
@@ -206,9 +231,9 @@ impl<'a> AutoSummaryHistory<'a> {
             .bind(now)
             .bind(cursor.position)
             .bind(cursor.byte_offset)
-            .bind(&state.project_id)
-            .bind(&batch.source.provider)
-            .bind(&batch.source.native_id)
+            .bind(thread.project_id())
+            .bind(&thread.source.provider)
+            .bind(&thread.source.native_id)
             .bind(state.revision)
             .statement()
             .await?
@@ -359,12 +384,16 @@ impl SummarySnapshot<'_> {
         identity: &SummaryIdentity<'_>,
         batch: &SummaryBatch,
     ) -> laravel::Result<Option<(SummarySource, Coverage)>> {
+        if identity.project_id != batch.thread.project_id() {
+            return Ok(None);
+        }
         let Some(current) = self.source(identity).await? else {
             return Ok(None);
         };
-        if current.provider != batch.source.provider
-            || current.native_id != batch.source.native_id
-            || current.conversation_id != batch.source.conversation_id
+        let source = batch.thread.source();
+        if current.provider != source.provider
+            || current.native_id != source.native_id
+            || current.conversation_id != source.conversation_id
             || !self.history()?.valid(&current, &batch.cursor).await?
         {
             return Ok(None);
@@ -375,7 +404,7 @@ impl SummarySnapshot<'_> {
                 &current,
                 batch.cursor.position,
                 batch.cursor.byte_offset,
-                &batch.state.origin,
+                &batch.thread.state().origin,
             ),
         )))
     }
@@ -434,8 +463,7 @@ impl SummarySnapshot<'_> {
         );
         context.coverage = coverage.context();
         Ok(Some(SummaryBatch {
-            source: thread.source.clone(),
-            state: thread.state.clone(),
+            thread: thread.clone(),
             context,
             text: page.text,
             cursor: page.cursor,

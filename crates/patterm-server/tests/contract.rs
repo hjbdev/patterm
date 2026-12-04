@@ -1920,23 +1920,23 @@ async fn auto_summary_history_round_trip() {
             .expect("batch")
             .expect("new prose");
         assert_eq!(
-            batch.text,
+            batch.text(),
             "User: Synthetic user text\n\nAssistant: Synthetic assistant text"
         );
-        assert_eq!(batch.cursor.position, 2);
+        assert_eq!(batch.cursor().position, 2);
         assert_eq!(
-            batch.context.owner_goal.as_deref(),
+            batch.context().owner_goal.as_deref(),
             Some("Synthetic user text")
         );
         assert_eq!(
             batch
-                .context
+                .context()
                 .memory
                 .as_ref()
                 .map(|memory| memory.goal.as_str()),
             Some("")
         );
-        assert_eq!(batch.coverage, Coverage::Complete);
+        assert_eq!(batch.coverage(), Coverage::Complete);
         let recap = r#"{"goal":"g","decisions":"d","completed":"c","unresolved":"u"}"#;
         assert!(
             summary
@@ -2062,9 +2062,9 @@ async fn auto_summary_history_round_trip() {
             .await
             .expect("batch")
             .expect("tail prose");
-        assert_eq!(page.cursor.position, large_source.message_count);
-        assert_eq!(page.coverage, Coverage::Partial);
-        assert!(page.text.starts_with("User (continued): "));
+        assert_eq!(page.cursor().position, large_source.message_count);
+        assert_eq!(page.coverage(), Coverage::Partial);
+        assert!(page.text().starts_with("User (continued): "));
 
         // A provider result revalidates against a fresh snapshot. An import
         // that only appended keeps the paid prefix valid.
@@ -2085,7 +2085,7 @@ async fn auto_summary_history_round_trip() {
             .await
             .expect("batch")
             .expect("first prose");
-        assert_eq!(revalidate_batch.coverage, Coverage::Complete);
+        assert_eq!(revalidate_batch.coverage(), Coverage::Complete);
         drop(snapshot);
         append_summary_prose(
             &history,
@@ -2399,9 +2399,9 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
             .await
             .expect("batch")
             .expect("appended prose is buildable");
-        assert_eq!(batch.cursor.position, 1);
+        assert_eq!(batch.cursor().position, 1);
         assert_eq!(
-            batch.coverage,
+            batch.coverage(),
             patterm_server::auto_summaries::history::Coverage::Complete
         );
 
@@ -2435,11 +2435,8 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
 /// releases the superseded snapshot before acquiring another.
 #[tokio::test]
 async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
-    use patterm_harness::auto_summary::SummaryContext;
-    use patterm_history::{Options, SummaryCursor, SummarySource};
-    use patterm_server::auto_summaries::history::{
-        AutoSummaryHistory, Coverage, SummaryBatch, SummaryIdentity, SummaryState,
-    };
+    use patterm_history::Options;
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, Coverage, SummaryIdentity};
 
     let server = server(None).await;
     let app = &server.app;
@@ -2512,47 +2509,15 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
         append_summary_prose(&history, &database, "race-conversation", 1, "User", second).await;
         let second_hash = summary_hash(&format!("User\n{second}"));
         let second_prefix = summary_hash(&format!("{first_prefix}\n{second_hash}"));
-        let b_batch = SummaryBatch {
-            source: SummarySource {
-                conversation_id: "race-conversation".into(),
-                provider: "claude".into(),
-                native_id: "native-race".into(),
-                revision: 2,
-                message_count: 2,
-                total_bytes: (first.len() + second.len()) as i64,
-            },
-            state: SummaryState {
-                project_id: "summary_project".into(),
-                provider: "claude".into(),
-                native_id: "native-race".into(),
-                position: 1,
-                byte_offset: 0,
-                prefix_hash: first_prefix,
-                message_hash: String::new(),
-                recap: "{}".into(),
-                origin: "beginning".into(),
-                stale: false,
-                paused: false,
-                rebuild_end: None,
-                revision: 1,
-                updated_at: None,
-            },
-            context: SummaryContext::default(),
-            text: String::new(),
-            cursor: SummaryCursor {
-                position: 2,
-                byte_offset: 0,
-                prefix_hash: second_prefix,
-                message_hash: String::new(),
-            },
-            coverage: Coverage::Complete,
-        };
-        assert!(
-            summary
-                .save(&b_batch, "{}", "2024-01-01T00:00:02Z")
-                .await
-                .expect("save")
-        );
+        run_sql(&format!(
+            "update auto_summary_memory set position = 2, byte_offset = 0,
+               prefix_hash = '{second_prefix}', message_hash = '', revision = 2,
+               updated_at = '2024-01-01T00:00:02Z'
+             where project_id = 'summary_project' and provider = 'claude'
+               and native_id = 'native-race' and revision = 1 and stale = 0 and paused = 0"
+        ))
+        .await
+        .expect("B cursor");
 
         // A sees app position 2 against its one-row snapshot. It must abandon the
         // superseded read and leave B's valid cursor untouched.

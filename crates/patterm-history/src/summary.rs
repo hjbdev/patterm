@@ -152,19 +152,17 @@ impl SummarySnapshot {
             .fetch_all(&mut *self.tx)
             .await?;
             let mut bytes = 0;
+            let mut selected = 0;
             position = source.message_count;
             for (at, size) in tail {
                 if bytes != 0 && bytes + size > SEED_TAIL_BYTES {
                     break;
                 }
                 position = at;
+                selected = size;
                 bytes += size;
             }
-            if let Some(bytes) = self
-                .projected_bytes(&source.conversation_id, position)
-                .await?
-                && bytes > SEED_TAIL_BYTES
-            {
+            if selected > SEED_TAIL_BYTES {
                 let row = self
                     .row(&source.conversation_id, position)
                     .await?
@@ -325,21 +323,6 @@ impl SummarySnapshot {
                 message_hash,
             },
         }))
-    }
-
-    async fn projected_bytes(
-        &mut self,
-        conversation_id: &str,
-        position: i64,
-    ) -> Result<Option<i64>> {
-        Ok(sqlx::query_scalar(
-            "select text_bytes from summary_prose
-             where conversation_id = ? and position = ?",
-        )
-        .bind(conversation_id)
-        .bind(position)
-        .fetch_optional(&mut *self.tx)
-        .await?)
     }
 
     /// The stored prose as publication would have written it, or none when
