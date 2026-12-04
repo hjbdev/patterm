@@ -452,7 +452,13 @@ impl ImportQueue {
     }
 
     async fn import(&self, history: &History, request: &ImportRequest) -> Result<Value, String> {
-        let inputs = super::sources::import_inputs()
+        let secrets = laravel::resolve::<crate::secrets::Secrets>()
+            .await
+            .map_err(|error| error.to_string())?
+            .known_values()
+            .await
+            .map_err(|error| error.to_string())?;
+        let inputs = super::sources::import_inputs(&secrets)
             .await
             .map_err(|error| error.to_string())?;
         let state = self.state.clone();

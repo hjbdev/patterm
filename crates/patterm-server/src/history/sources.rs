@@ -3,7 +3,8 @@
 
 use laravel::db;
 use patterm_history::{
-    ImportInputs, LinkContext, LinkProject, LinkSession, Provider, SessionState, Source, SourceKind,
+    ImportInputs, LinkContext, LinkProject, LinkSession, LinkWorktree, Provider, SessionState,
+    Source, SourceKind,
 };
 use serde::Serialize;
 
@@ -132,22 +133,36 @@ struct SessionRow {
     process_id: Option<String>,
     worktree_id: Option<String>,
     harness: Option<String>,
+    resume_id: Option<String>,
     cwd: Option<String>,
     started_at: String,
     exited_at: Option<String>,
 }
 
-/// What an import reads from app.db. Resume IDs and worktrees join the
-/// link context when their tables arrive (M3, M4); stored secrets with the
-/// vault (M7).
-pub async fn import_inputs() -> laravel::Result<ImportInputs> {
+#[derive(db::FromRow)]
+struct WorktreeRow {
+    id: String,
+    project_id: String,
+    worktree_path: String,
+    repo_path: Option<String>,
+    created_at: String,
+}
+
+/// What an import reads from app.db. The link context carries the native
+/// resume ID and worktrees each session recorded, and `secrets` the vault's
+/// known values, which every import path masks in transcript text.
+pub async fn import_inputs(secrets: &[String]) -> laravel::Result<ImportInputs> {
     let connection = db::connection(APP_READ)?;
     let sessions = connection
         .query(
-            "select id, project_id, process_id, worktree_id, harness, cwd, started_at, exited_at
+            "select id, project_id, process_id, worktree_id, harness, resume_id, cwd, started_at, exited_at
              from sessions order by started_at",
         )
         .select_as::<SessionRow>()
+        .await?;
+    let worktrees = connection
+        .query("select id, project_id, worktree_path, repo_path, created_at from worktrees")
+        .select_as::<WorktreeRow>()
         .await?;
     let projects: Vec<(String, String)> = connection
         .query("select id, path from projects")
@@ -164,19 +179,28 @@ pub async fn import_inputs() -> laravel::Result<ImportInputs> {
                     process_id: row.process_id,
                     worktree_id: row.worktree_id,
                     harness: row.harness,
-                    resume_id: None,
+                    resume_id: row.resume_id,
                     cwd: row.cwd,
                     started_at: row.started_at,
                     exited_at: row.exited_at,
                 })
                 .collect(),
-            worktrees: Vec::new(),
+            worktrees: worktrees
+                .into_iter()
+                .map(|row| LinkWorktree {
+                    id: row.id,
+                    project_id: row.project_id,
+                    worktree_path: row.worktree_path,
+                    repo_path: row.repo_path,
+                    created_at: row.created_at,
+                })
+                .collect(),
             projects: projects
                 .into_iter()
                 .map(|(id, path)| LinkProject { id, path })
                 .collect(),
         },
-        secrets: Vec::new(),
+        secrets: secrets.to_vec(),
     })
 }
 
