@@ -143,11 +143,11 @@ tables instead of failing.
 
 | Disposition | Tables |
 |---|---|
-| **Carry, as is** (both schemas match column for column today) | assistant_memory, auto_summary_enrollments, auto_summary_memory, decisions, external_references, figure_templates, host_identity, mcp_tool_permissions, memory_review_marks, peer_grants, project_links, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees, notifications, integrated_submissions (uncertain stays uncertain), opencode_pending_prompts (handed back to OpenCode's host on resume, which settles them against the transcript), routines, routine_runs (the routines sweep fails an interrupted run once the server starts) |
+| **Carry, as is** (both schemas match column for column today) | assistant_memory, auto_summary_enrollments, auto_summary_memory, auto_summary_usage, conversation_import_sources, decisions, external_references, figure_templates, host_identity, harness_rate_limit_readings, harness_rate_limits, mcp_tool_permissions, memory_review_marks, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees, notifications, integrated_submissions (uncertain stays uncertain), opencode_pending_prompts (handed back to OpenCode's host on resume, which settles them against the transcript), routines, routine_runs (the routines sweep fails an interrupted run once the server starts) |
 | **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, push_subscriptions, paired_hosts, peer_messages, integrated_held_prompts, todo_leases (all below) |
 | **Rebuild** | app_artifacts_fts and its row map (from content, in bounded commits), migrations (the source ledger is recorded in the report), sqlite_sequence, sqlite_stat1, harness_installations (rediscovered on the host) |
 | **Drop if empty, otherwise refuse** | the legacy history tables (conversation_deletions, conversation_import_batches, conversation_import_files, conversation_import_watermarks, conversation_messages, conversations), diff_snapshots, revisions |
-| **Seam: rows exist, owner unmerged** | Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. Bots A2 (000600): assistant_inbox. Bots B (000610): `discord-tokens.json`, sealed into bot_discord_tokens. |
+| **Seam: rows exist, owner unmerged** | Bots A2 (000600): assistant_inbox. Bots B (000610): `discord-tokens.json`, sealed into bot_discord_tokens. |
 
 A seam whose schema has since merged is refused, so it must become a carry or
 transform entry. Each seam is filled in as its owner lands. It takes the PLAN
@@ -308,8 +308,14 @@ Built on `patterm/rr-m8-app-import`: the command, the phases and swap, the
   cross-database link checks run. An orphaned `history.db-wal` or
   `history.db-shm` names the same seam; a complete directory's sidecars are
   skipped with `history.db`.
-- **Usage** keeps `auto_summary_usage`, `conversation_import_sources` and
-  the harness rate-limit tables as seams until its slice lands.
+- **Usage** tables are carried: `conversation_import_sources` and the
+  `harness_rate_limits`, `harness_rate_limit_readings` and
+  `auto_summary_usage` tables match the TypeScript schema column for column
+  and are copied row for row, then digested. A synthetic TypeScript-ledger
+  fixture (75 migrations; 2 import sources, 3 rate limits, 6 readings and 3
+  auto-summary usage rows) matched row for row, including IDs, NULLs and a
+  quoted source path; `foreign_key_check` was clean. A source-only column was
+  refused at preflight, and the report records all 75 source migrations.
 - **`discord-tokens.json`** waits for bots B: each `{bot_id: token}` entry
   becomes a `bot_discord_tokens` row sealed under
   `bot_discord_tokens/<bot_id>/token`, checked to open and added to the
