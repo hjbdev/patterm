@@ -267,9 +267,14 @@ impl Agents {
         self.with_approvals(process_id, &mut snapshot).await;
         let held = self.held_queue(process_id).await?;
         snapshot.queue.extend(held);
+        let harness = self.harness_of(process_id).unwrap_or_default();
+        let capabilities = patterm_protocol::harnesses::HarnessId::parse(&harness)
+            .map(patterm_protocol::harnesses::AgentCapabilities::of);
         Ok(AgentConversation {
             process_id: process_id.to_owned(),
             epoch: subscribed.epoch,
+            harness,
+            capabilities,
             snapshot,
         })
     }

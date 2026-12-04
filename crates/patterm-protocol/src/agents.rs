@@ -17,6 +17,12 @@ use crate::conversation::{Event, Snapshot};
 pub struct AgentConversation {
     pub process_id: String,
     pub epoch: String,
+    /// The harness the agent runs: claude, codex, opencode or agy.
+    pub harness: String,
+    /// What the harness's adapter supports, when Patterm knows the harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capabilities: Option<crate::harnesses::AgentCapabilities>,
     pub snapshot: Snapshot,
 }
 
