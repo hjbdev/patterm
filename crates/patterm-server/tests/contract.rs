@@ -2877,6 +2877,145 @@ async fn routines_round_trip() {
     assert_eq!(settled("run_done"), ("reported".into(), None, true));
     assert_eq!(settled("run_live"), ("running".into(), None, false));
 
+    // A project's caller can't delete a routine that ran in another project
+    // before it moved: its runs there would go with it. The owner can.
+    let routine_row = |id: &str, project: &str, run_at: Option<&str>, enabled: bool| {
+        format!(
+            "insert into routines (id, project_id, name, enabled, days, time, timezone, harness, created_by_type,
+               next_run_at, run_at, created_at, updated_at)
+             values ('{id}', '{project}', '{id}', {}, '[1]', '09:00', 'UTC', 'claude', 'user',
+               {next}, {run_at}, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');",
+            i64::from(enabled),
+            next = match (run_at, enabled) {
+                (Some(_), true) => "'2027-01-01T00:00:00.000Z'",
+                _ => "null",
+            },
+            run_at = run_at.map_or("null".to_owned(), |at| format!("'{at}'")),
+        )
+    };
+    let runs_in = |project: &'static str| async move {
+        app.scope(async || {
+            laravel::db::connection(patterm_server::database::APP_READ)?
+                .query("select count(*) from routine_runs where project_id = ?")
+                .bind(project)
+                .scalar::<i64>()
+                .await
+        })
+        .await
+        .expect("runs")
+        .unwrap_or(0)
+    };
+    app.scope(async || {
+        run_sql(&format!(
+            "insert into projects (id, name, path, created_at, updated_at) values
+               ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+               ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+             {}{}
+             insert into routine_runs (id, routine_id, project_id, scheduled_for, status, created_at) values
+               ('run_before_move', 'routine_moved', 'project_a', '2026-12-01T01:00:00.000Z', 'reported', '2026-12-01T01:00:00.000Z'),
+               ('run_at_home', 'routine_home', 'project_b', '2026-12-01T01:00:00.000Z', 'reported', '2026-12-01T01:00:00.000Z');",
+            routine_row("routine_moved", "project_b", None, true),
+            routine_row("routine_home", "project_b", None, true),
+        ))
+        .await
+    })
+    .await
+    .expect("moved routine");
+    let delete = |routine: &'static str, within: patterm_server::routines::Within<'static>| async move {
+        app.scope(async || {
+            Ok::<_, laravel::Error>(
+                laravel::resolve::<patterm_server::routines::Routines>()
+                    .await?
+                    .delete(routine, within)
+                    .await,
+            )
+        })
+        .await
+        .expect("delete")
+    };
+    use patterm_server::routines::{Problem, Within};
+    match delete("routine_moved", Within::Project("project_b")).await {
+        Err(Problem::Refused(message)) => {
+            assert!(message.contains("runs from another project"), "{message}")
+        }
+        other => panic!(
+            "a project's caller deleted a moved routine: {:?}",
+            other.is_ok()
+        ),
+    }
+    assert_eq!(runs_in("project_a").await, 1);
+    assert!(
+        delete("routine_home", Within::Project("project_b"))
+            .await
+            .is_ok()
+    );
+    assert!(delete("routine_moved", Within::Workspace).await.is_ok());
+    assert_eq!(runs_in("project_a").await, 0);
+
+    // Two saves that each would take a project's last pending one-off
+    // place: only one does, whether it creates one or turns one back on.
+    let soon = "2027-01-01T00:00:00.000Z";
+    let pending: String = (0..19)
+        .map(|n| routine_row(&format!("routine_once_{n}"), "project_a", Some(soon), true))
+        .collect();
+    app.scope(async || {
+        run_sql(&format!(
+            "{pending}{}{}",
+            routine_row("routine_paused_1", "project_a", Some(soon), false),
+            routine_row("routine_paused_2", "project_a", Some(soon), false),
+        ))
+        .await
+    })
+    .await
+    .expect("pending one-offs");
+    let run_at =
+        (laravel::time::Timestamp::now() + std::time::Duration::from_secs(3600)).to_string();
+    let one_off = || {
+        send(
+            "POST",
+            "/api/routines".into(),
+            json!({ "name": "Once", "project_id": "project_a", "run_at": run_at }),
+        )
+    };
+    let (first, second) = tokio::join!(one_off(), one_off());
+    let mut statuses = [first.status().as_u16(), second.status().as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 422]);
+    let created = if first.status() == 200 { first } else { second };
+    let created: serde_json::Value = created.json();
+    let created = created["routine_id"].as_str().expect("id").to_owned();
+    send("DELETE", format!("/api/routines/{created}"), json!({}))
+        .await
+        .assert_ok();
+    let resume = |routine: &str| {
+        send(
+            "PUT",
+            format!("/api/routines/{routine}"),
+            json!({ "enabled": true, "run_at": run_at }),
+        )
+    };
+    let (first, second) = tokio::join!(resume("routine_paused_1"), resume("routine_paused_2"));
+    let mut statuses = [first.status().as_u16(), second.status().as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 422]);
+    let waiting: i64 = app
+        .scope(async || {
+            laravel::db::connection(patterm_server::database::APP_READ)?
+                .query(
+                    "select count(*) from routines where project_id = 'project_a' and run_at is not null
+                     and enabled = 1 and next_run_at is not null",
+                )
+                .scalar::<i64>()
+                .await
+        })
+        .await
+        .expect("pending")
+        .unwrap_or(0);
+    assert_eq!(waiting, 20);
+    app.scope(async || run_sql("delete from routines where project_id = 'project_a'").await)
+        .await
+        .expect("cleared");
+
     send("DELETE", format!("/api/routines/{routine}"), json!({}))
         .await
         .assert_ok()

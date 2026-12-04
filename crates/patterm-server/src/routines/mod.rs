@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use laravel::container::Inject;
-use laravel::db;
+use laravel::db::{self, AnyTransaction};
 use laravel::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{AgentCapabilities, HarnessId};
@@ -202,6 +202,15 @@ impl<'a> Within<'a> {
             Self::Project(own) => (false, Some(own)),
         }
     }
+}
+
+/// How one attempt at an update ended.
+enum Written {
+    Row(Box<RoutineRow>),
+    /// The routine changed after it was read.
+    Changed,
+    /// It would take a pending one-off past its project's limit.
+    Full,
 }
 
 #[derive(db::FromRow)]
@@ -506,9 +515,11 @@ impl Routines {
         )
         .await?;
         if let Some(run_at) = &run_at {
-            let pending_in = enabled.then_some(project_id.as_deref());
-            validate_once(run_at, pending_in, None).await?;
+            validate_once(run_at)?;
         }
+        // A pending one-off counts toward its project's limit; a paused one
+        // doesn't.
+        let counts_once = run_at.is_some() && enabled;
         let id = format!("routine_{}", laravel::str::uuid());
         let at = crate::time::now_iso();
         let timezone = input.timezone.unwrap_or_else(schedule::default_zone);
@@ -544,8 +555,13 @@ impl Routines {
                 process_id.as_deref(),
             ),
         };
-        db::connection(APP)?
-            .query(
+        let prompt = input.prompt.unwrap_or_default();
+        let admitted = db::connection(APP)?
+            .transaction(async |tx| {
+                if counts_once && !once_has_room(tx, project_id.as_deref(), None).await? {
+                    return Ok(false);
+                }
+                tx.query(
                 "insert into routines
                  (id, project_id, name, enabled, days, time, timezone, prompt, harness, preset, model, reasoning, service_tier, delivery, delivery_bot_id,
                   created_by_type, created_by_id, created_by_remote_name, created_by_remote_process_id, next_run_at, run_at, worktree_id, created_at, updated_at)
@@ -558,7 +574,7 @@ impl Routines {
             .bind(days_json(&days))
             .bind(&time)
             .bind(&timezone)
-            .bind(input.prompt.unwrap_or_default())
+            .bind(&prompt)
             .bind(harness.as_str())
             .bind(launch.preset.as_deref())
             .bind(launch.model.as_deref())
@@ -577,6 +593,12 @@ impl Routines {
             .bind(&at)
             .statement()
             .await?;
+                Ok(true)
+            })
+            .await?;
+        if !admitted {
+            return Err(once_full());
+        }
         let timeline_actor = TimelineActor {
             kind: if matches!(actor, Actor::User) {
                 ActorKind::User
@@ -705,12 +727,12 @@ impl Routines {
             || enabled != (current.enabled != 0);
         // A one-off that is rescheduled, turned back on, or moved needs a
         // future time, and counts toward that project's pending one-offs.
-        if let Some(run_at) = &run_at
-            && (schedule_changed || project_id != current.project_id)
-        {
-            let pending_in = enabled.then_some(project_id.as_deref());
-            validate_once(run_at, pending_in, Some(&current.id)).await?;
+        let readmits_once =
+            run_at.is_some() && (schedule_changed || project_id != current.project_id);
+        if let Some(run_at) = run_at.as_deref().filter(|_| readmits_once) {
+            validate_once(run_at)?;
         }
+        let counts_once = readmits_once && enabled;
         let next = if !enabled {
             None
         } else if schedule_changed || current.next_run_at.is_none() {
@@ -731,6 +753,11 @@ impl Routines {
         // written and checked, not as a later change left it.
         let written = db::connection(APP)?
             .transaction(async |tx| {
+                if counts_once
+                    && !once_has_room(tx, project_id.as_deref(), Some(&current.id)).await?
+                {
+                    return Ok(Written::Full);
+                }
                 let changed = tx
                     .query(
                         "update routines set name = ?, enabled = ?, project_id = ?, days = ?, time = ?, timezone = ?, prompt = ?, harness = ?,
@@ -764,25 +791,38 @@ impl Routines {
                     .await?
                     .rows_affected();
                 if changed != 1 {
-                    return Ok(None);
+                    return Ok(Written::Changed);
                 }
-                tx.query(routine_select!("where routines.id = ?"))
+                Ok(tx
+                    .query(routine_select!("where routines.id = ?"))
                     .bind(&current.id)
                     .select_one_as::<RoutineRow>()
-                    .await
+                    .await?
+                    .map_or(Written::Changed, |row| Written::Row(Box::new(row))))
             })
             .await?;
-        Ok(written)
+        match written {
+            Written::Row(row) => Ok(Some(*row)),
+            Written::Changed => Ok(None),
+            Written::Full => Err(once_full()),
+        }
     }
 
-    /// Deletes a routine `within` reaches, and its runs with it.
+    /// Deletes a routine `within` reaches, and its runs with it. Runs keep
+    /// the project they ran in, so a project's caller can't delete a
+    /// routine that ran elsewhere before it moved: that would erase another
+    /// project's history.
     pub async fn delete(&self, routine_id: &str, within: Within<'_>) -> Outcome<()> {
         let (workspace, own) = within.bounds();
-        // The scope is checked by the delete itself, so a routine moved out
-        // of reach after it was read is left alone.
+        // The scope and the runs are checked by the delete itself, so a
+        // routine moved out of reach, or a run added, after it was read is
+        // left alone.
         let Some(current) = db::connection(APP)?
             .query(
-                "delete from routines where id = ? and (? or project_id = ?) returning id, name, project_id",
+                "delete from routines where id = ? and (? or (project_id = ? and not exists
+                   (select 1 from routine_runs where routine_runs.routine_id = routines.id
+                      and routine_runs.project_id is not routines.project_id)))
+                 returning id, name, project_id",
             )
             .bind(routine_id)
             .bind(workspace)
@@ -791,11 +831,22 @@ impl Routines {
             .await?
         else {
             let current = row(routine_id).await?;
-            return Err(if within.allows(current.project_id.as_deref()) {
-                Problem::Refused("The routine changed while it was deleted; try again".to_owned())
+            if !within.allows(current.project_id.as_deref()) {
+                return Err(Problem::Refused(OUT_OF_SCOPE.to_owned()));
+            }
+            let elsewhere: Option<i64> = db::connection(APP_READ)?
+                .query(
+                    "select 1 from routine_runs where routine_id = ? and project_id is not ? limit 1",
+                )
+                .bind(routine_id)
+                .bind(current.project_id.as_deref())
+                .scalar()
+                .await?;
+            return Err(Problem::Refused(if elsewhere.is_some() {
+                "This routine has runs from another project, which deleting it would erase; the owner or the assistant can delete it".to_owned()
             } else {
-                Problem::Refused(OUT_OF_SCOPE.to_owned())
-            });
+                "The routine changed while it was deleted; try again".to_owned()
+            }));
         };
         TimelineEvent {
             event_type: "routine.deleted",
@@ -1974,14 +2025,8 @@ async fn validate_worktree(worktree_id: Option<&str>, project_id: Option<&str>) 
     Ok(())
 }
 
-/// A pending one-off must be in the future, within a year, and within its
-/// project's limit. `pending_in` is `None` for a paused one, which skips
-/// the limit.
-async fn validate_once(
-    run_at: &str,
-    pending_in: Option<Option<&str>>,
-    routine_id: Option<&str>,
-) -> Outcome<()> {
+/// A one-off must be in the future and within a year.
+fn validate_once(run_at: &str) -> Outcome<()> {
     let at = schedule::parse_iso(run_at).unwrap_or(i64::MIN);
     let now = now_ms();
     if at <= now {
@@ -1990,24 +2035,33 @@ async fn validate_once(
     if at - now > MAX_ONCE_AHEAD_MS {
         return Err(Problem::Refused("run_at must be within a year".to_owned()));
     }
-    let Some(project_id) = pending_in else {
-        return Ok(());
-    };
-    let pending: Option<i64> = db::connection(APP_READ)?
+    Ok(())
+}
+
+/// Whether `project_id` has room for another pending one-off besides
+/// `except`. Read in the writer's transaction that adds or re-admits one,
+/// so two saves can't both take the last place.
+async fn once_has_room(
+    tx: &mut AnyTransaction<'_>,
+    project_id: Option<&str>,
+    except: Option<&str>,
+) -> laravel::Result<bool> {
+    let pending: Option<i64> = tx
         .query(
             "select count(*) from routines where run_at is not null and enabled = 1 and next_run_at is not null
              and project_id is ? and id is not ?",
         )
         .bind(project_id)
-        .bind(routine_id)
+        .bind(except)
         .scalar()
         .await?;
-    if pending.unwrap_or(0) >= MAX_PENDING_ONCE {
-        return Err(Problem::Refused(format!(
-            "This project already has {MAX_PENDING_ONCE} one-off runs waiting; wait for some to run or delete them"
-        )));
-    }
-    Ok(())
+    Ok(pending.unwrap_or(0) < MAX_PENDING_ONCE)
+}
+
+fn once_full() -> Problem {
+    Problem::Refused(format!(
+        "This project already has {MAX_PENDING_ONCE} one-off runs waiting; wait for some to run or delete them"
+    ))
 }
 
 async fn validate_delivery(

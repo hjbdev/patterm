@@ -34450,6 +34450,7 @@
  },
  {
   "name": "routine_delete",
+  "setup": "delete from routine_runs where id = 'routine_run_a4';",
   "request": {
    "tool": "routine_delete",
    "identity": "identity-orch",
