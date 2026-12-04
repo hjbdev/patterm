@@ -61,7 +61,82 @@ fn candidates(session: &SessionTitle) -> Vec<String> {
     .collect()
 }
 
+/// The cap each parser cuts a first-line title at.
+fn title_cap(provider: &str) -> Option<usize> {
+    match provider {
+        "claude" | "codex" => Some(120),
+        "agy" => Some(160),
+        _ => None,
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredTitle {
+    doc_id: i64,
+    id: String,
+    provider: String,
+    title: Option<String>,
+    session_title: Option<String>,
+}
+
 impl Writer {
+    /// Masks stored native and session titles with the current known values,
+    /// reindexing each conversation whose title changes. This reaches titles
+    /// copied from the TypeScript database whose native files never import
+    /// again, including values the old importer stored in full or left cut
+    /// at a parser's title cap.
+    pub(crate) async fn redact_titles(&self, redactor: &Redactor) -> Result<u64> {
+        const PAGE: i64 = 500;
+        let mut after = i64::MIN;
+        let mut changed = 0;
+        loop {
+            let rows: Vec<StoredTitle> = sqlx::query_as(
+                "select doc_id, id, provider, title, session_title
+                 from conversations where doc_id > ? order by doc_id limit ?",
+            )
+            .bind(after)
+            .bind(PAGE)
+            .fetch_all(&self.pool)
+            .await?;
+            let Some(last) = rows.last().map(|row| row.doc_id) else {
+                break;
+            };
+            after = last;
+            for StoredTitle {
+                id,
+                provider,
+                title,
+                session_title,
+                ..
+            } in rows
+            {
+                let cap = title_cap(&provider).filter(|cap| {
+                    title
+                        .as_deref()
+                        .is_some_and(|title| js::len16(title) == *cap)
+                });
+                let new_title = redactor.title(title.as_deref(), cap);
+                let new_session = redactor.title(session_title.as_deref(), None);
+                if new_title == title && new_session == session_title {
+                    continue;
+                }
+                let mut tx = self.begin().await?;
+                let documents = Documents::Conversation(&id);
+                documents.unindex(&mut tx).await?;
+                sqlx::query("update conversations set title = ?, session_title = ? where id = ?")
+                    .bind(&new_title)
+                    .bind(&new_session)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                documents.index(&mut tx).await?;
+                tx.commit().await?;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Retitles conversations from their sessions, given oldest first so a
     /// conversation takes its newest session's title. Returns the
     /// conversations whose title changed.

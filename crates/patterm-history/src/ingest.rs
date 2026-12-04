@@ -297,6 +297,7 @@ impl History {
         progress: &mut ProgressFn<'_>,
     ) -> Result<ImportOutcome> {
         self.redactor.use_known_values(&inputs.secrets);
+        self.redact_titles_if_needed().await?;
         let batch_id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             "insert into conversation_import_batches (id, trigger, provider, project_id, started_at, status) values (?, ?, ?, ?, ?, 'running')",
