@@ -404,7 +404,11 @@ async fn mcp(mock: &Mock, method: &Method, headers: &HeaderMap, body: &[u8]) -> 
             .into_response();
     };
     if bearer != state.access {
-        state.evidence.rejected_bearers += 1;
+        // Counted for requests only: rmcp's background GET stream may also
+        // present a revoked token, depending on when it's scheduled.
+        if *method == Method::POST {
+            state.evidence.rejected_bearers += 1;
+        }
         if state.config.bare_401 {
             return StatusCode::UNAUTHORIZED.into_response();
         }

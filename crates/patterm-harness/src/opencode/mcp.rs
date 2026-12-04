@@ -192,7 +192,9 @@ impl Shared {
                         .and_then(Value::as_array)
                         .and_then(|command| command.first())
                         .and_then(Value::as_str)
-                        .is_some_and(|first| install.shim.first().is_some_and(|shim| shim == first));
+                        .is_some_and(|first| {
+                            install.shim.first().is_some_and(|shim| shim == first)
+                        });
                     if runs_shim
                         && let Some(environment) = config
                             .entry("environment")
