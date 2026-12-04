@@ -148,6 +148,9 @@ impl HistoryService {
         self.running
             .set(running.clone())
             .map_err(|_| laravel::Error::msg("conversation history already started"))?;
+        laravel::resolve::<crate::memory::review::MemoryReview>()
+            .await?
+            .set_history(Some(running.history.clone()));
         Ok(running)
     }
 }
