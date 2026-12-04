@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Launching an agent into a linked paired project from the Rust browser names that host explicitly on the typed launch route, so the agent starts there and opens in the initiating project's merged agent tab. Desktop and TypeScript launches keep their existing path.
 - Pasting an MCP sign-in redirect works again on TypeScript-served pages and Electron, which use the TypeScript server's hidden callback action instead of the Rust typed route. Unhandled or failed pastes still paste normally.
 - A queued assistant message and its folded report callback now follow a restart that resumes the same native thread, and flush once the replacement is idle; boot reattachment stores the host's acknowledged native ID even when no instruction digest exists.
 - `send_message` accepts a local process ID written with this host's own prefix, while still routing paired-host addresses remotely.

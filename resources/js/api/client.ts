@@ -310,7 +310,9 @@ export const timersApi = {
 
 export const harnessApi = {
   // Launches an agent for the user; its first message goes once it's ready.
-  launch: (input: LaunchAgent) => apiRequest<LaunchedAgent>('POST', '/api/agents', input),
+  // A linked peer is named explicitly; records in the body keep their
+  // qualified IDs for the relay's own check.
+  launch: (input: LaunchAgent, host?: Host) => apiRequest<LaunchedAgent>('POST', on('/api/agents', host), input),
   // Installed harnesses; the shell scan runs where the host is.
   list: (host?: Host) => apiRequest<HarnessList>('GET', on('/api/harnesses', host)),
   presets: (host?: Host) => apiRequest<HarnessPresetSettings>('GET', on('/api/settings/harness-presets', host)),
