@@ -9,7 +9,8 @@ import type { BrowserFrame, BrowserState } from './generated/browser';
 import type { ApiError } from './generated/error';
 import type { LaunchAgent, LaunchedAgent } from './generated/agents';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
-import type { CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, NotificationPage, NotificationRead, NotificationResolve, NotificationState, NotificationsUpdated } from './generated/notifications';
+import type { CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, NotificationPage, NotificationRead, NotificationResolve, NotificationSettings, NotificationState, NotificationTested, NotificationsUpdated } from './generated/notifications';
+import type { PushPublicKey, PushSubscribe, PushSubscriptionSummary, PushUnsubscribe, PushUnsubscribed } from './generated/push';
 import type { HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted, TranscriptImage } from './generated/harnesses';
 import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
@@ -121,7 +122,20 @@ export const notificationsApi = {
   state: () => apiRequest<NotificationState>('GET', '/api/notifications/state'),
   list: (input: NotificationListQuery = {}) => apiRequest<NotificationPage>('GET', `/api/notifications${query(input)}`),
   read: (input: NotificationRead) => apiRequest<NotificationsUpdated>('POST', '/api/notifications/read', input),
-  resolve: (input: NotificationResolve) => apiRequest<NotificationsUpdated>('POST', '/api/notifications/resolve', input)
+  resolve: (input: NotificationResolve) => apiRequest<NotificationsUpdated>('POST', '/api/notifications/resolve', input),
+  test: () => apiRequest<NotificationTested>('POST', '/api/notifications/test'),
+  settings: () => apiRequest<NotificationSettings>('GET', '/api/settings/notifications'),
+  // Saved whole, as Settings edits them.
+  updateSettings: (value: NotificationSettings) => apiRequest<NotificationSettings>('PUT', '/api/settings/notifications', value)
+};
+
+// Web Push to the owner's devices.
+export const pushApi = {
+  key: () => apiRequest<PushPublicKey>('GET', '/api/push/key'),
+  subscriptions: () => apiRequest<PushSubscriptionSummary[]>('GET', '/api/push/subscriptions'),
+  subscribe: (input: PushSubscribe) => apiRequest<PushSubscriptionSummary>('POST', '/api/push/subscriptions', input),
+  // By endpoint or ID.
+  unsubscribe: (input: PushUnsubscribe) => apiRequest<PushUnsubscribed>('DELETE', '/api/push/subscriptions', input)
 };
 
 export const statusLabelsApi = {

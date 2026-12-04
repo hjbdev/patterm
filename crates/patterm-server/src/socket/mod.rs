@@ -115,6 +115,11 @@ impl Sockets {
     }
 
     /// Whether this client subscribes to a process.
+    /// Whether a client's socket is still open.
+    pub fn connected(&self, client: ClientId) -> bool {
+        lock(&self.0.clients).contains_key(&client)
+    }
+
     pub fn client_subscribed(&self, client: ClientId, process_id: &str) -> bool {
         lock(&self.0.control)
             .subscriptions

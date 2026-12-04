@@ -989,6 +989,77 @@ async fn update(selection: Selection<'_>, resolve: bool) -> laravel::Result<u64>
     Ok(updated)
 }
 
+async fn mark_subagents_read() -> laravel::Result<Vec<String>> {
+    let rows = db::connection(APP)?
+        .query(
+            "update notifications set read_at = ?
+             where read_at is null and resolved_at is null
+               and process_id in (select id from processes
+                 where kind = 'agent' and parent_process_id is not null)
+             returning id",
+        )
+        .bind(now_iso())
+        .update_returning_all_as::<Id>()
+        .await?;
+    Ok(rows.into_iter().map(|row| row.id).collect())
+}
+
+/// Saves the owner's notification settings whole, as Settings sends them.
+/// Turning subagent notifications off also reads what they raised.
+pub async fn update_settings(
+    settings: NotificationSettings,
+) -> laravel::Result<NotificationSettings> {
+    if !valid_time_of_day(&settings.workday_start) {
+        return Err(crate::mcp::refused("workdayStart must be HH:MM, 24-hour"));
+    }
+    let (saved, ids) = db::transaction(async |_| {
+        let saved = settings::update(settings).await?;
+        let ids = if saved.subagent_notifications {
+            Vec::new()
+        } else {
+            mark_subagents_read().await?
+        };
+        Ok((saved, ids))
+    })
+    .await?;
+    if !ids.is_empty() {
+        NotificationsChanged {
+            change: NotificationChange::Read { ids },
+        }
+        .dispatch()
+        .await?;
+    }
+    Ok(saved)
+}
+
+fn valid_time_of_day(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 5
+        && bytes[2] == b':'
+        && matches!(
+            (bytes[0], bytes[1]),
+            (b'0' | b'1', b'0'..=b'9') | (b'2', b'0'..=b'3')
+        )
+        && matches!((bytes[3], bytes[4]), (b'0'..=b'5', b'0'..=b'9'))
+}
+
+/// A system notice that shows the owner what notifications look like. It
+/// is urgent, so it goes out at once on every channel they allow. Like any
+/// notice it folds into an open copy of itself, which isn't sent again.
+pub async fn test(messages: &AgentMessages) -> laravel::Result<bool> {
+    let raised = raise(
+        messages,
+        Raise {
+            urgency: Some(NotificationUrgency::High),
+            title: Some("Test notification"),
+            body: Some("Notifications from Patterm will look like this."),
+            ..Raise::new(NotificationSource::System, NotificationKind::Message)
+        },
+    )
+    .await?;
+    Ok(!matches!(raised, Raised::Suppressed))
+}
+
 fn placeholders(count: usize) -> String {
     vec!["?"; count].join(", ")
 }

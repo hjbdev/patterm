@@ -2073,6 +2073,74 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
     mcp.stop();
 }
 
+#[tokio::test]
+async fn push_subscriptions_round_trip() {
+    let server = server(None).await;
+    let app = &server.app;
+    let get = |path| app.get(path).header("host", HOST);
+    let key: serde_json::Value = get("/api/push/key").await.assert_ok().json();
+    let reread: serde_json::Value = get("/api/push/key").await.assert_ok().json();
+    assert_eq!(reread, key);
+
+    let endpoint = "https://fcm.googleapis.com/push-fixture";
+    let auth = "BTBZMqHH6r4Tts7J_aSIgg";
+    let subscribe = |endpoint, label| {
+        app.post("/api/push/subscriptions")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(json!({
+                "endpoint": endpoint,
+                "keys": { "p256dh": key["publicKey"], "auth": auth },
+                "label": label
+            }))
+    };
+    subscribe("https://example.test/push-fixture", "Invalid")
+        .await
+        .assert_status(422);
+    let first: serde_json::Value = subscribe(endpoint, "Browser").await.assert_ok().json();
+    let replacement: serde_json::Value = subscribe(endpoint, "Renamed browser")
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(replacement["id"], first["id"]);
+    assert_eq!(replacement["created_at"], first["created_at"]);
+    assert_eq!(replacement["label"], "Renamed browser");
+    let listed: serde_json::Value = get("/api/push/subscriptions").await.assert_ok().json();
+    assert_eq!(listed, json!([replacement]));
+
+    let id = first["id"].as_str().expect("subscription ID");
+    app.scope(async || {
+        let sealed: Vec<u8> = laravel::db::connection(database::APP)?
+            .query("select auth from push_subscriptions where id = ?")
+            .bind(id)
+            .scalar()
+            .await?
+            .expect("stored subscription");
+        assert_ne!(sealed, auth.as_bytes());
+        let secrets = laravel::resolve::<patterm_server::secrets::Secrets>().await?;
+        assert_eq!(
+            secrets
+                .vault()
+                .open_field("push_subscriptions", id, "auth", &sealed)
+                .expect("open fixture auth"),
+            auth
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("sealed subscription");
+
+    for removed in [true, false] {
+        app.delete("/api/push/subscriptions")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(json!({ "endpoint": id }))
+            .await
+            .assert_ok()
+            .assert_json_path("removed", removed);
+    }
+}
+
 /// Notifications round-trip as the client reads them: an agent's
 /// `notify_user` raises one, the unread state and history show it, reading
 /// clears it, and a root agent's close request is answered over HTTP. Until

@@ -1,4 +1,4 @@
-//! `GET` and `PUT /api/settings/{appearance,layout,sidebar,idle-compaction}`,
+//! `GET` and `PUT /api/settings/{appearance,layout,sidebar,idle-compaction,notifications}`,
 //! and the status labels: `GET` and `POST /api/settings/status-labels`, and
 //! `DELETE /api/settings/status-labels/{id}`. A scope's tab layout: `GET`
 //! and `PUT /api/settings/tab-layouts/{scope}`. The Get started checklist:
@@ -6,6 +6,7 @@
 
 use laravel::http::Json;
 use laravel::routing::{Params, Router};
+use patterm_protocol::notifications::NotificationSettings;
 use patterm_protocol::onboarding::{
     OnboardingQuery, OnboardingStatus, OnboardingUpdated, UpdateOnboarding,
 };
@@ -29,6 +30,8 @@ pub fn routes(route: &mut Router) {
     route.get("/settings/status-labels", status_labels);
     route.post("/settings/status-labels", save_status_label);
     route.delete("/settings/status-labels/{label}", delete_status_label);
+    route.get("/settings/notifications", show::<NotificationSettings>);
+    route.put("/settings/notifications", update_notifications);
     route.get("/settings/onboarding", onboarding);
     route.put("/settings/onboarding", update_onboarding);
     route.get("/settings/tab-layouts/{scope}", tab_layout);
@@ -43,6 +46,13 @@ pub fn routes(route: &mut Router) {
 
 async fn idle_compaction() -> laravel::Result<Json<IdleCompaction>> {
     Ok(Json(crate::agents::compaction::describe().await?))
+}
+
+/// Saved whole; turning subagent notifications off reads theirs.
+async fn update_notifications(
+    ApiJson(input): ApiJson<NotificationSettings>,
+) -> laravel::Result<Json<NotificationSettings>> {
+    Ok(Json(crate::notifications::update_settings(input).await?))
 }
 
 async fn onboarding(

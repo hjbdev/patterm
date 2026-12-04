@@ -47,6 +47,7 @@ regex = { workspace = true }
 # another host over HTTPS. Neither follows redirects or the system proxy; TLS
 # goes through ring, the provider Laravel installs (`rustls` would add aws-lc).
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+ring = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 schemars = { workspace = true }
@@ -69,7 +70,6 @@ zip = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }
-ring = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

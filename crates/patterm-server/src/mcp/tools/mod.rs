@@ -10,6 +10,7 @@ pub mod harness;
 pub mod hosts;
 pub mod memory;
 pub mod meta;
+pub mod notification_settings;
 pub mod processes;
 pub mod project;
 pub mod requests;

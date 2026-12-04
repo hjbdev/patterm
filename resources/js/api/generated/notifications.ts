@@ -106,6 +106,11 @@ export type NotificationSources = { agent_requests: DeliveryLevel, process_termi
 export type NotificationState = { unread: Array<NotificationUnread>, };
 
 /**
+ * `POST /api/notifications/test`: whether a test notice was raised.
+ */
+export type NotificationTested = { raised: boolean, };
+
+/**
  * Unread, unresolved notifications for one process (or a project's
  * process-less ones), for tab and project indicators.
  */

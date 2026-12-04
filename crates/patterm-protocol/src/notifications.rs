@@ -286,6 +286,13 @@ impl Default for NotificationSources {
     }
 }
 
+/// `POST /api/notifications/test`: whether a test notice was raised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "notifications.ts")]
+pub struct NotificationTested {
+    pub raised: bool,
+}
+
 /// `POST /api/processes/{id}/close-request`: the user's answer to an agent
 /// that asked to be closed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]

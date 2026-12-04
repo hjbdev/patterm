@@ -1,9 +1,10 @@
 import { pickServerDirectory } from './lib/directoryPicker';
-import { agentsApi, ApiRequestError, commandsApi, errorMessage, harnessApi, notificationsApi, settingsApi, timersApi, workbenchApi } from './api/client';
+import { agentsApi, ApiRequestError, commandsApi, errorMessage, harnessApi, notificationsApi, pushApi, settingsApi, timersApi, workbenchApi } from './api/client';
 import type { AgentSubscribed, ConversationEvents } from './api/generated/agents';
 import type { HarnessPresetSettings } from './api/generated/harnesses';
-import type { NotificationListQuery, NotificationRead, NotificationResolve } from './api/generated/notifications';
+import type { NotificationListQuery, NotificationRead, NotificationResolve, NotificationSettings } from './api/generated/notifications';
 import type { CommandContext, RunCommand } from './api/generated/palette';
+import type { PushSubscribe, PushUnsubscribe } from './api/generated/push';
 import type { AppearanceSettings } from './api/generated/settings';
 import type { SetTimer } from './api/generated/timers';
 
@@ -334,9 +335,9 @@ function createBrowserApi(): Window['patterm'] {
     notificationsList: (args) => api(notificationsApi.list((args ?? {}) as NotificationListQuery)),
     notificationsRead: (args) => api(notificationsApi.read(args as NotificationRead)),
     notificationsResolve: (args) => api(notificationsApi.resolve(args as NotificationResolve)),
-    notificationTest: () => rpc('patterm:notifications:test'),
-    notificationSettings: () => rpc('patterm:settings:notifications:get'),
-    notificationSettingsUpdate: (value) => rpc('patterm:settings:notifications:update', value),
+    notificationTest: () => api(notificationsApi.test()),
+    notificationSettings: () => api(notificationsApi.settings()),
+    notificationSettingsUpdate: (value) => api(notificationsApi.updateSettings(value as NotificationSettings)),
     // Presence is tied to this socket, so it is resent after a reconnect.
     presenceUpdate: async (state) => {
       presence = state;
@@ -346,10 +347,10 @@ function createBrowserApi(): Window['patterm'] {
     onNotificationsChanged: (handler) => listen(notificationListeners, handler),
     onAssistantEvent: (handler) => listen(assistantListeners, handler),
     ...(window.pattermShell ? { onNavigate: window.pattermShell.onNavigate } : {}),
-    pushKey: () => rpc('patterm:push:key'),
-    pushSubscribe: (subscription) => rpc('patterm:push:subscribe', subscription),
-    pushUnsubscribe: (args) => rpc('patterm:push:unsubscribe', args),
-    pushSubscriptions: () => rpc('patterm:push:list'),
+    pushKey: () => api(pushApi.key()),
+    pushSubscribe: (subscription) => api(pushApi.subscribe(subscription as PushSubscribe)),
+    pushUnsubscribe: (args) => api(pushApi.unsubscribe(args as PushUnsubscribe)),
+    pushSubscriptions: () => api(pushApi.subscriptions()),
     serverAccess: async () => (await readSession()) ?? Promise.reject(new Error('Patterm is unreachable')),
     serverPasswordUpdate: (args) => postJson('/api/access/password', args) as Promise<{ password_set: boolean }>,
     signIn: async (password) => { await postJson('/api/login', { password }); },

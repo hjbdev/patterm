@@ -24,6 +24,7 @@ pub mod onboarding;
 pub mod palette;
 pub mod processes;
 pub mod projects;
+pub mod push;
 pub mod remote;
 pub mod routines;
 pub mod search;

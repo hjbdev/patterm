@@ -31,6 +31,7 @@ pub mod paths;
 pub mod peer;
 pub mod processes;
 pub mod projects;
+pub mod push;
 pub mod quit;
 pub mod remote;
 pub mod routines;
@@ -152,6 +153,8 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             ));
             app.instance(routines::Routines::new(&config.data_dir));
             app.instance(snooze::ProjectSnoozes::default());
+            app.instance(push::Push::new(&config.data_dir, &config.public_origin));
+            app.instance(push::presence::Presence::default());
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());
@@ -175,6 +178,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             agents::new_session::register(&mut operations);
             secrets::socket::register(&mut operations);
             browser::socket::register(&mut operations);
+            push::presence::register(&mut operations);
             app.instance(Sockets::new(operations));
             app.instance(mcp::Tools::build(mcp::register));
         })
@@ -182,6 +186,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(http::send_data_changes);
             events.listen(workbench::invalidate_on_change);
             events.listen(notifications::notifications_changed);
+            events.listen(push::delivery::notification_raised);
             events.listen(notifications::peer_message_bounced);
             events.listen(notifications::peer_refused);
             events.listen(notifications::activity::activity_changed);
