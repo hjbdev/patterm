@@ -841,9 +841,16 @@ function handleTerminalLifecycle(payload: unknown): void {
   const frame = payload as TerminalLifecycleFrame | null;
   if (!frame || frame.processId !== processId) return;
   if (frame.event === 'stream_failed') {
-    // The host stopped streaming this terminal; showing it again subscribes afresh.
+    // The host stopped streaming this terminal; showing it again subscribes
+    // afresh. Frames still queued came before the failure, so a snapshot
+    // among them mustn't clear its notice.
     terminalFramesSubscribed = false;
     awaitingSnapshot.value = false;
+    queuedFrames.length = 0;
+    if (frameFlushFrame !== null) {
+      cancelAnimationFrame(frameFlushFrame);
+      frameFlushFrame = null;
+    }
     streamError.value = frame.message ?? 'This terminal stopped updating here. Reopen it to try again.';
     return;
   }
@@ -1098,11 +1105,11 @@ function flushTerminalFrames(): void {
     return;
   }
 
+  const snapshotsBefore = renderer.appliedSnapshotCount();
   const appliedProcessId = renderer.applyParsedDamageFrames(frames, processId ?? undefined);
-  if (frames.some((frame) => frame?.frameKind === 'snapshot' && frame.processId === processId)) {
-    awaitingSnapshot.value = false;
-    streamError.value = '';
-  }
+  if (frames.some((frame) => frame?.frameKind === 'snapshot' && frame.processId === processId)) awaitingSnapshot.value = false;
+  // Only a snapshot the renderer drew shows the stream is back.
+  if (renderer.appliedSnapshotCount() > snapshotsBefore) streamError.value = '';
   if (terminalDebugEnabled()) {
     debugLog('terminal-pane', 'frame.batch-applied-result', {
       frameCount: frames.length,
