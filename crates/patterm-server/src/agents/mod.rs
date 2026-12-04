@@ -268,6 +268,9 @@ impl Agents {
                 Change::TurnBoundary => {
                     crate::notifications::activity::turn_boundary(process_id, None).await?;
                 }
+                Change::McpFailed { server, error } => {
+                    crate::mcp::external::delivery::codex_failed(process_id, server, error).await?;
+                }
                 Change::Replace { .. } | Change::Append { .. } | Change::Error { .. } => {}
             }
         }

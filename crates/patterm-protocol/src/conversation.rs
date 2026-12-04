@@ -751,4 +751,10 @@ pub enum Change {
     },
     /// The native connection dropped and is being re-established.
     Reconnecting,
+    /// The harness couldn't start an MCP server it was given, named as the
+    /// harness knows it. Codex reports these.
+    McpFailed {
+        server: String,
+        error: String,
+    },
 }

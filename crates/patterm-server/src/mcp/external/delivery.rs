@@ -337,6 +337,46 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
+/// Codex couldn't start `name`: when it is one of the user's servers that
+/// Patterm delivered (as `name`, `patterm_<name>` or `patterm_<name>_<n>`),
+/// the owner hears why, once per server. Codex's own servers are the
+/// user's to manage in Codex.
+pub async fn codex_failed(process_id: &str, name: &str, error: &str) -> laravel::Result<()> {
+    let servers = super::servers::for_launch("codex").await?;
+    let delivered_as = |server: &ServerConfig| {
+        let ours = format!("patterm_{}", server.name);
+        name == server.name
+            || name == ours
+            || name
+                .strip_prefix(&format!("{ours}_"))
+                .is_some_and(|index| !index.is_empty() && index.chars().all(|c| c.is_ascii_digit()))
+    };
+    let Some(server) = servers
+        .iter()
+        .find(|server| server.name == name)
+        .or_else(|| servers.iter().find(|server| delivered_as(server)))
+    else {
+        return Ok(());
+    };
+    let (title, body) = codex_startup_notice(server, error);
+    let messages = laravel::resolve::<crate::agent_messages::AgentMessages>().await?;
+    crate::notifications::raise(
+        &messages,
+        crate::notifications::Raise {
+            process_id: Some(process_id),
+            title: Some(&title),
+            body: Some(&body),
+            dedupe: crate::notifications::Dedupe::Key(format!("mcp-startup:{}", server.name)),
+            ..crate::notifications::Raise::new(
+                patterm_protocol::notifications::NotificationSource::Runtime,
+                patterm_protocol::notifications::NotificationKind::Failure,
+            )
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// What Patterm tells the user when Codex couldn't start one of these.
 /// Patterm owns their sign-in, so Codex's own login advice never applies.
 pub fn codex_startup_notice(server: &ServerConfig, error: &str) -> (String, String) {

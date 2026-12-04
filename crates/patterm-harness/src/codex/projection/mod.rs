@@ -216,10 +216,14 @@ impl CodexProjection {
                 });
                 false
             }
-            CodexEvent::Goal(_)
-            | CodexEvent::Usage
-            | CodexEvent::McpFailed { .. }
-            | CodexEvent::MemoryStale => false,
+            CodexEvent::McpFailed { server, error } => {
+                self.transcript.publish(Change::McpFailed {
+                    server: server.clone(),
+                    error: error.clone(),
+                });
+                false
+            }
+            CodexEvent::Goal(_) | CodexEvent::Usage | CodexEvent::MemoryStale => false,
         };
         // Only a snapshot carries requests, tasks and the goal.
         if pending {

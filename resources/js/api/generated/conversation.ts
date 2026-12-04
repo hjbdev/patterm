@@ -26,7 +26,7 @@ export type DeliveryStatus = "working" | "idle" | "error" | "permission" | "ques
 /**
  * One change to a snapshot, numbered by the session's revision.
  */
-export type Event = { revision: number, } & ({ "kind": "replace", message: Message, } | { "kind": "append", id: string, delta: string, messageKind?: MessageKind, parentId?: string, } | { "kind": "status", status: DeliveryStatus, detail?: string, } | { "kind": "pending" } | { "kind": "tasks", backgroundTasks?: number, } | { "kind": "turn_boundary" } | { "kind": "error", detail: string, } | { "kind": "reconnecting" });
+export type Event = { revision: number, } & ({ "kind": "replace", message: Message, } | { "kind": "append", id: string, delta: string, messageKind?: MessageKind, parentId?: string, } | { "kind": "status", status: DeliveryStatus, detail?: string, } | { "kind": "pending" } | { "kind": "tasks", backgroundTasks?: number, } | { "kind": "turn_boundary" } | { "kind": "error", detail: string, } | { "kind": "reconnecting" } | { "kind": "mcp_failed", server: string, error: string, });
 
 export type FormCondition = { key: string, op: FormConditionOp, value: string | number | boolean, };
 
