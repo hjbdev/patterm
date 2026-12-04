@@ -1189,10 +1189,13 @@ impl Routines {
                 }
             }
         }
-        let soonest: Option<String> = db::connection(APP_READ)?
+        // An aggregate always returns a row, whose value is null when no
+        // routine is waiting.
+        let soonest = db::connection(APP_READ)?
             .query("select min(next_run_at) from routines where enabled = 1 and next_run_at is not null")
-            .scalar()
-            .await?;
+            .scalar::<Option<String>>()
+            .await?
+            .flatten();
         let delay = soonest
             .as_deref()
             .and_then(schedule::parse_iso)
