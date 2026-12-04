@@ -54,6 +54,65 @@ patterm-server import SOURCE_DIR TARGET_DIR --cutover --ts-stopped --swap
 
 The free-disk reserve is checked before each write transaction.
 
+## Rolling back after activation
+
+The exchange is reversible while both trees still share the runtime-lock
+inode. Do this only after a completed activation, with the Rust server and its
+host units stopped on every host, and with the TypeScript service and host
+units still stopped from the cutover. Never run it while either version holds
+a tree open.
+
+1. Read the completed marker beside the original target. Check that `.phase`
+   is `swapped`, and take the recorded backup and tree identities:
+   `PHASE=TARGET.import-phase`,
+   `BACKUP=$(jq -r '.swap.backup' "$PHASE")`,
+   `OUTPUT=$(jq -r '.verified.output.tree | "\(.device):\(.inode)"' "$PHASE")`,
+   `SOURCE=$(jq -r '.verified.source.tree | "\(.device):\(.inode)"' "$PHASE")`,
+   `LOCK=$(jq -r '.swap.lock | "\(.device):\(.inode)"' "$PHASE")`.
+   If the marker is not `swapped`, stop and inspect; this procedure does not
+   recover a partial activation.
+2. Establish orientation before changing anything. Compare each directory's
+   `stat -c '%d:%i'` with the marker:
+   - `LIVE` matches `OUTPUT` and `BACKUP` matches `SOURCE`: activation
+     orientation. Continue at step 3.
+   - `LIVE` matches `SOURCE` and `BACKUP` matches `OUTPUT`: an earlier rollback
+     already exchanged them. Do not exchange again. If both lock links remain,
+     verify them at step 3 and finish only the detach at step 5. If `LIVE`'s
+     lock already has one link and `BACKUP`'s is absent, go to step 6. Any
+     other lock state needs inspection.
+   - Anything else: stop and inspect before running a destructive command.
+     Identities, not names, decide the direction: an interrupted rollback
+     leaves the same `swapped` marker and two lock links as activation.
+3. Confirm both lock names are regular, non-symlink files, the same inode as
+   each other and as `LOCK`, with two links and **zero length**:
+   `stat -c '%d:%i %h %s' LIVE/runtime.lock.db BACKUP/runtime.lock.db`. The
+   `swapped` marker can become durable while the shared lock is still the
+   512-byte startup block. If the size is nonzero, stop and rerun the original
+   import with `--cutover --ts-stopped --swap` to finish activation and
+   unblock the lock; do not shorten it by hand. Then repeat from step 1.
+4. In activation orientation, exchange the directories atomically:
+   `mv -T --exchange --no-copy -- LIVE BACKUP` (GNU coreutils with
+   `renameat2`, as on this host, or the same primitive). `-T` keeps the
+   destination from being read as a directory, and `--no-copy` refuses a
+   cross-filesystem copy fallback. `LIVE` is now the original TypeScript tree
+   and `BACKUP` is the inactive Rust copy. Recheck step 2's identities and
+   step 3's shared empty lock after the exchange.
+5. Remove the runtime-lock link only from the inactive Rust copy:
+   `rm -- BACKUP/runtime.lock.db`. Never remove `LIVE`'s lock: it is the file
+   the restored TypeScript server opens. Confirm `LIVE/runtime.lock.db` now
+   has one link and `BACKUP/runtime.lock.db` is absent.
+6. Fsync both directory names and the exchange parent. On one mount,
+   `sync -f LIVE BACKUP` flushes the filesystem holding the exchange parents
+   and the inactive Rust directory whose entry was removed. Then start
+   TypeScript at the live path.
+
+The source tree is never modified: the removed link belongs to the inactive
+copy, and step 5 is scoped to `BACKUP` after the exchange. A later cutover
+needs a **fresh target**. The old `TARGET.import-phase` still records the
+completed swap, so reusing `TARGET` would replay its recovery path instead of
+starting a new import. Keep the inactive Rust copy as it was left, and import
+into a new target name.
+
 ## Shared pieces
 
 The history importer (`patterm/rr-m8-history-import`, eb2ad087) already has

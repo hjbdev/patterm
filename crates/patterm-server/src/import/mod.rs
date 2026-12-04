@@ -389,6 +389,7 @@ async fn build(
 fn clear_staging(partial: &Path) -> anyhow::Result<()> {
     let mount = swap::mount_id(partial.parent().context("staging has no parent")?)?;
     check_staging_mount(partial, mount)?;
+    widen_owned_directories(partial)?;
     for entry in fs::read_dir(partial)? {
         let entry = entry?;
         if entry.file_name() == OWNER_FILE {
@@ -399,6 +400,36 @@ fn clear_staging(partial: &Path) -> anyhow::Result<()> {
         } else {
             fs::remove_file(entry.path())?;
         }
+    }
+    Ok(())
+}
+
+/// Copied directories keep their source's modes, so an interrupted copy can
+/// leave a read-only directory that `remove_dir_all` cannot empty. Add the
+/// owner's write and search bits to real directories only, inside the staging
+/// directory already proved to be ours. O_NOFOLLOW refuses a symlink rather
+/// than changing whatever it points at, and the mount guard has already
+/// covered every directory here.
+fn widen_owned_directories(directory: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
+        .open(directory)?;
+    let mode = handle.metadata()?.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        handle.set_permissions(fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    let mut children = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            children.push(entry.path());
+        }
+    }
+    for child in children {
+        widen_owned_directories(&child)?;
     }
     Ok(())
 }

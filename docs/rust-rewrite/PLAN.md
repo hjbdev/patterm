@@ -450,9 +450,15 @@ Secrets and voice notes (M0.6, M0.7):
 9. **Delete** the TS backend, Electron and the bundled Node from the repo and
    the release.
 
-Rollback: stop the Rust server, then atomically exchange the live and backup
-directories. Start the TypeScript server only with the original directory
-restored at the live path.
+Rollback: stop the Rust server and its host units (TypeScript stays stopped),
+check the completed `swapped` marker, the recorded source/output tree
+identities, and that both share one empty, non-symlink runtime-lock inode with
+two links. An already-exchanged pair is not exchanged again. Then atomically
+exchange the live and backup directories, detach the lock link from the
+inactive Rust copy by path, sync both sides, and start the TypeScript server at
+the live path. Use a fresh target for any later cutover. See
+[IMPORT.md](IMPORT.md#rolling-back-after-activation); the lock separation and
+retry were checked with synthetic directories.
 
 Rehearse the whole sequence on each host first; budget 25 minutes for the
 history import (M0.5 projects 13–18). If a build ever fails embedding parity,
@@ -575,6 +581,26 @@ and marker boundaries. A separate Node SQLite process used the deployed
 `BEGIN EXCLUSIVE` protocol, including with a connection opened before the
 exchange. The filesystem refusal was exercised using directories on two
 mounts.
+
+### App importer re-review at `cebe7514`
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 | The documented rollback left both trees sharing the runtime lock, so the next cutover refused the live lock | **Kept, documented and checked.** The stopped rollback confirms the completed `swapped` marker, the recorded live/backup identities and an empty shared inode; it refuses a hand rollback while the 512-byte startup gate is still durable, exchanges the trees only in activation orientation, then unlinks `runtime.lock.db` only from the inactive Rust copy. Synthetic activation, gated and already-exchanged fixtures left live with one link and a fresh target passed the start checks. Activation locking is unchanged. |
+| 2 | A staging retry could not clear a copied 0555 directory | **Kept.** Cleanup adds owner write and search bits to real directories inside the verified-owned staging before removal, opens them without following symlinks, keeps the existing mount and ownership guards, and never touches the source. A synthetic interruption after a 0555 copy and a symlink-to-source sentinel both cleared, with the source unchanged. |
+
+The rollback was checked with synthetic directories, a synthetic `swapped`
+marker and a hard-linked SQLite lock: a naive exchange left `nlink=2` and
+failed the next `Swap::start` requirements, a durable 512-byte lock was
+refused until activation finished, and the documented unlink with
+`mv -T --exchange --no-copy` left `nlink=1` and passed them with a fresh
+target. Exchanging into rollback orientation, then checking the recorded
+identities, prevented a second exchange. Cleanup was checked by recreating the
+interrupted staging layout and running the retry's clear path with a 0555
+directory, a SQLite file inside it, a nested 0555 directory and symlinks
+pointing at the source; the old path returned `EACCES`, while the new path
+cleared the staging and left the source modes, bytes and directories
+unchanged.
 
 ## Open questions
 
