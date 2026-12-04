@@ -1,11 +1,11 @@
 //! Agents talking to each other: `send_message` (the TypeScript
 //! `SendMessageAction`) and `report_to_parent`.
 //!
-//! Messages to the assistant and to bots, Focus-mode inboxes, routine
-//! reports and agents on paired hosts arrive with bots and pairing (M7).
-//! Until then the assistant and bots are refused as the TypeScript server
-//! refused them without its relay, and a `host:process` address is just an
-//! unknown process.
+//! A `host:process` target goes to an agent on a paired host through
+//! `cross_host::send`. Messages to the assistant and to bots, Focus-mode
+//! inboxes and routine reports arrive with bots (M7). Until then the
+//! assistant and bots are refused as the TypeScript server refused them
+//! without its relay.
 
 use laravel::db;
 use schemars::JsonSchema;
@@ -75,6 +75,29 @@ struct SendMessage {
 
 async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
     let sender = &call.caller;
+    if let Some(remote) = crate::cross_host::parse_address(&args.target_process_id).await? {
+        if sender.has_workspace_scope() {
+            return Err(refused(
+                "send_message: only agents in a linked project can message agents on other hosts",
+            ));
+        }
+        let peers = laravel::resolve::<crate::pairing::Peers>().await?;
+        let sent = crate::cross_host::send(
+            &peers,
+            &crate::cross_host::MessageSender::of(sender),
+            &remote,
+            &args.message,
+        )
+        .await?;
+        let mut result =
+            json!({ "ok": sent.status == crate::cross_host::MessageStatus::Delivered });
+        if let (Some(result), Value::Object(sent)) =
+            (result.as_object_mut(), serde_json::to_value(sent)?)
+        {
+            result.extend(sent);
+        }
+        return Ok(result);
+    }
     let assistant = live_assistant().await?;
     let sender_is_assistant = sender.is_assistant();
     let target = args.target_process_id.as_str();

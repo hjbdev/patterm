@@ -3860,5 +3860,48 @@
     "kind": "command"
    }
   }
+ },
+ {
+  "name": "send_message to an unknown host",
+  "request": {
+   "tool": "send_message",
+   "identity": "identity-orch",
+   "args": {
+    "target_process_id": "gamma:process_7",
+    "message": "hi"
+   }
+  }
+ },
+ {
+  "name": "send_message on an unlinked paired agent",
+  "request": {
+   "tool": "send_message",
+   "identity": "identity-orch",
+   "args": {
+    "target_process_id": "beta:process_7",
+    "message": "hi"
+   }
+  }
+ },
+ {
+  "name": "send_message from the assistant to a paired agent",
+  "request": {
+   "tool": "send_message",
+   "identity": "identity-assistant",
+   "args": {
+    "target_process_id": "beta:process_7",
+    "message": "hi"
+   }
+  }
+ },
+ {
+  "name": "get_conversation_output on an unlinked paired agent",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "beta:process_7"
+   }
+  }
  }
 ]
