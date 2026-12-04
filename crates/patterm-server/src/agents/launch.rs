@@ -127,7 +127,8 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
     let started = async {
         let files = SessionFiles::create(&config, &launched.session_id)
             .map_err(|error| failed(format!("the agent's files could not be written: {error}")))?;
-        let mut launch = assemble(&config, &plan, &files, &identity)?;
+        let saved = saved_settings(&plan, &launched.session_id).await?;
+        let mut launch = assemble(&config, &plan, &files, &identity, &saved)?;
         // A resumed OpenCode session goes on settling what it was tracking.
         if let (Launch::OpenCode(opencode), Some(resume)) = (&mut launch, &plan.resume) {
             opencode.tracked = super::opencode::tracked(&resume.resume_id).await?;
@@ -162,7 +163,20 @@ fn assemble(
     plan: &Plan,
     files: &SessionFiles,
     identity: &str,
+    saved: &serde_json::Value,
 ) -> laravel::Result<Launch> {
+    let saved_text = |key: &str| {
+        saved
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let saved_flag = |key: &str| {
+        saved
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
     let helper = Helper::of(config);
     let cwd = PathBuf::from(&plan.cwd);
     let env: Vec<(String, String)> = child_environment().into_iter().collect();
@@ -202,9 +216,18 @@ fn assemble(
                 identity: Some(identity.to_owned()),
                 resume_id,
                 context,
-                model: plan.model.clone(),
-                effort: plan.reasoning.clone(),
-                service_tier: plan.service_tier.clone(),
+                // What the user picks now wins over what the conversation
+                // last saved.
+                model: plan.model.clone().or_else(|| saved_text("model")),
+                effort: plan.reasoning.clone().or_else(|| saved_text("effort")),
+                service_tier: plan
+                    .service_tier
+                    .clone()
+                    .or_else(|| saved_text("service_tier")),
+                service_tier_explicit: plan.service_tier.is_some()
+                    || saved_flag("service_tier_explicit"),
+                plan_mode: saved_flag("plan_mode"),
+                answered_plan: saved_text("answered_plan"),
             })
         }
         "agy" => {
@@ -619,9 +642,56 @@ async fn record_started(
         .bind(&launched.session_id)
         .statement()
         .await?;
+    if let Some(saved) = &info.saved {
+        save_settings(&launched.session_id, saved).await?;
+    }
     // The resume ID and its status are indexed.
     crate::search::reindex_session(&launched.session_id).await;
     Ok(())
+}
+
+/// Keeps the launch fields a session changed (`SessionInfo::saved`) for
+/// its next launch, and the model, effort and tier the workbench shows.
+pub async fn save_settings(session_id: &str, saved: &serde_json::Value) -> laravel::Result<()> {
+    let text = |key: &str| saved.get(key).and_then(serde_json::Value::as_str);
+    db::connection(APP)?
+        .query(
+            "update sessions set
+               runtime_state = json_set(coalesce(runtime_state, '{}'), '$.saved', json(?)),
+               model = coalesce(?, model), reasoning = coalesce(?, reasoning),
+               service_tier = coalesce(?, service_tier)
+             where id = ?",
+        )
+        .bind(saved.to_string())
+        .bind(text("model"))
+        .bind(text("effort").or_else(|| text("reasoning")))
+        .bind(text("service_tier"))
+        .bind(session_id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// What the conversation's last session saved for its next launch.
+async fn saved_settings(plan: &Plan, session_id: &str) -> laravel::Result<serde_json::Value> {
+    let Some(resume) = &plan.resume else {
+        return Ok(serde_json::Value::Null);
+    };
+    let saved: Option<String> = db::connection(APP_READ)?
+        .query(
+            "select json_extract(runtime_state, '$.saved') from sessions
+             where harness = ? and resume_id = ? and id != ?
+               and json_extract(runtime_state, '$.saved') is not null
+             order by started_at desc, rowid desc limit 1",
+        )
+        .bind(&plan.harness)
+        .bind(&resume.resume_id)
+        .bind(session_id)
+        .scalar()
+        .await?;
+    Ok(saved
+        .and_then(|saved| serde_json::from_str(&saved).ok())
+        .unwrap_or(serde_json::Value::Null))
 }
 
 /// Marks an agent's rows ended: `failed` when it never started, `exited`

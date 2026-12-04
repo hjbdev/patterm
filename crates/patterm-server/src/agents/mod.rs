@@ -447,6 +447,9 @@ impl Agents {
 
     /// A session ended or failed by itself.
     async fn session_changed(&self, info: SessionInfo) -> laravel::Result<()> {
+        if let Some(saved) = &info.saved {
+            launch::save_settings(&info.session_id, saved).await?;
+        }
         if !info.ended && info.failure.is_none() {
             return Ok(());
         }
