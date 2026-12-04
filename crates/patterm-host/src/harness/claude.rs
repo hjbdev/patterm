@@ -377,11 +377,11 @@ impl Live for Claude {
                 Command::Memory {
                     changes,
                     snapshot,
-                    full,
+                    full: _,
                 } => {
-                    // Kept to leave again after Claude compacts.
-                    let whole = (!changes.is_empty())
-                        .then(|| if full { changes.clone() } else { snapshot });
+                    // The whole memory, kept to leave again after Claude
+                    // compacts. It may come alone, as after a reconnect.
+                    let whole = (!snapshot.is_empty()).then_some(snapshot);
                     done(self.driver.get()?.leave_memory(whole, &changes))
                 }
                 // Claude's goal is a stop condition: replaced or cleared, never

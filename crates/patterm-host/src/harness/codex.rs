@@ -517,8 +517,14 @@ impl Live for Codex {
                     full,
                 } => {
                     let driver = self.driver.get()?;
-                    let whole = full || driver.snapshot().memory_stale;
-                    let text = if whole { snapshot } else { changes };
+                    // After a compaction, or with nothing new, the whole
+                    // memory goes; `full` marks changes that are the whole.
+                    let stale = driver.snapshot().memory_stale || changes.is_empty();
+                    let (text, whole) = if stale && !snapshot.is_empty() {
+                        (snapshot, true)
+                    } else {
+                        (changes, full)
+                    };
                     if text.is_empty() {
                         return Ok(json!({}));
                     }
