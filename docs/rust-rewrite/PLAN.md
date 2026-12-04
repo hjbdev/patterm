@@ -389,7 +389,12 @@ Secrets and voice notes (M0.6, M0.7):
    host. Each host's CPU supports x86-64-v3 (AVX2), the baseline the
    embedding engine is built for. Any desktop data directory with an
    Electron-wrapped `secrets.key` is exported while Electron still exists.
-2. **Quit** the TS server; all agents stop.
+2. **Stop** the TS server's service, then its agent and terminal host
+   units; all agents stop. Don't use the app's Quit: it deletes runtime
+   timers, which steps 4 and 7 carry over. The importer marks agents that were
+   still running as exited, so they can be resumed natively. Queued
+   `peer_messages` keep their IDs and order and are delivered, or bounced
+   explicitly, under PEER-V3.md's rules once both hosts run v3.
 3. **Back up** with the SQLite online backup (`VACUUM INTO`, as today). Write
    a cutover manifest of source versions, hashes and byte counts, and verify
    both backups and the rollback before activation. Backup and checksums get
