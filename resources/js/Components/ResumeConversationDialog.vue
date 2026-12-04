@@ -34,7 +34,9 @@ import AgentIcon from './AgentIcon.vue';
 import { Dialog, DialogContent, DialogTitle } from './ui/dialog';
 import { matchSegments, relativeTime } from '../lib/format';
 import type { ConversationRecord } from '../types';
-import { topicCall } from '../lib/serverQuery';
+import { topicCall, topicRead } from '../lib/serverQuery';
+import { historyApi } from '../api/client';
+import type { HistoryProvider } from '../api/generated/historyQueries';
 import { useWorkbench } from '../Composables/useWorkbench';
 
 type ConversationResult = ConversationRecord & { sessionClosedAt?: string | null; match?: { messageId: string | null; preview: string | null; semantic?: boolean } };
@@ -88,7 +90,9 @@ async function reload(): Promise<void> {
   error.value = '';
   try {
     if (text) {
-      const result = await window.patterm.call('history_search', { query: text, project_id: props.projectId, provider: props.provider, resumable: true, limit: SEARCH_LIMIT }) as { conversations?: ConversationResult[] };
+      const result: { conversations?: ConversationResult[] } = props.projectId.includes(':')
+        ? await window.patterm.call('history_search', { query: text, project_id: props.projectId, provider: props.provider, resumable: true, limit: SEARCH_LIMIT }) as { conversations?: ConversationResult[] }
+        : await historyApi.search(props.projectId, { query: text, provider: props.provider as HistoryProvider, resumable: true, limit: SEARCH_LIMIT });
       if (token !== loadToken) return;
       results.value = result.conversations ?? [];
       hasMore.value = false;
@@ -129,7 +133,10 @@ const { lifecycleRevision } = useWorkbench();
 async function listPage(offset: number): Promise<ConversationResult[]> {
   // Closing a session reorders resumable conversations without an import.
   const args = { project_id: props.projectId, provider: props.provider, resumable: true, limit: PAGE_SIZE, offset };
-  const result = await topicCall<{ conversations?: ConversationResult[] }>('history', 'history_list', args, ['history_list', args, lifecycleRevision.value]);
+  const key = ['history_list', args, lifecycleRevision.value];
+  const result: { conversations?: ConversationResult[] } = props.projectId.includes(':')
+    ? await topicCall('history', 'history_list', args, key)
+    : await topicRead('history', key, () => historyApi.list(props.projectId, { provider: props.provider as HistoryProvider, resumable: true, limit: PAGE_SIZE, offset }));
   return result.conversations ?? [];
 }
 

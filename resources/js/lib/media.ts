@@ -1,5 +1,6 @@
 import type { RouteLocationRaw } from 'vue-router';
-import { topicCall } from './serverQuery';
+import { topicCall, topicRead } from './serverQuery';
+import { historyApi } from '../api/client';
 
 // An image pasted into or viewed in an imported conversation, listed once per
 // conversation at its first appearance.
@@ -19,7 +20,8 @@ export interface MediaItem {
 export interface MediaPage { items: MediaItem[]; total: number }
 
 export function listMedia(projectId: string, args: { session_id?: string; kind?: MediaItem['kind']; limit?: number; offset?: number } = {}): Promise<MediaPage> {
-  return topicCall<MediaPage>('history', 'media_list', { project_id: projectId, ...args });
+  if (projectId.includes(':')) return topicCall<MediaPage>('history', 'media_list', { project_id: projectId, ...args });
+  return topicRead('history', ['media_list', projectId, args], () => historyApi.media(projectId, args));
 }
 
 // Lightbox entries that open the message each image came from.

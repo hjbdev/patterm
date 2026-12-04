@@ -2,7 +2,8 @@ import { computed, inject, provide, reactive, ref, shallowRef, watch, type Injec
 import { useRouter } from 'vue-router';
 import { toast } from 'vue-sonner';
 import { buildFamilies, type HistoryFamiliesPage, type HistoryNode, type HistorySearchHit, type HistoryThread } from '../lib/historyFamilies';
-import { topicCall, useTopicRefresh } from '../lib/serverQuery';
+import { topicCall, topicRead, useTopicRefresh } from '../lib/serverQuery';
+import { historyApi } from '../api/client';
 import { isOpenCodeVersionMismatch } from '../../../app/Services/OpenCodeServiceErrors';
 import { toastLaunchError } from '../lib/launchErrors';
 import { useWorkbenchNavigation } from './useWorkbenchNavigation';
@@ -48,17 +49,19 @@ function reset(projectId: string | null, provider: HistoryProvider | null): void
   descendants.value = [];
 }
 
+// A paired host's families come from its tools; this host's from the API.
+function readFamilies(projectId: string, provider: HistoryProvider | null, limit: number, offset: number): Promise<HistoryFamiliesPage> {
+  const args = { project_id: projectId, ...(provider ? { provider } : {}), limit, offset };
+  if (projectId.includes(':')) return topicCall<HistoryFamiliesPage>('history', 'history_families', args);
+  return topicRead('history', ['history_families', args], () => historyApi.families(projectId, { ...(provider ? { provider } : {}), limit, offset }));
+}
+
 async function loadMore(): Promise<void> {
   if (!state.projectId || state.loading || !state.hasMore) return;
   const read = generation;
   state.loading = true;
   try {
-    const page = await topicCall<HistoryFamiliesPage>('history', 'history_families', {
-      project_id: state.projectId,
-      ...(state.provider ? { provider: state.provider } : {}),
-      limit: PAGE_SIZE,
-      offset: roots.value.length
-    });
+    const page = await readFamilies(state.projectId, state.provider, PAGE_SIZE, roots.value.length);
     if (read !== generation) return;
     const known = new Set(roots.value.map((thread) => thread.id));
     roots.value = [...roots.value, ...page.conversations.filter((thread) => !known.has(thread.id))];
@@ -80,12 +83,7 @@ async function refresh(): Promise<void> {
   // until its own page lands, so no page is read alongside it.
   state.loading = true;
   try {
-    const page = await topicCall<HistoryFamiliesPage>('history', 'history_families', {
-      project_id: state.projectId,
-      ...(state.provider ? { provider: state.provider } : {}),
-      limit: Math.min(100, Math.max(PAGE_SIZE, roots.value.length)),
-      offset: 0
-    });
+    const page = await readFamilies(state.projectId, state.provider, Math.min(100, Math.max(PAGE_SIZE, roots.value.length)), 0);
     if (read !== generation) return;
     roots.value = page.conversations;
     descendants.value = page.descendants;
@@ -108,16 +106,19 @@ function runSearch(): void {
     return;
   }
   searching.value = true;
+  const projectId = state.projectId;
   searchTimer = setTimeout(async () => {
     try {
-      const result = await window.patterm.call('history_search', {
+      const input = {
         query: text,
-        project_id: state.projectId,
         ...(state.provider ? { provider: state.provider } : {}),
         include_duplicates: false,
         include_approval_reviews: searchReviews.value,
         limit: 40
-      }) as { conversations?: HistorySearchHit[] };
+      };
+      const result: { conversations?: HistorySearchHit[] } = projectId.includes(':')
+        ? await window.patterm.call('history_search', { ...input, project_id: projectId }) as { conversations?: HistorySearchHit[] }
+        : await historyApi.search(projectId, input);
       if (read === searchGeneration) hits.value = result.conversations ?? [];
     } catch {
       if (read === searchGeneration) hits.value = [];

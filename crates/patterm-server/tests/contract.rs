@@ -13,6 +13,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use hmac::{Hmac, Mac as _};
+
 use laravel::Application;
 use laravel::testing::prelude::*;
 use patterm_protocol::remote::{RemoteAccess, RemoteAccessMode};
@@ -67,6 +68,7 @@ async fn server_with(
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
         mcp_binary: data.path().join("patterm-mcp"),
+        history_home: patterm_server::history::HistoryHome::Isolated(data.path().join("home")),
         origin_from_env: false,
         supervised: false,
     };
@@ -382,6 +384,158 @@ async fn settings_round_trip() {
             .await
             .expect("overwrite");
         get("/api/settings/appearance").await.assert_exact_json(&defaults);
+
+        // Usage: the plans, and the summary for each range the page offers.
+        let plans = json!({
+            "currency": "GBP",
+            "usdRate": 0.764,
+            "plans": { "claude": null, "codex": null, "agy": null },
+            "runawayAlerts": true
+        });
+        get("/api/settings/usage-plans").await.assert_ok().assert_exact_json(&plans);
+        let mut chosen = plans.clone();
+        chosen["currency"] = json!("EUR");
+        chosen["plans"]["claude"] = json!(90.0);
+        put("/api/settings/usage-plans", json!({ "currency": " eur ", "plans": { "claude": 90 } }))
+            .await
+            .assert_ok()
+            .assert_exact_json(&chosen);
+        put("/api/settings/usage-plans", json!({ "usdRate": 0 })).await.assert_status(422);
+        get("/api/settings/usage-plans").await.assert_exact_json(&chosen);
+        let summary = get("/api/usage?days=7").await.assert_ok().json();
+        assert_eq!(summary["days"], json!(7));
+        assert_eq!(summary["dayKeys"].as_array().map(Vec::len), Some(7));
+        get("/api/usage?days=5").await.assert_status(422);
+
+        // Telemetry is off until turned on with a project key; each opt-in
+        // gets a new epoch, and reports under any other are refused.
+        let off = json!({ "enabled": false, "apiKey": "", "host": "us", "epoch": null });
+        get("/api/settings/telemetry").await.assert_ok().assert_exact_json(&off);
+        let report = |epoch: &str| json!({ "epoch": epoch, "clicks": { "Usage:button": 2 }, "views": { "usage": 1 } });
+        let post = |path: &'static str, body: serde_json::Value| {
+            app.post(path).header("host", HOST).header("origin", ORIGIN).json(body)
+        };
+        let stray = "00000000-0000-4000-8000-000000000000";
+        post("/api/telemetry/record", report(stray))
+            .await
+            .assert_exact_json(json!({ "accepted": false }));
+        put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "not-a-key", "host": "eu" }))
+            .await
+            .assert_status(422);
+        // Without a key, turning it on leaves it off.
+        put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "", "host": "eu" }))
+            .await
+            .assert_exact_json(json!({ "enabled": false, "apiKey": "", "host": "eu", "epoch": null }));
+        let on = put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": " phc_test-key ", "host": "eu" }))
+            .await
+            .assert_ok()
+            .json();
+        let epoch = on["epoch"].as_str().expect("an epoch").to_owned();
+        assert_eq!(on["apiKey"], json!("phc_test-key"));
+        let again = put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "phc_test-key", "host": "us" }))
+            .await
+            .json();
+        assert_eq!(again["epoch"], json!(epoch), "a saved change keeps the opt-in");
+        post("/api/telemetry/record", report(stray))
+            .await
+            .assert_exact_json(json!({ "accepted": false }));
+        post("/api/telemetry/record", report(&epoch))
+            .await
+            .assert_exact_json(json!({ "accepted": true }));
+        post("/api/telemetry/record", json!({ "epoch": epoch, "clicks": { "has spaces": 1 } }))
+            .await
+            .assert_status(422);
+        // As Zod read them: optional fields may be left out but not null, and
+        // the note's limit is in UTF-16 units.
+        for refused in [
+            ("/api/telemetry/record", json!({ "epoch": epoch, "app_version": null })),
+            ("/api/telemetry/record", json!({ "epoch": epoch, "components": null })),
+            ("/api/telemetry/feedback", json!({ "sentiment": "like", "feature": null })),
+            ("/api/telemetry/feedback", json!({ "sentiment": "like", "note": "😀".repeat(1001) })),
+        ] {
+            post(refused.0, refused.1).await.assert_status(422);
+        }
+        post("/api/telemetry/feedback", json!({ "sentiment": "like", "note": " handy " }))
+            .await
+            .assert_exact_json(json!({ "accepted": true }));
+        // A send holds the opt-in's ID and identifiers, and turned off,
+        // nothing is sent.
+        let telemetry = laravel::resolve::<patterm_server::telemetry::Telemetry>().await.expect("telemetry");
+        // Whether consent was still in force, and no opt-out acknowledged,
+        // as each request reached the transport.
+        let opted_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let submitted = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let http = {
+            let (telemetry, opted_out, submitted) = (telemetry.clone(), Arc::clone(&opted_out), Arc::clone(&submitted));
+            laravel::http::client::fake().with("*", move |_: &laravel::http::client::Request| {
+                let consented = telemetry.enabled() && !opted_out.load(std::sync::atomic::Ordering::SeqCst);
+                submitted.lock().expect("submissions").push(consented);
+                laravel::http::client::response()
+            })
+        };
+        telemetry.flush().await;
+        let sent = http.sent();
+        assert_eq!(sent.len(), 1, "one batch");
+        assert_eq!(sent[0].url(), "https://us.i.posthog.com/batch/");
+        let body: serde_json::Value = sent[0].json().expect("a JSON batch");
+        assert_eq!(body["api_key"], json!("phc_test-key"));
+        let batch = body["batch"].as_array().expect("events").clone();
+        assert!(batch.iter().all(|event| event["distinct_id"] == json!(epoch)
+            && event["properties"]["$process_person_profile"] == json!(false)
+            && event["properties"]["$geoip_disable"] == json!(true)));
+        let named = |name: &str| {
+            batch.iter().filter(|event| event["event"] == json!(name)).map(|event| event["properties"].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(named("ui_clicked")[0]["feature"], json!("Usage:button"));
+        assert_eq!(named("ui_clicked")[0]["count"], json!(2));
+        assert_eq!(named("feedback")[0]["note"], json!("handy"));
+        assert_eq!(named("telemetry_enabled").len(), 1);
+        let channels = named("channel_called");
+        assert!(channels.iter().any(|properties| properties["channel"] == json!("PUT /api/settings/telemetry")));
+        assert!(channels.iter().all(|properties| !properties["channel"].as_str().unwrap_or("").contains("/telemetry/")));
+        assert!(named("feature_inventory")[0]["tools"].as_array().is_some_and(|tools| tools.contains(&json!("usage_summary"))));
+        telemetry.flush().await;
+        assert_eq!(http.sent().len(), 1, "nothing new, nothing sent");
+        put("/api/settings/telemetry", json!({ "enabled": false, "apiKey": "phc_test-key", "host": "us" }))
+            .await
+            .assert_exact_json(json!({ "enabled": false, "apiKey": "phc_test-key", "host": "us", "epoch": null }));
+        post("/api/telemetry/feedback", json!({ "sentiment": "dislike" }))
+            .await
+            .assert_exact_json(json!({ "accepted": false }));
+        telemetry.flush().await;
+        assert_eq!(http.sent().len(), 1, "off sends nothing");
+        let reopened = put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "phc_test-key", "host": "us" }))
+            .await
+            .json();
+        assert_ne!(reopened["epoch"], json!(epoch), "turning it on again starts a new opt-in");
+        // Opting out while a send gathers and submits: the opt-out waits for
+        // the send, so nothing reaches the transport after it is acknowledged,
+        // and what goes out carries the opt-in it was gathered under.
+        let reopened = reopened["epoch"].as_str().expect("a new epoch").to_owned();
+        let before = http.sent().len();
+        let opt_out = patterm_protocol::telemetry::TelemetrySettingsUpdate {
+            enabled: false,
+            api_key: "phc_test-key".into(),
+            host: patterm_protocol::telemetry::TelemetryHost::Us,
+        };
+        let ((), off) = tokio::join!(telemetry.flush(), async {
+            let off = telemetry.update(opt_out).await;
+            opted_out.store(true, std::sync::atomic::Ordering::SeqCst);
+            off
+        });
+        assert_eq!(off.expect("opted out").epoch, None);
+        assert!(submitted.lock().expect("submissions").iter().all(|consented| *consented), "a request reached the transport after opting out");
+        let sent = http.sent();
+        for request in &sent[before..] {
+            let body: serde_json::Value = request.json().expect("a JSON batch");
+            assert!(
+                body["batch"].as_array().expect("events").iter().all(|event| event["distinct_id"] == json!(reopened)),
+                "each event carries the opt-in it was gathered under"
+            );
+        }
+        let after = sent.len();
+        telemetry.flush().await;
+        assert_eq!(http.sent().len(), after, "nothing is sent after opting out");
 
         // Writes need this server's origin.
         app.put("/api/settings/layout")
@@ -1036,6 +1190,7 @@ async fn remote_access_leaves_tailscale_alone_off_the_service_directory() {
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
         mcp_binary: data.path().join("patterm-mcp"),
+        history_home: patterm_server::history::HistoryHome::Isolated(data.path().join("home")),
         origin_from_env: false,
         supervised: false,
     };
@@ -1072,6 +1227,7 @@ async fn remote_access_plans_routes_and_owner_checks() {
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
         mcp_binary: data.path().join("patterm-mcp"),
+        history_home: patterm_server::history::HistoryHome::Isolated(data.path().join("home")),
         origin_from_env: false,
         supervised: false,
     };
@@ -1545,6 +1701,7 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
         mcp_binary: data.path().join("patterm-mcp"),
+        history_home: patterm_server::history::HistoryHome::Isolated(data.path().join("home")),
         origin_from_env: false,
         supervised: false,
         app_root: data.path().join("app"),
@@ -1817,6 +1974,88 @@ fn mcp_fixture(root: &str) -> String {
     )
 }
 
+/// Copies the synthetic transcripts into `home`, filling in `<root>`.
+fn copy_home(from: &std::path::Path, to: &std::path::Path, root: &str) {
+    for entry in std::fs::read_dir(from).expect("fixture home") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            std::fs::create_dir_all(&target).expect("directory");
+            copy_home(&entry.path(), &target, root);
+        } else {
+            let text = std::fs::read_to_string(entry.path()).expect("transcript");
+            std::fs::write(target, text.replace("<root>", root)).expect("copy");
+        }
+    }
+}
+
+/// Each imported conversation, message and file by the names the goldens
+/// use, as the capture script names them.
+async fn imported_ids(history: &std::path::Path) -> Vec<(String, String)> {
+    use laravel::db::sqlx::{self, Connection as _};
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(history)
+        .read_only(true);
+    let mut db = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .expect("history.db");
+    let mut names = Vec::new();
+    let conversations: Vec<(String, String)> =
+        sqlx::query_as("select id, provider_conversation_id from conversations")
+            .fetch_all(&mut db)
+            .await
+            .expect("conversations");
+    for (id, native) in conversations {
+        names.push((id, format!("<conversation:{native}>")));
+    }
+    let messages: Vec<(String, String, i64)> = sqlx::query_as(
+        "select m.id, c.provider_conversation_id, m.seq
+         from conversation_messages m join conversations c on c.id = m.conversation_id",
+    )
+    .fetch_all(&mut db)
+    .await
+    .expect("messages");
+    for (id, native, seq) in messages {
+        names.push((id, format!("<message:{native}:{seq}>")));
+    }
+    let files: Vec<(String, String)> =
+        sqlx::query_as("select id, path from conversation_import_files")
+            .fetch_all(&mut db)
+            .await
+            .expect("files");
+    for (id, path) in files {
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("file name")
+            .to_owned();
+        names.push((id, format!("<file:{name}>")));
+    }
+    names
+}
+
+/// Names imported records by their CLIs' IDs. Replies that show imported
+/// conversations also have their import times, which differ every run, read
+/// `<now>`; the transcripts' own times are in 2099.
+fn name_ids(text: &str, ids: &[(String, String)], imported: bool) -> String {
+    let named = ids
+        .iter()
+        .fold(text.to_owned(), |text, (id, name)| text.replace(id, name));
+    if !imported {
+        return named;
+    }
+    regex::Regex::new(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")
+        .expect("pattern")
+        .replace_all(&named, |found: &regex::Captures<'_>| {
+            if found[0].starts_with("2099") {
+                found[0].to_owned()
+            } else {
+                "<now>".to_owned()
+            }
+        })
+        .into_owned()
+}
+
 /// Runs `;`-separated statements against app.db.
 async fn run_sql(sql: &str) -> laravel::Result<()> {
     for statement in sql
@@ -1909,6 +2148,19 @@ fn as_read(value: &serde_json::Value) -> serde_json::Value {
             serde_json::Value::Array(items.iter().map(as_read).collect())
         }
         serde_json::Value::String(text) => json!(made_anew(text)),
+        // JavaScript has one number type: 0.0 and 0 read the same.
+        serde_json::Value::Number(number)
+            if number.as_f64().is_some_and(|value| {
+                value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0
+            }) && number.is_f64() =>
+        {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "a whole number within 2^53"
+            )]
+            let whole = number.as_f64().map_or(0, |value| value as i64);
+            json!(whole)
+        }
         other => other.clone(),
     }
 }
@@ -2004,6 +2256,105 @@ fn planned_changes(mut golden: serde_json::Value) -> serde_json::Value {
     golden
 }
 
+/// Search results as a set, without bm25 scores or titles. history.db's
+/// index holds the same documents in a different layout, so its scores
+/// differ slightly from TypeScript's. Until sessions record resume IDs (M4),
+/// TypeScript also indexed conversations under the titles of the sessions
+/// that resumed them, which changes titles and order.
+fn unscored(reply: &serde_json::Value) -> serde_json::Value {
+    let mut reply = as_read(reply);
+    if let Some(results) = reply["result"]["results"].as_array_mut() {
+        for result in results.iter_mut() {
+            if let Some(result) = result.as_object_mut() {
+                result.remove("score");
+                result.remove("title");
+            }
+        }
+        results.sort_by_key(ToString::to_string);
+    }
+    reply
+}
+
+/// A conversation's title, as the one its CLI gave it. TypeScript showed the
+/// title of the session that resumed it, matched by the session's resume
+/// ID, which sessions gain in M4.
+fn native_titles(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if let Some(native) = object.get("nativeTitle").cloned() {
+                object.insert("title".to_owned(), native);
+            }
+            object.values_mut().for_each(native_titles);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(native_titles),
+        _ => {}
+    }
+}
+
+/// A usage summary without the dates of the day it was read: its range
+/// and the days in it read `<since>` and `<day>`.
+fn undated(value: &mut serde_json::Value) {
+    let result = &mut value["result"];
+    let Some(days) = result["dayKeys"].as_array().cloned() else {
+        return;
+    };
+    result["since"] = json!("<since>");
+    result["dayKeys"] = json!(vec!["<day>"; days.len()]);
+    for row in result["daily"].as_array_mut().into_iter().flatten() {
+        if days.contains(&row["day"]) {
+            row["day"] = json!("<day>");
+        }
+    }
+}
+
+/// App search's own rows. Its history rows carry conversation titles that
+/// TypeScript copied from the sessions that resumed them, which needs
+/// sessions' resume IDs (M4), so until then only app rows compare.
+fn app_rows(reply: &serde_json::Value) -> serde_json::Value {
+    let mut reply = as_read(reply);
+    let result = &mut reply["result"];
+    if let Some(results) = result["results"].as_array_mut() {
+        results.retain(|row| {
+            !row["kind"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("conversation")
+        });
+    }
+    if let Some(groups) = result["groups"].as_object_mut() {
+        groups.retain(|kind, _| !kind.starts_with("conversation"));
+    }
+    reply
+}
+
+/// App search's history rows as a set, without titles or scores, so which
+/// conversations and messages it merges, and from which projects, still
+/// compares until M4.
+fn history_rows(reply: &serde_json::Value) -> Vec<String> {
+    let reply = as_read(reply);
+    let mut rows: Vec<String> = reply["result"]["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["kind"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("conversation")
+        })
+        .map(|row| {
+            let mut row = row.clone();
+            if let Some(row) = row.as_object_mut() {
+                row.remove("title");
+                row.remove("score");
+            }
+            row.to_string()
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
 /// Catalogue entries by name: the order isn't part of the contract.
 fn by_name(list: &serde_json::Value) -> std::collections::BTreeMap<String, serde_json::Value> {
     list.as_array()
@@ -2018,11 +2369,308 @@ fn by_name(list: &serde_json::Value) -> std::collections::BTreeMap<String, serde
         .collect()
 }
 
+/// Model prices are the process's, so the test that sets them and the
+/// goldens, captured unpriced, take turns.
+static PRICES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Synthetic usage at 2026-12-03T12:00:00Z: a Codex week and 5-hour window
+/// from transcripts, with last week's readings; live Claude windows; priced,
+/// unpriced and free models; a subagent and free reviews under their thread;
+/// and OpenCode GPT usage, which Codex's quota counts.
+const USAGE_HISTORY: &str = r#"insert into conversations (id, provider, provider_conversation_id, project_id, title, metadata, status, started_at, updated_at, created_at, imported_at) values ('c_codex_a', 'codex', 'thread-a', 'project_u', 'Refactor parser', '{}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z'), ('c_codex_review', 'codex', 'thread-r', null, 'Review', '{"parentThreadId":"thread-a"}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z'), ('c_codex_sub', 'codex', 'thread-s', null, 'Subagent', '{"parentThreadId":"thread-a"}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z'), ('c_codex_b', 'codex', 'thread-b', null, 'Scratch', '{}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z'), ('c_open', 'opencode', 'ses-o', null, 'OpenCode work', '{}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z'), ('c_claude', 'claude', 'claude-1', 'project_u', 'Claude task', '{}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z');
+insert into conversation_usage (conversation_id, provider, model, occurred_at, input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens, subagent) values ('c_codex_a', 'codex', 'gpt-6-sol', '2026-11-29T23:00:00.000Z', 1000, 5000, 0, 0, 200, 0, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-12-01T05:00:00.000Z', 2000, 1000, 0, 0, 300, 50, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-12-02T11:00:00.000Z', 1500, 0, 0, 0, 100, 0, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-12-03T11:00:00.000Z', 800, 200, 0, 0, 50, 0, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-12-03T11:45:00.000Z', 500, 0, 0, 0, 40, 0, 0), ('c_codex_review', 'codex', 'codex-auto-review', '2026-12-02T10:00:00.000Z', 300, 0, 0, 0, 20, 0, 0), ('c_codex_review', 'codex', 'codex-auto-review', '2026-12-03T11:30:00.000Z', 100, 0, 0, 0, 10, 0, 0), ('c_codex_sub', 'codex', 'gpt-6-sol', '2026-12-01T10:00:00.000Z', 400, 0, 0, 0, 60, 0, 0), ('c_codex_b', 'codex', 'gpt-unknown-x', '2026-12-01T20:00:00.000Z', 1000, 0, 0, 0, 100, 0, 0), ('c_open', 'opencode', 'gpt-6-sol', '2026-12-02T16:00:00.000Z', 600, 100, 0, 0, 80, 0, 0), ('c_open', 'opencode', 'claude-opus-5-5', '2026-12-02T16:00:00.000Z', 500, 0, 0, 0, 50, 0, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-11-24T00:00:00.000Z', 3000, 0, 0, 0, 300, 0, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-11-25T07:00:00.000Z', 2000, 0, 0, 0, 200, 0, 0), ('c_claude', 'claude', 'claude-opus-5-5', '2026-12-03T08:30:00.000Z', 100, 2000, 300, 100, 120, 30, 0), ('c_claude', 'claude', 'claude-opus-5-5', '2026-12-03T10:00:00.000Z', 50, 500, 0, 0, 60, 0, 0), ('c_claude', 'claude', 'claude-haiku-4-5', '2026-12-03T10:30:00.000Z', 30, 0, 0, 0, 10, 0, 1);
+insert into provider_rate_limits (provider, limit_key, label, used_percent, window_minutes, resets_at, observed_at) values ('codex', 'secondary', 'Weekly limit', 31, 10080, '2026-12-06T12:00:00.000Z', '2026-12-03T11:48:00.000Z'), ('codex', 'primary', '5h limit', 8, 300, '2026-12-03T14:00:00.000Z', '2026-12-03T11:48:00.000Z');
+insert into provider_rate_limit_readings (provider, label, used_percent, observed_at) values ('codex', 'Weekly limit', 2, '2026-11-23T12:00:00.000Z'), ('codex', 'Weekly limit', 20, '2026-11-24T12:00:00.000Z'), ('codex', 'Weekly limit', 35, '2026-11-25T12:00:00.000Z'), ('codex', 'Weekly limit', 3, '2026-11-29T18:00:00.000Z'), ('codex', 'Weekly limit', 6, '2026-11-30T04:00:00.000Z'), ('codex', 'Weekly limit', 12, '2026-12-01T08:00:00.000Z'), ('codex', 'Weekly limit', 20, '2026-12-02T12:00:00.000Z'), ('codex', 'Weekly limit', 27, '2026-12-03T11:06:00.000Z'), ('codex', 'Weekly limit', 31, '2026-12-03T11:48:00.000Z'), ('codex', '5h limit', 2, '2026-12-03T10:00:00.000Z'), ('codex', '5h limit', 5, '2026-12-03T11:00:00.000Z'), ('codex', '5h limit', 8, '2026-12-03T11:48:00.000Z');"#;
+const USAGE_APP: &str = r#"insert into harness_rate_limits (harness, label, used_percent, resets_at, observed_at) values ('claude', '5h limit', 45, '2026-12-03T13:00:00.000Z', '2026-12-03T11:55:00.000Z'), ('claude', 'Weekly limit', 18, '2026-12-08T12:00:00.000Z', '2026-12-03T11:55:00.000Z');
+insert into harness_rate_limit_readings (harness, label, used_percent, observed_at) values ('claude', '5h limit', 10, '2026-12-03T08:00:00.000Z'), ('claude', '5h limit', 22, '2026-12-03T09:00:00.000Z'), ('claude', '5h limit', 35, '2026-12-03T10:12:00.000Z'), ('claude', '5h limit', 45, '2026-12-03T11:55:00.000Z'), ('claude', 'Weekly limit', 15, '2026-12-03T09:00:00.000Z'), ('claude', 'Weekly limit', 18, '2026-12-03T11:55:00.000Z');"#;
+
+/// The TypeScript `UsageService.summary(7, now)` on the same rows and prices
+/// gave these figures.
+#[tokio::test]
+async fn usage_and_quota_attribution_match_the_typescript_server() {
+    let _prices = PRICES.lock().await;
+    let server = server(None).await;
+    let home = tempfile::tempdir().expect("history home");
+    let data_dir = server._data.path().to_path_buf();
+    let history = server
+        .app
+        .resolve::<patterm_server::history::HistoryService>()
+        .await;
+    server
+        .app
+        .scope(async || {
+            history
+                .start(
+                    &data_dir,
+                    &patterm_server::history::HistoryHome::Isolated(home.path().to_path_buf()),
+                    false,
+                )
+                .await
+        })
+        .await
+        .expect("history");
+    {
+        use laravel::db::sqlx::{self, Connection as _};
+        let mut connection = sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            data_dir.join("history.db").display()
+        ))
+        .await
+        .expect("history.db");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(USAGE_HISTORY))
+            .execute(&mut connection)
+            .await
+            .expect("history rows");
+    }
+    let summaries = server
+        .app
+        .scope(async || {
+            run_sql("insert into projects (id, name, path, created_at, updated_at, kind) values ('project_u', 'Usage project', '/tmp/usage-project', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')").await?;
+            run_sql(USAGE_APP).await?;
+            let price = |input, output, cache_read, cache_write, cache_write_1h| patterm_server::usage::prices::ModelPrice { input, output, cache_read, cache_write, cache_write_1h };
+            patterm_server::usage::prices::apply(&patterm_server::usage::prices::ModelPriceCatalog {
+                refreshed_at: Some("parity".into()),
+                prices: [
+                    ("claude-opus-5-5".to_owned(), price(4.0, 20.0, 0.2, 5.0, 8.0)),
+                    ("claude-haiku-4-5".to_owned(), price(1.0, 5.0, 0.1, 1.25, 2.0)),
+                    ("gpt-6-sol".to_owned(), price(2.0, 10.0, 0.2, 2.0, 2.0)),
+                ]
+                .into(),
+                ..Default::default()
+            });
+            let usage = laravel::resolve::<patterm_server::usage::Usage>().await?;
+            let now = 1_796_299_200_000;
+            let plain = serde_json::to_value(usage.summary(7, now, false).await?)?;
+            let detail = serde_json::to_value(usage.summary(7, now, true).await?)?;
+            patterm_server::usage::prices::apply(&Default::default());
+            Ok::<_, laravel::Error>((plain, detail))
+        })
+        .await;
+    patterm_server::usage::prices::apply(&Default::default());
+    let (plain, detail) = summaries.expect("summaries");
+    let close = |value: &serde_json::Value, expected: f64| {
+        value
+            .as_f64()
+            .is_some_and(|value| (value - expected).abs() < 1e-9)
+    };
+    let totals = &plain["totals"];
+    assert_eq!(
+        [
+            &totals["inputTokens"],
+            &totals["cacheReadTokens"],
+            &totals["outputTokens"],
+            &totals["responses"],
+            &totals["unpricedTokens"]
+        ],
+        [
+            &json!(8880),
+            &json!(8800),
+            &json!(1200),
+            &json!(14),
+            &json!(1100)
+        ]
+    );
+    assert!(
+        close(&totals["costUsd"], 0.03274),
+        "API cost {}",
+        totals["costUsd"]
+    );
+    let limit = |harness: &str, label: &str| {
+        plain["limits"]
+            .as_array()
+            .and_then(|limits| {
+                limits.iter().find(|limit| {
+                    limit["harness"] == json!(harness) && limit["label"] == json!(label)
+                })
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("{harness} {label}"))
+    };
+    // (used, unseen, attributed, value, priced points, [(thread, points, cost, responses, free, last hour)])
+    type Expected<'a> = (
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        &'a [(&'a str, f64, f64, i64, i64, f64)],
+    );
+    let expected: [(&str, &str, Expected); 4] = [
+        (
+            "claude",
+            "5h limit",
+            (
+                45.0,
+                20.0,
+                45.0,
+                0.00658,
+                25.0,
+                &[("c_claude", 25.0, 0.00658, 3, 0, 0.0)],
+            ),
+        ),
+        (
+            "claude",
+            "Weekly limit",
+            (
+                18.0,
+                0.0,
+                18.0,
+                0.00658,
+                18.0,
+                &[("c_claude", 18.0, 0.00658, 3, 0, 0.0)],
+            ),
+        ),
+        (
+            "codex",
+            "5h limit",
+            (
+                8.0,
+                2.0,
+                8.0,
+                0.00354,
+                6.0,
+                &[("c_codex_a", 6.0, 0.00354, 2, 1, 6.0)],
+            ),
+        ),
+        (
+            "codex",
+            "Weekly limit",
+            (
+                31.0,
+                3.0,
+                31.0,
+                0.02316,
+                26.0,
+                &[
+                    (
+                        "c_codex_a",
+                        22.600_961_538_461_537,
+                        0.02114,
+                        6,
+                        2,
+                        7.600_961_538_461_538,
+                    ),
+                    ("c_open", 3.399_038_461_538_461, 0.00202, 1, 0, 0.0),
+                    ("c_codex_b", 2.0, 0.0, 1, 0, 0.0),
+                ],
+            ),
+        ),
+    ];
+    for (harness, label, (used, unseen, attributed, value, points, threads)) in expected {
+        let limit = limit(harness, label);
+        let attribution = &limit["history"]["attribution"];
+        assert!(close(&limit["usedPercent"], used), "{harness} {label} used");
+        assert!(
+            close(&attribution["unseenPercent"], unseen),
+            "{harness} {label} unseen: {}",
+            attribution["unseenPercent"]
+        );
+        assert!(
+            close(&attribution["attributedPercent"], attributed),
+            "{harness} {label} attributed"
+        );
+        assert!(
+            close(&attribution["valueUsd"], value),
+            "{harness} {label} value: {}",
+            attribution["valueUsd"]
+        );
+        assert!(
+            close(&attribution["valuePoints"], points),
+            "{harness} {label} priced points"
+        );
+        let found = attribution["threads"].as_array().expect("threads");
+        assert_eq!(found.len(), threads.len(), "{harness} {label} threads");
+        for (thread, (id, percent, cost, responses, free, last_hour)) in found.iter().zip(threads) {
+            assert_eq!(
+                thread["conversationId"],
+                json!(id),
+                "{harness} {label} ranking"
+            );
+            assert!(
+                close(&thread["percent"], *percent),
+                "{harness} {label} {id} points: {}",
+                thread["percent"]
+            );
+            assert!(
+                close(&thread["costUsd"], *cost),
+                "{harness} {label} {id} cost"
+            );
+            assert_eq!(
+                [&thread["responses"], &thread["freeResponses"]],
+                [&json!(responses), &json!(free)],
+                "{harness} {label} {id} responses"
+            );
+            assert!(
+                close(&thread["lastHourPercent"], *last_hour),
+                "{harness} {label} {id} last hour"
+            );
+        }
+    }
+    // The pace over the last seventh of each window, as JavaScript counts it.
+    for (harness, label, projected) in [
+        ("claude", "5h limit", Some(58.999_999_999_430_34)),
+        ("claude", "Weekly limit", None),
+        ("codex", "5h limit", Some(16.399_999_999_658_203)),
+        ("codex", "Weekly limit", Some(64.0)),
+    ] {
+        let found = &limit(harness, label)["projectedPercent"];
+        match projected {
+            Some(projected) => assert!(close(found, projected), "{harness} {label} pace: {found}"),
+            None => assert!(found.is_null(), "{harness} {label} has no pace"),
+        }
+    }
+    // Agents get the window's points without the page's chart series: each
+    // thread's cumulative share and last week's readings.
+    let codex_week = limit("codex", "Weekly limit");
+    assert_eq!(
+        codex_week["history"]["points"].as_array().map(Vec::len),
+        Some(7)
+    );
+    assert!(
+        codex_week["history"]["attribution"]
+            .get("cumulative")
+            .is_none()
+    );
+    assert!(codex_week["history"]["previous"].is_null());
+    let page_week = detail["limits"]
+        .as_array()
+        .and_then(|limits| {
+            limits.iter().find(|limit| {
+                limit["harness"] == json!("codex") && limit["label"] == json!("Weekly limit")
+            })
+        })
+        .expect("page week");
+    assert_eq!(page_week["history"]["lengthMinutes"], json!(10080));
+    assert_eq!(
+        page_week["history"]["points"].as_array().map(Vec::len),
+        Some(7)
+    );
+    assert_eq!(
+        page_week["history"]["previous"]["points"]
+            .as_array()
+            .map(Vec::len),
+        Some(4)
+    );
+    assert!(page_week["history"]["attribution"]["cumulative"].is_array());
+    assert!(
+        close(&page_week["history"]["previousPeak"], 35.0),
+        "previous peak {}",
+        page_week["history"]["previousPeak"]
+    );
+}
+
 #[tokio::test]
 async fn mcp_tools_answer_as_the_typescript_server_did() {
     let server = server_with(48018, None, None).await;
-    let root = server._data.path().join("fixture");
-    let root = root.to_str().expect("UTF-8 path").to_owned();
+    let _prices = PRICES.lock().await;
+    // Shaped like the capture script's, since header snippets that include
+    // the path are cut after a number of tokens.
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-mcp-goldens-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
     let socket = server._data.path().join("mcp.sock");
     let tools = server.app.resolve::<patterm_server::mcp::Tools>().await;
     // The capture script's synthetic vault key, bytes 1 to 32: the secret
@@ -2044,18 +2692,57 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         .await
         .expect("fixture")
         .expect("MCP socket");
-    // The memory review reads history; the TypeScript server had an empty one.
-    let history = patterm_history::History::open(
-        &server._data.path().join("history.db"),
-        patterm_history::Options::default(),
-    )
-    .await
-    .expect("history.db");
+    let home = std::path::Path::new(&root).join("home");
+    copy_home(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
+        &home,
+        &root,
+    );
+    let history = server
+        .app
+        .resolve::<patterm_server::history::HistoryService>()
+        .await;
+    let data_dir = server._data.path().to_path_buf();
+    let running = server
+        .app
+        .scope(async || {
+            history
+                .start(
+                    &data_dir,
+                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
+                    false,
+                )
+                .await
+        })
+        .await
+        .expect("history");
     server
         .app
-        .resolve::<patterm_server::memory::review::MemoryReview>()
+        .scope(async || {
+            running
+                .queue
+                .run_now(patterm_server::history::Action::Import(Default::default()))
+                .await
+                .map_err(laravel::Error::msg)
+        })
         .await
-        .set_history(Some(std::sync::Arc::new(history)));
+        .expect("import");
+    let ids = imported_ids(&data_dir.join("history.db")).await;
+    let mut conversations: Vec<&str> = ids
+        .iter()
+        .filter(|(_, name)| name.starts_with("<conversation:"))
+        .map(|(_, name)| name.as_str())
+        .collect();
+    conversations.sort_unstable();
+    assert_eq!(
+        conversations,
+        [
+            "<conversation:019a0000-0000-7000-8000-000000000003>",
+            "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+            "<conversation:bbbbbbbb-0000-4000-8000-000000000002>",
+        ],
+        "every fixture transcript imports"
+    );
     // Only the TypeScript desktop app offered html_preview, so the server's
     // goldens lack it (PLAN: server-side html_preview); it is checked below.
     let registered: Vec<String> = tools
@@ -2088,9 +2775,25 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
                 .await
                 .expect("setup");
         }
-        let reply = mcp_request(&socket, &case["request"]).await;
-        let reply: serde_json::Value =
-            serde_json::from_str(&reply.to_string().replace(&root, "<root>")).expect("reply");
+        let request = ids
+            .iter()
+            .fold(case["request"].to_string(), |text, (id, name)| {
+                text.replace(name, id)
+            });
+        let request: serde_json::Value = serde_json::from_str(&request).expect("request");
+        let reply = mcp_request(&socket, &request).await;
+        let reply: serde_json::Value = serde_json::from_str(
+            &name_ids(
+                &reply.to_string(),
+                &ids,
+                matches!(
+                    case["request"]["tool"].as_str(),
+                    Some("history_list" | "history_get" | "search_conversation_history")
+                ),
+            )
+            .replace(&root, "<root>"),
+        )
+        .expect("reply");
         if name == "catalog for a code-mode harness" {
             let preview = reply["result"]
                 .as_array()
@@ -2103,8 +2806,19 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
             assert_eq!(preview["inputSchema"]["required"], json!(["html"]));
             assert_eq!(preview["annotations"]["readOnlyHint"], json!(false));
         }
-        let reply = registered_only(name, &reply, &registered);
-        let golden = planned_changes(registered_only(name, &case["reply"], &registered));
+        let mut golden = planned_changes(registered_only(name, &case["reply"], &registered));
+        let mut reply = registered_only(name, &reply, &registered);
+        if matches!(
+            case["request"]["tool"].as_str(),
+            Some("history_list" | "history_get" | "search_conversation_history")
+        ) {
+            native_titles(&mut golden);
+            native_titles(&mut reply);
+        }
+        if case["request"]["tool"] == json!("usage_summary") {
+            undated(&mut golden);
+            undated(&mut reply);
+        }
         if let Some(error) = golden["error"]
             .as_str()
             .filter(|error| error.starts_with("[\n"))
@@ -2128,6 +2842,11 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
                 by_name(&as_read(&golden["result"])),
                 "{name}"
             );
+        } else if case["request"]["tool"] == json!("search") {
+            assert_eq!(app_rows(&reply), app_rows(&golden), "{name}");
+            assert_eq!(history_rows(&reply), history_rows(&golden), "{name}");
+        } else if case["request"]["tool"] == json!("search_conversation_history") {
+            assert_eq!(unscored(&reply), unscored(&golden), "{name}");
         } else {
             assert_eq!(as_read(&reply), as_read(&golden), "{name}");
         }
@@ -2189,6 +2908,7 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         json!("OpenCode session is not attached to one active Patterm agent")
     );
     mcp.stop();
+    running.stop().await;
 }
 
 #[tokio::test]

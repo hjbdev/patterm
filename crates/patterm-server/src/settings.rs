@@ -163,7 +163,7 @@ pub async fn write_raw(key: &str, json: &str, changes: &[ChangeTopic]) -> larave
     announce(changes).await
 }
 
-async fn store(key: &str, json: &str) -> laravel::Result<()> {
+pub(crate) async fn store(key: &str, json: &str) -> laravel::Result<()> {
     db::connection(APP)?
         .query(
             "insert into settings (key, value, updated_at) values (?, ?, ?)
@@ -178,7 +178,7 @@ async fn store(key: &str, json: &str) -> laravel::Result<()> {
 }
 
 /// Tells clients what a change made stale.
-async fn announce(changes: &[ChangeTopic]) -> laravel::Result<()> {
+pub(crate) async fn announce(changes: &[ChangeTopic]) -> laravel::Result<()> {
     if !changes.is_empty() {
         DataChanged {
             topics: changes.to_vec(),

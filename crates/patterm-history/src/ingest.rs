@@ -263,7 +263,7 @@ struct ConversationState {
     max_seq: Option<i64>,
 }
 
-type ProgressFn<'a> = dyn FnMut(&Progress<'_>) + Send + 'a;
+type ProgressFn<'a> = dyn FnMut(&Progress<'_>) + Send + Sync + 'a;
 
 /// The sources an import reads: one path, or the enabled sources.
 fn candidates(request: &ImportRequest, sources: &[Source]) -> Vec<Source> {

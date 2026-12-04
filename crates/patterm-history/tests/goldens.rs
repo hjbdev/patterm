@@ -234,6 +234,23 @@ async fn reads_and_searches_match_the_typescript_services() {
         std::fs::write(dir.join(pair[1].as_str().unwrap()), b"").unwrap();
     }
     let target = scratch.0.join("history.db");
+    // A WAL left by an earlier database would replay over the import.
+    let stale = scratch.0.join("history.db-wal");
+    std::fs::write(&stale, b"stale").unwrap();
+    let refused = patterm_history::import(
+        &goldens_dir().join("fixture.db"),
+        &target,
+        Selection::All,
+        0,
+    )
+    .await;
+    assert!(
+        refused.is_err_and(|error| error.to_string().contains("history.db-wal already exists")),
+        "a stale WAL beside the target is refused"
+    );
+    assert_eq!(std::fs::read(&stale).unwrap(), b"stale");
+    assert!(!target.exists());
+    std::fs::remove_file(&stale).unwrap();
     let report = patterm_history::import(
         &goldens_dir().join("fixture.db"),
         &target,

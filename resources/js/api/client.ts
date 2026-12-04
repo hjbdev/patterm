@@ -1,6 +1,7 @@
 // The typed client API. Request and response types come from Rust
-// (crates/patterm-protocol) through ./generated, which `mbx test -p
-// patterm-protocol` rewrites.
+// (crates/patterm-protocol, and crates/patterm-history for history records)
+// through ./generated, which `mbx test -p patterm-protocol -p
+// patterm-history --lib` rewrites.
 import type { AgentCloseAnswer, AgentCommand, AgentConfigure, AgentRestart, AgentRestarted, AgentConversation, AgentDelivery, AgentFormReply, AgentGoal, AgentNew, AgentNewStarted, AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentSend, AgentSent, AgentTask, FilesQuery, TaskOutputQuery, WorktreeFile } from './generated/agents';
 import type { OlderPage } from './generated/conversation';
 import type { RemoteAccess, RemoteAccessSaved, RemoteAccessView } from './generated/remote';
@@ -13,6 +14,8 @@ import type { CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, N
 import type { PushPublicKey, PushSubscribe, PushSubscriptionSummary, PushUnsubscribe, PushUnsubscribed } from './generated/push';
 import type { HarnessList, HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted, TranscriptImage } from './generated/harnesses';
 import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
+import type { ConversationList, ConversationPage, Families, FamilySearch, MediaData, MediaList } from './generated/history';
+import type { HistoryFamiliesQuery, HistoryListQuery, HistoryPageQuery, HistorySearchQuery, MediaQuery } from './generated/historyQueries';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
@@ -33,6 +36,8 @@ import type {
 import type { BotRelayState, BotSettings, BotStart, BotState, BotStates, BotsOverview, SavedBots } from './generated/bots';
 import type { RoutineChanges, RoutineDeleted, RoutineList, RoutineLogQuery, RoutineRecord, RoutineRunRecord, RoutineRuns } from './generated/routines';
 import type { SetTimer, Timer } from './generated/timers';
+import type { TelemetryAccepted, TelemetryFeedback, TelemetryRecord, TelemetrySettings, TelemetrySettingsUpdate } from './generated/telemetry';
+import type { UsagePlanSettings, UsageSummary } from './generated/usage';
 import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
 import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
 
@@ -368,4 +373,29 @@ export const updatesApi = {
 export const browserApi = {
   state: (processId: string) => apiRequest<BrowserState>('GET', `/api/browser/${id(processId)}/state`),
   frame: (processId: string, after: number) => apiRequest<BrowserFrame>('GET', `/api/browser/${id(processId)}/frame?after=${after}`)
+
+};
+
+// This host's imported conversation history. A paired host's records keep
+// using its tools until pairing moves to the typed API.
+export const historyApi = {
+  list: (projectId: string, input: HistoryListQuery = {}) => apiRequest<ConversationList>('GET', `${project(projectId)}/history${query(input)}`),
+  families: (projectId: string, input: HistoryFamiliesQuery = {}) => apiRequest<Families>('GET', `${project(projectId)}/history/families${query(input)}`),
+  search: (projectId: string, input: HistorySearchQuery) => apiRequest<FamilySearch>('GET', `${project(projectId)}/history/search${query(input)}`),
+  conversation: (conversationId: string, input: HistoryPageQuery = {}) => apiRequest<ConversationPage>('GET', `/api/history/conversations/${id(conversationId)}${query(input)}`),
+  media: (projectId: string, input: MediaQuery = {}) => apiRequest<MediaList>('GET', `${project(projectId)}/media${query(input)}`),
+  mediaData: (projectId: string, sha256: string) => apiRequest<MediaData>('GET', `${project(projectId)}/media/${id(sha256)}`)
+};
+
+export const usageApi = {
+  summary: (days: number) => apiRequest<UsageSummary>('GET', `/api/usage${query({ days })}`),
+  plans: () => apiRequest<UsagePlanSettings>('GET', '/api/settings/usage-plans'),
+  updatePlans: (settings: UsagePlanSettings) => apiRequest<UsagePlanSettings>('PUT', '/api/settings/usage-plans', settings)
+};
+
+export const telemetryApi = {
+  settings: () => apiRequest<TelemetrySettings>('GET', '/api/settings/telemetry'),
+  update: (settings: TelemetrySettingsUpdate) => apiRequest<TelemetrySettings>('PUT', '/api/settings/telemetry', settings),
+  record: (report: TelemetryRecord) => apiRequest<TelemetryAccepted>('POST', '/api/telemetry/record', report),
+  feedback: (feedback: TelemetryFeedback) => apiRequest<TelemetryAccepted>('POST', '/api/telemetry/feedback', feedback)
 };
