@@ -1817,6 +1817,345 @@ fn mcp_fixture(root: &str) -> String {
     )
 }
 
+/// Auto-summary history: unambiguously identifies the native conversation,
+/// seeds and invalidates the rolling cursor, builds a bounded runner context,
+/// guards the cursor write by revision, and recovers a stale thread by
+/// rebuild. Synthetic history and app rows only.
+#[tokio::test]
+async fn auto_summary_history_round_trip() {
+    use patterm_harness::auto_summary::SummaryContext;
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, Coverage, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(&database, patterm_history::Options::default())
+        .await
+        .expect("history");
+    let rows = [
+        ("user", "Synthetic user text"),
+        ("assistant", "Synthetic assistant text"),
+    ];
+    seed_summary_history(
+        &history,
+        "summary-conversation",
+        "summary-session",
+        Some("native-summary"),
+        &rows,
+    )
+    .await;
+    publish_summary_prose(
+        &database,
+        "summary-conversation",
+        &[("User", rows[0].1), ("Assistant", rows[1].1)],
+    )
+    .await;
+    let large = format!("{}abc", "🙂".repeat(10_000));
+    seed_summary_history(
+        &history,
+        "large-conversation",
+        "large-session",
+        Some("native-large"),
+        &[("user", large.as_str())],
+    )
+    .await;
+    publish_summary_prose(&database, "large-conversation", &[("User", &large)]).await;
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "summary-session",
+            resume_id: Some("native-summary"),
+        };
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let source = snapshot
+            .source(&identity)
+            .await
+            .expect("source")
+            .expect("one conversation");
+        assert_eq!(source.conversation_id, "summary-conversation");
+        assert_eq!(source.native_id, "native-summary");
+        assert_eq!(source.message_count, 2);
+        let state = snapshot.state(&identity, &source).await.expect("state");
+        assert_eq!(
+            (state.position, state.byte_offset, state.revision),
+            (0, 0, 0)
+        );
+        assert_eq!(state.origin, "beginning");
+        assert!(!state.stale && !state.paused);
+        assert_eq!(Coverage::of(&source, &state), Coverage::CatchingUp);
+
+        let batch = snapshot
+            .batch(&source, &state, SummaryContext::default())
+            .await
+            .expect("batch")
+            .expect("new prose");
+        assert_eq!(
+            batch.text,
+            "User: Synthetic user text\n\nAssistant: Synthetic assistant text"
+        );
+        assert_eq!(batch.cursor.position, 2);
+        assert_eq!(
+            batch.context.owner_goal.as_deref(),
+            Some("Synthetic user text")
+        );
+        assert_eq!(
+            batch
+                .context
+                .memory
+                .as_ref()
+                .map(|memory| memory.goal.as_str()),
+            Some("")
+        );
+        assert_eq!(batch.coverage, Coverage::Complete);
+        let recap = r#"{"goal":"g","decisions":"d","completed":"c","unresolved":"u"}"#;
+        assert!(
+            summary
+                .save(&batch, recap, "2024-01-01T00:00:01Z")
+                .await
+                .expect("save")
+        );
+        assert!(
+            !summary
+                .save(&batch, recap, "2024-01-01T00:00:02Z")
+                .await
+                .expect("guarded")
+        );
+
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let saved = snapshot.state(&identity, &source).await.expect("state");
+        assert_eq!((saved.position, saved.revision), (2, 1));
+        assert!(saved.updated_at.is_some());
+        assert_eq!(Coverage::of(&source, &saved), Coverage::Complete);
+
+        // A changed hash under the consumed prefix invalidates the cursor.
+        change_summary_prefix(&database, "summary-conversation", 1, "changed").await;
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let stale = snapshot.state(&identity, &source).await.expect("state");
+        assert!(stale.stale);
+        assert_eq!((stale.position, stale.revision), (2, 2));
+        assert_eq!(Coverage::of(&source, &stale), Coverage::Stale);
+        assert!(
+            snapshot
+                .batch(&source, &stale, SummaryContext::default())
+                .await
+                .expect("batch")
+                .is_none()
+        );
+
+        summary.rebuild(&identity, &source).await.expect("rebuild");
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let rebuilt = snapshot.state(&identity, &source).await.expect("state");
+        assert!(!rebuilt.stale);
+        assert_eq!(
+            (rebuilt.position, rebuilt.byte_offset, rebuilt.revision),
+            (0, 0, 3)
+        );
+        assert_eq!(rebuilt.origin, "beginning");
+        assert_eq!(Coverage::of(&source, &rebuilt), Coverage::CatchingUp);
+
+        summary.cancel(&identity, &source).await.expect("pause");
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let paused = snapshot.state(&identity, &source).await.expect("state");
+        assert!(paused.paused);
+        assert_eq!(Coverage::of(&source, &paused), Coverage::Paused);
+        assert!(
+            !summary
+                .save(&batch, recap, "2024-01-01T00:00:03Z")
+                .await
+                .expect("guarded")
+        );
+        summary.resume(&identity, &source).await.expect("resume");
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        assert!(
+            !snapshot
+                .state(&identity, &source)
+                .await
+                .expect("state")
+                .paused
+        );
+
+        // A large pre-existing thread starts from a bounded recent tail and
+        // keeps its partial origin visible through later coverage.
+        let large_identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "large-session",
+            resume_id: Some("native-large"),
+        };
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let large_source = snapshot
+            .source(&large_identity)
+            .await
+            .expect("source")
+            .expect("large conversation");
+        let large_state = snapshot
+            .state(&large_identity, &large_source)
+            .await
+            .expect("state");
+        assert_eq!(large_state.origin, "partial");
+        assert!(large_state.byte_offset > 0);
+        assert_eq!(
+            Coverage::of(&large_source, &large_state),
+            Coverage::CatchingUp
+        );
+        let page = snapshot
+            .batch(&large_source, &large_state, SummaryContext::default())
+            .await
+            .expect("batch")
+            .expect("tail prose");
+        assert_eq!(page.cursor.position, large_source.message_count);
+        assert_eq!(page.coverage, Coverage::Partial);
+        assert!(page.text.starts_with("User (continued): "));
+    })
+    .await;
+}
+
+fn summary_hash(text: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+async fn seed_summary_history(
+    history: &patterm_history::History,
+    id: &str,
+    session: &str,
+    native: Option<&str>,
+    messages: &[(&str, &str)],
+) {
+    history
+        .writer()
+        .upsert_conversation(&patterm_history::NewConversation {
+            id: id.to_owned(),
+            provider: "claude".into(),
+            provider_conversation_id: native.map(str::to_owned),
+            project_id: Some("summary_project".into()),
+            session_id: Some(session.into()),
+            process_id: None,
+            worktree_id: None,
+            source_file_id: None,
+            title: None,
+            cwd: None,
+            provider_version: None,
+            started_at: None,
+            updated_at: None,
+            ended_at: None,
+            status: "active".into(),
+            link_confidence: None,
+            link_reason: None,
+            metadata: "{}".into(),
+            created_at: "2024-01-01T00:00:00Z".into(),
+            imported_at: "2024-01-01T00:00:00Z".into(),
+        })
+        .await
+        .expect("conversation");
+    let rows: Vec<patterm_history::NewMessage> = messages
+        .iter()
+        .enumerate()
+        .map(|(seq, (role, text))| patterm_history::NewMessage {
+            id: format!("{id}-{seq}"),
+            seq: seq as i64,
+            role: (*role).into(),
+            kind: "message".into(),
+            text: (*text).into(),
+            metadata: "{}".into(),
+            created_at: "2024-01-01T00:00:00Z".into(),
+            ..patterm_history::NewMessage::default()
+        })
+        .collect();
+    history
+        .writer()
+        .replace_messages(id, &rows)
+        .await
+        .expect("messages");
+}
+
+async fn publish_summary_prose(
+    database: &std::path::Path,
+    conversation_id: &str,
+    rows: &[(&str, &str)],
+) {
+    use laravel::db::sqlx::Connection as _;
+    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
+            .await
+            .expect("history connection");
+    let mut prefix = String::new();
+    let mut bytes = 0;
+    for (position, (label, text)) in rows.iter().enumerate() {
+        let message_hash = summary_hash(&format!("{label}\n{text}"));
+        prefix = summary_hash(&format!("{prefix}\n{message_hash}"));
+        bytes += text.len() as i64;
+        laravel::db::sqlx::query("insert into summary_prose values (?, ?, ?, ?, ?, ?, ?)")
+            .bind(conversation_id)
+            .bind(position as i64)
+            .bind(format!("{conversation_id}-{position}"))
+            .bind(*label)
+            .bind(text.len() as i64)
+            .bind(&message_hash)
+            .bind(&prefix)
+            .execute(&mut connection)
+            .await
+            .expect("prose row");
+    }
+    laravel::db::sqlx::query("insert into summary_prose_sources values (?, 1, ?, ?, ?)")
+        .bind(conversation_id)
+        .bind(rows.len() as i64)
+        .bind(bytes)
+        .bind(&prefix)
+        .execute(&mut connection)
+        .await
+        .expect("prose source");
+}
+
+async fn change_summary_prefix(
+    database: &std::path::Path,
+    conversation_id: &str,
+    position: i64,
+    prefix: &str,
+) {
+    use laravel::db::sqlx::Connection as _;
+    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
+            .await
+            .expect("history connection");
+    laravel::db::sqlx::query(
+        "update summary_prose set prefix_hash = ? where conversation_id = ? and position = ?",
+    )
+    .bind(prefix)
+    .bind(conversation_id)
+    .bind(position)
+    .execute(&mut connection)
+    .await
+    .expect("changed prefix");
+}
+
 /// Runs `;`-separated statements against app.db.
 async fn run_sql(sql: &str) -> laravel::Result<()> {
     for statement in sql

@@ -15,6 +15,7 @@ name = "patterm-server"
 path = "src/main.rs"
 
 [dependencies]
+patterm-harness = { path = "../patterm-harness" }
 patterm-history = { path = "../patterm-history" }
 patterm-mcp-client = { path = "../patterm-mcp-client" }
 patterm-protocol = { workspace = true }

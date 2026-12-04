@@ -18,6 +18,7 @@ mod read;
 mod redact;
 mod search;
 mod sources;
+mod summary;
 mod titles;
 mod watch;
 mod write;
@@ -55,6 +56,9 @@ pub fn iso_time(text: &str) -> Option<String> {
 }
 
 pub use sources::{ParsedMessage, Source, SourceKind, default_sources, transcript_messages};
+pub use summary::{
+    SummaryCursor, SummaryIdentity, SummaryPage, SummarySeed, SummarySnapshot, SummarySource,
+};
 pub use titles::SessionTitle;
 pub use watch::{HistoryWatcher, SourceWatch, WatchOptions, WatchStatus};
 pub use write::{NewConversation, NewMessage, Writer};
