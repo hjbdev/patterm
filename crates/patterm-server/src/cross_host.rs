@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -338,6 +339,8 @@ struct Worker {
     wake: Notify,
     /// Bumped after each attempt, so a sender can wait for its outcome.
     progress: watch::Sender<u64>,
+    /// The head failed and waits to be sent again, holding up the rest.
+    stalled: AtomicBool,
 }
 
 impl Peers {
@@ -501,9 +504,14 @@ pub async fn send(
     let mut progress = worker.progress.subscribe();
     worker.wake.notify_one();
     let deadline = tokio::time::Instant::now() + MESSAGE_TIMEOUT + Duration::from_secs(5);
+    // Its first try's outcome, unless it waits behind a head that failed.
     let (status, error) = loop {
         let (status, error, attempts) = out_state(&message_id).await?;
-        if status != MessageStatus::Queued || attempts > 0 || !peers.connected(&target.host_id) {
+        if status != MessageStatus::Queued
+            || attempts > 0
+            || !peers.connected(&target.host_id)
+            || worker.stalled.load(Ordering::Relaxed)
+        {
             break (status, error);
         }
         let changed = tokio::time::timeout_at(deadline, progress.changed()).await;
@@ -513,6 +521,10 @@ pub async fn send(
         }
     };
     let detail = match status {
+        MessageStatus::Queued if peers.connected(&target.host_id) => Some(format!(
+            "{} could not take the message yet. It stays queued and will be sent again.",
+            target.name
+        )),
         MessageStatus::Queued => Some(format!(
             "{} is not connected. The message will be delivered when it reconnects.",
             target.name
@@ -577,6 +589,7 @@ fn worker(peers: &Peers, host_id: &str) -> Arc<Worker> {
     let worker = Arc::new(Worker {
         wake: Notify::new(),
         progress: watch::channel(0).0,
+        stalled: AtomicBool::new(false),
     });
     workers.insert(host_id.to_owned(), Arc::clone(&worker));
     let peers = peers.clone();
@@ -615,6 +628,7 @@ async fn work(peers: Peers, host_id: String, worker: Arc<Worker>) {
         };
         let Some(row) = head else {
             failures = 0;
+            worker.stalled.store(false, Ordering::Relaxed);
             if matches!(hosts::peer(&host_id).await, Ok(None)) {
                 lock(&peers.messaging().workers).remove(&host_id);
                 return;
@@ -633,6 +647,7 @@ async fn work(peers: Peers, host_id: String, worker: Arc<Worker>) {
                 false
             }
         };
+        worker.stalled.store(!settled, Ordering::Relaxed);
         worker.progress.send_modify(|count| *count += 1);
         if settled {
             failures = 0;
