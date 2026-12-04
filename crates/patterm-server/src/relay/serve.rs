@@ -265,7 +265,7 @@ fn peer_client(peers: &Peers, sockets: &Sockets, caller: &PeerCaller) -> laravel
     let sockets = sockets.clone();
     let host_id = caller.host_id.clone();
     let generation = caller.generation;
-    tokio::spawn(forward(peers, sockets, host_id, generation, client, inbox));
+    laravel::task::spawn(forward(peers, sockets, host_id, generation, client, inbox));
     Ok(client)
 }
 
@@ -324,14 +324,11 @@ async fn forward(
             _ => {}
         }
     }
-    {
-        let state = peers.relay();
-        let mut inner = state.lock();
-        if inner.peer_clients.get(&host_id) == Some(&(generation, client)) {
-            inner.peer_clients.remove(&host_id);
-        }
-    }
     sockets.disconnect_peer(client);
+    let mut inner = peers.relay().lock();
+    if inner.peer_clients.get(&host_id) == Some(&(generation, client)) {
+        inner.peer_clients.remove(&host_id);
+    }
 }
 
 /// `'P' 'T' 0x01`, the ID's length (u16 BE), the ID, then the damage frame

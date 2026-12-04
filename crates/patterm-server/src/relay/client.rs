@@ -320,6 +320,9 @@ impl Relay<'_> {
             Err(error) => {
                 if added {
                     sockets.unsubscribe(caller.client, &process_id);
+                    if !sockets.subscribed(&process_id) {
+                        terminals::released(self.peers, vec![process_id]);
+                    }
                 }
                 return Err(error);
             }

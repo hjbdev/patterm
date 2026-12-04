@@ -440,13 +440,14 @@ impl Peers {
                     .collect::<Vec<_>>(),
             )
         };
+        for link in links {
+            link.terminate();
+            self.release_relay(&link);
+        }
         for dialer in dialers {
             if let Some(task) = lock(&dialer.task).take() {
                 task.abort();
             }
-        }
-        for link in links {
-            link.terminate();
         }
     }
 
@@ -470,6 +471,7 @@ impl Peers {
         {
             return Ok(());
         }
+        let fence = self.fence().await;
         let peers = hosts::peers().await?;
         let paired = |host_id: &str| peers.iter().any(|peer| peer.host_id == host_id);
         let dialled = |host_id: &str| {
@@ -478,6 +480,8 @@ impl Peers {
                 .any(|peer| peer.host_id == host_id && peer.direction == PeerDirection::Outbound)
         };
         let mut start = Vec::new();
+        let mut retire = Vec::new();
+        let mut abort = Vec::new();
         {
             let mut state = lock(&self.inner.state);
             let gone: Vec<String> = state
@@ -488,7 +492,7 @@ impl Peers {
                 .collect();
             for host_id in gone {
                 if let Some(link) = state.links.remove(&host_id) {
-                    link.close(CLOSE_UNPAIRED, "Unpaired");
+                    retire.push(link);
                 }
             }
             let undialled: Vec<String> = state
@@ -501,7 +505,7 @@ impl Peers {
                 if let Some(dialer) = state.dialers.remove(&host_id)
                     && let Some(task) = lock(&dialer.task).take()
                 {
-                    task.abort();
+                    abort.push(task);
                 }
             }
             state.status.retain(|host_id, _| paired(host_id));
@@ -520,6 +524,13 @@ impl Peers {
                 }
             }
         }
+        for link in retire {
+            link.close(CLOSE_UNPAIRED, "Unpaired");
+            self.release_relay(&link);
+        }
+        for task in abort {
+            task.abort();
+        }
         for (host_id, dialer) in start {
             let peers = self.clone();
             let task = laravel::task::spawn({
@@ -528,6 +539,7 @@ impl Peers {
             });
             *lock(&dialer.task) = Some(task);
         }
+        drop(fence);
         changed().await;
         Ok(())
     }
@@ -739,6 +751,7 @@ impl Peers {
         let link = lock(&self.inner.state).links.remove(host_id);
         if let Some(link) = link {
             link.close(code, reason);
+            self.release_relay(&link);
         }
     }
 
@@ -757,6 +770,7 @@ impl Peers {
                 link.buffered.fetch_sub(bytes, Ordering::Relaxed);
             }
             link.close(CLOSE_UNPAIRED, reason);
+            self.release_relay(&link);
         }
     }
 
@@ -1206,14 +1220,17 @@ impl Peers {
             pending: Arc::clone(&transport.pending),
             next_id: AtomicU64::new(0),
         });
-        if let Some(replaced) = state.links.insert(host_id.clone(), Arc::clone(&link)) {
-            replaced.close(CLOSE_REPLACED, "Replaced");
-        }
+        let replaced = state.links.insert(host_id.clone(), Arc::clone(&link));
         state.refusals.remove(&host_id);
         state
             .running
             .entry(host_id)
             .or_insert_with(|| Arc::new(Semaphore::new(PEER_RUNNING)));
+        drop(state);
+        if let Some(replaced) = replaced {
+            replaced.close(CLOSE_REPLACED, "Replaced");
+            self.release_relay(&replaced);
+        }
         Some(Installed::Link(link))
     }
 
@@ -1232,10 +1249,17 @@ impl Peers {
         self.set_status(&link.host_id, PeerLinkState::Connected, None)
             .await;
         crate::cross_host::wake(self, &link.host_id);
-        crate::relay::connected(self, &link.host_id, name, link.generation);
+        match hosts::peer(&link.host_id).await {
+            Ok(Some(peer)) => {
+                crate::relay::connected(self, &link.host_id, &peer.name, link.generation);
+            }
+            Ok(None) => {}
+            Err(error) => laravel::report(error),
+        }
     }
 
     async fn uninstall(&self, link: &Arc<Link>) {
+        let fence = self.fence().await;
         let current = {
             let mut state = lock(&self.inner.state);
             let current = state
@@ -1248,15 +1272,19 @@ impl Peers {
             current
         };
         link.end();
-        lock(&self.inner.lanes).retain(|(host_id, generation, _), _| {
-            host_id != &link.host_id || *generation != link.generation
-        });
-        // Also for a generation `retire` already removed.
-        crate::relay::disconnected(self, &link.host_id, link.generation);
+        self.release_relay(link);
+        drop(fence);
         if current && !self.has_dialer(&link.host_id) {
             self.set_status(&link.host_id, PeerLinkState::Offline, None)
                 .await;
         }
+    }
+
+    fn release_relay(&self, link: &Link) {
+        lock(&self.inner.lanes).retain(|(host_id, generation, _), _| {
+            host_id != &link.host_id || *generation != link.generation
+        });
+        crate::relay::disconnected(self, &link.host_id, link.generation);
     }
 
     /// Handles one text frame from an installed link. False for a frame

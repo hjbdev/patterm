@@ -309,7 +309,7 @@ async fn serve() -> anyhow::Result<u8> {
     lifecycle.begin_stopping();
     mcp_socket.stop();
     // Other hosts reconnect when this one returns.
-    peers.stop();
+    application.scope(async || peers.stop()).await;
     // Commands holding secrets end with the server.
     secrets.runner.stop(|_| false);
     secret_proxy.stop().await;

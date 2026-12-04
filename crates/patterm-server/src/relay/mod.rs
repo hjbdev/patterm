@@ -59,8 +59,7 @@ struct Inner {
     /// This host's client for each paired host's link generation
     /// (`serve`), by host ID.
     peer_clients: HashMap<String, (u64, ClientId)>,
-    /// Connected hosts' names and link generations, by host ID, as their
-    /// hellos gave them.
+    /// Connected hosts' accepted names and link generations, by host ID.
     connected: HashMap<String, (String, u64)>,
     /// Paired hosts by name, and this host's name, read at most every
     /// [`NAMES_TTL`].
@@ -141,16 +140,31 @@ pub fn connected(peers: &Peers, host_id: &str, name: &str, generation: u64) {
 /// browsers lose control of its processes. A newer generation keeps its
 /// own.
 pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
-    let name = {
+    let (name, client) = {
         let mut inner = peers.relay().lock();
-        if inner.connected.get(host_id).map(|(_, current)| *current) != Some(generation) {
-            return;
+        let name = if inner.current(host_id, generation) {
+            inner.names = None;
+            inner.connected.remove(host_id).map(|(name, _)| name)
+        } else {
+            None
+        };
+        let client = inner
+            .peer_clients
+            .get(host_id)
+            .filter(|(current, _)| *current == generation)
+            .map(|(_, client)| *client);
+        if client.is_some() {
+            inner.peer_clients.remove(host_id);
         }
-        inner.names = None;
-        inner.connected.remove(host_id).map(|(name, _)| name)
+        (name, client)
     };
-    workbench::forget(peers, host_id);
+    if let Some(client) = client
+        && let Some(sockets) = peers.relay().sockets()
+    {
+        sockets.disconnect_peer(client);
+    }
     if let Some(name) = name {
+        workbench::forget(peers, host_id);
         terminals::disconnected(peers, &name);
     }
 }
