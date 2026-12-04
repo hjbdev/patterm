@@ -94,6 +94,18 @@ and stop in reverse.
   `database::APP_READ`, read-only readers with `query_only`. Reads use the
   readers; anything that writes uses the writer. Laravel's own read/write
   split is not used: it shares one `max_connections` between both.
+- **Decide where you write.** TS ran its read-decide-write sequences
+  synchronously on one connection, so they couldn't interleave; here they can.
+  A read that decides a write (a quota, a hold or snooze flag, a deadline, a
+  settings field, whether a row still exists) runs inside the same writer
+  transaction as the write, or the write is one guarded statement whose
+  `WHERE` carries the condition. Never decide on `APP_READ` and then write.
+  Merge settings JSON field by field inside that transaction rather than
+  writing back a whole object read earlier. Emit events, notices and
+  success replies only for rows the write actually changed
+  (`rows_affected`), so two racing callers can't both report the same
+  transition. Reviews have found this race in routines, onboarding and
+  snooze.
 - Pragmas match the TypeScript server's: WAL, `synchronous = NORMAL`, foreign
   keys, a 5 s busy timeout, and the same cache, mmap and temp-store sizes.
 - Tables are `STRICT`. Times are text (see below), IDs are text, JSON values
