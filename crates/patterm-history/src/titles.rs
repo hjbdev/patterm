@@ -36,7 +36,12 @@ fn display_name(harness: &str) -> Option<&'static str> {
 /// Codex and OpenCode terminals title themselves after the directory or the
 /// app, and every harness starts with its product name, so those say
 /// nothing about the conversation.
-fn candidates(session: &SessionTitle) -> Vec<(String, bool)> {
+fn candidates(session: &SessionTitle) -> Vec<(String, bool, Option<usize>)> {
+    let raw_cap = session
+        .last_title
+        .as_deref()
+        .filter(|title| js::len16(title) == LEARNED_TITLE_CAP)
+        .map(|_| LEARNED_TITLE_CAP);
     let native = session.last_title.as_deref().map(|title| {
         let spinner = title
             .chars()
@@ -50,13 +55,13 @@ fn candidates(session: &SessionTitle) -> Vec<(String, bool)> {
             && !(session.interface_mode == "tui" && session.harness != "claude")
     });
     [
-        (session.display_name.as_deref().map(js::trim), false),
-        (session.auto_title.as_deref().map(js::trim), false),
-        (useful, true),
+        (session.display_name.as_deref().map(js::trim), false, None),
+        (session.auto_title.as_deref().map(js::trim), false, None),
+        (useful, true, raw_cap),
     ]
     .into_iter()
-    .filter_map(|(title, learned)| title.map(|title| (title.to_owned(), learned)))
-    .filter(|(title, _)| !title.is_empty())
+    .filter_map(|(title, learned, cap)| title.map(|title| (title.to_owned(), learned, cap)))
+    .filter(|(title, _, _)| !title.is_empty())
     .collect()
 }
 
@@ -159,9 +164,14 @@ impl Writer {
         for session in sessions {
             let candidates: Vec<String> = candidates(session)
                 .into_iter()
-                .filter_map(|(title, learned)| {
+                .filter_map(|(title, learned, cap)| {
                     if learned {
-                        redactor.stored_learned_title(Some(&title))
+                        let floor = if cap.is_some() {
+                            1
+                        } else {
+                            LEARNED_TITLE_PREFIX_MIN
+                        };
+                        redactor.stored_title(Some(&title), cap, floor)
                     } else {
                         redactor.stored_title(Some(&title), None, 0)
                     }
@@ -235,13 +245,13 @@ mod tests {
     fn skips_titles_that_say_nothing() {
         assert_eq!(
             candidates(&session("claude", "tui", "\u{2733} Fix the build")),
-            [("Fix the build".to_owned(), true)]
+            [("Fix the build".to_owned(), true, None)]
         );
         assert!(candidates(&session("claude", "tui", "\u{2810} Claude Code")).is_empty());
         assert!(candidates(&session("codex", "tui", "repo")).is_empty());
         assert_eq!(
             candidates(&session("codex", "integrated", "Plan")),
-            [("Plan".to_owned(), true)]
+            [("Plan".to_owned(), true, None)]
         );
     }
 }
