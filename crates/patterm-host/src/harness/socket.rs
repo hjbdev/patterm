@@ -211,6 +211,11 @@ async fn run(registry: &Arc<Registry>, method: &str, params_value: Value) -> Res
                 .await?;
             Ok(json!({}))
         }
+        "harness.opencode_restart" => {
+            let request = params::<harness_host::OpenCodeRestart>(params_value)?;
+            let version = registry.opencode.restart(request).await?;
+            to_value(&harness_host::OpenCodeRestarted { version })
+        }
         other => Err(format!("unknown method: {other}")),
     }
 }

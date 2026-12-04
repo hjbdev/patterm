@@ -17,6 +17,7 @@
 //! | `harness.command` | [`CommandRequest`] | the command's result |
 //! | `harness.stop` | [`SessionRef`] | `{}` |
 //! | `harness.drain` | — | `{}`; the host exits once its last session ends |
+//! | `harness.opencode_restart` | [`OpenCodeRestart`] | [`OpenCodeRestarted`] |
 //!
 //! A subscribed session's events arrive as [`FRAME_EVENTS`] frames holding
 //! [`EventBatch`]. Revisions count up by one within an epoch; a reader that
@@ -67,6 +68,24 @@ impl Harness {
             Self::Agy => "agy",
         }
     }
+}
+
+/// Restarts the machine's shared OpenCode server with `executable`, such
+/// as after a CLI update left it on an older version. Every running
+/// OpenCode turn on it is interrupted, Patterm's or not, so only the user
+/// asks for this. Live sessions reconnect on their own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenCodeRestart {
+    pub executable: PathBuf,
+    /// How to reach the server when the host has no OpenCode session to
+    /// borrow its client from: what a launch would send.
+    pub daemon: OpenCodeDaemon,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenCodeRestarted {
+    /// The version the server runs now, which matches the CLI's.
+    pub version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,7 +265,8 @@ pub struct SessionInfo {
     /// Launch fields the session changed since it started, to save for its
     /// next launch, named as in its launch spec. A session that changes
     /// them sends its info again. Codex: `model`, `effort`, `service_tier`,
-    /// `service_tier_explicit`, `plan_mode` and `answered_plan`.
+    /// `service_tier_explicit`, `plan_mode` and `answered_plan`. OpenCode:
+    /// `tracked`, the [`TrackedPrompt`]s to hand back in its next launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<Value>,
 }

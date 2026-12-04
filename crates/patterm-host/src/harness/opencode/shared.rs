@@ -76,6 +76,33 @@ impl Slot {
     }
 }
 
+impl Slot {
+    /// Restarts the machine's OpenCode server, as the user asked. The client
+    /// the host's sessions are on does it, whatever the request's settings,
+    /// so their stream sees the restart and reconnects; with none, a client
+    /// made for the request does it and goes with it.
+    pub(in crate::harness) async fn restart(
+        &self,
+        request: harness_host::OpenCodeRestart,
+    ) -> Result<String, String> {
+        let live = lock(&self.0).upgrade().filter(|daemon| !daemon.is_failed());
+        let daemon = match live {
+            Some(daemon) => daemon,
+            None => self.daemon(&request.daemon)?,
+        };
+        let held = daemon.clone();
+        let executable = request.executable;
+        // As for a launch: a panic leaves the client's state unknown.
+        match tokio::spawn(async move { held.client.restart_service(&executable).await }).await {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(_) => {
+                daemon.fail("the shared OpenCode client failed");
+                Err("the shared OpenCode client failed while restarting the server".into())
+            }
+        }
+    }
+}
+
 impl Daemon {
     /// Installs the launch's MCP servers and creates or resumes its native
     /// session. A launch shares the client's directory gates and caches,

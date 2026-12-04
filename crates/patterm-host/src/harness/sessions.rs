@@ -37,7 +37,6 @@ pub(super) trait Live: Send + Sync {
 
 /// What a harness's start function gets.
 pub(super) struct Context {
-    pub session_id: String,
     /// A private directory for this session's files, removed when it stops.
     pub dir: PathBuf,
     pub images: Option<PathBuf>,
@@ -265,7 +264,6 @@ impl Registry {
             .map_err(|error| format!("could not prepare the session: {error}"))?;
         let harness = start.launch.harness();
         let context = Context {
-            session_id: start.session_id.clone(),
             dir: dir.clone(),
             images: start.images,
             sink: Sink {

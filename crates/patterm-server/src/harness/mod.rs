@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use patterm_protocol::conversation::{Event, OlderPage};
 use patterm_protocol::harness_host::{
-    Command, CommandRequest, EventBatch, FRAME_EVENTS, FRAME_SESSION, OlderRequest, SessionInfo,
-    SessionRef, Sessions, Start, Subscribed,
+    Command, CommandRequest, EventBatch, FRAME_EVENTS, FRAME_SESSION, OlderRequest,
+    OpenCodeRestart, OpenCodeRestarted, SessionInfo, SessionRef, Sessions, Start, Subscribed,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -164,6 +164,31 @@ impl Harnesses {
         )?;
         lock(&self.routes).insert(session_id, generation);
         Ok(info)
+    }
+
+    /// Restarts the machine's shared OpenCode server on the current
+    /// generation, starting that first if it isn't running. Interrupts every
+    /// running OpenCode turn, including sessions outside Patterm, so only the
+    /// user asks for it. Sessions on older generations reconnect on their
+    /// own, as every client of the server does.
+    pub async fn opencode_restart(
+        &self,
+        supervisor: &Supervisor,
+        request: OpenCodeRestart,
+    ) -> Result<OpenCodeRestarted, HostError> {
+        if self.stopping() {
+            return Err(HostError::Refused("Patterm is shutting down".to_owned()));
+        }
+        let (_, connection) = self.current(supervisor).await?;
+        decode(
+            connection
+                .request_within(
+                    "harness.opencode_restart",
+                    serde_json::to_value(&request)?,
+                    START_TIMEOUT,
+                )
+                .await?,
+        )
     }
 
     /// Every session the connected hosts hold.

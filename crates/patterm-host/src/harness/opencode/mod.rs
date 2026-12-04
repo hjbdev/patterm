@@ -43,6 +43,8 @@ struct OpenCode {
     projection: tokio::sync::Mutex<Projection>,
     native_id: String,
     status: Mutex<DeliveryStatus>,
+    /// The prompts the driver tracks, as the server saves them.
+    tracked: Mutex<Vec<TrackedPrompt>>,
     /// The revision of the last driver event the projection applied.
     applied: watch::Sender<u64>,
     sink: Sink,
@@ -99,6 +101,7 @@ pub(super) async fn start(
     let mut projection = OpenCodeProjection::new(native_id.clone(), context.images);
     projection.seed(&first);
     let failed = daemon.failed();
+    let tracked = session.tracked().iter().map(to_wire).collect();
     let live = Arc::new(OpenCode {
         attached: Held::new(Attached { session, daemon }),
         projection: tokio::sync::Mutex::new(Projection {
@@ -109,6 +112,7 @@ pub(super) async fn start(
         }),
         native_id,
         status: Mutex::new(shown(first.status.as_ref())),
+        tracked: Mutex::new(tracked),
         applied: watch::Sender::new(0),
         sink: context.sink.clone(),
     });
@@ -348,14 +352,19 @@ impl Pumped for OpenCode {
             }
             OpenCodeEvent::Reconnecting => projection.reseed = true,
             OpenCodeEvent::Disconnected => projection.resubscribe = true,
-            // The queue shows prompts that never arrived; the server also
-            // reads `tracked` again to save them.
-            OpenCodeEvent::Tracked => projection.inner.transcript().publish(Change::Pending),
             _ => {}
         }
         self.sent(&mut projection);
         let held = projection.inner.transcript().has_appends();
         drop(projection);
+        // The server keeps tracked prompts for the next launch, from the
+        // session's info.
+        if matches!(event.event, OpenCodeEvent::Tracked)
+            && let Some(attached) = &attached
+        {
+            *lock(&self.tracked) = attached.session.tracked().iter().map(to_wire).collect();
+            self.sink.announce();
+        }
         self.applied.send_replace(event.revision);
         held
     }
@@ -426,6 +435,10 @@ impl Live for OpenCode {
 
     fn command(&self, command: Command) -> Boxed<'_, Result<Value, String>> {
         Box::pin(OpenCode::command(self, command))
+    }
+
+    fn saved(&self) -> Option<Value> {
+        Some(json!({ "tracked": *lock(&self.tracked) }))
     }
 
     fn stop(&self) -> Boxed<'_, ()> {
