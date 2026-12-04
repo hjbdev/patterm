@@ -54,11 +54,11 @@ tables instead of failing.
 
 | Disposition | Tables |
 |---|---|
-| **Carry, as is** (both schemas match column for column today) | assistant_memory, decisions, external_references, figure_templates, mcp_tool_permissions, memory_review_marks, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees, notifications, integrated_submissions (uncertain stays uncertain), opencode_pending_prompts (handed back to OpenCode's host on resume, which settles them against the transcript) |
+| **Carry, as is** (both schemas match column for column today) | assistant_memory, decisions, external_references, figure_templates, mcp_tool_permissions, memory_review_marks, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees, notifications, integrated_submissions (uncertain stays uncertain), opencode_pending_prompts (handed back to OpenCode's host on resume, which settles them against the transcript), routines, routine_runs (the routines sweep fails an interrupted run once the server starts) |
 | **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, integrated_held_prompts, todo_leases (all below) |
 | **Rebuild** | app_artifacts_fts and its row map (from content, in bounded commits), migrations (the source ledger is recorded in the report), sqlite_sequence, sqlite_stat1, harness_installations (rediscovered on the host) |
 | **Drop if empty, otherwise refuse** | the legacy history tables (conversation_deletions, conversation_import_batches, conversation_import_files, conversation_import_watermarks, conversation_messages, conversations), diff_snapshots, revisions |
-| **Seam: rows exist, owner unmerged** | Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages. Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. Routines (000400–449): routines, routine_runs. **No branch yet:** assistant_inbox, auto_summary_enrollments, auto_summary_memory, push_subscriptions, projects.snoozed_until, and the processes auto-summary, snooze and auto_status columns |
+| **Seam: rows exist, owner unmerged** | Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages. Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. Bots A2 (000600): assistant_inbox. Bots B (000610): `discord-tokens.json`, sealed into bot_discord_tokens. **No branch yet:** auto_summary_enrollments, auto_summary_memory, push_subscriptions, projects.snoozed_until, and the processes auto-summary, snooze and auto_status columns |
 
 Each seam is filled in as its migrations land. It takes the PLAN treatment
 from DISPOSITION and is verified the same way as every other table.
@@ -119,7 +119,9 @@ from DISPOSITION and is verified the same way as every other table.
 - **Settled, never replayed:**
   - `integrated_submissions` and `opencode_pending_prompts` stay `uncertain`
     or `dropped`;
-  - interrupted `routine_runs` are marked failed with a recovery note;
+  - interrupted `routine_runs` are carried as they are: their agents are
+    marked exited, so the routines sweep fails each one ("The agent ended
+    before it reported.") when the server starts, as TypeScript's did;
   - `todo_leases` held by ended owners are released.
 
 ## Credentials, sealed before staging
@@ -193,8 +195,10 @@ Built on `patterm/rr-m8-app-import`: the command, the phases and swap, the
   `patterm_history::import` with `TARGET.partial/history.db`, then the
   cross-database link checks run.
 - **`peer_messages` settling and `paired_hosts` sealing** land with pairing.
-- **`discord-tokens.json`** waits for the Discord bots. The file is never
-  copied.
+- **`discord-tokens.json`** waits for bots B: each `{bot_id: token}` entry
+  becomes a `bot_discord_tokens` row sealed under
+  `bot_discord_tokens/<bot_id>/token`, checked to open and added to the
+  plaintext scan. The file is never copied.
 
 **Rehearsal boots.** A server started on a rehearsal's output reads the
 copied `server-access.json`, including remote access, and tries to set up
@@ -202,15 +206,16 @@ Tailscale Serve for the live origin. Before booting one, remove `remote`
 from that copy and set `password` to `null`. Its `mcp-proxy.json` port also
 collides with the running TS server's.
 
-**Rehearsal on devbox** (4 Dec, on integration 147eba25, a `VACUUM INTO`
-copy of `app.db` plus the manifest files except Chrome and `models/`): 48 s,
-2.08 GB in 4,993 files, peak staging 81 MB, peak WAL 5.4 MB. Every carried
-table matched its digest. Expected versus actual, all equal:
+**Rehearsal on devbox** (4 Dec, on integration c1f87cb2, a `VACUUM INTO`
+copy of `app.db` plus the manifest files except `browser/` and `models/`):
+42 s, 284 MB in 1,674 files, peak staging 83 MB, peak WAL 5.7 MB. Every
+carried table matched its digest, routines (91) and routine_runs (210)
+included. Expected versus actual, all equal:
 
 | | Count |
 |---|---|
-| Running processes marked exited | 107 |
-| Open sessions closed | 80 |
+| Running processes marked exited | 108 |
+| Open sessions closed | 81 |
 | Agent argv bookkeeping removed | 2,402 |
 | Session runtime states recovered from argv | 2,401 |
 | Uncertain submissions kept uncertain | 61 |
@@ -224,6 +229,6 @@ four held prompts (an unsent `held_`, one with a submission, an
 unchanged, and the minted UUID matched an independent derivation. Sealed
 values: 31 MCP credential columns, 1 header map; all 7 `session_secrets`
 ciphertexts opened, and the 55 plaintext secret values checked appeared
-nowhere in the staged files. 21 seams hold data.
+nowhere in the staged files. 18 seams hold data.
 
 A mismatch between an expected and actual count fails verification.

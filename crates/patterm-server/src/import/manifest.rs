@@ -40,7 +40,7 @@ pub enum Transform {
 
 const PAIRING: &str = "pairing (patterm/rr-m7-pairing)";
 const USAGE: &str = "usage (patterm/rr-m7-usage)";
-const ROUTINES: &str = "routines (patterm/rr-m7-routines)";
+const BOTS_A2: &str = "bots A2 (patterm/rr-m7-bots-a2)";
 const UNASSIGNED: &str = "no branch yet (M7)";
 
 /// Every `app.db` table the TypeScript schema has, by name.
@@ -52,7 +52,7 @@ pub const TABLES: &[(&str, Table)] = &[
     ("app_artifacts_fts_docsize", Table::Rebuild),
     ("app_artifacts_fts_idx", Table::Rebuild),
     ("app_artifacts_fts_rows", Table::Rebuild),
-    ("assistant_inbox", Table::Seam(UNASSIGNED)),
+    ("assistant_inbox", Table::Seam(BOTS_A2)),
     ("assistant_memory", Table::Carry),
     ("auto_summary_enrollments", Table::Seam(UNASSIGNED)),
     ("auto_summary_memory", Table::Seam(UNASSIGNED)),
@@ -101,8 +101,8 @@ pub const TABLES: &[(&str, Table)] = &[
     ("push_subscriptions", Table::Seam(UNASSIGNED)),
     ("rendered_figures", Table::Carry),
     ("revisions", Table::DropIfEmpty),
-    ("routine_runs", Table::Seam(ROUTINES)),
-    ("routines", Table::Seam(ROUTINES)),
+    ("routine_runs", Table::Carry),
+    ("routines", Table::Carry),
     // Deadlines and host-qualified watches as they are; the server settles
     // overdue ones once, on start.
     ("runtime_timers", Table::Carry),
@@ -213,7 +213,7 @@ pub const FILES: &[(&str, File)] = &[
     // copied.
     (
         "discord-tokens.json",
-        File::Seam("Discord bots, no branch yet (M7)"),
+        File::Seam("bots B: sealed into bot_discord_tokens (patterm/rr-m7-bots-b)"),
     ),
     ("app.db-wal", File::Skip),
     ("app.db-shm", File::Skip),
