@@ -345,8 +345,14 @@ Adapter build notes (M0.4, M0.7):
 - Pairing, peer v3.
 
 External MCP build notes (M0.3):
-- rmcp 3.12.1 supplies transports, discovery, PKCE, DCR, CIMD, refresh and
-  typed elicitation. Patterm owns redirect selection and the DCR-to-loopback
+- Built in M7: rmcp 3.12.1 supplies transports, the client handler and
+  types. OAuth (discovery, DCR, CIMD, PKCE, exchange, refresh) is Patterm's,
+  ported from TS SDK 2.0.0 over reqwest, because rmcp's `AuthorizationManager`
+  keeps its discovered resource private, picks the token auth method itself,
+  collapses the registration failures the loopback fallback must tell apart,
+  and debug-logs the authorisation code.
+- Planned at M0.3: rmcp 3.12.1 supplies transports, discovery, PKCE, DCR,
+  CIMD, refresh and typed elicitation. Patterm owns redirect selection and the DCR-to-loopback
   fallback, a SQLite credential adapter (issuer, redirect binding, resource
   indicator, confidential-client auth method) over today's `mcp_servers` and
   `mcp_server_credentials` shapes, and one refresh coordinator shared by the
@@ -506,7 +512,7 @@ stay on the last TS release.
 | Data size | Live data directory | `app.db` 166 MB; `history.db` 16.7 GB (+1 GB WAL); ~6.3k conversations, ~1.11M messages, ~694k embedding passage references (M0.2); 87 migrations applied. |
 | Code mode needs Node | crates.io, `rust/README.md` | **False.** The `psychoscript` crate is the same language in pure Rust, held to the TS reference by conformance recordings; M0.1 matched 248 real programs. |
 | Harnesses need JS SDKs | Adapter sources | **False.** stream-json, JSON-RPC, HTTP + SSE, ACP. |
-| Native shim is Node-free | `patterm_mcp.rs:892-936` | **False.** `--mcp-bridge` execs Node; ported in M7. |
+| Native shim is Node-free | `patterm_mcp.rs:892-936` | **False** at the time: `--mcp-bridge` execed Node. M7 ported it to `patterm-mcp-shim`'s `bridge.rs`, so it is now. |
 | Data directory can move | `PersonalProject.ts:17-22` and bot/routine paths | **False.** Working directories derive from it; cutover swaps in place. |
 | Paired hosts | `peer_grants` on devbox | `pc-cachy` (Linux, active, desktop app) and `windows` (last used 16 Oct 2026, not in use). |
 | Free disk for copies | `df -h /` on devbox, 3 Dec 2026 | **False.** 15 GB free; `history.db` is 16.7 GB plus 1 GB WAL. |

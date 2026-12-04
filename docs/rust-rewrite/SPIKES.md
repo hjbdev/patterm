@@ -90,6 +90,11 @@ Patterm's, as expected.
 - **Before cutover:** more mock coverage (concurrent rejection, bare 401,
   restart continuity, bridge subscriptions) and a test against real providers
   with disposable accounts, never the live registrations.
+- **M7 outcome:** rmcp is used for transports, the client handler and types.
+  OAuth was ported from the TS SDK over reqwest instead of
+  `AuthorizationManager`: rmcp keeps the discovered resource private, chooses
+  the token auth method from metadata, collapses the registration failures
+  the loopback fallback classifies, and debug-logs the authorisation code.
 
 ## M0.4 Harness hosts
 
