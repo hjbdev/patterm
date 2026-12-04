@@ -23,6 +23,7 @@ pub mod status_labels;
 pub mod terminals;
 pub mod timers;
 pub mod uploads;
+pub mod usage;
 pub mod workbench;
 pub mod worktrees;
 

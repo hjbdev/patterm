@@ -24,6 +24,7 @@ mod search;
 pub mod semantic;
 mod sources;
 mod titles;
+mod usage;
 mod watch;
 mod write;
 
@@ -57,6 +58,7 @@ pub use search::{
 };
 pub use sources::{Source, SourceKind, default_sources};
 pub use titles::SessionTitle;
+pub use usage::{RateLimit, RateLimitReading, SkillUses, ThreadRow, UsageGroup, UsageRow};
 pub use watch::{HistoryWatcher, SourceWatch, WatchOptions, WatchStatus};
 pub use write::{NewConversation, NewMessage, Writer};
 
