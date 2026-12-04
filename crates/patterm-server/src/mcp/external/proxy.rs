@@ -208,14 +208,20 @@ impl McpHttpProxy {
             .fallback(handle)
             .with_state(Arc::clone(&shared));
         let mut shutdown = stopped;
-        let server = tokio::spawn(async move {
+        let serving = async move {
             let serve = axum::serve(listener, router).with_graceful_shutdown(async move {
                 let _ = shutdown.wait_for(|stop| *stop).await;
             });
             if let Err(error) = serve.await {
                 tracing::warn!(%error, "the MCP proxy stopped");
             }
-        });
+        };
+        // In Laravel's context, as CONVENTIONS asks of extra listeners; each
+        // request also runs in it (see `handle`).
+        let server = match shared.context.clone() {
+            Some(context) => tokio::spawn(context.scope(serving)),
+            None => tokio::spawn(serving),
+        };
         Ok(Self {
             shared,
             stop,
