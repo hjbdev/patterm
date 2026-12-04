@@ -258,6 +258,55 @@ impl StreamableHttpClient for AuthorisedHttp {
     }
 }
 
+/// Says why `initialize` failed in words, as TS's Settings did, rather
+/// than rmcp's transport type names.
+fn describe(error: &rmcp::service::ClientInitializeError) -> String {
+    use rmcp::service::ClientInitializeError as Init;
+    match error {
+        Init::ConnectionClosed(_) => {
+            "the server closed the connection before it finished starting".to_owned()
+        }
+        Init::JsonRpcError(data) => format!("the server refused to start: {}", data.message),
+        Init::TransportError { error, .. } => {
+            match error
+                .error
+                .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+            {
+                Some(StreamableHttpError::Client(error)) => unreachable_http(error),
+                Some(StreamableHttpError::UnexpectedServerResponse(text)) => {
+                    format!("the server answered {text}")
+                }
+                Some(StreamableHttpError::HttpStatus(status)) => {
+                    format!("the server answered HTTP {}", status.status)
+                }
+                Some(StreamableHttpError::AuthRequired(_)) => {
+                    "the server needs a sign-in".to_owned()
+                }
+                Some(other) => other.to_string(),
+                None => error.error.to_string(),
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+/// A request that never reached the server, with its innermost cause,
+/// such as a refused connection or an unknown host.
+fn unreachable_http(error: &reqwest::Error) -> String {
+    let mut cause: &dyn std::error::Error = error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    let target = error
+        .url()
+        .map_or_else(|| "the server".to_owned(), |url| url.as_str().to_owned());
+    if std::ptr::addr_eq(cause, error as &dyn std::error::Error) {
+        format!("could not reach {target}")
+    } else {
+        format!("could not reach {target}: {cause}")
+    }
+}
+
 fn response_limits() -> StreamableHttpResponseLimits {
     let mut limits = StreamableHttpResponseLimits::default();
     limits.max_json_response_size = RESPONSE_CAP;
@@ -296,7 +345,7 @@ pub async fn connect<H: ClientHandler>(
             );
             tokio::time::timeout(options.timeout, handler.serve(transport))
                 .await
-                .map(|served| served.map_err(|error| error.to_string()))
+                .map(|served| served.map_err(|error| describe(&error)))
         }
         Transport::Stdio { command, args, env } => {
             let mut merged: BTreeMap<String, String> = match &options.env {
@@ -309,13 +358,18 @@ pub async fn connect<H: ClientHandler>(
             let (transport, pipe) = TokioChildProcess::builder(child)
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|error| Error::Connect(format!("{}: {error}", server.name)))?;
+                .map_err(|error| {
+                    Error::Connect(format!(
+                        "{}: could not start {command}: {error}",
+                        server.name
+                    ))
+                })?;
             if let Some(pipe) = pipe {
                 reader = Some(tokio::spawn(keep_tail(pipe, stderr.clone())));
             }
             tokio::time::timeout(options.timeout, handler.serve(transport))
                 .await
-                .map(|served| served.map_err(|error| error.to_string()))
+                .map(|served| served.map_err(|error| describe(&error)))
         }
     };
     let message = match served {
