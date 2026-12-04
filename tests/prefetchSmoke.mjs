@@ -5,6 +5,7 @@ import ts from 'typescript';
 import * as vue from 'vue';
 import { cachedConversation, forgetConversation, hasCachedConversation, rememberConversation, snapshotHistoryCursor } from '../dist/tests/app/Services/TranscriptProjection.js';
 import { archiveTranscript } from '../dist/tests/resources/js/lib/historyTranscript.js';
+import * as agentApi from '../dist/tests/resources/js/lib/agentConversation.js';
 
 // Exercise the actual prefetch module with a stub workbench, browser and
 // network, and the real conversation cache.
@@ -29,6 +30,8 @@ function load({ connection = undefined, runtime = 'browser', touch = false, pref
     vue,
     '../Composables/useWorkbench': { useWorkbench: () => ({ projects, lifecycleRevision: vue.ref(0), loaded: vue.ref(true) }) },
     './historyTranscript': { archiveTranscript },
+    // The adapter reads `window` when called.
+    './agentConversation': { readConversation: (...args) => { globalThis.window = globals.window; return agentApi.readConversation(...args); } },
     './integratedConversation': { hasCachedConversation, rememberConversation, snapshotHistoryCursor, normaliseConversation: (value) => ({ messages: value.messages ?? [], permissions: [], questions: [], forms: [], usage: null, tasks: [], queue: [] }) },
     './projectContext': {
       contextRead: (name, projectId, args) => new Promise((resolve) => contextReads.push({ name, projectId, args, resolve })),

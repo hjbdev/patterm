@@ -67,6 +67,7 @@
 </template>
 
 <script setup lang="ts">
+import { readTaskOutput } from '../lib/agentConversation';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { ArrowLeft, Check, Circle, Loader2, X } from 'lucide-vue-next';
 import { Button } from './ui/button';
@@ -167,7 +168,7 @@ async function read(): Promise<void> {
   const current = generation;
   loading.value = format.value === null;
   try {
-    const result = await window.patterm.call('integrated_task_output', { process_id: props.processId, task_id: currentTaskId.value, since: version }) as Record<string, unknown>;
+    const result = await readTaskOutput(props.processId, currentTaskId.value, { since: version });
     if (current !== generation || result.format === 'unchanged') return;
     version = typeof result.version === 'string' ? result.version : null;
     truncated.value = result.truncated === true;
@@ -209,7 +210,7 @@ async function loadOlder(): Promise<void> {
   loadingOlder.value = true;
   olderError.value = '';
   try {
-    const result = await window.patterm.call('integrated_task_output', { process_id: props.processId, task_id: currentTaskId.value, cursor }) as Record<string, unknown>;
+    const result = await readTaskOutput(props.processId, currentTaskId.value, { cursor });
     if (current !== generation) return;
     const page = pageMessages(result) ?? [];
     messages.value = mergeTranscriptWindows(page, messages.value);

@@ -639,7 +639,8 @@ export function normalisePermissions(value: unknown): IntegratedPermission[] {
     const row = record(raw);
     if (!stringField(row.id)) return [];
     const alwaysLabel = stringField(row.always_label ?? row.alwaysLabel);
-    const toolKind = stringField(row.tool_kind);
+    // Rust snapshots spell these in camelCase.
+    const toolKind = stringField(row.tool_kind ?? row.toolKind);
     const optional = (key: 'detail' | 'command' | 'cwd' | 'patch' | 'plan' | 'onceLabel' | 'rejectLabel', source: unknown) => {
       const value = stringField(source);
       return value ? { [key]: value } : {};
@@ -712,7 +713,7 @@ export function normaliseForms(value: unknown): IntegratedFormRequest[] {
         ...(maximum !== undefined ? { maximum } : {}),
         ...(minItems !== undefined ? { minItems } : {}),
         ...(maxItems !== undefined ? { maxItems } : {}),
-        ...(field.default !== undefined ? { defaultValue: field.default } : {}),
+        ...(field.default !== undefined ? { defaultValue: field.default } : field.defaultValue !== undefined ? { defaultValue: field.defaultValue } : {}),
         when: conditions,
         ...(typeof field.url === 'string' ? { url: field.url } : {})
       }];
@@ -871,7 +872,8 @@ export function normaliseQuestions(value: unknown): IntegratedQuestionRequest[] 
       const question = record(item);
       if (typeof question.question !== 'string') return [];
       const header = stringField(question.header);
-      const questionId = stringField(question.id) ?? header ?? `${index}:${question.question}`;
+      // Rust snapshots carry the harness's identity as `key`.
+      const questionId = stringField(question.id) ?? stringField(question.key) ?? header ?? `${index}:${question.question}`;
       return [{
         // Namespace by request so two distinct pending requests that reuse a
         // question id never share answer state.
@@ -998,7 +1000,8 @@ export function applyConversationStreamEvent(messages: TranscriptMessage[], even
 // Provider services reject reads once the native session is gone. Treat those
 // as a terminal state instead of retrying forever with a raw error.
 export function isSessionUnavailableError(message: string): boolean {
-  return /integrated session is not active|integrated session not found|integrated agent session not found/i.test(message);
+  // The last is the Rust server's.
+  return /integrated session is not active|integrated session not found|integrated agent session not found|is not a running integrated agent/i.test(message);
 }
 
 function toolMessage(id: string, name: string, output: unknown, row: Record<string, unknown>): TranscriptMessage {

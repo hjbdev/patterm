@@ -1,4 +1,5 @@
 import { onScopeDispose, watch } from 'vue';
+import { readConversation } from './agentConversation';
 import { useWorkbench } from '../Composables/useWorkbench';
 import type { ConversationMessageRecord, ProjectWorkbench, SessionRecord } from '../types';
 import { archiveTranscript } from './historyTranscript';
@@ -183,7 +184,7 @@ async function readTranscript(processId: string): Promise<void> {
   transcriptReads.push(read);
   let result: Record<string, unknown>;
   try {
-    result = await window.patterm.call('integrated_get', { process_id: processId, transcript_only: true }) as Record<string, unknown>;
+    result = await readConversation(processId, { transcriptOnly: true });
   } catch (error) {
     transcriptReads.splice(transcriptReads.indexOf(read), 1);
     throw error;

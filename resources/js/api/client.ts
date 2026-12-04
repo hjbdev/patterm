@@ -1,9 +1,8 @@
 // The typed client API. Request and response types come from Rust
 // (crates/patterm-protocol) through ./generated, which `mbx test -p
 // patterm-protocol` rewrites.
-import type { RemoteAccess, RemoteAccessSaved, RemoteAccessView } from './generated/remote';
-import type { UpdateApplied, UpdateSettingsChange, UpdateState } from './generated/updates';
-import type { BrowserFrame, BrowserState } from './generated/browser';
+import type { AgentCommand, AgentConfigure, AgentConversation, AgentDelivery, AgentFormReply, AgentGoal, AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentSend, AgentSent, AgentTask, FilesQuery, TaskOutputQuery, WorktreeFile } from './generated/agents';
+import type { OlderPage } from './generated/conversation';
 import type { ApiError } from './generated/error';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
 import type { HarnessModelCatalog, HarnessPresetSettings, TranscriptImage } from './generated/harnesses';
@@ -112,6 +111,37 @@ export const harnessApi = {
   // A stored Integrated transcript image by its hash.
   transcriptImage: (sha256: string) => apiRequest<TranscriptImage>('GET', `/api/transcript-images/${id(sha256)}`)
 };
+
+const agent = (processId: string) => `/api/agents/${id(processId)}`;
+
+// Reads of an Integrated agent's conversation. Writes go over the socket
+// (`AgentOperations`), where only the controlling client may send them.
+export const agentsApi = {
+  // The snapshot includes Patterm's held prompts and code-mode approvals.
+  conversation: (processId: string) => apiRequest<AgentConversation>('GET', `${agent(processId)}/conversation`),
+  older: (processId: string, cursor: string) => apiRequest<OlderPage>('GET', `${agent(processId)}/older${query({ cursor })}`),
+  delivery: (processId: string, messageId: string) => apiRequest<AgentDelivery>('GET', `${agent(processId)}/delivery${query({ message_id: messageId })}`),
+  // The harness's own task output: a page of messages, text, a workflow or
+  // a board, or `unchanged` since `since`.
+  taskOutput: (processId: string, taskId: string, input: TaskOutputQuery = {}) => apiRequest<Record<string, unknown>>('GET', `${agent(processId)}/tasks/${id(taskId)}/output${query(input)}`),
+  files: (processId: string, input: FilesQuery = {}) => apiRequest<WorktreeFile[]>('GET', `${agent(processId)}/files${query(input)}`)
+};
+
+// `patterm:agent:<operation>` on the socket: [request, reply].
+export interface AgentOperations {
+  send: [AgentSend, AgentSent];
+  interrupt: [AgentRequest, unknown];
+  permission: [AgentPermissionReply, unknown];
+  question: [AgentQuestionReply, unknown];
+  form: [AgentFormReply, unknown];
+  configure: [AgentConfigure, unknown];
+  command: [AgentCommand, unknown];
+  goal: [AgentGoal, unknown];
+  compact: [AgentRequest, unknown];
+  queue: [AgentQueueUpdate, unknown];
+  'task-stop': [AgentTask, unknown];
+}
+export type AgentOperation = keyof AgentOperations;
 
 export const workbenchApi = {
   read: (since: WorkbenchSince = {}) => apiRequest<WorkbenchRead>('GET', `/api/workbench${query(since)}`),

@@ -1,5 +1,6 @@
 import { pickServerDirectory } from './lib/directoryPicker';
-import { ApiRequestError, commandsApi, errorMessage, harnessApi, settingsApi, workbenchApi } from './api/client';
+import { agentsApi, ApiRequestError, commandsApi, errorMessage, harnessApi, notificationsApi, settingsApi, timersApi, workbenchApi } from './api/client';
+import type { AgentSubscribed, ConversationEvents } from './api/generated/agents';
 import type { HarnessPresetSettings } from './api/generated/harnesses';
 import type { CommandContext, RunCommand } from './api/generated/palette';
 import type { AppearanceSettings } from './api/generated/settings';
@@ -82,13 +83,14 @@ function createBrowserApi(): Window['patterm'] {
   let stopped = false;
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
   const subscriptions = new Set<string>();
-  const conversationSubscriptions = new Set<string>();
+  // Why each agent is subscribed: its conversation stream, control, or both.
+  const agentSubscriptions = new Map<string, Set<'stream' | 'control'>>();
   const controls = new Map<string, boolean>();
   const frames = new Set<(payload: Uint8Array) => void>();
   const lifecycle = new Set<(payload: unknown) => void>();
   const workbenchPatches = new Set<(patch: unknown) => void>();
   const dataChanges = new Set<(topics: string[]) => void>();
-  const conversations = new Set<(payload: unknown) => void>();
+  const agentEvents = new Set<(payload: ConversationEvents) => void>();
   const connections = new Set<(state: ConnectionState) => void>();
   const controlListeners = new Set<(state: ControlState) => void>();
   const notificationListeners = new Set<(change: unknown) => void>();
@@ -112,8 +114,8 @@ function createBrowserApi(): Window['patterm'] {
       for (const processId of subscriptions) {
         void terminalRequest('subscribe', { process_id: processId, subscribed: true }).then(() => terminalRequest('refresh', { process_id: processId }));
       }
-      for (const processId of conversationSubscriptions) {
-        void socketRequest('patterm:conversation:subscribe', { process_id: processId, subscribed: true }).catch(() => {});
+      for (const processId of agentSubscriptions.keys()) {
+        void socketRequest('patterm:agent:subscribe', { process_id: processId, subscribed: true }).catch(() => {});
       }
       if (presence) void socketRequest('patterm:presence:update', presence).catch(() => {});
       for (const handler of notificationListeners) handler({ type: 'reconnected' });
@@ -153,8 +155,8 @@ function createBrowserApi(): Window['patterm'] {
         for (const handler of notificationListeners) handler(message.payload);
       } else if (message.event === 'assistant-event') {
         for (const handler of assistantListeners) handler(message.payload);
-      } else if (message.event === 'conversation-event') {
-        for (const handler of conversations) handler(message.payload);
+      } else if (message.event === 'conversation-events') {
+        for (const handler of agentEvents) handler(message.payload as ConversationEvents);
       }
     };
     current.onclose = () => {
@@ -366,14 +368,32 @@ function createBrowserApi(): Window['patterm'] {
       if (state !== 'connected') return Promise.resolve({ ok: false, disconnected: true });
       return terminalRequest('subscribe', args);
     },
-    conversationSubscribe: (args) => {
-      const payload = args as { process_id: string; subscribed: boolean };
-      if (payload.subscribed) conversationSubscriptions.add(payload.process_id);
-      else conversationSubscriptions.delete(payload.process_id);
-      if (state !== 'connected') return Promise.resolve({ ok: false, disconnected: true });
-      return socketRequest('patterm:conversation:subscribe', args);
+    agentConversation: (processId) => api(agentsApi.conversation(processId)),
+    agentOlder: (processId, cursor) => api(agentsApi.older(processId, cursor)),
+    agentDelivery: (processId, messageId) => api(agentsApi.delivery(processId, messageId)),
+    agentTaskOutput: (processId, taskId, input) => api(agentsApi.taskOutput(processId, taskId, input)),
+    // One server subscription serves both reasons, so it ends only when the
+    // last one does. A reconnect subscribes again; the pane re-reads itself.
+    agentSubscribe: async (args, reason) => {
+      const reasons = agentSubscriptions.get(args.process_id) ?? new Set();
+      if (args.subscribed) {
+        reasons.add(reason);
+        agentSubscriptions.set(args.process_id, reasons);
+      } else {
+        reasons.delete(reason);
+        if (reasons.size) return { controlling: controls.get(args.process_id) ?? false };
+        agentSubscriptions.delete(args.process_id);
+        controls.delete(args.process_id);
+      }
+      if (state !== 'connected') {
+        // A dropped socket already ended the server's subscription.
+        if (!args.subscribed) return { controlling: false };
+        throw new Error('Terminal is disconnected');
+      }
+      return await socketRequest('patterm:agent:subscribe', args) as AgentSubscribed;
     },
-    onConversationEvent: (handler) => listen(conversations, handler),
+    agentCall: async (operation, args) => socketRequest(`patterm:agent:${operation}`, args) as never,
+    onAgentEvents: (handler) => listen(agentEvents, handler),
     terminalSelect: (args) => terminalRequest('select', args),
     terminalSelectionText: (args) => terminalRequest('selection-text', args),
     terminalSearch: (args) => terminalRequest('search', args),

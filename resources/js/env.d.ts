@@ -1,3 +1,7 @@
+import type { AgentOperation, AgentOperations } from './api/client';
+import type { AgentConversation, AgentDelivery, AgentSubscribe, AgentSubscribed, ConversationEvents, TaskOutputQuery } from './api/generated/agents';
+import type { OlderPage } from './api/generated/conversation';
+
 export {};
 
 declare module '*.svg' {
@@ -116,6 +120,17 @@ declare global {
       terminalFocus?(args: { process_id: string; focused: boolean }): Promise<unknown>;
       terminalOutput(args: unknown): Promise<unknown>;
       terminalStatus(args: unknown): Promise<unknown>;
+      // An Integrated agent over the typed API, in the browser runtime. The
+      // desktop app's IPC still uses `call` and `conversationSubscribe`.
+      agentConversation?(processId: string): Promise<AgentConversation>;
+      agentOlder?(processId: string, cursor: string): Promise<OlderPage>;
+      agentDelivery?(processId: string, messageId: string): Promise<AgentDelivery>;
+      agentTaskOutput?(processId: string, taskId: string, query: TaskOutputQuery): Promise<Record<string, unknown>>;
+      // A pane subscribes for its conversation stream and for control of the
+      // agent; the server subscription ends when neither still wants it.
+      agentSubscribe?(args: AgentSubscribe, reason: 'stream' | 'control'): Promise<AgentSubscribed>;
+      agentCall?<K extends AgentOperation>(operation: K, args: AgentOperations[K][0]): Promise<AgentOperations[K][1]>;
+      onAgentEvents?(handler: (payload: ConversationEvents) => void): () => void;
       // With `snapshot`, the reply also carries the conversation as `snapshot`,
       // or `snapshot_error` when it could not be read.
       conversationSubscribe?(args: { process_id: string; subscribed: boolean; snapshot?: boolean }): Promise<unknown>;

@@ -14,6 +14,15 @@ const { conversationFailure } = require('../dist/tests/resources/js/lib/conversa
 const { harnessLabel } = require('../dist/tests/resources/js/lib/harnessLabels.js');
 const { CONVERSATION_HOST, hostOfProcessId } = require('../dist/tests/resources/js/lib/agentMentions.js');
 const { isOpenCodeVersionMismatch, OPENCODE_VERSION_MISMATCH } = require('../dist/tests/app/Services/OpenCodeServiceErrors.js');
+const agentApi = require('../dist/tests/resources/js/lib/agentConversation.js');
+
+// The pane reaches the server through lib/agentConversation, which reads
+// `window.patterm` synchronously on each call; each harness's calls see its own.
+function agentApiFor(windowMock) {
+  return Object.fromEntries(Object.entries(agentApi)
+    .filter(([name, value]) => typeof value === 'function' && name !== 'readConversation' && name !== 'readControls')
+    .map(([name, fn]) => [name, (...args) => { globalThis.window = windowMock; return fn(...args); }]));
+}
 
 // The pane keeps provider/business logic in helpers and services. This harness
 // runs its real <script setup> with controllable browser APIs, timers, and
@@ -128,7 +137,10 @@ function createHarness({ processId = 'process_a', exited = false, restartable = 
       workspaceHandlers.push(handler);
       return () => workspaceHandlers.splice(workspaceHandlers.indexOf(handler), 1);
     },
-    ...helpers
+    ...helpers,
+    ...agentApiFor(windowMock),
+    readAgentConversation: (...args) => { globalThis.window = windowMock; return agentApi.readConversation(...args); },
+    readAgentControls: (...args) => { globalThis.window = windowMock; return agentApi.readControls(...args); }
   };
   const setup = new Function(...Object.keys(bindings), `${outputText}
 return {
@@ -832,7 +844,8 @@ test('typed forms validate, submit native values, and honour conditional fields'
   assert.deepEqual(reply.args, {
     process_id: 'forms_A',
     form_id: 'frm_1',
-    answer: { name: 'Patterm', count: 3, enabled: true, labels: ['a', 'custom'] }
+    answer: { name: 'Patterm', count: 3, enabled: true, labels: ['a', 'custom'] },
+    action: 'accept'
   }, 'form replies keep native value types and skip hidden fields');
   reply.resolve({ ok: true });
   await flush();

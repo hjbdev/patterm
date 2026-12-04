@@ -340,7 +340,6 @@ import {
   normaliseMessages,
   rememberConversation,
   snapshotHistoryCursor,
-  type ConversationStreamEvent,
   type IntegratedControls,
   type IntegratedFormField,
   type IntegratedFormRequest,
@@ -363,6 +362,8 @@ import { onWorkspaceRequest, type WorkspaceRequest } from '../lib/workspaceReque
 import { conversationFailure } from '../lib/conversationFailure';
 import { harnessLabel } from '../lib/harnessLabels';
 import { isOpenCodeVersionMismatch, OPENCODE_VERSION_MISMATCH } from '../../../app/Services/OpenCodeServiceErrors';
+import { agentWrite, canStream, legacyIntegratedCall, onConversationEvents, readControls as readAgentControls, readConversation as readAgentConversation, readDelivery, readOlder, subscribeControl, subscribeConversation, typedAgentApi, type AgentEventBatch, type AgentStreamEvent } from '../lib/agentConversation';
+import type { AgentOperation, AgentOperations } from '../api/client';
 
 // `embedded` conversations live outside the workbench main area, such as a routine run's dialog.
 // `onLaunched` is a prop rather than an emit: /new and /resume close this tab
@@ -530,8 +531,11 @@ let conversationProcess: string | null = null;
 // already contains are dropped and newer ones are not lost.
 let snapshotDepth = 0;
 let streamRevision = -1;
-let bufferedStreamEvents: ConversationStreamEvent[] = [];
-let pendingAppendEvents: ConversationStreamEvent[] = [];
+// The epoch `streamRevision` counts in. A new one (the agent's host started
+// again) restarts the count, so the next snapshot sets it afresh.
+let streamEpoch: string | null = null;
+let bufferedStreamEvents: AgentStreamEvent[] = [];
+let pendingAppendEvents: AgentStreamEvent[] = [];
 let appendFlushFrame: number | null = null;
 let subscribedProcessId: string | null = null;
 let subscriptionSequence = 0;
@@ -617,7 +621,7 @@ async function begin(processId: string): Promise<void> {
   try {
     if (ended.value) {
       if (canRestart.value) void setSubscription(processId, true);
-      await applySnapshot(() => window.patterm.call('integrated_get', { process_id: processId, transcript_only: true }) as Promise<Record<string, unknown>>, ++refreshSequence, true);
+      await applySnapshot(() => readAgentConversation(processId, { transcriptOnly: true }), ++refreshSequence, true);
     } else await loadTranscript(processId, token);
   } finally {
     if (token === generation) {
@@ -632,8 +636,9 @@ async function loadTranscript(processId: string, token: number): Promise<void> {
   // load alongside it. Both already ignore stale replies.
   void setSubscription(processId, true);
   // Controls shown from an earlier visit stand while snapshots report their
-  // revision; those without one are read on every visit.
-  if (!controls.value.revision) void loadControls();
+  // revision; those without one are read on every visit. Typed snapshots
+  // carry their controls.
+  if (!controls.value.revision && !typedAgentApi()) void loadControls();
   // Streaming providers subscribe first and take a single snapshot, so a
   // switch costs one read. Subscribing is a no-op for providers without a
   // native stream; a process last seen polling skips straight to the read.
@@ -655,9 +660,7 @@ async function loadTranscript(processId: string, token: number): Promise<void> {
 }
 
 function canSubscribe(): boolean {
-  return !streamUnavailable
-    && typeof window.patterm.conversationSubscribe === 'function'
-    && typeof window.patterm.onConversationEvent === 'function';
+  return !streamUnavailable && canStream();
 }
 
 // Called while the pane still shows processId: before a switch resets state,
@@ -751,6 +754,7 @@ function resetState(): void {
   historyLoaded = false;
   initialAutoLoads = 0;
   streamRevision = -1;
+  streamEpoch = null;
   bufferedStreamEvents = [];
   cancelPendingAppends();
   streamUnavailable = false;
@@ -759,7 +763,7 @@ function resetState(): void {
   lastConversation = '';
 }
 
-const readConversation = () => window.patterm.call('integrated_get', { process_id: props.processId }) as Promise<Record<string, unknown>>;
+const readConversation = () => readAgentConversation(props.processId);
 let refreshInFlight: { generation: number; done: Promise<void> } | null = null;
 let refreshAgain = false;
 
@@ -793,24 +797,36 @@ async function applySnapshot(load: () => Promise<Record<string, unknown>>, reque
     const result = await load();
     if (token !== generation || stopped || request < appliedSequence) return;
     appliedSequence = request;
+    // Typed snapshots don't name the harness; the tab does.
     if (typeof result.provider === 'string') provider.value = result.provider;
+    else if (!provider.value && props.harness) provider.value = props.harness;
     historyTruncated.value = historyLoaded ? historyCursor.value !== null : result.history_truncated === true;
     historyUnavailable.value = result.history_unavailable === true;
     if (!historyLoaded) {
       historyCursor.value = result.history_truncated === true ? snapshotHistoryCursor(result) : null;
     }
     streaming.value = result.streaming === true;
-    // Agents that change their own mode (such as entering or leaving plan mode)
-    // report the new mode on the following snapshot.
-    const mode = typeof result.mode === 'string' ? result.mode : null;
-    if (mode && controls.value.selectors.some((item) => item.id === 'mode' && item.value !== mode)) {
-      controls.value = { ...controls.value, selectors: controls.value.selectors.map((item) => item.id === 'mode' ? { ...item, value: mode } : item) };
+    if (result.controls && typeof result.controls === 'object') {
+      // A typed snapshot carries its controls.
+      controls.value = result.controls as IntegratedControls;
+      controlsError.value = '';
+    } else {
+      // Agents that change their own mode (such as entering or leaving plan mode)
+      // report the new mode on the following snapshot.
+      const mode = typeof result.mode === 'string' ? result.mode : null;
+      if (mode && controls.value.selectors.some((item) => item.id === 'mode' && item.value !== mode)) {
+        controls.value = { ...controls.value, selectors: controls.value.selectors.map((item) => item.id === 'mode' ? { ...item, value: mode } : item) };
+      }
+      // While controls are being read, every snapshot's revision counts, even
+      // one equal to the controls shown: settings can change and change back.
+      if (typeof result.controls_revision === 'string') {
+        if (controlsReadingFor === generation) wantedControls = { generation, revision: result.controls_revision };
+        else if (result.controls_revision !== controls.value.revision) void loadControls();
+      }
     }
-    // While controls are being read, every snapshot's revision counts, even
-    // one equal to the controls shown: settings can change and change back.
-    if (typeof result.controls_revision === 'string') {
-      if (controlsReadingFor === generation) wantedControls = { generation, revision: result.controls_revision };
-      else if (result.controls_revision !== controls.value.revision) void loadControls();
+    if (typeof result.epoch === 'string' && result.epoch !== streamEpoch) {
+      streamEpoch = result.epoch;
+      streamRevision = -1;
     }
     if (pushCapable() && typeof result.revision === 'number') streamRevision = Math.max(streamRevision, result.revision);
     // Streamed or polled, a snapshot carries the status; while polling it is
@@ -912,7 +928,7 @@ async function loadOlder(): Promise<void> {
   historyError.value = '';
   let loadedPage = false;
   try {
-    const page = await window.patterm.call('integrated_history', { process_id: props.processId, cursor }) as Record<string, unknown>;
+    const page = await readOlder(props.processId, cursor);
     if (token !== generation || stopped || historyCursor.value !== cursor) return;
     if (Array.isArray(page.archived_messages)) {
       const hadArchivedRows = archivedRows.length > 0;
@@ -962,7 +978,7 @@ async function reconcileDelivery(): Promise<void> {
   if (!pending || pending.state !== 'uncertain' || reconciling) return;
   reconciling = true;
   try {
-    const result = await window.patterm.call('integrated_delivery', { process_id: processId, message_id: pending.payload.messageId }) as { state?: string };
+    const result = await readDelivery(processId, pending.payload.messageId);
     if (token !== generation || props.processId !== processId) return;
     if (result?.state === 'accepted') {
       completeSend(processId, pending.payload, { preserveDraft: Boolean(pending.optimistic) });
@@ -1004,13 +1020,13 @@ async function sendRequest(request: ComposerSendPayload & { hash: string }, opti
   try {
     let result: unknown;
     if (command) {
-      result = await mutate('integrated_command', { process_id: processId, name: command.name, text: command.text });
+      result = await agentWrite('command', { process_id: processId, name: command.name, text: command.text });
     } else {
-      result = await mutate('integrated_send', {
+      result = await agentWrite('send', {
         process_id: processId,
         text: outgoing.text,
-        ...(outgoing.references.length ? { references: outgoing.references } : {}),
-        ...(outgoing.attachments.length ? { attachments: outgoing.attachments } : {}),
+        references: outgoing.references.map((reference) => reference.path),
+        attachments: outgoing.attachments,
         message_id: outgoing.messageId
       });
     }
@@ -1115,7 +1131,7 @@ async function startNewSession(): Promise<void> {
       await props.onNewSession(props.processId);
       return;
     }
-    const result = await mutate('integrated_new', { process_id: props.processId, project_id: props.projectId }) as { session_id?: unknown };
+    const result = await legacyIntegratedCall('integrated_new', { process_id: props.processId, project_id: props.projectId }) as { session_id?: unknown };
     if (typeof result?.session_id === 'string') props.onLaunched?.(result.session_id);
   } catch (cause) {
     if (token === generation) error.value = cause instanceof Error ? cause.message : String(cause);
@@ -1143,7 +1159,7 @@ async function restartSession(force: boolean): Promise<void> {
       if (token === generation) restartNeedsServer.value = false;
       return;
     }
-    const result = await mutate('integrated_restart', { process_id: props.processId, project_id: props.projectId, ...(force ? { force: true } : {}) }) as { session_id?: unknown };
+    const result = await legacyIntegratedCall('integrated_restart', { process_id: props.processId, project_id: props.projectId, ...(force ? { force: true } : {}) }) as { session_id?: unknown };
     if (token === generation) restartNeedsServer.value = false;
     if (typeof result?.session_id === 'string') props.onLaunched?.(result.session_id);
   } catch (cause) {
@@ -1201,7 +1217,7 @@ function loadControls(): Promise<void> {
 async function readControls(token: number): Promise<void> {
   controlsReadingFor = token;
   try {
-    const result = await window.patterm.call('integrated_controls', { process_id: props.processId }) as Partial<IntegratedControls>;
+    const result = await readAgentControls(props.processId);
     if (token !== generation || stopped || ended.value) return;
     controls.value = {
       selectors: Array.isArray(result.selectors) ? result.selectors : [],
@@ -1228,7 +1244,7 @@ async function setGoal(objective: string): Promise<boolean> {
   error.value = '';
   transcriptRef.value?.followEnd();
   try {
-    await mutate('integrated_goal', { process_id: processId, action: 'set', objective });
+    await agentWrite('goal', { process_id: processId, action: 'set', objective });
   } catch (cause) {
     if (token === generation) error.value = cause instanceof Error ? cause.message : String(cause);
     return false;
@@ -1238,13 +1254,13 @@ async function setGoal(objective: string): Promise<boolean> {
 }
 
 function goalAction(action: Exclude<IntegratedGoalAction, 'set'>): void {
-  void respond('goal', () => runMutation('integrated_goal', { process_id: props.processId, action }));
+  void respond('goal', () => runMutation('goal', { process_id: props.processId, action }));
 }
 
 async function configure(selectorId: string, value: string): Promise<void> {
   const token = generation;
   const settled: { before: typeof controlsRead } = { before: null };
-  await runMutation('integrated_configure', { process_id: props.processId, selector: selectorId, value }, () => { settled.before = controlsRead; });
+  await runMutation('configure', { process_id: props.processId, selector: selectorId, value }, () => { settled.before = controlsRead; });
   // A setter can alter other controls, or reject a requested value in favour
   // of a native default. Read back the actual state, only for this pane.
   if (token !== generation) return;
@@ -1263,7 +1279,7 @@ async function updateQueued(item: IntegratedQueuedMessage, action: 'steer' | 'ca
   await respond(`queue:${item.id}`, async () => {
     error.value = '';
     try {
-      await mutate('integrated_queue_update', { process_id: processId, message_id: item.id, action });
+      await agentWrite('queue', { process_id: processId, message_id: item.id, action });
     } catch (cause) {
       if (token === generation) error.value = cause instanceof Error ? cause.message : String(cause);
       return;
@@ -1300,7 +1316,7 @@ function cancelQueued(messageId: string): void {
 async function checkHeldDelivery(item: IntegratedQueuedMessage): Promise<void> {
   await respond(`queue:${item.id}`, async () => {
     try {
-      await window.patterm.call('integrated_delivery', { process_id: props.processId, message_id: item.id });
+      await readDelivery(props.processId, item.id);
       await refresh();
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause);
@@ -1321,11 +1337,11 @@ function closeTask(): void {
 }
 
 async function stopTask(taskId: string): Promise<void> {
-  await respond(`task:${taskId}`, () => runMutation('integrated_task_stop', { process_id: props.processId, task_id: taskId }));
+  await respond(`task:${taskId}`, () => runMutation('task-stop', { process_id: props.processId, task_id: taskId }));
 }
 
 async function interrupt(): Promise<void> {
-  await runMutation('integrated_interrupt', { process_id: props.processId });
+  await runMutation('interrupt', { process_id: props.processId });
 }
 
 // Palette actions for this conversation run here, through the same control
@@ -1343,7 +1359,7 @@ function handleWorkspaceRequest(request: WorkspaceRequest): boolean {
 async function replyPermission(requestId: string, reply: 'once' | 'always' | 'reject'): Promise<void> {
   transcriptRef.value?.followEnd();
   const message = reply === 'reject' ? denyFeedback.value[requestId]?.trim() : '';
-  await respond(requestId, () => runMutation('integrated_permission_reply', { process_id: props.processId, request_id: requestId, reply, ...(message ? { message } : {}) }));
+  await respond(requestId, () => runMutation('permission', { process_id: props.processId, request_id: requestId, reply, ...(message ? { message } : {}) }));
   answered.value = true;
 }
 
@@ -1393,7 +1409,7 @@ async function replyQuestion(request: IntegratedQuestionRequest): Promise<void> 
     return;
   }
   transcriptRef.value?.followEnd();
-  await respond(request.id, () => runMutation('integrated_question_reply', { process_id: props.processId, request_id: request.id, answers: built.answers }));
+  await respond(request.id, () => runMutation('question', { process_id: props.processId, request_id: request.id, answers: built.answers }));
   answered.value = true;
 }
 
@@ -1487,7 +1503,7 @@ async function replyForm(form: IntegratedFormRequest): Promise<void> {
   transcriptRef.value?.followEnd();
   await respond(form.id, async () => {
     try {
-      await mutate('integrated_form_reply', { process_id: props.processId, form_id: form.id, answer: built.answer });
+      await agentWrite('form', { process_id: props.processId, form_id: form.id, answer: built.answer, action: 'accept' });
       answered.value = true;
       await refresh();
     } catch (cause) {
@@ -1500,7 +1516,7 @@ async function declineForm(form: IntegratedFormRequest): Promise<void> {
   formErrors.value = { ...formErrors.value, [form.id]: '' };
   await respond(form.id, async () => {
     try {
-      await mutate('integrated_form_reply', { process_id: props.processId, form_id: form.id, answer: {}, action: 'decline' });
+      await agentWrite('form', { process_id: props.processId, form_id: form.id, answer: {}, action: 'decline' });
       answered.value = true;
       await refresh();
     } catch (cause) {
@@ -1523,10 +1539,6 @@ async function takeControl(): Promise<void> {
   }
 }
 
-function mutate(tool: string, args: { process_id: string } & Record<string, unknown>): Promise<unknown> {
-  return window.patterm.integratedCall ? window.patterm.integratedCall(tool, args) : window.patterm.call(tool, args);
-}
-
 type SnapshotLoader = () => Promise<Record<string, unknown>>;
 
 // A conversation that arrived with a reply, or null when the reply has none.
@@ -1538,11 +1550,11 @@ function replySnapshot(reply: unknown): SnapshotLoader | null {
 }
 
 
-async function runMutation(tool: string, args: { process_id: string } & Record<string, unknown>, settled?: () => void): Promise<void> {
+async function runMutation<K extends AgentOperation>(operation: K, args: AgentOperations[K][0], settled?: () => void): Promise<void> {
   const token = generation;
   error.value = '';
   try {
-    await mutate(tool, args).finally(settled);
+    await agentWrite(operation, args).finally(settled);
     if (token !== generation) return;
     await refresh();
   } catch (cause) {
@@ -1578,7 +1590,7 @@ function registerControlListener(): void {
 
 function registerConversationListener(): void {
   stopConversationListener?.();
-  stopConversationListener = window.patterm.onConversationEvent?.((event) => handleConversationEvent(event as ConversationStreamEvent));
+  stopConversationListener = onConversationEvents(handleConversationEvents);
 }
 
 // Subscribe first, then take an authoritative snapshot. Events that arrive
@@ -1596,8 +1608,9 @@ async function startConversationStream(processId: string, force = false): Promis
     // The reply carries the first snapshot, so a switch takes one round trip.
     // The server may answer it after later requests, so its place is taken now.
     const request = ++refreshSequence;
-    const reply = await window.patterm.conversationSubscribe?.({ process_id: processId, subscribed: true, snapshot: true });
+    const reply = await subscribeConversation(processId, true, true);
     if (token !== generation || conversationProcess !== processId) return;
+    if (typeof reply?.controlling === 'boolean') controlling.value = reply.controlling;
     const snapshot = replySnapshot(reply);
     await (snapshot ? applySnapshot(snapshot, request) : refresh());
     if (token !== generation || conversationProcess !== processId) return;
@@ -1623,7 +1636,8 @@ async function stopConversationStream(): Promise<void> {
   bufferedStreamEvents = [];
   cancelPendingAppends();
   streamRevision = -1;
-  if (previous) await window.patterm.conversationSubscribe?.({ process_id: previous, subscribed: false });
+  streamEpoch = null;
+  if (previous) await subscribeConversation(previous, false);
 }
 
 function cancelPendingAppends(): void {
@@ -1686,7 +1700,19 @@ function snapshotStatus(value: unknown): 'working' | 'error' | 'idle' | null {
   return value === 'idle' ? 'idle' : null;
 }
 
-function handleConversationEvent(event: ConversationStreamEvent): void {
+// A batch with `resync` asks for the conversation again, as when Patterm's
+// held prompts or code-mode approvals change; its events still apply by
+// revision.
+function handleConversationEvents(batch: AgentEventBatch): void {
+  if (stopped || conversationProcess !== batch.processId || props.processId !== batch.processId) return;
+  for (const event of batch.events) handleConversationEvent(event);
+  if (batch.resync) {
+    flushPendingAppends();
+    void refresh();
+  }
+}
+
+function handleConversationEvent(event: AgentStreamEvent): void {
   if (stopped || !event || conversationProcess !== event.processId || props.processId !== event.processId) return;
   if (snapshotDepth > 0) {
     bufferedStreamEvents.push(event);
@@ -1695,8 +1721,15 @@ function handleConversationEvent(event: ConversationStreamEvent): void {
   applyStreamEvent(event);
 }
 
-function applyStreamEvent(event: ConversationStreamEvent): void {
+function applyStreamEvent(event: AgentStreamEvent): void {
   if (conversationProcess !== event.processId || props.processId !== event.processId) return;
+  // An event from another epoch counts revisions afresh: re-read, and the
+  // snapshot sets the new count.
+  if (event.epoch && streamEpoch && event.epoch !== streamEpoch) {
+    flushPendingAppends();
+    void refresh();
+    return;
+  }
   // Connection state is transport, not transcript content: it is not subject to
   // the snapshot revision boundary, and it must never inflate the native
   // revision domain that snapshots and deltas share.
@@ -1748,7 +1781,7 @@ function applyStreamEvent(event: ConversationStreamEvent): void {
 }
 
 async function setSubscription(processId: string | null, subscribed: boolean): Promise<void> {
-  if (!processId || window.patterm.runtime !== 'browser' || !window.patterm.terminalSubscribe) return;
+  if (!processId || window.patterm.runtime !== 'browser') return;
   // Track the intended subscription synchronously, and clear it before awaiting
   // an unsubscribe. Acknowledgements are ordered by this sequence so an older
   // A-B-A reply cannot clobber the newest intent.
@@ -1756,7 +1789,7 @@ async function setSubscription(processId: string | null, subscribed: boolean): P
   if (subscribed) subscribedProcessId = processId;
   else if (subscribedProcessId === processId) subscribedProcessId = null;
   try {
-    const result = await window.patterm.terminalSubscribe({ process_id: processId, subscribed }) as { controlling?: boolean } | undefined;
+    const result = await subscribeControl(processId, subscribed);
     if (token !== subscriptionSequence) return;
     if (subscribed && processId === props.processId && typeof result?.controlling === 'boolean') controlling.value = result.controlling;
   } catch { /* Terminal subscription only tracks browser control ownership. */ }
