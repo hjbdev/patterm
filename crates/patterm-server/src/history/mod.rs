@@ -131,7 +131,7 @@ impl HistoryService {
         let (queue, worker) = ImportQueue::start(
             history.clone(),
             Arc::new(move |action, _result| {
-                if !matches!(action, Action::AdmitAlert(_)) {
+                if !matches!(action, Action::AdmitAlert(_) | Action::AdmitSummary(_)) {
                     woken.wake();
                 }
             }),

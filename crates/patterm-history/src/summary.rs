@@ -54,7 +54,12 @@ impl SummaryMask {
     /// withheld with a safe repeated character.
     pub fn shape(&self, text: &str, max: usize) -> String {
         let clean = crate::prose::clean(text);
-        if self.redactor.patterns_match(text) || self.redactor.patterns_match(&clean) {
+        if self.redactor.patterns_match(text)
+            || self.redactor.patterns_match(&clean)
+            || self.crosses_known(text)
+            || self.crosses_known(&clean)
+            || self.joins_known(text, &clean)
+        {
             return self.withheld(text.len().min(max));
         }
         let shaped = crate::prose::shape(&self.redactor, text, max);
@@ -76,6 +81,138 @@ impl SummaryMask {
         } else {
             redacted
         }
+    }
+
+    /// The TypeScript visible title/status shape. Folding after cleanup can
+    /// join a stored value that contains whitespace or controls, so check raw,
+    /// cleaned and both folded forms before any substitution, then render the
+    /// cleaned-then-folded line with a final cap.
+    pub fn visible_line(&self, text: &str, max: usize) -> Option<String> {
+        let clean = crate::prose::clean(text);
+        let folded_clean = fold_whitespace(&clean);
+        if self.folded_secret(text, &clean) {
+            let masked = self.withheld(folded_clean.len().min(max));
+            return (!masked.is_empty()).then_some(masked);
+        }
+        let shaped = self.shape(&folded_clean, max);
+        (!shaped.is_empty()).then_some(shaped)
+    }
+
+    /// Crossing known spans cannot be covered by longest-first replacement:
+    /// the longer span consumes the shorter one's prefix and leaves its
+    /// suffix. Nested, equal and touching-adjacent spans stay ordinary.
+    fn crosses_known(&self, text: &str) -> bool {
+        let Some(mut spans) = self.known_intervals(text) else {
+            return true;
+        };
+        spans.sort_by(|(a_start, a_end), (b_start, b_end)| {
+            a_start.cmp(b_start).then(b_end.cmp(a_end))
+        });
+        let mut maximal_end = 0;
+        for (start, end) in spans {
+            if start < maximal_end && end > maximal_end {
+                return true;
+            }
+            maximal_end = maximal_end.max(end);
+        }
+        false
+    }
+
+    /// A known value wholly present only after cleanup would lose its raw
+    /// prefix to a shorter known substitution before cleanup joins the rest.
+    /// Count occurrences so one exact raw occurrence cannot vouch for a
+    /// second split one.
+    fn joins_known(&self, raw: &str, clean: &str) -> bool {
+        // With no raw known form, the ordinary pass reaches cleanup before
+        // any substitution, so every cleaned occurrence is masked safely.
+        if !self.values.iter().any(|form| raw.contains(form)) {
+            return false;
+        }
+        let (cleaned, runs) = crate::prose::clean_runs(raw);
+        if cleaned != clean {
+            return true;
+        }
+        for value in &self.values {
+            if value.is_empty() {
+                continue;
+            }
+            let mut at = 0;
+            while at <= clean.len() {
+                let Some(found) = clean[at..].find(value) else {
+                    break;
+                };
+                let start = at + found;
+                let end = start + value.len();
+                if !self.raw_range_proven(raw, &runs, start, end) {
+                    return true;
+                }
+                let Some(character) = clean[start..].chars().next() else {
+                    break;
+                };
+                at = start + character.len_utf8();
+            }
+        }
+        false
+    }
+
+    /// Whether a cleaned literal span maps to one exact raw known form,
+    /// including any removed controls inside the span. A literal that only
+    /// exists after cleanup, or one whose cleaned occurrence came from a
+    /// different raw region, is not proven.
+    fn raw_range_proven(
+        &self,
+        raw: &str,
+        runs: &[(usize, usize, usize)],
+        start: usize,
+        end: usize,
+    ) -> bool {
+        if start >= end {
+            return false;
+        }
+        let first = runs.partition_point(|(clean_start, _, len)| clean_start + len <= start);
+        let Some(&(clean_start, raw_start, len)) = runs.get(first) else {
+            return false;
+        };
+        if start < clean_start || start >= clean_start + len {
+            return false;
+        }
+        let raw_from = raw_start + (start - clean_start);
+        let last = runs.partition_point(|(clean_start, _, len)| clean_start + len < end);
+        let Some(&(last_clean, last_raw, last_len)) = runs.get(last) else {
+            return false;
+        };
+        if end > last_clean + last_len {
+            return false;
+        }
+        let raw_to = last_raw + (end - last_clean);
+        self.values
+            .iter()
+            .any(|form| form == &raw[raw_from..raw_to])
+    }
+
+    fn folded_secret(&self, text: &str, clean: &str) -> bool {
+        if self.pattern_hit(text, clean) {
+            return true;
+        }
+        let folded = fold_whitespace(text);
+        let folded_clean = fold_whitespace(clean);
+        if self.redactor.patterns_match(&folded) || self.redactor.patterns_match(&folded_clean) {
+            return true;
+        }
+        self.values.iter().any(|value| {
+            if text.contains(value) || clean.contains(value) {
+                return true;
+            }
+            let value_clean = crate::prose::clean(value);
+            [
+                fold_whitespace(value),
+                fold_whitespace(&value_clean),
+                crate::prose::clean(&fold_whitespace(value)),
+            ]
+            .into_iter()
+            .filter(|alias| !alias.is_empty())
+            .any(|alias| folded.contains(&alias) || folded_clean.contains(&alias))
+        })
     }
 
     pub(crate) fn contains_known(&self, text: &str) -> bool {
@@ -129,21 +266,9 @@ impl SummaryMask {
     }
 
     pub(crate) fn spans(&self, text: &str) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-        for value in &self.values {
-            let mut at = 0;
-            while at < text.len() {
-                let Some(found) = text[at..].find(value) else {
-                    break;
-                };
-                let start = at + found;
-                spans.push((start, start + value.len()));
-                if spans.len() > MASK_SPANS_LIMIT {
-                    return vec![(0, text.len())];
-                }
-                at = start + text[start..].chars().next().map_or(1, char::len_utf8);
-            }
-        }
+        let Some(mut spans) = self.known_intervals(text) else {
+            return vec![(0, text.len())];
+        };
         spans.sort_by(|(a_start, a_end), (b_start, b_end)| {
             a_start.cmp(b_start).then(b_end.cmp(a_end))
         });
@@ -158,6 +283,49 @@ impl SummaryMask {
         }
         merged
     }
+
+    /// Every known-value occurrence, self-overlaps included. None when the
+    /// bounded interval count is exhausted, so callers fail closed.
+    fn known_intervals(&self, text: &str) -> Option<Vec<(usize, usize)>> {
+        let mut spans = Vec::new();
+        for value in &self.values {
+            if value.is_empty() {
+                continue;
+            }
+            let mut at = 0;
+            while at < text.len() {
+                let Some(found) = text[at..].find(value) else {
+                    break;
+                };
+                let start = at + found;
+                spans.push((start, start + value.len()));
+                if spans.len() > MASK_SPANS_LIMIT {
+                    return None;
+                }
+                at = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        Some(spans)
+    }
+}
+
+/// The TypeScript `oneLine` fold: JavaScript whitespace runs become one
+/// space, and the ends are trimmed.
+fn fold_whitespace(text: &str) -> String {
+    let mut folded = String::new();
+    let mut space = false;
+    for character in text.chars() {
+        if crate::js::is_space(character) {
+            space = !folded.is_empty();
+        } else {
+            if space {
+                folded.push(' ');
+                space = false;
+            }
+            folded.push(character);
+        }
+    }
+    folded
 }
 
 fn replacement(bytes: usize) -> String {
@@ -1133,6 +1301,125 @@ mod tests {
         let masked = collision.mask_row(&row, &row);
         assert_eq!(masked.len(), row.len());
         assert!(!masked.contains("REDACT"), "{masked}");
+    }
+
+    #[test]
+    fn visible_line_withholds_values_joined_by_whitespace_folding() {
+        let raw = SummaryMask::new(&["review\rfixture".into()]);
+        for text in ["review\rfixture", "Status review\rfixture tail"] {
+            let shaped = raw.visible_line(text, 80).expect("visible");
+            assert!(shaped.len() <= 80, "{}", shaped.len());
+            assert!(!shaped.contains("review"), "{shaped}");
+            assert!(!shaped.contains("fixture"), "{shaped}");
+            assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+        }
+
+        // Folding can also join a value stored with a normal space.
+        let spaced = SummaryMask::new(&["review fixture".into()]);
+        let shaped = spaced.visible_line("review\rfixture", 80).expect("visible");
+        assert!(!shaped.contains("review"), "{shaped}");
+        assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+
+        // ANSI removal can create the same joined form after folding.
+        let raw = SummaryMask::new(&["review\rfixture".into()]);
+        for text in ["review \u{1b}[31mfixture", "review\u{1b}[31mfixture"] {
+            let shaped = raw.visible_line(text, 80).expect("visible");
+            assert!(!shaped.contains("review"), "{shaped}");
+            assert!(!shaped.contains("fixture"), "{shaped}");
+            assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+        }
+        let spaced = SummaryMask::new(&["review fixture".into()]);
+        let shaped = spaced
+            .visible_line("review \u{1b}[31mfixture", 80)
+            .expect("visible");
+        assert!(!shaped.contains("review"), "{shaped}");
+        assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+        assert_eq!(
+            spaced
+                .visible_line("review\u{1b}[31mfixture", 80)
+                .as_deref(),
+            Some("reviewfixture")
+        );
+
+        // A whitespace-only stored value must not match every folded line.
+        let blank = SummaryMask::new(&["        ".into()]);
+        assert_eq!(
+            blank.visible_line("Title with lines", 80).as_deref(),
+            Some("Title with lines")
+        );
+
+        let plain = SummaryMask::new(&[]);
+        assert_eq!(
+            plain.visible_line("Title\nwith\nlines", 80).as_deref(),
+            Some("Title with lines")
+        );
+
+        let long = format!("{} review\rfixture", "x".repeat(200));
+        let shaped = raw.visible_line(&long, 80).expect("visible");
+        assert!(shaped.len() <= 80, "{}", shaped.len());
+        assert!(!shaped.contains("review"), "{shaped}");
+    }
+
+    #[test]
+    fn shape_withholds_a_longer_value_split_by_cleanup() {
+        let mask = SummaryMask::new(&[
+            "ReviewFixtureHead".into(),
+            "ReviewFixtureHeadSyntheticRemainder".into(),
+        ]);
+        for text in [
+            "ReviewFixtureHead\rSyntheticRemainder",
+            "ReviewFixtureHead\u{1b}[31mSyntheticRemainder",
+        ] {
+            let shaped = mask.shape(text, 600);
+            assert!(!shaped.contains("ReviewFixtureHead"), "{shaped}");
+            assert!(!shaped.contains("SyntheticRemainder"), "{shaped}");
+            assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+        }
+
+        // A full literal hidden in stripped OSC cannot vouch for a visible
+        // CR/ANSI-split occurrence at a different raw position.
+        let osc = "\u{1b}]0;ReviewFixtureHeadSyntheticRemainder\u{7} ReviewFixtureHead\rSyntheticRemainder";
+        let shaped = mask.shape(osc, 600);
+        assert!(!shaped.contains("ReviewFixtureHead"), "{shaped}");
+        assert!(!shaped.contains("SyntheticRemainder"), "{shaped}");
+        assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+
+        // Exact raw values still mask normally.
+        let exact = mask.shape("ReviewFixtureHeadSyntheticRemainder", 600);
+        assert!(!exact.contains("ReviewFixtureHead"), "{exact}");
+        assert!(exact.contains("[REDACTED]"), "{exact}");
+        let short = mask.shape("ReviewFixtureHead", 600);
+        assert!(short.contains("[REDACTED]"), "{short}");
+    }
+
+    #[test]
+    fn shape_withholds_crossing_known_spans_only() {
+        let crossing =
+            SummaryMask::new(&["SyntheticApprovalPrefix".into(), "PrefixPrivateTail".into()]);
+        for text in [
+            "SyntheticApprovalPrefixPrivateTail",
+            "SyntheticApprovalPrefix\rPrivateTail",
+        ] {
+            let shaped = crossing.shape(text, 600);
+            assert!(!shaped.contains("SyntheticApprovalPrefix"), "{shaped}");
+            assert!(!shaped.contains("PrivateTail"), "{shaped}");
+            assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+        }
+
+        // A contained span is covered by its container.
+        let contained = SummaryMask::new(&[
+            "SyntheticApprovalPrefix".into(),
+            "SyntheticApprovalPrefixPrivateTail".into(),
+        ]);
+        let shaped = contained.shape("SyntheticApprovalPrefixPrivateTail", 600);
+        assert!(!shaped.contains("PrivateTail"), "{shaped}");
+        assert!(shaped.contains("[REDACTED]"), "{shaped}");
+
+        // Touching adjacent spans are separate ordinary matches.
+        let adjacent = SummaryMask::new(&["SyntheticApprovalPrefix".into(), "PrivateTail".into()]);
+        let shaped = adjacent.shape("SyntheticApprovalPrefixPrivateTail", 600);
+        assert!(!shaped.contains("PrivateTail"), "{shaped}");
+        assert!(shaped.contains("[REDACTED]"), "{shaped}");
     }
 
     #[test]

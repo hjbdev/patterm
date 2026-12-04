@@ -41,6 +41,9 @@ pub enum Action {
     /// Internal: confirm an alert's tenant and insert it in order with
     /// history mutations, without exposing a new owner tool.
     AdmitAlert(AlertAdmission),
+    /// Internal: admit one prepared auto-summary result after the history
+    /// reads and APP writes behind it are revalidated in this job.
+    AdmitSummary(crate::auto_summaries::history::SummaryAdmission),
 }
 
 /// The alert facts needed for an admission job. Attribution is computed
@@ -76,6 +79,7 @@ impl Action {
             Self::DeleteProjectHistory(_) => "delete_project_history",
             Self::RemoveProject { .. } => "remove_project",
             Self::AdmitAlert(_) => "admit_alert",
+            Self::AdmitSummary(_) => "admit_summary",
         }
     }
 
@@ -172,6 +176,7 @@ impl Job {
                 Action::Import(request) => request.project_id.clone(),
                 Action::DeleteProjectHistory(project_id) => Some(project_id.clone()),
                 Action::RemoveProject { project_id, .. } => Some(project_id.clone()),
+                Action::AdmitSummary(admission) => Some(admission.project_id().to_owned()),
                 _ => None,
             },
             queued_at: self.queued_at.clone(),
@@ -528,6 +533,12 @@ impl ImportQueue {
                 .await
                 .map(|raised| json!({ "raised": raised }))
                 .map_err(|error| error.to_string()),
+            Action::AdmitSummary(admission) => crate::auto_summaries::admit(history, admission)
+                .await
+                .map_err(|_| {
+                    tracing::debug!("summary admission failed");
+                    "Summary admission failed.".to_owned()
+                }),
         }
     }
 

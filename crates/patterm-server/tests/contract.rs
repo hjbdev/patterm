@@ -3367,6 +3367,987 @@ async fn auto_summary_native_import_redaction_order() {
     .await;
 }
 
+async fn seed_summary_agent(
+    process: &str,
+    session: &str,
+    resume: Option<&str>,
+    status: &str,
+    activity: &str,
+    started_at: &str,
+) {
+    let resume = resume.map_or_else(|| "null".to_owned(), |value| format!("'{value}'"));
+    run_sql(&format!(
+        "insert into processes (id, project_id, parent_process_id, kind, name, status, activity, created_at, updated_at)
+         values ('{process}', 'summary_project', null, 'agent', 'Agent', '{status}', '{activity}',
+           '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at)
+         values ('{session}', 'summary_project', '{process}', 'claude', 'agent', {resume}, '{started_at}');
+         insert into auto_summary_enrollments (process_id) values ('{process}')"
+    ))
+    .await
+    .expect("summary agent");
+}
+
+async fn store_summary_settings(value: &str, updated: &str) {
+    laravel::db::connection(database::APP)
+        .expect("APP")
+        .query(
+            "insert into settings (key, value, updated_at) values ('auto_summaries.v1', ?, ?)
+             on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(value)
+        .bind(updated)
+        .statement()
+        .await
+        .expect("summary settings");
+}
+
+async fn summary_memory(app: &Application, native: &str) -> (i64, String, i64) {
+    app.scope(async || {
+        laravel::db::connection(database::APP)?
+            .query(
+                "select position, recap, revision from auto_summary_memory
+                 where project_id = 'summary_project' and provider = 'claude' and native_id = ?",
+            )
+            .bind(native)
+            .select_one_as::<(i64, String, i64)>()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("summary memory"))
+    })
+    .await
+    .expect("summary memory")
+}
+
+#[allow(clippy::type_complexity)]
+async fn summary_visible(
+    app: &Application,
+    process: &str,
+    session: &str,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    app.scope(async || {
+        let process = laravel::db::connection(database::APP)?
+            .query(
+                "select auto_summary, auto_status, auto_summary_provider,
+                  auto_summary_coverage from processes where id = ?",
+            )
+            .bind(process)
+            .select_one_as::<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )>()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("summary process"))?;
+        let title: Option<String> = laravel::db::connection(database::APP)?
+            .query("select auto_title from sessions where id = ?")
+            .bind(session)
+            .scalar()
+            .await?;
+        Ok::<_, laravel::Error>((process.0, process.1, process.2, process.3, title))
+    })
+    .await
+    .expect("summary visible")
+}
+
+async fn history_execute(database: &std::path::Path, sql: &str) {
+    use laravel::db::sqlx::Connection as _;
+    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
+            .await
+            .expect("history connection");
+    laravel::db::sqlx::query(laravel::db::sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(&mut connection)
+        .await
+        .expect("history SQL");
+}
+
+async fn refuse_summary_admission(
+    queue: &patterm_server::history::ImportQueue,
+    admission: patterm_server::auto_summaries::history::SummaryAdmission,
+) {
+    let outcome = queue
+        .run_now(patterm_server::history::Action::AdmitSummary(admission))
+        .await
+        .expect("admission ran");
+    assert_eq!(outcome["admitted"], serde_json::json!(false), "{outcome}");
+}
+
+/// Admission writes the cursor, recap and visible fields only from a fresh
+/// history and APP check. An append keeps the paid prefix and advances the
+/// internal recap without replacing the visible summary until coverage catches
+/// up.
+#[tokio::test]
+async fn auto_summary_admission_advances_after_append_and_catches_up() {
+    use patterm_harness::auto_summary::{SummaryContext, SummaryMemory, SummaryResult};
+    use patterm_protocol::auto_summaries::AutoSummarySettings;
+    use patterm_server::auto_summaries::history::{
+        AutoSummaryHistory, SummaryAdmission, SummaryIdentity, SummaryTarget,
+    };
+    use patterm_server::history::{Action, ImportQueue};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary-admission', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+    app.scope(async || {
+        seed_summary_agent(
+            "summary_agent",
+            "summary_session",
+            Some("native-admission"),
+            "running",
+            "idle",
+            "2024-01-01T00:00:00Z",
+        )
+        .await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("thread");
+
+    let settings = AutoSummarySettings {
+        enabled: true,
+        titles: true,
+        ..AutoSummarySettings::default()
+    };
+    let settings_json = serde_json::to_string(&settings).expect("settings JSON");
+    app.scope(async || {
+        store_summary_settings(&settings_json, "2024-01-01T00:00:00Z").await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("settings");
+    let (settings, updated) = app
+        .scope(async || patterm_server::auto_summaries::settings_with_stamp().await)
+        .await
+        .expect("settings pair");
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = Arc::new(
+        patterm_history::History::open(&database, patterm_history::Options::default())
+            .await
+            .expect("history"),
+    );
+    seed_summary_history(
+        &history,
+        "admission-conversation",
+        "summary_session",
+        Some("native-admission"),
+        &[("user", "Goal: ship the thing")],
+    )
+    .await;
+    publish_summary_prose(
+        &database,
+        "admission-conversation",
+        &[("User", "Goal: ship the thing")],
+    )
+    .await;
+
+    let (queue, worker) = app
+        .scope(async || {
+            let (queue, worker) = ImportQueue::start(
+                history.clone(),
+                Arc::new(|_: &patterm_server::history::Action, _: &serde_json::Value| {}),
+            );
+            Ok::<_, laravel::Error>((queue, worker))
+        })
+        .await
+        .expect("queue");
+
+    let identity = SummaryIdentity {
+        project_id: "summary_project",
+        provider: "claude",
+        session_id: "summary_session",
+        resume_id: Some("native-admission"),
+    };
+    let target = SummaryTarget {
+        process_id: "summary_agent",
+        session_id: "summary_session",
+        harness: "claude",
+        resume_id: Some("native-admission"),
+    };
+    let result = |summary: &str, status: &str, title: &str, goal: &str| SummaryResult {
+        title: Some(title.to_owned()),
+        status: Some(status.to_owned()),
+        summary: summary.to_owned(),
+        memory: Some(SummaryMemory {
+            goal: goal.to_owned(),
+            decisions: "Use the history queue".to_owned(),
+            completed: String::new(),
+            unresolved: String::new(),
+        }),
+    };
+
+    let batch = app
+        .scope(async || {
+            AutoSummaryHistory::new(&history)
+                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
+                .await
+        })
+        .await
+        .expect("prepare")
+        .expect("batch");
+    let admission = SummaryAdmission::from_batch(
+        &batch,
+        target,
+        settings.clone(),
+        updated.clone(),
+        result(
+            "The owner wants the thing shipped.",
+            "Building the thing",
+            "Ship the thing",
+            "Ship the thing",
+        ),
+    )
+    .expect("admission");
+    let debug = format!("{admission:?}");
+    assert!(!debug.contains("owner wants"), "{debug}");
+    assert!(!debug.contains("Ship the thing"), "{debug}");
+    assert!(!debug.contains("native-admission"), "{debug}");
+
+    let outcome = app
+        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+        .await
+        .expect("admit");
+    assert_eq!(outcome["admitted"], json!(true), "{outcome}");
+    assert_eq!(outcome["visibleChanged"], json!(true), "{outcome}");
+
+    let (position, recap, revision) = summary_memory(app, "native-admission").await;
+    assert_eq!((position, revision), (1, 1));
+    assert!(recap.contains("Ship the thing"), "{recap}");
+    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    assert_eq!(
+        visible.0.as_deref(),
+        Some("The owner wants the thing shipped.")
+    );
+    assert_eq!(visible.1.as_deref(), Some("Building the thing"));
+    assert_eq!(visible.2.as_deref(), Some("claude"));
+    assert_eq!(visible.3.as_deref(), Some("complete"));
+    assert_eq!(visible.4.as_deref(), Some("Ship the thing"));
+
+    let recent = queue
+        .snapshot()
+        .recent
+        .into_iter()
+        .next()
+        .expect("recent job");
+    assert_eq!(recent.action, "admit_summary");
+    assert_eq!(recent.project_id.as_deref(), Some("summary_project"));
+    assert_eq!(recent.error, None);
+    let stored = serde_json::to_string(&recent.result).expect("job result");
+    assert!(!stored.contains("owner wants"), "{stored}");
+    assert!(!stored.contains("Building"), "{stored}");
+
+    // An append after preparation keeps the consumed prefix valid. A further
+    // append before admission makes the fresh coverage catching-up.
+    append_summary_prose(
+        &history,
+        &database,
+        "admission-conversation",
+        1,
+        "User",
+        "Second message",
+    )
+    .await;
+    let batch = app
+        .scope(async || {
+            AutoSummaryHistory::new(&history)
+                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
+                .await
+        })
+        .await
+        .expect("prepare")
+        .expect("batch");
+    append_summary_prose(
+        &history,
+        &database,
+        "admission-conversation",
+        2,
+        "User",
+        "Third message",
+    )
+    .await;
+    let admission = SummaryAdmission::from_batch(
+        &batch,
+        target,
+        settings.clone(),
+        updated.clone(),
+        result(
+            "A catch-up recap.",
+            "Catching up",
+            "Catch up title",
+            "Catch up goal",
+        ),
+    )
+    .expect("admission");
+    let outcome = app
+        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+        .await
+        .expect("admit");
+    assert_eq!(outcome["admitted"], json!(true), "{outcome}");
+    assert_eq!(outcome["visibleChanged"], json!(false), "{outcome}");
+    let (position, recap, revision) = summary_memory(app, "native-admission").await;
+    assert_eq!((position, revision), (2, 2));
+    assert!(recap.contains("Catch up goal"), "{recap}");
+    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    assert_eq!(
+        visible.0.as_deref(),
+        Some("The owner wants the thing shipped.")
+    );
+    assert_eq!(visible.1.as_deref(), Some("Building the thing"));
+    assert_eq!(visible.3.as_deref(), Some("complete"));
+    assert_eq!(visible.4.as_deref(), Some("Ship the thing"));
+
+    // The next batch covers the appended message, so the visible fields move.
+    let batch = app
+        .scope(async || {
+            AutoSummaryHistory::new(&history)
+                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
+                .await
+        })
+        .await
+        .expect("prepare")
+        .expect("batch");
+    let admission = SummaryAdmission::from_batch(
+        &batch,
+        target,
+        settings.clone(),
+        updated.clone(),
+        result("A fresh recap.", "Working", "Fresh title", "Fresh goal"),
+    )
+    .expect("admission");
+    let outcome = app
+        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+        .await
+        .expect("admit");
+    assert_eq!(outcome["admitted"], json!(true), "{outcome}");
+    assert_eq!(outcome["visibleChanged"], json!(true), "{outcome}");
+    let (position, _, revision) = summary_memory(app, "native-admission").await;
+    assert_eq!((position, revision), (3, 3));
+    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    assert_eq!(visible.0.as_deref(), Some("A fresh recap."));
+    assert_eq!(visible.1.as_deref(), Some("Working"));
+    assert_eq!(visible.3.as_deref(), Some("complete"));
+    assert_eq!(visible.4.as_deref(), Some("Fresh title"));
+
+    // Visible title/status fold the original before the bounded shape, so a
+    // credential joined by folding is caught before substitution and the cap
+    // stays final.
+    append_summary_prose(
+        &history,
+        &database,
+        "admission-conversation",
+        3,
+        "User",
+        "Fourth message",
+    )
+    .await;
+    let batch = app
+        .scope(async || {
+            AutoSummaryHistory::new(&history)
+                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
+                .await
+        })
+        .await
+        .expect("prepare")
+        .expect("batch");
+    let admission = SummaryAdmission::from_batch(
+        &batch,
+        target,
+        settings.clone(),
+        updated.clone(),
+        result(
+            "Visible summary stays.",
+            "Working\nAPI_KEY=abcdefgh",
+            "Title\nwith\nlines",
+            "Fold goal",
+        ),
+    )
+    .expect("admission");
+    let outcome = app
+        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+        .await
+        .expect("admit");
+    assert_eq!(outcome["admitted"], json!(true), "{outcome}");
+    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    assert_eq!(visible.0.as_deref(), Some("Visible summary stays."));
+    assert_eq!(visible.4.as_deref(), Some("Title with lines"));
+    let status = visible.1.as_deref().unwrap_or_default();
+    assert!(!status.contains("abcdefgh"), "{status}");
+    assert!(!status.contains('\n'), "{status}");
+    assert!(status.chars().all(|c| c == '#'), "{status}");
+
+    // A short ready vault value can otherwise mask the raw prefix and hide a
+    // longer value joined by CR or ANSI. Both the visible summary and the
+    // typed recap must withhold the whole field.
+    app.scope(async || {
+        let secrets = laravel::resolve::<patterm_server::secrets::Secrets>().await?;
+        let vault = secrets.vault();
+        for (id, value) in [
+            ("overlap_short", "ReviewFixtureHead"),
+            ("overlap_long", "ReviewFixtureHeadSyntheticRemainder"),
+        ] {
+            let sealed = vault
+                .seal(id, &serde_json::json!({"value": value}).to_string())
+                .expect("seal fixture");
+            laravel::db::connection(database::APP)?
+                .query(
+                    "insert into session_secrets (id, project_id, session_id, name, kind, purpose,
+                      status, allowed_hosts, uses, injection, ciphertext, expires_at, created_at,
+                      updated_at)
+                     values (?, 'summary_project', 'summary_session', ?, 'api_key', '', 'ready',
+                       '[]', '[\"env\"]', null, ?, null, '2024-01-01T00:00:00Z',
+                       '2024-01-01T00:00:00Z')",
+                )
+                .bind(id)
+                .bind(id)
+                .bind(sealed)
+                .statement()
+                .await?;
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("ready vault values");
+
+    append_summary_prose(
+        &history,
+        &database,
+        "admission-conversation",
+        4,
+        "User",
+        "Fifth message",
+    )
+    .await;
+    let batch = app
+        .scope(async || {
+            AutoSummaryHistory::new(&history)
+                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
+                .await
+        })
+        .await
+        .expect("prepare")
+        .expect("batch");
+    let admission = SummaryAdmission::from_batch(
+        &batch,
+        target,
+        settings.clone(),
+        updated.clone(),
+        result(
+            "ReviewFixtureHead\rSyntheticRemainder",
+            "Plain status",
+            "Plain title",
+            "ReviewFixtureHead\u{1b}[31mSyntheticRemainder",
+        ),
+    )
+    .expect("admission");
+    let outcome = app
+        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+        .await
+        .expect("admit");
+    assert_eq!(outcome["admitted"], json!(true), "{outcome}");
+    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    let visible_summary = visible.0.as_deref().unwrap_or_default();
+    assert!(
+        !visible_summary.contains("ReviewFixtureHead"),
+        "{visible_summary}"
+    );
+    assert!(
+        !visible_summary.contains("SyntheticRemainder"),
+        "{visible_summary}"
+    );
+    assert!(
+        visible_summary.chars().all(|c| c == '#'),
+        "{visible_summary}"
+    );
+    let (_, recap, _) = summary_memory(app, "native-admission").await;
+    assert!(!recap.contains("ReviewFixtureHead"), "{recap}");
+    assert!(!recap.contains("SyntheticRemainder"), "{recap}");
+
+    // Crossing exact known spans: longest-first substitution would consume
+    // the second value's prefix, so the whole field is withheld.
+    app.scope(async || {
+        let secrets = laravel::resolve::<patterm_server::secrets::Secrets>().await?;
+        let vault = secrets.vault();
+        for (id, value) in [
+            ("crossing_prefix", "SyntheticApprovalPrefix"),
+            ("crossing_tail", "PrefixPrivateTail"),
+        ] {
+            let sealed = vault
+                .seal(id, &serde_json::json!({"value": value}).to_string())
+                .expect("seal fixture");
+            laravel::db::connection(database::APP)?
+                .query(
+                    "insert into session_secrets (id, project_id, session_id, name, kind, purpose,
+                      status, allowed_hosts, uses, injection, ciphertext, expires_at, created_at,
+                      updated_at)
+                     values (?, 'summary_project', 'summary_session', ?, 'api_key', '', 'ready',
+                       '[]', '[\"env\"]', null, ?, null, '2024-01-01T00:00:00Z',
+                       '2024-01-01T00:00:00Z')",
+                )
+                .bind(id)
+                .bind(id)
+                .bind(sealed)
+                .statement()
+                .await?;
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("crossing vault values");
+
+    append_summary_prose(
+        &history,
+        &database,
+        "admission-conversation",
+        5,
+        "User",
+        "Sixth message",
+    )
+    .await;
+    let batch = app
+        .scope(async || {
+            AutoSummaryHistory::new(&history)
+                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
+                .await
+        })
+        .await
+        .expect("prepare")
+        .expect("batch");
+    let admission = SummaryAdmission::from_batch(
+        &batch,
+        target,
+        settings.clone(),
+        updated.clone(),
+        result(
+            "SyntheticApprovalPrefixPrivateTail",
+            "Plain status",
+            "Plain title",
+            "SyntheticApprovalPrefix\rPrivateTail",
+        ),
+    )
+    .expect("admission");
+    let outcome = app
+        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+        .await
+        .expect("admit");
+    assert_eq!(outcome["admitted"], json!(true), "{outcome}");
+    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    let visible_summary = visible.0.as_deref().unwrap_or_default();
+    assert!(
+        !visible_summary.contains("SyntheticApprovalPrefix"),
+        "{visible_summary}"
+    );
+    assert!(
+        !visible_summary.contains("PrivateTail"),
+        "{visible_summary}"
+    );
+    assert!(
+        visible_summary.chars().all(|c| c == '#'),
+        "{visible_summary}"
+    );
+    let (_, recap, _) = summary_memory(app, "native-admission").await;
+    assert!(!recap.contains("SyntheticApprovalPrefix"), "{recap}");
+    assert!(!recap.contains("PrivateTail"), "{recap}");
+
+    queue.stop();
+    worker.await.expect("queue worker");
+}
+
+/// Admission refuses work whose thread, settings, consumed prefix or observed
+/// revision moved while the result waited. It keeps the raw result out of
+/// queue diagnostics and reports a fixed, text-free error for a bad result.
+#[tokio::test]
+async fn auto_summary_admission_refuses_stale_and_invalid_results() {
+    use patterm_harness::auto_summary::{SummaryContext, SummaryMemory, SummaryResult};
+    use patterm_protocol::auto_summaries::{
+        AutoSummarySettings, AutoSummarySettingsPatch, SummaryModelsPatch, SummaryProvider,
+        SummaryReasoningPatch,
+    };
+    use patterm_server::auto_summaries::history::{
+        AutoSummaryHistory, SummaryAdmission, SummaryIdentity, SummaryTarget,
+    };
+    use patterm_server::history::{Action, ImportQueue};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at)
+             values ('harness_codex', 'codex', '/usr/bin/codex', '1', 'available',
+               '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+             insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary-refuse', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+    app.scope(async || {
+        seed_summary_agent(
+            "summary_agent",
+            "summary_session",
+            Some("native-refuse"),
+            "running",
+            "idle",
+            "2024-01-01T00:00:00Z",
+        )
+        .await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("thread");
+
+    let settings = AutoSummarySettings {
+        enabled: true,
+        provider: SummaryProvider::Codex,
+        titles: true,
+        ..AutoSummarySettings::default()
+    };
+    let settings_json = serde_json::to_string(&settings).expect("settings JSON");
+    app.scope(async || {
+        store_summary_settings(&settings_json, "2024-01-01T00:00:00Z").await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("settings");
+    let (settings, updated) = app
+        .scope(async || patterm_server::auto_summaries::settings_with_stamp().await)
+        .await
+        .expect("settings pair");
+    let stamp = std::cell::RefCell::new(updated);
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = Arc::new(
+        patterm_history::History::open(&database, patterm_history::Options::default())
+            .await
+            .expect("history"),
+    );
+    seed_summary_history(
+        &history,
+        "refuse-conversation",
+        "summary_session",
+        Some("native-refuse"),
+        &[("user", "Goal: keep the refund")],
+    )
+    .await;
+    publish_summary_prose(
+        &database,
+        "refuse-conversation",
+        &[("User", "Goal: keep the refund")],
+    )
+    .await;
+
+    let (queue, worker) = app
+        .scope(async || {
+            let (queue, worker) = ImportQueue::start(
+                history.clone(),
+                Arc::new(|_: &patterm_server::history::Action, _: &serde_json::Value| {}),
+            );
+            Ok::<_, laravel::Error>((queue, worker))
+        })
+        .await
+        .expect("queue");
+
+    let identity = SummaryIdentity {
+        project_id: "summary_project",
+        provider: "claude",
+        session_id: "summary_session",
+        resume_id: Some("native-refuse"),
+    };
+    let target = SummaryTarget {
+        process_id: "summary_agent",
+        session_id: "summary_session",
+        harness: "claude",
+        resume_id: Some("native-refuse"),
+    };
+    let result = || SummaryResult {
+        title: Some("Refund status".to_owned()),
+        status: Some("Keeping the refund".to_owned()),
+        summary: "The owner wants the refund kept.".to_owned(),
+        memory: Some(SummaryMemory {
+            goal: "Keep the refund".to_owned(),
+            decisions: String::new(),
+            completed: String::new(),
+            unresolved: String::new(),
+        }),
+    };
+
+    let batch = app
+        .scope(async || {
+            AutoSummaryHistory::new(&history)
+                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
+                .await
+        })
+        .await
+        .expect("prepare")
+        .expect("batch");
+    // A target that moved off the prepared session/resume/harness is refused
+    // even when the native source still resolves.
+    assert!(
+        SummaryAdmission::from_batch(
+            &batch,
+            SummaryTarget {
+                session_id: "other_session",
+                ..target
+            },
+            settings.clone(),
+            stamp.borrow().clone(),
+            result(),
+        )
+        .is_none()
+    );
+    assert!(
+        SummaryAdmission::from_batch(
+            &batch,
+            SummaryTarget {
+                resume_id: Some("other-native"),
+                ..target
+            },
+            settings.clone(),
+            stamp.borrow().clone(),
+            result(),
+        )
+        .is_none()
+    );
+    assert!(
+        SummaryAdmission::from_batch(
+            &batch,
+            SummaryTarget {
+                harness: "codex",
+                ..target
+            },
+            settings.clone(),
+            stamp.borrow().clone(),
+            result(),
+        )
+        .is_none()
+    );
+
+    let admission = || {
+        SummaryAdmission::from_batch(
+            &batch,
+            target,
+            settings.clone(),
+            stamp.borrow().clone(),
+            result(),
+        )
+        .expect("admission")
+    };
+    let patch = || AutoSummarySettingsPatch {
+        enabled: Some(settings.enabled),
+        provider: Some(settings.provider),
+        models: Some(SummaryModelsPatch {
+            claude: Some(settings.models.claude.clone()),
+            codex: Some(settings.models.codex.clone()),
+            opencode: Some(settings.models.opencode.clone()),
+        }),
+        reasoning: Some(SummaryReasoningPatch {
+            claude: Some(settings.reasoning.claude.clone()),
+            codex: Some(settings.reasoning.codex.clone()),
+        }),
+        interval_seconds: Some(settings.interval_seconds),
+        titles: Some(settings.titles),
+    };
+
+    let original = admission();
+    let queued = original.clone();
+    original.cancel();
+    refuse_summary_admission(&queue, queued).await;
+    assert_eq!(summary_memory(app, "native-refuse").await.2, 0);
+
+    // A real identical save still invalidates, and so does a second fast save.
+    for _ in 0..2 {
+        let before = stamp.borrow().clone();
+        let saved = app
+            .scope(async || patterm_server::auto_summaries::update(patch()).await)
+            .await
+            .expect("identical settings save");
+        assert_eq!(saved, settings);
+        let (_, after) = app
+            .scope(async || patterm_server::auto_summaries::settings_with_stamp().await)
+            .await
+            .expect("save stamp");
+        assert_ne!(before, after);
+        refuse_summary_admission(&queue, admission()).await;
+        assert_eq!(summary_memory(app, "native-refuse").await.2, 0);
+        *stamp.borrow_mut() = after;
+    }
+
+    app.scope(async || {
+        let changed = AutoSummarySettings {
+            titles: false,
+            interval_seconds: 60,
+            ..settings.clone()
+        };
+        store_summary_settings(
+            &serde_json::to_string(&changed).expect("changed settings"),
+            "2024-01-02T00:00:00Z",
+        )
+        .await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("changed settings");
+    refuse_summary_admission(&queue, admission()).await;
+    assert_eq!(summary_memory(app, "native-refuse").await.2, 0);
+    app.scope(async || {
+        store_summary_settings(&settings_json, "2024-01-01T00:00:00Z").await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("restored settings");
+
+    app.scope(async || {
+        run_sql("update processes set status = 'closed' where id = 'summary_agent'").await
+    })
+    .await
+    .expect("closed");
+    refuse_summary_admission(&queue, admission()).await;
+    app.scope(async || {
+        run_sql("update processes set status = 'running' where id = 'summary_agent'").await
+    })
+    .await
+    .expect("reopened");
+
+    app.scope(async || {
+        run_sql(
+            "insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at)
+             values ('newer_session', 'summary_project', null, 'claude', 'agent', 'native-refuse',
+               '2024-01-02T00:00:00Z')",
+        )
+        .await
+    })
+    .await
+    .expect("newer session");
+    refuse_summary_admission(&queue, admission()).await;
+    app.scope(async || run_sql("delete from sessions where id = 'newer_session'").await)
+        .await
+        .expect("newer session removed");
+
+    app.scope(async || {
+        run_sql("update auto_summary_memory set stale = 1 where native_id = 'native-refuse'").await
+    })
+    .await
+    .expect("stale");
+    refuse_summary_admission(&queue, admission()).await;
+    app.scope(async || {
+        run_sql("update auto_summary_memory set stale = 0 where native_id = 'native-refuse'").await
+    })
+    .await
+    .expect("fresh again");
+
+    app.scope(async || {
+        run_sql(
+            "update auto_summary_memory set revision = revision + 1
+             where native_id = 'native-refuse'",
+        )
+        .await
+    })
+    .await
+    .expect("revision moved");
+    refuse_summary_admission(&queue, admission()).await;
+    app.scope(async || {
+        run_sql(
+            "update auto_summary_memory set revision = revision - 1
+             where native_id = 'native-refuse'",
+        )
+        .await
+    })
+    .await
+    .expect("revision restored");
+
+    change_summary_prefix(&database, "refuse-conversation", 0, "changed").await;
+    refuse_summary_admission(&queue, admission()).await;
+    let first_hash = summary_hash("User\nGoal: keep the refund");
+    change_summary_prefix(
+        &database,
+        "refuse-conversation",
+        0,
+        &summary_hash(&format!("\n{first_hash}")),
+    )
+    .await;
+
+    history_execute(
+        &database,
+        "update conversations set project_id = 'other_project'
+         where id = 'refuse-conversation'",
+    )
+    .await;
+    refuse_summary_admission(&queue, admission()).await;
+    history_execute(
+        &database,
+        "update conversations set project_id = 'summary_project'
+         where id = 'refuse-conversation'",
+    )
+    .await;
+
+    // A bad result fails with a fixed message; neither the result nor its
+    // context reaches the queue snapshot.
+    let empty = SummaryAdmission::from_batch(
+        &batch,
+        target,
+        settings.clone(),
+        stamp.borrow().clone(),
+        SummaryResult {
+            title: Some("Secret title".to_owned()),
+            status: Some("Secret status".to_owned()),
+            summary: String::new(),
+            memory: Some(SummaryMemory {
+                goal: "Secret goal".to_owned(),
+                decisions: String::new(),
+                completed: String::new(),
+                unresolved: String::new(),
+            }),
+        },
+    )
+    .expect("admission");
+    let debug = format!("{empty:?}");
+    assert!(!debug.contains("Secret"), "{debug}");
+    let error = app
+        .scope(async || queue.run_now(Action::AdmitSummary(empty)).await)
+        .await
+        .expect_err("empty summary");
+    assert_eq!(error, "Summary admission failed.");
+    let recent = queue
+        .snapshot()
+        .recent
+        .into_iter()
+        .next()
+        .expect("recent job");
+    assert_eq!(recent.error.as_deref(), Some("Summary admission failed."));
+    let log = serde_json::to_string(&recent).expect("recent job JSON");
+    assert!(!log.contains("Secret"), "{log}");
+    assert!(!log.contains("refund"), "{log}");
+
+    history
+        .writer()
+        .delete_conversation("refuse-conversation")
+        .await
+        .expect("deleted history");
+    refuse_summary_admission(&queue, admission()).await;
+
+    queue.stop();
+    worker.await.expect("queue worker");
+}
+
 /// A history snapshot older than an append must not invalidate the newer
 /// cursor it reads from app.db. The one-reader pool proves the fresh check
 /// releases the superseded snapshot before acquiring another.

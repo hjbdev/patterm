@@ -679,6 +679,21 @@ impl Secrets {
         Ok(known_values_from(&self.vault, rows))
     }
 
+    /// The same ready values, read inside an open APP writer transaction so
+    /// admission masks against the vault state it commits beside.
+    pub(crate) async fn known_values_in(
+        &self,
+        tx: &mut laravel::db::AnyTransaction<'_>,
+    ) -> laravel::Result<Vec<String>> {
+        let rows: Vec<(String, Vec<u8>)> = tx
+            .query(
+                "select id, ciphertext from session_secrets where status = 'ready' and ciphertext is not null",
+            )
+            .select_as::<(String, Vec<u8>)>()
+            .await?;
+        Ok(known_values_from(&self.vault, rows))
+    }
+
     async fn changed(&self) -> laravel::Result<()> {
         DataChanged {
             topics: vec![ChangeTopic::Secrets],
