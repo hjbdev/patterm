@@ -83,7 +83,7 @@ async function mountPaletteAtHistory(usePaletteSources, entries) {
   palette.open.value = true;
   await settle();
   return {
-    router, palette, runs, openTargets, navigated,
+    router, palette, workbench, runs, openTargets, navigated,
     stop() {
       scope.stop();
       routeScope.stop();
@@ -527,6 +527,29 @@ test('a cold alpha to beta palette switch never shows stale rows', async t => {
   assert.equal(sources.conversationCommands.value[0].params.project_id, 'beta:project_remote');
   assert.equal(sources.conversationCommands.value[0].params.navigation_project_id, 'project_local');
   assert.equal(sources.conversationCommands.value[0].params.read_context_key, 'project_local\0beta:project_remote');
+});
+
+test('a peer disconnect keeps an unrelated local form draft', async t => {
+  const { usePaletteSources } = await loadPaletteSources();
+  const mounted = await mountPaletteAtHistory(usePaletteSources, [{ path: '/projects/project_local/history', query: { host: 'alpha' } }]);
+  try {
+    await mounted.palette.runCommand({ id: 'spawn:process', label: 'New process…', group: 'create', kind: 'backend', input: { type: 'process-form', title: 'New process', placeholder: 'Command' } });
+    await nextTick();
+    assert.equal(mounted.palette.page.value?.title, 'New process', 'the local form opens');
+    mounted.palette.query.value = 'pnpm dev';
+
+    // The explicit host stops mapping to a linked project, as after a peer
+    // disconnect. That changes the read context, but not this local form.
+    const project = mounted.workbench.projects.value[0];
+    mounted.workbench.projects.value = [{ ...project, project: { ...project.project, remotes: [] } }];
+    await settle();
+
+    assert.equal(mounted.palette.page.value?.title, 'New process', 'the unrelated form survives');
+    assert.equal(mounted.palette.query.value, 'pnpm dev', 'the local draft survives');
+    assert.equal(mounted.palette.pages.value.length, 1);
+  } finally {
+    mounted.stop();
+  }
 });
 
 test('host-only Back while a conversation menu is open drops stale actions', async t => {

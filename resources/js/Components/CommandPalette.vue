@@ -121,6 +121,8 @@ interface PalettePage {
   // The input holds a value, such as a name or a first message, instead of a
   // filter. The rows say what Enter does with it.
   entry?: { placeholder: string; verb: string; mono?: boolean; required?: string };
+  // The rows are saved conversations bound to a history read context.
+  saved?: boolean;
   query: string;
   highlighted: number;
 }
@@ -337,12 +339,14 @@ watch(contextKey, () => {
   if (open.value) void reloadCommands();
 });
 // A host-only change, such as browser Back between `?host=` pages, leaves the
-// routed context alone. Close nested saved-conversation pages so their rows
-// cannot outlive the read context that built them.
+// routed context alone. Close only the saved-conversation page stack so its
+// rows cannot outlive the read context that built them, leaving unrelated
+// forms such as a local New process draft open.
 watch(sources.readContextKey, () => {
-  if (!pages.value.length) return;
-  const base = pages.value[0];
-  pages.value = [];
+  const savedAt = pages.value.findIndex(page => page.saved);
+  if (savedAt < 0) return;
+  const base = pages.value[savedAt];
+  pages.value = pages.value.slice(0, savedAt);
   if (base) query.value = base.query;
   highlighted.value = 0;
   armedId.value = null;
@@ -456,9 +460,19 @@ function openPage(command: CommandDescriptor): void {
   const source = pageSource(command);
   if (!source && !command.actions?.length) return;
   const subject = pageSubject(command);
+  // Saved-conversation rows and the page that lists them carry the read
+  // context they were built for; other pages, such as a New process form,
+  // do not.
+  const saved = command.id === 'page:conversations'
+    || command.id.startsWith('history:resume:')
+    || command.id.startsWith('history:open:')
+    || Boolean(command.params?.read_context_key)
+    || Boolean(command.result?.read_context_key)
+    || Boolean(command.actions?.some(action => Boolean(action.params?.read_context_key) || Boolean(action.result?.read_context_key)));
   pushPage({
     title: pageTitle(command),
     commands: command.actions ?? [],
+    ...(saved ? { saved } : {}),
     ...(source ? { source } : {}),
     ...(subject ? { subject } : {}),
     ...(command.id === 'page:launch' ? { entry: { placeholder: 'First message (optional)…', verb: 'Launch' } } : {})
