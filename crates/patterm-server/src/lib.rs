@@ -9,6 +9,7 @@ pub mod browser;
 pub mod config;
 pub mod context;
 pub mod conversations;
+pub mod cross_host;
 pub mod database;
 pub mod diffs;
 pub mod directories;
@@ -24,6 +25,7 @@ pub mod mcp;
 pub mod memory;
 pub mod notifications;
 pub mod onboarding;
+pub mod pairing;
 pub mod palette;
 pub mod paths;
 pub mod peer;
@@ -158,6 +160,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(workbench::Workbench::default());
             app.instance(diffs::Diffs::default());
             app.instance(timers::Timers::default());
+            app.instance(pairing::Peers::default());
             app.instance(memory::review::MemoryReview::default());
             app.instance(memory::push::MemoryPush::default());
             // Each milestone's socket operations are added here.

@@ -1,0 +1,1317 @@
+//! Paired hosts and the peer link between them: peer protocol v3
+//! (`docs/rust-rewrite/PEER-V3.md`).
+//!
+//! One WebSocket per pair at `/api/peer/link`. The host that paired dials;
+//! the other accepts. Both send `hello` first, and nothing else is read
+//! until the other's arrives. Once installed, a link is symmetric: either
+//! side sends requests, which the other answers through the default-deny
+//! table in [`methods`], and events. Each installed link is a generation;
+//! unpairing or re-pairing retires a host's generations under the fence,
+//! which every installation also takes.
+
+pub mod actions;
+pub mod hosts;
+pub mod methods;
+pub mod projects;
+mod transport;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use laravel::event::Event;
+use patterm_protocol::changes::ChangeTopic;
+use patterm_protocol::hosts::{PeerDirection, PeerLinkState, PeerLinkStatus};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::time::Instant;
+
+use crate::events::DataChanged;
+use crate::time::now_iso;
+pub use hosts::Codes;
+pub use transport::MAX_FRAME_BYTES;
+use transport::{Incoming, Outgoing, Transport};
+
+/// Hosts upgrade together, so v3 talks only to v3.
+pub const PROTOCOL_VERSION: i64 = 3;
+pub const PEER_LINK_PATH: &str = "/api/peer/link";
+pub const PEER_PAIR_PATH: &str = "/api/peer/pair";
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const HEARTBEAT: Duration = Duration::from_secs(15);
+const BACKOFF_MS: [u64; 6] = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
+/// How long a closing link waits for the other side's close frame.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+pub const CLOSE_PROTOCOL: u16 = 4000;
+pub const CLOSE_INCOMPATIBLE: u16 = 4001;
+pub const CLOSE_REPLACED: u16 = 4002;
+pub const CLOSE_UNPAIRED: u16 = 4003;
+
+/// Ingress: a request's frame bytes count from receipt until its reply is
+/// sent, waiting or running.
+const PEER_RUNNING: usize = 16;
+const PEER_REQUESTS: usize = 64;
+const PEER_BYTES: usize = 32 * 1024 * 1024;
+const SERVER_REQUESTS: usize = 256;
+const SERVER_BYTES: usize = 128 * 1024 * 1024;
+/// Egress: calls waiting for an answer, and bytes queued to the socket.
+const EGRESS_REQUESTS: usize = 64;
+const EGRESS_BYTES: usize = 32 * 1024 * 1024;
+
+/// A request's deadline when it names none, and the bounds on one it names.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_TIMEOUT: Duration = Duration::from_secs(120);
+
+const BUSY: &str = "Too many requests are waiting; try again.";
+const WAITED: &str = "The request waited too long; try again.";
+
+/// The host a request came from, taken from its authenticated link, never
+/// from its params.
+#[derive(Clone, Debug)]
+pub struct PeerCaller {
+    pub host_id: String,
+    pub name: String,
+}
+
+/// Why a call to another host didn't get an answer, or the answer was a
+/// refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerError {
+    NotConnected,
+    Timeout,
+    /// This host's own egress bound.
+    Busy,
+    Closed,
+    /// The other host's handler refused or failed, with the status it
+    /// would give a local client.
+    Remote {
+        status: u16,
+        message: String,
+    },
+}
+
+impl PeerError {
+    /// The error an owner's route answers with, by the status mapping.
+    pub fn for_owner(self, name: &str) -> laravel::Error {
+        match self {
+            Self::NotConnected | Self::Closed => {
+                laravel::abort_with(502, format!("{name} is not connected."))
+            }
+            Self::Timeout => laravel::abort_with(504, format!("{name} did not answer in time.")),
+            Self::Busy => laravel::abort_with(
+                503,
+                format!("Too many requests to {name} are waiting; try again."),
+            ),
+            Self::Remote { status, message } if (400..500).contains(&status) => {
+                laravel::abort_with(status, message)
+            }
+            Self::Remote { .. } => {
+                laravel::abort_with(502, format!("The request failed on {name}."))
+            }
+        }
+    }
+
+    /// The same text, as a refusal an agent reads.
+    pub fn for_agent(self, name: &str) -> laravel::Error {
+        crate::mcp::refused(self.message(name))
+    }
+
+    pub fn message(&self, name: &str) -> String {
+        match self {
+            Self::NotConnected => format!("{name} is not connected."),
+            Self::Closed => "The link closed.".to_owned(),
+            Self::Timeout => format!("{name} did not answer in time."),
+            Self::Busy => format!("Too many requests to {name} are waiting; try again."),
+            Self::Remote { status, message } if (400..500).contains(status) => message.clone(),
+            Self::Remote { .. } => format!("The request failed on {name}."),
+        }
+    }
+}
+
+/// A paired host refused this one (its pairing was revoked, or it runs an
+/// incompatible version), once per reason until it connects again. The
+/// notifications port raises the owner's "Cannot connect to <name>", as the
+/// TypeScript server did: source `system`, kind `failure`, urgency
+/// `normal`, title `Cannot connect to <name>`, body `reason`, dedupe key
+/// `host-refused:<name>`.
+#[derive(Clone, Debug, Event)]
+pub struct PeerRefused {
+    pub host_id: String,
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Frame {
+    Hello {
+        protocol_version: f64,
+        host_id: String,
+        name: String,
+    },
+    Request {
+        id: u64,
+        method: String,
+        #[serde(default)]
+        params: Option<Value>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    Response {
+        id: u64,
+        #[serde(default)]
+        result: Option<Value>,
+        #[serde(default)]
+        error: Option<RemoteError>,
+    },
+    Event {
+        event: String,
+        #[serde(default)]
+        payload: Option<Value>,
+    },
+}
+
+#[derive(Deserialize)]
+struct RemoteError {
+    status: u16,
+    message: String,
+}
+
+type Reply = Result<Value, PeerError>;
+
+/// One installed link: a generation.
+struct Link {
+    host_id: String,
+    generation: u64,
+    /// The host that opened the socket. When both dial, both keep the link
+    /// the lower host ID opened.
+    dialed_by: String,
+    outgoing: mpsc::UnboundedSender<Outgoing>,
+    buffered: Arc<AtomicUsize>,
+    stop: watch::Sender<bool>,
+    /// Set when the generation is retired or ends.
+    closed: watch::Sender<bool>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
+    next_id: AtomicU64,
+}
+
+impl Link {
+    /// Queues a text frame; past the egress bound the link closes instead.
+    fn send(&self, frame: String) -> bool {
+        if *self.closed.borrow() {
+            return false;
+        }
+        let bytes = frame.len();
+        if self.buffered.fetch_add(bytes, Ordering::Relaxed) + bytes > EGRESS_BYTES {
+            self.buffered.fetch_sub(bytes, Ordering::Relaxed);
+            tracing::warn!(host = %self.host_id, "a peer link fell behind; closing it");
+            self.terminate();
+            return false;
+        }
+        if self.outgoing.send(Outgoing::Text(frame, bytes)).is_err() {
+            self.buffered.fetch_sub(bytes, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn close(&self, code: u16, reason: &str) {
+        let _ = self.outgoing.send(Outgoing::Close(code, reason.to_owned()));
+        self.end();
+    }
+
+    fn terminate(&self) {
+        let _ = self.stop.send(true);
+        self.end();
+    }
+
+    /// Marks the generation closed and fails its own pending calls.
+    fn end(&self) {
+        self.closed.send_replace(true);
+        let pending: Vec<_> = lock(&self.pending).drain().collect();
+        for (_, waiting) in pending {
+            let _ = waiting.send(Err(PeerError::Closed));
+        }
+    }
+
+    fn respond(&self, id: u64, reply: Result<Value, (u16, String)>) {
+        let frame = match reply {
+            Ok(result) => json!({ "type": "response", "id": id, "result": result }),
+            Err((status, message)) => json!({
+                "type": "response",
+                "id": id,
+                "error": { "status": status, "message": message },
+            }),
+        };
+        self.send(frame.to_string());
+    }
+}
+
+/// What the other end of a socket must turn out to be.
+enum Expected {
+    /// Another host dialled with this grant's credential.
+    Inbound(hosts::Grant),
+    /// This host dialled the row whose sealed credential is `sealed`.
+    Outbound { host_id: String, sealed: Vec<u8> },
+}
+
+impl Expected {
+    fn host_id(&self) -> &str {
+        match self {
+            Self::Inbound(grant) => &grant.host_id,
+            Self::Outbound { host_id, .. } => host_id,
+        }
+    }
+}
+
+/// How a link ended.
+#[derive(Debug, Default)]
+struct LinkEnd {
+    code: Option<u16>,
+    reason: String,
+    installed: bool,
+    /// The version the other host's hello named, if one arrived.
+    peer_version: Option<f64>,
+}
+
+struct Dialer {
+    wake: Notify,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct Counts {
+    requests: usize,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Ingress {
+    server: Counts,
+    peers: HashMap<String, Counts>,
+}
+
+/// A request's place in the ingress bounds, given back on drop.
+struct Admission {
+    inner: Arc<Inner>,
+    host_id: String,
+    bytes: usize,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let mut ingress = lock(&self.inner.ingress);
+        ingress.server.requests -= 1;
+        ingress.server.bytes -= self.bytes;
+        if let Some(peer) = ingress.peers.get_mut(&self.host_id) {
+            peer.requests -= 1;
+            peer.bytes -= self.bytes;
+            if peer.requests == 0 {
+                ingress.peers.remove(&self.host_id);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    links: HashMap<String, Arc<Link>>,
+    dialers: HashMap<String, Arc<Dialer>>,
+    status: HashMap<String, PeerLinkStatus>,
+    /// The last refusal the owner was told of, per host.
+    refusals: HashMap<String, String>,
+    running: HashMap<String, Arc<Semaphore>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// Unpairing, re-pairing and installing a link take it, so a link is
+    /// never installed on a credential that was just revoked or replaced.
+    fence: tokio::sync::Mutex<()>,
+    codes: Codes,
+    state: Mutex<State>,
+    ingress: Mutex<Ingress>,
+    generation: AtomicU64,
+    stopping: AtomicBool,
+    started: AtomicBool,
+    messaging: crate::cross_host::State,
+}
+
+/// The peer link service.
+#[derive(Clone, Default)]
+pub struct Peers {
+    inner: Arc<Inner>,
+}
+
+impl Peers {
+    pub fn codes(&self) -> &Codes {
+        &self.inner.codes
+    }
+
+    /// The lock unpairing, re-pairing and link installation take.
+    pub async fn fence(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.fence.lock().await
+    }
+
+    /// Dials the outbound peers. Call once, inside the application's
+    /// context, after migrations.
+    pub async fn start(&self) -> laravel::Result<()> {
+        hosts::identity().await?;
+        self.inner.started.store(true, Ordering::Relaxed);
+        self.refresh().await;
+        crate::cross_host::start(self).await
+    }
+
+    pub(crate) fn messaging(&self) -> &crate::cross_host::State {
+        &self.inner.messaging
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping()
+    }
+
+    /// Dials every outbound peer now, as when the pairing block lifts.
+    pub fn wake_dialers(&self) {
+        for dialer in lock(&self.inner.state).dialers.values() {
+            dialer.wake.notify_one();
+        }
+    }
+
+    /// Dials the host now rather than at the end of its backoff.
+    pub fn wake_dialer(&self, host_id: &str) {
+        if let Some(dialer) = lock(&self.inner.state).dialers.get(host_id) {
+            dialer.wake.notify_one();
+        }
+    }
+
+    /// Ends every link and dialer. Other hosts reconnect when this one
+    /// returns.
+    pub fn stop(&self) {
+        self.inner.stopping.store(true, Ordering::Relaxed);
+        let (links, dialers) = {
+            let mut state = lock(&self.inner.state);
+            (
+                state
+                    .links
+                    .drain()
+                    .map(|(_, link)| link)
+                    .collect::<Vec<_>>(),
+                state
+                    .dialers
+                    .drain()
+                    .map(|(_, dialer)| dialer)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for dialer in dialers {
+            if let Some(task) = lock(&dialer.task).take() {
+                task.abort();
+            }
+        }
+        for link in links {
+            link.terminate();
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.inner.stopping.load(Ordering::Relaxed)
+    }
+
+    /// Dials outbound peers that aren't dialled yet and drops links to
+    /// hosts that are no longer paired. Nothing happens while pairing is
+    /// blocked.
+    pub async fn refresh(&self) {
+        if let Err(error) = self.try_refresh().await {
+            laravel::report(error);
+        }
+    }
+
+    async fn try_refresh(&self) -> laravel::Result<()> {
+        if self.stopping()
+            || !self.inner.started.load(Ordering::Relaxed)
+            || pairing_blocked().await?.is_some()
+        {
+            return Ok(());
+        }
+        let peers = hosts::peers().await?;
+        let paired = |host_id: &str| peers.iter().any(|peer| peer.host_id == host_id);
+        let dialled = |host_id: &str| {
+            peers
+                .iter()
+                .any(|peer| peer.host_id == host_id && peer.direction == PeerDirection::Outbound)
+        };
+        let mut start = Vec::new();
+        {
+            let mut state = lock(&self.inner.state);
+            let gone: Vec<String> = state
+                .links
+                .keys()
+                .filter(|host_id| !paired(host_id))
+                .cloned()
+                .collect();
+            for host_id in gone {
+                if let Some(link) = state.links.remove(&host_id) {
+                    link.close(CLOSE_UNPAIRED, "Unpaired");
+                }
+            }
+            let undialled: Vec<String> = state
+                .dialers
+                .keys()
+                .filter(|host_id| !dialled(host_id))
+                .cloned()
+                .collect();
+            for host_id in undialled {
+                if let Some(dialer) = state.dialers.remove(&host_id)
+                    && let Some(task) = lock(&dialer.task).take()
+                {
+                    task.abort();
+                }
+            }
+            state.status.retain(|host_id, _| paired(host_id));
+            for peer in &peers {
+                if peer.direction == PeerDirection::Outbound
+                    && !state.dialers.contains_key(&peer.host_id)
+                {
+                    let dialer = Arc::new(Dialer {
+                        wake: Notify::new(),
+                        task: Mutex::new(None),
+                    });
+                    state
+                        .dialers
+                        .insert(peer.host_id.clone(), Arc::clone(&dialer));
+                    start.push((peer.host_id.clone(), dialer));
+                }
+            }
+        }
+        for (host_id, dialer) in start {
+            let peers = self.clone();
+            let task = laravel::task::spawn({
+                let dialer = Arc::clone(&dialer);
+                async move { peers.dial_loop(host_id, dialer).await }
+            });
+            *lock(&dialer.task) = Some(task);
+        }
+        changed().await;
+        Ok(())
+    }
+
+    /// The link state of each paired host, by ID.
+    pub fn status(&self, host_id: &str, created_at: &str) -> PeerLinkStatus {
+        lock(&self.inner.state)
+            .status
+            .get(host_id)
+            .cloned()
+            .unwrap_or_else(|| PeerLinkStatus {
+                state: PeerLinkState::Offline,
+                error: None,
+                since: created_at.to_owned(),
+            })
+    }
+
+    pub fn connected(&self, host_id: &str) -> bool {
+        lock(&self.inner.state).links.contains_key(host_id)
+    }
+
+    /// Asks a connected peer to run one of its methods. `timeout` travels
+    /// with the request, so the other host drops it unstarted when it
+    /// waited too long.
+    pub async fn request(
+        &self,
+        host_id: &str,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Reply {
+        let Some(link) = lock(&self.inner.state).links.get(host_id).cloned() else {
+            return Err(PeerError::NotConnected);
+        };
+        let id = link.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut pending = lock(&link.pending);
+            if pending.len() >= EGRESS_REQUESTS {
+                return Err(PeerError::Busy);
+            }
+            pending.insert(id, sender);
+        }
+        let mut frame = json!({ "type": "request", "id": id, "method": method });
+        if let Some(params) = params {
+            frame["params"] = params;
+        }
+        frame["timeout_ms"] = json!(timeout.as_millis() as u64);
+        if !link.send(frame.to_string()) {
+            lock(&link.pending).remove(&id);
+            return Err(PeerError::Closed);
+        }
+        match tokio::time::timeout(timeout, receiver).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => Err(PeerError::Closed),
+            Err(_) => {
+                lock(&link.pending).remove(&id);
+                Err(PeerError::Timeout)
+            }
+        }
+    }
+
+    /// Sends an event on the host's current generation, if it has one.
+    pub fn emit(&self, host_id: &str, event: &str, payload: Option<Value>) -> bool {
+        let Some(link) = lock(&self.inner.state).links.get(host_id).cloned() else {
+            return false;
+        };
+        let mut frame = json!({ "type": "event", "event": event });
+        if let Some(payload) = payload {
+            frame["payload"] = payload;
+        }
+        link.send(frame.to_string())
+    }
+
+    /// Retires the host's installed generation: it closes with `code`, its
+    /// pending calls fail and its waiting requests are dropped. Call under
+    /// the fence after revoking or replacing a credential.
+    pub fn retire(&self, host_id: &str, code: u16, reason: &str) {
+        let link = lock(&self.inner.state).links.remove(host_id);
+        if let Some(link) = link {
+            link.close(code, reason);
+        }
+    }
+
+    fn is_current(&self, link: &Link) -> bool {
+        lock(&self.inner.state)
+            .links
+            .get(&link.host_id)
+            .is_some_and(|current| current.generation == link.generation)
+    }
+
+    async fn set_status(&self, host_id: &str, state: PeerLinkState, error: Option<String>) {
+        {
+            let mut current = lock(&self.inner.state);
+            if current
+                .status
+                .get(host_id)
+                .is_some_and(|status| status.state == state && status.error == error)
+            {
+                return;
+            }
+            current.status.insert(
+                host_id.to_owned(),
+                PeerLinkStatus {
+                    state,
+                    error,
+                    since: now_iso(),
+                },
+            );
+        }
+        changed().await;
+    }
+
+    /// Tells the owner once per reason that a host refused this one.
+    async fn refused(&self, host_id: &str, reason: &str) {
+        {
+            let mut state = lock(&self.inner.state);
+            if state.refusals.get(host_id).map(String::as_str) == Some(reason) {
+                return;
+            }
+            state.refusals.insert(host_id.to_owned(), reason.to_owned());
+        }
+        let name = match hosts::peer(host_id).await {
+            Ok(Some(peer)) => peer.name,
+            _ => "a paired host".to_owned(),
+        };
+        if let Err(error) = (PeerRefused {
+            host_id: host_id.to_owned(),
+            name,
+            reason: reason.to_owned(),
+        })
+        .dispatch()
+        .await
+        {
+            laravel::report(error);
+        }
+    }
+
+    /// Accepts a link another host opened with `grant`'s credential. The
+    /// route has checked admission and the credential.
+    pub async fn accept(&self, socket: axum::extract::ws::WebSocket, grant: hosts::Grant) {
+        let host_id = grant.host_id.clone();
+        let end = self
+            .serve(transport::split(socket), Expected::Inbound(grant))
+            .await;
+        // Inbound status stays in memory; only dials record `last_error`.
+        if end.code == Some(CLOSE_INCOMPATIBLE) {
+            let reason = incompatible_reason(&host_id, end.peer_version).await;
+            if !self.has_dialer(&host_id) {
+                self.set_status(&host_id, PeerLinkState::Offline, Some(reason.clone()))
+                    .await;
+            }
+            self.refused(&host_id, &reason).await;
+        }
+    }
+
+    fn has_dialer(&self, host_id: &str) -> bool {
+        lock(&self.inner.state).dialers.contains_key(host_id)
+    }
+
+    /// Dials an outbound peer until it's no longer paired, with backoff.
+    async fn dial_loop(&self, host_id: String, dialer: Arc<Dialer>) {
+        let mut attempt = 0usize;
+        let mut error: Option<String> = None;
+        loop {
+            if self.stopping() {
+                return;
+            }
+            match pairing_blocked().await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    dialer.wake.notified().await;
+                    continue;
+                }
+                Err(failure) => {
+                    laravel::report(failure);
+                    tokio::time::sleep(Duration::from_millis(BACKOFF_MS[5])).await;
+                    continue;
+                }
+            }
+            if self.connected(&host_id) {
+                // The peer dialled this host; look again later in case it
+                // stops.
+                wait(&dialer, Duration::from_millis(BACKOFF_MS[5])).await;
+                continue;
+            }
+            self.set_status(&host_id, PeerLinkState::Connecting, error.clone())
+                .await;
+            let outcome = self.dial_once(&host_id).await;
+            let (failure, refused, jump) = match outcome {
+                Dialled::Unpaired => return,
+                Dialled::Refused(401) => {
+                    let name = peer_name(&host_id).await;
+                    (
+                        Some(format!("{name} no longer accepts this host. Pair again.")),
+                        true,
+                        false,
+                    )
+                }
+                Dialled::Refused(status) => (
+                    Some(format!("The host answered HTTP {status}.")),
+                    false,
+                    false,
+                ),
+                Dialled::Failed(message) => (Some(message), false, false),
+                Dialled::Linked(end) => {
+                    if end.installed {
+                        attempt = 0;
+                    }
+                    match end.code {
+                        Some(CLOSE_INCOMPATIBLE) => (
+                            Some(incompatible_reason(&host_id, end.peer_version).await),
+                            true,
+                            true,
+                        ),
+                        Some(CLOSE_UNPAIRED) => (
+                            Some(
+                                "The other host no longer has this host paired. Pair again."
+                                    .to_owned(),
+                            ),
+                            true,
+                            false,
+                        ),
+                        Some(CLOSE_PROTOCOL) => (
+                            Some(format!(
+                                "The link failed: {}.",
+                                if end.reason.is_empty() {
+                                    "protocol error"
+                                } else {
+                                    &end.reason
+                                }
+                            )),
+                            false,
+                            false,
+                        ),
+                        _ if end.installed => (None, false, false),
+                        _ => (Some("Could not connect.".to_owned()), false, false),
+                    }
+                }
+            };
+            error = failure;
+            if let Some(failure) = &error {
+                if let Err(problem) = hosts::record_connection(&host_id, Some(failure)).await {
+                    laravel::report(problem);
+                }
+                if refused {
+                    self.refused(&host_id, failure).await;
+                }
+            }
+            if jump {
+                attempt = attempt.max(BACKOFF_MS.len() - 1);
+            }
+            let step = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
+            attempt += 1;
+            let jitter = 0.8 + rand::random::<f64>() * 0.4;
+            if !self.connected(&host_id) {
+                self.set_status(&host_id, PeerLinkState::Connecting, error.clone())
+                    .await;
+            }
+            wait(
+                &dialer,
+                Duration::from_millis((step as f64 * jitter) as u64),
+            )
+            .await;
+        }
+    }
+
+    async fn dial_once(&self, host_id: &str) -> Dialled {
+        let target = match hosts::dial_target(host_id).await {
+            Ok(Some(target)) => target,
+            Ok(None) => return Dialled::Unpaired,
+            Err(error) => return Dialled::Failed(error.to_string()),
+        };
+        match tokio::time::timeout(HELLO_TIMEOUT, connect(&target.url, &target.credential)).await {
+            Err(_) => Dialled::Failed("Could not connect.".to_owned()),
+            Ok(Err(dial)) => dial,
+            Ok(Ok(transport)) => Dialled::Linked(
+                self.serve(
+                    transport,
+                    Expected::Outbound {
+                        host_id: host_id.to_owned(),
+                        sealed: target.sealed,
+                    },
+                )
+                .await,
+            ),
+        }
+    }
+
+    /// Exchanges hellos, installs the link under the fence, then serves
+    /// frames until the socket closes.
+    async fn serve(&self, mut transport: Transport, expected: Expected) -> LinkEnd {
+        let mut end = LinkEnd::default();
+        let me = match hosts::identity().await {
+            Ok(me) => me,
+            Err(error) => {
+                laravel::report(error);
+                return finish(transport, CLOSE_PROTOCOL, "Server error", end).await;
+            }
+        };
+        let hello = json!({
+            "type": "hello",
+            "protocol_version": PROTOCOL_VERSION,
+            "host_id": me.host_id,
+            "name": me.name,
+        })
+        .to_string();
+        let bytes = hello.len();
+        transport.buffered.fetch_add(bytes, Ordering::Relaxed);
+        let _ = transport.outgoing.send(Outgoing::Text(hello, bytes));
+        let deadline = tokio::time::sleep(HELLO_TIMEOUT);
+        tokio::pin!(deadline);
+        let (version, host_id, name) = loop {
+            let incoming = tokio::select! {
+                () = &mut deadline => {
+                    return finish(transport, CLOSE_PROTOCOL, "No hello", end).await;
+                }
+                incoming = transport.incoming.recv() => incoming,
+            };
+            match incoming {
+                None | Some(Incoming::Closed(None)) => return end,
+                Some(Incoming::Closed(Some((code, reason)))) => {
+                    end.code = Some(code);
+                    end.reason = reason;
+                    return end;
+                }
+                Some(Incoming::Pong) => {}
+                Some(Incoming::Binary) => {
+                    return finish(transport, CLOSE_PROTOCOL, "Expected hello", end).await;
+                }
+                Some(Incoming::Text(text)) => match serde_json::from_str::<Frame>(&text) {
+                    Ok(Frame::Hello {
+                        protocol_version,
+                        host_id,
+                        name,
+                    }) => break (protocol_version, host_id, name),
+                    Ok(_) => {
+                        return finish(transport, CLOSE_PROTOCOL, "Expected hello", end).await;
+                    }
+                    Err(_) => {
+                        return finish(transport, CLOSE_PROTOCOL, "Invalid frame", end).await;
+                    }
+                },
+            }
+        };
+        end.peer_version = Some(version);
+        if version != PROTOCOL_VERSION as f64 {
+            return finish(
+                transport,
+                CLOSE_INCOMPATIBLE,
+                "Incompatible Patterm version",
+                end,
+            )
+            .await;
+        }
+        if host_id != expected.host_id() {
+            return finish(transport, CLOSE_UNPAIRED, "Not paired", end).await;
+        }
+        let Some(link) = self.install(&transport, &expected, &me.host_id).await else {
+            return finish(transport, CLOSE_UNPAIRED, "Unpaired", end).await;
+        };
+        let link = match link {
+            Installed::Link(link) => link,
+            Installed::Lost => {
+                return finish(transport, CLOSE_REPLACED, "Replaced", end).await;
+            }
+        };
+        end.installed = true;
+        self.connected_now(&link, &name).await;
+
+        let mut closed = link.closed.subscribe();
+        let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+        let mut alive = true;
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    if !alive {
+                        link.terminate();
+                        break;
+                    }
+                    alive = false;
+                    let _ = link.outgoing.send(Outgoing::Ping);
+                }
+                () = until(&mut closed) => {
+                    // Retired: its close frame is queued; wait for the reply.
+                    let grace = tokio::time::sleep(CLOSE_GRACE);
+                    tokio::pin!(grace);
+                    loop {
+                        tokio::select! {
+                            () = &mut grace => break,
+                            incoming = transport.incoming.recv() => match incoming {
+                                None | Some(Incoming::Closed(_)) => break,
+                                Some(_) => {}
+                            },
+                        }
+                    }
+                    break;
+                }
+                incoming = transport.incoming.recv() => match incoming {
+                    None | Some(Incoming::Closed(None)) => break,
+                    Some(Incoming::Closed(Some((code, reason)))) => {
+                        end.code = Some(code);
+                        end.reason = reason;
+                        break;
+                    }
+                    Some(Incoming::Pong) => alive = true,
+                    // Terminal frames arrive with Part B.
+                    Some(Incoming::Binary) => {}
+                    Some(Incoming::Text(text)) => {
+                        if !self.receive(&link, text) {
+                            end.code = Some(CLOSE_PROTOCOL);
+                            end.reason = "Invalid frame".to_owned();
+                            link.close(CLOSE_PROTOCOL, "Invalid frame");
+                        }
+                    }
+                },
+            }
+        }
+        let _ = transport.stop.send(true);
+        self.uninstall(&link).await;
+        end
+    }
+
+    /// Re-checks under the fence that the grant or the dialled row is
+    /// still current, then installs the link, keeping the one the lower
+    /// host ID opened when both hosts dialled.
+    async fn install(
+        &self,
+        transport: &Transport,
+        expected: &Expected,
+        own_host_id: &str,
+    ) -> Option<Installed> {
+        let _fence = self.fence().await;
+        let current = match expected {
+            Expected::Inbound(grant) => hosts::grant_current(&grant.grant_id).await,
+            Expected::Outbound { host_id, sealed } => hosts::sealed_credential(host_id)
+                .await
+                .map(|stored| stored.as_deref() == Some(sealed.as_slice())),
+        };
+        match current {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(error) => {
+                laravel::report(error);
+                return None;
+            }
+        }
+        if self.stopping() {
+            return None;
+        }
+        let host_id = expected.host_id().to_owned();
+        let dialed_by = match expected {
+            Expected::Inbound(_) => host_id.clone(),
+            Expected::Outbound { .. } => own_host_id.to_owned(),
+        };
+        let mut state = lock(&self.inner.state);
+        if let Some(existing) = state.links.get(&host_id)
+            && existing.dialed_by != dialed_by
+            && existing.dialed_by < dialed_by
+        {
+            return Some(Installed::Lost);
+        }
+        let link = Arc::new(Link {
+            host_id: host_id.clone(),
+            generation: self.inner.generation.fetch_add(1, Ordering::Relaxed) + 1,
+            dialed_by,
+            outgoing: transport.outgoing.clone(),
+            buffered: Arc::clone(&transport.buffered),
+            stop: transport.stop.clone(),
+            closed: watch::channel(false).0,
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
+        });
+        if let Some(replaced) = state.links.insert(host_id.clone(), Arc::clone(&link)) {
+            replaced.close(CLOSE_REPLACED, "Replaced");
+        }
+        state.refusals.remove(&host_id);
+        state
+            .running
+            .entry(host_id)
+            .or_insert_with(|| Arc::new(Semaphore::new(PEER_RUNNING)));
+        Some(Installed::Link(link))
+    }
+
+    async fn connected_now(&self, link: &Arc<Link>, name: &str) {
+        if let Err(error) = hosts::update_peer_name(&link.host_id, name).await {
+            laravel::report(error);
+        }
+        if let Err(error) = hosts::record_connection(&link.host_id, None).await {
+            laravel::report(error);
+        }
+        self.set_status(&link.host_id, PeerLinkState::Connected, None)
+            .await;
+        crate::cross_host::wake(self, &link.host_id);
+    }
+
+    async fn uninstall(&self, link: &Arc<Link>) {
+        let current = {
+            let mut state = lock(&self.inner.state);
+            let current = state
+                .links
+                .get(&link.host_id)
+                .is_some_and(|installed| installed.generation == link.generation);
+            if current {
+                state.links.remove(&link.host_id);
+            }
+            current
+        };
+        link.end();
+        if current && !self.has_dialer(&link.host_id) {
+            self.set_status(&link.host_id, PeerLinkState::Offline, None)
+                .await;
+        }
+    }
+
+    /// Handles one text frame from an installed link. False for a frame
+    /// that doesn't parse, which closes the link.
+    fn receive(&self, link: &Arc<Link>, text: String) -> bool {
+        let bytes = text.len();
+        let Ok(frame) = serde_json::from_str::<Frame>(&text) else {
+            return false;
+        };
+        drop(text);
+        match frame {
+            // A second hello changes nothing.
+            Frame::Hello { .. } => {}
+            Frame::Request {
+                id,
+                method,
+                params,
+                timeout_ms,
+            } => self.serve_request(link, bytes, id, method, params, timeout_ms),
+            Frame::Response { id, result, error } => {
+                let Some(waiting) = lock(&link.pending).remove(&id) else {
+                    return true;
+                };
+                let _ = waiting.send(match error {
+                    Some(error) => Err(PeerError::Remote {
+                        status: error.status,
+                        message: error.message,
+                    }),
+                    None => Ok(result.unwrap_or(Value::Null)),
+                });
+            }
+            Frame::Event { event, payload } => {
+                if self.is_current(link) {
+                    let peers = self.clone();
+                    let host_id = link.host_id.clone();
+                    laravel::task::spawn(async move {
+                        if let Err(error) = methods::event(&peers, &host_id, &event, payload).await
+                        {
+                            laravel::report(error);
+                        }
+                    });
+                }
+            }
+        }
+        true
+    }
+
+    /// Admits a request under the ingress bounds, or answers 503 at once.
+    fn serve_request(
+        &self,
+        link: &Arc<Link>,
+        bytes: usize,
+        id: u64,
+        method: String,
+        params: Option<Value>,
+        timeout_ms: Option<u64>,
+    ) {
+        let Some(admission) = self.admit(&link.host_id, bytes) else {
+            link.respond(id, Err((503, BUSY.to_owned())));
+            return;
+        };
+        let Some(running) = lock(&self.inner.state).running.get(&link.host_id).cloned() else {
+            link.respond(id, Err((503, BUSY.to_owned())));
+            return;
+        };
+        let timeout = timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_TIMEOUT)
+            .min(MAX_TIMEOUT);
+        let deadline = Instant::now() + timeout;
+        let peers = self.clone();
+        let link = Arc::clone(link);
+        laravel::task::spawn(async move {
+            let _admission = admission;
+            let mut closed = link.closed.subscribe();
+            let permit = tokio::select! {
+                permit = running.acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+                () = tokio::time::sleep_until(deadline) => {
+                    link.respond(id, Err((503, WAITED.to_owned())));
+                    return;
+                }
+                () = until(&mut closed) => return,
+            };
+            // A request from a replaced generation never starts.
+            if !peers.is_current(&link) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                link.respond(id, Err((503, WAITED.to_owned())));
+                return;
+            }
+            let caller = match hosts::peer(&link.host_id).await {
+                Ok(Some(peer)) => PeerCaller {
+                    host_id: peer.host_id,
+                    name: peer.name,
+                },
+                Ok(None) => {
+                    link.respond(id, Err((403, format!("Unknown peer method: {method}"))));
+                    return;
+                }
+                Err(error) => {
+                    link.respond(id, Err(shown(error)));
+                    return;
+                }
+            };
+            // Once started, a request runs to completion.
+            let reply = methods::dispatch(&peers, &caller, &method, params.unwrap_or(Value::Null))
+                .await
+                .map_err(shown);
+            drop(permit);
+            link.respond(id, reply);
+        });
+    }
+
+    fn admit(&self, host_id: &str, bytes: usize) -> Option<Admission> {
+        let mut ingress = lock(&self.inner.ingress);
+        let peer = ingress.peers.get(host_id);
+        let (peer_requests, peer_bytes) = peer.map_or((0, 0), |peer| (peer.requests, peer.bytes));
+        if peer_requests >= PEER_REQUESTS
+            || peer_bytes + bytes > PEER_BYTES
+            || ingress.server.requests >= SERVER_REQUESTS
+            || ingress.server.bytes + bytes > SERVER_BYTES
+        {
+            return None;
+        }
+        ingress.server.requests += 1;
+        ingress.server.bytes += bytes;
+        let peer = ingress.peers.entry(host_id.to_owned()).or_default();
+        peer.requests += 1;
+        peer.bytes += bytes;
+        Some(Admission {
+            inner: Arc::clone(&self.inner),
+            host_id: host_id.to_owned(),
+            bytes,
+        })
+    }
+}
+
+enum Installed {
+    Link(Arc<Link>),
+    /// A link the lower host ID opened is already installed.
+    Lost,
+}
+
+enum Dialled {
+    Unpaired,
+    /// The other host answered the upgrade with this HTTP status.
+    Refused(u16),
+    Failed(String),
+    Linked(LinkEnd),
+}
+
+/// What a peer sees of a failed request: the message of one it caused, or
+/// of a deliberate 503; any other failure is reported and shows "Server
+/// Error".
+fn shown(error: laravel::Error) -> (u16, String) {
+    let status = error.status();
+    if status.is_client_error() || status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+        (status.as_u16(), error.to_string())
+    } else {
+        laravel::report(error);
+        (500, "Server Error".to_owned())
+    }
+}
+
+/// Closes a link that never installed, giving the close frame a moment.
+async fn finish(mut transport: Transport, code: u16, reason: &str, mut end: LinkEnd) -> LinkEnd {
+    end.code = Some(code);
+    end.reason = reason.to_owned();
+    let _ = transport
+        .outgoing
+        .send(Outgoing::Close(code, reason.to_owned()));
+    let _ = tokio::time::timeout(CLOSE_GRACE, async {
+        while let Some(incoming) = transport.incoming.recv().await {
+            if matches!(incoming, Incoming::Closed(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+    let _ = transport.stop.send(true);
+    end
+}
+
+/// Waits until a flag is set, or its sender is gone.
+pub(crate) async fn until(flag: &mut watch::Receiver<bool>) {
+    let _ = flag.wait_for(|set| *set).await;
+}
+
+async fn wait(dialer: &Dialer, delay: Duration) {
+    tokio::select! {
+        () = tokio::time::sleep(delay) => {}
+        () = dialer.wake.notified() => {}
+    }
+}
+
+async fn peer_name(host_id: &str) -> String {
+    match hosts::peer(host_id).await {
+        Ok(Some(peer)) => peer.name,
+        _ => "The host".to_owned(),
+    }
+}
+
+/// Why a link to a host on another protocol version closed.
+async fn incompatible_reason(host_id: &str, version: Option<f64>) -> String {
+    match version {
+        Some(version) if version < PROTOCOL_VERSION as f64 => {
+            let name = peer_name(host_id).await;
+            format!(
+                "{name} runs an older Patterm (peer v{version}). Upgrade it; the pairing is kept."
+            )
+        }
+        _ => "The hosts run incompatible Patterm versions. Update both.".to_owned(),
+    }
+}
+
+/// Why this host may not pair or link, if it may not: a server other
+/// tailnet users could reach must know its owner or have a password.
+pub async fn pairing_blocked() -> laravel::Result<Option<String>> {
+    let config = laravel::resolve::<crate::config::ServerConfig>().await?;
+    let access = laravel::resolve::<crate::access::ServerAccess>().await?;
+    let host = crate::config::hostname(config.public_host());
+    let tailnet = !matches!(host, "localhost" | "127.0.0.1" | "::1");
+    Ok((tailnet && config.owner_login.is_none() && !access.password_set()).then(|| {
+        "Pairing is off because this server accepts any tailnet user. Set a password in Settings › Remote access, or install the service with --owner-login (sets PATTERM_OWNER_LOGIN) and restart it.".to_owned()
+    }))
+}
+
+async fn changed() {
+    if let Err(error) = (DataChanged {
+        topics: vec![ChangeTopic::Settings],
+    })
+    .dispatch()
+    .await
+    {
+        laravel::report(error);
+    }
+}
+
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+/// Opens the WebSocket to a stored address, following no redirects.
+async fn connect(url: &str, credential: &str) -> Result<Transport, Dialled> {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+    let parsed =
+        url::Url::parse(url).map_err(|_| Dialled::Failed("Could not connect.".to_owned()))?;
+    let secure = parsed.scheme() == "https";
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| Dialled::Failed("Could not connect.".to_owned()))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let socket = format!(
+        "{}{}",
+        url.replacen("http", "ws", 1).trim_end_matches('/'),
+        PEER_LINK_PATH
+    );
+    let mut request = socket
+        .into_client_request()
+        .map_err(|error| Dialled::Failed(error.to_string()))?;
+    let bearer = axum::http::HeaderValue::from_str(&format!("Bearer {credential}"))
+        .map_err(|_| Dialled::Failed("Could not connect.".to_owned()))?;
+    request
+        .headers_mut()
+        .insert(axum::http::header::AUTHORIZATION, bearer);
+    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|error| Dialled::Failed(error.to_string()))?;
+    let stream: Box<dyn Io> = if secure {
+        use rustls_platform_verifier::ConfigVerifierExt as _;
+        let config = rustls::ClientConfig::with_platform_verifier()
+            .map_err(|error| Dialled::Failed(error.to_string()))?;
+        let name = rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|error| Dialled::Failed(error.to_string()))?;
+        Box::new(
+            tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(name, tcp)
+                .await
+                .map_err(|error| Dialled::Failed(error.to_string()))?,
+        )
+    } else {
+        Box::new(tcp)
+    };
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES));
+    match tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await {
+        Ok((socket, _)) => Ok(transport::split(socket)),
+        Err(WsError::Http(response)) => Err(Dialled::Refused(response.status().as_u16())),
+        Err(error) => Err(Dialled::Failed(error.to_string())),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

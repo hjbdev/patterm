@@ -13,9 +13,11 @@ mod events;
 mod figures;
 pub(crate) mod frontend;
 mod harnesses;
+mod hosts;
 mod mcp_servers;
 mod notifications;
 mod palette;
+mod peer;
 mod processes;
 mod projects;
 mod remote;
@@ -65,6 +67,7 @@ pub fn api_routes(route: &mut Router) {
     route.get("/session", session::show);
     route.post("/login", session::login);
     route.post("/logout", session::logout);
+    peer::routes(route);
     route.middleware(require_sign_in).group(|route| {
         route.get("/events", events::connect);
         route.post("/access/password", session::change_password);
@@ -89,6 +92,7 @@ pub fn api_routes(route: &mut Router) {
         figures::routes(route);
         secrets::routes(route);
         mcp_servers::routes(route);
+        hosts::routes(route);
     });
 }
 
@@ -149,7 +153,20 @@ pub async fn guard(
     request: Request,
     next: Next,
 ) -> laravel::Result<Response> {
-    if !allowed(&config, &request) {
+    let path = request.uri().path();
+    if path == crate::pairing::PEER_PAIR_PATH || path == crate::pairing::PEER_LINK_PATH {
+        // Another host, not a browser: no Origin and no fetch metadata.
+        if !allowed_peer(&config, &request) {
+            let mut response = Response::new(laravel::http::Json(
+                serde_json::json!({ "error": "Request origin is not allowed" }),
+            ))
+            .with_status(StatusCode::FORBIDDEN);
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(response);
+        }
+    } else if !allowed(&config, &request) {
         return Ok(error(
             StatusCode::FORBIDDEN,
             "Request origin is not allowed",
@@ -197,6 +214,12 @@ fn allowed(config: &ServerConfig, request: &Request) -> bool {
     allowed_host(config, request, &origins)
         && origin_ok
         && (request.header("sec-fetch-site") != Some("cross-site") || top_level_navigation(request))
+}
+
+fn allowed_peer(config: &ServerConfig, request: &Request) -> bool {
+    allowed_host(config, request, &config.allowed_origins())
+        && request.header(header::ORIGIN).is_none()
+        && request.header("sec-fetch-site").is_none()
 }
 
 fn allowed_host(config: &ServerConfig, request: &Request, origins: &[String]) -> bool {

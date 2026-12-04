@@ -86,6 +86,10 @@ pub async fn change_password(
         None => access::cleared_cookie(config.secure()),
     };
     sockets.close_all(PASSWORD_CHANGED, "Password changed");
+    // A password can lift or impose the pairing block.
+    let peers = laravel::resolve::<crate::pairing::Peers>().await?;
+    peers.refresh().await;
+    peers.wake_dialers();
     DataChanged {
         topics: vec![ChangeTopic::Settings],
     }

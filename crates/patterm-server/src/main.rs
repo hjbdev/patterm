@@ -29,6 +29,7 @@ use patterm_server::socket::Sockets;
 
 use patterm_server::browser::Browsers;
 use patterm_server::routines::Routines;
+use patterm_server::pairing::Peers;
 use patterm_server::terminals::{self, Terminals, frames};
 use patterm_server::timers::Timers;
 use patterm_server::updates::Updates;
@@ -230,6 +231,12 @@ async fn serve() -> anyhow::Result<u8> {
         .await
         .map_err(failed("the secrets proxy could not start"))?
         .context("the secrets proxy could not start")?;
+    // Paired hosts: dial outbound peers and send messages still waiting.
+    let peers = application.resolve::<Peers>().await;
+    application
+        .scope(async || peers.start().await)
+        .await
+        .map_err(failed("the paired host links could not start"))?;
 
     let router = application
         .clone()
@@ -301,6 +308,8 @@ async fn serve() -> anyhow::Result<u8> {
     }
     lifecycle.begin_stopping();
     mcp_socket.stop();
+    // Other hosts reconnect when this one returns.
+    peers.stop();
     // Commands holding secrets end with the server.
     secrets.runner.stop(|_| false);
     secret_proxy.stop().await;

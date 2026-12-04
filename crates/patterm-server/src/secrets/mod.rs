@@ -132,6 +132,12 @@ impl Secrets {
         }
     }
 
+    /// The vault, for other sealed columns such as a paired host's
+    /// credential.
+    pub fn vault(&self) -> &Vault {
+        &self.vault
+    }
+
     /// Whether the system keyring seals the vault key: never on the server.
     pub fn keyring_protected(&self) -> bool {
         false
