@@ -99,7 +99,9 @@ impl Loader<'_> {
         if !self.batches.contains_key(&owned) {
             let batch = match (self.live, key) {
                 (Some(agents), None) => {
-                    let snapshot = agents.snapshot(self.process_id).await?.snapshot;
+                    let mut snapshot = agents.snapshot(self.process_id).await?.snapshot;
+                    // Patterm's approvals are among what it waits on.
+                    agents.with_approvals(self.process_id, &mut snapshot).await;
                     let batch = Batch {
                         rows: text::rows(&snapshot.messages),
                         older: snapshot.history_cursor.clone(),

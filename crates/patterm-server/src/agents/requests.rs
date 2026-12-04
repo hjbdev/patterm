@@ -397,7 +397,9 @@ impl ParentRequests {
             return Err(stale());
         }
         let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
-        let current = agents.snapshot(process_id).await?.snapshot;
+        // Patterm's approvals wait beside the harness's requests.
+        let mut current = agents.snapshot(process_id).await?.snapshot;
+        agents.with_approvals(process_id, &mut current).await;
         if !self.is_current(offer_id).await? {
             return Err(stale());
         }
@@ -465,7 +467,8 @@ impl ParentRequests {
             return Err(conflict("A bot can't answer its own requests"));
         }
         let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
-        let current = agents.snapshot(process_id).await?.snapshot;
+        let mut current = agents.snapshot(process_id).await?.snapshot;
+        agents.with_approvals(process_id, &mut current).await;
         let now = agent(process_id).await?;
         if !now
             .as_ref()
