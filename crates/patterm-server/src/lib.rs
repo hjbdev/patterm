@@ -23,6 +23,7 @@ pub mod lifecycle;
 pub mod mcp;
 pub mod memory;
 pub mod notifications;
+pub mod onboarding;
 pub mod palette;
 pub mod paths;
 pub mod peer;

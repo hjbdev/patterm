@@ -1,17 +1,21 @@
 //! `GET` and `PUT /api/settings/{appearance,layout,sidebar,idle-compaction}`,
 //! and the status labels: `GET` and `POST /api/settings/status-labels`, and
 //! `DELETE /api/settings/status-labels/{id}`. A scope's tab layout: `GET`
-//! and `PUT /api/settings/tab-layouts/{scope}`.
+//! and `PUT /api/settings/tab-layouts/{scope}`. The Get started checklist:
+//! `GET /api/settings/onboarding?refresh=` and `PUT /api/settings/onboarding`.
 
 use laravel::http::Json;
 use laravel::routing::{Params, Router};
 use patterm_protocol::settings::{
     AppearanceSettings, IdleCompaction, IdleCompactionSettings, SidebarState, WorkspaceLayout,
 };
+use patterm_protocol::onboarding::{
+    OnboardingQuery, OnboardingStatus, OnboardingUpdated, UpdateOnboarding,
+};
 use patterm_protocol::status_labels::{SaveStatusLabel, StatusLabelSettings};
 use patterm_protocol::tab_layouts::{SaveTabLayout, StoredTabLayout};
 
-use super::ApiJson;
+use super::{ApiJson, ApiQuery};
 use crate::settings::{self, Setting};
 use crate::{status_labels, tab_layouts};
 
@@ -25,6 +29,8 @@ pub fn routes(route: &mut Router) {
     route.get("/settings/status-labels", status_labels);
     route.post("/settings/status-labels", save_status_label);
     route.delete("/settings/status-labels/{label}", delete_status_label);
+    route.get("/settings/onboarding", onboarding);
+    route.put("/settings/onboarding", update_onboarding);
     route.get("/settings/tab-layouts/{scope}", tab_layout);
     route.put("/settings/tab-layouts/{scope}", save_tab_layout);
     // Read with each harness's idle time; saved as the settings alone.
@@ -37,6 +43,18 @@ pub fn routes(route: &mut Router) {
 
 async fn idle_compaction() -> laravel::Result<Json<IdleCompaction>> {
     Ok(Json(crate::agents::compaction::describe().await?))
+}
+
+async fn onboarding(
+    ApiQuery(query): ApiQuery<OnboardingQuery>,
+) -> laravel::Result<Json<OnboardingStatus>> {
+    Ok(Json(crate::onboarding::status(query.refresh).await?))
+}
+
+async fn update_onboarding(
+    ApiJson(input): ApiJson<UpdateOnboarding>,
+) -> laravel::Result<Json<OnboardingUpdated>> {
+    Ok(Json(crate::onboarding::update(input.dismissed).await?))
 }
 
 async fn status_labels() -> laravel::Result<Json<StatusLabelSettings>> {

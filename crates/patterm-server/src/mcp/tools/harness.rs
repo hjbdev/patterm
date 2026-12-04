@@ -1,6 +1,7 @@
 //! Installed harnesses, their presets and models: `harness_list`,
 //! `harness_presets` and `harness_models` for agents, and the owner's
-//! hidden tools that scan, edit presets and refresh models.
+//! hidden tools that scan, edit presets and refresh models, and the Get
+//! started checklist's `onboarding_status` and `onboarding_update`.
 //! `harness_launch` and `opencode_service_restart` join with the session
 //! service.
 
@@ -48,6 +49,32 @@ pub fn register(registry: &mut Registry) {
                 crate::harnesses::discover(&environment).await
             },
         );
+
+    registry
+        .tool(
+            "onboarding_status",
+            "settings",
+            "Read the Get started checklist. refresh re-scans for agent CLIs first.",
+        )
+        .hidden()
+        // A refresh's discovery says when it changed the workbench.
+        .changes(&[])
+        .handle(async |_call: Call, args: OnboardingStatusInput| {
+            crate::onboarding::status(args.refresh.unwrap_or(false)).await
+        });
+
+    registry
+        .tool(
+            "onboarding_update",
+            "settings",
+            "Hide or restore the Get started checklist.",
+        )
+        .hidden()
+        // Saving says what it made stale itself.
+        .changes(&[])
+        .handle(async |_call: Call, args: OnboardingUpdateInput| {
+            crate::onboarding::update(args.dismissed).await
+        });
 
     registry
         .tool(
@@ -225,6 +252,18 @@ struct ImageArgs {
 }
 
 /// Every harness's choice, as the TypeScript tool required.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OnboardingStatusInput {
+    refresh: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OnboardingUpdateInput {
+    dismissed: bool,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct IdleCompactionInput {

@@ -19,6 +19,7 @@ pub mod harnesses;
 pub mod mcp;
 pub mod mcp_servers;
 pub mod notifications;
+pub mod onboarding;
 pub mod palette;
 pub mod processes;
 pub mod projects;

@@ -19,6 +19,7 @@ import type { AppearanceSettings, IdleCompaction, IdleCompactionSettings, Worksp
 import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs';
 import type { SearchQuery, SearchResponse } from './generated/search';
 import type { SessionSecrets } from './generated/secrets';
+import type { OnboardingStatus, OnboardingUpdated, UpdateOnboarding } from './generated/onboarding';
 import type { PinnedStatusLabel, SaveStatusLabel, StatusLabelSettings } from './generated/statusLabels';
 import type { SaveTabLayout, StoredTabLayout } from './generated/tabLayouts';
 import type {
@@ -119,6 +120,13 @@ export const statusLabelsApi = {
   // Adds a label, or edits the one `id` names.
   save: (input: SaveStatusLabel) => apiRequest<StatusLabelSettings>('POST', '/api/settings/status-labels', input),
   remove: (labelId: string) => apiRequest<StatusLabelSettings>('DELETE', `/api/settings/status-labels/${id(labelId)}`)
+};
+
+// The Get started checklist. A refresh reads the shell's environment again
+// and scans for agent CLIs first.
+export const onboardingApi = {
+  status: (refresh = false) => apiRequest<OnboardingStatus>('GET', `/api/settings/onboarding${refresh ? '?refresh=true' : ''}`),
+  update: (input: UpdateOnboarding) => apiRequest<OnboardingUpdated>('PUT', '/api/settings/onboarding', input)
 };
 
 // The owner's tab layouts, one per scope. A save names the revision it
