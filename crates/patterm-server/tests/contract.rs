@@ -3128,6 +3128,9 @@ async fn auto_summary_native_import_redaction_order() {
     let cached = "FixtureVaultSegment";
     let suffix = "SyntheticRemainderXYZ";
     let plain = "A plain goal with no credentials.";
+    let historical_escape = format!("{prefix}\u{1b}[REDACTED]{suffix}");
+    let adjacent = "\u{1b}[31m Authorization: Bearer QaRSuffix\u{1b}[0m".to_owned();
+    let plain_control = format!("\u{1b}[31m {plain}\u{1b}[0m");
     let cases = [
         ("contiguous", format!("{prefix}{cached}{suffix}")),
         ("split", format!("{prefix}\u{7}{cached}{suffix}")),
@@ -3136,8 +3139,14 @@ async fn auto_summary_native_import_redaction_order() {
             format!("prefix {prefix}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 suffix"),
         ),
         ("historical", format!("{prefix}[REDACTED]{suffix}")),
+        ("historical_escape", historical_escape.clone()),
         ("bearer", format!("Authorization: Bearer Qin{cached}Tail")),
         ("named", format!("apiKey = \"Qin{cached}Tail\"")),
+        (
+            "colour",
+            format!("Authorization: Bearer QaR\u{1b}[31m{suffix}\u{1b}[0m"),
+        ),
+        ("adjacent", adjacent.clone()),
         (
             "mixed",
             format!(
@@ -3145,6 +3154,7 @@ async fn auto_summary_native_import_redaction_order() {
             ),
         ),
         ("plain", plain.to_owned()),
+        ("plain_control", plain_control.clone()),
     ];
 
     let root = tempfile::tempdir().expect("source root");
@@ -3199,7 +3209,7 @@ async fn auto_summary_native_import_redaction_order() {
         .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
         .await
         .expect("native import");
-    assert_eq!(outcome.totals.conversations_imported, 8);
+    assert_eq!(outcome.totals.conversations_imported, 12);
     let again = history
         .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
         .await
@@ -3226,7 +3236,11 @@ async fn auto_summary_native_import_redaction_order() {
             "named",
             "mixed",
             "historical",
+            "historical_escape",
+            "colour",
+            "adjacent",
             "plain",
+            "plain_control",
         ] {
             let text: String = laravel::db::sqlx::query_scalar(query)
                 .bind(name)
@@ -3240,7 +3254,13 @@ async fn auto_summary_native_import_redaction_order() {
                     assert!(!text.contains("ABCDEFGHI"), "{text}");
                 }
                 "historical" => assert_eq!(text, format!("{prefix}[REDACTED]{suffix}")),
+                "historical_escape" => assert_eq!(text, historical_escape),
+                "colour" => assert_eq!(text, "[REDACTED]"),
+                "adjacent" => {
+                    assert_eq!(text, "\u{1b}[31m Authorization: Bearer [REDACTED]\u{1b}[0m");
+                }
                 "plain" => assert_eq!(text, plain),
+                "plain_control" => assert_eq!(text, plain_control),
                 _ => assert_eq!(text, "[REDACTED]"),
             }
         }
@@ -3279,7 +3299,7 @@ async fn auto_summary_native_import_redaction_order() {
                 .first_user_text(&conversation, &mask)
                 .await
                 .expect("owner goal");
-            if *name == "plain" {
+            if *name == "plain" || *name == "plain_control" {
                 assert!(batch.text().contains(plain), "{}", batch.text());
                 assert_eq!(goal.as_deref(), Some(plain));
                 continue;

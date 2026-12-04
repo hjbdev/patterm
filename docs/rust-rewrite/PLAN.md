@@ -390,14 +390,18 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   literal replacement. Any pattern whose full match, including a preserved
   structural prefix, overlaps a known value withholds that stored field; a
   known value that is exactly the whole secret portion keeps the ordinary mask
-  and prefix. Cleanup that joins a credential the raw text did not expose
-  also withholds the field, independently of any other raw credential in it,
-  and the final check scans both rendered and cleaned-rendered text for an
+  and prefix. Cleanup must not add or lengthen a confidential capture: when a
+  control changes text, every confidential slice from `clean(raw)` must match
+  one from the untouched raw, so a colour delimiter inside a token withholds
+  the field while escapes or whitespace outside it leave storage unchanged.
+  The final check scans both rendered and cleaned-rendered text for an
   unmasked capture, treating only the fixed `[REDACTED]` placeholder as
   already masked. Ordinary pattern-only redaction is unchanged. Legacy
-  standalone importer bytes stay untouched. Already-redacted History rows
-  whose original cannot be proved safe withhold stored `[REDACTED]` marker
-  rows from page and owner goal, without a new schema or storing raw text.
+  standalone importer bytes stay untouched.
+- Page and owner-goal masking check the untouched stored row for the legacy
+  `[REDACTED]` marker before projection, so ANSI stripping cannot consume part
+  of the mark and expose a credential suffix. A marked row is withheld from
+  both reads, without a new schema or storing raw text.
 - Drop shaped-empty optional title and status fields; the required summary keeps
   the fixed empty-result error, and memory fields may be empty. The exact UTF-8
   and escaped envelope/page limits still fail closed after masking; bounded

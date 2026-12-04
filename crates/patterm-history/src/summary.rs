@@ -97,10 +97,17 @@ impl SummaryMask {
         String::new()
     }
 
+    /// A stored row whose untouched text still carries the legacy marker
+    /// cannot prove redaction ordering once projection can consume part of
+    /// it, so both page and owner goal withhold it.
+    pub(crate) fn marker_hit(&self, raw: &str, source: &str) -> bool {
+        raw.contains(crate::redact::REDACTED) || source.contains(crate::redact::REDACTED)
+    }
+
     /// A same-byte-length row with every known span replaced, so slicing can
     /// never split a known value and logical source offsets do not move.
     pub(crate) fn mask_row(&self, raw: &str, source: &str) -> String {
-        if self.pattern_hit(raw, source) || source.contains(crate::redact::REDACTED) {
+        if self.pattern_hit(raw, source) || self.marker_hit(raw, source) {
             return self.withheld(source.len());
         }
         let text = source;
@@ -376,8 +383,7 @@ impl SummarySnapshot {
         let Some(normalized) = self.normalized(&row) else {
             return Ok(None);
         };
-        if mask.pattern_hit(&row.text, &normalized) || normalized.contains(crate::redact::REDACTED)
-        {
+        if mask.pattern_hit(&row.text, &normalized) || mask.marker_hit(&row.text, &normalized) {
             return Ok(None);
         }
         Ok(Some(normalized))

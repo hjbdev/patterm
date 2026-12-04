@@ -204,12 +204,37 @@ impl Redactor {
         false
     }
 
+    /// Whether cleanup adds or lengthens a confidential capture. Escapes or
+    /// whitespace outside a credential leave the slices equal; a delimiter
+    /// inside a token changes the capture and is withheld.
+    fn clean_preserves_captures(&self, raw: &str, clean: &str) -> bool {
+        let Ok(raw_spans) = pattern_spans(raw) else {
+            return false;
+        };
+        let Ok(clean_spans) = pattern_spans(clean) else {
+            return false;
+        };
+        let mut raw_slices: Vec<&str> = raw_spans
+            .into_iter()
+            .map(|(start, end)| &raw[start..end])
+            .collect();
+        for (start, end) in clean_spans {
+            let slice = &clean[start..end];
+            let Some(index) = raw_slices.iter().position(|existing| *existing == slice) else {
+                return false;
+            };
+            raw_slices.swap_remove(index);
+        }
+        true
+    }
+
     /// Native import redaction. Before known values can break a credential
     /// pattern, scan the untouched raw and control-cleaned text. Fields are
     /// withheld whole when a known value would break a pattern, when cleanup
-    /// joins a credential the raw text did not expose, or when any unmasked
-    /// credential span remains after normal redaction. Ordinary pattern-only
-    /// redaction, including preserved named/bearer prefixes, is unchanged.
+    /// adds or lengthens a credential capture the raw text did not expose, or
+    /// when any unmasked credential span remains after normal redaction.
+    /// Ordinary pattern-only redaction, including preserved named/bearer
+    /// prefixes, is unchanged.
     pub(crate) fn redact_native(&self, input: Option<&str>, cap: usize) -> Redacted {
         let Some(raw) = input else {
             return self.redact_and_cap(None, cap);
@@ -222,12 +247,7 @@ impl Redactor {
         if self.patterns_overlap_known(raw) || self.patterns_overlap_known(&clean) {
             return withheld();
         }
-        // Mask what raw already exposes, then clean. Anything a pattern still
-        // matches was joined by control removal and was never masked.
-        let Ok((masked, _)) = apply_patterns(raw.to_owned(), 0) else {
-            return withheld();
-        };
-        if self.patterns_match_unmasked(&crate::prose::clean(&masked)) {
+        if clean != raw && !self.clean_preserves_captures(raw, &clean) {
             return withheld();
         }
         let redacted = self.redact_and_cap(Some(raw), cap);
@@ -590,6 +610,25 @@ mod tests {
         assert_eq!(
             known.redact_native(Some(plain), MESSAGE_TEXT_CAP).text,
             plain
+        );
+
+        // A colour delimiter inside a Bearer token lengthens the cleaned
+        // capture past the raw one, so the field is withheld.
+        let colour = "Authorization: Bearer QaR\u{1b}[31mSyntheticRemainderXYZ\u{1b}[0m";
+        assert_eq!(
+            Redactor::default()
+                .redact_native(Some(colour), MESSAGE_TEXT_CAP)
+                .text,
+            REDACTED
+        );
+        // An escape outside the token leaves the captures equal and only the
+        // token is masked.
+        let adjacent = "\u{1b}[31m Authorization: Bearer QaRSuffix\u{1b}[0m";
+        assert_eq!(
+            Redactor::default()
+                .redact_native(Some(adjacent), MESSAGE_TEXT_CAP)
+                .text,
+            "\u{1b}[31m Authorization: Bearer [REDACTED]\u{1b}[0m"
         );
     }
 
