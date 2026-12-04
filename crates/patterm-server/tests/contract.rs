@@ -3199,6 +3199,9 @@ async fn a_settled_turn_flushes_its_provider_into_history() {
     running.stop().await;
 }
 
+/// A relayed resumable history read terminates at the receiving owner's own
+/// history handler, even with a bilateral link that the old fallback would
+/// have used to relay it onward. The owner path stays local.
 #[tokio::test]
 async fn a_relayed_history_request_terminates_at_the_receiving_router() {
     let server = server(None).await;
@@ -3243,6 +3246,22 @@ async fn a_relayed_history_request_terminates_at_the_receiving_router() {
         &home,
         &root,
     );
+    // One pasted image, so the media list and bytes round trip through the
+    // receiving handlers.
+    {
+        use std::io::Write as _;
+        let transcript =
+            home.join(".claude/projects/-fixture-alpha/aaaaaaaa-0000-4000-8000-000000000001.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .expect("alpha transcript");
+        writeln!(
+            file,
+            r#"{{"sessionId":"aaaaaaaa-0000-4000-8000-000000000001","cwd":"{root}/alpha","version":"2.1.0","gitBranch":"main","userType":"external","type":"user","uuid":"a5","parentUuid":"a4","promptId":"p2","timestamp":"2099-01-03T09:04:00.000Z","message":{{"role":"user","content":[{{"type":"text","text":"Here is the screenshot"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}}}}]}}}}"#
+        )
+        .expect("append image");
+    }
     let data_dir = server._data.path().to_path_buf();
     let history = server
         .app
@@ -3327,6 +3346,112 @@ async fn a_relayed_history_request_terminates_at_the_receiving_router() {
         .await
         .expect("the receiving local search runs");
     assert!(search["conversations"].is_array(), "{search}");
+    let families = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": "/api/projects/project_alpha/history/families",
+                    "query": { "provider": "codex", "limit": "40", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local families run");
+    assert!(
+        families["conversations"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{families}"
+    );
+    let conversation_id = list["conversations"][0]["id"]
+        .as_str()
+        .expect("a conversation id");
+    let conversation = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": format!("/api/history/conversations/{conversation_id}"),
+                    "query": { "limit": "20", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local conversation runs");
+    assert_eq!(conversation["conversation"]["id"], conversation_id);
+    assert!(conversation["messages"].is_array(), "{conversation}");
+    let media = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": "/api/projects/project_alpha/media",
+                    "query": { "limit": "48", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local media list runs");
+    assert!(
+        !media["items"].as_array().expect("media items").is_empty(),
+        "{media}"
+    );
+    let media_hash = media["items"][0]["sha256"].as_str().expect("a media hash");
+    let media_data = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": format!("/api/projects/project_alpha/media/{media_hash}")
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local media bytes run");
+    assert_eq!(media_data["mime"], "image/png");
+    assert!(!media_data["data"].as_str().unwrap_or_default().is_empty());
+    let anchor = conversation["messages"][0]["id"]
+        .as_str()
+        .expect("a message id");
+    let anchored = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": format!("/api/history/conversations/{conversation_id}"),
+                    "query": { "anchor_message_id": anchor, "limit": "20", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving anchored conversation runs");
+    assert!(
+        anchored["messages"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == anchor)),
+        "{anchored}"
+    );
     // An ordinary owner request has no Relayed marker and still reaches the
     // same local handler.
     let owner: serde_json::Value = server

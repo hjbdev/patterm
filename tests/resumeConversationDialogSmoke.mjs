@@ -21,7 +21,19 @@ const flush = async () => { await new Promise((resolve) => setImmediate(resolve)
 const apiOutput = path.resolve('dist/tests/history-api-transport-fixture.cjs');
 await build({ entryPoints: ['resources/js/api/client.ts'], outfile: apiOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error' });
 const api = createRequire(import.meta.url)(apiOutput);
-test.after(() => fs.unlinkSync(apiOutput));
+const projectOutput = path.resolve('dist/tests/history-project-fixture.cjs');
+await build({
+  stdin: { contents: "export { historyReadProjectId } from './resources/js/lib/historyProject';", resolveDir: process.cwd() },
+  outfile: projectOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error'
+});
+const { historyReadProjectId } = createRequire(import.meta.url)(projectOutput);
+const mediaOutput = path.resolve('dist/tests/history-media-fixture.cjs');
+await build({
+  stdin: { contents: "export { mediaGallery } from './resources/js/lib/media';", resolveDir: process.cwd() },
+  outfile: mediaOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error'
+});
+const { mediaGallery } = createRequire(import.meta.url)(mediaOutput);
+test.after(() => { fs.unlinkSync(apiOutput); fs.unlinkSync(projectOutput); fs.unlinkSync(mediaOutput); });
 
 function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi = true, projectId = 'project_a', processId = 'process_self' } = {}) {
   const calls = [];
@@ -149,6 +161,70 @@ test('the API client keeps one transport per backend and never replays', async (
     assert.ok(urls.includes('/api/settings/telemetry'));
     assert.ok(urls.includes('/api/telemetry/record'));
     assert.ok(urls.includes('/api/telemetry/feedback'));
+  } finally {
+    globalThis.window = original.window;
+    globalThis.fetch = original.fetch;
+  }
+});
+
+test('a history page names a linked peer only from an explicit host', () => {
+  const projects = [{ project: { id: 'project_local', remotes: [
+    { host: 'workstation', projectId: 'workstation:project_remote' },
+    { host: 'server', projectId: 'server:project_other' }
+  ] } }];
+  assert.equal(historyReadProjectId(projects, 'workstation:project_direct', 'server'), 'workstation:project_direct');
+  assert.equal(historyReadProjectId(projects, 'project_local', null), 'project_local');
+  assert.equal(historyReadProjectId(projects, 'project_local', 'workstation'), 'workstation:project_remote');
+  assert.equal(historyReadProjectId(projects, 'project_local', 'server'), 'server:project_other');
+  assert.equal(historyReadProjectId(projects, 'project_local', 'other'), null);
+});
+
+test('media gallery scopes a raw legacy conversation from the qualified read', () => {
+  const raw = { conversationId: 'conversation_1', messageId: 'message_1', sha256: 'b'.repeat(64), name: 'shot.png', conversationTitle: 'Remote title' };
+  const remote = mediaGallery([raw], 'project_local', 'workstation', 'workstation:project_remote');
+  assert.equal(remote[0].to.params.projectId, 'project_local', 'the local navigation project stays');
+  assert.equal(remote[0].to.query.conversation, 'workstation:conversation_1', 'the read host scopes a raw legacy ID');
+  assert.equal(remote[0].to.query.message, 'message_1', 'a message anchor stays conversation-local');
+  assert.equal(remote[0].to.query.host, 'workstation', 'the explicit navigation host stays');
+  assert.equal(remote[0].name, 'shot.png');
+  const prequalified = mediaGallery([{ ...raw, conversationId: 'workstation:conversation_1' }], 'project_local', 'workstation', 'workstation:project_remote');
+  assert.equal(prequalified[0].to.query.conversation, 'workstation:conversation_1', 'a prequalified conversation is preserved');
+  const local = mediaGallery([raw], 'project_local', null, 'project_local');
+  assert.equal(local[0].to.query.conversation, 'conversation_1', 'a local read stays local');
+  assert.equal(local[0].to.query.host, undefined);
+});
+
+test('history page reads choose typed or host tools by backend', async () => {
+  const original = { window: globalThis.window, fetch: globalThis.fetch };
+  const calls = [];
+  const urls = [];
+  const sha = 'a'.repeat(64);
+  try {
+    globalThis.window = { patterm: {
+      typedApi: false,
+      call: async (tool, args) => { calls.push({ tool, args }); return { conversations: [], conversation: null, messages: [], items: [] }; }
+    } };
+    globalThis.fetch = async (url) => { urls.push(String(url)); return { ok: false, status: 404, json: async () => ({ message: 'Not found' }) }; };
+    await api.historyApi.families('workstation:project_a', { limit: 1 });
+    await api.historyApi.conversation('workstation:conversation_1', { anchor_message_id: 'message_1' });
+    await api.historyApi.media('workstation:project_a', { limit: 1 });
+    await api.historyApi.mediaData('workstation:project_a', sha);
+    assert.deepEqual(calls.map((call) => call.tool), ['history_families', 'history_get', 'media_list', 'media_get']);
+    assert.deepEqual(urls, [], 'a TypeScript page must not touch typed page reads');
+    calls.length = 0;
+    urls.length = 0;
+    globalThis.window.patterm.typedApi = true;
+    globalThis.fetch = async (url) => { urls.push(String(url)); return { ok: true, status: 200, json: async () => ({}) }; };
+    await api.historyApi.families('workstation:project_a', { limit: 1 });
+    await api.historyApi.conversation('workstation:conversation_1', { anchor_message_id: 'message_1' });
+    await api.historyApi.media('workstation:project_a', { limit: 1 });
+    await api.historyApi.mediaData('workstation:project_a', sha);
+    assert.deepEqual(calls, [], 'a Rust page must not use the host tools');
+    assert.equal(urls.length, 4);
+    assert.ok(urls.some((url) => url.includes('/api/projects/workstation%3Aproject_a/history/families')));
+    assert.ok(urls.some((url) => url.includes('/api/history/conversations/workstation%3Aconversation_1')));
+    assert.ok(urls.some((url) => url.includes('/api/projects/workstation%3Aproject_a/media?')));
+    assert.ok(urls.some((url) => url.includes(`/api/projects/workstation%3Aproject_a/media/${sha}`)));
   } finally {
     globalThis.window = original.window;
     globalThis.fetch = original.fetch;
