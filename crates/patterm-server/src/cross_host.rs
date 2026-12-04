@@ -464,6 +464,11 @@ pub async fn send(
     remote_project(&target.host_id, &sender.project_id).await?;
     let message_id = format!("pmsg_{}", laravel::str::uuid());
     let stamp = now_iso();
+    // The waiter is in place before the row can reach the worker, so no
+    // try of it finishes unseen.
+    let worker = worker(peers, &target.host_id);
+    let mut progress = worker.progress.subscribe();
+    let waiter = Waiter::new(&worker, &message_id);
     // The link is checked in the same writer transaction as the insert, so
     // an unpair either settles this message or comes first and refuses it.
     let enqueued = db::transaction(async |_| {
@@ -553,19 +558,17 @@ pub async fn send(
             )));
         }
     }
-    let worker = worker(peers, &target.host_id);
-    let mut progress = worker.progress.subscribe();
-    let waiter = Waiter::new(&worker, &message_id);
     worker.wake.notify_one();
     let deadline = tokio::time::Instant::now() + MESSAGE_TIMEOUT + Duration::from_secs(5);
     // Its first try's outcome, once that try has finished, unless it waits
     // behind a head that failed or the host is offline.
     let (status, error) = loop {
+        // The marks first, then the row: a try that finished before the
+        // read has committed its outcome by then.
+        let tried = waiter.tried();
+        let stalled = worker.stalled.load(Ordering::Relaxed);
         let (status, error, _) = out_state(&message_id).await?;
-        if status != MessageStatus::Queued
-            || waiter.tried()
-            || !peers.connected(&target.host_id)
-            || worker.stalled.load(Ordering::Relaxed)
+        if status != MessageStatus::Queued || tried || stalled || !peers.connected(&target.host_id)
         {
             break (status, error);
         }
