@@ -112,8 +112,9 @@ pub async fn snooze_agent(process_id: &str, reminder: Option<&str>) -> laravel::
 }
 
 /// Wakes it now and drops the reminder, which the user has just seen. An
-/// agent already awake with nothing to dismiss is fine; one snoozed again
-/// since it was read is a conflict, as that newer snooze stays.
+/// agent already awake with nothing to dismiss is fine. A snooze that
+/// changed after it was read, by a newer snooze or by an automatic wake
+/// that kept the reminder, is a conflict: the change stays.
 pub async fn unsnooze_agent(process_id: &str) -> laravel::Result<()> {
     let Some(process) = process(process_id).await? else {
         return Ok(());
@@ -136,7 +137,7 @@ pub async fn unsnooze_agent(process_id: &str) -> laravel::Result<()> {
     if cleared == 0 {
         return Err(laravel::abort_with(
             laravel::http::StatusCode::CONFLICT,
-            "The agent was snoozed again meanwhile; it is still snoozed",
+            "The agent’s snooze changed before this request could clear it",
         ));
     }
     workbench_changed().await
