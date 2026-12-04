@@ -304,6 +304,14 @@ impl Agents {
     /// The conversation with Patterm's held prompts in its queue.
     pub async fn conversation(&self, process_id: &str) -> laravel::Result<AgentConversation> {
         let subscribed = self.snapshot(process_id).await?;
+        // A hibernated agent's saved snapshot would repeat old windows; its
+        // future live snapshots record them.
+        if !self.is_hibernated(process_id)
+            && let Some(session_id) = self.session_of(process_id)
+        {
+            self.record_snapshot_limits(&session_id, &subscribed.snapshot)
+                .await;
+        }
         let mut snapshot = subscribed.snapshot;
         self.with_approvals(process_id, &mut snapshot).await;
         let held = self.held_queue(process_id).await?;
