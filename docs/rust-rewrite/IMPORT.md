@@ -58,7 +58,7 @@ tables instead of failing.
 | **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, integrated_held_prompts, todo_leases (all below) |
 | **Rebuild** | app_artifacts_fts and its row map (from content, in bounded commits), migrations (the source ledger is recorded in the report), sqlite_sequence, sqlite_stat1, harness_installations (rediscovered on the host) |
 | **Drop if empty, otherwise refuse** | the legacy history tables (conversation_deletions, conversation_import_batches, conversation_import_files, conversation_import_watermarks, conversation_messages, conversations), diff_snapshots, revisions |
-| **Seam: rows exist, owner unmerged** | Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages. Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. Bots A2 (000600): assistant_inbox. Bots B (000610): `discord-tokens.json`, sealed into bot_discord_tokens. Auto summaries (process_4677): auto_summary_enrollments, auto_summary_memory, and the processes auto_summary* and auto_status columns. Attention batch (000650–699): push_subscriptions, projects.snoozed_until, processes.snooze_reminder and snoozed_at |
+| **Seam: rows exist, owner unmerged** | Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages. Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. Bots A2 (000600): assistant_inbox. Bots B (000610): `discord-tokens.json`, sealed into bot_discord_tokens. Auto summaries (process_4677): auto_summary_enrollments, auto_summary_memory, and the processes auto_summary* and auto_status columns. Attention batch (000660): push_subscriptions |
 
 Each seam is filled in as its migrations land. It takes the PLAN treatment
 from DISPOSITION and is verified the same way as every other table.
@@ -230,5 +230,16 @@ unchanged, and the minted UUID matched an independent derivation. Sealed
 values: 31 MCP credential columns, 1 header map; all 7 `session_secrets`
 ciphertexts opened, and the 55 plaintext secret values checked appeared
 nowhere in the staged files. 18 seams hold data.
+
+**Snooze columns carried** (4 Dec, on integration 239bd213, after snooze
+merged): `projects.snoozed_until`, `processes.snoozed_at` and
+`snooze_reminder` are no longer seams. A fresh copy ran in 41 s with the
+same counts, push_subscriptions still a seam (1 row). The live copy has no
+snooze values, so a scratch copy was seeded with 2 snoozed projects, 3
+snoozed running agents and 2 woken ones with reminders: all came through as
+they were, the 3 agents marked exited, and projects and processes matched
+their digests. Like TypeScript's reboot reconcile, the import leaves an
+exited agent's snooze alone; the workbench shows `snoozedAt` only while it
+runs.
 
 A mismatch between an expected and actual count fails verification.

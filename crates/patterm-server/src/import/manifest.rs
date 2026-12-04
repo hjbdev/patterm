@@ -42,7 +42,7 @@ const PAIRING: &str = "pairing (patterm/rr-m7-pairing)";
 const USAGE: &str = "usage (patterm/rr-m7-usage)";
 const BOTS_A2: &str = "bots A2 (patterm/rr-m7-bots-a2)";
 const AUTO_SUMMARIES: &str = "auto summaries (process_4677, after terminal bounds)";
-const ATTENTION: &str = "attention batch: snooze and Web Push (migrations 000650-000699)";
+const ATTENTION: &str = "attention batch: Web Push (migration 000660)";
 
 /// Every `app.db` table the TypeScript schema has, by name.
 pub const TABLES: &[(&str, Table)] = &[
@@ -132,22 +132,18 @@ pub const TABLES: &[(&str, Table)] = &[
 
 /// Source columns the Rust schema doesn't have yet, by table. Each is a
 /// seam: empty (null, or its declared default) everywhere is fine.
-pub const SEAM_COLUMNS: &[(&str, &[&str], &str)] = &[
-    ("projects", &["snoozed_until"], ATTENTION),
-    (
-        "processes",
-        &[
-            "auto_status",
-            "auto_summary",
-            "auto_summary_at",
-            "auto_summary_coverage",
-            "auto_summary_model",
-            "auto_summary_provider",
-        ],
-        AUTO_SUMMARIES,
-    ),
-    ("processes", &["snooze_reminder", "snoozed_at"], ATTENTION),
-];
+pub const SEAM_COLUMNS: &[(&str, &[&str], &str)] = &[(
+    "processes",
+    &[
+        "auto_status",
+        "auto_summary",
+        "auto_summary_at",
+        "auto_summary_coverage",
+        "auto_summary_model",
+        "auto_summary_provider",
+    ],
+    AUTO_SUMMARIES,
+)];
 
 /// Rows a rebuild rewrites, by table, key column and key: they are left out
 /// of both sides of the table's digest and count.
