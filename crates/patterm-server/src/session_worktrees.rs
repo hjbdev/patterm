@@ -6,66 +6,13 @@ use laravel::db;
 use serde::Serialize;
 use serde_json::json;
 
+pub use crate::context::ContextActor;
 use crate::database::{APP, APP_READ};
-use crate::mcp::callers::is_user_project;
-use crate::mcp::{Caller, refused};
+use crate::mcp::refused;
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
 const MAX_LINKED: i64 = 10;
-
-/// Who changes a session's links, and in which project.
-#[derive(Clone, Debug)]
-pub struct ContextActor {
-    pub project_id: String,
-    /// The calling agent's session, `None` for the owner and for the
-    /// assistant, which has no session in the project it works in.
-    pub session_id: Option<String>,
-    /// The agent's session, or `user`.
-    pub actor_id: String,
-}
-
-impl ContextActor {
-    /// The project an agent's context call works in: its own, a workspace
-    /// project the assistant or a workspace routine names, or a user
-    /// project in a bot's purview. Only in its own does it act as its
-    /// session.
-    pub async fn of(caller: &Caller, project_id: Option<&str>) -> laravel::Result<Self> {
-        let unlinked = |project_id: &str| Self {
-            project_id: project_id.to_owned(),
-            session_id: None,
-            actor_id: caller.session_id.clone(),
-        };
-        if caller.has_workspace_scope() {
-            let who = if caller.session_role == "routine" {
-                "A workspace routine"
-            } else {
-                "The assistant"
-            };
-            return match project_id {
-                Some(project_id) if is_user_project(project_id).await? => Ok(unlinked(project_id)),
-                _ => Err(refused(format!("{who} must pass a workspace project_id"))),
-            };
-        }
-        match project_id {
-            Some(project_id) if project_id != caller.project_id && caller.is_bot() => {
-                if caller.purview_allows(project_id).await? {
-                    Ok(unlinked(project_id))
-                } else {
-                    Err(refused("Project is outside this bot's projects"))
-                }
-            }
-            Some(project_id) if project_id != caller.project_id => {
-                Err(refused("Project is outside the caller scope"))
-            }
-            _ => Ok(Self {
-                project_id: caller.project_id.clone(),
-                session_id: Some(caller.session_id.clone()),
-                actor_id: caller.session_id.clone(),
-            }),
-        }
-    }
-}
 
 #[derive(Debug, Serialize)]
 pub struct Attachment {
@@ -174,6 +121,19 @@ pub async fn link_agent_worktree(
     })
 }
 
+impl From<SessionWorktree> for patterm_protocol::context::SessionWorktree {
+    fn from(row: SessionWorktree) -> Self {
+        Self {
+            id: row.id,
+            branch: row.branch,
+            worktree_path: row.worktree_path,
+            repo_path: row.repo_path,
+            linked_at: row.linked_at,
+            own: row.own,
+        }
+    }
+}
+
 /// The session's own worktree first, then the ones it linked, oldest first.
 pub async fn list(session_id: &str) -> laravel::Result<Vec<SessionWorktree>> {
     let own = db::connection(APP_READ)?
@@ -222,20 +182,6 @@ pub async fn default_worktree_id(session_id: Option<&str>) -> laravel::Result<St
                 "This session has no worktree. Pass worktree_id, or link one with worktree_attach.",
             )
         })
-}
-
-/// The session must be in the actor's project.
-pub async fn require_session(actor: &ContextActor, session_id: &str) -> laravel::Result<()> {
-    let found: Option<i64> = db::connection(APP_READ)?
-        .query("select 1 from sessions where id = ? and project_id = ?")
-        .bind(session_id)
-        .bind(&actor.project_id)
-        .scalar()
-        .await?;
-    match found {
-        Some(_) => Ok(()),
-        None => Err(refused("sessions record not found in this project")),
-    }
 }
 
 /// Both records must be in the actor's project. True when the worktree is

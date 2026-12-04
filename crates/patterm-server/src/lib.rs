@@ -4,6 +4,7 @@
 pub mod access;
 pub mod backup;
 pub mod config;
+pub mod context;
 pub mod database;
 pub mod diffs;
 pub mod directories;

@@ -31,6 +31,43 @@ const TUNING: [(&str, &str); 3] = [
     ("temp_store", "MEMORY"),
 ];
 
+/// For migrations: the triggers that count each insert, update and delete
+/// on `$table` in its project's `context_revision`, which clients watch to
+/// reload project context. `$new` and `$old` find the project.
+macro_rules! revision_triggers {
+    ($table:ident, $new:literal, $old:literal) => {
+        [
+            concat!(
+                "create trigger context_revision_",
+                stringify!($table),
+                "_insert after insert on ",
+                stringify!($table),
+                " begin update projects set context_revision = context_revision + 1 where id = ",
+                $new,
+                "; end"
+            ),
+            concat!(
+                "create trigger context_revision_",
+                stringify!($table),
+                "_update after update on ",
+                stringify!($table),
+                " begin update projects set context_revision = context_revision + 1 where id = ",
+                $new,
+                "; end"
+            ),
+            concat!(
+                "create trigger context_revision_",
+                stringify!($table),
+                "_delete after delete on ",
+                stringify!($table),
+                " begin update projects set context_revision = context_revision + 1 where id = ",
+                $old,
+                "; end"
+            ),
+        ]
+    };
+}
+
 pub fn migrations() -> Migrations {
     db::migrations!("database/migrations")
 }

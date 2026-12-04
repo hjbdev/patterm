@@ -125,6 +125,20 @@ fn export_bindings() {
             timers::SetTimer,
             uploads::UploadQuery,
             uploads::Uploaded,
+            context::Page<context::Todo>,
+            context::TodoStatus,
+            context::TodoPriority,
+            context::Todo,
+            context::TodoBlocker,
+            context::TodoLease,
+            context::LeaseGrant,
+            context::ScratchpadStatus,
+            context::Scratchpad,
+            context::Reference,
+            context::Decision,
+            context::StoredDecision,
+            context::SessionWorktree,
+            context::SessionContext,
         ]
     );
 

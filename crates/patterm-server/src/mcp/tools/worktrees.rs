@@ -54,7 +54,7 @@ pub fn register(registry: &mut Registry) {
             "worktree",
             "Link a project worktree to a session so it is listed with that session and its diff can be reviewed. Agents may omit session_id for their own session. Repeated attachment is idempotent; a session links at most 10 worktrees. worktree_create and worktree_link already link the worktree to the calling agent.",
         )
-        .usage(super::context::NOTES)
+        .usage(crate::context::operations::NOTES)
         .changes(&[ChangeTopic::Context])
         .handle(async |call: Call, args: Attach| attach(call, args, false).await);
     registry
@@ -63,7 +63,7 @@ pub fn register(registry: &mut Registry) {
             "worktree",
             "Unlink a worktree from a session without changing its files, branch, or project registration. Agents may omit session_id for their own session. A session's own working directory cannot be detached.",
         )
-        .usage(super::context::NOTES)
+        .usage(crate::context::operations::NOTES)
         .destructive()
         .changes(&[ChangeTopic::Context])
         .handle(async |call: Call, args: Attach| attach(call, args, true).await);

@@ -1,0 +1,223 @@
+//! Project context: the todos, scratchpads, references and decisions that
+//! coordinate work in a project without owning its agents or processes.
+//! Agents reach them through the context tools; the owner through `POST
+//! /api/projects/{id}/context/{operation}`. Both run [`operations`].
+//!
+//! Every record belongs to one project, and everything a call names must
+//! be in the caller's. Edits and deletions carry the revision they were
+//! read at.
+
+pub mod decisions;
+pub mod operations;
+pub mod references;
+pub mod scratchpads;
+pub mod todos;
+
+use laravel::db;
+use laravel::time::Timestamp;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::database::APP;
+use crate::mcp::callers::is_user_project;
+use crate::mcp::{Caller, refused};
+use crate::timeline::{Actor, ActorKind, TimelineEvent};
+
+/// Who makes a context call, and in which project.
+#[derive(Clone, Debug)]
+pub struct ContextActor {
+    pub project_id: String,
+    /// The calling agent's session, `None` for the owner and for the
+    /// assistant, which has no session in the project it works in.
+    pub session_id: Option<String>,
+    /// The agent's session, or `user`.
+    pub actor_id: String,
+}
+
+impl ContextActor {
+    /// The project an agent's context call works in: its own, a workspace
+    /// project the assistant or a workspace routine names, or a user
+    /// project in a bot's purview. Only in its own does it act as its
+    /// session.
+    pub async fn of(caller: &Caller, project_id: Option<&str>) -> laravel::Result<Self> {
+        let unlinked = |project_id: &str| Self {
+            project_id: project_id.to_owned(),
+            session_id: None,
+            actor_id: caller.session_id.clone(),
+        };
+        if caller.has_workspace_scope() {
+            let who = if caller.session_role == "routine" {
+                "A workspace routine"
+            } else {
+                "The assistant"
+            };
+            return match project_id {
+                Some(project_id) if is_user_project(project_id).await? => Ok(unlinked(project_id)),
+                _ => Err(refused(format!("{who} must pass a workspace project_id"))),
+            };
+        }
+        match project_id {
+            Some(project_id) if project_id != caller.project_id && caller.is_bot() => {
+                if caller.purview_allows(project_id).await? {
+                    Ok(unlinked(project_id))
+                } else {
+                    Err(refused("Project is outside this bot's projects"))
+                }
+            }
+            Some(project_id) if project_id != caller.project_id => {
+                Err(refused("Project is outside the caller scope"))
+            }
+            _ => Ok(Self {
+                project_id: caller.project_id.clone(),
+                session_id: Some(caller.session_id.clone()),
+                actor_id: caller.session_id.clone(),
+            }),
+        }
+    }
+
+    /// The owner, working in `project_id`.
+    pub async fn user(project_id: &str) -> laravel::Result<Self> {
+        let found: Option<i64> = db::connection(APP)?
+            .query("select 1 from projects where id = ?")
+            .bind(project_id)
+            .scalar()
+            .await?;
+        if found.is_none() {
+            return Err(refused("A valid project_id is required"));
+        }
+        Ok(Self {
+            project_id: project_id.to_owned(),
+            session_id: None,
+            actor_id: "user".to_owned(),
+        })
+    }
+
+    pub fn is_user(&self) -> bool {
+        self.actor_id == "user"
+    }
+
+    /// Records `event_type` on the timeline as this actor.
+    pub async fn event(&self, event_type: &str, metadata: Value) -> laravel::Result<()> {
+        let actor = if self.is_user() {
+            Actor::user()
+        } else {
+            Actor {
+                kind: ActorKind::Agent,
+                id: Some(self.actor_id.clone()),
+            }
+        };
+        TimelineEvent {
+            event_type,
+            project_id: Some(&self.project_id),
+            session_id: self.session_id.as_deref(),
+            process_id: None,
+            actor: &actor,
+            metadata,
+        }
+        .append()
+        .await?;
+        Ok(())
+    }
+}
+
+/// The tables whose records a call can name.
+#[derive(Clone, Copy, Debug)]
+pub enum Table {
+    Todos,
+    Scratchpads,
+    Sessions,
+    References,
+    Decisions,
+}
+
+impl Table {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Todos => "todos",
+            Self::Scratchpads => "scratchpads",
+            Self::Sessions => "sessions",
+            Self::References => "external_references",
+            Self::Decisions => "decisions",
+        }
+    }
+
+    fn exists_sql(self) -> &'static str {
+        match self {
+            Self::Todos => "select 1 from todos where id = ? and project_id = ?",
+            Self::Scratchpads => "select 1 from scratchpads where id = ? and project_id = ?",
+            Self::Sessions => "select 1 from sessions where id = ? and project_id = ?",
+            Self::References => "select 1 from external_references where id = ? and project_id = ?",
+            Self::Decisions => "select 1 from decisions where id = ? and project_id = ?",
+        }
+    }
+}
+
+/// Refuses unless record `id` of `table` is in the actor's project.
+pub async fn require(table: Table, id: &str, actor: &ContextActor) -> laravel::Result<()> {
+    let found: Option<i64> = db::connection(APP)?
+        .query(table.exists_sql())
+        .bind(id)
+        .bind(&actor.project_id)
+        .scalar()
+        .await?;
+    match found {
+        Some(_) => Ok(()),
+        None => Err(not_found(table)),
+    }
+}
+
+fn not_found(table: Table) -> laravel::Error {
+    refused(format!("{} record not found in this project", table.name()))
+}
+
+/// Refuses an edit made from a stale read.
+fn check_revision(actual: i64, expected: i64) -> laravel::Result<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(refused(format!(
+            "Revision conflict: latest revision is {actual}; reload and preserve your draft before retrying"
+        )))
+    }
+}
+
+/// A page of a list: at most `limit` from `offset`.
+#[derive(Clone, Copy, Debug)]
+pub struct Paging {
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Deleted {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Attached {
+    pub attached: bool,
+}
+
+fn now_ms() -> i64 {
+    Timestamp::now().as_millisecond()
+}
+
+fn text_enum<T: serde::de::DeserializeOwned>(text: &str) -> laravel::Result<T> {
+    Ok(serde_json::from_value(Value::String(text.to_owned()))?)
+}
+
+/// A text field as TypeScript's schema trimmed it, refused when blank.
+fn trimmed(operation: &str, field: &str, text: String) -> laravel::Result<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(invalid(operation, field, "must be at least 1 character"));
+    }
+    Ok(text.to_owned())
+}
+
+/// An argument the schema can't check, refused as the schema's checks are.
+fn invalid(operation: &str, field: &str, problem: &str) -> laravel::Error {
+    refused(format!(
+        "invalid arguments for {operation}: {field} {problem}"
+    ))
+}

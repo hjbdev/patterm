@@ -5,6 +5,7 @@
 //! `/figure-frame` and the client's files) carry no group.
 
 mod body;
+mod context;
 mod events;
 mod frontend;
 mod palette;
@@ -60,6 +61,7 @@ pub fn api_routes(route: &mut Router) {
         workbench::routes(route);
         palette::routes(route);
         worktrees::routes(route);
+        context::routes(route);
         timers::routes(route);
         uploads::routes(route);
     });
