@@ -29,7 +29,7 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use super::compaction::{self, Signal};
-use super::{Agents, lock};
+use super::{Agents, host_error, lock};
 use crate::database::{APP, APP_READ};
 use crate::hosts::HostError;
 use crate::time::now_iso;
@@ -201,6 +201,12 @@ const HELD_SELECT: &str =
 impl Agents {
     /// A new prompt ID in the agent's harness's native form.
     fn new_message_id(&self, process_id: &str) -> String {
+        self.native_message_id(process_id, &uuid::Uuid::new_v4().to_string())
+    }
+
+    /// `uuid` as a prompt ID in the agent's harness's native form: Claude's
+    /// and agy's hosts take a bare UUID, OpenCode's its prefixed one.
+    fn native_message_id(&self, process_id: &str, uuid: &str) -> String {
         let prefix = self
             .harness_of(process_id)
             .as_deref()
@@ -209,7 +215,7 @@ impl Agents {
                 patterm_protocol::harnesses::AgentCapabilities::of(harness).message_id_prefix
             })
             .unwrap_or_default();
-        format!("{prefix}{}", uuid::Uuid::new_v4())
+        format!("{prefix}{uuid}")
     }
 
     /// Sends a prompt, or answers a retry of one already sent.
@@ -481,7 +487,8 @@ impl Agents {
             text: text.to_owned(),
             ..Resolved::default()
         };
-        let message_id = format!("review_{offer_id}");
+        // Offer IDs are UUIDs, so one offer always sends the same prompt ID.
+        let message_id = self.native_message_id(process_id, offer_id);
         match self.native_send(process_id, &message_id, &resolved).await {
             Ok(()) => {
                 self.admitted(process_id, &resolved).await;
@@ -523,6 +530,7 @@ impl Agents {
         if compacting {
             compaction::signal(process_id, Signal::Compact).await;
         }
+        let slash = matches!(&command, Command::Command { .. });
         let result = match harnesses.command(&session_id, command).await {
             Ok(value) => outcome(value),
             Err(HostError::Refused(message)) => Err(Failed::Rejected(conflict(message))),
@@ -531,9 +539,23 @@ impl Agents {
         if compacting && result.is_err() {
             compaction::signal(process_id, Signal::CompactRejected).await;
         }
+        // Some slash commands start no turn, such as a rename or a local
+        // setting, so their activity comes from the native state.
+        let reread = slash && !compacting;
         match result {
             Ok(value) => {
-                if let Err(error) = self.mark_activity(process_id, "working", false).await {
+                let marked = if reread {
+                    match harnesses.snapshot(&session_id).await {
+                        Ok(subscribed) => {
+                            self.mark_snapshot(process_id, &session_id, &subscribed.snapshot)
+                                .await
+                        }
+                        Err(error) => Err(host_error(error)),
+                    }
+                } else {
+                    self.mark_activity(process_id, "working", false).await
+                };
+                if let Err(error) = marked {
                     tracing::debug!(%error, "an agent's activity could not be marked");
                 }
                 if turn && !compacting {

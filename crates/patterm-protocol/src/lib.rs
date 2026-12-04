@@ -17,6 +17,7 @@ pub mod figures;
 pub mod harness_host;
 pub mod harnesses;
 pub mod mcp;
+pub mod mcp_servers;
 pub mod notifications;
 pub mod palette;
 pub mod processes;

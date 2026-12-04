@@ -131,7 +131,10 @@ pub struct Approvals {
 
 struct Pending {
     process_id: String,
-    tool_name: &'static str,
+    /// `mcp_tool_permissions.server_key`: `patterm`, or an external
+    /// server's ID.
+    server_key: String,
+    tool_name: String,
     permission: Permission,
     decide: oneshot::Sender<Decision>,
 }
@@ -162,14 +165,44 @@ impl Approvals {
     }
 
     async fn ask(&self, process_id: &str, tool: &Tool, args: &Value) -> Result<(), String> {
+        let hint = match tool.effect {
+            Effect::Destructive => format!("Destructive tool on {PATTERM_SERVER}"),
+            Effect::Write => format!("Write tool on {PATTERM_SERVER}"),
+            Effect::Read => format!("Tool on {PATTERM_SERVER}"),
+        };
+        let ask = Ask {
+            server_key: PATTERM_SERVER,
+            server_name: PATTERM_SERVER,
+            tool_name: tool.name,
+            description: tool.description,
+            hint,
+        };
+        self.wait(process_id, &ask, args).await
+    }
+
+    /// Asks the user to approve one call to an external server's tool
+    /// whose policy is ask, pausing the program's deadline meanwhile.
+    pub async fn ask_external(
+        &self,
+        process_id: &str,
+        ask: &Ask<'_>,
+        args: &Value,
+        deadline: &Deadline,
+    ) -> Result<(), String> {
+        let _paused = deadline.pause();
+        self.wait(process_id, ask, args).await
+    }
+
+    async fn wait(&self, process_id: &str, ask: &Ask<'_>, args: &Value) -> Result<(), String> {
         let id = format!("{APPROVAL_ID_PREFIX}{}", uuid::Uuid::new_v4());
         let (decide, decision) = oneshot::channel();
         lock(&self.pending).insert(
             id.clone(),
             Pending {
                 process_id: process_id.to_owned(),
-                tool_name: tool.name,
-                permission: card(&id, tool, args),
+                server_key: ask.server_key.to_owned(),
+                tool_name: ask.tool_name.to_owned(),
+                permission: card(&id, ask, args),
                 decide,
             },
         );
@@ -178,7 +211,7 @@ impl Approvals {
             id,
         };
         changed(process_id.to_owned());
-        let label = format!("{PATTERM_SERVER}.{}", tool.name);
+        let label = format!("{}.{}", ask.server_name, ask.tool_name);
         match decision.await {
             Ok(Decision::Allow) => Ok(()),
             Ok(Decision::Deny(Some(reason))) => Err(format!("User denied {label}: {reason}")),
@@ -228,7 +261,7 @@ impl Approvals {
                     .map(str::to_owned),
             ),
             PermissionReply::Always => {
-                allow_always(pending.tool_name).await?;
+                allow_always(&pending.server_key, &pending.tool_name).await?;
                 Decision::Allow
             }
             PermissionReply::Once => Decision::Allow,
@@ -272,7 +305,7 @@ fn changed(process_id: String) {
     });
 }
 
-async fn allow_always(tool_name: &str) -> laravel::Result<()> {
+async fn allow_always(server_key: &str, tool_name: &str) -> laravel::Result<()> {
     db::connection(APP)?
         .query(
             "insert into mcp_tool_permissions (server_key, tool_name, policy, updated_at)
@@ -280,7 +313,7 @@ async fn allow_always(tool_name: &str) -> laravel::Result<()> {
              on conflict (server_key, tool_name) do update set policy = excluded.policy,
                updated_at = excluded.updated_at",
         )
-        .bind(PATTERM_SERVER)
+        .bind(server_key)
         .bind(tool_name)
         .bind(now_iso())
         .statement()
@@ -288,22 +321,27 @@ async fn allow_always(tool_name: &str) -> laravel::Result<()> {
     Ok(())
 }
 
+/// One tool call waiting on the user, for its permission card.
+pub struct Ask<'a> {
+    pub server_key: &'a str,
+    pub server_name: &'a str,
+    pub tool_name: &'a str,
+    pub description: &'a str,
+    /// "Destructive tool on …", "Write tool on …" or "Tool on …".
+    pub hint: String,
+}
+
 /// The approval as a permission card, worded as the TypeScript server did.
-fn card(id: &str, tool: &Tool, args: &Value) -> Permission {
-    let hint = match tool.effect {
-        Effect::Destructive => format!("Destructive tool on {PATTERM_SERVER}"),
-        Effect::Write => format!("Write tool on {PATTERM_SERVER}"),
-        Effect::Read => format!("Tool on {PATTERM_SERVER}"),
-    };
-    let first_sentence = first_sentence(tool.description.trim());
+fn card(id: &str, ask: &Ask<'_>, args: &Value) -> Permission {
+    let first_sentence = first_sentence(ask.description.trim());
     let detail = if first_sentence.is_empty() {
-        hint
+        ask.hint.clone()
     } else {
-        format!("{hint} — {first_sentence}")
+        format!("{} — {first_sentence}", ask.hint)
     };
     Permission {
         id: id.to_owned(),
-        action: format!("{PATTERM_SERVER}.{}", tool.name),
+        action: format!("{}.{}", ask.server_name, ask.tool_name),
         tool_kind: Some("mcp".to_owned()),
         resources: arg_summary(args),
         once: Some(true),

@@ -32,7 +32,8 @@ const LEGACY_TOOLS: Record<Exclude<AgentOperation, 'compact'>, string> = {
   command: 'integrated_command',
   goal: 'integrated_goal',
   queue: 'integrated_queue_update',
-  'task-stop': 'integrated_task_stop'
+  'task-stop': 'integrated_task_stop',
+  'close-answer': 'close_request_answer'
 };
 
 // A conversation event as the pane applies it, with the epoch its revision

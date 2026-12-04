@@ -86,6 +86,17 @@ async fn answer_close_request(
     Params(id): Params<String>,
     ApiJson(input): ApiJson<CloseRequestAnswer>,
 ) -> laravel::Result<Json<CloseRequestAnswered>> {
+    // Feedback is a prompt, so it needs the controlling client:
+    // `patterm:agent:close-answer` on the socket.
+    if input
+        .feedback
+        .as_deref()
+        .is_some_and(|feedback| !feedback.trim().is_empty())
+    {
+        return Err(crate::mcp::refused(
+            "Take control of this agent to keep it open with a reason",
+        ));
+    }
     Ok(Json(
         close_requests::answer(&messages, &terminals, &id, input).await?,
     ))

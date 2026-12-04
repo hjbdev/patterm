@@ -198,11 +198,21 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
     .await;
     match started {
         Ok(info) => {
+            if let Some(predecessor) = &registered.predecessor {
+                inherit(&launched.session_id, &plan.project_id, predecessor).await?;
+            }
             record_started(&plan, &launched, &info).await?;
             Ok((launched, info))
         }
         Err(error) => {
             ended(&launched, "failed", Some(&error.to_string())).await?;
+            // It never held the conversation, so a later resume takes
+            // context from the session that did.
+            db::connection(APP)?
+                .query("update sessions set resume_id = null where id = ?")
+                .bind(&launched.session_id)
+                .statement()
+                .await?;
             SessionFiles::existing(&config, &launched.session_id).remove();
             Err(error)
         }
@@ -420,6 +430,8 @@ async fn refuse_attached(
 struct Registered {
     process_id: String,
     session_id: String,
+    /// The session a resumed conversation takes its context from.
+    predecessor: Option<String>,
 }
 
 async fn register(plan: &Plan, identity: &str, name: &str) -> laravel::Result<Registered> {
@@ -436,7 +448,7 @@ async fn register(plan: &Plan, identity: &str, name: &str) -> laravel::Result<Re
     } else {
         "unknown"
     };
-    let process_id = db::connection(APP)?
+    let (process_id, predecessor) = db::connection(APP)?
         .transaction(async |tx| {
             if let Some(resume) = &plan.resume {
                 refuse_attached(tx, &plan.harness, &resume.resume_id, plan.replacing.as_ref())
@@ -510,10 +522,13 @@ async fn register(plan: &Plan, identity: &str, name: &str) -> laravel::Result<Re
             )
             .statement()
             .await?;
-            if let Some(resume) = &plan.resume {
-                inherit(tx, &session_id, plan, &resume.resume_id, resume.source_session_id.as_deref())
-                    .await?;
-            }
+            let predecessor = match &plan.resume {
+                Some(resume) => {
+                    predecessor(tx, &session_id, plan, &resume.resume_id, resume.source_session_id.as_deref())
+                        .await?
+                }
+                None => None,
+            };
             if plan.replacing.is_none() {
                 TimelineEvent {
                     event_type: "process.started",
@@ -551,30 +566,31 @@ async fn register(plan: &Plan, identity: &str, name: &str) -> laravel::Result<Re
             }
             .append()
             .await?;
-            Ok(process_id)
+            Ok((process_id, predecessor))
         })
         .await?;
     super::changed(&[ChangeTopic::Workbench]).await?;
     Ok(Registered {
         process_id,
         session_id,
+        predecessor,
     })
 }
 
 /// Links a session can hold, as `session_worktrees` allows.
 const SESSION_WORKTREE_LIMIT: &str = "10";
 
-/// A resumed conversation's new session takes over its predecessor's
-/// context (TypeScript `SessionContextService.inherit`): links, scratchpads,
-/// worktree links and open todo assignments. Runs inside registration's
-/// transaction, after the new row exists.
-async fn inherit(
+/// The session a resumed conversation continues, recorded on the new row
+/// with its generated title. Runs inside registration's transaction, after
+/// the new row exists; its context moves only once the agent has started
+/// (`inherit`), so a failed launch leaves it where it was.
+async fn predecessor(
     tx: &mut AnyTransaction<'_>,
     session_id: &str,
     plan: &Plan,
     resume_id: &str,
     source: Option<&str>,
-) -> laravel::Result<()> {
+) -> laravel::Result<Option<String>> {
     let project_id = plan.project_id.as_str();
     let predecessor: Option<String> = tx
         .query(
@@ -598,33 +614,63 @@ async fn inherit(
                 "Resume source does not match this project and native conversation",
             ));
         }
-        return Ok(());
+        return Ok(None);
     };
-    let statements: [(&str, Vec<&str>); 6] = [
-        (
-            "update sessions set resumed_from_session_id = ? where id = ?",
-            vec![&predecessor, session_id],
-        ),
-        // A resumed conversation keeps its generated title until the next
-        // one replaces it.
-        (
-            "update sessions set auto_title = (select auto_title from sessions where id = ?)
-             where id = ? and auto_title is null",
-            vec![&predecessor, session_id],
-        ),
+    tx.query("update sessions set resumed_from_session_id = ? where id = ?")
+        .bind(&predecessor)
+        .bind(session_id)
+        .statement()
+        .await?;
+    // A resumed conversation keeps its generated title until the next one
+    // replaces it.
+    tx.query(
+        "update sessions set auto_title = (select auto_title from sessions where id = ?)
+         where id = ? and auto_title is null",
+    )
+    .bind(&predecessor)
+    .bind(session_id)
+    .statement()
+    .await?;
+    Ok(Some(predecessor))
+}
+
+/// A resumed conversation's new session takes over its predecessor's
+/// context (TypeScript `SessionContextService.inherit`): links, scratchpads,
+/// secrets, worktree links and open todo assignments, once the agent has
+/// started.
+async fn inherit(session_id: &str, project_id: &str, predecessor: &str) -> laravel::Result<()> {
+    db::connection(APP)?
+        .transaction(async |tx| move_context(tx, session_id, project_id, predecessor).await)
+        .await
+}
+
+async fn move_context(
+    tx: &mut AnyTransaction<'_>,
+    session_id: &str,
+    project_id: &str,
+    predecessor: &str,
+) -> laravel::Result<()> {
+    let statements: [(&str, Vec<&str>); 5] = [
         (
             "insert or ignore into session_references (session_id, reference_id)
              select ?, a.reference_id from session_references a
              join external_references r on r.id = a.reference_id
              where a.session_id = ? and r.project_id = ?",
-            vec![session_id, &predecessor, project_id],
+            vec![session_id, predecessor, project_id],
         ),
         (
             "insert or ignore into session_scratchpads (session_id, scratchpad_id)
              select ?, a.scratchpad_id from session_scratchpads a
              join scratchpads s on s.id = a.scratchpad_id
              where a.session_id = ? and s.project_id = ?",
-            vec![session_id, &predecessor, project_id],
+            vec![session_id, predecessor, project_id],
+        ),
+        // Secrets follow the conversation. Unique names keep a secret the
+        // new session already holds.
+        (
+            "update session_secrets set session_id = ? where session_id = ?
+               and name not in (select name from session_secrets where session_id = ?)",
+            vec![session_id, predecessor, session_id],
         ),
         // Keep link order. The new session's own worktree is never a link.
         // A conversation that moved worktrees keeps the one it worked in
@@ -640,7 +686,7 @@ async fn inherit(
                  < cast(? as integer)",
             vec![
                 session_id,
-                &predecessor,
+                predecessor,
                 project_id,
                 session_id,
                 session_id,
@@ -654,7 +700,7 @@ async fn inherit(
              where a.session_id = ? and w.project_id = ?
                and a.worktree_id is not (select worktree_id from sessions where id = ?)
              order by a.created_at, a.rowid",
-            vec![session_id, &predecessor, project_id, session_id],
+            vec![session_id, predecessor, project_id, session_id],
         ),
     ];
     for (sql, binds) in statements {
@@ -673,7 +719,7 @@ async fn inherit(
             "select a.todo_id from todo_assignments a join todos t on t.id = a.todo_id
              where a.session_id = ? and t.project_id = ? and t.status != 'completed'",
         )
-        .bind(&predecessor)
+        .bind(predecessor)
         .bind(project_id)
         .select_as::<Assignment>()
         .await?;
@@ -685,7 +731,7 @@ async fn inherit(
         .bind(session_id)
         .bind(session_id)
         .bind(&assignment.todo_id)
-        .bind(&predecessor)
+        .bind(predecessor)
         .statement()
         .await?;
         tx.query("update todos set revision = revision + 1, updated_at = ? where id = ?")

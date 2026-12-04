@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use patterm_protocol::agents::{
-    AgentCommand, AgentConfigure, AgentConversation, AgentFormReply, AgentGoal,
+    AgentCloseAnswer, AgentCommand, AgentConfigure, AgentConversation, AgentFormReply, AgentGoal,
     AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentRestart,
     AgentSend, AgentSent, AgentSubscribe, AgentSubscribed, AgentTask, FormChoice, GoalChoice,
     PermissionChoice, QueueAction,
@@ -215,6 +215,25 @@ pub fn register(operations: &mut Operations) {
                     request.force,
                 )
                 .await
+        },
+    );
+    operations.add(
+        "patterm:agent:close-answer",
+        Lane::Ordered,
+        Access::Controller,
+        async |_caller: Caller, request: AgentCloseAnswer| {
+            let messages = laravel::resolve::<crate::agent_messages::AgentMessages>().await?;
+            let terminals = laravel::resolve::<crate::terminals::Terminals>().await?;
+            crate::notifications::close_requests::answer(
+                &messages,
+                &terminals,
+                &request.process_id,
+                patterm_protocol::notifications::CloseRequestAnswer {
+                    decision: request.decision,
+                    feedback: request.feedback,
+                },
+            )
+            .await
         },
     );
     operations.add(

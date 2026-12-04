@@ -279,6 +279,19 @@ pub struct AgentQueueUpdate {
     pub action: QueueAction,
 }
 
+/// `patterm:agent:close-answer`: answer an agent's close request from its
+/// conversation. Feedback becomes the agent's next prompt, so only the
+/// controlling client may send it.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentCloseAnswer {
+    pub process_id: String,
+    pub decision: crate::notifications::CloseRequestDecision,
+    #[serde(default)]
+    #[ts(optional)]
+    pub feedback: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "agents.ts")]
 pub struct AgentTask {

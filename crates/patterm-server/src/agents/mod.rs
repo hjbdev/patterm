@@ -324,10 +324,18 @@ impl Agents {
         self.mark_goal(process_id, goal.as_deref()).await?;
         self.mark_asking(process_id, asking::pending_ask(snapshot).as_deref())
             .await?;
-        // The harness's own requests: Patterm's approvals go to the user.
+        self.pending_changed(process_id, native).await
+    }
+
+    /// What the agent waits on, for a subagent's parent: the harness's own
+    /// requests and Patterm's approvals, as the TypeScript observer routed
+    /// them.
+    async fn pending_changed(&self, process_id: &str, native: &Snapshot) -> laravel::Result<()> {
+        let mut permissions = native.permissions.clone();
+        permissions.extend(self.approvals(process_id).await);
         PendingChanged {
             process_id: process_id.to_owned(),
-            permissions: native.permissions.clone(),
+            permissions,
             questions: native.questions.clone(),
             forms: native.forms.clone(),
         }
@@ -643,6 +651,15 @@ impl Agents {
         };
         if let Err(error) = marked {
             tracing::debug!(%error, process = process_id, "an agent's approvals could not be marked");
+        }
+        // A subagent's parent hears of them beside the harness's requests.
+        if requests::ParentRequests::handles(process_id)
+            .await
+            .unwrap_or(false)
+            && let Ok(subscribed) = self.snapshot(process_id).await
+            && let Err(error) = self.pending_changed(process_id, &subscribed.snapshot).await
+        {
+            tracing::debug!(%error, process = process_id, "a subagent's approvals could not be routed");
         }
         self.resync(process_id).await;
     }

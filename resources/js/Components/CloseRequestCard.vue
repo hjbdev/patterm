@@ -22,7 +22,7 @@
 import { ref } from 'vue';
 import { toast } from 'vue-sonner';
 import { Button } from './ui/button';
-import { processesApi } from '../api/client';
+import { agentWrite } from '../lib/agentConversation';
 import type { CloseRequestRecord } from '../types';
 
 const props = defineProps<{ processId: string; request: CloseRequestRecord; subagents?: number | undefined }>();
@@ -30,11 +30,13 @@ const feedback = ref('');
 const busy = ref(false);
 
 // The workbench drops the request once it is answered, which unmounts the card.
+// Answers go over the socket, where only the controlling client may send them,
+// since feedback becomes the agent's next prompt.
 async function answer(decision: 'close' | 'keep_open'): Promise<void> {
   busy.value = true;
   const reason = feedback.value.trim();
   try {
-    await processesApi.answerCloseRequest(props.processId, { decision, ...(decision === 'keep_open' && reason ? { feedback: reason } : {}) });
+    await agentWrite('close-answer', { process_id: props.processId, decision, ...(decision === 'keep_open' && reason ? { feedback: reason } : {}) });
   } catch (caught) {
     toast.error(caught instanceof Error ? caught.message : 'Could not answer the close request');
   } finally {

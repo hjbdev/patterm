@@ -647,13 +647,38 @@ pub async fn execute(
     let deadline = Arc::new(Deadline::new(Duration::from_secs(u64::from(
         timeout_seconds,
     ))));
-    let namespace = patterm_namespace(
-        call,
-        names,
-        Arc::clone(&trace),
-        context,
-        Arc::clone(&deadline),
-    );
+    let images: Images = Arc::default();
+    let externals = external_servers().await?;
+    let process_id = call.caller.process_id.clone();
+    let mut globals = vec![(
+        PATTERM_SERVER.to_owned(),
+        patterm_namespace(
+            call,
+            names,
+            Arc::clone(&trace),
+            context.clone(),
+            Arc::clone(&deadline),
+        ),
+    )];
+    if !externals.is_empty() {
+        let hub = External::resolve().await?.hub.clone();
+        for entry in externals {
+            globals.push((
+                entry.namespace.clone(),
+                external_namespace(
+                    entry,
+                    hub.clone(),
+                    Arc::clone(&trace),
+                    Arc::clone(&images),
+                    context.clone(),
+                    ExternalCaller {
+                        process_id: process_id.clone(),
+                        deadline: Arc::clone(&deadline),
+                    },
+                ),
+            ));
+        }
+    }
     let runtime = Runtime::make()
         .limits(Limits {
             max_output_bytes: Some(MAX_OUTPUT_BYTES),
@@ -853,6 +878,7 @@ fn external_namespace(
     trace: Trace,
     images: Images,
     context: Context,
+    caller: ExternalCaller,
 ) -> Namespace {
     let (keys_hub, keys_id) = (hub.clone(), entry.id.clone());
     let cached = move |hub: &Hub, id: &str| -> Vec<String> {
@@ -888,28 +914,37 @@ fn external_namespace(
                 );
             }
             let tool = segments[0].clone();
-            let (entry, hub, trace, images, context) = (
+            let (entry, hub, trace, images, context, caller) = (
                 entry.clone(),
                 hub.clone(),
                 Arc::clone(&trace),
                 Arc::clone(&images),
                 context.clone(),
+                caller.clone(),
             );
             HostFunction::new_async(move |args, _| {
-                let (entry, hub, trace, images, tool) = (
+                let (entry, hub, trace, images, tool, caller) = (
                     entry.clone(),
                     hub.clone(),
                     Arc::clone(&trace),
                     Arc::clone(&images),
                     tool.clone(),
+                    caller.clone(),
                 );
                 context.clone().scope(async move {
-                    run_external(&entry, &hub, &tool, args, trace, images).await
+                    run_external(&entry, &hub, &tool, args, trace, images, &caller).await
                 })
             })
             .into()
         },
     )
+}
+
+/// The agent running a program, for approving its external calls.
+#[derive(Clone)]
+struct ExternalCaller {
+    process_id: Option<String>,
+    deadline: Arc<Deadline>,
 }
 
 /// One call to an external server: checked against the owner's policy,
@@ -921,6 +956,7 @@ async fn run_external(
     args: Vec<HostValue>,
     trace: Trace,
     images: Images,
+    caller: &ExternalCaller,
 ) -> psychoscript::HostResult {
     let label = format!("{}.{tool}", entry.namespace);
     let args = arguments(&args, &label)?;
@@ -946,16 +982,38 @@ async fn run_external(
                     format!("Tool {name}.{tool} is blocked by your MCP tool permission settings."),
                 ));
             }
-            // Approving a call in the conversation arrives with the
-            // harness drivers' permission flow (M4 part 2); until then the
-            // owner allows the tool in Settings first.
+            // Without an agent to show it to, the owner allows the tool in
+            // Settings first.
             McpToolPolicy::Ask => {
-                return Err(Failure::new(
-                    "PermissionDenied",
-                    format!(
-                        "Tool {name}.{tool} requires approval. Allow it in Settings → MCP servers first."
-                    ),
-                ));
+                let Some(process_id) = &caller.process_id else {
+                    return Err(Failure::new(
+                        "PermissionDenied",
+                        format!(
+                            "Tool {name}.{tool} requires approval. Allow it in Settings → MCP servers first."
+                        ),
+                    ));
+                };
+                let hints = descriptor.annotations.as_ref();
+                let hint = if hints.and_then(|hints| hints.destructive_hint) == Some(true) {
+                    format!("Destructive tool on {name}")
+                } else if hints.and_then(|hints| hints.read_only_hint) == Some(false) {
+                    format!("Write tool on {name}")
+                } else {
+                    format!("Tool on {name}")
+                };
+                let ask = permissions::Ask {
+                    server_key: &entry.id,
+                    server_name: name,
+                    tool_name: tool,
+                    description: &descriptor.description,
+                    hint,
+                };
+                laravel::resolve::<permissions::Approvals>()
+                    .await
+                    .map_err(|error| Failure::new("ToolError", shown(error)))?
+                    .ask_external(process_id, &ask, &Value::Object(args.clone()), &caller.deadline)
+                    .await
+                    .map_err(|denied| Failure::new("PermissionDenied", denied))?;
             }
         }
         hub.dispatch_call(&prepared.connection, tool, args)

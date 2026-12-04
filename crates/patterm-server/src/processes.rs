@@ -544,9 +544,19 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
     Ok(ClosedProcesses { closed: ids })
 }
 
-/// Stops and forgets every terminal a project's processes hold, for
-/// removing the project. Its rows go with the project.
+/// Stops the project's live Integrated agents and stops and forgets every
+/// terminal its processes hold, for removing the project. Its rows go with
+/// the project.
 pub async fn stop_project(terminals: &Terminals, project_id: &str) -> laravel::Result<()> {
+    let agent_ids: Vec<String> = db::connection(APP_READ)?
+        .query("select id from processes where project_id = ? and kind = 'agent'")
+        .bind(project_id)
+        .select_as()
+        .await?;
+    let agents = agents().await?;
+    for process_id in agent_ids {
+        agents.stop_if_live(&process_id).await?;
+    }
     let rows = db::connection(APP_READ)?
         .query(select_rows!(
             "where project_id = ? and pty_process_id is not null"

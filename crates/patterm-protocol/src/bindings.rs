@@ -54,6 +54,7 @@ fn export_bindings() {
             agents::QueueAction,
             agents::AgentQueueUpdate,
             agents::AgentTask,
+            agents::AgentCloseAnswer,
             agents::AgentRestart,
             agents::AgentRestarted,
             agents::AgentsRestarted,

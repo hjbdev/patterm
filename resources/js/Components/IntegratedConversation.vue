@@ -1584,10 +1584,16 @@ function applyQuestions(next: IntegratedQuestionRequest[]): void {
   customQuestionAnswers.value = custom;
 }
 
+// Counts control events, so a subscribe reply read before a newer one
+// doesn't overwrite it.
+let controlEvents = 0;
+
 function registerControlListener(): void {
   stopControlListener?.();
   stopControlListener = window.patterm.onTerminalControl?.((state) => {
-    if (state.processId === props.processId) controlling.value = state.controlling;
+    if (state.processId !== props.processId) return;
+    controlEvents += 1;
+    controlling.value = state.controlling;
   });
 }
 
@@ -1611,9 +1617,11 @@ async function startConversationStream(processId: string, force = false): Promis
     // The reply carries the first snapshot, so a switch takes one round trip.
     // The server may answer it after later requests, so its place is taken now.
     const request = ++refreshSequence;
+    const controlSeen = controlEvents;
     const reply = await subscribeConversation(processId, true, true);
     if (token !== generation || conversationProcess !== processId) return;
-    if (typeof reply?.controlling === 'boolean') controlling.value = reply.controlling;
+    // A control event that arrived meanwhile is newer than the reply.
+    if (typeof reply?.controlling === 'boolean' && controlEvents === controlSeen) controlling.value = reply.controlling;
     const snapshot = replySnapshot(reply);
     await (snapshot ? applySnapshot(snapshot, request) : refresh());
     if (token !== generation || conversationProcess !== processId) return;
@@ -1791,9 +1799,10 @@ async function setSubscription(processId: string | null, subscribed: boolean): P
   const token = ++subscriptionSequence;
   if (subscribed) subscribedProcessId = processId;
   else if (subscribedProcessId === processId) subscribedProcessId = null;
+  const controlSeen = controlEvents;
   try {
     const result = await subscribeControl(processId, subscribed);
-    if (token !== subscriptionSequence) return;
+    if (token !== subscriptionSequence || controlEvents !== controlSeen) return;
     if (subscribed && processId === props.processId && typeof result?.controlling === 'boolean') controlling.value = result.controlling;
   } catch { /* Terminal subscription only tracks browser control ownership. */ }
 }
