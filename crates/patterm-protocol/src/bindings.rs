@@ -310,6 +310,7 @@ fn export_bindings() {
             bots::Bot,
             bots::BotSettings,
             bots::BotsOverview,
+            bots::SavedBots,
             bots::BotState,
             bots::BotRelayState,
             bots::BotStates,

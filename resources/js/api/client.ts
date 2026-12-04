@@ -30,7 +30,7 @@ import type {
   McpCallbackPaste, McpCallbackUrl, McpImportResult, McpServerDeleted, McpServerList, McpServerView, McpSignedIn, McpSignInStart,
   McpTestResult, McpToolPermissions, SaveMcpServer, SetMcpToolPermission, StartMcpSignIn
 } from './generated/mcpServers';
-import type { BotRelayState, BotSettings, BotStart, BotState, BotStates, BotsOverview } from './generated/bots';
+import type { BotRelayState, BotSettings, BotStart, BotState, BotStates, BotsOverview, SavedBots } from './generated/bots';
 import type { RoutineChanges, RoutineDeleted, RoutineList, RoutineLogQuery, RoutineRecord, RoutineRunRecord, RoutineRuns } from './generated/routines';
 import type { SetTimer, Timer } from './generated/timers';
 import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
@@ -229,7 +229,7 @@ export const contextApi = {
 // The Scheduled page's routines, in every project.
 export const botsApi = {
   settings: () => apiRequest<BotsOverview>('GET', '/api/settings/bots'),
-  saveSettings: (settings: BotSettings) => apiRequest<BotSettings>('PUT', '/api/settings/bots', settings),
+  saveSettings: (settings: BotSettings & { revision?: string }) => apiRequest<SavedBots>('PUT', '/api/settings/bots', settings),
   states: () => apiRequest<BotStates>('GET', '/api/bots/state'),
   state: (botId: string) => apiRequest<BotRelayState>('GET', `/api/bots/${id(botId)}/state`),
   start: (botId: string, input: BotStart) => apiRequest<BotState>('POST', `/api/bots/${id(botId)}/start`, input),

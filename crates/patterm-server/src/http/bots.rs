@@ -6,7 +6,7 @@ use laravel::container::Inject;
 use laravel::http::Json;
 use laravel::routing::{Params, Router};
 use patterm_protocol::bots::{
-    BotRelayState, BotSettings, BotStart, BotState, BotStates, BotVoiceName, BotsOverview,
+    BotRelayState, BotStart, BotState, BotStates, BotVoiceName, BotsOverview, SavedBots,
 };
 use serde_json::Value;
 
@@ -27,19 +27,25 @@ async fn show(bots: Inject<Bots>) -> laravel::Result<Json<BotsOverview>> {
         states: bots.list().await?,
         voices: BotVoiceName::ALL.to_vec(),
         remote: Vec::new(),
+        revision: settings::revision().await?,
     }))
 }
 
-/// Saves the bots, then starts new and turned-on ones and stops removed
-/// and turned-off ones in the background: the workbench shows each when
-/// it's up.
+/// Saves the bots. When that changed them, new and turned-on bots start
+/// and removed and turned-off ones stop, in the background: the workbench
+/// shows each when it's up.
 async fn update(
     bots: Inject<Bots>,
     ApiJson(input): ApiJson<Value>,
-) -> laravel::Result<Json<BotSettings>> {
+) -> laravel::Result<Json<SavedBots>> {
     let saved = settings::update(&input).await?;
-    bots.reconcile();
-    Ok(Json(saved))
+    if saved.changed {
+        bots.reconcile();
+    }
+    Ok(Json(SavedBots {
+        settings: saved.settings,
+        revision: saved.revision,
+    }))
 }
 
 async fn states(bots: Inject<Bots>) -> laravel::Result<Json<BotStates>> {

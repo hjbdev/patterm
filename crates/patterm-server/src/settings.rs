@@ -5,7 +5,7 @@
 //! whole value, as the TypeScript server's did; `modify` merges a partial
 //! change inside the writer transaction that writes it.
 
-use laravel::db;
+use laravel::db::{self, AnyTransaction};
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::settings::{
     AppearanceSettings, IdleCompactionSettings, SidebarState, WorkspaceLayout,
@@ -111,6 +111,50 @@ async fn read_raw_on(connection: &str, key: &str) -> laravel::Result<Option<Stri
         .bind(key)
         .scalar()
         .await
+}
+
+/// The stored JSON text for `key`, read in the writer's transaction that
+/// decides what to write.
+pub async fn read_raw_in(
+    tx: &mut AnyTransaction<'_>,
+    key: &str,
+) -> laravel::Result<Option<String>> {
+    tx.query("select value from settings where key = ?")
+        .bind(key)
+        .scalar()
+        .await
+}
+
+/// Sets the value for `key` in `tx`, unless it already holds `json`.
+/// Returns whether it changed; the caller tells clients after the commit.
+pub async fn write_raw_in(
+    tx: &mut AnyTransaction<'_>,
+    key: &str,
+    json: &str,
+) -> laravel::Result<bool> {
+    let changed = tx
+        .query(
+            "insert into settings (key, value, updated_at) values (?, ?, ?)
+             on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at
+               where settings.value is not excluded.value",
+        )
+        .bind(key)
+        .bind(json)
+        .bind(crate::time::now_iso())
+        .statement()
+        .await?
+        .rows_affected();
+    Ok(changed > 0)
+}
+
+/// Forgets the value for `key`.
+pub async fn remove_raw(key: &str) -> laravel::Result<()> {
+    db::connection(APP)?
+        .query("delete from settings where key = ?")
+        .bind(key)
+        .statement()
+        .await?;
+    Ok(())
 }
 
 /// Replaces the value for `key`, then tells clients what it made stale.

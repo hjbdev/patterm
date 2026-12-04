@@ -244,6 +244,18 @@ pub struct BotsOverview {
     pub voices: Vec<BotVoiceName>,
     /// Paired hosts' bots, listed here but saved there.
     pub remote: Vec<Bot>,
+    /// Identifies the stored settings; a save that replaces the list sends
+    /// it back, and is refused if they changed since.
+    pub revision: String,
+}
+
+/// The bots as saved, with the revision the next save sends.
+#[derive(Clone, Debug, Serialize, TS)]
+#[ts(export_to = "bots.ts")]
+pub struct SavedBots {
+    #[serde(flatten)]
+    pub settings: BotSettings,
+    pub revision: String,
 }
 
 /// A bot's live session, if it runs.

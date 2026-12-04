@@ -142,7 +142,21 @@ export type BotsOverview = { states: Array<BotState>, voices: Array<BotVoiceName
 /**
  * Paired hosts' bots, listed here but saved there.
  */
-remote: Array<Bot>, bots: Array<Bot>,
+remote: Array<Bot>,
+/**
+ * Identifies the stored settings; a save that replaces the list sends
+ * it back, and is refused if they changed since.
+ */
+revision: string, bots: Array<Bot>,
+/**
+ * What voices call the user; null leaves the name out.
+ */
+userName: string | null, };
+
+/**
+ * The bots as saved, with the revision the next save sends.
+ */
+export type SavedBots = { revision: string, bots: Array<Bot>,
 /**
  * What voices call the user; null leaves the name out.
  */

@@ -71,7 +71,9 @@ export interface Bot {
   host?: string;
 }
 
-export interface BotSettings { bots: Bot[]; userName: string | null }
+// `revision` identifies what was read, so a save replacing the list is
+// refused if someone else saved since. Paired hosts don't send one.
+export interface BotSettings { bots: Bot[]; userName: string | null; revision?: string | undefined }
 export interface BotState { bot_id: string; process_id: string | null; session_id: string | null }
 
 // `remote` holds paired hosts' bots, which list here but are saved there.
@@ -120,14 +122,22 @@ export function parseDiscordIds(text: string): { ids: string[] } | { error: stri
   return invalid ? { error: `'${invalid.slice(0, 40)}' isn't a Discord user ID. Turn on Developer Mode in Discord, then right-click your name and choose Copy User ID.` } : { ids };
 }
 
+// A paired host's bot has a host-qualified ID, such as `workstation:assistant`.
+function isRemoteBot(botId: string): boolean {
+  return botId.includes(':');
+}
+
 // Starts a bot that isn't running, on a new conversation when `fresh`.
 export async function startBot(botId: string, fresh = false): Promise<void> {
-  await botsApi.start(botId, { fresh });
+  if (isRemoteBot(botId)) await window.patterm.call('bot_start', { bot_id: botId, fresh });
+  else await botsApi.start(botId, { fresh });
 }
 
 // The bot's running process, if it is running.
 export async function botProcess(botId: string): Promise<string | null> {
-  return (await botsApi.state(botId)).process_id;
+  if (!isRemoteBot(botId)) return (await botsApi.state(botId)).process_id;
+  const state = await window.patterm.call('bot_state', { bot_id: botId }) as { process_id?: string | null };
+  return state.process_id ?? null;
 }
 
 // What a running bot needs a restart for after its settings change: a new

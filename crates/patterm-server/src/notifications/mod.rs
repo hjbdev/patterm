@@ -14,7 +14,7 @@ pub mod listeners;
 pub mod text;
 pub mod triage;
 
-use laravel::db;
+use laravel::db::{self, AnyTransaction};
 use laravel::event::Event;
 use laravel::time::{SignedDuration, Timestamp};
 use patterm_protocol::notifications::{
@@ -1108,35 +1108,39 @@ pub async fn reported(process_id: &str) -> laravel::Result<u64> {
 }
 
 /// Unread turn-finished replies of a bot's replaced sessions follow it to
-/// `to`, its new session, where it reads them.
-pub async fn transfer_unread_replies(from: &[String], to: &str) -> laravel::Result<u64> {
+/// `to`, its new session, where it reads them. Runs in the caller's
+/// transaction; `to`'s session is resolved by the update itself. The
+/// caller sends [`counts_changed`] after the commit when any moved.
+pub async fn transfer_unread_replies_in(
+    tx: &mut AnyTransaction<'_>,
+    from: &[String],
+    to: &str,
+) -> laravel::Result<u64> {
     if from.is_empty() {
         return Ok(0);
     }
-    let Some(to) = process_context(to).await? else {
-        return Ok(0);
-    };
     let sql = format!(
-        "update notifications set process_id = ?, session_id = ?
-         where process_id in ({}) and kind = 'turn_finished' and read_at is null and resolved_at is null",
-        placeholders(from.len())
+        "update notifications set process_id = ?1,
+           session_id = (select sessions.id from sessions where sessions.process_id = ?1
+                         order by sessions.started_at desc limit 1)
+         where process_id in ({}) and kind = 'turn_finished' and read_at is null and resolved_at is null
+           and exists (select 1 from processes where processes.id = ?1)",
+        (0..from.len()).map(|index| format!("?{}", index + 2)).collect::<Vec<_>>().join(", ")
     );
-    let mut query = db::connection(APP)?
-        .query(db::sqlx::AssertSqlSafe(sql))
-        .bind(&to.id)
-        .bind(&to.session_id);
+    let mut query = tx.query(db::sqlx::AssertSqlSafe(sql)).bind(to);
     for process_id in from {
         query = query.bind(process_id);
     }
-    let moved = query.statement().await?.rows_affected();
-    if moved > 0 {
-        NotificationsChanged {
-            change: NotificationChange::Counts,
-        }
-        .dispatch()
-        .await?;
+    Ok(query.statement().await?.rows_affected())
+}
+
+/// Tells clients notification counts changed.
+pub async fn counts_changed() -> laravel::Result<()> {
+    NotificationsChanged {
+        change: NotificationChange::Counts,
     }
-    Ok(moved)
+    .dispatch()
+    .await
 }
 
 /// Why an Integrated agent waits on the user.

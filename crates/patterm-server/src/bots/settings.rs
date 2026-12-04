@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+use laravel::db::{self, AnyTransaction};
 use laravel::http::StatusCode;
 use patterm_protocol::bots::{
     ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, BotSettings, BotVoice,
@@ -20,9 +21,12 @@ use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{AgentCapabilities, HarnessId, HarnessPresetSettings};
 use regex::Regex;
 use serde_json::{Map, Value};
-use tokio::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation;
 
+use sha2::{Digest, Sha256};
+
+use crate::database::APP;
+use crate::events::DataChanged;
 use crate::harnesses::presets;
 use crate::secrets::js_trim;
 use crate::settings;
@@ -36,10 +40,6 @@ const MAX_BOTS: usize = 21;
 /// Pictures ride along with every bot, so they stay as small as logos.
 const MAX_PICTURE_BYTES: usize = 64 * 1024;
 const MEMORY_BUDGETS: [u32; 3] = [2000, 4000, 8000];
-
-/// Saves, and the write-back of a first read, one at a time, so a read
-/// never puts back what a save just replaced.
-static WRITING: Mutex<()> = Mutex::const_new(());
 
 static PICTURE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$")
@@ -87,16 +87,21 @@ impl Invalid {
 
 /// Every bot, the assistant first.
 pub async fn read() -> laravel::Result<BotSettings> {
-    let loaded = load().await?;
+    let loaded = load(&Stored::read().await?);
     if !loaded.stale {
         return Ok(loaded.settings);
     }
-    let _writing = WRITING.lock().await;
-    let loaded = load().await?;
-    if loaded.stale {
-        write(&loaded.settings, &[]).await?;
-    }
-    Ok(loaded.settings)
+    // The first read after an upgrade saves what it read. It decides in the
+    // writer's transaction, so it can't put back what a save just replaced.
+    db::connection(APP)?
+        .transaction(async |tx| {
+            let loaded = load(&Stored::read_in(tx).await?);
+            if loaded.stale {
+                settings::write_raw_in(tx, KEY, &serde_json::to_string(&loaded.settings)?).await?;
+            }
+            Ok(loaded.settings)
+        })
+        .await
 }
 
 /// One bot's settings, if it is configured.
@@ -104,21 +109,100 @@ pub async fn bot(bot_id: &str) -> laravel::Result<Option<Bot>> {
     Ok(read().await?.bot(bot_id).cloned())
 }
 
-/// Saves the bots the owner submits. Leaving the assistant out keeps the
-/// saved one, so it can't be deleted.
-pub async fn update(input: &Value) -> laravel::Result<BotSettings> {
-    let _writing = WRITING.lock().await;
-    let presets = presets::read().await?;
-    let assistant = load()
-        .await?
-        .settings
-        .bots
-        .into_iter()
-        .find(|bot| bot.id == ASSISTANT_BOT_ID)
-        .unwrap_or_else(|| default_assistant(None, &presets));
-    let settings = parse_update(input, assistant, &presets).map_err(Invalid::into_error)?;
-    write(&settings, &[ChangeTopic::Settings]).await?;
-    Ok(settings)
+/// Identifies the stored settings, so a save of a whole list can say which
+/// one it replaces.
+pub async fn revision() -> laravel::Result<String> {
+    Ok(revision_of(settings::read_raw(KEY).await?.as_deref()))
+}
+
+fn revision_of(stored: Option<&str>) -> String {
+    let digest = Sha256::digest(stored.unwrap_or_default().as_bytes());
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A save, as stored.
+pub struct Saved {
+    pub settings: BotSettings,
+    pub revision: String,
+    /// Whether it changed anything.
+    pub changed: bool,
+}
+
+/// Saves what the owner submits over what's stored: `bots` replaces the
+/// list and `userName` the name, and either one left out keeps what's
+/// there. Leaving the assistant out of the list keeps the saved one, so it
+/// can't be deleted. A `revision` from an earlier read refuses the save if
+/// the settings changed since. Read, merge, check and write happen in one
+/// writer transaction; clients hear of it only when something changed.
+pub async fn update(input: &Value) -> laravel::Result<Saved> {
+    let record = input
+        .as_object()
+        .ok_or_else(|| Invalid::at("", "expected an object").into_error())?;
+    let expected = match record.get("revision") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(revision)) => Some(revision.clone()),
+        Some(_) => return Err(Invalid::at("revision", "expected a string").into_error()),
+    };
+    let saved = db::connection(APP)?
+        .transaction(async |tx| {
+            let stored = Stored::read_in(tx).await?;
+            let latest = revision_of(stored.bots.as_deref());
+            if expected.as_ref().is_some_and(|expected| *expected != latest) {
+                return Err(laravel::abort_with(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Revision conflict: latest revision is {latest}; reload and preserve your draft before retrying"
+                    ),
+                ));
+            }
+            let presets = presets::parse(stored.presets.clone());
+            let current = load(&stored).settings;
+            let settings = merged(record, current, &presets).map_err(Invalid::into_error)?;
+            let json = serde_json::to_string(&settings)?;
+            let changed = settings::write_raw_in(tx, KEY, &json).await?;
+            Ok(Saved {
+                settings,
+                revision: revision_of(Some(&json)),
+                changed,
+            })
+        })
+        .await?;
+    if saved.changed {
+        DataChanged {
+            topics: vec![ChangeTopic::Settings],
+        }
+        .dispatch()
+        .await?;
+    }
+    Ok(saved)
+}
+
+/// The stored values bots read from.
+struct Stored {
+    bots: Option<String>,
+    legacy: Option<String>,
+    presets: Option<String>,
+}
+
+impl Stored {
+    async fn read() -> laravel::Result<Self> {
+        Ok(Self {
+            bots: settings::read_raw(KEY).await?,
+            legacy: settings::read_raw(LEGACY_KEY).await?,
+            presets: settings::read_raw(presets::KEY).await?,
+        })
+    }
+
+    async fn read_in(tx: &mut AnyTransaction<'_>) -> laravel::Result<Self> {
+        Ok(Self {
+            bots: settings::read_raw_in(tx, KEY).await?,
+            legacy: settings::read_raw_in(tx, LEGACY_KEY).await?,
+            presets: settings::read_raw_in(tx, presets::KEY).await?,
+        })
+    }
 }
 
 struct Loaded {
@@ -127,10 +211,11 @@ struct Loaded {
     stale: bool,
 }
 
-async fn load() -> laravel::Result<Loaded> {
-    let saved: Value = settings::read_raw(KEY)
-        .await?
-        .and_then(|json| serde_json::from_str(&json).ok())
+fn load(stored: &Stored) -> Loaded {
+    let saved: Value = stored
+        .bots
+        .as_deref()
+        .and_then(|json| serde_json::from_str(json).ok())
         .unwrap_or(Value::Null);
     let empty = Map::new();
     let record = saved.as_object().unwrap_or(&empty);
@@ -142,12 +227,8 @@ async fn load() -> laravel::Result<Loaded> {
         && listed
             .iter()
             .any(|bot| bot.get("id").and_then(Value::as_str) == Some(ASSISTANT_BOT_ID));
-    let presets = presets::read().await?;
-    let legacy = if migrated {
-        None
-    } else {
-        Some(legacy(&presets).await?)
-    };
+    let presets = presets::parse(stored.presets.clone());
+    let legacy = (!migrated).then(|| legacy(stored.legacy.as_deref(), &presets));
     let readable: Vec<Bot> = listed
         .iter()
         .filter_map(|bot| checked_bot(&with_own_profile(bot, &presets)).ok())
@@ -161,42 +242,52 @@ async fn load() -> laravel::Result<Loaded> {
     };
     let settings = checked_settings(readable, &user_name).unwrap_or_default();
     let fallback = default_assistant(legacy.as_ref(), &presets);
-    Ok(Loaded {
+    Loaded {
         settings: with_assistant(settings, fallback),
         stale: !migrated || listed.iter().any(names_profile),
-    })
+    }
 }
 
-async fn write(settings: &BotSettings, changes: &[ChangeTopic]) -> laravel::Result<()> {
-    settings::write_raw(KEY, &serde_json::to_string(settings)?, changes).await
-}
-
-/// The submitted settings, checked, with the assistant kept.
-fn parse_update(
-    input: &Value,
-    assistant: Bot,
+/// `record`'s fields over `current`, checked as a whole, the kept
+/// assistant included.
+fn merged(
+    record: &Map<String, Value>,
+    current: BotSettings,
     presets: &HarnessPresetSettings,
 ) -> Result<BotSettings, Invalid> {
-    let record = input
-        .as_object()
-        .ok_or_else(|| Invalid::at("", "expected an object"))?;
+    let assistant = current
+        .bot(ASSISTANT_BOT_ID)
+        .cloned()
+        .unwrap_or_else(|| default_assistant(None, presets));
     let bots = match record.get("bots") {
-        None => Vec::new(),
-        Some(Value::Array(bots)) => bots
-            .iter()
-            .enumerate()
-            .map(|(index, bot)| {
-                checked_bot(&with_own_profile(bot, presets))
-                    .map_err(|invalid| invalid.within(&format!("bots[{index}]")))
-            })
-            .collect::<Result<_, _>>()?,
+        None => current.bots,
+        Some(Value::Array(bots)) => {
+            let bots = bots
+                .iter()
+                .enumerate()
+                .map(|(index, bot)| {
+                    checked_bot(&with_own_profile(bot, presets))
+                        .map_err(|invalid| invalid.within(&format!("bots[{index}]")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            // Checked as submitted first, so a problem names the bot's
+            // place in what was sent.
+            checked_settings(bots, &Value::Null)?.bots
+        }
         Some(_) => return Err(Invalid::at("bots", "expected an array")),
     };
-    let user_name = record.get("userName").cloned().unwrap_or(Value::Null);
-    Ok(with_assistant(
-        checked_settings(bots, &user_name)?,
+    let user_name = match record.get("userName") {
+        None => current.user_name.map_or(Value::Null, Value::String),
+        Some(user_name) => user_name.clone(),
+    };
+    let settings = with_assistant(
+        BotSettings {
+            bots,
+            user_name: None,
+        },
         assistant,
-    ))
+    );
+    checked_settings(settings.bots, &user_name)
 }
 
 /// The assistant always reaches every project and leads the list.
@@ -293,10 +384,9 @@ impl Default for Legacy {
 /// The legacy settings, read as their zod schema did: a switch that isn't a
 /// boolean voids them all, other fields fall back on their own. A Codex
 /// profile replaces a preset that isn't one.
-async fn legacy(presets: &HarnessPresetSettings) -> laravel::Result<Legacy> {
-    let saved: Value = settings::read_raw(LEGACY_KEY)
-        .await?
-        .and_then(|json| serde_json::from_str(&json).ok())
+fn legacy(saved: Option<&str>, presets: &HarnessPresetSettings) -> Legacy {
+    let saved: Value = saved
+        .and_then(|json| serde_json::from_str(json).ok())
         .unwrap_or(Value::Null);
     let mut legacy = read_legacy(&saved).unwrap_or_default();
     let codex: Vec<&str> = presets
@@ -316,7 +406,7 @@ async fn legacy(presets: &HarnessPresetSettings) -> laravel::Result<Legacy> {
             .clone()
             .or_else(|| codex.first().map(|id| (*id).to_owned()));
     }
-    Ok(legacy)
+    legacy
 }
 
 fn read_legacy(saved: &Value) -> Option<Legacy> {

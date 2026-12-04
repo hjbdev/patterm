@@ -3336,6 +3336,33 @@ async fn bots_round_trip() {
     assert_eq!(ids, ["assistant", "helper"]);
     assert_eq!(saved["userName"], json!("Sam"));
 
+    // A save sends only what it changes: the name alone keeps the bots,
+    // and the list alone keeps the name.
+    let renamed: serde_json::Value = put(json!({ "userName": "Alex" })).await.json();
+    assert_eq!(renamed["bots"].as_array().map(Vec::len), Some(2));
+    assert_eq!(renamed["userName"], json!("Alex"));
+    let revision = renamed["revision"].as_str().expect("revision").to_owned();
+    let overview: serde_json::Value = get("/api/settings/bots").await.json();
+    assert_eq!(overview["revision"], json!(revision));
+
+    // A list saved over one that changed since it was read is refused.
+    put(json!({ "bots": [], "revision": "0000000000000000" }))
+        .await
+        .assert_status(409);
+    // So is a bot the kept assistant's name would clash with.
+    let mut clash = saved["bots"][1].clone();
+    clash["id"] = json!("other");
+    clash["name"] = json!("assistant");
+    put(json!({ "bots": [clash] })).await.assert_status(422);
+    let cleared: serde_json::Value = put(json!({ "bots": [], "revision": revision }))
+        .await
+        .json();
+    assert_eq!(cleared["bots"].as_array().map(Vec::len), Some(1));
+    assert_eq!(cleared["userName"], json!("Alex"));
+    put(json!({ "bots": [saved["bots"][1].clone()] }))
+        .await
+        .assert_ok();
+
     let states: serde_json::Value = get("/api/bots/state").await.json();
     assert_eq!(states["bots"].as_array().map(Vec::len), Some(2));
     get("/api/bots/helper/state")

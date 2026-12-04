@@ -53,6 +53,10 @@ struct Entry {
     /// Output watches: the last search, so the next waits its turn.
     searched_at: Option<Instant>,
     searching: bool,
+    /// Held while its owner is replaced: it waits, even when due, until
+    /// released. Kept in memory only, so a hold that's never released
+    /// ends with the server rather than leaving the timer paused.
+    held: bool,
 }
 
 #[derive(Debug, Default)]
@@ -425,7 +429,7 @@ impl Timers {
             if !satisfied(saved.timer.kind, &states) {
                 continue;
             }
-            if self.consume(&saved.timer.id).await? {
+            if self.consume(&saved.timer.id).await?.is_some() {
                 taken
                     .texts
                     .push(callback_text(&saved, Trigger::Condition, &states).await?);
@@ -494,30 +498,38 @@ impl Timers {
         Ok(())
     }
 
-    /// Pauses a process's pending timers while it is replaced, so none
-    /// fires into the gap. Returns the IDs to resume once the replacement
-    /// owns them.
+    /// Holds a process's pending timers while it is replaced, so none
+    /// fires into the gap. Returns the IDs to release once the replacement
+    /// owns them. A hold isn't a pause: it isn't saved, and the user's own
+    /// pauses and resumes still apply.
     pub async fn hold_owner(&self, process_id: &str) -> laravel::Result<Vec<String>> {
-        let held: Vec<String> = lock(&self.state)
+        Ok(lock(&self.state)
             .timers
-            .iter()
+            .iter_mut()
             .filter(|entry| {
                 entry.saved.timer.owner_process_id.as_deref() == Some(process_id)
                     && entry.saved.timer.status == TimerStatus::Pending
+                    && !entry.held
             })
-            .map(|entry| entry.saved.timer.id.clone())
-            .collect();
-        for id in &held {
-            self.pause(id).await?;
-        }
-        Ok(held)
+            .map(|entry| {
+                entry.held = true;
+                entry.saved.timer.id.clone()
+            })
+            .collect())
     }
 
-    /// Resumes timers [`Timers::hold_owner`] paused.
+    /// Releases timers [`Timers::hold_owner`] held. One that came due
+    /// meanwhile fires now.
     pub async fn release(&self, timer_ids: &[String]) -> laravel::Result<()> {
-        for id in timer_ids {
-            self.resume(id).await?;
+        {
+            let mut state = lock(&self.state);
+            for entry in &mut state.timers {
+                if timer_ids.contains(&entry.saved.timer.id) {
+                    entry.held = false;
+                }
+            }
         }
+        self.wake.notify_one();
         Ok(())
     }
 
@@ -667,7 +679,7 @@ impl Timers {
         state
             .timers
             .iter()
-            .filter(|entry| entry.saved.timer.status == TimerStatus::Pending)
+            .filter(|entry| entry.saved.timer.status == TimerStatus::Pending && !entry.held)
             .filter_map(|entry| {
                 let timer = &entry.saved.timer;
                 let due = timer.fires_at_unix_ms.map(|at| {
@@ -691,7 +703,7 @@ impl Timers {
             state
                 .timers
                 .iter_mut()
-                .filter(|entry| entry.saved.timer.status == TimerStatus::Pending)
+                .filter(|entry| entry.saved.timer.status == TimerStatus::Pending && !entry.held)
                 .map(|entry| {
                     // Output watches search each second, never overlapping.
                     let search = entry.saved.timer.kind == TimerKind::Output
@@ -816,11 +828,12 @@ impl Timers {
             None => current_states(&saved).await?,
         };
         let text = callback_text(&saved, trigger, &states).await?;
-        // Consume before sending.
-        if !self.consume(&saved.timer.id).await? {
+        // Consume before sending, to whoever owns it now: a replaced
+        // owner's timers move to its successor.
+        let Some(owner) = self.consume(&saved.timer.id).await? else {
             return Ok(());
-        }
-        if let Some(owner) = &saved.timer.owner_process_id
+        };
+        if let Some(owner) = &owner
             && !text.is_empty()
         {
             let terminals = laravel::resolve::<Terminals>().await?;
@@ -863,18 +876,20 @@ impl Timers {
         Ok(removed)
     }
 
-    /// Forgets a timer that is due, unless it was paused or removed since
-    /// it was checked; false then.
-    async fn consume(&self, timer_id: &str) -> laravel::Result<bool> {
+    /// Forgets a timer that is due, unless it was paused, held or removed
+    /// since it was checked. Returns its owner as it is now, or `None`
+    /// when it wasn't consumed.
+    async fn consume(&self, timer_id: &str) -> laravel::Result<Option<Option<String>>> {
         let consumed = {
             let mut state = lock(&self.state);
-            let before = state.timers.len();
-            state.timers.retain(|entry| {
-                entry.saved.timer.id != timer_id || entry.saved.timer.status != TimerStatus::Pending
+            let due = state.timers.iter().position(|entry| {
+                entry.saved.timer.id == timer_id
+                    && entry.saved.timer.status == TimerStatus::Pending
+                    && !entry.held
             });
-            state.timers.len() != before
+            due.map(|index| state.timers.remove(index).saved.timer.owner_process_id)
         };
-        if consumed {
+        if consumed.is_some() {
             forget(timer_id).await?;
             changed().await?;
         }
@@ -952,6 +967,7 @@ fn entry(saved: Saved) -> Entry {
         saved,
         searched_at: None,
         searching: false,
+        held: false,
     }
 }
 
