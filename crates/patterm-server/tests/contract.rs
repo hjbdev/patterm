@@ -3105,6 +3105,52 @@ async fn imported_conversations_resume_in_their_project_only() {
     running.stop().await;
 }
 
+/// A request `client.api` relays terminates at the receiving owner router;
+/// it never picks another destination from the same middleware.
+#[tokio::test]
+async fn a_relayed_history_request_terminates_at_the_receiving_router() {
+    let server = server(None).await;
+    let peers = server.app.resolve::<patterm_server::pairing::Peers>().await;
+    let peers = (*peers).clone();
+    let router = axum::Router::new().route(
+        "/api/history/resume",
+        axum::routing::post(|request: axum::extract::Request| async move {
+            let relayed = request
+                .extensions()
+                .get::<patterm_server::relay::serve::Relayed>()
+                .map(|relayed| relayed.host_id.clone());
+            axum::Json(json!({ "relayed": relayed }))
+        }),
+    );
+    patterm_server::relay::start(
+        &peers,
+        patterm_server::socket::Sockets::new(patterm_server::socket::Operations::default()),
+        router,
+    );
+    let caller = patterm_server::pairing::PeerCaller {
+        host_id: "host_a".to_owned(),
+        name: "workstation".to_owned(),
+        generation: 1,
+    };
+    let value = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "POST",
+                    "path": "/api/history/resume",
+                    "body": { "conversation_id": "conversation_1", "project_id": "project_a" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local handler runs");
+    assert_eq!(value, json!({ "relayed": "host_a" }));
+}
+
 #[tokio::test]
 async fn presence_tracks_the_socket_while_ordered_work_drains() {
     let started = std::sync::Arc::new(tokio::sync::Notify::new());
