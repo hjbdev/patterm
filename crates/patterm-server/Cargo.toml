@@ -18,6 +18,7 @@ path = "src/main.rs"
 patterm-history = { path = "../patterm-history" }
 patterm-mcp-client = { path = "../patterm-mcp-client" }
 patterm-protocol = { workspace = true }
+patterm-staging = { path = "../patterm-staging" }
 
 # The vault reads the TypeScript server's AES-256-GCM secrets as they are.
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
@@ -35,6 +36,8 @@ md-5 = { workspace = true }
 jsonschema = { version = "0.64", default-features = false }
 laravel = { workspace = true }
 laravel_database = { workspace = true }
+# The importer's search for plaintext in the staged database.
+memchr = "2.8"
 minisign-verify = { workspace = true }
 nix = { workspace = true, features = ["process", "signal"] }
 percent-encoding = { workspace = true }

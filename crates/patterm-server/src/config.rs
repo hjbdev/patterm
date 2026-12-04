@@ -65,13 +65,22 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    pub fn from_process() -> Result<Self, ConfigError> {
-        let default_dir = std::env::home_dir().map(|home| home.join(".local/share/patterm-server"));
-        let data_dir = match var("PATTERM_DATA_DIR")? {
+    /// The installed service's data directory, the default.
+    fn default_data_dir() -> Option<PathBuf> {
+        std::env::home_dir().map(|home| home.join(".local/share/patterm-server"))
+    }
+
+    /// The data directory: `PATTERM_DATA_DIR`, else the default.
+    pub fn data_dir_from_process() -> Result<PathBuf, ConfigError> {
+        Ok(match var("PATTERM_DATA_DIR")? {
             Some(dir) => absolute(Path::new(&dir)),
-            None => default_dir.clone().ok_or(ConfigError::NoDataDirectory)?,
-        };
-        let service_data_dir = default_dir.is_some_and(|default| default == data_dir);
+            None => Self::default_data_dir().ok_or(ConfigError::NoDataDirectory)?,
+        })
+    }
+
+    pub fn from_process() -> Result<Self, ConfigError> {
+        let data_dir = Self::data_dir_from_process()?;
+        let service_data_dir = Self::default_data_dir().is_some_and(|default| default == data_dir);
         let port = match var("PATTERM_PORT")? {
             Some(port) => port
                 .parse::<u16>()

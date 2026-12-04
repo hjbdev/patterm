@@ -1,0 +1,814 @@
+//! `app.db` (IMPORT.md): every table is checked against the manifest
+//! before anything is written, then carried tables are copied row for row
+//! in bounded transactions, transforms applied to each row as it is read
+//! (so plaintext secrets are sealed in memory and never reach the staging
+//! database or its WAL), and every copied table is digested on both sides.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, anyhow, bail};
+use laravel::db::sqlx::sqlite::{
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqliteRow, SqliteSynchronous,
+};
+use laravel::db::sqlx::{self, Connection as _, Row as _};
+use patterm_staging::{Cell, TableDigest, cells};
+
+use super::manifest::{self, Table, Transform};
+use super::report::{Expectation, Report, Sealed, Seam, TableOutcome};
+use crate::mcp::external::{credentials, servers};
+use crate::secrets::vault::Vault;
+
+/// Rows and bytes per write transaction.
+const BATCH_ROWS: usize = 512;
+const BATCH_BYTES: usize = 8 << 20;
+/// Rows per source read.
+const PAGE: i64 = 256;
+/// The staging WAL is checkpointed when it passes this.
+const WAL_CHECKPOINT: u64 = 64 << 20;
+/// Free disk a write transaction needs above the reserve.
+pub const WRITE_HEADROOM: u64 = 2 * WAL_CHECKPOINT + 4 * BATCH_BYTES as u64;
+/// Token fields whose values are searched for in the staged files.
+const TOKEN_FIELDS: [&str; 5] = [
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "code_verifier",
+];
+
+pub fn read_only(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new().filename(path).read_only(true)
+}
+
+/// The staging writer: private, durable, foreign keys checked at the end.
+fn writer(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Full)
+        .foreign_keys(false)
+}
+
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Dynamic SQL, audited: only table names from the manifest or the
+/// schema and column names from `pragma table_xinfo` are spliced in, each
+/// through [`quote`]; values are always bound.
+fn sql(text: String) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(text)
+}
+
+/// A source table the importer copies, with the columns it carries.
+struct Copy {
+    table: String,
+    transform: Option<Transform>,
+    columns: Vec<String>,
+    without_rowid: bool,
+}
+
+/// What [`preflight`] found.
+pub struct Plan {
+    copies: Vec<Copy>,
+    seams: Vec<Seam>,
+    outcomes: Vec<TableOutcome>,
+}
+
+impl Plan {
+    pub fn seams(&self) -> &[Seam] {
+        &self.seams
+    }
+}
+
+#[derive(Debug)]
+struct Column {
+    name: String,
+    default: Option<String>,
+    hidden: i64,
+}
+
+async fn columns(connection: &mut SqliteConnection, table: &str) -> anyhow::Result<Vec<Column>> {
+    let rows = sqlx::query(sql(format!("pragma table_xinfo({})", quote(table))))
+        .fetch_all(connection)
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(Column {
+                name: row.try_get("name")?,
+                default: row.try_get("dflt_value")?,
+                hidden: row.try_get("hidden")?,
+            })
+        })
+        .collect()
+}
+
+async fn tables(connection: &mut SqliteConnection) -> anyhow::Result<BTreeMap<String, bool>> {
+    // `wr`: WITHOUT ROWID. Virtual tables and their shadows are listed too.
+    let rows = sqlx::query("select name, wr from pragma_table_list where schema = 'main'")
+        .fetch_all(connection)
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<String, _>("name")?,
+                row.try_get::<i64, _>("wr")? == 1,
+            ))
+        })
+        .filter(|entry: &anyhow::Result<(String, bool)>| {
+            entry.as_ref().map_or(true, |(name, _)| {
+                name != "sqlite_schema" && name != "sqlite_temp_schema"
+            })
+        })
+        .collect()
+}
+
+async fn count(connection: &mut SqliteConnection, text: &str) -> anyhow::Result<u64> {
+    let count: i64 = sqlx::query_scalar(sql(text.to_owned()))
+        .fetch_one(connection)
+        .await?;
+    Ok(u64::try_from(count).unwrap_or(0))
+}
+
+/// Checks every source table and column against the manifest and the Rust
+/// schema, before anything is copied.
+pub async fn preflight(
+    source: &mut SqliteConnection,
+    target: &mut SqliteConnection,
+) -> anyhow::Result<Plan> {
+    let source_tables = tables(source).await?;
+    let target_tables = tables(target).await?;
+    let mut plan = Plan {
+        copies: Vec::new(),
+        seams: Vec::new(),
+        outcomes: Vec::new(),
+    };
+    let mut unknown = Vec::new();
+    let mut problems = Vec::new();
+    for (table, &without_rowid) in &source_tables {
+        let Some(disposition) = manifest::table(table) else {
+            unknown.push(table.clone());
+            continue;
+        };
+        let rows = count(source, &format!("select count(*) from {}", quote(table))).await?;
+        let mut outcome = TableOutcome {
+            table: table.clone(),
+            disposition: format!("{disposition:?}"),
+            source_rows: rows,
+            target_rows: 0,
+            verified: String::new(),
+        };
+        match disposition {
+            Table::Rebuild => outcome.verified = "rebuilt".into(),
+            Table::DropIfEmpty => {
+                if rows > 0 {
+                    problems.push(format!(
+                        "{table} has {rows} rows, but it's a legacy table the Rust server \
+                         replaced; archive or merge them first"
+                    ));
+                }
+                outcome.verified = "empty".into();
+            }
+            Table::Seam(owner) => {
+                if target_tables.contains_key(table) {
+                    problems.push(format!(
+                        "{table} is now in the Rust schema; give it a disposition in the \
+                         import manifest"
+                    ));
+                }
+                if rows > 0 {
+                    plan.seams.push(Seam {
+                        what: table.clone(),
+                        owner: owner.into(),
+                        count: rows,
+                    });
+                }
+                outcome.verified = "seam".into();
+            }
+            Table::Carry | Table::Transform(_) => {
+                if !target_tables.contains_key(table) {
+                    problems.push(format!("{table} is missing from the Rust schema"));
+                    continue;
+                }
+                let target_columns = columns(target, table).await?;
+                let writable: Vec<&str> = target_columns
+                    .iter()
+                    .filter(|column| column.hidden == 0)
+                    .map(|column| column.name.as_str())
+                    .collect();
+                let mut carried = Vec::new();
+                for column in columns(source, table).await? {
+                    if column.hidden != 0 {
+                        continue;
+                    }
+                    if writable.contains(&column.name.as_str()) {
+                        carried.push(column.name);
+                        continue;
+                    }
+                    let Some(owner) = manifest::seam_column(table, &column.name) else {
+                        problems.push(format!(
+                            "{table}.{} isn't in the Rust schema or the import manifest",
+                            column.name
+                        ));
+                        continue;
+                    };
+                    let name = quote(&column.name);
+                    let empty = match &column.default {
+                        Some(default) => format!("{name} is null or {name} is ({default})"),
+                        None => format!("{name} is null"),
+                    };
+                    let values = count(
+                        source,
+                        &format!("select count(*) from {} where not ({empty})", quote(table)),
+                    )
+                    .await?;
+                    if values > 0 {
+                        plan.seams.push(Seam {
+                            what: format!("{table}.{}", column.name),
+                            owner: owner.into(),
+                            count: values,
+                        });
+                    }
+                }
+                plan.copies.push(Copy {
+                    table: table.clone(),
+                    transform: match disposition {
+                        Table::Transform(transform) => Some(transform),
+                        _ => None,
+                    },
+                    columns: carried,
+                    without_rowid,
+                });
+                outcome.verified = "digest".into();
+            }
+        }
+        plan.outcomes.push(outcome);
+    }
+    if !unknown.is_empty() {
+        problems.push(format!(
+            "tables the import manifest doesn't know: {}",
+            unknown.join(", ")
+        ));
+    }
+    for (table, _) in manifest::TABLES {
+        if !source_tables.contains_key(*table) && !table.starts_with("sqlite_") {
+            problems.push(format!("the source has no {table} table"));
+        }
+    }
+    if !problems.is_empty() {
+        bail!(
+            "the source doesn't match the import manifest:\n- {}",
+            problems.join("\n- ")
+        );
+    }
+    Ok(plan)
+}
+
+/// One sealed value, kept to check that it opens to its source bytes.
+struct SealedValue {
+    table: &'static str,
+    id: String,
+    column: &'static str,
+    plaintext: String,
+}
+
+pub struct Import<'a> {
+    pub source: &'a mut SqliteConnection,
+    pub staging: PathBuf,
+    pub vault: &'a Vault,
+    pub now: String,
+    pub reserve: u64,
+    pub report: &'a mut Report,
+    target: Option<SqliteConnection>,
+    digests: BTreeMap<String, TableDigest>,
+    sealed: Vec<SealedValue>,
+    /// Plaintext the staged files must not contain.
+    secrets: Vec<Vec<u8>>,
+}
+
+impl<'a> Import<'a> {
+    pub fn new(
+        source: &'a mut SqliteConnection,
+        staging: PathBuf,
+        vault: &'a Vault,
+        now: String,
+        reserve: u64,
+        report: &'a mut Report,
+    ) -> Self {
+        Self {
+            source,
+            staging,
+            vault,
+            now,
+            reserve,
+            report,
+            target: None,
+            digests: BTreeMap::new(),
+            sealed: Vec::new(),
+            secrets: Vec::new(),
+        }
+    }
+
+    fn database(&self) -> PathBuf {
+        self.staging.join("app.db")
+    }
+
+    async fn target(&mut self) -> anyhow::Result<&mut SqliteConnection> {
+        if self.target.is_none() {
+            self.target = Some(SqliteConnection::connect_with(&writer(&self.database())).await?);
+        }
+        self.target
+            .as_mut()
+            .ok_or_else(|| anyhow!("the staging database isn't open"))
+    }
+
+    /// Checks the manifest against both schemas.
+    pub async fn preflight(&mut self) -> anyhow::Result<Plan> {
+        let mut target = SqliteConnection::connect_with(&read_only(&self.database())).await?;
+        let plan = preflight(self.source, &mut target).await;
+        target.close().await?;
+        plan
+    }
+
+    /// Copies every carried and transformed table, then closes the staging
+    /// writer with its WAL checkpointed away.
+    pub async fn copy(&mut self, plan: &Plan) -> anyhow::Result<()> {
+        self.report.source_migrations =
+            sqlx::query_scalar("select name from migrations order by id")
+                .fetch_all(&mut *self.source)
+                .await
+                .unwrap_or_default();
+        for copy in &plan.copies {
+            self.expect(copy).await?;
+            self.copy_table(copy)
+                .await
+                .with_context(|| format!("copying {}", copy.table))?;
+        }
+        self.restore_context_revisions().await?;
+        self.checkpoint(true).await?;
+        if let Some(target) = self.target.take() {
+            target.close().await?;
+        }
+        Ok(())
+    }
+
+    /// Counts in the source what each transform will change, before it runs.
+    async fn expect(&mut self, copy: &Copy) -> anyhow::Result<()> {
+        let (what, sql) = match copy.transform {
+            Some(Transform::ExitProcesses) => (
+                "running processes marked exited",
+                "select count(*) from processes where status = 'running'",
+            ),
+            Some(Transform::CloseSessions) => (
+                "open sessions closed",
+                "select count(*) from sessions where exited_at is null",
+            ),
+            _ => return Ok(()),
+        };
+        let expected = count(self.source, sql).await?;
+        self.report.expected_vs_actual.push(Expectation {
+            what: what.into(),
+            expected,
+            actual: 0,
+        });
+        Ok(())
+    }
+
+    fn actual(&mut self, what: &str) {
+        if let Some(entry) = self
+            .report
+            .expected_vs_actual
+            .iter_mut()
+            .find(|entry| entry.what == what)
+        {
+            entry.actual += 1;
+        }
+    }
+
+    async fn copy_table(&mut self, copy: &Copy) -> anyhow::Result<()> {
+        let list = copy
+            .columns
+            .iter()
+            .map(|c| quote(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let insert = format!(
+            "insert into {} ({list}) values ({})",
+            quote(&copy.table),
+            vec!["?"; copy.columns.len()].join(", ")
+        );
+        let names: Vec<&str> = copy.columns.iter().map(String::as_str).collect();
+        let mut digest = TableDigest::default();
+        let mut after: i64 = i64::MIN;
+        loop {
+            let rows: Vec<SqliteRow> = if copy.without_rowid {
+                if after != i64::MIN {
+                    break;
+                }
+                after = i64::MAX;
+                sqlx::query(sql(format!("select {list} from {}", quote(&copy.table))))
+                    .fetch_all(&mut *self.source)
+                    .await?
+            } else {
+                sqlx::query(sql(format!(
+                    "select rowid, {list} from {} where rowid > ? order by rowid limit {PAGE}",
+                    quote(&copy.table)
+                )))
+                .bind(after)
+                .fetch_all(&mut *self.source)
+                .await?
+            };
+            if rows.is_empty() {
+                break;
+            }
+            let mut batch = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let mut values = cells(row)?;
+                if !copy.without_rowid {
+                    let Cell::Integer(rowid) = values.remove(0) else {
+                        bail!("a row has no integer rowid");
+                    };
+                    after = rowid;
+                }
+                self.transform(copy, &names, &mut values)?;
+                if !derived(&copy.table, &names, &values) {
+                    digest.add(&names, &values);
+                }
+                batch.push(values);
+            }
+            self.write(&insert, batch).await?;
+            if (rows.len() as i64) < PAGE && !copy.without_rowid {
+                break;
+            }
+        }
+        self.digests.insert(copy.table.clone(), digest);
+        Ok(())
+    }
+
+    /// Writes rows in transactions of at most [`BATCH_ROWS`] rows or
+    /// [`BATCH_BYTES`], checking the disk reserve before each.
+    async fn write(&mut self, insert: &str, rows: Vec<Vec<Cell>>) -> anyhow::Result<()> {
+        let mut rows = rows.into_iter().peekable();
+        while rows.peek().is_some() {
+            patterm_staging::check_free(&self.database(), self.reserve, WRITE_HEADROOM)?;
+            let target = self.target().await?;
+            let mut tx = target.begin().await?;
+            let (mut count, mut bytes) = (0, 0);
+            while count < BATCH_ROWS && bytes < BATCH_BYTES {
+                let Some(row) = rows.next() else { break };
+                bytes += row.iter().map(cell_bytes).sum::<usize>();
+                let mut query = sqlx::query(sql(insert.to_owned()));
+                for cell in row {
+                    query = match cell {
+                        Cell::Null => query.bind(None::<String>),
+                        Cell::Integer(value) => query.bind(value),
+                        Cell::Real(value) => query.bind(value),
+                        Cell::Text(value) => query.bind(value),
+                        Cell::Blob(value) => query.bind(value),
+                    };
+                }
+                query.execute(&mut *tx).await?;
+                count += 1;
+            }
+            tx.commit().await?;
+            self.checkpoint(false).await?;
+        }
+        Ok(())
+    }
+
+    /// Records the staging's size and WAL, checkpointing a WAL past
+    /// [`WAL_CHECKPOINT`] (or any, when `always`).
+    async fn checkpoint(&mut self, always: bool) -> anyhow::Result<()> {
+        let database = self.database();
+        let wal = std::fs::metadata(patterm_staging::sidecar(&database, "-wal"))
+            .map_or(0, |meta| meta.len());
+        let main = std::fs::metadata(&database).map_or(0, |meta| meta.len());
+        self.report.peak_wal_bytes = self.report.peak_wal_bytes.max(wal);
+        self.report.peak_staging_bytes = self.report.peak_staging_bytes.max(main + wal);
+        if always || wal > WAL_CHECKPOINT {
+            let target = self.target().await?;
+            sqlx::query("pragma wal_checkpoint(TRUNCATE)")
+                .execute(target)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Child tables' triggers bumped `context_revision` as they were
+    /// copied; projects get their source counters back.
+    async fn restore_context_revisions(&mut self) -> anyhow::Result<()> {
+        let revisions: Vec<(String, i64)> =
+            sqlx::query_as("select id, context_revision from projects")
+                .fetch_all(&mut *self.source)
+                .await?;
+        let target = self.target().await?;
+        let mut tx = target.begin().await?;
+        for (id, revision) in revisions {
+            sqlx::query("update projects set context_revision = ? where id = ?")
+                .bind(revision)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    fn transform(
+        &mut self,
+        copy: &Copy,
+        names: &[&str],
+        values: &mut [Cell],
+    ) -> anyhow::Result<()> {
+        let index = |name: &str| names.iter().position(|column| *column == name);
+        let text = |values: &[Cell], name: &str| match index(name).map(|i| &values[i]) {
+            Some(Cell::Text(value)) => Some(value.clone()),
+            _ => None,
+        };
+        match copy.transform {
+            None => {}
+            Some(Transform::ExitProcesses) => {
+                if text(values, "status").as_deref() == Some("running") {
+                    let now = Cell::Text(self.now.clone());
+                    set(values, index("status"), Cell::Text("exited".into()));
+                    if matches!(index("exited_at").map(|i| &values[i]), Some(Cell::Null)) {
+                        set(values, index("exited_at"), now.clone());
+                    }
+                    set(values, index("pty_process_id"), Cell::Null);
+                    set(values, index("updated_at"), now);
+                    self.actual("running processes marked exited");
+                }
+            }
+            Some(Transform::CloseSessions) => {
+                if matches!(index("exited_at").map(|i| &values[i]), Some(Cell::Null)) {
+                    set(values, index("exited_at"), Cell::Text(self.now.clone()));
+                    self.actual("open sessions closed");
+                }
+            }
+            Some(Transform::SealMcpServers) => {
+                let id = text(values, "id").ok_or_else(|| anyhow!("an MCP server has no ID"))?;
+                for column in servers::SEALED {
+                    let Some(i) = index(column) else { continue };
+                    values[i] = match std::mem::replace(&mut values[i], Cell::Null) {
+                        Cell::Null => Cell::Null,
+                        Cell::Text(value) => {
+                            let sealed =
+                                servers::seal(self.vault, &id, column, Some(value.as_str()))
+                                    .map_err(|error| anyhow!("sealing {column}: {error}"))?;
+                            match sealed {
+                                None => Cell::Null,
+                                Some(sealed) => {
+                                    self.remember(servers::TABLE, &id, column, value);
+                                    Cell::Blob(sealed)
+                                }
+                            }
+                        }
+                        _ => bail!("mcp_servers.{column} isn't text for {id}"),
+                    };
+                }
+            }
+            Some(Transform::SealMcpCredentials) => {
+                let id = text(values, "server_id")
+                    .ok_or_else(|| anyhow!("MCP credentials have no server ID"))?;
+                for column in credentials::SEALED {
+                    let Some(i) = index(column) else { continue };
+                    values[i] = match std::mem::replace(&mut values[i], Cell::Null) {
+                        Cell::Null => Cell::Null,
+                        Cell::Text(value) => {
+                            let sealed = self
+                                .vault
+                                .seal_field(credentials::TABLE, &id, column, &value)
+                                .map_err(|error| anyhow!("sealing {column}: {error}"))?;
+                            self.remember(credentials::TABLE, &id, column, value);
+                            Cell::Blob(sealed)
+                        }
+                        _ => bail!("mcp_server_credentials.{column} isn't text for {id}"),
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps a sealed value to check it opens, and the plaintext the staged
+    /// files must not contain: the whole value, and any token in it.
+    fn remember(&mut self, table: &'static str, id: &str, column: &'static str, plaintext: String) {
+        if plaintext.len() >= 8 {
+            self.secrets.push(plaintext.clone().into_bytes());
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&plaintext) {
+            collect_tokens(&value, &mut self.secrets);
+        }
+        self.sealed.push(SealedValue {
+            table,
+            id: id.to_owned(),
+            column,
+            plaintext,
+        });
+    }
+
+    /// Checks the closed staging against what was copied: digests and
+    /// counts, sealed values, SQLite's own checks, and that no plaintext
+    /// secret reached the database file or its WAL.
+    pub async fn verify(&mut self, mut plan: Plan) -> anyhow::Result<()> {
+        let mut target = SqliteConnection::connect_with(&read_only(&self.database())).await?;
+        let mut failures = Vec::new();
+        for copy in &plan.copies {
+            let list = copy
+                .columns
+                .iter()
+                .map(|c| quote(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let names: Vec<&str> = copy.columns.iter().map(String::as_str).collect();
+            let rows = sqlx::query(sql(format!("select {list} from {}", quote(&copy.table))))
+                .fetch_all(&mut target)
+                .await?;
+            let mut digest = TableDigest::default();
+            for row in &rows {
+                let values = cells(row)?;
+                if !derived(&copy.table, &names, &values) {
+                    digest.add(&names, &values);
+                }
+            }
+            let expected = self.digests.get(&copy.table).cloned().unwrap_or_default();
+            if digest.rows != expected.rows || digest.sum != expected.sum {
+                failures.push(format!(
+                    "{}: {} rows staged, {} copied, or their values differ",
+                    copy.table, digest.rows, expected.rows
+                ));
+            }
+            if let Some(outcome) = plan
+                .outcomes
+                .iter_mut()
+                .find(|outcome| outcome.table == copy.table)
+            {
+                outcome.target_rows = rows.len() as u64;
+            }
+        }
+        let mut opened: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+        for value in &self.sealed {
+            let key = if value.table == servers::TABLE {
+                "id"
+            } else {
+                "server_id"
+            };
+            let blob: Option<Vec<u8>> = sqlx::query_scalar(sql(format!(
+                "select {} from {} where {key} = ?",
+                quote(value.column),
+                quote(value.table)
+            )))
+            .bind(&value.id)
+            .fetch_optional(&mut target)
+            .await?
+            .flatten();
+            let matches = blob
+                .and_then(|blob| {
+                    self.vault
+                        .open_field(value.table, &value.id, value.column, &blob)
+                        .ok()
+                })
+                .is_some_and(|text| text == value.plaintext);
+            if matches {
+                *opened.entry((value.table, value.column)).or_default() += 1;
+            } else {
+                failures.push(format!(
+                    "{}.{} for {} doesn't open to its source value",
+                    value.table, value.column, value.id
+                ));
+            }
+        }
+        // Carried as TypeScript sealed them: they open with the copied key
+        // for their bare record IDs.
+        let carried: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "select id, ciphertext from session_secrets where ciphertext is not null",
+        )
+        .fetch_all(&mut target)
+        .await?;
+        for (id, ciphertext) in &carried {
+            if self.vault.open(id, ciphertext).is_ok() {
+                *opened.entry(("session_secrets", "ciphertext")).or_default() += 1;
+            } else {
+                failures.push(format!("session_secrets.ciphertext for {id} doesn't open"));
+            }
+        }
+        self.report.sealed = opened
+            .into_iter()
+            .map(|((table, column), values)| Sealed {
+                table: table.into(),
+                column: column.into(),
+                values,
+            })
+            .collect();
+        let integrity: String = sqlx::query_scalar("pragma integrity_check")
+            .fetch_one(&mut target)
+            .await?;
+        self.report.checks.integrity = integrity == "ok";
+        if !self.report.checks.integrity {
+            failures.push("integrity_check failed".into());
+        }
+        let violations = sqlx::query("pragma foreign_key_check")
+            .fetch_all(&mut target)
+            .await?;
+        self.report.checks.foreign_keys = violations.is_empty();
+        if !violations.is_empty() {
+            failures.push(format!("{} foreign key violations", violations.len()));
+        }
+        target.close().await?;
+        // FTS's integrity check writes nothing, but needs a writable handle.
+        let mut writer = SqliteConnection::connect_with(&writer(&self.database())).await?;
+        let search = sqlx::query(
+            "insert into app_artifacts_fts(app_artifacts_fts) values ('integrity-check')",
+        )
+        .execute(&mut writer)
+        .await;
+        self.report.checks.search_index = search.is_ok();
+        if search.is_err() {
+            failures.push("the app search index failed its integrity check".into());
+        }
+        self.report.checks.search_artifacts =
+            count(&mut writer, "select count(*) from app_artifacts_fts_rows").await?;
+        writer.close().await?;
+        self.scan_for_plaintext(&mut failures)?;
+        self.report.tables = std::mem::take(&mut plan.outcomes);
+        if !failures.is_empty() {
+            bail!(
+                "the staged app.db failed verification:\n- {}",
+                failures.join("\n- ")
+            );
+        }
+        Ok(())
+    }
+
+    fn scan_for_plaintext(&mut self, failures: &mut Vec<String>) -> anyhow::Result<()> {
+        let database = self.database();
+        let mut found = false;
+        for suffix in ["", "-wal"] {
+            let path = patterm_staging::sidecar(&database, suffix);
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for secret in &self.secrets {
+                if memchr::memmem::find(&bytes, secret).is_some() {
+                    found = true;
+                }
+            }
+        }
+        self.report.checks.plaintext_values_checked = self.secrets.len() as u64;
+        self.report.checks.no_plaintext = !found;
+        if found {
+            failures.push("a source secret appears unsealed in the staged database".into());
+        }
+        Ok(())
+    }
+}
+
+fn set(values: &mut [Cell], index: Option<usize>, value: Cell) {
+    if let Some(index) = index {
+        values[index] = value;
+    }
+}
+
+fn cell_bytes(cell: &Cell) -> usize {
+    match cell {
+        Cell::Text(value) => value.len(),
+        Cell::Blob(value) => value.len(),
+        _ => 8,
+    }
+}
+
+fn derived(table: &str, names: &[&str], values: &[Cell]) -> bool {
+    manifest::DERIVED_ROWS.iter().any(|(name, column, key)| {
+        *name == table
+            && names
+                .iter()
+                .position(|n| n == column)
+                .is_some_and(|i| values[i] == Cell::Text((*key).to_owned()))
+    })
+}
+
+fn collect_tokens(value: &serde_json::Value, out: &mut Vec<Vec<u8>>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                match value {
+                    serde_json::Value::String(text)
+                        if TOKEN_FIELDS.contains(&key.as_str()) && text.len() >= 8 =>
+                    {
+                        out.push(text.clone().into_bytes());
+                    }
+                    other => collect_tokens(other, out),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_tokens(item, out);
+            }
+        }
+        _ => {}
+    }
+}

@@ -163,6 +163,23 @@ pub fn sync_dir(directory: &Path) -> Result<()> {
         .map_err(|error| refused(format!("could not sync {}: {error}", directory.display())))
 }
 
+/// Flushes the whole filesystem holding `path` (syncfs(2)), so a staging
+/// written file by file is durable before it is marked verified.
+pub fn sync_filesystem(path: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let handle = std::fs::File::open(path)
+        .map_err(|error| refused(format!("could not open {}: {error}", path.display())))?;
+    // SAFETY: a descriptor this function owns, open until it returns.
+    if unsafe { libc::syncfs(handle.as_raw_fd()) } != 0 {
+        return Err(refused(format!(
+            "could not sync {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
