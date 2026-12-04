@@ -173,9 +173,15 @@ async fn harness(caller: &HelperCaller<'_>) -> laravel::Result<String> {
         HelperCaller::Agent(identity) => {
             Ok(Caller::resolve(identity).await?.harness.unwrap_or_default())
         }
-        // OpenCode's bridge token is checked by M4 part 2's
-        // `mcp::opencode::is_bridge`; until it merges, nothing is served.
-        HelperCaller::OpenCodeBridge(_) => Err(refused("OpenCode bridge is unavailable")),
+        // The bridge serves OpenCode's sessions only, so its token is the
+        // harness.
+        HelperCaller::OpenCodeBridge(token) => {
+            if crate::mcp::opencode::is_bridge(Some(token)).await? {
+                Ok("opencode".to_owned())
+            } else {
+                Err(refused("OpenCode bridge is unavailable"))
+            }
+        }
     }
 }
 

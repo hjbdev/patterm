@@ -7,7 +7,7 @@
 //! tools; the TypeScript server reserved launching identities for this. A
 //! launch that fails marks both rows ended.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use laravel::db::{self, AnyTransaction};
 use laravel::http::StatusCode;
@@ -25,6 +25,7 @@ use crate::config::ServerConfig;
 use crate::database::{APP, APP_READ};
 use crate::harness::Harnesses;
 use crate::hosts::{Supervisor, child_environment};
+use crate::mcp::external::delivery::LaunchEntries;
 use crate::memory::{MemoryCaller, Role};
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
@@ -139,10 +140,6 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
     let harnesses = laravel::resolve::<Harnesses>().await?;
     let supervisor = laravel::resolve::<Supervisor>().await?;
     let _entry = crate::processes::enter(&plan.project_id).await?;
-    if let Some(resume) = &plan.resume {
-        refuse_attached(&plan.harness, &resume.resume_id, plan.replacing.as_ref()).await?;
-    }
-
     let identity = format!("mcp_{}", uuid::Uuid::new_v4());
     let name = plan
         .name
@@ -172,7 +169,18 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
             context_for(&plan.session_role, &plan.project_id, &plan.harness, figures),
         )
         .await?;
-        let mut launch = assemble(&config, &plan, &files, &identity, &saved, context)?;
+        // The user's MCP servers, in this harness's form behind Patterm's
+        // shims.
+        let helper = Helper::of(&config);
+        let external = crate::mcp::external::delivery::launch_entries(
+            &plan.harness,
+            &helper.binary,
+            &helper.socket,
+            &files.identity_file(),
+            Path::new(&plan.cwd),
+        )
+        .await?;
+        let mut launch = assemble(&config, &plan, &files, &identity, &saved, context, external)?;
         // A resumed OpenCode session goes on settling what it was tracking.
         if let (Launch::OpenCode(opencode), Some(resume)) = (&mut launch, &plan.resume) {
             opencode.tracked = super::opencode::tracked(&resume.resume_id).await?;
@@ -209,6 +217,7 @@ fn assemble(
     identity: &str,
     saved: &serde_json::Value,
     context: String,
+    external: LaunchEntries,
 ) -> laravel::Result<Launch> {
     let saved_text = |key: &str| {
         saved
@@ -239,13 +248,14 @@ fn assemble(
                     .clone()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 resume: resume_id.is_some(),
-                // The user's MCP servers join here once the hub's
-                // `mcp::external::delivery::launch_entries` lands (M7):
-                // Claude's beside `patterm`, agy's appended to
-                // `mcp_servers`, Codex's to `config` and `env`, and
-                // OpenCode's as its `mcp_servers`.
                 mcp_config: helper
-                    .claude_config(files, serde_json::Map::new())
+                    .claude_config(
+                        files,
+                        match external {
+                            LaunchEntries::Claude(servers) => servers,
+                            _ => serde_json::Map::new(),
+                        },
+                    )
                     .map_err(io)?,
                 context,
                 settings: None,
@@ -259,11 +269,20 @@ fn assemble(
         "codex" => {
             let mut env = env;
             env.extend(helper.codex_env());
+            let mut config = helper.codex_config();
+            if let LaunchEntries::Codex {
+                overrides,
+                env: server_env,
+            } = external
+            {
+                config.extend(overrides);
+                env.extend(server_env);
+            }
             Launch::Codex(CodexLaunch {
                 executable: plan.executable.clone(),
                 cwd,
                 env,
-                config: helper.codex_config(),
+                config,
                 identity: Some(identity.to_owned()),
                 resume_id,
                 context,
@@ -295,7 +314,13 @@ fn assemble(
                     .resume
                     .as_ref()
                     .is_some_and(|resume| resume.restore_saved_settings),
-                mcp_servers: helper.agy_servers(files),
+                mcp_servers: {
+                    let mut servers = helper.agy_servers(files);
+                    if let LaunchEntries::Agy(external) = external {
+                        servers.extend(external);
+                    }
+                    servers
+                },
                 settings_directory: files.dir.join("settings"),
                 brain: antigravity_brain(),
             })
@@ -313,7 +338,10 @@ fn assemble(
                 .resume
                 .as_ref()
                 .is_some_and(|resume| resume.reconnect_mcp),
-            mcp_servers: Vec::new(),
+            mcp_servers: match external {
+                LaunchEntries::OpenCode(servers) => servers,
+                _ => Vec::new(),
+            },
             tracked: Vec::new(),
         }),
         other => {
@@ -357,13 +385,16 @@ fn antigravity_brain() -> PathBuf {
         .join(".gemini/antigravity-cli/brain")
 }
 
-/// A harness conversation is attached to one live agent at most.
+/// A harness conversation is attached to one live agent at most. It runs
+/// inside registration's write transaction, so two simultaneous resumes of
+/// one conversation can't both pass.
 async fn refuse_attached(
+    tx: &mut AnyTransaction<'_>,
     harness: &str,
     resume_id: &str,
     replacing: Option<&Replacing>,
 ) -> laravel::Result<()> {
-    let attached: Option<String> = db::connection(APP_READ)?
+    let attached: Option<String> = tx
         .query(
             "select id from sessions where harness = ? and resume_id = ? and exited_at is null
                and (? is null or process_id is not ?)",
@@ -407,6 +438,10 @@ async fn register(plan: &Plan, identity: &str, name: &str) -> laravel::Result<Re
     };
     let process_id = db::connection(APP)?
         .transaction(async |tx| {
+            if let Some(resume) = &plan.resume {
+                refuse_attached(tx, &plan.harness, &resume.resume_id, plan.replacing.as_ref())
+                    .await?;
+            }
             let process_id = match &plan.replacing {
                 Some(replacing) => {
                     tx.query(
