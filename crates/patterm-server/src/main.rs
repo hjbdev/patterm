@@ -202,17 +202,51 @@ fn verify_release(args: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read_small(path: &str, label: &str) -> anyhow::Result<Vec<u8>> {
-    let metadata = std::fs::metadata(path).with_context(|| format!("reading {path}"))?;
+/// Opens one pathname with no symlink following and no blocking on a FIFO,
+/// then checks the opened descriptor itself.
+fn open_regular(
+    path: &std::path::Path,
+    label: &str,
+) -> anyhow::Result<(std::fs::File, std::fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("reading {}", path.display()))?;
     if !metadata.is_file() {
-        anyhow::bail!("{label} {path} is not a regular file");
+        anyhow::bail!("{label} {} is not a regular file", path.display());
     }
+    Ok((file, metadata))
+}
+
+/// Reads a small input through the same opened descriptor that was fstat'ed,
+/// with a hard read bound even if the file grows after the stat.
+fn read_small(path: &str, label: &str) -> anyhow::Result<Vec<u8>> {
+    let (mut file, metadata) = open_regular(std::path::Path::new(path), label)?;
     if metadata.len() > VERIFY_SMALL_FILE_LIMIT {
         anyhow::bail!("{label} {path} is larger than {VERIFY_SMALL_FILE_LIMIT} bytes");
     }
-    let bytes = std::fs::read(path).with_context(|| format!("reading {path}"))?;
-    if bytes.len() as u64 > VERIFY_SMALL_FILE_LIMIT {
-        anyhow::bail!("{label} {path} is larger than {VERIFY_SMALL_FILE_LIMIT} bytes");
+    read_bounded(&mut file, VERIFY_SMALL_FILE_LIMIT, label, path)
+}
+
+fn read_bounded(
+    reader: &mut impl std::io::Read,
+    limit: u64,
+    label: &str,
+    path: &str,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {path}"))?;
+    if bytes.len() as u64 > limit {
+        anyhow::bail!("{label} {path} is larger than {limit} bytes");
     }
     Ok(bytes)
 }
@@ -223,18 +257,7 @@ fn read_small(path: &str, label: &str) -> anyhow::Result<Vec<u8>> {
 fn hash_regular_file(path: &std::path::Path) -> anyhow::Result<String> {
     use sha2::{Digest as _, Sha256};
     use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("reading {}", path.display()))?;
-    if !metadata.is_file() {
-        anyhow::bail!("the archive {} is not a regular file", path.display());
-    }
+    let (mut file, metadata) = open_regular(path, "the archive")?;
     if metadata.len() > VERIFY_ARCHIVE_LIMIT {
         anyhow::bail!(
             "the archive {} is larger than {VERIFY_ARCHIVE_LIMIT} bytes",
@@ -708,4 +731,28 @@ async fn import(args: Vec<String>) -> anyhow::Result<()> {
     let report = patterm_server::import::run(options).await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_reads_refuse_one_byte_over_the_limit() {
+        let mut exact = Cursor::new(vec![0u8; 16]);
+        assert_eq!(
+            read_bounded(&mut exact, 16, "input", "<memory>")
+                .expect("the exact limit is accepted")
+                .len(),
+            16
+        );
+        let mut over = Cursor::new(vec![0u8; 17]);
+        assert_eq!(
+            read_bounded(&mut over, 16, "input", "<memory>")
+                .expect_err("growth past the limit is refused")
+                .to_string(),
+            "input <memory> is larger than 16 bytes"
+        );
+    }
 }
