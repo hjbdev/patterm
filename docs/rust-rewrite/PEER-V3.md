@@ -1,336 +1,323 @@
 # Peer protocol v3
 
-How paired hosts talk once they run the Rust server. TS speaks v2
-(`PEER_PROTOCOL_VERSION = 2`). Hosts upgrade together (PLAN), so v3 is built
-for v3 peers only:
-- It refuses v2 before changing anything.
-- It keeps every pairing, so devbox and pc-cachy reconnect after M8 without
-  pairing again.
-- It delivers or explicitly bounces every message queued across the
-  cutover.
+How paired hosts talk once they run the Rust server. TS speaks v2. Hosts
+upgrade together (PLAN), so v3 talks only to v3, refuses v2 before changing
+anything, and keeps every pairing, so devbox and pc-cachy reconnect after M8
+without pairing again.
 
 The work comes in two parts on one branch, each reviewed separately:
-- **Part A:** storage, admission and hello, project links, the agent plane
-  (`host_read`, routines, durable messaging, remote watches), with offline
-  fixtures.
-- **Part B:** the owner plane (merged workbench, typed UI relays, terminal
-  relay, uploads). Part B is a merge gate for M8.
+- **Part A:** storage, admission and hello, the management plane, the agent
+  plane (`host_read`, routines, messages, remote watches) and the common
+  limits.
+- **Part B:** the owner UI plane (merged workbench, typed relays, terminals,
+  uploads). Part B is a merge gate for M8.
 
-## What stays the same
+## Kept from v2
 
 - **Pairing.** `POST /api/peer/pair` with `{protocol_version, code, host_id,
   name}`, which returns `{protocol_version, host_id, name, credential}`.
-  - Codes: 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789`, shown as
-    `XXXX-XXXX`. They live 10 minutes, are held in memory only, and are
-    dropped after 5 wrong tries.
+  - Codes: 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789`. They live
+    10 minutes, are held in memory, and are dropped after 5 wrong tries.
   - Credentials: `ptp_` + 32 random bytes in base64url. The issuing host
-    stores only the lower-case SHA-256 hex of the credential's exact UTF-8
-    bytes, in `peer_grants.token_hash`.
-  - Host IDs (`host_<uuid>`), the name rule and every message text stay.
-- **The link.** One WebSocket per paired host at `/api/peer/link`, with
-  `Authorization: Bearer <credential>`.
-  - The pairing host dials, with the same backoff
-    (1, 2, 5, 10, 30, 60 s ±20%).
-  - When both sides dial, the link opened by the lower host ID wins.
-  - Pings every 15 s, a 10 s hello timeout and 16 MiB frames.
+    stores only the lower-case SHA-256 hex of its exact UTF-8 bytes.
+  - Host IDs (`host_<uuid>`), the name rule and the message texts are
+    unchanged.
+- **The link.** One WebSocket per pair at `/api/peer/link`, with a Bearer
+  credential.
+  - The pairing host dials, with a backoff of 1, 2, 5, 10, 30 and 60 s
+    (±20%). When both dial, the link the lower host ID opened wins.
+  - 15 s pings, a 10 s hello timeout and 16 MiB frames.
   - Close codes: 4000 protocol, 4001 incompatible, 4002 replaced,
     4003 unpaired.
 - **The envelope.** JSON text frames: `hello`, `request {id, method,
   params?}`, `response`, `event {event, payload?}`. Nothing but `hello` is
   accepted until both hellos have arrived.
-- **Binary frames.** Terminal damage only: `'P' 'T' 0x01`, a u16 BE length,
-  the UTF-8 process ID, then the sidecar's damage payload.
+- **Binary frames.** Terminal damage: `'P' 'T' 0x01`, a u16 BE ID length, the
+  process ID, then the sidecar damage payload.
 
-## What v3 changes, and why
+## Changed in v3
 
-1. **`client.rpc` is replaced** by `client.api`, `client.socket`, `client.tool`
-   and `client.upload` (see Owner plane). v2 relays TS `/api/rpc` channel
-   names, and Rust has no `/api/rpc`. Its browser uses typed routes, socket
-   operations and the remaining `BROWSER_TOOLS`, so v3 relays those, and a
-   remote view runs the same handlers as a local one.
-2. **Errors are structured.** A response is either `{id, result}` or
-   `{id, error: {status, message}}`.
-   - `status` is the HTTP status the handler would give a local browser:
-     400, 403, 404, 409, 422 or 503. `message` is its exact text.
-   - Transport failures are never responses. A closed link, a timeout or a
-     full queue fail locally on the calling host, as 502 "<name> is not
-     connected." or 504 "<name> did not answer in time." when relayed to a
-     browser.
-3. **Capability flags go.** v2's `binary_frames` and `workbench_patches` and
-   their fallbacks (the base64 `terminal.frame` event, and flagless
-   unversioned workbench reads) are dropped. Every v3 host has both.
-4. **`data.changed` may name several topics**, and receivers ignore unknown
-   ones.
-5. **`agents.message` can answer `deferred`** (see Messages).
-6. **No permessage-deflate.** tungstenite 0.29 lacks it. Part B rehearses the
-   largest frames without it (see Limits).
+1. **`client.rpc` goes.** It relayed TS `/api/rpc` channels, which Rust
+   doesn't have. v3 relays what Rust's browser uses instead: `client.api`
+   (typed routes), `client.socket` (socket operations) and `client.tool`.
+   `client.upload` stays for uploads.
+2. **Structured errors.** A response is `{id, result}` or
+   `{id, error: {status, message}}`, where `status` is what the handler would
+   give a local client. Transport failures are never responses (see Status
+   mapping).
+3. **No capability flags.** v2's `binary_frames` and `workbench_patches`, and
+   their fallbacks, go: the base64 `terminal.frame` event and the unversioned
+   workbench reads.
+4. **`data.changed` may name several topics.** Receivers ignore topics they
+   don't know.
+5. **No permessage-deflate.** tungstenite 0.29 lacks it; the rehearsal under
+   Limits checks the frames still fit.
 
-## Admission and version mismatches
+## Admission, hello and versions
 
-Every check comes before any state change. Nothing consumes a code, issues
-or touches a grant, or activates a link until the protocol version matches.
+Every check comes before any state changes. Nothing consumes a code,
+issues or touches a grant, or installs a link until the version and
+identity match.
 
-- **Admission is unchanged from TS** and runs on every pair request and
-  link upgrade:
+- **Admission**, as in TS, for every pair request, link upgrade and dial:
   - The Host header must name one of this server's origins, including its
     effective Tailscale Serve origin.
-  - No `Tailscale-Funnel-Request` header.
-  - When an owner login is set and the request came through the Serve
-    origin, `Tailscale-User-Login` must be absent or equal to the owner.
-  - No `Origin` and no `Sec-Fetch-Site`, so it's not a browser.
-- **Pairing is blocked** on a server reachable over the tailnet that has
-  neither an owner login nor a password ("Pairing is off because …").
-- **v3 accepting a pair request:** check the version first. A
-  `protocol_version` other than 3 gets 409 `{error: "This host runs a newer
-  Patterm (peer v3). Upgrade the other host, then pair again."}`, and the
-  code is not consumed. The key stays `error`, so TS shows the text.
-- **v3 pairing to TS:**
-  - TS refuses version 3 with HTTP 400 `{error: "This host uses an
-    incompatible Patterm version…"}` before it redeems the code. v3 treats
-    any non-2xx reply as a refusal and shows `error`.
-  - A 2xx reply whose `protocol_version` isn't 3 is refused before anything
-    is saved.
-- **The link.** Both sides send `hello` first. The bearer check reads only.
-  - On a version mismatch v3 closes 4001. The link never enters the link
-    table, no connect listeners run, and `last_connected_at` and
-    `last_used_at` stay as they were.
-  - `last_error` is diagnostic only, written for outbound dials as TS does.
-    Inbound-only peers' status lives in memory.
-  - The owner is told once per distinct refusal: "<name> runs an older
-    Patterm (peer v2). Upgrade it; the pairing is kept."
-  - The dialer keeps retrying at the 60 s step, so the link comes up by
-    itself after the upgrade.
-  - TS's dialer also retries on 4001 and shows "The hosts run incompatible
-    Patterm versions. Update both."
+  - No Funnel header.
+  - With an owner login set, a request through the Serve origin must carry
+    no `Tailscale-User-Login` or the owner's.
+  - No `Origin` and no `Sec-Fetch-Site`.
+  - The pairing block ("Pairing is off because …") applies to dialling and
+    accepting links as well as to pairing.
+- **Hello binding.** Before a link is installed, `hello.host_id` must equal
+  the admitted grant's `host_id` (inbound) or the dialled row's `host_id`
+  (outbound). Otherwise the link closes with 4003. Until then, only `hello`
+  is read.
+- **v3 accepting a pair request.** The version is checked first. Version 2
+  gets 409 `{error: "This host runs a newer Patterm (peer v3). Upgrade the
+  other host, then pair again."}`, and the code is kept. The key stays
+  `error`, which TS displays.
+- **v3 pairing to TS.**
+  - TS answers version 3 with 400 `{error}` before redeeming, and v3 treats
+    any non-2xx as a refusal.
+  - A 2xx with a version other than 3 is refused before anything is saved.
+- **A link to v2.** The hello mismatch closes with 4001.
+  - `last_error` is diagnostic only, written for outbound dials, and
+    inbound-only status stays in memory.
+  - The owner is told once: "<name> runs an older Patterm (peer v2).
+    Upgrade it; the pairing is kept."
+  - The dialer retries at the 60 s step. TS's dialer also retries and shows
+    its own 4001 text.
 
-## Authority on the receiving host
+## Authority
 
-A peer's identity is the grant (or `paired_hosts` row) that authenticated
-the link: `PeerCaller {host_id, name}`. It never comes from request
-parameters. Every method is default-deny: a fixed table maps each canonical
-method, plus its route, socket operation or tool, to a handler. Anything not
-in the table answers 403. "Hidden" tools are hidden from agents, which says
-nothing about what a peer may do; only these tables decide that.
+The caller is `PeerCaller {host_id, name}`, taken from the authenticated
+link and never from params. Every method is default-deny: one table maps
+each method, and each route, socket operation or tool under it, to a
+handler. Anything else gets 403. "Hidden" only hides a tool from agents; the
+tables decide what a peer may do.
 
-**Agent plane (Part A).** Agents on a paired host act within linked
-projects only. `project_id` must be a local project with a `project_links`
-row for the caller's `host_id`, or the answer is 403 "That project is not
-linked with <name>."
-- `agents.read`: `REMOTE_READ_TOOLS` only. Context reads (`todo_*`,
-  `scratchpad_*`, `reference_list`, `list_decisions`) run as the owner,
-  scoped to that project. The rest run as a remote caller scoped to it.
-- `agents.routine`: `REMOTE_ROUTINE_TOOLS`. The routine is saved, owned and
-  run on this host. `routine_run_now` is not in the set.
+**Management plane (Part A).** These are owner-to-owner actions, sent only by
+the calling host's owner actions (the hidden `hosts_*` tools). No agent tool
+reaches them.
+- `peer.ping`, and the events `peer.renamed` and `peer.unpaired`.
+- `projects.list`: every listed project, linked or not, so the owner can
+  choose.
+- `projects.link` and `projects.unlink`.
+
+**Agent plane (Part A).** Agents act only within linked projects:
+`project_id` must have a `project_links` row for the caller, or the answer
+is 403 "That project is not linked with <name>."
+- `agents.read`, with these tools only:
+  - `list_processes`, `get_process_status`, `get_project_status`,
+    `get_process_output`, `get_conversation_output`, `search_output`,
+    `get_process_ports`, `worktree_list`, `diff_current` and `diff_file`.
+    These run as a remote caller scoped to the project.
+  - The context reads: `todo_list`, `todo_get`, `scratchpad_list`,
+    `scratchpad_get`, `reference_list` and `list_decisions`. These run as
+    the owner, scoped to the project.
+- `agents.routine`, with `routine_list`, `routine_get`, `routine_create`,
+  `routine_schedule_once`, `routine_update`, `routine_delete`,
+  `routine_runs`, `routine_log` and `routine_run`. The routine is saved,
+  owned and run on this host. `routine_run_now` is not allowed.
 - `agents.message`: see Messages.
-- `projects.list`, `projects.link` and `projects.unlink`.
-- `peer.ping`, `peer.renamed` and `peer.unpaired`.
-- Every secret tool refuses a remote caller: "Secrets belong to agents on
-  their own host". This is a guard inside the secret tools too, not just an
+- Every secret tool refuses a remote caller with "Secrets belong to agents
+  on their own host". This is a guard inside the tools as well as their
   absence from the tables.
 
-**Owner plane (Part B).** Pairing two of the owner's machines extends owner
-access, as in TS, but only through allowlists:
-- `client.api` allows a list of `(method, route pattern)` pairs. It is
-  ported from TS's peer `allowedTools` and `RELAY_CHANNELS` to the Rust
-  routes that replaced them, and each entry names its TS origin.
-  - Examples: `GET /api/workbench/record`, the processes routes, the timer
-    routes, context and history reads, `GET /api/processes/{id}/secrets`
-    (metadata only), and figure and transcript-image reads by hash.
-- `client.socket` allows the `patterm:terminal:*` operations, plus
-  `patterm:secrets:{save,remove}`, which stay controller-gated.
-- `client.tool` allows the tools still on the browser surface, minus the
-  exclusions.
-- **Excluded everywhere:**
-  - pairing and hosts (`hosts_*`, `/api/peer/*`, host settings);
-  - remote access, passwords and owner login;
-  - update apply;
-  - MCP server and credential configuration;
-  - agent secret execution (`secret_run`, `secret_write`,
-    `secret_request`, `secret_list`, `browser_fill_secret`).
-- **Control is checked on both hosts.**
-  - The originating host relays a controller-gated operation only if its
-    requesting browser controls the remote process there.
-  - The executing host runs it only if that peer holds control of the
-    process, which is gained by subscribing or taking control, as in TS.
-  - Control held by a peer is dropped when its link closes or is replaced.
-- **No onward routing.** A relayed request may name only the executing
-  host's own records. Any qualified ID (`x:process_7`) or `host` field in a
-  relayed request is refused with 400 "That record is on another host." A
-  peer can never make a host reach a third host.
+**Owner UI plane (Part B).** TS parity. Pairing two of the owner's machines
+extends owner access, through allowlists ported from TS:
+- `client.tool`: TS's peer `allowedTools`, which is `BROWSER_TOOLS` minus
+  `hosts_*`, plus `timer_cancel`, `timer_pause`, `timer_resume`,
+  `integrated_restart`, `bot_restart`, `secret_save` and `secret_remove`.
+  Each tool goes to whatever Rust route or socket operation replaced it.
+  - That includes MCP server configuration and update apply, as on a TS
+    server.
+  - Excluding them would be a product change. I have no concrete security
+    reason to propose one: the plane already controls terminals, which
+    means a shell.
+- `client.api` and `client.socket`: the Rust equivalents of TS's
+  `RELAY_CHANNELS` and of the routes above, each entry naming its TS origin.
+- Never relayed, as in TS: the pairing, peer, password and access routes.
+  Agent secret tools aren't browser tools, so the plane can't reach them.
+- **Control.** The originating host relays a controller-gated operation only
+  if its browser controls that remote process. The executing host checks
+  that the peer holds control again at dispatch.
+- **No onward routing.** A qualified ID (`x:process_7`) or a `host` field in a
+  relayed request gets 400 "That record is on another host."
 
-## Messages across the cutover
+## Messages
 
-PLAN M8 stops the TS service and its host units, not Quit, so
-`runtime_timers` survive. The importer marks agents that were still running
-as exited, so they can be resumed. Messages follow these rules from then on:
+**Cutover.** It follows PLAN M8 step 2: drain, then stop, then behave like a
+reboot of both hosts. What that means for messages:
+- **Drained** means no `queued` row in either direction on either host.
+- **Left over after the bounded wait**, each row is settled and logged:
+  - outbound, never attempted: `bounced` "Patterm was upgraded before this
+    message was sent.";
+  - outbound, attempted: `uncertain`;
+  - inbound `queued`: `uncertain`.
+- **After the cutover**, as after a TS reboot:
+  - Targets that are stopped, closed, missing, not an agent, or in an
+    unlinked project bounce.
+  - Resumed agents are new processes.
+  - Timers follow TS's reboot rules, and M4 owns restart's timer hand-over.
 
-- **Sender.**
-  - Each message has one ID (`pmsg_<uuid>`) for every retry and for its
-    final outcome. It stays `queued` until the other host answers
-    `delivered`, `uncertain` or `bounced`. That outcome is stored, and the
-    message is never sent again.
-  - Delivery is FIFO by `(created_at, rowid)` within each target
-    (`host_id`, `to_process_id`). A deferred message holds back only later
-    messages to the same target.
-  - A closed link, a timeout or a "busy" answer leave the message queued.
-- **Receiver**, for `agents.message`:
-  - **Dedupe by host.** Look up `(id, 'in')`. A row stored for a different
-    `host_id` is refused, with 409 "That message ID belongs to another host."
-    A row from this host replays its stored outcome, which is what happens
-    after a lost acknowledgement.
-  - **An interrupted claim.** A stored inbound row still `queued` was
-    recorded but interrupted while being typed. It is settled and answered
-    as `uncertain`, which is the truth: the agent may have it.
-  - **Deferred delivery.** The target is an agent in the linked project
-    that has not been closed, but has no live session, for example after
-    cutover or a reboot. The receiver answers `{status: "deferred"}` and
-    stores nothing.
-    - The sender keeps the message queued and puts the reason in `error`.
-    - It retries when the receiver sends `agents.available {process_id}`,
-      which it does when an agent starts or resumes, and on every connect.
-    - While connected, it also retries every 5 minutes.
-    - After 7 days queued, the message bounces: "<name>:<process> was not
-      resumed within 7 days."
-  - **Bounce, as TS does,** for these targets: missing, not an agent,
-    closed, or in a project no longer linked.
-  - **Otherwise,** record `queued`, type the message, and settle it as
-    `delivered` or `uncertain`.
-- **Records.** Timeline `message.sent`, `message.received` and
-  `message.bounced` keep TS's metadata keys: `to_host_id`, `from_host_id`,
-  `from_process_id`, `to_process_id`, `body`, `peer_message_id`,
-  `delivery`.
-- **Remote report watches.** These are stored in `runtime_timers.record` as
-  `host_<uuid>:process_id`, by host ID, so renaming a host keeps them. A
-  watch is satisfied by a `message.received` row whose `from_host_id` and
-  `from_process_id` match, whose `to_process_id` is the timer's owner, with
-  no `delivery` and made after the timer started.
+**Sending.** As TS does, plus bounds:
+- **Limits.** Bodies are at most 64 KiB. At most 1,000 queued rows or
+  16 MiB of queued bodies per peer; past that, `send_message` refuses:
+  "send_message: too many messages are waiting for <name>; wait until it
+  reconnects."
+- **One worker per peer.** Wakes are coalesced, and only one request is in
+  flight.
+  - It takes the host's FIFO head by `(created_at, rowid)`, so equal
+    timestamps keep the source order.
+  - The ID stays the same across retries. A closed link or a timeout leaves
+    the message queued.
+- **Recording an outcome.** One transaction, guarded on `status = 'queued'`,
+  so a reply and an unpair settle in whichever order they arrive. The
+  first to land wins; the other is ignored.
+- **Bounce only on confirmed non-delivery:** a `bounced` reply, or a local
+  refusal before any attempt.
+- **Unpairing** settles that host's queued rows at once, without a link:
+  `bounced` if never attempted, otherwise `uncertain`, because the message
+  may have arrived before the unpair. A lost acknowledgement never becomes a
+  false bounce.
 
-## Relay limits and recovery (Part B)
+**Receiving** (`agents.message`). Keyed by `(caller host_id, id)`:
+- **A live claim** for the same key (a delivery in progress) is joined, not
+  run again.
+- **A stored row** from another host gets 409 "That message ID belongs to
+  another host."
+- **A stored row** from this host replays its outcome. One still `queued`
+  was interrupted, so it settles and answers `uncertain`.
+- **Otherwise**, target checks as in TS:
+  - bounce if missing, not an agent, not running, or not linked;
+  - else record `queued`, type the message, and settle it as `delivered`
+    or `uncertain`.
 
-Both hops recover: browser to originating host, and originating host to
-executing host.
+**Records.** The timeline's `message.sent`, `message.received` and
+`message.bounced` keep TS's metadata keys. Remote report watches stay in
+`runtime_timers.record` as `host_<uuid>:process_id`. Each is satisfied by a
+`message.received` row with that `from_host_id` and `from_process_id`,
+`to_process_id` equal to the timer's owner, no `delivery`, made after the
+timer started.
 
-- **Limits per link:**
-  - at most 64 requests in flight each way;
-  - at most 16 handlers running for one peer, beyond which the answer is 503
-    "busy";
-  - outbound buffered bytes up to 32 MiB (twice the frame), beyond which
-    the link is closed and redialled.
-  - Upload bytes count against these limits like any other request.
-- **Order.** Socket operations for one process run on one ordered lane on
-  the executing host, in arrival order. One WebSocket preserves the
-  originating host's order.
-- **Fencing.**
-  - Every link has a generation. Closing or replacing a link fails all of
-    its pending calls with "The link closed.", and replies on an old
-    generation are dropped.
-  - No layer replays a mutating request; the browser is told it failed.
-    Peer control, terminal subscriptions and conversation subscriptions
-    held through the old link are released.
-- **Terminals.**
-  - After any reconnect, the originating host subscribes again to every
-    remote terminal its browsers still show, and asks for a full snapshot
-    before applying damage.
-  - A gap in `frame_seq` or `resize_seq`, or a dropped frame, also triggers
-    a snapshot.
-  - The browser hop keeps the server's existing rule: a slow browser socket
-    is disconnected and resynchronised, never buffered without a bound.
-- **Binary frame checks.**
-  - The `PT 0x01` header, an ID length from 1 to 200 inside the frame, a
-    damage payload of version 2 or 3, and its own ID field inside the
-    payload.
-  - The receiver rewrites the inner process ID to `<name>:<id>` and keeps
-    every other byte, including the sequences. A frame that fails any check
-    is dropped and a snapshot is requested.
-- **Workbench.** `workbench.read {bots: true, since: {epoch, version} | null}`
-  answers `current`, `patches`, or a versioned full snapshot.
-  - A new peer, an unknown epoch, a history gap, or patches that fail to
-    apply all lead to a full snapshot (`since: null`).
-  - `workbench.changed` only triggers a read.
-- **Rehearsal.** Without compression, Part B measures these against the
-  16 MiB frame and the 32 MiB buffer:
-  - the largest terminal snapshot (500×200 with scrollback);
-  - a synthetic workbench of 2,000 processes;
-  - a 10 MiB upload.
+## Limits and fencing
 
-  If any of them doesn't fit, the fix is chunked replies, decided with
-  those numbers in hand, not deflate.
+Common to every request, so they come in Part A.
 
-## Uploads, replies and examples (Part B)
+- **Ingress.** Each request's frame bytes count from receipt until its reply
+  is sent, whether it is waiting or running.
+  - **Per peer:** at most 16 running, 64 in total, and 32 MiB in total.
+  - **Server-wide:** at most 256 requests and 128 MiB.
+  - Past a bound, the request is answered at once with 503 and dropped
+    unread.
+- **Deadlines.** A request carries the caller's timeout: 20 s for reads,
+  30 s for messages and relays, 60 s for uploads. A request still waiting
+  when its deadline passes is dropped and never started. A request that has
+  started runs to completion.
+- **Fencing.** Each link has a generation, and every queued request records
+  it.
+  - At dispatch, a request from a replaced generation is discarded, and
+    controller-gated operations check control again.
+  - Closing a generation fails its own pending calls with "The link
+    closed." and releases what it held: control, subscriptions and
+    waiting work.
+  - Nothing is ever replayed.
+- **Egress.** 64 requests in flight. More than 32 MiB buffered closes the
+  link, which is then redialled.
 
-**Uploads** have one path.
-- A browser posts `/api/upload?name=&process_id=` to its own host. When the
-  process is on a paired host, that host sends
-  `client.upload {name, data}`, with the raw bytes in base64, under the
-  same 10 MiB limit.
-- The executing host saves the file in its own uploads directory and
-  returns its own path, which the agent can open there.
-- Until Part B lands, the Rust upload route keeps its 409 for a paired
-  host's process. Uploads never go through `client.api`.
+Part B also needs these:
+- **Order.** Socket operations for one process run on one ordered lane, in
+  arrival order.
+- **Terminals.** The originating host resyncs with a full snapshot after a
+  reconnect, a `frame_seq` gap, a dropped frame or an epoch change, with at
+  most one refresh outstanding per terminal.
+  - `resize_seq` can validly jump, so it is a watermark only: frames older
+    than the latest snapshot's are dropped.
+- **Binary frames.** The checks are:
+  - the `PT 0x01` header;
+  - an ID length from 1 to 200 inside the frame;
+  - a damage payload of version 2 or 3, with its ID field inside it.
 
-**Replies to the browser.** The originating host returns `result` with
-remote IDs qualified (`devbox:process_7`), or the remote `{status,
-message}` as its own HTTP status with `{message}`. Some examples:
+  The receiver rewrites the inner ID to `<name>:<id>` and keeps every other
+  byte. A frame that fails is dropped and resyncs.
+- **Workbench.** `workbench.read {bots, since: {epoch, version} | null}`
+  answers `current`, `patches`, or a versioned full snapshot. A new peer, an
+  unknown epoch, a gap or a failed apply all read the full snapshot.
+- **Rehearsal.** Measure both hops without compression: the largest
+  terminal snapshot, a synthetic 2,000-process workbench, and a 10 MiB
+  upload. Check them against the 16 MiB frame, the 32 MiB peer buffer and
+  the browser socket's 4 MiB outbox. Anything that doesn't fit gets chunked
+  replies, not deflate.
 
-1. Reading a record:
-   - The browser on pc-cachy calls
-     `GET /api/workbench/record?process_id=devbox:process_7`.
+## Status mapping (Part B)
+
+- **HTTP relays.**
+  - A remote `{status, message}` with a 4xx status comes back to the browser
+    as that status with `{message}`. That covers 400, 403, 404, 409, 413
+    and 422, and any other 4xx a handler returns.
+  - A remote 5xx comes back as 502 "The request failed on <name>.", without
+    its text, as the Rust server hides faults.
+- **Local failures.**
+  - 502 "<name> is not connected." when the link is offline.
+  - 504 "<name> did not answer in time." on timeout.
+  - 503 "Too many requests to <name> are waiting; try again." when this
+    host's own limits are full.
+- **Socket relays** keep the socket's existing message-only contract
+  (`{id, error}`, text): the message passes through and the status is
+  dropped.
+- **Uploads** have one path. The browser posts `/api/upload?name=&process_id=`
+  to its own host.
+  - Over 10 MiB gets 413 locally.
+  - For a remote process, the host sends `client.upload {name, data}` (the
+    raw bytes in base64). The executing host saves the file and returns its
+    own path.
+  - Until Part B lands, that case answers 409.
+- **Tab layouts** are per-host settings and are never relayed.
+
+Examples, from pc-cachy's browser to devbox:
+
+1. **HTTP read:**
+   - The browser calls `GET /api/workbench/record?process_id=devbox:process_7`.
    - pc-cachy sends `client.api {method: "GET", path:
      "/api/workbench/record", query: {process_id: "process_7"}}`.
-   - devbox replies with `result`, and pc-cachy returns it with `process_id`
-     and `parent_process_id` qualified again.
-2. Typing into a terminal without control:
-   - The browser sends the socket operation
-     `patterm:terminal:input {process_id: "devbox:process_12", …}`.
-   - pc-cachy sends `client.socket`, and devbox finds pc-cachy doesn't hold
-     control. It answers `error {status: 403, message: "Take control of
-     this terminal first"}`.
-   - The browser's socket call fails with that message.
-3. devbox is offline: the same request fails on pc-cachy with 502 "devbox
-   is not connected." Nothing is queued or retried.
+   - devbox returns `result`, and pc-cachy re-qualifies its IDs.
+2. **HTTP refusal:**
+   - The browser posts a 12 MiB file for `devbox:process_7`.
+   - pc-cachy answers 413 itself and sends nothing.
+3. **Socket operation without control:**
+   - The browser sends `patterm:terminal:input` for `devbox:process_12`.
+   - devbox answers `{status: 403, message: "Take control of this
+     terminal first"}`.
+   - The browser gets that message.
 
-Tab layouts are per-host UI settings and are never relayed, so their 409
-retry doesn't widen the allowlist.
+## No re-pairing at M8
 
-## The hard rule: no re-pairing at M8
+These tables carry over row for row. Their shapes were checked against the
+live `app.db`, read-only, schema only:
 
-These tables carry over row for row. Shapes were checked against the live
-`app.db`, read-only, schema only:
+| Table | At import |
+|---|---|
+| `host_identity` (singleton, `host_id`, `name`, timestamps) | As is. |
+| `paired_hosts` (`host_id` PK, `name`, `url`, `credential`, `show_agents`, timestamps, `last_connected_at`, `last_error`) | As is, except `credential`. It becomes a vault-sealed BLOB (AAD = `host_id`) that unseals to the exact bearer bytes. |
+| `peer_grants` (`id` PK, `host_id`, `name`, unique `token_hash`, `show_agents`, `created_at`, `last_used_at`, `revoked_at`; partial index on active grants) | As is. |
+| `project_links` (PK `host_id`+`project_id` → projects cascade, unique `host_id`+`remote_project_id`, `remote_project_name`, `created_at`) | As is. |
+| `peer_messages` (PK `id`+`direction`, `host_id`, `project_id` → projects set null, process IDs, `body`, `status`, `error`, `attempts`, timestamps; partial queue index) | As is. After the drain, every row is settled. |
 
-| Table | Shape (live) | At import |
-|---|---|---|
-| `host_identity` | singleton, `host_id`, `name`, created/updated | As is: the same `host_id` and name. |
-| `paired_hosts` | `host_id` PK, `name`, `url`, `credential`, `show_agents`, created/updated, `last_connected_at`, `last_error` | As is, except `credential`. It becomes a vault-sealed BLOB (AES-256-GCM, AAD = `host_id`, the secrets vault's layout), which unseals to the exact bearer bytes. Same `url`. |
-| `peer_grants` | `id` PK, `host_id`, `name`, `token_hash` unique, `show_agents`, `created_at`, `last_used_at`, `revoked_at`; partial index on active grants | As is, active and revoked. |
-| `project_links` | PK (`host_id`, `project_id` → projects, cascade), unique (`host_id`, `remote_project_id`), `remote_project_name`, `created_at` | As is. Project IDs are kept. |
-| `peer_messages` | PK (`id`, `direction`), `host_id`, `project_id` → projects (set null), `from_`/`to_process_id`, `body`, `status`, `error`, `attempts`, created/updated; partial queue index | As is: the same IDs, order, statuses and inbound dedupe rows. |
-
-Rust migrations `2026_12_06_000070`–`099` create these tables with the same
-columns, keys and indexes, made STRICT. `paired_hosts.credential` is the only
-type change. The importer seals it with the carried-over `secrets.key`,
-creating the key if it's missing.
-
-**Access must carry over too:**
-- The server must still answer on its effective Serve origin, the `url` the
-  other host stored.
-- Its owner login and its `server-access.json` password must carry over.
-  Otherwise admission or the pairing block changes under the peer.
-- `runtime_timers` and `timeline_events` must carry over unchanged.
-
-**The M8 check:**
-- devbox and pc-cachy show each other `connected` with no pairing step.
-- Messages queued before cutover are delivered once their agents are
-  resumed, or bounce with a stated reason.
-- A report timer that watched `host_<uuid>:process_<n>` before cutover fires
-  when that agent, resumed, messages its owner.
+- **Migrations.** `2026_12_06_000070`–`099` create these tables with the same
+  columns, keys and indexes, made STRICT. Only `paired_hosts.credential`
+  changes type. The importer seals it with the carried-over `secrets.key`.
+- **Access that must carry over:** the effective Serve origin (the `url`
+  peers stored), the owner login, `server-access.json`, `runtime_timers` and
+  `timeline_events`.
+- **The M8 check:**
+  - devbox and pc-cachy show each other `connected` with no pairing step.
+  - The drain log lists every row it settled.
+  - A remote report watch made before cutover behaves as it would after a
+    TS reboot.
 
 ## Seams after M4 part 2
 
-These need Integrated sessions:
-- `client.conversation` and `conversation.event`;
-- remote Integrated control;
-- notification relays (`notifications.*`).
-
-Their methods are in the tables and answer 503 "Not available yet" until
-then. `agents.available` is sent wherever Rust starts or resumes a session;
-until M4 provides that, the 5-minute retry covers it.
+`client.conversation`, `conversation.event`, remote Integrated control and
+the `notifications.*` relays are in the tables. Until M4 part 2 they answer
+503 "Not available yet".
