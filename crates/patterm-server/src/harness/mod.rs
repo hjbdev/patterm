@@ -518,6 +518,30 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> {
     serde_json::from_value(value).map_err(|error| HostError::Protocol(error.to_string()))
 }
 
+/// A test-only in-process route, never registered in production: it makes
+/// an already-connected fake host the current generation for one session,
+/// so a unit test can exercise the real `Harnesses::start`,
+/// `subscribe` and `command` paths without systemd.
+#[cfg(test)]
+impl Harnesses {
+    pub(crate) async fn attach_test_host(
+        &self,
+        generation: &str,
+        session_id: &str,
+        connection: HostConnection,
+    ) {
+        let mut state = self.state.lock().await;
+        state.current = Some(generation.to_owned());
+        state.hosts.insert(
+            generation.to_owned(),
+            Host {
+                connection: Arc::new(connection),
+            },
+        );
+        lock(&self.routes).insert(session_id.to_owned(), generation.to_owned());
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     // The maps hold no invariant a panicking holder could break.
     mutex

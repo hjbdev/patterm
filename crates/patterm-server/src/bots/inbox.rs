@@ -33,7 +33,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Notification => "notification",
             Self::AgentMessage => "agent_message",
@@ -417,6 +417,28 @@ fn scope_predicate(bot: &Bot) -> (String, i64, i64, String) {
     )
 }
 
+/// The bot's current trusted live route for `process_id`, as Bots selects
+/// it, including a hibernated session (wake clears the mark later). Used
+/// before wake and memory so an arbitrary process cannot be woken or given
+/// memory with a digest ID.
+pub async fn current_route(bot_id: &str, process_id: &str) -> laravel::Result<Option<String>> {
+    let sql = format!(
+        "select current_route.session_id from ({}) current_route
+         join sessions current on current.id = current_route.session_id
+         where current_route.process_id = ?
+           and json_extract(current.runtime_state, '$.hostKind') = 'harness'
+         limit 1",
+        super::CURRENT_SESSION
+    );
+    db::connection(APP_READ)?
+        .query(db::sqlx::AssertSqlSafe(sql))
+        .bind(super::role(bot_id))
+        .bind(bot_id)
+        .bind(process_id)
+        .scalar()
+        .await
+}
+
 /// A purview-filtered page: one read transaction snapshots the policy,
 /// count and page, the count and page are filtered in SQL before offset, and
 /// only the page's bodies are loaded. A zero limit runs the count only.
@@ -559,6 +581,20 @@ pub async fn begin_dispatch(
                 return Ok(None);
             }
             if !target_in(tx, bot_id, &target.process_id, &target.session_id).await? {
+                return Ok(None);
+            }
+            // An ordinary held prompt goes first, checked in the same writer
+            // as the fence so one held during the pre-admission wait cannot
+            // be overtaken.
+            let held: Option<i64> = tx
+                .query(
+                    "select 1 from integrated_held_prompts
+                     where process_id = ? and state = 'held' limit 1",
+                )
+                .bind(&target.process_id)
+                .scalar()
+                .await?;
+            if held.is_some() {
                 return Ok(None);
             }
             let active: Option<i64> = tx
