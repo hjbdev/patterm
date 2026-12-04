@@ -68,7 +68,11 @@ url: string,
  * Where it came from, for history lists. Null once the process is
  * deleted.
  */
-project_name: string | null, process_name: string | null, };
+project_name: string | null, process_name: string | null,
+/**
+ * The paired host it was relayed from; absent for this host's own.
+ */
+host?: string, };
 
 /**
  * `POST /api/notifications/resolve`.

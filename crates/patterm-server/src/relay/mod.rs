@@ -17,6 +17,7 @@
 pub mod allowlist;
 pub mod client;
 pub mod ids;
+pub mod notifications;
 pub mod serve;
 pub mod terminals;
 pub mod workbench;
@@ -142,6 +143,7 @@ pub fn connected(peers: &Peers, host_id: &str, name: &str, generation: u64) {
     }
     let peers = peers.clone();
     let host_id = host_id.to_owned();
+    notifications::counts_changed(&peers);
     laravel::task::spawn(async move {
         workbench::refresh(&peers, &host_id).await;
         terminals::reconnected(&peers, &host_id, generation).await;
@@ -181,6 +183,7 @@ pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
         workbench::forget(peers, host_id);
         terminals::disconnected(peers, &name);
     }
+    notifications::counts_changed(peers);
 }
 
 /// Whether `generation` is still the link this host last connected to
@@ -266,6 +269,7 @@ pub async fn names(peers: &Peers) -> laravel::Result<Names> {
 /// Forgets routing names and visibility after a pairing setting changes.
 pub fn names_changed(peers: &Peers) {
     peers.relay().lock().invalidate_names();
+    notifications::counts_changed(peers);
 }
 
 /// How requests and replies are rewritten for one paired host.

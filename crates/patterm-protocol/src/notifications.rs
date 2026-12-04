@@ -91,6 +91,10 @@ pub struct NotificationRecord {
     /// deleted.
     pub project_name: Option<String>,
     pub process_name: Option<String>,
+    /// The paired host it was relayed from; absent for this host's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host: Option<String>,
 }
 
 /// `GET /api/notifications`: newest activity first. Pass the previous
