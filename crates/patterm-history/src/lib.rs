@@ -17,6 +17,7 @@ mod prose;
 mod read;
 mod redact;
 mod search;
+#[cfg(feature = "semantic")]
 pub mod semantic;
 mod sources;
 mod titles;
@@ -68,6 +69,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("import check failed: {0}")]
     Verification(String),
+    #[cfg(feature = "semantic")]
     #[error(transparent)]
     Embedding(#[from] patterm_llama::Error),
 }
