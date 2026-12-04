@@ -358,9 +358,8 @@ mv "$NEW" "$TARGET"
 
 [[ -n "$PREVIOUS_TARGET" ]] || { if [[ -L "$CURRENT" ]]; then PREVIOUS_TARGET="$(readlink "$CURRENT")"; fi; }
 if [[ -n "$PREVIOUS_TARGET" ]]; then write_previous "$PREVIOUS_TARGET"; fi
-mkdir -p "$DATA_DIR"
 if [[ ! -f "$DATA_DIR/.patterm-rust" ]]; then
-  (umask 077; printf 'rust-release\n' > "$DATA_DIR/.patterm-rust")
+  (umask 077; mkdir -p "$DATA_DIR"; printf 'rust-release\n' > "$DATA_DIR/.patterm-rust")
 fi
 
 mkdir -p "$DOWNLOADS/service-backup"

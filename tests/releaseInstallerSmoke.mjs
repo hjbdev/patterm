@@ -380,7 +380,11 @@ esac
     const environmentFile = /^EnvironmentFile=(.+)$/m.exec(unitText)?.[1];
     assert.ok(environmentFile, unitText);
     assert.ok(fs.existsSync(environmentFile), `the unit's mandatory EnvironmentFile ${environmentFile} exists`);
-    assert.ok(fs.existsSync(path.join(home, '.local/share/patterm-server/.patterm-rust')));
+    const dataDirectory = path.join(home, '.local/share/patterm-server');
+    const marker = path.join(dataDirectory, '.patterm-rust');
+    assert.deepEqual([fs.statSync(dataDirectory).mode & 0o777, fs.statSync(marker).mode & 0o777], [0o700, 0o600]);
+    fs.chmodSync(dataDirectory, 0o755);
+    fs.rmSync(marker);
 
     const update = release('1.3.0');
     result = await runInstaller(`file://${path.join(releases, '1.3.0')}`, ['--update'], { ACTIVE: '0' });
@@ -391,6 +395,8 @@ esac
     assert.match(result.calls, /start patterm\.service/);
     assert.doesNotMatch(result.calls, /patterm-host|patterm-terminal/, 'hosts are independent units');
     assert.deepEqual(versions(), ['1.2.0', '1.3.0']);
+    assert.equal(fs.statSync(dataDirectory).mode & 0o777, 0o755, 'an existing data directory keeps its mode');
+    assert.equal(fs.statSync(marker).mode & 0o777, 0o600);
 
     // The in-app path already has the exact package and signed manifest; the
     // installed verifier decides whether they may replace it.
