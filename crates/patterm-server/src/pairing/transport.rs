@@ -7,18 +7,90 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
+use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+
+use super::Admission;
 
 /// Frames past this are refused by both ends.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Charges a text frame's bytes to the ingress bounds as it arrives, so
+/// frames waiting in the inbound queue count too. `true` charges past the
+/// bounds, for the frames this host waits on.
+pub type Charge = Arc<dyn Fn(usize, bool) -> Option<Admission> + Send + Sync>;
+
 /// What arrives on a link.
 pub enum Incoming {
-    Text(String),
+    Text(Received),
+    /// A request refused at receipt, by its ID, to answer 503.
+    Refused(u64),
+    /// A frame refused at receipt that doesn't parse as an envelope.
+    Invalid,
     Binary,
     Pong,
     /// The other host closed, with its code and reason, or the socket ended.
     Closed(Option<(u16, String)>),
+}
+
+/// A text frame and its place in the ingress bounds, held until it is
+/// handled.
+pub struct Received {
+    pub text: String,
+    /// When it arrived; a request's deadline counts from here.
+    pub at: Instant,
+    pub admission: Admission,
+}
+
+/// What a socket read gives, before it is charged.
+pub enum Read {
+    Text(String),
+    Binary,
+    Pong,
+    Closed(Option<(u16, String)>),
+}
+
+/// A frame's envelope, read without decoding its params.
+#[derive(Deserialize)]
+struct Envelope {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    id: Option<u64>,
+}
+
+/// Charges a text frame, or turns it into a small refusal so the bytes
+/// are dropped before they queue. Requests past the bounds are answered
+/// 503 and events past them are dropped; responses and hellos, which this
+/// host waits on, are charged past the bounds.
+fn charge(charge: &Charge, text: String) -> Option<Incoming> {
+    let at = Instant::now();
+    let bytes = text.len();
+    if let Some(admission) = charge(bytes, false) {
+        return Some(Incoming::Text(Received {
+            text,
+            at,
+            admission,
+        }));
+    }
+    let envelope = serde_json::from_str::<Envelope>(&text);
+    Some(match envelope {
+        Ok(Envelope { kind, id }) if kind == "request" => match id {
+            Some(id) => Incoming::Refused(id),
+            None => Incoming::Invalid,
+        },
+        Ok(Envelope { kind, .. }) if kind == "event" => return None,
+        Ok(_) => match charge(bytes, true) {
+            Some(admission) => Incoming::Text(Received {
+                text,
+                at,
+                admission,
+            }),
+            None => Incoming::Invalid,
+        },
+        Err(_) => Incoming::Invalid,
+    })
 }
 
 /// What a link sends.
@@ -41,19 +113,19 @@ pub struct Transport {
 
 /// The conversions between a socket's own messages and the link's.
 pub trait Frames: Sized + Send + 'static {
-    fn incoming(self) -> Option<Incoming>;
+    fn incoming(self) -> Option<Read>;
     fn outgoing(outgoing: Outgoing) -> Self;
 }
 
 impl Frames for axum::extract::ws::Message {
-    fn incoming(self) -> Option<Incoming> {
+    fn incoming(self) -> Option<Read> {
         use axum::extract::ws::Message;
         match self {
-            Message::Text(text) => Some(Incoming::Text(text.as_str().to_owned())),
-            Message::Binary(_) => Some(Incoming::Binary),
-            Message::Pong(_) => Some(Incoming::Pong),
+            Message::Text(text) => Some(Read::Text(text.as_str().to_owned())),
+            Message::Binary(_) => Some(Read::Binary),
+            Message::Pong(_) => Some(Read::Pong),
             Message::Ping(_) => None,
-            Message::Close(frame) => Some(Incoming::Closed(
+            Message::Close(frame) => Some(Read::Closed(
                 frame.map(|frame| (frame.code, frame.reason.as_str().to_owned())),
             )),
         }
@@ -73,15 +145,15 @@ impl Frames for axum::extract::ws::Message {
 }
 
 impl Frames for tokio_tungstenite::tungstenite::Message {
-    fn incoming(self) -> Option<Incoming> {
+    fn incoming(self) -> Option<Read> {
         use tokio_tungstenite::tungstenite::Message;
         match self {
-            Message::Text(text) => Some(Incoming::Text(text.as_str().to_owned())),
-            Message::Binary(_) => Some(Incoming::Binary),
-            Message::Pong(_) => Some(Incoming::Pong),
+            Message::Text(text) => Some(Read::Text(text.as_str().to_owned())),
+            Message::Binary(_) => Some(Read::Binary),
+            Message::Pong(_) => Some(Read::Pong),
             Message::Ping(_) | Message::Frame(_) => None,
             Message::Close(frame) => {
-                Some(Incoming::Closed(frame.map(|frame| {
+                Some(Read::Closed(frame.map(|frame| {
                     (u16::from(frame.code), frame.reason.as_str().to_owned())
                 })))
             }
@@ -102,8 +174,9 @@ impl Frames for tokio_tungstenite::tungstenite::Message {
     }
 }
 
-/// Splits `socket` into its reader and writer tasks.
-pub fn split<S, M, E>(socket: S) -> Transport
+/// Splits `socket` into its reader and writer tasks. The reader charges
+/// each text frame with `charges` as it arrives.
+pub fn split<S, M, E>(socket: S, charges: Charge) -> Transport
 where
     S: Stream<Item = Result<M, E>> + Sink<M> + Send + 'static,
     <S as Sink<M>>::Error: Send,
@@ -131,7 +204,12 @@ where
                 Outgoing::Ping => (0, false),
                 Outgoing::Close(..) => (0, true),
             };
-            let sent = sink.send(M::outgoing(next)).await;
+            // Stopping interrupts a write a slow socket holds up, so a
+            // retired link drops its outbox.
+            let sent = tokio::select! {
+                sent = sink.send(M::outgoing(next)) => sent,
+                () = super::until(&mut writer_stopped) => return,
+            };
             written.fetch_sub(counted, Ordering::Relaxed);
             if sent.is_err() || closing {
                 break;
@@ -146,12 +224,21 @@ where
                 next = stream.next() => next,
                 () = super::until(&mut reader_stopped) => return,
             };
-            let incoming = match next {
+            let read = match next {
                 Some(Ok(message)) => match message.incoming() {
+                    Some(read) => read,
+                    None => continue,
+                },
+                Some(Err(_)) | None => Read::Closed(None),
+            };
+            let incoming = match read {
+                Read::Text(text) => match charge(&charges, text) {
                     Some(incoming) => incoming,
                     None => continue,
                 },
-                Some(Err(_)) | None => Incoming::Closed(None),
+                Read::Binary => Incoming::Binary,
+                Read::Pong => Incoming::Pong,
+                Read::Closed(frame) => Incoming::Closed(frame),
             };
             let closed = matches!(incoming, Incoming::Closed(_));
             if incoming_sender.send(incoming).await.is_err() || closed {

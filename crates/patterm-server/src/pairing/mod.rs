@@ -33,7 +33,7 @@ use crate::events::DataChanged;
 use crate::time::now_iso;
 pub use hosts::Codes;
 pub use transport::MAX_FRAME_BYTES;
-use transport::{Incoming, Outgoing, Transport};
+use transport::{Incoming, Outgoing, Received, Transport};
 
 /// Hosts upgrade together, so v3 talks only to v3.
 pub const PROTOCOL_VERSION: i64 = 3;
@@ -670,7 +670,10 @@ impl Peers {
     pub async fn accept(&self, socket: axum::extract::ws::WebSocket, grant: hosts::Grant) {
         let host_id = grant.host_id.clone();
         let end = self
-            .serve(transport::split(socket), Expected::Inbound(grant))
+            .serve(
+                transport::split(socket, self.charges(&host_id)),
+                Expected::Inbound(grant),
+            )
             .await;
         // Inbound status stays in memory; only dials record `last_error`.
         if end.code == Some(CLOSE_INCOMPATIBLE) {
@@ -800,7 +803,12 @@ impl Peers {
             Ok(None) => return Dialled::Unpaired,
             Err(error) => return Dialled::Failed(error.to_string()),
         };
-        match tokio::time::timeout(HELLO_TIMEOUT, connect(&target.url, &target.credential)).await {
+        match tokio::time::timeout(
+            HELLO_TIMEOUT,
+            connect(&target.url, &target.credential, self.charges(host_id)),
+        )
+        .await
+        {
             Err(_) => Dialled::Failed("Could not connect.".to_owned()),
             Ok(Err(dial)) => dial,
             Ok(Ok(transport)) => Dialled::Linked(
@@ -857,19 +865,24 @@ impl Peers {
                 Some(Incoming::Binary) => {
                     return finish(transport, CLOSE_PROTOCOL, "Expected hello", end).await;
                 }
-                Some(Incoming::Text(text)) => match serde_json::from_str::<Frame>(&text) {
-                    Ok(Frame::Hello {
-                        protocol_version,
-                        host_id,
-                        name,
-                    }) => break (protocol_version, host_id, name),
-                    Ok(_) => {
-                        return finish(transport, CLOSE_PROTOCOL, "Expected hello", end).await;
+                Some(Incoming::Refused(_) | Incoming::Invalid) => {
+                    return finish(transport, CLOSE_PROTOCOL, "Expected hello", end).await;
+                }
+                Some(Incoming::Text(received)) => {
+                    match serde_json::from_str::<Frame>(&received.text) {
+                        Ok(Frame::Hello {
+                            protocol_version,
+                            host_id,
+                            name,
+                        }) => break (protocol_version, host_id, name),
+                        Ok(_) => {
+                            return finish(transport, CLOSE_PROTOCOL, "Expected hello", end).await;
+                        }
+                        Err(_) => {
+                            return finish(transport, CLOSE_PROTOCOL, "Invalid frame", end).await;
+                        }
                     }
-                    Err(_) => {
-                        return finish(transport, CLOSE_PROTOCOL, "Invalid frame", end).await;
-                    }
-                },
+                }
             }
         };
         end.peer_version = Some(version);
@@ -938,8 +951,14 @@ impl Peers {
                     Some(Incoming::Pong) => alive = true,
                     // Terminal frames arrive with Part B.
                     Some(Incoming::Binary) => {}
-                    Some(Incoming::Text(text)) => {
-                        if !self.receive(&link, text) {
+                    Some(Incoming::Refused(id)) => link.respond(id, Err((503, BUSY.to_owned()))),
+                    Some(Incoming::Invalid) => {
+                        end.code = Some(CLOSE_PROTOCOL);
+                        end.reason = "Invalid frame".to_owned();
+                        link.close(CLOSE_PROTOCOL, "Invalid frame");
+                    }
+                    Some(Incoming::Text(received)) => {
+                        if !self.receive(&link, received) {
                             end.code = Some(CLOSE_PROTOCOL);
                             end.reason = "Invalid frame".to_owned();
                             link.close(CLOSE_PROTOCOL, "Invalid frame");
@@ -1061,8 +1080,12 @@ impl Peers {
 
     /// Handles one text frame from an installed link. False for a frame
     /// that doesn't parse, which closes the link.
-    fn receive(&self, link: &Arc<Link>, text: String) -> bool {
-        let bytes = text.len();
+    fn receive(&self, link: &Arc<Link>, received: Received) -> bool {
+        let Received {
+            text,
+            at,
+            admission,
+        } = received;
         let Ok(frame) = serde_json::from_str::<Frame>(&text) else {
             return false;
         };
@@ -1075,7 +1098,7 @@ impl Peers {
                 method,
                 params,
                 timeout_ms,
-            } => self.serve_request(link, bytes, id, method, params, timeout_ms),
+            } => self.serve_request(link, admission, at, id, method, params, timeout_ms),
             Frame::Response { id, result, error } => {
                 let Some(waiting) = lock(&link.pending).remove(&id) else {
                     return true;
@@ -1094,6 +1117,8 @@ impl Peers {
                     let host_id = link.host_id.clone();
                     let generation = link.generation;
                     laravel::task::spawn(async move {
+                        // Events count against the bounds until handled.
+                        let _admission = admission;
                         if let Err(error) =
                             methods::event(&peers, &host_id, generation, &event, payload).await
                         {
@@ -1106,20 +1131,19 @@ impl Peers {
         true
     }
 
-    /// Admits a request under the ingress bounds, or answers 503 at once.
+    /// Runs a request admitted at receipt, once a running slot is free
+    /// and before its deadline, counted from `at`.
+    #[allow(clippy::too_many_arguments)]
     fn serve_request(
         &self,
         link: &Arc<Link>,
-        bytes: usize,
+        admission: Admission,
+        at: Instant,
         id: u64,
         method: String,
         params: Option<Value>,
         timeout_ms: Option<u64>,
     ) {
-        let Some(admission) = self.admit(&link.host_id, bytes) else {
-            link.respond(id, Err((503, BUSY.to_owned())));
-            return;
-        };
         let Some(running) = lock(&self.inner.state).running.get(&link.host_id).cloned() else {
             link.respond(id, Err((503, BUSY.to_owned())));
             return;
@@ -1128,7 +1152,7 @@ impl Peers {
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_TIMEOUT)
             .min(MAX_TIMEOUT);
-        let deadline = Instant::now() + timeout;
+        let deadline = at + timeout;
         let peers = self.clone();
         let link = Arc::clone(link);
         laravel::task::spawn(async move {
@@ -1186,14 +1210,24 @@ impl Peers {
         });
     }
 
-    fn admit(&self, host_id: &str, bytes: usize) -> Option<Admission> {
+    /// Charges one received frame to the host's link, for its transport.
+    fn charges(&self, host_id: &str) -> transport::Charge {
+        let peers = self.clone();
+        let host_id = host_id.to_owned();
+        Arc::new(move |bytes, force| peers.admit(&host_id, bytes, force))
+    }
+
+    /// Counts a frame against the ingress bounds from its receipt until it
+    /// is handled. `force` counts it even past them.
+    fn admit(&self, host_id: &str, bytes: usize, force: bool) -> Option<Admission> {
         let mut ingress = lock(&self.inner.ingress);
         let peer = ingress.peers.get(host_id);
         let (peer_requests, peer_bytes) = peer.map_or((0, 0), |peer| (peer.requests, peer.bytes));
-        if peer_requests >= PEER_REQUESTS
-            || peer_bytes + bytes > PEER_BYTES
-            || ingress.server.requests >= SERVER_REQUESTS
-            || ingress.server.bytes + bytes > SERVER_BYTES
+        if !force
+            && (peer_requests >= PEER_REQUESTS
+                || peer_bytes + bytes > PEER_BYTES
+                || ingress.server.requests >= SERVER_REQUESTS
+                || ingress.server.bytes + bytes > SERVER_BYTES)
         {
             return None;
         }
@@ -1317,7 +1351,11 @@ trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// Opens the WebSocket to a stored address, following no redirects.
-async fn connect(url: &str, credential: &str) -> Result<Transport, Dialled> {
+async fn connect(
+    url: &str,
+    credential: &str,
+    charges: transport::Charge,
+) -> Result<Transport, Dialled> {
     use tokio_tungstenite::tungstenite::Error as WsError;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -1367,7 +1405,7 @@ async fn connect(url: &str, credential: &str) -> Result<Transport, Dialled> {
         .max_message_size(Some(MAX_FRAME_BYTES))
         .max_frame_size(Some(MAX_FRAME_BYTES));
     match tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await {
-        Ok((socket, _)) => Ok(transport::split(socket)),
+        Ok((socket, _)) => Ok(transport::split(socket, charges)),
         Err(WsError::Http(response)) => Err(Dialled::Refused(response.status().as_u16())),
         Err(error) => Err(Dialled::Failed(error.to_string())),
     }
