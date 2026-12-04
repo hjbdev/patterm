@@ -80,7 +80,9 @@ pub async fn resume(input: Conversation) -> laravel::Result<HistoryResumed> {
         }
         _ => None,
     };
-    let recorded = live_worktree(conversation.worktree_id.as_deref(), &input.project_id).await?;
+    let recorded =
+        super::restart::live_worktree(conversation.worktree_id.as_deref(), &input.project_id)
+            .await?;
     let cwd = resolve_cwd(
         conversation.cwd.as_deref(),
         recorded.as_deref(),
@@ -210,24 +212,6 @@ async fn running(harness: &str, resume_id: &str) -> laravel::Result<Option<Strin
         .bind(resume_id)
         .scalar()
         .await
-}
-
-/// The agent's recorded worktree, while it is still the project's and on
-/// disk.
-async fn live_worktree(
-    worktree_id: Option<&str>,
-    project_id: &str,
-) -> laravel::Result<Option<String>> {
-    let Some(worktree_id) = worktree_id else {
-        return Ok(None);
-    };
-    let path: Option<String> = db::connection(APP_READ)?
-        .query("select worktree_path from worktrees where id = ? and project_id = ?")
-        .bind(worktree_id)
-        .bind(project_id)
-        .scalar()
-        .await?;
-    Ok(path.filter(|path| Path::new(path).is_dir()))
 }
 
 /// The conversation's recorded directory, else its worktree's, else the

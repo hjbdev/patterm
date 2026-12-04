@@ -75,7 +75,9 @@ pub async fn new_session(
 
     // Decided before the launch, so the new agent can't affect the check.
     let replace = replaceable(process_id, &source).await?;
-    let worktree_id = live_worktree(source.worktree_id.as_deref(), project_id).await?;
+    let worktree_id = super::restart::live_worktree(source.worktree_id.as_deref(), project_id)
+        .await?
+        .and(source.worktree_id);
     let cwd = source.cwd.filter(|cwd| Path::new(cwd).is_dir());
     let launched = start::start(Request {
         harness: Some(harness),
@@ -119,25 +121,6 @@ async fn replaceable(process_id: &str, source: &Source) -> laravel::Result<bool>
         .scalar()
         .await?;
     Ok(child.is_none())
-}
-
-/// The agent's worktree, while it is still the project's and on disk.
-async fn live_worktree(
-    worktree_id: Option<&str>,
-    project_id: &str,
-) -> laravel::Result<Option<String>> {
-    let Some(worktree_id) = worktree_id else {
-        return Ok(None);
-    };
-    let path: Option<String> = db::connection(APP_READ)?
-        .query("select worktree_path from worktrees where id = ? and project_id = ?")
-        .bind(worktree_id)
-        .bind(project_id)
-        .scalar()
-        .await?;
-    Ok(path
-        .filter(|path| Path::new(path).is_dir())
-        .map(|_| worktree_id.to_owned()))
 }
 
 fn unprocessable(message: impl Into<String>) -> laravel::Error {
