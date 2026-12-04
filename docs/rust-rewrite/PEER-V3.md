@@ -379,7 +379,9 @@ Part B also needs these:
     its text, as the Rust server hides faults.
 - **Local failures.**
   - 502 "<name> is not connected." when the link is offline.
-  - 504 "<name> did not answer in time." on timeout.
+  - 504 "<name> did not answer in time." on timeout. A hung host shows as
+    502 instead: 15 s pings close its link within 30 s, which is never
+    later than the relay's 30 s deadline, and detecting it sooner is better.
   - 503 "Too many requests to <name> are waiting; try again." when this
     host's own limits are full.
 - **Socket relays** keep the socket's existing message-only contract
