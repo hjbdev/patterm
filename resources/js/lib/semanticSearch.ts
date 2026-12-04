@@ -96,13 +96,15 @@ export function useSemanticSearch(host?: string | null) {
         timer = null;
       }
     };
-    // One fresh read at a time. A topic announcement or poll that arrives
-    // during a read sets `dirty`, so the transition is read again rather than
-    // dropped or fetched twice concurrently.
-    const refresh = async (): Promise<void> => {
+    // One fresh read at a time. A real topic announcement that arrives during
+    // a read sets `dirty`, so the transition is read again rather than dropped
+    // or fetched twice concurrently.
+    const refresh = async (notify = false): Promise<void> => {
       if (disposed) return;
       if (pending) {
-        dirty = true;
+        // Ordinary timer ticks skip a read that is already running; only a
+        // real topic notice asks for one follow-up after it.
+        if (notify) dirty = true;
         return;
       }
       pending = true;
@@ -130,7 +132,7 @@ export function useSemanticSearch(host?: string | null) {
       }
     };
     useTopicRefresh(['semantic-search'], () => {
-      if (typed) void refresh();
+      if (typed) void refresh(true);
       else void load();
     });
     watch(state, syncPoll);
@@ -182,6 +184,7 @@ export function useSemanticSearch(host?: string | null) {
     disposed = true;
     clearPoll();
   });
+  onMounted(() => { void refresh(); });
   return {
     state: computed({
       get: () => remoteState.value,
