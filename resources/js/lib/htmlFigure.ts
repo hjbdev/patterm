@@ -159,7 +159,7 @@ export function figureTemplatePage(name: string, version: number, host?: string 
   let page = templatePages.get(key);
   if (!page) {
     // A paired host's template is read on that host.
-    const read = host ? window.patterm.call('figure_template_page', { name, version }, host) as Promise<{ html?: unknown }> : figuresApi.templatePage({ name, version });
+    const read: Promise<{ html?: unknown }> = figuresApi.templatePage({ name, version }, host);
     page = read.then((result) => {
       if (typeof result?.html !== 'string') throw new Error('This template is not saved here');
       return result.html;
@@ -183,7 +183,7 @@ export function figureStoredPage(sha256: string, host?: string | null): Promise<
     storedFigures.set(key, cached);
     return cached;
   }
-  const read: Promise<unknown> = host ? window.patterm.call('figure_get', { sha256 }, host) : figuresApi.stored(sha256);
+  const read: Promise<unknown> = figuresApi.stored(sha256, host);
   const loading = read.then((result) => {
     const figure = storedFigureData(result);
     if (!figure) throw new Error('This page is not saved on this host');

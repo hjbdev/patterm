@@ -52,7 +52,7 @@ export function useUpdates(host?: string | null) {
     const read = ++remoteReads;
     pendingReads++;
     try {
-      const next = await window.patterm.call('settings_updates_get', {}, host) as UpdateState;
+      const next = await updatesApi.state(host);
       if (!disposed && read === remoteReads) remoteState.value = next;
     } catch { /* Handled by the panel's actions if offline. */ }
     finally { pendingReads--; }
@@ -81,14 +81,14 @@ export function useUpdates(host?: string | null) {
 }
 
 export async function saveUpdateSettings(settings: UpdateState['settings'], host?: string | null): Promise<UpdateState> {
-  if (host) return await window.patterm.call('settings_updates_update', settings, host) as UpdateState;
+  if (host) return await updatesApi.updateSettings(settings, host);
   const next = await updatesApi.updateSettings(settings);
   remember(next);
   return next;
 }
 
 export async function checkForUpdates(host?: string | null): Promise<UpdateState> {
-  if (host) return await window.patterm.call('settings_updates_check', {}, host) as UpdateState;
+  if (host) return await updatesApi.check(host);
   const next = await updatesApi.check();
   remember(next);
   return next;
@@ -97,7 +97,7 @@ export async function checkForUpdates(host?: string | null): Promise<UpdateState
 // Starts the installer for the version the owner confirmed. On the desktop
 // the caller then quits Patterm; a server restarts itself.
 export async function applyUpdate(version: string, host?: string | null): Promise<UpdateApplied> {
-  if (host) return await window.patterm.call('settings_updates_apply', { confirmed: true, version }, host) as UpdateApplied;
+  if (host) return await updatesApi.apply(version, host);
   const result = await updatesApi.apply(version);
   remember(result.state);
   return result;

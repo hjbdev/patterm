@@ -32,25 +32,16 @@ export function loadDiffFile(worktreeId: string, scope: DiffScope, baseCommit: s
     fileContents.set(key, cached);
     return cached;
   }
-  const request = isPaired(worktreeId)
-    ? window.patterm.call('diff_file', { worktree_id: worktreeId, path: file.path, scope }) as Promise<WorktreeDiffFileContents>
-    : worktreesApi.diffFile(worktreeId, scope, file.path);
+  // A paired host's worktree, `host:id`, is read there.
+  const request: Promise<WorktreeDiffFileContents> = worktreesApi.diffFile(worktreeId, scope, file.path);
   fileContents.set(key, request);
   request.catch(() => { if (fileContents.get(key) === request) fileContents.delete(key); });
   while (fileContents.size > FILE_CACHE_SIZE) fileContents.delete(fileContents.keys().next().value!);
   return request;
 }
 
-// A paired host's worktree, `host:id`, goes through that host's tools until
-// pairing moves to the typed API.
-function isPaired(worktreeId: string): boolean {
-  return worktreeId.includes(':');
-}
-
 function loadSummary(worktreeId: string, scope: DiffScope): Promise<WorktreeDiffSummary> {
-  return isPaired(worktreeId)
-    ? window.patterm.call('diff_current', { worktree_id: worktreeId, scope }) as Promise<WorktreeDiffSummary>
-    : worktreesApi.diff(worktreeId, scope);
+  return worktreesApi.diff(worktreeId, scope);
 }
 
 const FILTERS_KEY = 'patterm.diff.filters';
