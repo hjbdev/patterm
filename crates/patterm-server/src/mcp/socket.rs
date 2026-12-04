@@ -26,7 +26,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
 
-use super::{Call, Caller, Tools};
+use super::{Call, Caller, Tools, refused};
 
 /// The longest request line: a large `execute` program or scratchpad body
 /// fits well within it. A longer line closes the connection.
@@ -270,7 +270,11 @@ async fn serve(
                 let replies = replies.clone();
                 let tools = tools.clone();
                 laravel::task::spawn(async move {
-                    let reply = match catalogue(&tools, request.identity()).await {
+                    let listed = match request.opencode_bridge.as_ref() {
+                        Some(token) => bridge_catalogue(&tools, token).await,
+                        None => catalogue(&tools, request.identity()).await,
+                    };
+                    let reply = match listed {
                         Ok(result) => {
                             json!({ "id": id, "result": result, "push": true }).to_string()
                         }
@@ -280,6 +284,16 @@ async fn serve(
                 });
             }
             Some("catalog-subscribe") => {
+                if request.opencode_bridge.is_some()
+                    && !super::opencode::is_bridge(request.opencode_bridge.as_ref())
+                        .await
+                        .unwrap_or(false)
+                {
+                    let _ = replies
+                        .send(failed(&id, "Invalid OpenCode bridge identity"))
+                        .await;
+                    continue;
+                }
                 subscribed = true;
                 let _ = replies
                     .send(json!({ "id": id, "result": { "subscribed": true } }).to_string())
@@ -400,6 +414,20 @@ async fn catalogue(tools: &Tools, identity: Option<&str>) -> laravel::Result<Val
     let listed: Vec<_> = tools
         .listed(caller.as_ref())
         .map(|tool| tool.descriptor(caller.as_ref()))
+        .collect();
+    Ok(serde_json::to_value(listed)?)
+}
+
+/// The tools OpenCode's shared bridge lists: every tool a local OpenCode
+/// agent may call, whatever its role.
+async fn bridge_catalogue(tools: &Tools, token: &Value) -> laravel::Result<Value> {
+    if !super::opencode::is_bridge(Some(token)).await? {
+        return Err(refused("Invalid OpenCode bridge identity"));
+    }
+    let caller = Caller::opencode_bridge();
+    let listed: Vec<_> = tools
+        .listed(Some(&caller))
+        .map(|tool| tool.descriptor(Some(&caller)))
         .collect();
     Ok(serde_json::to_value(listed)?)
 }

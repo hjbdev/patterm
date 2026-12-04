@@ -734,13 +734,8 @@ impl PersistentSocket {
         }
         let mut req = Map::new();
         req.insert("op".to_string(), json!("catalog-subscribe"));
-        req.insert(
-            "identity".to_string(),
-            cfg.identity
-                .as_ref()
-                .map(|s| json!(s))
-                .unwrap_or(Value::Null),
-        );
+        // Without a tool call, attaching credentials can't fail.
+        let _ = attach_auth(&mut req, cfg, false, true, None);
         let _ = self.request(req);
     }
 }
@@ -755,11 +750,15 @@ fn connect_ipc(socket_path: &str) -> io::Result<(Box<dyn io::Read + Send>, Box<d
     ipc::connect(socket_path)
 }
 
+/// Credentials for a request. OpenCode's shared bridge sends its token
+/// instead of an identity: with the session ID on tool calls, and alone on
+/// requests that name no session (`bridged`), such as MCP server
+/// credentials and the catalogue.
 fn attach_auth(
     req: &mut Map<String, Value>,
     cfg: &EnvConfig,
     is_tool: bool,
-    is_server: bool,
+    bridged: bool,
     meta: Option<&Map<String, Value>>,
 ) -> Result<()> {
     if let Some(ref bridge) = cfg.opencode_bridge {
@@ -777,7 +776,7 @@ fn attach_auth(
             req.insert("opencodeSessionId".to_string(), json!(sid));
             return Ok(());
         }
-        if is_server {
+        if bridged {
             req.insert("opencodeBridge".to_string(), json!(bridge));
             return Ok(());
         }
@@ -1233,7 +1232,8 @@ impl CatalogueState {
 fn fetch_catalogue(sock: &PersistentSocket, cfg: &EnvConfig) -> Result<Vec<ToolDescriptor>> {
     let mut req = Map::new();
     req.insert("op".to_string(), json!("catalog"));
-    attach_auth(&mut req, cfg, false, false, None)?;
+    // The bridge's catalogue lists what any local OpenCode agent may call.
+    attach_auth(&mut req, cfg, false, true, None)?;
     let resp = sock.request(req)?;
     if resp.push {
         sock.subscribe_catalog_if_needed(cfg);

@@ -194,7 +194,8 @@ async function registryRequestRaw(request: ShimRequest, meta?: Record<string, un
   const id = nextRequestId++;
   const payload = `${JSON.stringify({ id, version: 2, ...request, ...(bridge && 'tool' in request
     ? { opencodeBridge: bridge, opencodeSessionId: sessionId }
-    : bridge && 'server' in request ? { opencodeBridge: bridge }
+    // The bridge's catalogue lists what any local OpenCode agent may call.
+    : bridge && ('server' in request || ('op' in request && (request.op === 'catalog' || request.op === 'catalog-subscribe'))) ? { opencodeBridge: bridge }
       : { identity: process.env.PATTERM_MCP_IDENTITY ?? null }) })}\n`;
   let onAbort: (() => void) | null = null;
   return new Promise((resolve, reject) => {

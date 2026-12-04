@@ -49,6 +49,26 @@ impl Caller {
             .ok_or_else(|| refused("Unknown or inactive agent identity"))
     }
 
+    /// OpenCode's shared bridge listing its tools: a local OpenCode agent
+    /// whose role isn't known, since one bridge serves every OpenCode agent
+    /// in a directory. Role-specific tools stay off; its calls resolve the
+    /// real session.
+    pub fn opencode_bridge() -> Self {
+        Self {
+            session_id: String::new(),
+            project_id: String::new(),
+            process_id: None,
+            session_role: String::new(),
+            bot_id: None,
+            harness: Some("opencode".to_owned()),
+            cwd: None,
+            worktree_id: None,
+            title: None,
+            parent_process_id: None,
+            project_path: None,
+        }
+    }
+
     pub fn is_assistant(&self) -> bool {
         self.session_role == "assistant"
     }

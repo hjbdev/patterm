@@ -1956,6 +1956,58 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
             figures_read_back(&server.app, &golden["result"]).await;
         }
     }
+
+    // OpenCode's shared bridge lists what any local OpenCode agent may call:
+    // not role-gated tools, nor `execute`, since OpenCode has its own code
+    // mode. A token that isn't the saved one lists nothing.
+    let token = "6f1c2b9e-3d4a-4c5b-8e7f-0a1b2c3d4e5f";
+    let token_file = server._data.path().join("opencode-bridge-token");
+    std::fs::write(&token_file, token).expect("bridge token");
+    std::fs::set_permissions(
+        &token_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("owner-only token");
+    let bridged = mcp_request(
+        &socket,
+        &json!({ "op": "catalog", "opencodeBridge": token }),
+    )
+    .await;
+    let names: Vec<&str> = bridged["result"]
+        .as_array()
+        .expect("bridge catalogue")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for local in [
+        "spawn_agent",
+        "send_message",
+        "get_conversation_output",
+        "whoami",
+    ] {
+        assert!(
+            names.contains(&local),
+            "bridge catalogue lacks {local}: {names:?}"
+        );
+    }
+    for gated in ["agent_request_reply", "execute"] {
+        assert!(!names.contains(&gated), "bridge catalogue lists {gated}");
+    }
+    let forged = mcp_request(
+        &socket,
+        &json!({ "op": "catalog", "opencodeBridge": "6f1c2b9e-0000-4c5b-8e7f-0a1b2c3d4e5f" }),
+    )
+    .await;
+    assert_eq!(forged["error"], json!("Invalid OpenCode bridge identity"));
+    let call = mcp_request(
+        &socket,
+        &json!({ "tool": "whoami", "args": {}, "opencodeBridge": token, "opencodeSessionId": "ses_unknown" }),
+    )
+    .await;
+    assert_eq!(
+        call["error"],
+        json!("OpenCode session is not attached to one active Patterm agent")
+    );
     mcp.stop();
 }
 

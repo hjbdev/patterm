@@ -59,6 +59,14 @@ pub async fn identity(
     }
 }
 
+/// Whether `token` is the bridge's, for its catalogue requests.
+pub async fn is_bridge(token: Option<&Value>) -> laravel::Result<bool> {
+    let config = laravel::resolve::<ServerConfig>().await?;
+    Ok(token
+        .and_then(Value::as_str)
+        .is_some_and(|token| saved_token(&config.data_dir).is_some_and(|saved| saved == token)))
+}
+
 /// The saved token, when the file is this user's alone and holds a UUID.
 fn saved_token(data_dir: &Path) -> Option<String> {
     let path = data_dir.join("opencode-bridge-token");
