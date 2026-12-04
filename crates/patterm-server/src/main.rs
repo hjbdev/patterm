@@ -287,6 +287,14 @@ async fn serve() -> anyhow::Result<u8> {
     // Stop in the reverse of starting: sockets and listeners, the database,
     // then the lock. Upgraded sockets outlive axum's graceful shutdown, so
     // they're dropped first.
+    // No routine run starts from here, and launches under way finish while
+    // the MCP socket and secrets they're given still work. A stuck harness
+    // could hold one, so the wait is bounded.
+    let routines = application.resolve::<Routines>().await;
+    routines.shut_down();
+    if tokio::time::timeout(DRAIN, routines.drain()).await.is_err() {
+        tracing::warn!("routine launches were still under way at shutdown");
+    }
     lifecycle.begin_stopping();
     mcp_socket.stop();
     // Commands holding secrets end with the server.
@@ -294,12 +302,6 @@ async fn serve() -> anyhow::Result<u8> {
     secret_proxy.stop().await;
     external.stop().await;
     application.resolve::<Updates>().await.stop();
-    // Waits for launches under way, which a stuck harness could hold.
-    let routines = application.resolve::<Routines>().await;
-    routines.shut_down();
-    if tokio::time::timeout(DRAIN, routines.drain()).await.is_err() {
-        tracing::warn!("routine launches were still under way at shutdown");
-    }
     let browsers = application.resolve::<Browsers>().await;
     let stopped = application.scope(async || browsers.stop_all().await);
     if tokio::time::timeout(DRAIN, stopped).await.is_err() {
