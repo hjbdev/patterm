@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::agents::Agents;
 use crate::conversations::output::{self, Include, Read};
+use crate::history::HistoryService;
 use crate::mcp::{Call, Registry};
 
 pub fn register(registry: &mut Registry) {
@@ -70,6 +71,13 @@ fn sixteen_thousand() -> i64 {
 async fn conversation_output(call: Call, args: ConversationOutput) -> laravel::Result<Value> {
     let process_id = call.caller.process_for(&args.process_id).await?;
     let agents = laravel::resolve::<Agents>().await?;
+    // History may not be open yet; a live agent does not need it, and a
+    // non-live one reads as empty history, as before.
+    let history = laravel::resolve::<HistoryService>()
+        .await
+        .ok()
+        .and_then(|service| service.get().ok())
+        .map(|running| running.history.clone());
     let wants = |kind| args.include.contains(&kind);
     output::read(
         &agents,
@@ -83,6 +91,7 @@ async fn conversation_output(call: Call, args: ConversationOutput) -> laravel::R
                 notices: wants(IncludeKind::Notices),
             },
             max_bytes: usize::try_from(args.max_bytes).unwrap_or(16_000),
+            history: history.as_deref(),
         },
     )
     .await

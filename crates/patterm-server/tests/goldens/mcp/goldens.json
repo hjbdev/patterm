@@ -18688,7 +18688,10 @@
     "turn": {
      "state": "exited"
     },
-    "latest_answer": null,
+    "latest_answer": {
+     "message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:3>",
+     "in_page": true
+    },
     "last_report": {
      "event_id": "event_report",
      "status": "blocked",
@@ -18696,13 +18699,44 @@
      "body": "Needs a key.",
      "created_at": "2026-12-01T04:59:00.000Z"
     },
-    "messages": [],
+    "messages": [
+     {
+      "id": "<message:aaaaaaaa-0000-4000-8000-000000000001:0>",
+      "role": "user",
+      "kind": "text",
+      "text": "Refactor the billing service so invoice retries back off",
+      "truncated": false
+     },
+     {
+      "id": "<message:aaaaaaaa-0000-4000-8000-000000000001:1>",
+      "role": "assistant",
+      "kind": "text",
+      "text": "I'll move the retry loop into the billing queue and add exponential backoff for failed invoices.",
+      "truncated": false
+     },
+     {
+      "id": "<message:aaaaaaaa-0000-4000-8000-000000000001:2>",
+      "role": "user",
+      "kind": "text",
+      "text": "Also log each retry with the invoice number",
+      "truncated": false
+     },
+     {
+      "id": "<message:aaaaaaaa-0000-4000-8000-000000000001:3>",
+      "role": "assistant",
+      "kind": "text",
+      "text": "Done: every retry now logs the invoice number and the attempt.",
+      "truncated": false
+     }
+    ],
     "next_before": null,
     "has_more": false,
-    "sources": [],
-    "conversation_id": null,
-    "source_updated_at": null,
-    "stale": true
+    "sources": [
+     "history"
+    ],
+    "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+    "source_updated_at": "<time>",
+    "stale": false
    }
   }
  },

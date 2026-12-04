@@ -35,6 +35,72 @@ pub fn rows(messages: &[Message]) -> Vec<Row> {
         .collect()
 }
 
+/// Imported history rows, as the TypeScript history view maps them. Tool
+/// results keep their output in the summary field, and importers mark
+/// reasoning in metadata.
+pub fn history_rows(messages: &[patterm_history::Message]) -> Vec<Row> {
+    messages
+        .iter()
+        .map(|message| {
+            let tool = matches!(message.kind.as_str(), "tool_call" | "tool_result")
+                || message.role == "tool";
+            let metadata = &message.metadata.0;
+            let reasoning = !tool
+                && (metadata.get("type").and_then(Value::as_str) == Some("reasoning")
+                    || metadata.get("contentType").and_then(Value::as_str) == Some("thinking"));
+            let kind = if tool {
+                "tool"
+            } else if reasoning {
+                "reasoning"
+            } else if matches!(message.kind.as_str(), "summary" | "event")
+                || message.role == "system"
+            {
+                "notice"
+            } else {
+                "text"
+            };
+            let detail = tool
+                .then(|| {
+                    tool_detail(
+                        message.tool_input_summary.as_deref(),
+                        message.tool_status.as_deref().unwrap_or_default(),
+                    )
+                })
+                .filter(|detail| !detail.is_empty());
+            let title = tool
+                .then(|| message.tool_name.clone())
+                .flatten()
+                .filter(|title| !title.is_empty());
+            let text = if tool {
+                [
+                    Some(message.text.as_str()),
+                    message.tool_output_summary.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+            } else {
+                message.text.clone()
+            };
+            Row {
+                id: message.id.clone(),
+                role: if message.role == "user" {
+                    "user"
+                } else {
+                    "assistant"
+                },
+                kind,
+                title,
+                detail,
+                text,
+                level: None,
+            }
+        })
+        .collect()
+}
+
 fn row(message: &Message) -> Row {
     let kind = match message.kind {
         MessageKind::Text => "text",
@@ -163,7 +229,7 @@ fn tool_detail(summary: Option<&str>, status: &str) -> String {
                 .collect::<String>()
         })
         .filter(|line| !line.is_empty());
-    let notable = matches!(status, "running" | "failed").then_some(status);
+    let notable = matches!(status, "running" | "failed" | "error").then_some(status);
     [line.as_deref(), notable]
         .into_iter()
         .flatten()

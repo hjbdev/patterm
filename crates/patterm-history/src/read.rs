@@ -606,6 +606,25 @@ impl Reader {
         provider: Option<&str>,
         resume_id: Option<&str>,
     ) -> Result<Option<String>> {
+        let mut connection = self.pool.acquire().await?;
+        self.conversation_id_for_session_in(
+            &mut connection,
+            project_id,
+            session_id,
+            provider,
+            resume_id,
+        )
+        .await
+    }
+
+    async fn conversation_id_for_session_in(
+        &self,
+        connection: &mut SqliteConnection,
+        project_id: &str,
+        session_id: &str,
+        provider: Option<&str>,
+        resume_id: Option<&str>,
+    ) -> Result<Option<String>> {
         Ok(sqlx::query_scalar(
             "select id from conversations where project_id = ?1 and (session_id = ?2 or (provider = ?3 and provider_conversation_id = ?4))
             order by (provider = ?3 and provider_conversation_id = ?4) desc, updated_at desc limit 1",
@@ -614,7 +633,7 @@ impl Reader {
         .bind(session_id)
         .bind(provider.unwrap_or_default())
         .bind(resume_id.unwrap_or_default())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *connection)
         .await?)
     }
 
@@ -627,7 +646,50 @@ impl Reader {
         before_seq: Option<i64>,
     ) -> Result<Tail> {
         let mut snapshot = self.pool.begin().await?;
-        let Some(conversation) = self.conversation_in(&mut snapshot, conversation_id).await? else {
+        self.tail_in(&mut snapshot, conversation_id, limit, before_seq)
+            .await
+    }
+
+    /// A session's imported conversation and its newest visible messages,
+    /// resolved and read in one snapshot so the identity cannot change
+    /// between the lookup and the page.
+    pub async fn tail_for_session(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        provider: Option<&str>,
+        resume_id: Option<&str>,
+        limit: i64,
+        before_seq: Option<i64>,
+    ) -> Result<Tail> {
+        let mut snapshot = self.pool.begin().await?;
+        let id = self
+            .conversation_id_for_session_in(
+                &mut snapshot,
+                project_id,
+                session_id,
+                provider,
+                resume_id,
+            )
+            .await?;
+        let Some(id) = id else {
+            return Ok(Tail {
+                conversation: None,
+                messages: Vec::new(),
+                has_more: false,
+            });
+        };
+        self.tail_in(&mut snapshot, &id, limit, before_seq).await
+    }
+
+    async fn tail_in(
+        &self,
+        snapshot: &mut SqliteConnection,
+        conversation_id: &str,
+        limit: i64,
+        before_seq: Option<i64>,
+    ) -> Result<Tail> {
+        let Some(conversation) = self.conversation_in(snapshot, conversation_id).await? else {
             return Ok(Tail {
                 conversation: None,
                 messages: Vec::new(),
@@ -648,7 +710,7 @@ impl Reader {
         let has_more = messages.len() as i64 > limit;
         messages.truncate(limit.max(0) as usize);
         messages.reverse();
-        attach_media(&mut snapshot, conversation_id, &mut messages).await?;
+        attach_media(snapshot, conversation_id, &mut messages).await?;
         Ok(Tail {
             conversation: Some(conversation),
             messages,
