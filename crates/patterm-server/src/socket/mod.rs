@@ -36,6 +36,8 @@ const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_QUEUED_MESSAGES: usize = 1024;
 /// Processes one client may subscribe to at once.
 const MAX_SUBSCRIPTIONS: usize = 32;
+/// A paired host subscribes for every browser it has, so it may hold more.
+const MAX_PEER_SUBSCRIPTIONS: usize = 256;
 /// The password changed; the browser reconnects and signs in again.
 pub const PASSWORD_CHANGED: u16 = 4001;
 
@@ -63,6 +65,8 @@ struct Shared {
 struct Control {
     owners: HashMap<String, ClientId>,
     subscriptions: HashMap<ClientId, HashSet<String>>,
+    /// Paired hosts' clients (`relay::serve`), which hold more subscriptions.
+    peers: HashSet<ClientId>,
 }
 
 /// How a client's connection ends.
@@ -79,13 +83,34 @@ struct Outbox {
     messages: mpsc::Sender<Message>,
     queued_bytes: Arc<AtomicUsize>,
     shutdown: Arc<watch::Sender<Option<Shutdown>>>,
+    /// A paired host's client: it hears its terminals, not broadcasts.
+    peer: bool,
 }
 
 /// The receiving half, owned by the client's connection.
-struct Inbox {
+pub struct Inbox {
     messages: mpsc::Receiver<Message>,
     queued_bytes: Arc<AtomicUsize>,
     shutdown: watch::Receiver<Option<Shutdown>>,
+}
+
+impl Inbox {
+    /// The next message for a paired host's client, or none once the
+    /// client is being dropped.
+    pub async fn next(&mut self) -> Option<Message> {
+        tokio::select! {
+            biased;
+            changed = self.shutdown.changed() => {
+                let _ = changed;
+                None
+            }
+            message = self.messages.recv() => {
+                let message = message?;
+                self.queued_bytes.fetch_sub(message_size(&message), Ordering::Relaxed);
+                Some(message)
+            }
+        }
+    }
 }
 
 impl Sockets {
@@ -153,13 +178,13 @@ impl Sockets {
 
     /// Whether another client can connect now.
     pub fn accepting(&self) -> bool {
-        !self.0.stopping.load(Ordering::Relaxed) && lock(&self.0.clients).len() < MAX_CLIENTS
+        !self.0.stopping.load(Ordering::Relaxed) && browsers(&lock(&self.0.clients)) < MAX_CLIENTS
     }
 
-    /// Sends an event to every client.
+    /// Sends an event to every browser.
     pub fn broadcast(&self, event: &ServerEvent) {
         let Some(text) = encode(event) else { return };
-        for outbox in lock(&self.0.clients).values() {
+        for outbox in lock(&self.0.clients).values().filter(|outbox| !outbox.peer) {
             outbox.push(Message::Text(text.clone()));
         }
     }
@@ -172,7 +197,7 @@ impl Sockets {
 
     /// Closes every connection with `code`. Clients reconnect.
     pub fn close_all(&self, code: u16, reason: &'static str) {
-        for outbox in lock(&self.0.clients).values() {
+        for outbox in lock(&self.0.clients).values().filter(|outbox| !outbox.peer) {
             outbox.end(Shutdown::Close(code, reason));
         }
     }
@@ -201,22 +226,142 @@ impl Sockets {
     pub fn subscribe(&self, client: ClientId, process_id: &str) -> laravel::Result<bool> {
         let (controlling, changes) = {
             let mut control = lock(&self.0.control);
-            let subscriptions = control.subscriptions.entry(client).or_default();
-            if subscriptions.len() >= MAX_SUBSCRIPTIONS && !subscriptions.contains(process_id) {
-                return Err(laravel::abort_with(
-                    StatusCode::CONFLICT,
-                    "Too many terminal subscriptions",
-                ));
-            }
-            subscriptions.insert(process_id.to_owned());
+            control.add_subscription(client, process_id)?;
             let owner = *control
                 .owners
                 .entry(process_id.to_owned())
                 .or_insert(client);
             (owner == client, control.changes(process_id))
         };
+        self.fenced(client, process_id)?;
         self.deliver(changes);
         Ok(controlling)
+    }
+
+    /// Subscribes a client to a paired host's process without giving it
+    /// control: that host decides (`relay`). Returns whether it was new.
+    pub fn subscribe_remote(&self, client: ClientId, process_id: &str) -> laravel::Result<bool> {
+        let added = lock(&self.0.control).add_subscription(client, process_id)?;
+        self.fenced(client, process_id)?;
+        Ok(added)
+    }
+
+    /// A subscription made for a client that has meanwhile left is undone:
+    /// its leaving can't have released it. A paired host's request may
+    /// outlive its link generation (PEER-V3, Fencing).
+    fn fenced(&self, client: ClientId, process_id: &str) -> laravel::Result<()> {
+        if lock(&self.0.clients).contains_key(&client) {
+            return Ok(());
+        }
+        let released = {
+            let mut control = lock(&self.0.control);
+            control.subscriptions.remove(&client);
+            control.owners.retain(|_, owner| *owner != client);
+            !control.subscribed(process_id)
+        };
+        if released && let Some(hook) = self.0.released.get() {
+            hook(vec![process_id.to_owned()]);
+        }
+        Err(laravel::abort_with(StatusCode::CONFLICT, "The link closed."))
+    }
+
+    /// Whether any client controls a process.
+    pub fn controlled(&self, process_id: &str) -> bool {
+        lock(&self.0.control).owners.contains_key(process_id)
+    }
+
+    /// Whether `client` controls a process.
+    pub fn controls(&self, client: ClientId, process_id: &str) -> bool {
+        lock(&self.0.control).owners.get(process_id) == Some(&client)
+    }
+
+    /// Gives a subscribed client control of a paired host's process, which
+    /// that host granted, and tells the subscribers.
+    pub fn grant_remote(&self, client: ClientId, process_id: &str) {
+        let changes = {
+            let mut control = lock(&self.0.control);
+            if !control
+                .subscriptions
+                .get(&client)
+                .is_some_and(|subscriptions| subscriptions.contains(process_id))
+            {
+                return;
+            }
+            control.owners.insert(process_id.to_owned(), client);
+            control.changes(process_id)
+        };
+        self.deliver(changes);
+    }
+
+    /// The paired host that runs a process gave its control to someone
+    /// else, or the link to it closed: nobody here controls it now.
+    pub fn revoke(&self, process_id: &str) {
+        let changes = {
+            let mut control = lock(&self.0.control);
+            if control.owners.remove(process_id).is_none() {
+                return;
+            }
+            control.changes(process_id)
+        };
+        self.deliver(changes);
+    }
+
+    /// Every process subscribed to whose ID starts with `prefix`, with a
+    /// subscriber to give control to.
+    pub fn subscribed_with_prefix(&self, prefix: &str) -> Vec<(String, ClientId)> {
+        let control = lock(&self.0.control);
+        let mut found: HashMap<String, ClientId> = HashMap::new();
+        for (client, subscriptions) in &control.subscriptions {
+            for process_id in subscriptions {
+                if process_id.starts_with(prefix) {
+                    found.entry(process_id.clone()).or_insert(*client);
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    /// Connects a paired host's client, for one link generation.
+    /// `relay::serve` forwards what it receives over the link.
+    pub fn connect_peer(&self) -> (ClientId, Inbox) {
+        let (client, inbox) = self.open(true);
+        lock(&self.0.control).peers.insert(client);
+        (client, inbox)
+    }
+
+    /// Forgets a paired host's client, releasing what it controlled.
+    pub fn disconnect_peer(&self, client: ClientId) {
+        self.disconnect(client);
+    }
+
+    /// Runs a socket operation as `client`, through the same control gate
+    /// as a browser's request.
+    pub async fn run(&self, client: ClientId, channel: &str, args: serde_json::Value) -> laravel::Result<serde_json::Value> {
+        let Some(operation) = self.operations().get(channel).cloned() else {
+            return Err(laravel::abort_with(StatusCode::FORBIDDEN, "Unknown operation"));
+        };
+        if operation.access == Access::Controller {
+            let process_id = args
+                .get("process_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, "process_id is required")
+                })?
+                .to_owned();
+            self.check_control(client, &process_id)?;
+        }
+        let caller = Caller {
+            client,
+            sockets: self.clone(),
+        };
+        (operation.handler)(caller, args).await
+    }
+
+    /// An operation's lane and access, if it exists.
+    pub(crate) fn operation(&self, channel: &str) -> Option<(Lane, Access)> {
+        self.operations()
+            .get(channel)
+            .map(|operation| (operation.lane, operation.access))
     }
 
     pub fn unsubscribe(&self, client: ClientId, process_id: &str) {
@@ -235,6 +380,11 @@ impl Sockets {
 
     /// Gives a subscribed client control of a process, from whoever had it.
     pub fn take_control(&self, client: ClientId, process_id: &str) -> laravel::Result<()> {
+        self.take_control_unfenced(client, process_id)?;
+        self.fenced(client, process_id)
+    }
+
+    fn take_control_unfenced(&self, client: ClientId, process_id: &str) -> laravel::Result<()> {
         let changes = {
             let mut control = lock(&self.0.control);
             if !control
@@ -256,7 +406,7 @@ impl Sockets {
 
     /// The control gate. A client that doesn't control the process is told
     /// so, which corrects a stale view, and refused.
-    fn check_control(&self, client: ClientId, process_id: &str) -> laravel::Result<()> {
+    pub(crate) fn check_control(&self, client: ClientId, process_id: &str) -> laravel::Result<()> {
         let owner = lock(&self.0.control).owners.get(process_id).copied();
         if owner == Some(client) {
             return Ok(());
@@ -275,10 +425,17 @@ impl Sockets {
     }
 
     fn connect(&self) -> Option<(ClientId, Inbox)> {
-        let mut clients = lock(&self.0.clients);
-        if self.0.stopping.load(Ordering::Relaxed) || clients.len() >= MAX_CLIENTS {
-            return None;
+        {
+            let clients = lock(&self.0.clients);
+            if self.0.stopping.load(Ordering::Relaxed) || browsers(&clients) >= MAX_CLIENTS {
+                return None;
+            }
         }
+        Some(self.open(false))
+    }
+
+    fn open(&self, peer: bool) -> (ClientId, Inbox) {
+        let mut clients = lock(&self.0.clients);
         let id = ClientId(self.0.next_id.fetch_add(1, Ordering::Relaxed));
         let (messages, receiver) = mpsc::channel(MAX_QUEUED_MESSAGES);
         let (shutdown, watching) = watch::channel(None);
@@ -289,23 +446,28 @@ impl Sockets {
                 messages,
                 queued_bytes: Arc::clone(&queued_bytes),
                 shutdown: Arc::new(shutdown),
+                peer,
             },
         );
-        Some((
+        (
             id,
             Inbox {
                 messages: receiver,
                 queued_bytes,
                 shutdown: watching,
             },
-        ))
+        )
     }
 
     /// Forgets a client once its connection has finished, releasing what it
     /// controlled.
     fn disconnect(&self, client: ClientId) {
+        // Gone first, so a subscription racing this leave sees it and undoes
+        // itself (`fenced`).
+        lock(&self.0.clients).remove(&client);
         let (changes, released) = {
             let mut control = lock(&self.0.control);
+            control.peers.remove(&client);
             let subscriptions = control.subscriptions.remove(&client).unwrap_or_default();
             control.owners.retain(|_, owner| *owner != client);
             let changes = subscriptions
@@ -318,7 +480,6 @@ impl Sockets {
                 .collect::<Vec<_>>();
             (changes, released)
         };
-        lock(&self.0.clients).remove(&client);
         self.deliver(changes);
         if let Some(hook) = self.0.released.get()
             && !released.is_empty()
@@ -374,6 +535,24 @@ impl Sockets {
 }
 
 impl Control {
+    /// Adds a subscription within the client's bound. Returns whether it
+    /// was new.
+    fn add_subscription(&mut self, client: ClientId, process_id: &str) -> laravel::Result<bool> {
+        let limit = if self.peers.contains(&client) {
+            MAX_PEER_SUBSCRIPTIONS
+        } else {
+            MAX_SUBSCRIPTIONS
+        };
+        let subscriptions = self.subscriptions.entry(client).or_default();
+        if subscriptions.len() >= limit && !subscriptions.contains(process_id) {
+            return Err(laravel::abort_with(
+                StatusCode::CONFLICT,
+                "Too many terminal subscriptions",
+            ));
+        }
+        Ok(subscriptions.insert(process_id.to_owned()))
+    }
+
     fn subscribed(&self, process_id: &str) -> bool {
         self.subscriptions
             .values()
@@ -436,6 +615,10 @@ impl Shutdown {
             }))),
         }
     }
+}
+
+fn browsers(clients: &HashMap<ClientId, Outbox>) -> usize {
+    clients.values().filter(|outbox| !outbox.peer).count()
 }
 
 fn message_size(message: &Message) -> usize {

@@ -16,8 +16,8 @@ use patterm_protocol::settings::SidebarState;
 use patterm_protocol::socket::ServerEvent;
 use patterm_protocol::timers::Timer;
 use patterm_protocol::workbench::{
-    ProjectWorkbench, WorkbenchPatch, WorkbenchProject, WorkbenchRead, WorkbenchRecord,
-    WorkbenchRecordQuery, WorkbenchSince, WorkbenchSnapshot,
+    ProjectWorkbench, WorkbenchChanges, WorkbenchPatch, WorkbenchProject, WorkbenchRead,
+    WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince, WorkbenchSnapshot,
 };
 use patterm_protocol::worktrees::Worktree;
 use serde_json::Value;
@@ -56,6 +56,11 @@ struct State {
     /// A rebuild is waiting out its burst. Separate from `dirty`, which a
     /// failed rebuild leaves set.
     scheduled: bool,
+    /// What paired hosts read (`workbench.read`): this host's own projects,
+    /// as `{ projects }`, versioned on their own.
+    local: Option<Value>,
+    local_version: u64,
+    local_history: VecDeque<WorkbenchPatch>,
 }
 
 impl Default for Workbench {
@@ -153,8 +158,14 @@ impl Workbench {
             return Ok(());
         }
         // Stays dirty if the build fails, so the next read tries again.
-        let snapshot = self.build().await?;
+        let local = self.build().await?;
+        let peers = laravel::resolve::<crate::pairing::Peers>().await?;
+        let announce = self.publish_local(&mut state, &local)?;
+        let snapshot = crate::relay::workbench::merge(&peers, local).await?;
         state.dirty = false;
+        if announce {
+            crate::relay::workbench::announce(&peers);
+        }
         let json = serde_json::to_value(&snapshot)?;
         let changes = state
             .current
@@ -179,6 +190,61 @@ impl Workbench {
             .await?
             .broadcast(&ServerEvent::WorkbenchPatch(Box::new(patch)));
         Ok(())
+    }
+
+    /// Versions this host's own projects for paired hosts. True when they
+    /// changed since the last version.
+    fn publish_local(&self, state: &mut State, local: &WorkbenchSnapshot) -> laravel::Result<bool> {
+        let json = serde_json::json!({ "projects": serde_json::to_value(&local.projects)? });
+        let changes = state
+            .local
+            .as_ref()
+            .and_then(|previous| patch::diff(previous, &json))
+            .and_then(|changes| changes.projects);
+        let first = state.local.is_none();
+        state.local = Some(json);
+        let Some(projects) = changes else {
+            return Ok(first);
+        };
+        let patch = WorkbenchPatch {
+            epoch: self.epoch.clone(),
+            from: state.local_version,
+            to: state.local_version + 1,
+            changes: WorkbenchChanges {
+                projects: Some(projects),
+                ..WorkbenchChanges::default()
+            },
+        };
+        state.local_version = patch.to;
+        if state.local_history.len() == HISTORY {
+            state.local_history.pop_front();
+        }
+        state.local_history.push_back(patch);
+        Ok(true)
+    }
+
+    /// `workbench.read` for a paired host: this host's own projects since
+    /// the version it holds, as `current`, `patches`, or a versioned full
+    /// snapshot `{ epoch, version, projects }`.
+    pub async fn read_local(&self, since: Option<(String, u64)>) -> laravel::Result<Value> {
+        self.flush().await?;
+        let state = self.state.lock().await;
+        let (epoch, version) = (self.epoch.clone(), state.local_version);
+        if let Some((held_epoch, held)) = since
+            && held_epoch == self.epoch
+        {
+            if held == version {
+                return Ok(serde_json::json!({ "epoch": epoch, "version": version, "current": true }));
+            }
+            if let Some(first) = state.local_history.iter().position(|patch| patch.from == held) {
+                let patches: Vec<&WorkbenchPatch> = state.local_history.range(first..).collect();
+                return Ok(serde_json::json!({ "epoch": epoch, "version": version, "patches": patches }));
+            }
+        }
+        let Some(local) = &state.local else {
+            return Err(not_built());
+        };
+        Ok(serde_json::json!({ "epoch": epoch, "version": version, "projects": local["projects"] }))
     }
 
     async fn build(&self) -> laravel::Result<WorkbenchSnapshot> {

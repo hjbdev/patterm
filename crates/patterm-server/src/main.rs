@@ -231,17 +231,17 @@ async fn serve() -> anyhow::Result<u8> {
         .await
         .map_err(failed("the secrets proxy could not start"))?
         .context("the secrets proxy could not start")?;
-    // Paired hosts: dial outbound peers and send messages still waiting.
+    // Paired hosts: relay their owner's requests through these routes, dial
+    // outbound peers and send messages still waiting.
+    let routes = application.clone().into_router();
     let peers = application.resolve::<Peers>().await;
+    patterm_server::relay::start(&peers, Sockets::clone(&sockets), routes.clone());
     application
         .scope(async || peers.start().await)
         .await
         .map_err(failed("the paired host links could not start"))?;
 
-    let router = application
-        .clone()
-        .into_router()
-        .layer(tower_http::compression::CompressionLayer::new());
+    let router = routes.layer(tower_http::compression::CompressionLayer::new());
     let (stop, _) = tokio::sync::watch::channel(false);
     let mut servers = Vec::new();
     for address in &config.listen {
@@ -357,7 +357,8 @@ async fn start_terminals(
         .start(&supervisor)
         .await
         .context("starting the terminal hosts failed")?;
-    terminals::socket::release_on_leave(terminals.clone(), sockets);
+    let peers = application.resolve::<Peers>().await;
+    terminals::socket::release_on_leave(terminals.clone(), sockets, Peers::clone(&peers));
     let terminals = terminals.clone();
     let sockets = sockets.clone();
     application

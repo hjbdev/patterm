@@ -1,0 +1,226 @@
+//! The owner UI plane of peer protocol v3 (`docs/rust-rewrite/PEER-V3.md`,
+//! Part B): a paired host's agents, terminals and records shown and driven
+//! from this host's browsers.
+//!
+//! - [`allowlist`]: what may cross, default-deny, each entry naming its
+//!   TypeScript origin.
+//! - [`ids`]: qualifying a paired host's IDs (`workstation:process_7`) and
+//!   unqualifying them for it.
+//! - [`client`]: this host's side. A browser's typed request, socket
+//!   operation or upload that names a paired host's record runs there.
+//! - [`serve`]: the other side. `client.api`, `client.socket`,
+//!   `client.tool`, `client.upload`, `workbench.read` and `bots.read`.
+//! - [`terminals`]: the paired host's terminal frames and their resync.
+//! - [`workbench`]: paired hosts' records merged into this host's
+//!   workbench.
+
+pub mod allowlist;
+pub mod client;
+pub mod ids;
+pub mod serve;
+pub mod terminals;
+pub mod workbench;
+
+pub use client::socket;
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use serde_json::Value;
+
+use crate::pairing::{Peers, hosts};
+use crate::socket::{ClientId, Sockets};
+
+/// The caller's deadline for relays (PEER-V3, Deadlines).
+pub const RELAY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Reads, such as `workbench.read`.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// Uploads.
+pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the paired hosts' names are trusted before they're read again.
+const NAMES_TTL: Duration = Duration::from_secs(2);
+
+pub const NOT_AVAILABLE: &str = "Not available yet";
+pub const ONWARD: &str = "That record is on another host.";
+pub const NOT_RELAYED: &str = "That request cannot reach another host.";
+
+/// The relay's state, kept in [`Peers`].
+#[derive(Default)]
+pub struct State {
+    sockets: OnceLock<Sockets>,
+    router: OnceLock<axum::Router>,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// This host's client for each paired host's link generation
+    /// (`serve`), by host ID.
+    peer_clients: HashMap<String, (u64, ClientId)>,
+    /// Connected hosts' names, by host ID, as their hellos gave them.
+    connected: HashMap<String, String>,
+    /// Paired hosts by name, and this host's name, read at most every
+    /// [`NAMES_TTL`].
+    names: Option<(Instant, Names)>,
+    terminals: terminals::Streams,
+    workbenches: workbench::Remotes,
+}
+
+/// Who is who, for a request that names records.
+#[derive(Clone)]
+pub struct Names {
+    pub me: String,
+    /// `(name, host_id, show_agents)` for each paired host.
+    pub peers: Vec<(String, String, bool)>,
+}
+
+impl Names {
+    pub fn host_named(&self, name: &str) -> Option<(&str, &str)> {
+        self.peers
+            .iter()
+            .find(|(peer, _, _)| peer == name)
+            .map(|(name, host_id, _)| (name.as_str(), host_id.as_str()))
+    }
+}
+
+/// Makes the relay usable: frames go to `sockets`, and `client.api` runs
+/// through `router`, the server's own routes. Call once at start-up,
+/// before the links start.
+pub fn start(peers: &Peers, sockets: Sockets, router: axum::Router) {
+    let state = peers.relay();
+    let _ = state.sockets.set(sockets);
+    let _ = state.router.set(router);
+}
+
+impl State {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sockets(&self) -> Option<&Sockets> {
+        self.sockets.get()
+    }
+}
+
+/// A link generation was installed.
+pub fn connected(peers: &Peers, host_id: &str, name: &str, generation: u64) {
+    {
+        let mut inner = peers.relay().lock();
+        inner
+            .connected
+            .insert(host_id.to_owned(), name.to_owned());
+        inner.names = None;
+    }
+    let peers = peers.clone();
+    let host_id = host_id.to_owned();
+    laravel::task::spawn(async move {
+        workbench::refresh(&peers, &host_id).await;
+        terminals::reconnected(&peers, &host_id, generation).await;
+    });
+}
+
+/// The host's current generation closed. What it held here is dropped:
+/// its records leave the workbench, and this host's browsers lose control
+/// of its processes.
+pub fn disconnected(peers: &Peers, host_id: &str) {
+    let name = {
+        let mut inner = peers.relay().lock();
+        inner.names = None;
+        inner.connected.remove(host_id)
+    };
+    workbench::forget(peers, host_id);
+    if let Some(name) = name {
+        terminals::disconnected(peers, &name);
+    }
+}
+
+/// A binary frame from a connected host, in arrival order.
+pub fn receive_frame(peers: &Peers, host_id: &str, frame: Bytes) {
+    let name = peers.relay().lock().connected.get(host_id).cloned();
+    if let Some(name) = name {
+        terminals::receive(peers, host_id, &name, frame);
+    }
+}
+
+/// The process a `client.socket` request's ordered lane is for.
+pub fn lane_process(params: &Value) -> Option<String> {
+    params["args"]["process_id"].as_str().map(str::to_owned)
+}
+
+/// Paired hosts' names, and this host's.
+pub async fn names(peers: &Peers) -> laravel::Result<Names> {
+    if let Some((at, names)) = &peers.relay().lock().names
+        && at.elapsed() < NAMES_TTL
+    {
+        return Ok(names.clone());
+    }
+    let me = hosts::identity().await?.name;
+    let names = Names {
+        me,
+        peers: hosts::peers()
+            .await?
+            .into_iter()
+            .map(|peer| (peer.name, peer.host_id, peer.show_agents))
+            .collect(),
+    };
+    peers.relay().lock().names = Some((Instant::now(), names.clone()));
+    Ok(names)
+}
+
+/// Forgets the cached names, after a rename or a change of pairing.
+pub fn names_changed(peers: &Peers) {
+    peers.relay().lock().names = None;
+}
+
+/// How requests and replies are rewritten for one paired host.
+pub async fn view(peer_name: &str, host_id: &str, me: &str) -> laravel::Result<ids::View> {
+    let links = crate::pairing::projects::links(Some(host_id))
+        .await?
+        .into_iter()
+        .map(|link| (link.project_id, link.remote_project_id))
+        .collect();
+    Ok(ids::View {
+        peer: peer_name.to_owned(),
+        me: me.to_owned(),
+        links,
+    })
+}
+
+/// An event from a connected host's `generation`; it takes effect only
+/// while that generation is current.
+pub async fn event(
+    peers: &Peers,
+    host_id: &str,
+    generation: u64,
+    event: &str,
+    payload: Option<Value>,
+) -> laravel::Result<()> {
+    if peers.generation(host_id) != Some(generation) {
+        return Ok(());
+    }
+    match event {
+        "workbench.changed" => {
+            workbench::refresh(peers, host_id).await;
+            Ok(())
+        }
+        "terminal.control" => {
+            terminals::control_lost(peers, host_id, payload.as_ref());
+            Ok(())
+        }
+        "terminal.lifecycle" => {
+            terminals::lifecycle(peers, host_id, payload);
+            Ok(())
+        }
+        "terminal.client_request" => {
+            terminals::client_request(peers, host_id, payload);
+            Ok(())
+        }
+        "data.changed" => {
+            workbench::data_changed(peers, payload.as_ref());
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
