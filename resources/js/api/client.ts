@@ -17,6 +17,7 @@ import type { CommandContext, CommandList, CommandResult, RunCommand } from './g
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
 import type { AppearanceSettings, IdleCompaction, IdleCompactionSettings, WorkspaceLayout } from './generated/settings';
+import type { AutoSummarySettings, AutoSummaryStatus } from './generated/autoSummaries';
 import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs';
 import type { HostOverview, HostProjects, LinkProject, PairHost, PairingCode, ProjectLink } from './generated/hosts';
 import type { SearchQuery, SearchResponse } from './generated/search';
@@ -67,7 +68,10 @@ export const settingsApi = {
   // Each browser keeps its own layout and sidebar; the server's are fallbacks.
   layout: () => apiRequest<WorkspaceLayout>('GET', '/api/settings/layout'),
   idleCompaction: () => apiRequest<IdleCompaction>('GET', '/api/settings/idle-compaction'),
-  updateIdleCompaction: (value: IdleCompactionSettings) => apiRequest<IdleCompactionSettings>('PUT', '/api/settings/idle-compaction', value)
+  updateIdleCompaction: (value: IdleCompactionSettings) => apiRequest<IdleCompactionSettings>('PUT', '/api/settings/idle-compaction', value),
+  // A save changes only the fields it names; the panel sends them all.
+  autoSummaries: () => apiRequest<AutoSummaryStatus>('GET', '/api/settings/auto-summaries'),
+  updateAutoSummaries: (value: AutoSummarySettings) => apiRequest<AutoSummarySettings>('PUT', '/api/settings/auto-summaries', value)
 };
 
 const project = (id: string) => `/api/projects/${encodeURIComponent(id)}`;

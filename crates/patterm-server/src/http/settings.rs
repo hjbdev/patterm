@@ -6,6 +6,9 @@
 
 use laravel::http::Json;
 use laravel::routing::{Params, Router};
+use patterm_protocol::auto_summaries::{
+    AutoSummarySettings, AutoSummarySettingsPatch, AutoSummaryStatus,
+};
 use patterm_protocol::notifications::NotificationSettings;
 use patterm_protocol::onboarding::{
     OnboardingQuery, OnboardingStatus, OnboardingUpdated, UpdateOnboarding,
@@ -42,6 +45,19 @@ pub fn routes(route: &mut Router) {
         "/settings/idle-compaction",
         update::<IdleCompactionSettings>,
     );
+    // Read with each provider's availability; saved field by field.
+    route.get("/settings/auto-summaries", auto_summaries);
+    route.put("/settings/auto-summaries", update_auto_summaries);
+}
+
+async fn auto_summaries() -> laravel::Result<Json<AutoSummaryStatus>> {
+    Ok(Json(crate::auto_summaries::status().await?))
+}
+
+async fn update_auto_summaries(
+    ApiJson(patch): ApiJson<AutoSummarySettingsPatch>,
+) -> laravel::Result<Json<AutoSummarySettings>> {
+    Ok(Json(crate::auto_summaries::update(patch).await?))
 }
 
 async fn idle_compaction() -> laravel::Result<Json<IdleCompaction>> {
