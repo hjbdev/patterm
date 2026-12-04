@@ -85,15 +85,15 @@ impl Runner {
             }
             own.insert(id, Arc::clone(&abort));
         }
-        let result = run(&input, &abort).await;
-        let mut running = self.lock();
-        if let Some(own) = running.get_mut(&input.session_id) {
-            own.remove(&id);
-            if own.is_empty() {
-                running.remove(&input.session_id);
-            }
-        }
-        result
+        // The MCP socket drops this future when the agent cancels the call
+        // or disconnects, so the slot is given back on drop, and `run`
+        // kills the command's group on drop.
+        let _slot = Slot {
+            runner: self,
+            session_id: &input.session_id,
+            id,
+        };
+        run(&input, &abort).await
     }
 
     /// Ends every command of the sessions for which `is_live` is false.
@@ -117,6 +117,37 @@ impl Runner {
         self.running
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A command's place in its session's limit, given back when the run ends
+/// or is dropped.
+struct Slot<'a> {
+    runner: &'a Runner,
+    session_id: &'a str,
+    id: u64,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut running = self.runner.lock();
+        if let Some(own) = running.get_mut(self.session_id) {
+            own.remove(&self.id);
+            if own.is_empty() {
+                running.remove(self.session_id);
+            }
+        }
+    }
+}
+
+/// Kills a command's whole process group when dropped: when the run ends,
+/// and when its caller stops waiting. Anything the command left running in
+/// the background holds the secrets too.
+struct Group(Option<i32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        end_group(self.0);
     }
 }
 
@@ -146,6 +177,7 @@ async fn run(input: &RunInput, abort: &Notify) -> laravel::Result<RunResult> {
         ))
     })?;
     let group = child.id().and_then(|pid| i32::try_from(pid).ok());
+    let _group = Group(group);
     let masks = mask_set(
         input
             .env
@@ -199,8 +231,6 @@ async fn run(input: &RunInput, abort: &Notify) -> laravel::Result<RunResult> {
             }
         }
     };
-    // Anything the command left running in the background holds the
-    // secrets too, so it ends with the command.
     end_group(group);
     let (stdout, stdout_dropped) = stdout.end();
     let (stderr, stderr_dropped) = stderr.end();
