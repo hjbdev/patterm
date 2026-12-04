@@ -23,7 +23,11 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     ] {
         tx.query(statement).statement().await?;
     }
-    for statement in revision_triggers!(decisions, "new.project_id", "old.project_id") {
+    // Decisions are append-only: TypeScript gave them no delete trigger.
+    for statement in revision_triggers!(decisions, "new.project_id", "old.project_id")
+        .into_iter()
+        .take(2)
+    {
         tx.query(statement).statement().await?;
     }
     Ok(())
