@@ -4,10 +4,6 @@
 //! This holds the `auto_summaries.v1` setting and the recap the workbench
 //! shows. Recaps live on `processes` (`auto_summary`, `auto_status` and
 //! friends), titles on `sessions.auto_title`.
-//!
-//! Two writes belong to code that hasn't landed and go through seams here:
-//! summary token usage ([`record_usage`]), whose `auto_summary_usage` table
-//! usage owns, and copying generated titles into history ([`titles_changed`]).
 
 pub mod history;
 
@@ -148,7 +144,6 @@ pub async fn update(patch: AutoSummarySettingsPatch) -> laravel::Result<AutoSumm
     .await?;
     crate::settings::announce_change(&before, &saved).await?;
     if titles_cleared {
-        titles_changed();
         DataChanged {
             topics: vec![ChangeTopic::Workbench],
         }
@@ -382,7 +377,6 @@ pub(crate) async fn admit(
             tracing::warn!("summary admission event failed");
         }
         if titled {
-            titles_changed();
             if (DataChanged {
                 topics: vec![ChangeTopic::History],
             })
@@ -492,22 +486,3 @@ pub fn recap(
         status,
     })
 }
-
-/// Records a summary call's token usage (TypeScript
-/// `AutoSummaryUsageService.record`). A seam: `auto_summary_usage` belongs
-/// to usage, which isn't on integration yet, so this records nothing until
-/// usage wires it.
-#[allow(dead_code, clippy::unused_async)]
-pub async fn record_usage(
-    _provider: SummaryProvider,
-    _model: &str,
-    _output: &str,
-    _project_id: Option<&str>,
-) -> laravel::Result<()> {
-    Ok(())
-}
-
-/// Generated titles changed, so history's copy is stale (TypeScript
-/// `historyImportQueue.syncTitles`). A seam: the history title sync isn't on
-/// integration yet, so this does nothing until it lands.
-pub fn titles_changed() {}

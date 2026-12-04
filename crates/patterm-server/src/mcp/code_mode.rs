@@ -5,7 +5,7 @@
 //! Patterm's own tools are under `patterm`; each enabled external MCP
 //! server delivered through code mode is another namespace beside it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -414,10 +414,11 @@ pub async fn help_code_mode(
             .list_tools(&entry.id, false)
             .await
             .map_err(client_refused)?;
+        let policies = servers::tool_policies(&entry.id).await?;
         let mut listed = Vec::new();
         for tool in tools.iter() {
             if matches(&entry.name, &entry.namespace, &tool.name, &tool.description) {
-                listed.push(external_summary(entry, tool).await?);
+                listed.push(external_summary(entry, tool, &policies)?);
             }
         }
         return Ok(json!({ "server": entry.name, "namespace": entry.namespace, "tools": listed }));
@@ -467,9 +468,10 @@ pub async fn help_code_mode(
                     "tools_cached": found.len(),
                     "ok": true,
                 }));
+                let policies = servers::tool_policies(&entry.id).await?;
                 for tool in found.iter() {
                     if matches(&entry.name, &entry.namespace, &tool.name, &tool.description) {
-                        tools.push(external_summary(entry, tool).await?);
+                        tools.push(external_summary(entry, tool, &policies)?);
                     }
                 }
             }
@@ -505,14 +507,30 @@ async fn external_policy(server_id: &str, tool: &ExternalTool) -> laravel::Resul
         .unwrap_or_else(|| settings::default_policy(tool.annotations.as_ref())))
 }
 
-async fn external_summary(entry: &ExternalServer, tool: &ExternalTool) -> laravel::Result<Value> {
+/// An external tool's policy from a server's saved overrides: the owner's
+/// rule, else its default.
+fn external_policy_from(
+    tool: &ExternalTool,
+    policies: &BTreeMap<String, McpToolPolicy>,
+) -> McpToolPolicy {
+    policies
+        .get(&tool.name)
+        .copied()
+        .unwrap_or_else(|| settings::default_policy(tool.annotations.as_ref()))
+}
+
+fn external_summary(
+    entry: &ExternalServer,
+    tool: &ExternalTool,
+    policies: &BTreeMap<String, McpToolPolicy>,
+) -> laravel::Result<Value> {
     let mut summary = json!({
         "server": entry.name,
         "namespace": entry.namespace,
         "name": tool.name,
         "signature": signature(&entry.namespace, &tool.name, &tool.input_schema),
         "description": first_sentence(&tool.description),
-        "policy": external_policy(&entry.id, tool).await?,
+        "policy": external_policy_from(tool, policies),
     });
     if let Some(annotations) = &tool.annotations {
         summary["annotations"] = serde_json::to_value(annotations)?;

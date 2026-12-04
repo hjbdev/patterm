@@ -668,14 +668,6 @@ impl Peers {
         link.send(frame.to_string())
     }
 
-    /// Sends a binary frame on the host's current generation, if it has one.
-    pub fn emit_binary(&self, host_id: &str, frame: axum::body::Bytes) -> bool {
-        let Some(link) = lock(&self.inner.state).links.get(host_id).cloned() else {
-            return false;
-        };
-        link.send_binary(frame)
-    }
-
     /// Sends an event on one generation only: events are never sent on a
     /// generation they were not published for.
     pub fn emit_on(

@@ -128,7 +128,15 @@ pub enum Raised {
     Suppressed,
 }
 
-/// The process a notice is about.
+/// How a process is found: notices may address a PTY process by its alias,
+/// while close requests use the process ID exactly.
+#[derive(Clone, Copy)]
+enum ProcessLookup {
+    IdOrPty,
+    Id,
+}
+
+/// The process a notice or close request is about.
 #[derive(Clone, Debug, db::FromRow)]
 struct ProcessContext {
     id: String,
@@ -137,8 +145,11 @@ struct ProcessContext {
     parent_running: i64,
     parent_is_bot: i64,
     kind: String,
+    status: String,
     name: String,
     session_id: Option<String>,
+    close_requested_at: Option<String>,
+    close_request_summary: Option<String>,
 }
 
 impl ProcessContext {
@@ -147,26 +158,36 @@ impl ProcessContext {
     }
 }
 
-async fn process_context(process_id: &str) -> laravel::Result<Option<ProcessContext>> {
-    db::connection(APP)?
-        .query(
-            "select processes.id, processes.project_id, processes.parent_process_id, processes.kind,
-                coalesce(sessions.title, processes.name) as name, sessions.id as session_id,
-                exists(select 1 from processes parent where parent.id = processes.parent_process_id
-                  and parent.status = 'running') as parent_running,
-                exists(select 1 from sessions parent_session
-                  where parent_session.process_id = processes.parent_process_id
-                    and parent_session.session_role in ('bot', 'assistant')
-                    and parent_session.bot_id is not null) as parent_is_bot
-             from processes
-             left join sessions on sessions.process_id = processes.id
-             where processes.id = ? or processes.pty_process_id = ?
-             order by processes.status = 'running' desc, sessions.started_at desc limit 1",
-        )
-        .bind(process_id)
-        .bind(process_id)
-        .select_one_as::<ProcessContext>()
-        .await
+async fn process_context(
+    process_id: &str,
+    lookup: ProcessLookup,
+) -> laravel::Result<Option<ProcessContext>> {
+    let scope = match lookup {
+        ProcessLookup::IdOrPty => "processes.id = ? or processes.pty_process_id = ?",
+        ProcessLookup::Id => "processes.id = ?",
+    };
+    let sql = format!(
+        "select processes.id, processes.project_id, processes.parent_process_id, processes.kind,
+            processes.status, processes.close_requested_at, processes.close_request_summary,
+            coalesce(sessions.title, processes.name) as name, sessions.id as session_id,
+            exists(select 1 from processes parent where parent.id = processes.parent_process_id
+              and parent.status = 'running') as parent_running,
+            exists(select 1 from sessions parent_session
+              where parent_session.process_id = processes.parent_process_id
+                and parent_session.session_role in ('bot', 'assistant')
+                and parent_session.bot_id is not null) as parent_is_bot
+         from processes
+         left join sessions on sessions.process_id = processes.id
+         where {scope}
+         order by processes.status = 'running' desc, sessions.started_at desc limit 1"
+    );
+    let mut query = db::connection(APP)?
+        .query(db::sqlx::AssertSqlSafe(sql))
+        .bind(process_id);
+    if matches!(lookup, ProcessLookup::IdOrPty) {
+        query = query.bind(process_id);
+    }
+    query.select_one_as::<ProcessContext>().await
 }
 
 /// Raises a notice: records it for the user, folds it into an open one, or
@@ -186,7 +207,7 @@ where
     F: FnOnce() -> BoxFuture<'static, laravel::Result<bool>> + Send,
 {
     let process = match input.process_id {
-        Some(id) => match process_context(id).await? {
+        Some(id) => match process_context(id, ProcessLookup::IdOrPty).await? {
             Some(process) => Some(process),
             None => return Ok(Raised::Suppressed),
         },
@@ -1088,7 +1109,7 @@ fn placeholders(count: usize) -> String {
 /// handled. Failures stay until read or the process is closed. Accepts a
 /// Patterm or PTY process ID.
 pub async fn resolve_handled(process_id: &str) -> laravel::Result<u64> {
-    let Some(process) = process_context(process_id).await? else {
+    let Some(process) = process_context(process_id, ProcessLookup::IdOrPty).await? else {
         return Ok(0);
     };
     resolve(Selection {

@@ -8,7 +8,7 @@
 //! names a profile gets a copy of that profile's settings, and the copy is
 //! saved, so later edits to the profile leave the bot as it is.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use laravel::db::{self, AnyTransaction};
@@ -88,6 +88,18 @@ impl Invalid {
 /// Every bot, the assistant first.
 pub async fn read() -> laravel::Result<BotSettings> {
     Ok(snapshot().await?.0)
+}
+
+/// Bot names by ID for display, resolved through the same legacy and
+/// assistant handling as [`read`], without migrating the stored value.
+pub async fn names() -> laravel::Result<HashMap<String, String>> {
+    let stored = Stored::read().await?;
+    Ok(load(&stored)
+        .settings
+        .bots
+        .into_iter()
+        .map(|bot| (bot.id, bot.name))
+        .collect())
 }
 
 /// The decoded settings and the revision of the same stored value.

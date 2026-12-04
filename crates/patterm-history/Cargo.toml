@@ -13,11 +13,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 fancy-regex = "0.16"
 hex = "0.4"
 # The same bundled SQLite as sqlx; used directly to register history_text.
-libc = "0.2"
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
 # Watches history sources for new transcripts.
 notify = { version = "8", default-features = false }
 patterm-llama = { workspace = true, optional = true }
+# The shared import staging primitives and table digests.
+patterm-staging = { path = "../patterm-staging" }
 regex = { workspace = true }
 serde = { workspace = true }
 ts-rs = { workspace = true }

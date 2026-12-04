@@ -28,7 +28,7 @@ use laravel::http::StatusCode;
 use patterm_protocol::harness_host::{
     OpenCodeRestart, OpenCodeSessionDirectory, TrackedPrompt, TrackedState,
 };
-use patterm_protocol::harnesses::OpenCodeServiceRestarted;
+use patterm_protocol::harnesses::{HarnessId, OpenCodeServiceRestarted};
 
 use super::delivery::Helper;
 use crate::config::ServerConfig;
@@ -158,7 +158,7 @@ async fn replace(process_id: &str, native: &str, prompts: &[TrackedPrompt]) -> l
 /// turn on that server, including sessions outside Patterm; Patterm's own
 /// sessions reconnect their streams.
 pub async fn restart_service() -> laravel::Result<OpenCodeServiceRestarted> {
-    let Some(executable) = installed().await? else {
+    let Some(executable) = crate::harnesses::executable(HarnessId::OpenCode).await? else {
         return Err(laravel::abort_with(
             StatusCode::UNPROCESSABLE_ENTITY,
             "OpenCode is not installed",
@@ -211,7 +211,7 @@ pub async fn session_directory(process_id: &str) -> laravel::Result<Option<Strin
     let Some((resume_id, Some(cwd))) = row else {
         return Ok(None);
     };
-    let Some(executable) = installed().await? else {
+    let Some(executable) = crate::harnesses::executable(HarnessId::OpenCode).await? else {
         return Ok(None);
     };
     let supervisor = laravel::resolve::<Supervisor>().await?;
@@ -231,21 +231,6 @@ pub async fn session_directory(process_id: &str) -> laravel::Result<Option<Strin
     Ok(located
         .directory
         .map(|directory| directory.to_string_lossy().into_owned()))
-}
-
-/// The OpenCode CLI Patterm last found installed.
-async fn installed() -> laravel::Result<Option<PathBuf>> {
-    let executable: Option<String> = db::connection(APP_READ)?
-        .query(
-            "select executable_path from harness_installations
-             where harness = 'opencode' and status = 'available'
-             order by last_checked_at desc limit 1",
-        )
-        .scalar()
-        .await?;
-    Ok(executable
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from))
 }
 
 /// The shared daemon's settings, as a launch sends them.

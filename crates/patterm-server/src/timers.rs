@@ -512,43 +512,6 @@ impl Timers {
         Ok(())
     }
 
-    /// Cancels the timers a set of processes owns, and forgets their
-    /// instructions, as when their project goes.
-    pub async fn cancel_owned_by(&self, process_ids: &[String]) -> laravel::Result<()> {
-        let owned: Vec<String> = {
-            let mut state = lock(&self.state);
-            state.instructions.retain(|(key, _)| {
-                key.split_once('>')
-                    .is_none_or(|(from, to)| !process_ids.iter().any(|id| id == from || id == to))
-            });
-            state
-                .timers
-                .iter()
-                .filter(|entry| {
-                    entry
-                        .saved
-                        .timer
-                        .owner_process_id
-                        .as_ref()
-                        .is_some_and(|owner| process_ids.contains(owner))
-                })
-                .map(|entry| entry.saved.timer.id.clone())
-                .collect()
-        };
-        for id in owned {
-            self.remove_if(&id, |entry| {
-                entry
-                    .saved
-                    .timer
-                    .owner_process_id
-                    .as_ref()
-                    .is_some_and(|owner| process_ids.contains(owner))
-            })
-            .await?;
-        }
-        Ok(())
-    }
-
     /// Quit: every timer goes.
     pub async fn cancel_all(&self) -> laravel::Result<()> {
         let _writing = self.writes.lock().await;

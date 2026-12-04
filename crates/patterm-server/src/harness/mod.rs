@@ -227,24 +227,6 @@ impl Harnesses {
         )
     }
 
-    /// Every session the connected hosts hold.
-    pub async fn sessions(&self) -> Result<Vec<SessionInfo>, HostError> {
-        let connections: Vec<_> = {
-            let state = self.state.lock().await;
-            state
-                .hosts
-                .values()
-                .map(|host| host.connection.clone())
-                .collect()
-        };
-        let mut sessions = Vec::new();
-        for connection in connections {
-            let listed: Sessions = decode(connection.request("harness.list", json!({})).await?)?;
-            sessions.extend(listed.sessions);
-        }
-        Ok(sessions)
-    }
-
     /// Follows a session: a snapshot, and from then on its events through
     /// [`Harnesses::accept`]. Events that raced the reply are returned with
     /// the snapshot, to apply after it.

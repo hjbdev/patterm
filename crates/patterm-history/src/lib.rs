@@ -71,7 +71,7 @@ pub use summary::{
 };
 pub use titles::SessionTitle;
 pub use usage::{RateLimit, RateLimitReading, SkillUses, ThreadRow, UsageGroup, UsageRow};
-pub use watch::{HistoryWatcher, SourceWatch, WatchOptions, WatchStatus};
+pub use watch::{HistoryWatcher, WatchOptions};
 pub use write::{NewConversation, NewMessage, Writer};
 
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +105,17 @@ impl From<sqlx::Error> for Error {
             Self::SearchTimeout
         } else {
             Self::Database(error)
+        }
+    }
+}
+
+impl From<patterm_staging::Error> for Error {
+    /// The staging crate's refusals are import verification failures; its
+    /// SQLite errors keep the interrupt handling above.
+    fn from(error: patterm_staging::Error) -> Self {
+        match error {
+            patterm_staging::Error::Refused(message) => Self::Verification(message),
+            patterm_staging::Error::Sqlite(error) => Self::from(error),
         }
     }
 }

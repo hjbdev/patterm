@@ -437,21 +437,28 @@ fn lexical(path: &Path) -> PathBuf {
     resolved
 }
 
+/// The HTML and CSS syntax a figure names an asset by. Storage captures the
+/// files a page shows; rendering rewrites the same matches in place. Every
+/// pattern puts the text before the value in group 1, a double- or
+/// single-quoted value in groups 2 and 3, a bare `url()` value in group 4,
+/// and the `url()` suffix in group 5.
 static IMG_SRC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)<img(?-u:\b)[^>]*?(?-u:\b)src\s*=\s*(?:"([^"']+)"|'([^"']+)')"#)
+    Regex::new(r#"(?i)(<img(?-u:\b)[^>]*?(?-u:\b)src\s*=\s*)(?:"([^"']+)"|'([^"']+)')"#)
         .expect("img pattern")
 });
 static VIDEO_POSTER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)<video(?-u:\b)[^>]*?(?-u:\b)poster\s*=\s*(?:"([^"']+)"|'([^"']+)')"#)
+    Regex::new(r#"(?i)(<video(?-u:\b)[^>]*?(?-u:\b)poster\s*=\s*)(?:"([^"']+)"|'([^"']+)')"#)
         .expect("poster pattern")
 });
 static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)url\(\s*(?:"([^"')\s]+)"|'([^"')\s]+)'|([^"')\s]+))\s*\)"#)
+    Regex::new(r#"(?i)(url\(\s*)(?:"([^"')\s]+)"|'([^"')\s]+)'|([^"')\s]+))(\s*\))"#)
         .expect("url pattern")
 });
 static VIDEO_SRC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)<(?:video|source)(?-u:\b)[^>]*?(?-u:\b)src\s*=\s*(?:"([^"']+)"|'([^"']+)')"#)
-        .expect("video pattern")
+    Regex::new(
+        r#"(?i)(<(?:video|source)(?-u:\b)[^>]*?(?-u:\b)src\s*=\s*)(?:"([^"']+)"|'([^"']+)')"#,
+    )
+    .expect("video pattern")
 });
 static DRIVE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z]:[\\/]").expect("drive pattern"));
@@ -469,7 +476,7 @@ fn local_paths(page: &str, patterns: &[&Regex]) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     for pattern in patterns {
         for captures in pattern.captures_iter(page) {
-            let Some(value) = captures.iter().skip(1).flatten().next() else {
+            let Some(value) = captures.iter().skip(2).flatten().next() else {
                 continue;
             };
             let value = value.as_str();

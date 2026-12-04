@@ -239,19 +239,6 @@ pub async fn unlink_from(
         > 0)
 }
 
-/// The local project linked to a peer's project, if any.
-pub async fn local_project_for(
-    host_id: &str,
-    remote_project_id: &str,
-) -> laravel::Result<Option<String>> {
-    db::connection(APP_READ)?
-        .query("select project_id from project_links where host_id = ? and remote_project_id = ?")
-        .bind(host_id)
-        .bind(remote_project_id)
-        .scalar()
-        .await
-}
-
 /// Keeps remote names current when the peer lists its projects.
 pub async fn refresh_remote_names(
     host_id: &str,

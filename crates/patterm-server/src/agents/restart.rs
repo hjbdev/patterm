@@ -408,20 +408,26 @@ async fn unchanged_target(source: &Source) -> laravel::Result<(Option<String>, O
         .await?;
         return Ok((Some(cwd.to_owned()), worktree));
     }
-    let Some(worktree_id) = source.worktree_id.as_deref() else {
-        return Ok((None, None));
+    let live = live_worktree(source.worktree_id.as_deref(), &source.project_id).await?;
+    Ok((None, live.and(source.worktree_id.clone())))
+}
+
+/// The recorded worktree's directory while it is still the project's and on
+/// disk.
+pub(super) async fn live_worktree(
+    worktree_id: Option<&str>,
+    project_id: &str,
+) -> laravel::Result<Option<String>> {
+    let Some(worktree_id) = worktree_id else {
+        return Ok(None);
     };
     let path: Option<String> = db::connection(APP_READ)?
         .query("select worktree_path from worktrees where id = ? and project_id = ?")
         .bind(worktree_id)
-        .bind(&source.project_id)
+        .bind(project_id)
         .scalar()
         .await?;
-    Ok((
-        None,
-        path.filter(|path| Path::new(path).is_dir())
-            .map(|_| worktree_id.to_owned()),
-    ))
+    Ok(path.filter(|path| Path::new(path).is_dir()))
 }
 
 #[derive(db::FromRow)]
