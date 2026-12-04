@@ -27,7 +27,13 @@ await build({
   outfile: projectOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error'
 });
 const { historyReadProjectId } = createRequire(import.meta.url)(projectOutput);
-test.after(() => { fs.unlinkSync(apiOutput); fs.unlinkSync(projectOutput); });
+const mediaOutput = path.resolve('dist/tests/history-media-fixture.cjs');
+await build({
+  stdin: { contents: "export { mediaGallery } from './resources/js/lib/media';", resolveDir: process.cwd() },
+  outfile: mediaOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error'
+});
+const { mediaGallery } = createRequire(import.meta.url)(mediaOutput);
+test.after(() => { fs.unlinkSync(apiOutput); fs.unlinkSync(projectOutput); fs.unlinkSync(mediaOutput); });
 
 function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi = true, projectId = 'project_a', processId = 'process_self' } = {}) {
   const calls = [];
@@ -171,6 +177,21 @@ test('a history page names a linked peer only from an explicit host', () => {
   assert.equal(historyReadProjectId(projects, 'project_local', 'workstation'), 'workstation:project_remote');
   assert.equal(historyReadProjectId(projects, 'project_local', 'server'), 'server:project_other');
   assert.equal(historyReadProjectId(projects, 'project_local', 'other'), null);
+});
+
+test('media gallery scopes a raw legacy conversation from the qualified read', () => {
+  const raw = { conversationId: 'conversation_1', messageId: 'message_1', sha256: 'b'.repeat(64), name: 'shot.png', conversationTitle: 'Remote title' };
+  const remote = mediaGallery([raw], 'project_local', 'workstation', 'workstation:project_remote');
+  assert.equal(remote[0].to.params.projectId, 'project_local', 'the local navigation project stays');
+  assert.equal(remote[0].to.query.conversation, 'workstation:conversation_1', 'the read host scopes a raw legacy ID');
+  assert.equal(remote[0].to.query.message, 'message_1', 'a message anchor stays conversation-local');
+  assert.equal(remote[0].to.query.host, 'workstation', 'the explicit navigation host stays');
+  assert.equal(remote[0].name, 'shot.png');
+  const prequalified = mediaGallery([{ ...raw, conversationId: 'workstation:conversation_1' }], 'project_local', 'workstation', 'workstation:project_remote');
+  assert.equal(prequalified[0].to.query.conversation, 'workstation:conversation_1', 'a prequalified conversation is preserved');
+  const local = mediaGallery([raw], 'project_local', null, 'project_local');
+  assert.equal(local[0].to.query.conversation, 'conversation_1', 'a local read stays local');
+  assert.equal(local[0].to.query.host, undefined);
 });
 
 test('history page reads choose typed or host tools by backend', async () => {

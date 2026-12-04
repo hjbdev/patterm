@@ -8,7 +8,7 @@ import { useTopicRefresh } from '../lib/serverQuery';
 // stay on that host.
 export function useMedia(props: { projectId: string; sessionId?: string | undefined }, options: { kind?: Ref<MediaItem['kind'] | null>; pageSize: number; enabled?: () => boolean; navigationProjectId?: () => string; navigationHost?: () => string | null }) {
   const items = ref<MediaItem[]>([]), total = ref(0), loaded = ref(false), loading = ref(false), error = ref('');
-  const gallery = computed(() => mediaGallery(items.value, options.navigationProjectId?.() ?? props.projectId, options.navigationHost?.() ?? null));
+  const gallery = computed(() => mediaGallery(items.value, options.navigationProjectId?.() ?? props.projectId, options.navigationHost?.() ?? null, props.projectId));
   let generation = 0;
 
   // Reads `count` items from `offset` in requests the service accepts.
