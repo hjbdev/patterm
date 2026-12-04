@@ -490,8 +490,29 @@ async function sharedNotifications(): Promise<void> {
   service.dispose();
 }
 
+async function mediaQualification(): Promise<void> {
+  const mediaPeers = {
+    handle() {}, onConnected() {}, onDisconnected() {}, onEvent() {}, emit() {}, connected: () => true,
+    request: async (_host: string, method: string, payload: { channel?: string; args?: Record<string, unknown> }) => {
+      assert.equal(method, 'client.rpc');
+      assert.equal(payload.channel, 'patterm:mcp:call');
+      assert.equal(payload.args?.tool, 'media_list');
+      return { items: [{ sha256: 'b'.repeat(64), mime: 'image/png', conversationId: 'conversation_1', sessionId: 'session_2', messageId: 'message_3' }], total: 1 };
+    }
+  } as unknown as PeerLinkService;
+  const service = new RemoteClientService(hosts, mediaPeers, { localProjectFor: () => null } as unknown as ProjectLinkService, {
+    localWorkbench: () => ({ projects: [] }), terminal: { onFrame() {} }
+  } as unknown as ConstructorParameters<typeof RemoteClientService>[3]);
+  const reply = await service.relay(peer, 'patterm:mcp:call', { tool: 'media_list', project_id: 'workstation:project_linked' }) as { items: Array<{ sha256: string; conversationId: string; sessionId: string; messageId: string }> };
+  assert.equal(reply.items[0]!.conversationId, 'workstation:conversation_1', 'media replies qualify camelCase conversation IDs');
+  assert.equal(reply.items[0]!.sessionId, 'workstation:session_2');
+  assert.equal(reply.items[0]!.messageId, 'message_3', 'message anchors stay conversation-local');
+  assert.equal(reply.items[0]!.sha256, `workstation:${'b'.repeat(64)}`);
+  service.dispose();
+}
+
 function workbenchesOf(service: RemoteClientService): Map<string, ProjectWorkbenchDto[]> {
   return (service as unknown as { workbenches: Map<string, ProjectWorkbenchDto[]> }).workbenches;
 }
 
-void sharedTopics().then(sharedBots).then(sharedNotifications).then(() => console.log('remote merge smoke passed'), (error: unknown) => { console.error(error); process.exitCode = 1; });
+void sharedTopics().then(sharedBots).then(sharedNotifications).then(mediaQualification).then(() => console.log('remote merge smoke passed'), (error: unknown) => { console.error(error); process.exitCode = 1; });

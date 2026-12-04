@@ -60,7 +60,7 @@ const dataProjectId = computed(() => historyProjectId.value ?? '');
 const sessionId = computed(() => typeof route.query.session === 'string' ? route.query.session : undefined);
 const kind = ref<MediaItem['kind'] | null>(null);
 const views = [{ value: null, label: 'All' }, { value: 'pasted', label: 'Pasted' }, { value: 'viewed', label: 'Viewed' }] as const;
-const { items, gallery, total, loaded, loading, error, loadMore } = useMedia(reactive({ projectId: dataProjectId, sessionId }), { kind, pageSize: 48, navigationProjectId: () => projectId.value, enabled: () => historyProjectId.value !== null });
+const { items, gallery, total, loaded, loading, error, loadMore } = useMedia(reactive({ projectId: dataProjectId, sessionId }), { kind, pageSize: 48, navigationProjectId: () => projectId.value, navigationHost: queryHost, enabled: () => historyProjectId.value !== null });
 // Images arrive newest first; each run from one conversation sits under its title.
 const groups = computed(() => {
   const out: Array<{ key: string; title: string; occurredAt: string | null; start: number; indexes: number[] }> = [];

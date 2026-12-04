@@ -413,9 +413,9 @@ mod tests {
         let media = view.qualify(json!({
             "items": [{
                 "sha256": "b".repeat(64),
-                "conversation_id": "conversation_1",
-                "session_id": "session_2",
-                "message_id": "message_3"
+                "conversationId": "conversation_1",
+                "sessionId": "session_2",
+                "messageId": "message_3"
             }],
             "total": 1
         }));
@@ -424,12 +424,12 @@ mod tests {
             format!("workstation:{}", "b".repeat(64))
         );
         assert_eq!(
-            media["items"][0]["conversation_id"],
+            media["items"][0]["conversationId"],
             "workstation:conversation_1"
         );
-        assert_eq!(media["items"][0]["session_id"], "workstation:session_2");
+        assert_eq!(media["items"][0]["sessionId"], "workstation:session_2");
         // A message anchor is scoped by its conversation, not host-qualified.
-        assert_eq!(media["items"][0]["message_id"], "message_3");
+        assert_eq!(media["items"][0]["messageId"], "message_3");
     }
 
     #[test]
