@@ -288,8 +288,12 @@ fn assemble(
 pub fn opencode_daemon(
     config: &ServerConfig,
     helper: &Helper,
-    env: Vec<(String, String)>,
+    mut env: Vec<(String, String)>,
 ) -> OpenCodeDaemon {
+    // The host refuses a later session whose daemon settings differ from
+    // the first's, and the environment comes from a HashMap: sort it so
+    // every launch and restart sends the same spec.
+    env.sort();
     let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let state_home = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
