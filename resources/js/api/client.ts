@@ -66,8 +66,8 @@ export const settingsApi = {
   updateAppearance: (value: AppearanceSettings) => apiRequest<AppearanceSettings>('PUT', '/api/settings/appearance', value),
   // Each browser keeps its own layout and sidebar; the server's are fallbacks.
   layout: () => apiRequest<WorkspaceLayout>('GET', '/api/settings/layout'),
-  idleCompaction: () => apiRequest<IdleCompaction>('GET', '/api/settings/idle-compaction'),
-  updateIdleCompaction: (value: IdleCompactionSettings) => apiRequest<IdleCompactionSettings>('PUT', '/api/settings/idle-compaction', value)
+  idleCompaction: (host?: Host) => apiRequest<IdleCompaction>('GET', on('/api/settings/idle-compaction', host)),
+  updateIdleCompaction: (value: IdleCompactionSettings, host?: Host) => apiRequest<IdleCompactionSettings>('PUT', on('/api/settings/idle-compaction', host), value)
 };
 
 const project = (id: string) => `/api/projects/${encodeURIComponent(id)}`;
