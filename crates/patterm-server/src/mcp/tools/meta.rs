@@ -36,13 +36,14 @@ pub fn register(registry: &mut Registry) {
         .reads()
         .handle(help);
 
-    // External MCP servers add their namespaces here (M7).
     registry
         .tool(
             "execute",
             "meta",
             "Run plain JavaScript in Patterm's confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures. Available namespaces: patterm.",
         )
+        // With the external servers' namespaces.
+        .describe(code_mode::execute_description)
         .unavailable(code_mode::execute_unavailable)
         // The tools it calls say what they change.
         .changes(&[])

@@ -127,6 +127,7 @@ impl External {
                 None
             }
         };
+        crate::mcp::code_mode::refresh_execute_description().await?;
         let _ = self.0.set(Arc::new(Inner {
             tokens,
             oauth,

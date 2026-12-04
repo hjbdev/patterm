@@ -2,10 +2,11 @@
 //! `help` describes the tools a caller can reach and `execute` runs a
 //! JavaScript program that calls them, in psychoscript's sandbox.
 //!
-//! Only Patterm's own tools are reachable until external MCP servers
-//! arrive (M7), when each becomes another namespace beside `patterm`.
+//! Patterm's own tools are under `patterm`; each enabled external MCP
+//! server delivered through code mode is another namespace beside it.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use laravel::context::Context;
@@ -18,6 +19,11 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
+use patterm_mcp_client::{ExternalImage, ExternalTool, Hub};
+use patterm_protocol::mcp_servers::McpToolPolicy;
+
+use super::external::service::External;
+use super::external::{servers, settings};
 use super::permissions::{self, PATTERM_SERVER, Policies};
 use super::registry::{Descriptor, Tool, refused};
 use super::schema::signature;
@@ -55,6 +61,196 @@ pub fn execute_unavailable(caller: Option<&Caller>) -> Option<String> {
         }
         Some(_) => None,
     }
+}
+
+/// How long `help` waits for one server's tools when searching them all.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Names a program can't take for a namespace.
+const RESERVED_GLOBALS: &[&str] = &[
+    "patterm",
+    "Object",
+    "Array",
+    "String",
+    "Number",
+    "BigInt",
+    "Boolean",
+    "Symbol",
+    "Math",
+    "JSON",
+    "Date",
+    "RegExp",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Promise",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "URIError",
+    "EvalError",
+    "AggregateError",
+    "URL",
+    "URLSearchParams",
+    "Headers",
+    "TextEncoder",
+    "TextDecoder",
+    "Uint8Array",
+    "ArrayBuffer",
+    "Buffer",
+    "console",
+    "crypto",
+    "atob",
+    "btoa",
+    "structuredClone",
+    "Infinity",
+    "NaN",
+    "undefined",
+    "globalThis",
+    "isNaN",
+    "isFinite",
+    "parseInt",
+    "parseFloat",
+    "encodeURI",
+    "decodeURI",
+    "encodeURIComponent",
+    "decodeURIComponent",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "let",
+    "new",
+    "null",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "await",
+    "async",
+    "static",
+    "arguments",
+    "eval",
+];
+
+/// A server name as a JavaScript global no other server or built-in has.
+pub fn namespace_identifier(name: &str, used: &mut HashSet<String>) -> String {
+    let mut base = String::new();
+    let mut gap = false;
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+            if gap && !base.is_empty() {
+                base.push('_');
+            }
+            gap = false;
+            base.push(c);
+        } else {
+            gap = true;
+        }
+    }
+    let mut base = base.trim_matches('_').to_owned();
+    if base.is_empty() || base.starts_with(|c: char| c.is_ascii_digit()) {
+        base = format!("mcp_{}", if base.is_empty() { "server" } else { &base });
+    }
+    if RESERVED_GLOBALS.contains(&base.as_str()) {
+        base.push_str("_mcp");
+    }
+    let mut candidate = base.clone();
+    let mut index = 2;
+    while used.contains(&candidate) || RESERVED_GLOBALS.contains(&candidate.as_str()) {
+        candidate = format!("{base}_{index}");
+        index += 1;
+    }
+    used.insert(candidate.clone());
+    candidate
+}
+
+/// An external server as code mode shows it.
+#[derive(Clone)]
+struct ExternalServer {
+    id: String,
+    name: String,
+    namespace: String,
+}
+
+/// The servers code mode offers, with their namespaces, in name order.
+async fn external_servers() -> laravel::Result<Vec<ExternalServer>> {
+    let mut used = HashSet::from([PATTERM_SERVER.to_owned()]);
+    Ok(servers::for_code_mode()
+        .await?
+        .into_iter()
+        .map(|server| ExternalServer {
+            namespace: namespace_identifier(&server.name, &mut used),
+            id: server.id,
+            name: server.name,
+        })
+        .collect())
+}
+
+const EXECUTE_BASE: &str = "Run plain JavaScript in Patterm's confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures.";
+
+/// `execute`'s description, naming the namespaces. Descriptions are static
+/// text, so each change leaks one short string; servers change rarely.
+static EXECUTE_DESCRIPTION: RwLock<&'static str> = RwLock::new(
+    "Run plain JavaScript in Patterm's confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures. Available namespaces: patterm.",
+);
+
+pub fn execute_description(_caller: Option<&Caller>) -> &'static str {
+    *EXECUTE_DESCRIPTION
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Refreshes `execute`'s namespace list after the servers change.
+pub async fn refresh_execute_description() -> laravel::Result<()> {
+    let mut namespaces = vec![PATTERM_SERVER.to_owned()];
+    namespaces.extend(
+        external_servers()
+            .await?
+            .into_iter()
+            .map(|server| server.namespace),
+    );
+    let text = format!(
+        "{EXECUTE_BASE} Available namespaces: {}.",
+        namespaces.join(", ")
+    );
+    let mut current = EXECUTE_DESCRIPTION
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if *current != text {
+        *current = Box::leak(text.into_boxed_str());
+    }
+    Ok(())
 }
 
 /// The tools a program can call: everything listed to the caller but
@@ -125,6 +321,12 @@ pub async fn help_code_mode(
     query: Option<&str>,
 ) -> laravel::Result<Value> {
     let policies = Policies::load().await?;
+    let externals = external_servers().await?;
+    let find = |name: &str| {
+        externals.iter().find(|entry| {
+            entry.name.eq_ignore_ascii_case(name) || entry.namespace.eq_ignore_ascii_case(name)
+        })
+    };
     let server = server.map(str::trim).filter(|server| !server.is_empty());
     if let Some(raw) = tool {
         let raw = raw.trim();
@@ -134,54 +336,204 @@ pub async fn help_code_mode(
             (Some(dot), None) => &raw[dot + 1..],
             _ => raw,
         };
-        if !target_server.is_empty() && !target_server.eq_ignore_ascii_case(PATTERM_SERVER) {
-            return Err(refused(format!("Unknown MCP server: {target_server}")));
+        if target_server.is_empty() || target_server.eq_ignore_ascii_case(PATTERM_SERVER) {
+            let found = listed_tool(&call.tools, target_tool);
+            let tool = match found {
+                Ok(tool) => tool,
+                // Without a server, the tool may be an external one.
+                Err(error) if target_server.is_empty() => {
+                    let hub = External::resolve().await?.hub.clone();
+                    for entry in &externals {
+                        if let Ok(tools) = listed_tools(&hub, &entry.id).await
+                            && let Some(found) = tools.iter().find(|tool| tool.name == target_tool)
+                        {
+                            return describe_external(entry, found).await;
+                        }
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            let mut described = descriptor_object(tool.descriptor(Some(&call.caller)))?;
+            described.insert("namespace".to_owned(), PATTERM_SERVER.into());
+            described.insert("server".to_owned(), PATTERM_SERVER.into());
+            described.insert(
+                "signature".to_owned(),
+                signature(PATTERM_SERVER, tool.name, &tool.input_schema).into(),
+            );
+            described.insert(
+                "policy".to_owned(),
+                serde_json::to_value(policies.effective(tool))?,
+            );
+            return Ok(Value::Object(described));
         }
-        let tool = listed_tool(&call.tools, target_tool)?;
-        let mut described = descriptor_object(tool.descriptor(Some(&call.caller)))?;
-        described.insert("namespace".to_owned(), PATTERM_SERVER.into());
-        described.insert("server".to_owned(), PATTERM_SERVER.into());
-        described.insert(
-            "signature".to_owned(),
-            signature(PATTERM_SERVER, tool.name, &tool.input_schema).into(),
-        );
-        described.insert(
-            "policy".to_owned(),
-            serde_json::to_value(policies.effective(tool))?,
-        );
-        return Ok(Value::Object(described));
+        let entry = find(target_server)
+            .ok_or_else(|| refused(format!("Unknown MCP server: {target_server}")))?;
+        let hub = External::resolve().await?.hub.clone();
+        let tools = hub
+            .list_tools(&entry.id, false)
+            .await
+            .map_err(client_refused)?;
+        let found = tools
+            .iter()
+            .find(|tool| tool.name == target_tool)
+            .ok_or_else(|| {
+                refused(format!(
+                    "Unknown tool {target_tool} on MCP server {}",
+                    entry.name
+                ))
+            })?;
+        return describe_external(entry, found).await;
     }
 
     let words = words(query);
+    let matches = |server: &str, namespace: &str, name: &str, description: &str| {
+        let haystack = format!("{server} {namespace} {name} {description}").to_lowercase();
+        words.iter().all(|word| haystack.contains(word.as_str()))
+    };
     let summaries: Vec<Value> = reachable(&call.tools, &call.caller)
         .filter(|tool| {
-            let haystack = format!(
-                "{PATTERM_SERVER} {PATTERM_SERVER} {} {}",
+            matches(
+                PATTERM_SERVER,
+                PATTERM_SERVER,
                 tool.name,
-                tool.descriptor(Some(&call.caller)).description
+                tool.descriptor(Some(&call.caller)).description,
             )
-            .to_lowercase();
-            words.iter().all(|word| haystack.contains(word.as_str()))
         })
         .map(|tool| summary(tool, &call.caller, &policies))
         .collect::<laravel::Result<_>>()?;
     if let Some(server) = server {
-        if !server.eq_ignore_ascii_case(PATTERM_SERVER) {
-            return Err(refused(format!("Unknown MCP server: {server}")));
+        if server.eq_ignore_ascii_case(PATTERM_SERVER) {
+            return Ok(
+                json!({ "server": PATTERM_SERVER, "namespace": PATTERM_SERVER, "tools": summaries }),
+            );
         }
-        return Ok(
-            json!({ "server": PATTERM_SERVER, "namespace": PATTERM_SERVER, "tools": summaries }),
-        );
+        let entry = find(server).ok_or_else(|| refused(format!("Unknown MCP server: {server}")))?;
+        let hub = External::resolve().await?.hub.clone();
+        let tools = hub
+            .list_tools(&entry.id, false)
+            .await
+            .map_err(client_refused)?;
+        let mut listed = Vec::new();
+        for tool in tools.iter() {
+            if matches(&entry.name, &entry.namespace, &tool.name, &tool.description) {
+                listed.push(external_summary(entry, tool).await?);
+            }
+        }
+        return Ok(json!({ "server": entry.name, "namespace": entry.namespace, "tools": listed }));
     }
     let mut namespace = json!({
         "server": PATTERM_SERVER,
         "namespace": PATTERM_SERVER,
         "tools_cached": summaries.len(),
     });
-    if !words.is_empty() {
-        namespace["ok"] = true.into();
+    let mut namespaces = Vec::new();
+    let mut tools = summaries;
+    if externals.is_empty() {
+        if !words.is_empty() {
+            namespace["ok"] = true.into();
+        }
+        return Ok(json!({ "namespaces": [namespace], "tools": tools }));
     }
-    Ok(json!({ "namespaces": [namespace], "tools": summaries }))
+    let hub = External::resolve().await?.hub.clone();
+    if words.is_empty() {
+        // A quick overview that doesn't wait on any server: cached counts,
+        // so agents drill in with help({ server }) or search with a query.
+        namespaces.push(namespace);
+        for entry in &externals {
+            namespaces.push(json!({
+                "server": entry.name,
+                "namespace": entry.namespace,
+                "tools_cached": hub.cached_tools(&entry.id).map(|tools| tools.len()),
+            }));
+        }
+        return Ok(json!({ "namespaces": namespaces, "tools": tools }));
+    }
+    // With a query, every server is searched at once, each for a bounded
+    // time.
+    namespace["ok"] = true.into();
+    namespaces.push(namespace);
+    let listed = futures_util::future::join_all(externals.iter().map(|entry| {
+        let hub = &hub;
+        async move { (entry, listed_tools(hub, &entry.id).await) }
+    }))
+    .await;
+    for (entry, result) in listed {
+        match result {
+            Ok(found) => {
+                namespaces.push(json!({
+                    "server": entry.name,
+                    "namespace": entry.namespace,
+                    "tools_cached": found.len(),
+                    "ok": true,
+                }));
+                for tool in found.iter() {
+                    if matches(&entry.name, &entry.namespace, &tool.name, &tool.description) {
+                        tools.push(external_summary(entry, tool).await?);
+                    }
+                }
+            }
+            Err(error) => namespaces.push(json!({
+                "server": entry.name,
+                "namespace": entry.namespace,
+                "tools_cached": null,
+                "ok": false,
+                "error": error,
+            })),
+        }
+    }
+    Ok(json!({ "namespaces": namespaces, "tools": tools }))
+}
+
+/// A server's tools within [`DISCOVERY_TIMEOUT`], or why not.
+async fn listed_tools(hub: &Hub, server_id: &str) -> Result<Arc<Vec<ExternalTool>>, String> {
+    match tokio::time::timeout(DISCOVERY_TIMEOUT, hub.list_tools(server_id, false)).await {
+        Ok(Ok(tools)) => Ok(tools),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("Timed out listing tools".to_owned()),
+    }
+}
+
+fn client_refused(error: patterm_mcp_client::Error) -> laravel::Error {
+    refused(error.to_string())
+}
+
+/// An external tool's policy: the owner's rule, else its default.
+async fn external_policy(server_id: &str, tool: &ExternalTool) -> laravel::Result<McpToolPolicy> {
+    Ok(servers::tool_policy(server_id, &tool.name)
+        .await?
+        .unwrap_or_else(|| settings::default_policy(tool.annotations.as_ref())))
+}
+
+async fn external_summary(entry: &ExternalServer, tool: &ExternalTool) -> laravel::Result<Value> {
+    let mut summary = json!({
+        "server": entry.name,
+        "namespace": entry.namespace,
+        "name": tool.name,
+        "signature": signature(&entry.namespace, &tool.name, &tool.input_schema),
+        "description": first_sentence(&tool.description),
+        "policy": external_policy(&entry.id, tool).await?,
+    });
+    if let Some(annotations) = &tool.annotations {
+        summary["annotations"] = serde_json::to_value(annotations)?;
+    }
+    Ok(summary)
+}
+
+async fn describe_external(entry: &ExternalServer, tool: &ExternalTool) -> laravel::Result<Value> {
+    let mut described = json!({
+        "server": entry.name,
+        "namespace": entry.namespace,
+        "name": tool.name,
+        "description": tool.description,
+        "inputSchema": tool.input_schema,
+        "signature": signature(&entry.namespace, &tool.name, &tool.input_schema),
+    });
+    if let Some(annotations) = &tool.annotations {
+        described["annotations"] = serde_json::to_value(annotations)?;
+    }
+    described["policy"] = serde_json::to_value(external_policy(&entry.id, tool).await?)?;
+    Ok(described)
 }
 
 fn words(query: Option<&str>) -> Vec<String> {
@@ -216,7 +568,7 @@ fn summary(tool: &Tool, caller: &Caller, policies: &Policies) -> laravel::Result
 /// One call a program made, as `execute` reports it.
 #[derive(Serialize)]
 struct Traced {
-    server: &'static str,
+    server: String,
     tool: String,
     ok: bool,
     ms: u64,
@@ -241,6 +593,7 @@ struct Run {
 }
 
 type Trace = Arc<Mutex<Run>>;
+type Images = Arc<Mutex<Vec<ExternalImage>>>;
 
 /// `execute`'s result: the program's value or error, its logs, and the
 /// calls it made. Values are psychoscript's JSON text, so strings a
@@ -259,6 +612,9 @@ struct Executed {
     #[serde(skip_serializing_if = "Option::is_none")]
     warnings: Option<Box<RawValue>>,
     calls: Vec<Traced>,
+    /// External tools' images; the helper turns them into image content.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mcp_images: Vec<ExternalImage>,
 }
 
 #[derive(Serialize)]
@@ -285,7 +641,27 @@ pub async fn execute(
     let context = Context::current()
         .ok_or_else(|| laravel::Error::msg("execute runs in the application's context"))?;
     let deadline = Deadline::new(Duration::from_secs(u64::from(timeout_seconds)));
-    let namespace = patterm_namespace(call, names, Arc::clone(&trace), context);
+    let images: Images = Arc::default();
+    let externals = external_servers().await?;
+    let mut globals = vec![(
+        PATTERM_SERVER.to_owned(),
+        patterm_namespace(call, names, Arc::clone(&trace), context.clone()),
+    )];
+    if !externals.is_empty() {
+        let hub = External::resolve().await?.hub.clone();
+        for entry in externals {
+            globals.push((
+                entry.namespace.clone(),
+                external_namespace(
+                    entry,
+                    hub.clone(),
+                    Arc::clone(&trace),
+                    Arc::clone(&images),
+                    context.clone(),
+                ),
+            ));
+        }
+    }
     let runtime = Runtime::make()
         .limits(Limits {
             max_output_bytes: Some(MAX_OUTPUT_BYTES),
@@ -295,7 +671,7 @@ pub async fn execute(
             functions: TranslateFunctions::Drop,
             promises: TranslatePromises::Await,
         })
-        .globals(move |_| vec![(PATTERM_SERVER.to_owned(), namespace.clone())]);
+        .globals(move |_| globals.clone());
     let options = ProgramOptions::new();
     let finished = tokio::select! {
         biased;
@@ -304,6 +680,7 @@ pub async fn execute(
     };
     let Run { calls, figures } =
         std::mem::take(&mut *trace.lock().unwrap_or_else(PoisonError::into_inner));
+    let mcp_images = std::mem::take(&mut *images.lock().unwrap_or_else(PoisonError::into_inner));
     let executed = match finished {
         None => Executed {
             ok: false,
@@ -319,6 +696,7 @@ pub async fn execute(
             logs: None,
             warnings: None,
             calls,
+            mcp_images,
         },
         Some(Err(interrupted)) => Executed {
             ok: false,
@@ -332,6 +710,7 @@ pub async fn execute(
             logs: None,
             warnings: None,
             calls,
+            mcp_images,
         },
         Some(Ok(run)) => {
             let logs = (!run.logs.is_empty()).then(|| strings(run.logs));
@@ -345,6 +724,7 @@ pub async fn execute(
                     warnings: (!run.warnings.is_empty())
                         .then(|| strings(run.warnings.into_iter().map(|warning| warning.message))),
                     calls,
+                    mcp_images,
                 },
                 Err(error) => Executed {
                     ok: false,
@@ -359,6 +739,7 @@ pub async fn execute(
                     logs,
                     warnings: None,
                     calls,
+                    mcp_images,
                 },
             }
         }
@@ -428,20 +809,174 @@ fn patterm_namespace(
 }
 
 /// Up to five tool names that contain `target` or that it contains.
-fn suggestions(target: &str, names: &[&'static str]) -> Vec<&'static str> {
+fn suggestions<S: AsRef<str> + Clone>(target: &str, names: &[S]) -> Vec<S> {
     let target = target.to_lowercase();
     if target.is_empty() {
-        return names.iter().take(5).copied().collect();
+        return names.iter().take(5).cloned().collect();
     }
     names
         .iter()
         .filter(|name| {
-            let name = name.to_lowercase();
+            let name = name.as_ref().to_lowercase();
             name.contains(&target) || target.contains(&name)
         })
         .take(5)
-        .copied()
+        .cloned()
         .collect()
+}
+
+/// A call's single arguments object, `{}` when it passed none.
+fn arguments(args: &[HostValue], label: &str) -> Result<Map<String, Value>, HostValue> {
+    match args {
+        [] | [HostValue::Undefined, ..] => Ok(Map::new()),
+        [object @ HostValue::Object(_)] => Ok(match object.to_json() {
+            Some(Value::Object(fields)) => fields,
+            _ => Map::new(),
+        }),
+        _ => Err(Failure::new(
+            "InvalidArguments",
+            format!("{label} expects a single arguments object, e.g. {label}({{ ... }})"),
+        )
+        .into()),
+    }
+}
+
+/// An external server's global: its tools by name, as last listed, each
+/// resolved when the program calls it.
+fn external_namespace(
+    entry: ExternalServer,
+    hub: Hub,
+    trace: Trace,
+    images: Images,
+    context: Context,
+) -> Namespace {
+    let (keys_hub, keys_id) = (hub.clone(), entry.id.clone());
+    let cached = move |hub: &Hub, id: &str| -> Vec<String> {
+        hub.cached_tools(id)
+            .map(|tools| tools.iter().map(|tool| tool.name.clone()).collect())
+            .unwrap_or_default()
+    };
+    Namespace::new(
+        move |path| {
+            Ok(if path.is_empty() {
+                cached(&keys_hub, &keys_id)
+                    .into_iter()
+                    .map(HostString::from)
+                    .collect()
+            } else {
+                Vec::new()
+            })
+        },
+        move |path| {
+            let segments: Vec<String> = path
+                .iter()
+                .map(|segment| segment.to_string_lossy().into_owned())
+                .collect();
+            if segments.len() != 1 {
+                let first = segments.first().map_or("", String::as_str);
+                return Resolved::from(
+                    Failure::missing(format!(
+                        "{}.{} is not a tool",
+                        entry.namespace,
+                        segments.join(".")
+                    ))
+                    .suggestions(suggestions(first, &cached(&hub, &entry.id))),
+                );
+            }
+            let tool = segments[0].clone();
+            let (entry, hub, trace, images, context) = (
+                entry.clone(),
+                hub.clone(),
+                Arc::clone(&trace),
+                Arc::clone(&images),
+                context.clone(),
+            );
+            HostFunction::new_async(move |args, _| {
+                let (entry, hub, trace, images, tool) = (
+                    entry.clone(),
+                    hub.clone(),
+                    Arc::clone(&trace),
+                    Arc::clone(&images),
+                    tool.clone(),
+                );
+                context.clone().scope(async move {
+                    run_external(&entry, &hub, &tool, args, trace, images).await
+                })
+            })
+            .into()
+        },
+    )
+}
+
+/// One call to an external server: checked against the owner's policy,
+/// then sent on the server's shared connection.
+async fn run_external(
+    entry: &ExternalServer,
+    hub: &Hub,
+    tool: &str,
+    args: Vec<HostValue>,
+    trace: Trace,
+    images: Images,
+) -> psychoscript::HostResult {
+    let label = format!("{}.{tool}", entry.namespace);
+    let args = arguments(&args, &label)?;
+    let started = Instant::now();
+    let outcome = async {
+        let prepared = hub
+            .prepare_call(&entry.id, tool)
+            .await
+            .map_err(|error| Failure::new("ToolError", error.to_string()))?;
+        let Some(descriptor) = prepared.tool else {
+            return Err(Failure::new("UnknownTool", format!("Unknown tool {label}"))
+                .suggestions(suggestions(tool, &prepared.available)));
+        };
+        let policy = external_policy(&entry.id, &descriptor)
+            .await
+            .map_err(|error| Failure::new("ToolError", shown(error)))?;
+        let name = &entry.name;
+        match policy {
+            McpToolPolicy::Allow => {}
+            McpToolPolicy::Deny => {
+                return Err(Failure::new(
+                    "PermissionDenied",
+                    format!("Tool {name}.{tool} is blocked by your MCP tool permission settings."),
+                ));
+            }
+            // Approving a call in the conversation arrives with the
+            // harness drivers' permission flow (M4 part 2); until then the
+            // owner allows the tool in Settings first.
+            McpToolPolicy::Ask => {
+                return Err(Failure::new(
+                    "PermissionDenied",
+                    format!(
+                        "Tool {name}.{tool} requires approval. Allow it in Settings → MCP servers first."
+                    ),
+                ));
+            }
+        }
+        hub.dispatch_call(&prepared.connection, tool, args)
+            .await
+            .map_err(|error| Failure::new("ToolError", error.to_string()))
+    }
+    .await;
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    trace
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .calls
+        .push(Traced {
+            server: entry.name.clone(),
+            tool: tool.to_owned(),
+            ok: outcome.is_ok(),
+            ms,
+            error: outcome.as_ref().err().map(ToString::to_string),
+        });
+    let result = outcome.map_err(HostValue::from)?;
+    images
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(result.images);
+    Ok(HostValue::from_json(&result.value))
 }
 
 /// One call from a program: checked against the owner's policy, then run
@@ -453,19 +988,7 @@ async fn run_tool(
     trace: Trace,
 ) -> psychoscript::HostResult {
     let label = format!("{PATTERM_SERVER}.{name}");
-    let args = match args.as_slice() {
-        [] | [HostValue::Undefined, ..] => Value::Object(Map::new()),
-        [object @ HostValue::Object(_)] => object
-            .to_json()
-            .unwrap_or_else(|| Value::Object(Map::new())),
-        _ => {
-            return Err(Failure::new(
-                "InvalidArguments",
-                format!("{label} expects a single arguments object, e.g. {label}({{ ... }})"),
-            )
-            .into());
-        }
-    };
+    let args = Value::Object(arguments(&args, &label)?);
     let started = Instant::now();
     let outcome = async {
         let tool = call
@@ -492,7 +1015,7 @@ async fn run_tool(
     };
     let mut run = trace.lock().unwrap_or_else(PoisonError::into_inner);
     run.calls.push(Traced {
-        server: PATTERM_SERVER,
+        server: PATTERM_SERVER.to_owned(),
         tool: name.to_owned(),
         ok,
         ms,

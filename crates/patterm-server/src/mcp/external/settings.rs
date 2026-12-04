@@ -32,6 +32,7 @@ fn shown(error: Error) -> laravel::Error {
 }
 
 async fn changed() -> laravel::Result<()> {
+    crate::mcp::code_mode::refresh_execute_description().await?;
     DataChanged {
         topics: vec![ChangeTopic::McpServers],
     }
