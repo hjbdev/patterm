@@ -272,6 +272,9 @@ pub async fn remove(
     }
     let _closed = fence.close(project_id).await?;
     crate::processes::stop_project(terminals, project_id).await?;
+    // Purge while the project still exists: imports already queued run first
+    // and can still link to it, so those conversations leave tombstones.
+    purge_history(project_id).await?;
     let process_ids: Vec<String> = db::connection(APP_READ)?
         .query("select id from processes where project_id = ?")
         .bind(project_id)
@@ -300,11 +303,35 @@ pub async fn remove(
         changed().await
     })
     .await?;
+    // The project row is gone, so no later import can link to it. This second
+    // purge runs after every import that could still have linked during the
+    // delete, as a barrier, and catches them.
+    purge_history(project_id).await?;
     // Their processes are gone, so nothing would answer these.
     laravel::resolve::<crate::timers::Timers>()
         .await?
         .cancel_owned_by(&process_ids)
         .await
+}
+
+/// Deletes the project's imported conversations and their import batches
+/// through the history queue, so it can't interleave with an import. History
+/// that isn't open has nothing to purge.
+async fn purge_history(project_id: &str) -> laravel::Result<()> {
+    let Ok(history) = laravel::resolve::<crate::history::HistoryService>().await else {
+        return Ok(());
+    };
+    let Ok(running) = history.get() else {
+        return Ok(());
+    };
+    running
+        .queue
+        .run_now(crate::history::Action::DeleteProjectHistory(
+            project_id.to_owned(),
+        ))
+        .await
+        .map_err(laravel::Error::msg)?;
+    Ok(())
 }
 
 /// The project inside a write transaction, so what's read can't change

@@ -155,11 +155,13 @@ impl<'a> Linker<'a> {
         {
             return link;
         }
+        // A removal can leave an import queued with the project it named.
+        // Once that project is gone, the import must not recreate its scope.
         match scope {
-            Some(project) => {
+            Some(project) if self.projects.iter().any(|entry| entry.id == project) => {
                 Link::project(Some(project.to_owned()), 0.4, "requested project scope")
             }
-            None => Link::project(None, 0.0, "unlinked"),
+            _ => Link::project(None, 0.0, "unlinked"),
         }
     }
 

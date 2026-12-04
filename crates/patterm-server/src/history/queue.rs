@@ -222,6 +222,20 @@ impl State {
     }
 }
 
+fn push_job(
+    state: &mut State,
+    action: Action,
+    waiter: Option<oneshot::Sender<Result<Value, String>>>,
+) -> String {
+    let job = Job::new(action, 0);
+    let job_id = job.id.clone();
+    if let Some(waiter) = waiter {
+        state.waiters.insert(job_id.clone(), waiter);
+    }
+    state.queued.push_back(job);
+    job_id
+}
+
 /// Runs after each job with its outcome, such as waking semantic search.
 pub type OnFinished = Arc<dyn Fn(&Action, &Value) + Send + Sync>;
 
@@ -267,6 +281,14 @@ impl ImportQueue {
     }
 
     pub fn enqueue(&self, action: Action) -> Enqueued {
+        self.enqueue_with(action, None)
+    }
+
+    fn enqueue_with(
+        &self,
+        action: Action,
+        waiter: Option<oneshot::Sender<Result<Value, String>>>,
+    ) -> Enqueued {
         let mut state = self.state();
         if self.is_stopped() {
             return Enqueued {
@@ -282,8 +304,12 @@ impl ImportQueue {
                 .iter()
                 .position(|job| job.action.coalesce_key().as_ref() == Some(&key))
             {
+                let job_id = state.queued[index].id.clone();
+                if let Some(waiter) = waiter {
+                    state.waiters.insert(job_id.clone(), waiter);
+                }
                 return Enqueued {
-                    job_id: state.queued[index].id.clone(),
+                    job_id,
                     status: "queued",
                     position: Some(index + 1),
                     queue_depth: state.depth(),
@@ -294,6 +320,9 @@ impl ImportQueue {
             {
                 let job_id = active.id.clone();
                 state.dirty.insert(key, action);
+                if let Some(waiter) = waiter {
+                    state.waiters.insert(job_id.clone(), waiter);
+                }
                 return Enqueued {
                     job_id,
                     status: "queued",
@@ -302,9 +331,7 @@ impl ImportQueue {
                 };
             }
         }
-        let job = Job::new(action, 0);
-        let job_id = job.id.clone();
-        state.queued.push_back(job);
+        let job_id = push_job(&mut state, action, waiter);
         let position = state.queued.len();
         let queue_depth = state.depth();
         drop(state);
@@ -317,16 +344,14 @@ impl ImportQueue {
         }
     }
 
-    /// Queues `action` and waits for its result.
+    /// Queues `action` and waits for its result. The waiter is registered
+    /// with the job before the worker can take it, so a fast job can't finish
+    /// first.
     pub async fn run_now(&self, action: Action) -> Result<Value, String> {
         let (sender, receiver) = oneshot::channel();
-        let enqueued = self.enqueue(action);
-        {
-            let mut state = self.state();
-            if self.is_stopped() {
-                return Err("the history queue stopped".to_owned());
-            }
-            state.waiters.insert(enqueued.job_id, sender);
+        let enqueued = self.enqueue_with(action, Some(sender));
+        if enqueued.status == "stopped" {
+            return Err("the history queue stopped".to_owned());
         }
         receiver
             .await
