@@ -115,10 +115,20 @@ async fn set_tool_permission(
 
 /// Where a sign-in's browser redirect lands. The pending sign-in's state is
 /// the credential, so it needs no Patterm sign-in, as in TS.
+///
+/// The address is rebuilt from the allowed origin the request came in on,
+/// not the configured one, so a redirect only completes the sign-in on the
+/// origin its `redirect_uri` named.
 pub async fn callback(config: Inject<ServerConfig>, request: Request) -> Response {
+    let host = request.header(header::HOST).unwrap_or_default();
+    let origins = config.allowed_origins();
+    let origin = origins
+        .iter()
+        .find(|origin| crate::config::host_of(origin) == host)
+        .map_or(config.public_origin.as_str(), String::as_str);
     let url = format!(
         "{}{}",
-        config.public_origin.trim_end_matches('/'),
+        origin.trim_end_matches('/'),
         request
             .uri()
             .path_and_query()
