@@ -175,9 +175,7 @@ pub async fn identity() -> laravel::Result<HostIdentity> {
         .bind(&stamp)
         .statement()
         .await?;
-    stored_identity(APP)
-        .await?
-        .ok_or_else(|| laravel::abort(StatusCode::INTERNAL_SERVER_ERROR))
+    writer_identity().await
 }
 
 async fn stored_identity(connection: &str) -> laravel::Result<Option<HostIdentity>> {
@@ -196,26 +194,38 @@ async fn stored_identity(connection: &str) -> laravel::Result<Option<HostIdentit
         }))
 }
 
-pub async fn rename(value: &str) -> laravel::Result<HostIdentity> {
+async fn writer_identity() -> laravel::Result<HostIdentity> {
+    stored_identity(APP)
+        .await?
+        .ok_or_else(|| laravel::abort(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+pub async fn rename(value: &str) -> laravel::Result<Option<String>> {
     let name = normalise_host_name(value)?;
-    let current = identity().await?;
-    if peers().await?.iter().any(|peer| peer.name == name) {
-        return Err(conflict(format!("A paired host is already called {name}.")));
-    }
-    db::connection(APP)?
-        .query("update host_identity set name = ?, updated_at = ? where singleton = 1")
-        .bind(&name)
-        .bind(now_iso())
-        .statement()
-        .await?;
-    Ok(HostIdentity {
-        host_id: current.host_id,
-        name,
+    identity().await?;
+    db::transaction(async |_| {
+        if peers_on(APP).await?.iter().any(|peer| peer.name == name) {
+            return Err(conflict(format!("A paired host is already called {name}.")));
+        }
+        let changed = db::connection(APP)?
+            .query("update host_identity set name = ?, updated_at = ? where singleton = 1 and name <> ?")
+            .bind(&name)
+            .bind(now_iso())
+            .bind(&name)
+            .statement()
+            .await?
+            .rows_affected();
+        Ok((changed > 0).then_some(name))
     })
+    .await
 }
 
 /// Paired hosts, one entry per host, by name.
 pub async fn peers() -> laravel::Result<Vec<Peer>> {
+    peers_on(APP_READ).await
+}
+
+async fn peers_on(connection: &str) -> laravel::Result<Vec<Peer>> {
     #[derive(db::FromRow)]
     struct Dialled {
         host_id: String,
@@ -235,7 +245,7 @@ pub async fn peers() -> laravel::Result<Vec<Peer>> {
         created_at: String,
         last_used_at: Option<String>,
     }
-    let connection = db::connection(APP_READ)?;
+    let connection = db::connection(connection)?;
     let grants = connection
         .query(
             "select id, host_id, name, show_agents, created_at, last_used_at from peer_grants
@@ -341,14 +351,14 @@ pub async fn grant_current(grant_id: &str) -> laravel::Result<bool> {
 }
 
 /// A peer's name, checked against this host's and the other peers'.
-async fn checked_name(host_id: &str, value: &str) -> laravel::Result<String> {
+async fn checked_name(host_id: &str, value: &str, me: &HostIdentity) -> laravel::Result<String> {
     let name = normalise_host_name(value)?;
-    if name == identity().await?.name {
+    if name == me.name {
         return Err(conflict(format!(
             "The other host is also called {name}. Rename one of them, then pair again."
         )));
     }
-    if peers()
+    if peers_on(APP)
         .await?
         .iter()
         .any(|peer| peer.name == name && peer.host_id != host_id)
@@ -371,59 +381,69 @@ pub struct Remote<'a> {
 /// Records a host this one now dials. Pairing it again replaces its
 /// address and credential. Run under the fence.
 pub async fn save_paired_host(remote: Remote<'_>) -> laravel::Result<()> {
-    if remote.host_id == identity().await?.host_id {
-        return Err(invalid("A host cannot pair with itself."));
-    }
-    let name = checked_name(remote.host_id, remote.name).await?;
+    identity().await?;
     let secrets = laravel::resolve::<Secrets>().await?;
     let sealed = secrets
         .vault()
         .seal(&credential_aad(remote.host_id), remote.credential)
         .map_err(|error| invalid(error.to_string()))?;
-    let stamp = now_iso();
-    db::connection(APP)?
-        .query(
-            "insert into paired_hosts (host_id, name, url, credential, created_at, updated_at)
-             values (?, ?, ?, ?, ?, ?)
-             on conflict (host_id) do update set name = excluded.name, url = excluded.url,
-               credential = excluded.credential, updated_at = excluded.updated_at, last_error = null",
-        )
-        .bind(remote.host_id)
-        .bind(&name)
-        .bind(remote.url)
-        .bind(sealed)
-        .bind(&stamp)
-        .bind(&stamp)
-        .statement()
-        .await?;
-    Ok(())
+    db::transaction(async |_| {
+        let name = checked_pairing_host(remote.host_id, remote.name).await?;
+        let stamp = now_iso();
+        db::connection(APP)?
+            .query(
+                "insert into paired_hosts (host_id, name, url, credential, created_at, updated_at)
+                 values (?, ?, ?, ?, ?, ?)
+                 on conflict (host_id) do update set name = excluded.name, url = excluded.url,
+                   credential = excluded.credential, updated_at = excluded.updated_at, last_error = null",
+            )
+            .bind(remote.host_id)
+            .bind(&name)
+            .bind(remote.url)
+            .bind(sealed)
+            .bind(&stamp)
+            .bind(&stamp)
+            .statement()
+            .await?;
+        Ok(())
+    })
+    .await
 }
 
-/// A peer renamed itself. False, keeping the old name, when the new one
-/// clashes.
+/// A peer renamed itself. Keeps the old name when the new one clashes.
 pub async fn update_peer_name(host_id: &str, value: &str) -> laravel::Result<bool> {
-    let Ok(name) = checked_name(host_id, value).await else {
-        return Ok(false);
-    };
-    let connection = db::connection(APP)?;
-    connection
-        .query("update paired_hosts set name = ?, updated_at = ? where host_id = ? and name <> ?")
-        .bind(&name)
-        .bind(now_iso())
-        .bind(host_id)
-        .bind(&name)
-        .statement()
-        .await?;
-    connection
-        .query(
-            "update peer_grants set name = ? where host_id = ? and revoked_at is null and name <> ?",
-        )
-        .bind(&name)
-        .bind(host_id)
-        .bind(&name)
-        .statement()
-        .await?;
-    Ok(true)
+    db::transaction(async |_| {
+        let me = writer_identity().await?;
+        let name = match checked_name(host_id, value, &me).await {
+            Ok(name) => name,
+            Err(error) if matches!(error.status(), StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let connection = db::connection(APP)?;
+        let dialled = connection
+            .query("update paired_hosts set name = ?, updated_at = ? where host_id = ? and name <> ?")
+            .bind(&name)
+            .bind(now_iso())
+            .bind(host_id)
+            .bind(&name)
+            .statement()
+            .await?
+            .rows_affected();
+        let granted = connection
+            .query(
+                "update peer_grants set name = ? where host_id = ? and revoked_at is null and name <> ?",
+            )
+            .bind(&name)
+            .bind(host_id)
+            .bind(&name)
+            .statement()
+            .await?
+            .rows_affected();
+        Ok(dialled + granted > 0)
+    })
+    .await
 }
 
 pub async fn set_show_agents(host_id: &str, show: bool) -> laravel::Result<bool> {
@@ -514,44 +534,41 @@ pub async fn remove_peer(host_id: &str) -> laravel::Result<bool> {
 }
 
 /// Issues the host a new credential, replacing any earlier one. Run under
-/// the fence, after the code was accepted.
+/// the fence, in the transaction that validated the name.
 pub async fn issue_grant(host_id: &str, name: &str) -> laravel::Result<String> {
     let credential = format!("ptp_{}", BASE64URL.encode(rand::random::<[u8; 32]>()));
     let stamp = now_iso();
     let grant_id = format!("grant_{}", laravel::str::uuid());
     let hash = credential_hash(&credential);
-    db::transaction(async |_| {
-        let connection = db::connection(APP)?;
-        connection
-            .query("update peer_grants set revoked_at = ? where host_id = ? and revoked_at is null")
-            .bind(&stamp)
-            .bind(host_id)
-            .statement()
-            .await?;
-        connection
-            .query(
-                "insert into peer_grants (id, host_id, name, token_hash, created_at)
-                 values (?, ?, ?, ?, ?)",
-            )
-            .bind(&grant_id)
-            .bind(host_id)
-            .bind(name)
-            .bind(&hash)
-            .bind(&stamp)
-            .statement()
-            .await?;
-        Ok(())
-    })
-    .await?;
+    let connection = db::connection(APP)?;
+    connection
+        .query("update peer_grants set revoked_at = ? where host_id = ? and revoked_at is null")
+        .bind(&stamp)
+        .bind(host_id)
+        .statement()
+        .await?;
+    connection
+        .query(
+            "insert into peer_grants (id, host_id, name, token_hash, created_at)
+             values (?, ?, ?, ?, ?)",
+        )
+        .bind(&grant_id)
+        .bind(host_id)
+        .bind(name)
+        .bind(&hash)
+        .bind(&stamp)
+        .statement()
+        .await?;
     Ok(credential)
 }
 
-/// Checks a pairing request's host before a code is spent on it.
+/// Checks a pairing request's host on the writer before saving its name.
 pub async fn checked_pairing_host(host_id: &str, name: &str) -> laravel::Result<String> {
-    if host_id == identity().await?.host_id {
+    let me = writer_identity().await?;
+    if host_id == me.host_id {
         return Err(invalid("A host cannot pair with itself."));
     }
-    checked_name(host_id, name).await
+    checked_name(host_id, name, &me).await
 }
 
 /// The inbound peer a presented credential belongs to, or `None` when it

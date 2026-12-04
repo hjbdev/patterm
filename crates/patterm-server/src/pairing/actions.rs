@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use laravel::db;
 use patterm_protocol::hosts::{
     HostOverview, HostProjects, LinkProject, LinkSuggestion, LinkableProject, PairHost,
     PairingCode, PeerHost, ProjectLink,
@@ -60,15 +61,17 @@ pub async fn overview(peers: &Peers) -> laravel::Result<HostOverview> {
 
 /// Renames this host and tells its connected peers.
 pub async fn rename(peers: &Peers, name: &str) -> laravel::Result<HostOverview> {
-    let identity = hosts::rename(name).await?;
-    for peer in hosts::peers().await? {
-        peers.emit(
-            &peer.host_id,
-            "peer.renamed",
-            Some(json!({ "name": identity.name })),
-        );
+    let fence = peers.fence().await;
+    let renamed = hosts::rename(name).await?;
+    if let Some(name) = &renamed {
+        for peer in hosts::peers().await? {
+            peers.emit(&peer.host_id, "peer.renamed", Some(json!({ "name": name })));
+        }
     }
-    super::changed().await;
+    drop(fence);
+    if renamed.is_some() {
+        super::changed().await;
+    }
     overview(peers).await
 }
 
@@ -252,19 +255,22 @@ pub async fn accept_pairing(peers: &Peers, body: Value) -> laravel::Result<PairA
             "This host is not accepting pairing.",
         ));
     }
-    let me = hosts::identity().await?;
     let _fence = peers.fence().await;
+    let me = hosts::identity().await?;
     let checked = peers.codes().check(&request.code)?;
-    let name = hosts::checked_pairing_host(&request.host_id, &request.name).await?;
-    // The password may have been removed while the request was checked.
-    if super::pairing_blocked().await?.is_some() {
-        return Err(laravel::abort_with(
-            StatusCode::FORBIDDEN,
-            "This host is not accepting pairing.",
-        ));
-    }
-    peers.codes().consume(&checked)?;
-    let credential = hosts::issue_grant(&request.host_id, &name).await?;
+    let credential = db::transaction(async |_| {
+        let name = hosts::checked_pairing_host(&request.host_id, &request.name).await?;
+        // The password may have been removed while the request was checked.
+        if super::pairing_blocked().await?.is_some() {
+            return Err(laravel::abort_with(
+                StatusCode::FORBIDDEN,
+                "This host is not accepting pairing.",
+            ));
+        }
+        peers.codes().consume(&checked)?;
+        hosts::issue_grant(&request.host_id, &name).await
+    })
+    .await?;
     // Pairing again replaces the host's earlier credential and its link.
     peers.retire(&request.host_id, super::CLOSE_REPLACED, "Re-paired");
     drop(_fence);
