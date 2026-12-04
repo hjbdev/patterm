@@ -219,21 +219,23 @@ impl<'a> Linker<'a> {
                 )
             });
         }
-        let by_repo = self
-            .context
-            .worktrees
-            .iter()
-            .filter(|worktree| worktree.repo_path.as_deref() == Some(cwd))
-            .max_by(|a, b| a.created_at.cmp(&b.created_at));
+        let newest_repo = |project: Option<&str>| {
+            self.context
+                .worktrees
+                .iter()
+                .filter(|worktree| worktree.repo_path.as_deref() == Some(cwd))
+                .filter(|worktree| project.is_none_or(|id| worktree.project_id == id))
+                .max_by(|a, b| a.created_at.cmp(&b.created_at))
+        };
         if let Some(project) = self
             .projects
             .iter()
             .find(|project| path_contains(&project.path, cwd))
             && scope.is_none_or(|scope| scope == project.id)
         {
-            // A repository root still carries its own project's worktree
-            // link; another project's worktree there does not.
-            if let Some(worktree) = by_repo.filter(|worktree| worktree.project_id == project.id) {
+            // A repository root still carries its own project's newest
+            // worktree link; another project's worktree there does not.
+            if let Some(worktree) = newest_repo(Some(&project.id)) {
                 return Some(Link {
                     worktree_id: Some(worktree.id.clone()),
                     ..Link::project(
@@ -249,7 +251,7 @@ impl<'a> Linker<'a> {
                 "matched project path prefix",
             ));
         }
-        by_repo.map(|worktree| Link {
+        newest_repo(None).map(|worktree| Link {
             worktree_id: Some(worktree.id.clone()),
             ..Link::project(
                 Some(worktree.project_id.clone()),
