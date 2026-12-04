@@ -23,7 +23,7 @@ use patterm_server::socket::Sockets;
 
 use patterm_server::terminals::{self, Terminals, frames};
 use patterm_server::timers::Timers;
-use patterm_server::{backup, configure, database, processes, projects};
+use patterm_server::{backup, configure, database, processes, projects, search};
 
 /// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
 const RESTART_EXIT_CODE: u8 = 75;
@@ -94,6 +94,13 @@ async fn serve() -> anyhow::Result<u8> {
         .scope(async || projects::ensure_personal_project(&config.data_dir).await)
         .await
         .map_err(failed("the Personal project could not be set up"))?;
+    let rebuilt = application
+        .scope(async || search::ensure_index().await)
+        .await
+        .map_err(failed("the search index could not be built"))?;
+    if rebuilt {
+        tracing::info!("rebuilt the app search index");
+    }
     let lifecycle = application.resolve::<Lifecycle>().await;
     let sockets = application.resolve::<Sockets>().await;
     let terminals = application.resolve::<Terminals>().await;

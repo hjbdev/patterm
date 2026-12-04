@@ -11,6 +11,7 @@ mod frontend;
 mod palette;
 mod processes;
 mod projects;
+mod search;
 mod session;
 mod settings;
 mod timers;
@@ -64,6 +65,7 @@ pub fn api_routes(route: &mut Router) {
         context::routes(route);
         timers::routes(route);
         uploads::routes(route);
+        search::routes(route);
     });
 }
 

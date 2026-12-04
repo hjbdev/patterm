@@ -1,0 +1,429 @@
+//! Keyword search over app records: an FTS5 index (`app_artifacts_fts`) of
+//! sessions and timeline events, kept current as they're written and
+//! rebuilt when its version setting is missing, as after a fresh install
+//! or an import.
+//!
+//! The TypeScript server also merged conversation-history results from
+//! `history.db` into each search. That joins with history (M6) through
+//! [`history_results`].
+//!
+//! Sessions are indexed on their harness, role, working directory and last
+//! title. `last_summary`, `resume_id` and `resume_status` join the index
+//! when M4 adds them to `sessions` (`session_artifacts` marks where).
+
+use std::collections::BTreeMap;
+
+use laravel::db;
+use patterm_protocol::search::{SearchResponse, SearchResult, SearchTarget};
+use serde_json::Value;
+
+use crate::database::{APP, APP_READ};
+
+const VERSION_KEY: &str = "search.app_artifacts_fts.version";
+const VERSION: &str = "1";
+pub const DEFAULT_LIMIT: i64 = 25;
+pub const MAX_LIMIT: i64 = 100;
+
+/// One search. `project_id` limits results to a project; `kinds` to kinds
+/// such as `session` and `timeline`.
+#[derive(Clone, Debug, Default)]
+pub struct Search {
+    pub query: String,
+    pub project_id: Option<String>,
+    pub kinds: Vec<String>,
+    pub limit: i64,
+}
+
+/// A row to index.
+struct Artifact {
+    kind: &'static str,
+    owner_id: String,
+    project_id: Option<String>,
+    title: String,
+    body: String,
+}
+
+#[derive(db::FromRow)]
+struct Row {
+    kind: String,
+    owner_id: String,
+    project_id: Option<String>,
+    title: String,
+    preview: Option<String>,
+    score: f64,
+}
+
+/// Ranked matches from the index, best first, with their targets.
+pub async fn search(search: Search) -> laravel::Result<SearchResponse> {
+    let fts = fts_query(&search.query);
+    if fts.is_empty() {
+        return Ok(SearchResponse {
+            query: search.query,
+            results: Vec::new(),
+            groups: BTreeMap::new(),
+        });
+    }
+    let kinds = (!search.kinds.is_empty())
+        .then(|| serde_json::to_string(&search.kinds))
+        .transpose()?;
+    let rows = db::connection(APP_READ)?
+        .query(
+            "select kind, owner_id, project_id, coalesce(title, '') as title,
+                    snippet(app_artifacts_fts, 4, '[', ']', '...', 24) as preview,
+                    bm25(app_artifacts_fts) as score
+             from app_artifacts_fts
+             where app_artifacts_fts match ?
+               and (? is null or project_id = ?)
+               and (? is null or kind in (select value from json_each(?)))
+             order by score asc
+             limit ?",
+        )
+        .bind(&fts)
+        .bind(search.project_id.as_deref())
+        .bind(search.project_id.as_deref())
+        .bind(kinds.as_deref())
+        .bind(kinds.as_deref())
+        .bind(search.limit)
+        .select_as::<Row>()
+        .await?;
+    let mut rows: Vec<(Row, Option<String>)> = rows.into_iter().map(|row| (row, None)).collect();
+    rows.extend(history_results(&search).await);
+    rows.sort_by(|(a, _), (b, _)| a.score.total_cmp(&b.score));
+    rows.truncate(usize::try_from(search.limit).unwrap_or(0));
+
+    let mut results = Vec::with_capacity(rows.len());
+    for (row, conversation_id) in rows {
+        let target = target(&row, conversation_id).await?;
+        results.push(SearchResult {
+            kind: row.kind,
+            owner_id: row.owner_id,
+            project_id: row.project_id,
+            title: row.title,
+            preview: row.preview.unwrap_or_default(),
+            score: row.score,
+            target,
+        });
+    }
+    let mut groups: BTreeMap<String, Vec<SearchResult>> = BTreeMap::new();
+    for result in &results {
+        groups
+            .entry(result.kind.clone())
+            .or_default()
+            .push(result.clone());
+    }
+    Ok(SearchResponse {
+        query: search.query,
+        results,
+        groups,
+    })
+}
+
+/// Conversation and message matches from `history.db`, with their
+/// conversation IDs. The seam for M6: until history search joins, there
+/// are none. Search still answers from app records when history fails.
+async fn history_results(_search: &Search) -> Vec<(Row, Option<String>)> {
+    Vec::new()
+}
+
+async fn target(row: &Row, conversation_id: Option<String>) -> laravel::Result<SearchTarget> {
+    let base = |tab: Option<&str>| SearchTarget {
+        project_id: row.project_id.clone(),
+        tab: tab.map(str::to_owned),
+        terminal_process_id: None,
+        conversation_id: None,
+        conversation_message_id: None,
+    };
+    Ok(match row.kind.as_str() {
+        "timeline" => base(Some("timeline")),
+        "session" => {
+            let process_id: Option<String> = db::connection(APP_READ)?
+                .query("select process_id from sessions where id = ?")
+                .bind(&row.owner_id)
+                .scalar::<Option<String>>()
+                .await?
+                .flatten();
+            SearchTarget {
+                terminal_process_id: process_id,
+                ..base(Some("agents"))
+            }
+        }
+        "conversation" => SearchTarget {
+            conversation_id: Some(Some(row.owner_id.clone())),
+            conversation_message_id: Some(None),
+            ..base(Some("history"))
+        },
+        "conversation_message" => SearchTarget {
+            conversation_id: Some(conversation_id),
+            conversation_message_id: Some(Some(row.owner_id.clone())),
+            ..base(Some("history"))
+        },
+        _ => base(None),
+    })
+}
+
+/// Each word of the query as a quoted FTS5 phrase, so punctuation can't
+/// form FTS syntax.
+fn fts_query(query: &str) -> String {
+    let mut terms = Vec::new();
+    let mut term = String::new();
+    for c in query.chars() {
+        if c.is_alphanumeric() || "_./#@:-".contains(c) {
+            term.push(c);
+        } else if !term.is_empty() {
+            terms.push(std::mem::take(&mut term));
+        }
+    }
+    if !term.is_empty() {
+        terms.push(term);
+    }
+    terms
+        .iter()
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Rebuilds the index unless its version is current. Returns whether it
+/// rebuilt. Run once at startup, after migrations.
+pub async fn ensure_index() -> laravel::Result<bool> {
+    let version: Option<String> = db::connection(APP_READ)?
+        .query("select value from settings where key = ?")
+        .bind(VERSION_KEY)
+        .scalar()
+        .await?;
+    if version.as_deref() == Some(VERSION) {
+        return Ok(false);
+    }
+    rebuild_index().await?;
+    Ok(true)
+}
+
+/// Indexes every session and timeline event afresh, in one transaction.
+pub async fn rebuild_index() -> laravel::Result<()> {
+    db::transaction(async |_| {
+        let connection = db::connection(APP)?;
+        connection
+            .query("delete from app_artifacts_fts")
+            .statement()
+            .await?;
+        connection
+            .query("delete from app_artifacts_fts_rows")
+            .statement()
+            .await?;
+        for artifact in session_artifacts(None).await? {
+            insert(&artifact).await?;
+        }
+        for artifact in timeline_artifacts(None).await? {
+            insert(&artifact).await?;
+        }
+        connection
+            .query(
+                "insert into settings (key, value, updated_at) values (?, ?, ?)
+                 on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
+            )
+            .bind(VERSION_KEY)
+            .bind(VERSION)
+            .bind(crate::time::now_iso())
+            .statement()
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Re-indexes one session. Call it after a write that changes an indexed
+/// column, in the write's transaction when there is one.
+pub async fn index_session(session_id: &str) -> laravel::Result<()> {
+    let artifacts = session_artifacts(Some(session_id)).await?;
+    replace("session", session_id, &artifacts).await
+}
+
+/// Indexes one timeline event; [`crate::timeline::TimelineEvent::append`]
+/// calls it.
+pub async fn index_timeline_event(event_id: &str) -> laravel::Result<()> {
+    let artifacts = timeline_artifacts(Some(event_id)).await?;
+    replace("timeline", event_id, &artifacts).await
+}
+
+async fn replace(kind: &str, owner_id: &str, artifacts: &[Artifact]) -> laravel::Result<()> {
+    db::transaction(async |_| {
+        let connection = db::connection(APP)?;
+        connection
+            .query(
+                "delete from app_artifacts_fts where rowid in
+                 (select fts_rowid from app_artifacts_fts_rows where kind = ? and owner_id = ?)",
+            )
+            .bind(kind)
+            .bind(owner_id)
+            .statement()
+            .await?;
+        connection
+            .query("delete from app_artifacts_fts_rows where kind = ? and owner_id = ?")
+            .bind(kind)
+            .bind(owner_id)
+            .statement()
+            .await?;
+        for artifact in artifacts {
+            insert(artifact).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Indexes one row, unless it has no text.
+async fn insert(artifact: &Artifact) -> laravel::Result<()> {
+    if artifact.title.trim().is_empty() && artifact.body.trim().is_empty() {
+        return Ok(());
+    }
+    let connection = db::connection(APP)?;
+    // Always in a transaction, so on the one connection that ran the insert.
+    connection
+        .query(
+            "insert into app_artifacts_fts (kind, owner_id, project_id, title, body)
+             values (?, ?, ?, ?, ?)",
+        )
+        .bind(artifact.kind)
+        .bind(&artifact.owner_id)
+        .bind(artifact.project_id.as_deref())
+        .bind(&artifact.title)
+        .bind(&artifact.body)
+        .statement()
+        .await?;
+    let rowid: Option<i64> = connection
+        .query("select last_insert_rowid()")
+        .scalar()
+        .await?;
+    if let Some(rowid) = rowid {
+        connection
+            .query(
+                "insert or ignore into app_artifacts_fts_rows (kind, owner_id, fts_rowid)
+                 values (?, ?, ?)",
+            )
+            .bind(artifact.kind)
+            .bind(&artifact.owner_id)
+            .bind(rowid)
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
+
+#[derive(db::FromRow)]
+struct SessionRow {
+    id: String,
+    project_id: String,
+    harness: Option<String>,
+    session_role: String,
+    cwd: Option<String>,
+    last_title: Option<String>,
+}
+
+async fn session_artifacts(session_id: Option<&str>) -> laravel::Result<Vec<Artifact>> {
+    let rows = db::connection(APP)?
+        .query(
+            "select id, project_id, harness, session_role, cwd, last_title from sessions
+             where ? is null or id = ?",
+        )
+        .bind(session_id)
+        .bind(session_id)
+        .select_as::<SessionRow>()
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            // The TypeScript server's order: harness, session_role,
+            // resume_id, resume_status, cwd, last_summary. The resume
+            // columns and last_summary join with M4's migration.
+            let body = [
+                row.harness.as_deref(),
+                Some(row.session_role.as_str()),
+                row.cwd.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+            Artifact {
+                kind: "session",
+                title: row.last_title.unwrap_or_else(|| {
+                    format!(
+                        "{} {}",
+                        row.harness.as_deref().unwrap_or("agent"),
+                        row.session_role
+                    )
+                }),
+                owner_id: row.id,
+                project_id: Some(row.project_id),
+                body,
+            }
+        })
+        .collect())
+}
+
+#[derive(db::FromRow)]
+struct TimelineRow {
+    id: String,
+    event_type: String,
+    project_id: Option<String>,
+    actor_type: String,
+    metadata: String,
+}
+
+async fn timeline_artifacts(event_id: Option<&str>) -> laravel::Result<Vec<Artifact>> {
+    let rows = db::connection(APP)?
+        .query(
+            "select id, event_type, project_id, actor_type, metadata from timeline_events
+             where ? is null or id = ?",
+        )
+        .bind(event_id)
+        .bind(event_id)
+        .select_as::<TimelineRow>()
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let metadata = metadata_text(&row.metadata);
+            let mut body = row.actor_type;
+            body.push('\n');
+            body.push_str(&metadata.join("\n"));
+            Artifact {
+                kind: "timeline",
+                owner_id: row.id,
+                project_id: row.project_id,
+                title: row.event_type,
+                body,
+            }
+        })
+        .collect())
+}
+
+/// A JSON value's keys and leaf values, depth first; the text itself when
+/// it isn't JSON.
+fn metadata_text(metadata: &str) -> Vec<String> {
+    match serde_json::from_str::<Value>(metadata) {
+        Ok(value) => {
+            let mut parts = Vec::new();
+            flatten(&value, &mut parts);
+            parts
+        }
+        Err(_) => vec![metadata.to_owned()],
+    }
+}
+
+fn flatten(value: &Value, parts: &mut Vec<String>) {
+    match value {
+        Value::Null => {}
+        Value::String(text) => parts.push(text.clone()),
+        Value::Bool(flag) => parts.push(flag.to_string()),
+        Value::Number(number) => parts.push(number.to_string()),
+        Value::Array(items) => items.iter().for_each(|item| flatten(item, parts)),
+        Value::Object(fields) => {
+            for (key, nested) in fields {
+                parts.push(key.clone());
+                flatten(nested, parts);
+            }
+        }
+    }
+}

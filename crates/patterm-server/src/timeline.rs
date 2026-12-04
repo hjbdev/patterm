@@ -54,8 +54,8 @@ pub struct TimelineEvent<'a> {
 }
 
 impl TimelineEvent<'_> {
-    /// Records the event, in the caller's transaction when there is one.
-    /// Returns its ID.
+    /// Records the event and indexes it for search, in the caller's
+    /// transaction when there is one. Returns its ID.
     pub async fn append(self) -> laravel::Result<String> {
         let id = format!("event_{}", laravel::str::uuid());
         db::connection(APP)?
@@ -75,6 +75,7 @@ impl TimelineEvent<'_> {
             .bind(crate::time::now_iso())
             .statement()
             .await?;
+        crate::search::index_timeline_event(&id).await?;
         Ok(id)
     }
 }

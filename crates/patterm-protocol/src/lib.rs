@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod palette;
 pub mod processes;
 pub mod projects;
+pub mod search;
 pub mod session;
 pub mod settings;
 pub mod socket;

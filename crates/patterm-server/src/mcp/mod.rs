@@ -39,4 +39,5 @@ pub fn register(registry: &mut Registry) {
     tools::processes::register(registry);
     tools::memory::register(registry);
     tools::session::register(registry);
+    tools::search::register(registry);
 }
