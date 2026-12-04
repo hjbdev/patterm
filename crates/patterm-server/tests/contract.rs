@@ -3127,6 +3127,7 @@ async fn auto_summary_native_import_redaction_order() {
     let prefix = format!("{}-", "sk");
     let cached = "FixtureVaultSegment";
     let suffix = "SyntheticRemainderXYZ";
+    let plain = "A plain goal with no credentials.";
     let cases = [
         ("contiguous", format!("{prefix}{cached}{suffix}")),
         ("split", format!("{prefix}\u{7}{cached}{suffix}")),
@@ -3135,6 +3136,15 @@ async fn auto_summary_native_import_redaction_order() {
             format!("prefix {prefix}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 suffix"),
         ),
         ("historical", format!("{prefix}[REDACTED]{suffix}")),
+        ("bearer", format!("Authorization: Bearer Qin{cached}Tail")),
+        ("named", format!("apiKey = \"Qin{cached}Tail\"")),
+        (
+            "mixed",
+            format!(
+                "plain {prefix}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 and {prefix}\u{7}{cached}{suffix}"
+            ),
+        ),
+        ("plain", plain.to_owned()),
     ];
 
     let root = tempfile::tempdir().expect("source root");
@@ -3189,7 +3199,7 @@ async fn auto_summary_native_import_redaction_order() {
         .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
         .await
         .expect("native import");
-    assert_eq!(outcome.totals.conversations_imported, 4);
+    assert_eq!(outcome.totals.conversations_imported, 8);
     let again = history
         .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
         .await
@@ -3208,18 +3218,30 @@ async fn auto_summary_native_import_redaction_order() {
                 .expect("history connection");
         let query = "select text from conversation_messages m join conversations c on c.id = m.conversation_id
                      where c.provider_conversation_id = ? limit 1";
-        for name in ["normal", "contiguous", "split"] {
+        for name in [
+            "normal",
+            "contiguous",
+            "split",
+            "bearer",
+            "named",
+            "mixed",
+            "historical",
+            "plain",
+        ] {
             let text: String = laravel::db::sqlx::query_scalar(query)
                 .bind(name)
                 .fetch_one(&mut connection)
                 .await
                 .expect("stored text");
-            if name == "normal" {
-                assert!(text.starts_with("prefix "), "{text}");
-                assert!(text.ends_with(" suffix"), "{text}");
-                assert!(!text.contains("ABCDEFGHI"), "{text}");
-            } else {
-                assert_eq!(text, "[REDACTED]");
+            match name {
+                "normal" => {
+                    assert!(text.starts_with("prefix "), "{text}");
+                    assert!(text.ends_with(" suffix"), "{text}");
+                    assert!(!text.contains("ABCDEFGHI"), "{text}");
+                }
+                "historical" => assert_eq!(text, format!("{prefix}[REDACTED]{suffix}")),
+                "plain" => assert_eq!(text, plain),
+                _ => assert_eq!(text, "[REDACTED]"),
             }
         }
     }
@@ -3240,8 +3262,6 @@ async fn auto_summary_native_import_redaction_order() {
                 .await
                 .expect("prepare")
                 .expect("prepared batch");
-            assert!(!batch.text().contains(cached), "{}", batch.text());
-            assert!(!batch.text().contains(suffix), "{}", batch.text());
             let mut snapshot = summary.snapshot().await.expect("snapshot");
             let thread = snapshot
                 .load(&identity)
@@ -3255,13 +3275,20 @@ async fn auto_summary_native_import_redaction_order() {
                 .summary_snapshot()
                 .await
                 .expect("history snapshot");
-            assert!(
-                history_snapshot
-                    .first_user_text(&conversation, &mask)
-                    .await
-                    .expect("owner goal")
-                    .is_none()
-            );
+            let goal = history_snapshot
+                .first_user_text(&conversation, &mask)
+                .await
+                .expect("owner goal");
+            if *name == "plain" {
+                assert!(batch.text().contains(plain), "{}", batch.text());
+                assert_eq!(goal.as_deref(), Some(plain));
+                continue;
+            }
+            assert!(!batch.text().contains(cached), "{}", batch.text());
+            assert!(!batch.text().contains(suffix), "{}", batch.text());
+            assert!(!batch.text().contains("Qin"), "{}", batch.text());
+            assert!(!batch.text().contains("Tail"), "{}", batch.text());
+            assert!(goal.is_none(), "{name}: {goal:?}");
         }
     })
     .await;

@@ -87,6 +87,28 @@ static PATTERNS: LazyLock<Vec<(Regex, bool)>> = LazyLock::new(|| {
     .collect()
 });
 
+/// The byte range a pattern actually masks. Prefix-preserving patterns keep
+/// group 1 and group 2 and replace the text between them; other patterns
+/// replace their first capture, or the whole match when they have none.
+fn secret_bounds(
+    captures: &Captures<'_>,
+    keeps: bool,
+    whole_start: usize,
+    whole_end: usize,
+) -> (usize, usize) {
+    if !keeps {
+        return captures
+            .get(1)
+            .map_or((whole_start, whole_end), |m| (m.start(), m.end()));
+    }
+    let start = captures.get(1).map_or(whole_start, |m| m.end());
+    let end = captures
+        .get(2)
+        .filter(|m| !m.as_str().is_empty())
+        .map_or(whole_end, |m| m.start());
+    (start, end)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Redacted {
     pub text: String,
@@ -128,11 +150,27 @@ impl Redactor {
             .any(|(pattern, _)| pattern.is_match(text).unwrap_or(true))
     }
 
-    fn patterns_match_unkept(&self, text: &str) -> bool {
-        PATTERNS
-            .iter()
-            .filter(|(_, keeps)| !keeps)
-            .any(|(pattern, _)| pattern.is_match(text).unwrap_or(true))
+    /// Whether any match still carries a secret that is not already the fixed
+    /// placeholder. A prefix-preserving pattern keeps its structural groups,
+    /// so a masked match has the placeholder between them, not in group 1.
+    /// A match whose secret is exactly `[REDACTED]` is an ordinary masked
+    /// credential, not a residual.
+    fn patterns_match_unmasked(&self, text: &str) -> bool {
+        for (pattern, keeps) in PATTERNS.iter() {
+            for captures in pattern.captures_iter(text) {
+                let Ok(captures) = captures else {
+                    return true;
+                };
+                let Some(whole) = captures.get(0) else {
+                    continue;
+                };
+                let (start, end) = secret_bounds(&captures, *keeps, whole.start(), whole.end());
+                if text[start..end].trim() != REDACTED {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn known(&self) -> std::sync::RwLockReadGuard<'_, Vec<String>> {
@@ -141,8 +179,12 @@ impl Redactor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether any pattern match overlaps a known value occurrence. Used on
-    /// untouched source before known replacement can break the pattern.
+    /// Whether a known value overlaps a pattern match in a way that would
+    /// break the match or leave part of a credential behind once the value is
+    /// replaced. A known value that is exactly the whole secret portion is
+    /// safe: the normal mask still produces one placeholder in its place.
+    /// This also covers prefix-preserving patterns, whose structural prefix a
+    /// known value can disrupt.
     pub(crate) fn patterns_overlap_known(&self, text: &str) -> bool {
         let known = self.known();
         if known.is_empty() {
@@ -164,15 +206,26 @@ impl Redactor {
                 at = start + text[start..].chars().next().map_or(1, char::len_utf8);
             }
         }
-        for (pattern, _) in PATTERNS.iter().filter(|(_, keeps)| !keeps) {
-            for found in pattern.find_iter(text) {
-                let Ok(found) = found else {
+        if spans.is_empty() {
+            return false;
+        }
+        for (pattern, keeps) in PATTERNS.iter() {
+            for captures in pattern.captures_iter(text) {
+                let Ok(captures) = captures else {
                     return true;
                 };
-                if spans
-                    .iter()
-                    .any(|(start, end)| *start < found.end() && found.start() < *end)
-                {
+                let Some(whole) = captures.get(0) else {
+                    continue;
+                };
+                let (secret_start, secret_end) =
+                    secret_bounds(&captures, *keeps, whole.start(), whole.end());
+                for &(start, end) in &spans {
+                    if start >= whole.end() || whole.start() >= end {
+                        continue;
+                    }
+                    if start == secret_start && end == secret_end {
+                        continue;
+                    }
                     return true;
                 }
             }
@@ -181,34 +234,42 @@ impl Redactor {
     }
 
     /// Native import redaction. Before known values can break a credential
-    /// pattern, scan the untouched raw and control-cleaned text. A pattern
-    /// only present after cleaning, or one overlapping a known value, is
-    /// withheld whole. Normal pattern-only redaction is unchanged.
+    /// pattern, scan the untouched raw and control-cleaned text. Fields are
+    /// withheld whole when a known value would break a pattern, when cleanup
+    /// joins a credential the raw text did not expose, or when any unmasked
+    /// credential span remains after normal redaction. Ordinary pattern-only
+    /// redaction, including preserved named/bearer prefixes, is unchanged.
     pub(crate) fn redact_native(&self, input: Option<&str>, cap: usize) -> Redacted {
         let Some(raw) = input else {
             return self.redact_and_cap(None, cap);
         };
+        let withheld = || Redacted {
+            text: REDACTED.to_owned(),
+            count: 1,
+        };
         let clean = crate::prose::clean(raw);
-        let raw_hit = self.patterns_match(raw);
-        let clean_hit = self.patterns_match(&clean);
-        if (!raw_hit && clean_hit)
-            || self.patterns_overlap_known(raw)
-            || self.patterns_overlap_known(&clean)
+        if self.patterns_overlap_known(raw) || self.patterns_overlap_known(&clean) {
+            return withheld();
+        }
+        // Mask what raw already exposes, then clean. Anything a pattern still
+        // matches was joined by control removal and was never masked.
+        let Ok((masked, _)) = self.redact_patterns(raw) else {
+            return withheld();
+        };
+        if self.patterns_match_unmasked(&crate::prose::clean(&masked)) {
+            return withheld();
+        }
+        let redacted = self.redact_and_cap(Some(raw), cap);
+        let rendered_clean = crate::prose::clean(&redacted.text);
+        if self.patterns_match_unmasked(&redacted.text)
+            || self.patterns_match_unmasked(&rendered_clean)
         {
             return Redacted {
                 text: REDACTED.to_owned(),
-                count: 1,
+                count: redacted.count + 1,
             };
         }
-        let redacted = self.redact_and_cap(Some(raw), cap);
-        if self.patterns_match_unkept(&redacted.text) {
-            Redacted {
-                text: REDACTED.to_owned(),
-                count: redacted.count + 1,
-            }
-        } else {
-            redacted
-        }
+        redacted
     }
 
     pub(crate) fn redact(&self, input: Option<&str>) -> Redacted {
@@ -221,6 +282,25 @@ impl Redactor {
             count += text.matches(value.as_str()).count() as i64;
             text = text.replace(value.as_str(), REDACTED);
         }
+        let Ok((replaced, matched)) = self.redact_patterns(&text) else {
+            // Text that cannot be scanned is withheld whole.
+            tracing::warn!("a secret pattern failed; redacting the whole field");
+            return Redacted {
+                text: REDACTED.to_owned(),
+                count: count + 1,
+            };
+        };
+        Redacted {
+            text: replaced,
+            count: count + matched,
+        }
+    }
+
+    /// Pattern replacement without known-value substitution, so callers can
+    /// see what raw text already masks before cleanup.
+    fn redact_patterns(&self, text: &str) -> std::result::Result<(String, i64), ()> {
+        let mut text = text.to_owned();
+        let mut count = 0;
         for (pattern, keeps) in PATTERNS.iter() {
             let mut matched = 0;
             let replaced = pattern.try_replacen(&text, 0, |captures: &Captures<'_>| {
@@ -232,19 +312,14 @@ impl Redactor {
                 format!("{}{REDACTED}{}", group(1), group(2))
             });
             let Ok(replaced) = replaced else {
-                // Text that cannot be scanned is withheld whole.
-                tracing::warn!("a secret pattern failed; redacting the whole field");
-                return Redacted {
-                    text: REDACTED.to_owned(),
-                    count: count + 1,
-                };
+                return Err(());
             };
             if matched > 0 {
                 count += matched;
                 text = replaced.into_owned();
             }
         }
-        Redacted { text, count }
+        Ok((text, count))
     }
 
     /// Text cut to `cap` UTF-16 units after redaction.
@@ -362,6 +437,43 @@ mod tests {
                 .redact_native(Some(&clean_only), MESSAGE_TEXT_CAP)
                 .text,
             REDACTED
+        );
+
+        // A cached literal inside a prefix-preserving token can break the
+        // structural prefix or leave the rest of the token behind.
+        let bearer = "Authorization: Bearer QinFixtureVaultSegmentTail";
+        assert_eq!(
+            known.redact_native(Some(bearer), MESSAGE_TEXT_CAP).text,
+            REDACTED
+        );
+        let named = "apiKey = \"QinFixtureVaultSegmentTail\"";
+        assert_eq!(
+            known.redact_native(Some(named), MESSAGE_TEXT_CAP).text,
+            REDACTED
+        );
+
+        // When the cached literal is the whole secret, the ordinary mask keeps
+        // the field and its structural prefix intact.
+        let safe_named = "pass = \"FixtureVaultSegment\"";
+        assert_eq!(
+            known.redact_native(Some(safe_named), MESSAGE_TEXT_CAP).text,
+            "pass = \"[REDACTED]\""
+        );
+
+        // A plain credential must not hide a second one joined only after
+        // control removal.
+        let mixed = format!(
+            "plain {prefix}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 and {prefix}\u{7}FixtureVaultSegmentSyntheticRemainderXYZ"
+        );
+        assert_eq!(
+            known.redact_native(Some(&mixed), MESSAGE_TEXT_CAP).text,
+            REDACTED
+        );
+
+        let plain = "A plain goal with no credentials.";
+        assert_eq!(
+            known.redact_native(Some(plain), MESSAGE_TEXT_CAP).text,
+            plain
         );
     }
 
