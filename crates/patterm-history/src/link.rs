@@ -200,13 +200,14 @@ impl<'a> Linker<'a> {
         }) {
             return Some(Link::session(session, 0.9, "matched session cwd"));
         }
+        // A worktree directory is the strongest path match. A repository root
+        // that another project merely uses for its worktrees is not: the
+        // project that owns the directory comes first.
         let worktree = self
             .context
             .worktrees
             .iter()
-            .filter(|worktree| {
-                worktree.worktree_path == cwd || worktree.repo_path.as_deref() == Some(cwd)
-            })
+            .filter(|worktree| worktree.worktree_path == cwd)
             .max_by(|a, b| a.created_at.cmp(&b.created_at));
         if let Some(worktree) = worktree {
             return Some(Link {
@@ -218,12 +219,44 @@ impl<'a> Linker<'a> {
                 )
             });
         }
-        let project = self
+        let by_repo = self
+            .context
+            .worktrees
+            .iter()
+            .filter(|worktree| worktree.repo_path.as_deref() == Some(cwd))
+            .max_by(|a, b| a.created_at.cmp(&b.created_at));
+        if let Some(project) = self
             .projects
             .iter()
-            .find(|project| path_contains(&project.path, cwd))?;
-        (scope.is_none_or(|scope| scope == project.id))
-            .then(|| Link::project(Some(project.id.clone()), 0.6, "matched project path prefix"))
+            .find(|project| path_contains(&project.path, cwd))
+            && scope.is_none_or(|scope| scope == project.id)
+        {
+            // A repository root still carries its own project's worktree
+            // link; another project's worktree there does not.
+            if let Some(worktree) = by_repo.filter(|worktree| worktree.project_id == project.id) {
+                return Some(Link {
+                    worktree_id: Some(worktree.id.clone()),
+                    ..Link::project(
+                        Some(worktree.project_id.clone()),
+                        0.75,
+                        "matched worktree path",
+                    )
+                });
+            }
+            return Some(Link::project(
+                Some(project.id.clone()),
+                0.6,
+                "matched project path prefix",
+            ));
+        }
+        by_repo.map(|worktree| Link {
+            worktree_id: Some(worktree.id.clone()),
+            ..Link::project(
+                Some(worktree.project_id.clone()),
+                0.75,
+                "matched worktree path",
+            )
+        })
     }
 
     /// The recorded worktree while the directory is still in it, else the
