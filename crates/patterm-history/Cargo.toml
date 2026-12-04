@@ -27,7 +27,7 @@ sqlx = { workspace = true, features = ["runtime-tokio", "migrate", "macros"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-uuid = { version = "1", features = ["v4"] }
+uuid = { workspace = true }
 zstd = { version = "0.13", default-features = false, features = ["zdict_builder"] }
 
 [features]

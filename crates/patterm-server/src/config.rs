@@ -42,6 +42,8 @@ pub struct ServerConfig {
     pub listen: Vec<IpAddr>,
     /// `patterm-host`, installed beside the server.
     pub host_binary: PathBuf,
+    /// Whose agent CLI history imports.
+    pub history_home: crate::history::HistoryHome,
 }
 
 impl ServerConfig {
@@ -78,6 +80,7 @@ impl ServerConfig {
             host_binary: std::env::current_exe()
                 .map_err(ConfigError::NoHostBinary)?
                 .with_file_name("patterm-host"),
+            history_home: crate::history::HistoryHome::Owner,
         })
     }
 

@@ -10,6 +10,7 @@ pub mod diffs;
 pub mod directories;
 pub mod events;
 pub mod git;
+pub mod history;
 pub mod hosts;
 pub mod http;
 pub mod lifecycle;
@@ -91,6 +92,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(timers::Timers::default());
             app.instance(memory::review::MemoryReview::default());
             app.instance(memory::push::MemoryPush::default());
+            app.instance(history::HistoryService::default());
             // Each milestone's socket operations are added here.
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);

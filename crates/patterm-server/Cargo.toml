@@ -15,7 +15,7 @@ name = "patterm-server"
 path = "src/main.rs"
 
 [dependencies]
-patterm-history = { path = "../patterm-history" }
+patterm-history = { workspace = true, features = ["semantic"] }
 patterm-protocol = { workspace = true }
 
 anyhow = { workspace = true }
@@ -43,6 +43,7 @@ tower-http = { workspace = true }
 tracing = { workspace = true }
 unicode-normalization = { workspace = true }
 url = "2.5"
+uuid = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }

@@ -124,7 +124,7 @@ impl History {
             })
         };
         match attempt.await {
-            Err(error) if !is_busy(&error) => {
+            Err(error) if !Error::is_busy(&error) => {
                 writer.record_embedding_failure(&next, &error).await?;
                 Ok(IndexStep::Failed)
             }
@@ -416,21 +416,4 @@ async fn delete_embeddings(tx: &mut sqlx::Transaction<'static, Sqlite>) -> Resul
             .await?;
     }
     Ok(())
-}
-
-/// Contention with an import, which the caller retries, not a failure.
-fn is_busy(error: &Error) -> bool {
-    let Error::Database(error) = error else {
-        return false;
-    };
-    error
-        .as_database_error()
-        .and_then(|error| error.code())
-        .and_then(|code| code.parse::<i32>().ok())
-        .is_some_and(|code| {
-            matches!(
-                code & 0xff,
-                libsqlite3_sys::SQLITE_BUSY | libsqlite3_sys::SQLITE_LOCKED
-            )
-        })
 }

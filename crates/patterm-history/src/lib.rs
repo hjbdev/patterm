@@ -89,6 +89,26 @@ impl From<sqlx::Error> for Error {
     }
 }
 
+impl Error {
+    /// Contention with another writer, which the caller retries, not a
+    /// failure.
+    pub fn is_busy(&self) -> bool {
+        let Self::Database(error) = self else {
+            return false;
+        };
+        error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| {
+                matches!(
+                    code & 0xff,
+                    libsqlite3_sys::SQLITE_BUSY | libsqlite3_sys::SQLITE_LOCKED
+                )
+            })
+    }
+}
+
 /// Keyword documents for conversation headers have doc IDs above this;
 /// messages' are below it. The schema seeds the headers' sequence with it.
 pub(crate) const HEADER_DOCS: i64 = 1 << 52;
@@ -172,7 +192,7 @@ impl History {
 
     /// Refreshes planner statistics, as the TypeScript service did, then
     /// closes every connection, checkpointing the WAL.
-    pub async fn close(self) {
+    pub async fn close(&self) {
         if let Err(error) = sqlx::raw_sql("pragma optimize")
             .execute(&self.writer.pool)
             .await

@@ -14,6 +14,7 @@ use laravel::Application;
 use laravel::foundation::LogGuard;
 use patterm_server::access::ServerAccess;
 use patterm_server::config::ServerConfig;
+use patterm_server::history::HistoryService;
 use patterm_server::hosts::Supervisor;
 use patterm_server::lifecycle::Lifecycle;
 use patterm_server::mcp::{self, McpSocket, Tools};
@@ -105,6 +106,15 @@ async fn serve() -> anyhow::Result<u8> {
     let sockets = application.resolve::<Sockets>().await;
     let terminals = application.resolve::<Terminals>().await;
     start_terminals(&application, &terminals, &sockets).await?;
+    let history = application.resolve::<HistoryService>().await;
+    let history = application
+        .scope(async || {
+            history
+                .start(&config.data_dir, &config.history_home, true)
+                .await
+        })
+        .await
+        .map_err(failed("conversation history could not open"))?;
     let tools = application.resolve::<mcp::Tools>().await;
     let mcp_path = config.data_dir.join("mcp.sock");
     let mcp_socket = application
@@ -165,6 +175,7 @@ async fn serve() -> anyhow::Result<u8> {
     // they're dropped first.
     lifecycle.begin_stopping();
     mcp_socket.stop();
+    history.stop().await;
     stop.send_replace(true);
     let drained = tokio::time::timeout(DRAIN, async {
         sockets.stop().await;
@@ -180,6 +191,7 @@ async fn serve() -> anyhow::Result<u8> {
     if drained.is_err() {
         tracing::warn!("requests were still running after {DRAIN:?}; stopping anyway");
     }
+    history.close().await;
     application
         .resolve::<laravel::db::DatabaseManager>()
         .await
