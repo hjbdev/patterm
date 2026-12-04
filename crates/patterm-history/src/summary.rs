@@ -64,9 +64,6 @@ impl SummaryMask {
     /// never split a known value and logical source offsets do not move.
     pub(crate) fn mask_row(&self, text: &str) -> String {
         let spans = self.spans(text);
-        if spans.is_empty() {
-            return text.to_owned();
-        }
         let mut masked = String::with_capacity(text.len());
         let mut at = 0;
         for (start, end) in spans {
@@ -75,6 +72,11 @@ impl SummaryMask {
             at = end;
         }
         masked.push_str(&text[at..]);
+        if self.redactor.redact(Some(&masked)).text != masked {
+            // A pattern-only match remains outside the known-value spans.
+            // Withhold the whole row rather than risk splitting it.
+            return " ".repeat(text.len());
+        }
         masked
     }
 
@@ -82,13 +84,16 @@ impl SummaryMask {
         let mut spans = Vec::new();
         for value in &self.values {
             let mut at = 0;
-            while let Some(found) = text[at..].find(value) {
+            while at < text.len() {
+                let Some(found) = text[at..].find(value) else {
+                    break;
+                };
                 let start = at + found;
                 spans.push((start, start + value.len()));
-                at = start + value.len();
                 if spans.len() > MASK_SPANS_LIMIT {
                     return vec![(0, text.len())];
                 }
+                at = start + text[start..].chars().next().map_or(1, char::len_utf8);
             }
         }
         spans.sort_by(|(a_start, a_end), (b_start, b_end)| {
@@ -237,11 +242,7 @@ impl SummarySnapshot {
 
     /// Where a new cursor starts. A large existing thread gets a bounded
     /// recent tail and keeps a partial origin; a small one starts at zero.
-    pub async fn seed(
-        &mut self,
-        source: &SummarySource,
-        mask: &SummaryMask,
-    ) -> Result<SummarySeed> {
+    pub async fn seed(&mut self, source: &SummarySource) -> Result<SummarySeed> {
         let large = source.total_bytes > SEED_THREAD_BYTES;
         let mut position = 0;
         let mut byte_offset = 0;
@@ -281,15 +282,7 @@ impl SummarySnapshot {
                     )
                 })?;
                 let end = normalized.len();
-                let mut offset = normalized.ceil_char_boundary(end - SEED_TAIL_BYTES as usize);
-                if let Some((start, _)) = mask
-                    .spans(&normalized)
-                    .into_iter()
-                    .find(|(start, end)| offset > *start && offset < *end)
-                {
-                    offset = start;
-                }
-                byte_offset = offset;
+                byte_offset = normalized.ceil_char_boundary(end - SEED_TAIL_BYTES as usize);
                 message_hash = row.message_hash;
             }
         }
@@ -386,7 +379,8 @@ impl SummarySnapshot {
                 return Ok(None);
             };
             let display = mask.mask_row(&normalized);
-            let Some(body) = display.get(byte_offset as usize..) else {
+            let start = byte_offset as usize;
+            let Some(body) = display.get(start..) else {
                 return Ok(None);
             };
             let label = format!(
@@ -413,9 +407,19 @@ impl SummarySnapshot {
             if part.is_empty() {
                 break;
             }
+            // The display row is byte-length aligned but can be ASCII where
+            // the source scalar is multibyte. Cut only at source boundaries.
+            let mut end = (start + part.len()).min(normalized.len());
+            end = normalized.floor_char_boundary(end);
+            if end <= start {
+                break;
+            }
+            let Some(part) = display.get(start..end) else {
+                return Ok(None);
+            };
             text.push_str(&label);
             text.push_str(part);
-            byte_offset += part.len() as i64;
+            byte_offset += (end - start) as i64;
             message_hash.clone_from(&row.message_hash);
             if byte_offset < row.text_bytes {
                 break;
@@ -760,10 +764,7 @@ mod tests {
 
         let mut snapshot = history.reader().summary_snapshot().await.unwrap();
         let seeded = snapshot
-            .seed(
-                &source("small", 1, small.len() as i64),
-                &SummaryMask::new(&[]),
-            )
+            .seed(&source("small", 1, small.len() as i64))
             .await
             .unwrap();
         assert_eq!(
@@ -773,10 +774,7 @@ mod tests {
         assert!(seeded.prefix_hash.is_empty() && seeded.message_hash.is_empty());
 
         let seeded = snapshot
-            .seed(
-                &source("large", 1, large.len() as i64),
-                &SummaryMask::new(&[]),
-            )
+            .seed(&source("large", 1, large.len() as i64))
             .await
             .unwrap();
         assert_eq!((seeded.position, seeded.origin), (0, "partial"));
@@ -938,6 +936,10 @@ mod tests {
 
         // Adjacent pages: many copies straddle the real 8192-byte escaped
         // page boundary, so any unsliced marker would leak a prefix/suffix.
+        let raw_secret = "PREFIX\u{7}SECRET\u{7}SUFFIX";
+        let mut raw = "x".repeat(8_000);
+        raw.push_str(&raw_secret.repeat(50));
+        raw.push_str(&"y".repeat(8_000));
         let mut text = "x".repeat(8_000);
         text.push_str(&secret.repeat(50));
         text.push_str(&"y".repeat(8_000));
@@ -947,7 +949,7 @@ mod tests {
             "s1",
             Some("native-pages"),
             "2024-01-01",
-            &[("user", &text)],
+            &[("user", &raw)],
         )
         .await;
         publish(&history, "pages", &[("User", &text)]).await;
@@ -957,14 +959,18 @@ mod tests {
         let mut large = "x".repeat(40_000 - 6 * 1024 - 5);
         let secret_at = large.len();
         large.push_str(secret);
-        large.push_str(&"y".repeat(40_000 - large.len()));
+        let tail = "y".repeat(40_000 - large.len());
+        large.push_str(&tail);
+        let mut raw_large = "x".repeat(40_000 - 6 * 1024 - 5);
+        raw_large.push_str(raw_secret);
+        raw_large.push_str(&tail);
         conversation(
             &history,
             "seed",
             "s2",
             Some("native-seed"),
             "2024-01-01",
-            &[("user", &large)],
+            &[("user", &raw_large)],
         )
         .await;
         publish(&history, "seed", &[("User", &large)]).await;
@@ -987,6 +993,16 @@ mod tests {
                 .unwrap();
             assert!(!page.text.contains("PREFIX"), "{}", page.text);
             assert!(!page.text.contains("SUFFIX"), "{}", page.text);
+            if pages == 0 {
+                assert_eq!(json_len(&page.text) - 2, 8192);
+                let cut = page.cursor.byte_offset as usize;
+                assert!(
+                    mask.spans(&text)
+                        .into_iter()
+                        .any(|(start, end)| start < cut && cut < end),
+                    "source cut {cut} outside a known span"
+                );
+            }
             pages += 1;
             cursor = page.cursor;
             if cursor.position == 1 {
@@ -997,10 +1013,13 @@ mod tests {
         assert!(snapshot.valid(&pages_source, &cursor).await.unwrap());
 
         let seeded = snapshot
-            .seed(&source("seed", 1, large.len() as i64), &mask)
+            .seed(&source("seed", 1, large.len() as i64))
             .await
             .unwrap();
-        assert_eq!(seeded.byte_offset, secret_at as i64);
+        let expected = large.ceil_char_boundary(large.len() - 6 * 1024);
+        assert_eq!(seeded.byte_offset, expected as i64);
+        assert!(seeded.byte_offset as usize > secret_at);
+        assert!((seeded.byte_offset as usize) < secret_at + secret.len());
         let page = snapshot
             .page(
                 &source("seed", 1, large.len() as i64),
@@ -1017,11 +1036,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            page.text.starts_with("User (continued): [REDACTED]"),
-            "{}",
-            page.text
-        );
+        assert!(page.text.starts_with("User (continued): "), "{}", page.text);
         assert!(!page.text.contains("PREFIX"), "{}", page.text);
         assert!(!page.text.contains("SUFFIX"), "{}", page.text);
         assert!(
@@ -1048,6 +1063,80 @@ mod tests {
         let shaped = growth.shape(&format!("{}ABCDEF", "x".repeat(74)), 80);
         assert!(shaped.len() <= 80, "{}", shaped.len());
         assert!(!shaped.contains("ABCDEF"), "{shaped}");
+    }
+
+    #[test]
+    fn mask_spans_union_self_overlapping_matches() {
+        let mask = SummaryMask::new(&["ababa".into()]);
+        assert_eq!(mask.spans("abababa"), vec![(0, 7)]);
+        let masked = mask.mask_row("abababa");
+        assert_eq!(masked.len(), 7);
+        assert!(!masked.contains("ababa"), "{masked}");
+
+        let pattern = SummaryMask::new(&[]);
+        let row = format!(
+            "before -----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY----- after",
+            "a".repeat(10)
+        );
+        let withheld = pattern.mask_row(&row);
+        assert_eq!(withheld.len(), row.len());
+        assert!(withheld.chars().all(|ch| ch == ' '), "{withheld}");
+    }
+
+    #[tokio::test]
+    async fn multibyte_mask_cuts_only_at_source_boundaries() {
+        let scratch = Scratch::new("masked-multibyte");
+        let history = database(&scratch).await;
+        let secret = "🙂🙂🙂🙂";
+        let mut text = "x".repeat(8_000);
+        text.push_str(&secret.repeat(100));
+        text.push_str(&"y".repeat(8_000));
+        conversation(
+            &history,
+            "multibyte",
+            "s1",
+            Some("native-multibyte"),
+            "2024-01-01",
+            &[("user", &text)],
+        )
+        .await;
+        publish(&history, "multibyte", &[("User", &text)]).await;
+
+        let mask = SummaryMask::new(&[secret.into()]);
+        let source = source("multibyte", 1, text.len() as i64);
+        let mut snapshot = history.reader().summary_snapshot().await.unwrap();
+        let mut cursor = SummaryCursor {
+            position: 0,
+            byte_offset: 0,
+            prefix_hash: String::new(),
+            message_hash: String::new(),
+        };
+        let mut pages = 0;
+        loop {
+            let page = snapshot
+                .page(&source, &cursor, 1, 8192, &mask)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!page.text.contains(secret), "{}", page.text);
+            assert!(text.is_char_boundary(page.cursor.byte_offset as usize));
+            if pages == 0 {
+                let cut = page.cursor.byte_offset as usize;
+                assert!(
+                    mask.spans(&text)
+                        .into_iter()
+                        .any(|(start, end)| start < cut && cut < end)
+                );
+            }
+            pages += 1;
+            cursor = page.cursor;
+            if cursor.position == 1 {
+                break;
+            }
+            assert!(pages < 10, "page cursor stalled");
+        }
+        assert!(pages > 1);
+        assert!(snapshot.valid(&source, &cursor).await.unwrap());
     }
 
     #[tokio::test]
@@ -1097,7 +1186,7 @@ mod tests {
             Some(normalised.as_str())
         );
         let seeded = snapshot
-            .seed(&source("large", 1, large.len() as i64), &mask)
+            .seed(&source("large", 1, large.len() as i64))
             .await
             .unwrap();
         assert_eq!(seeded.origin, "partial");
@@ -1153,7 +1242,7 @@ mod tests {
                 .summary_snapshot()
                 .await
                 .unwrap()
-                .seed(&source("large", 1, large.len() as i64), &mask)
+                .seed(&source("large", 1, large.len() as i64))
                 .await,
             Err(crate::Error::Verification(_))
         ));

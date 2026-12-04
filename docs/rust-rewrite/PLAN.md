@@ -367,11 +367,13 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   clipping, masking the shaped value and applying the cap again. Do the same to
   returned memory, summary, status and title; reject an empty summary with a
   fixed message that never quotes content.
-- Mask whole prepared rows at equal byte length before page slicing, and move a
-  partial seed offset to the containing span start. Original projection bytes,
-  hashes, logical source offsets and append revalidation stay intact while a
-  value cannot straddle two pages or the seed edge. Above a bounded match count
-  the whole row is withheld.
+- Mask whole prepared rows at equal byte length before page slicing. Keep the
+  seed's original char-boundary offset; whole-row masking makes an offset
+  inside a span safe. Page cuts land only on the original normalised row's
+  UTF-8 boundaries, and known spans union self-overlapping matches. Original
+  projection bytes, hashes, logical source offsets and append revalidation
+  stay intact. Above a bounded match count, or when a pattern-only match
+  remains outside known spans, withhold the whole row.
 - After final masking, check the full runner envelope, system prompt and
   escaped page budget. Over-budget output fails closed with no batch or save
   and no cursor advancement. A stable over-budget slice needs admission-side

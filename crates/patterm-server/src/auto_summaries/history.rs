@@ -184,7 +184,7 @@ impl<'a> AutoSummaryHistory<'a> {
         mask: &SummaryMask,
     ) -> laravel::Result<Option<SummaryBatch>> {
         let mut snapshot = self.snapshot().await?;
-        let Some(thread) = snapshot.load(identity, mask).await? else {
+        let Some(thread) = snapshot.load(identity).await? else {
             return Ok(None);
         };
         snapshot.batch(&thread, context, mask).await
@@ -218,18 +218,14 @@ impl<'a> AutoSummaryHistory<'a> {
 
     /// Resets coverage to the beginning, or resumes a previous rebuild from
     /// its bounded tail, then exposes the rebuild up to the current end.
-    pub async fn rebuild(
-        &self,
-        identity: &SummaryIdentity<'_>,
-        mask: &SummaryMask,
-    ) -> laravel::Result<()> {
+    pub async fn rebuild(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
         let source = loop {
             let mut snapshot = self.snapshot().await?;
             let source = snapshot
                 .source(identity)
                 .await?
                 .ok_or_else(history_not_ready)?;
-            if snapshot.state(identity, &source, mask).await?.is_some() {
+            if snapshot.state(identity, &source).await?.is_some() {
                 break source;
             }
         };
@@ -360,12 +356,11 @@ impl SummarySnapshot<'_> {
     pub async fn load(
         &mut self,
         identity: &SummaryIdentity<'_>,
-        mask: &SummaryMask,
     ) -> laravel::Result<Option<SummaryThread>> {
         let Some(source) = self.source(identity).await? else {
             return Ok(None);
         };
-        let Some(state) = self.state(identity, &source, mask).await? else {
+        let Some(state) = self.state(identity, &source).await? else {
             return Ok(None);
         };
         Ok(Some(SummaryThread { source, state }))
@@ -378,12 +373,11 @@ impl SummarySnapshot<'_> {
         &mut self,
         identity: &SummaryIdentity<'_>,
         source: &SummarySource,
-        mask: &SummaryMask,
     ) -> laravel::Result<Option<SummaryState>> {
         let state = match self.read_state(identity.project_id, source).await? {
             Some(state) => state,
             None => {
-                let seed = self.history()?.seed(source, mask).await?;
+                let seed = self.history()?.seed(source).await?;
                 self.insert_state(identity.project_id, source, &seed)
                     .await?;
                 self.read_state(identity.project_id, source)

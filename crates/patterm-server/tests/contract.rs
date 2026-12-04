@@ -2055,7 +2055,7 @@ async fn auto_summary_history_round_trip() {
         };
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity, &no_mask())
+            .load(&identity)
             .await
             .expect("load")
             .expect("one conversation");
@@ -2117,7 +2117,7 @@ async fn auto_summary_history_round_trip() {
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let saved_thread = snapshot
-            .load(&identity, &no_mask())
+            .load(&identity)
             .await
             .expect("load")
             .expect("current snapshot");
@@ -2130,17 +2130,11 @@ async fn auto_summary_history_round_trip() {
         change_summary_prefix(&database, "summary-conversation", 1, "changed").await;
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        assert!(
-            snapshot
-                .load(&identity, &no_mask())
-                .await
-                .expect("load")
-                .is_none()
-        );
+        assert!(snapshot.load(&identity).await.expect("load").is_none());
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let stale_thread = snapshot
-            .load(&identity, &no_mask())
+            .load(&identity)
             .await
             .expect("load")
             .expect("stale snapshot");
@@ -2156,14 +2150,11 @@ async fn auto_summary_history_round_trip() {
                 .is_none()
         );
 
-        summary
-            .rebuild(&identity, &no_mask())
-            .await
-            .expect("rebuild");
+        summary.rebuild(&identity).await.expect("rebuild");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let rebuilt_thread = snapshot
-            .load(&identity, &no_mask())
+            .load(&identity)
             .await
             .expect("load")
             .expect("current snapshot");
@@ -2180,7 +2171,7 @@ async fn auto_summary_history_round_trip() {
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let paused_thread = snapshot
-            .load(&identity, &no_mask())
+            .load(&identity)
             .await
             .expect("load")
             .expect("current snapshot");
@@ -2198,7 +2189,7 @@ async fn auto_summary_history_round_trip() {
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         assert!(
             !snapshot
-                .load(&identity, &no_mask())
+                .load(&identity)
                 .await
                 .expect("load")
                 .expect("current snapshot")
@@ -2217,7 +2208,7 @@ async fn auto_summary_history_round_trip() {
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let large_thread = snapshot
-            .load(&large_identity, &no_mask())
+            .load(&large_identity)
             .await
             .expect("load")
             .expect("large conversation");
@@ -2532,20 +2523,17 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
         };
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity, &no_mask())
+            .load(&identity)
             .await
             .expect("load")
             .expect("empty conversation");
         assert_eq!(thread.source().message_count, 0);
         drop(snapshot);
-        summary
-            .rebuild(&identity, &no_mask())
-            .await
-            .expect("rebuild");
+        summary.rebuild(&identity).await.expect("rebuild");
 
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let rebuilt = snapshot
-            .load(&identity, &no_mask())
+            .load(&identity)
             .await
             .expect("load")
             .expect("rebuilt conversation");
@@ -2562,7 +2550,7 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
         .await;
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity, &no_mask())
+            .load(&identity)
             .await
             .expect("load")
             .expect("appended conversation");
@@ -2587,7 +2575,7 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
         .expect("carried zero");
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity, &no_mask())
+            .load(&identity)
             .await
             .expect("load")
             .expect("carried zero conversation");
@@ -2667,7 +2655,7 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
         // Two WAL snapshots overlap: A keeps the old project's prose, while a
         // second writer relinks the conversation and replaces its message.
         let mut a = summary.snapshot().await.expect("snapshot");
-        assert!(a.load(&old, &no_mask()).await.expect("load").is_some());
+        assert!(a.load(&old).await.expect("load").is_some());
         let mut history_a = history
             .reader()
             .summary_snapshot()
@@ -2696,7 +2684,7 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
                 .as_deref(),
             Some("Old project prose")
         );
-        assert!(a.load(&old, &no_mask()).await.expect("load").is_some());
+        assert!(a.load(&old).await.expect("load").is_some());
         assert!(
             summary
                 .prepare(&old, SummaryContext::default(), &no_mask())
@@ -3033,7 +3021,7 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
         // A resolves the thread at one row and keeps the pool's only reader.
         let mut a = summary.snapshot().await.expect("snapshot");
         let a_thread = a
-            .load(&identity, &no_mask())
+            .load(&identity)
             .await
             .expect("load")
             .expect("race conversation");
@@ -3055,12 +3043,12 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
 
         // A sees app position 2 against its one-row snapshot. It must abandon the
         // superseded read and leave B's valid cursor untouched.
-        assert!(a.load(&identity, &no_mask()).await.expect("load").is_none());
+        assert!(a.load(&identity).await.expect("load").is_none());
         drop(a);
 
         let mut check = summary.snapshot().await.expect("snapshot");
         let current_thread = check
-            .load(&identity, &no_mask())
+            .load(&identity)
             .await
             .expect("load")
             .expect("race conversation");
