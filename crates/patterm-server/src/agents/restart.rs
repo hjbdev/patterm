@@ -242,6 +242,7 @@ async fn restart(
             Ok(())
         })
         .await?;
+    crate::search::reindex_session(&launched.session_id).await;
     timers
         .transfer_owner(&[process_id.to_owned()], &launched.process_id)
         .await?;

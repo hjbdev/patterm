@@ -595,6 +595,9 @@ impl Agents {
                 if let Ok(updated) = updated
                     && updated.rows_affected() > 0
                 {
+                    if let Some(session_id) = agents.session_of(&process_id) {
+                        crate::search::reindex_session(&session_id).await;
+                    }
                     let _ =
                         super::changed(&[patterm_protocol::changes::ChangeTopic::Workbench]).await;
                 }

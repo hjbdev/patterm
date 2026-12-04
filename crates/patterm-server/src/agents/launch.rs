@@ -114,6 +114,9 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
         .filter(|name| !name.is_empty())
         .map_or_else(|| display_name(&plan.harness).to_owned(), str::to_owned);
     let registered = register(&plan, &identity, &name).await?;
+    // Off the launch's path, as the TypeScript launcher's setImmediate was.
+    let indexed = registered.session_id.clone();
+    laravel::task::spawn(async move { crate::search::reindex_session(&indexed).await });
     let launched = Launched {
         session_id: registered.session_id.clone(),
         process_id: registered.process_id.clone(),
@@ -614,6 +617,8 @@ async fn record_started(
         .bind(&launched.session_id)
         .statement()
         .await?;
+    // The resume ID and its status are indexed.
+    crate::search::reindex_session(&launched.session_id).await;
     Ok(())
 }
 

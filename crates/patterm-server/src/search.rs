@@ -257,6 +257,45 @@ pub async fn index_session(session_id: &str) -> laravel::Result<()> {
     replace("session", session_id, &artifacts).await
 }
 
+/// Re-indexes a session after a write that has committed. A failure never
+/// fails the write: it's recorded on the timeline as `session.index_failed`,
+/// as the TypeScript launcher did.
+pub async fn reindex_session(session_id: &str) {
+    let Err(error) = index_session(session_id).await else {
+        return;
+    };
+    tracing::warn!(session = session_id, %error, "a session could not be indexed for search");
+    let recorded = async {
+        #[derive(db::FromRow)]
+        struct Owner {
+            project_id: String,
+            process_id: Option<String>,
+        }
+        let owner = db::connection(APP_READ)?
+            .query("select project_id, process_id from sessions where id = ?")
+            .bind(session_id)
+            .select_one_as::<Owner>()
+            .await?;
+        crate::timeline::TimelineEvent {
+            event_type: "session.index_failed",
+            project_id: owner.as_ref().map(|owner| owner.project_id.as_str()),
+            session_id: Some(session_id),
+            process_id: owner.as_ref().and_then(|owner| owner.process_id.as_deref()),
+            actor: &crate::timeline::Actor {
+                kind: crate::timeline::ActorKind::System,
+                id: None,
+            },
+            metadata: serde_json::json!({ "error": error.to_string() }),
+        }
+        .append()
+        .await
+    }
+    .await;
+    if let Err(error) = recorded {
+        tracing::warn!(session = session_id, %error, "a failed session index could not be recorded");
+    }
+}
+
 /// Indexes one timeline event; [`crate::timeline::TimelineEvent::append`]
 /// calls it.
 pub async fn index_timeline_event(event_id: &str) -> laravel::Result<()> {
@@ -334,8 +373,11 @@ struct SessionRow {
     project_id: String,
     harness: Option<String>,
     session_role: String,
+    resume_id: Option<String>,
+    resume_status: Option<String>,
     cwd: Option<String>,
     last_title: Option<String>,
+    last_summary: Option<String>,
 }
 
 async fn session_artifacts(session_id: Option<&str>) -> laravel::Result<Vec<Artifact>> {
@@ -344,7 +386,9 @@ async fn session_artifacts(session_id: Option<&str>) -> laravel::Result<Vec<Arti
         match session_id {
             Some(id) => connection
                 .query(
-                    "select id, project_id, harness, session_role, cwd, last_title from sessions
+                    "select id, project_id, harness, session_role, resume_id, resume_status, cwd,
+                       last_title, last_summary
+                     from sessions
                      where id = ?",
                 )
                 .bind(id)
@@ -352,7 +396,9 @@ async fn session_artifacts(session_id: Option<&str>) -> laravel::Result<Vec<Arti
                 .await?,
             None => connection
                 .query(
-                    "select id, project_id, harness, session_role, cwd, last_title from sessions",
+                    "select id, project_id, harness, session_role, resume_id, resume_status, cwd,
+                       last_title, last_summary
+                     from sessions",
                 )
                 .select_as::<SessionRow>()
                 .await?,
@@ -360,13 +406,14 @@ async fn session_artifacts(session_id: Option<&str>) -> laravel::Result<Vec<Arti
     Ok(rows
         .into_iter()
         .map(|row| {
-            // The TypeScript server's order: harness, session_role,
-            // resume_id, resume_status, cwd, last_summary. The resume
-            // columns and last_summary join with M4's migration.
+            // The TypeScript server's order.
             let body = [
                 row.harness.as_deref(),
                 Some(row.session_role.as_str()),
+                row.resume_id.as_deref(),
+                row.resume_status.as_deref(),
                 row.cwd.as_deref(),
+                row.last_summary.as_deref(),
             ]
             .into_iter()
             .flatten()
