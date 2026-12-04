@@ -460,14 +460,15 @@ async fn record_started(
 }
 
 /// Marks an agent's rows ended: `failed` when it never started, `exited`
-/// when it stopped.
+/// or `stopped` when it ended. A process already ended keeps its status.
 pub async fn ended(launched: &Launched, status: &str, error: Option<&str>) -> laravel::Result<()> {
     let now = now_iso();
     db::connection(APP)?
         .transaction(async |tx| {
             tx.query(
                 "update processes set status = ?, activity = 'idle', asking = null,
-                   turn_started_at = null, exited_at = ?, updated_at = ? where id = ?",
+                   turn_started_at = null, exited_at = ?, updated_at = ?
+                 where id = ? and status = 'running'",
             )
             .bind(status)
             .bind(&now)

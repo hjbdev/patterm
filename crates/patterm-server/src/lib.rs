@@ -94,6 +94,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(agents::Agents::default());
             app.instance(mcp::permissions::Approvals::default());
             app.instance(agents::requests::ParentRequests::default());
+            app.instance(agents::restart::Restarts::default());
             app.instance(uploads::Uploads::new(&config.data_dir));
             app.instance(agents::files::WorktreeFiles::default());
             app.instance(harnesses::models::ModelCatalog::default());

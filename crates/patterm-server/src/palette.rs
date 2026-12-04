@@ -139,6 +139,20 @@ pub async fn run(
             ..CommandResult::default()
         });
     }
+    if id == "app:restart-agents" {
+        if !confirmed {
+            return Err(refused("Confirm restarting the agents first"));
+        }
+        let result = laravel::resolve::<crate::agents::restart::Restarts>()
+            .await?
+            .restart_all(terminals)
+            .await?;
+        return Ok(CommandResult {
+            refresh: true,
+            message: Some(restart_all_message(&result)),
+            ..CommandResult::default()
+        });
+    }
     if let Some(rest) = id.strip_prefix("process:") {
         return run_process_command(terminals, rest, &request.input, confirmed).await;
     }
@@ -769,4 +783,40 @@ fn decode(part: &str) -> laravel::Result<String> {
 
 fn refused(message: &str) -> laravel::Error {
     laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.to_owned())
+}
+
+fn restart_all_message(result: &patterm_protocol::agents::AgentsRestarted) -> String {
+    let count = |n: usize, noun: &str| {
+        if n == 1 {
+            format!("1 {noun}")
+        } else {
+            format!("{n} {noun}s")
+        }
+    };
+    let working = result
+        .skipped
+        .iter()
+        .filter(|item| item.reason == "working")
+        .count();
+    let failed: Vec<String> = result
+        .skipped
+        .iter()
+        .filter(|item| item.reason != "working")
+        .map(|item| format!("{} ({})", item.name, item.reason))
+        .collect();
+    let mut parts = vec![format!(
+        "Restarted {}",
+        count(result.restarted.len(), "agent")
+    )];
+    if working > 0 {
+        parts.push(format!("{working} still working"));
+    }
+    if !failed.is_empty() {
+        parts.push(format!(
+            "{} could not restart: {}",
+            failed.len(),
+            failed.join("; ")
+        ));
+    }
+    parts.join(" · ")
 }

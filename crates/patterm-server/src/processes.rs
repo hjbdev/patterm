@@ -390,6 +390,15 @@ async fn relaunch(
 /// Stops a process's terminal; it stays listed with its scrollback. A
 /// restart that swaps in a fresh terminal meanwhile is stopped in turn.
 pub async fn stop(terminals: &Terminals, process_id: &str) -> laravel::Result<StoppedProcess> {
+    let found = find(process_id).await?;
+    if found.is_agent() {
+        // An Integrated agent's host stops it; it has no terminal.
+        agents().await?.stop(&found.id).await?;
+        return Ok(StoppedProcess {
+            process_id: found.id,
+            status: ProcessStatus::Stopped,
+        });
+    }
     for _ in 0..3 {
         let row = command_row(process_id).await?;
         if !row.running() {
@@ -452,14 +461,20 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
         family.extend(children);
     }
     family.retain(|process| seen.remove(&process.id));
-    if let Some(agent) = family
-        .iter()
-        .find(|process| process.is_agent() && process.running())
-    {
-        return Err(is_agent(&agent.id));
-    }
-    for process in family.iter().filter(|process| process.running()) {
-        if let Some(pty) = &process.pty_process_id {
+    let agents = agents().await?;
+    // A stop that fails leaves every row as it was: a live host that
+    // refused to stop is never marked closed.
+    for process in &family {
+        if process.is_agent() {
+            if process.running() {
+                agents.stop(&process.id).await?;
+            } else if let Err(error) = agents.stop_if_live(&process.id).await {
+                // A host can outlive an agent wrongly marked ended.
+                tracing::debug!(process_id = process.id, %error, "an ended agent's host would not stop");
+            }
+        } else if process.running()
+            && let Some(pty) = &process.pty_process_id
+        {
             terminals.stop(pty).await.map_err(HostError::into_http)?;
         }
     }
@@ -483,6 +498,13 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
                 .bind(id)
                 .statement()
                 .await?;
+                tx.query(
+                    "update sessions set exited_at = coalesce(exited_at, ?) where process_id = ?",
+                )
+                .bind(&now)
+                .bind(id)
+                .statement()
+                .await?;
                 let pty: Option<Option<String>> = tx
                     .query("select pty_process_id from processes where id = ?")
                     .bind(id)
@@ -493,8 +515,17 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
             Ok(current)
         })
         .await?;
+    // Closing a process dismisses everything it asked for.
     for id in &ids {
-        crate::context::todos::release_process_leases(id).await?;
+        crate::notifications::resolve(crate::notifications::Selection {
+            ids: &[],
+            process_id: Some(id),
+            session_id: None,
+            all: false,
+            kinds: &[],
+            dedupe_key: None,
+        })
+        .await?;
     }
     changed(&[ChangeTopic::Workbench, ChangeTopic::Context]).await?;
     for (process, pty) in family.iter().zip(current) {
@@ -960,4 +991,8 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+async fn agents() -> laravel::Result<std::sync::Arc<crate::agents::Agents>> {
+    Ok(laravel::resolve::<crate::agents::Agents>().await?.into())
 }

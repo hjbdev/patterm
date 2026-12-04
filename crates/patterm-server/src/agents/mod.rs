@@ -15,6 +15,7 @@ pub mod files;
 pub mod launch;
 pub mod prompts;
 pub mod requests;
+pub mod restart;
 pub mod socket;
 pub mod start;
 
@@ -115,7 +116,8 @@ impl Agents {
                 None => {
                     // The host and its native process are gone; the agent can
                     // be resumed from its conversation.
-                    self.exited(&row.session_id, &row.process_id, None).await?;
+                    self.exited(&row.session_id, &row.process_id, "exited", None)
+                        .await?;
                 }
             }
         }
@@ -452,8 +454,13 @@ impl Agents {
         let Some(process_id) = process_id else {
             return Ok(());
         };
-        self.exited(&info.session_id, &process_id, info.failure.as_deref())
-            .await
+        self.exited(
+            &info.session_id,
+            &process_id,
+            "exited",
+            info.failure.as_deref(),
+        )
+        .await
     }
 
     /// Marks an agent whose CLI ended. Its conversation stays resumable.
@@ -461,6 +468,7 @@ impl Agents {
         &self,
         session_id: &str,
         process_id: &str,
+        status: &str,
         failure: Option<&str>,
     ) -> laravel::Result<()> {
         self.forget(session_id);
@@ -480,11 +488,7 @@ impl Agents {
         };
         launch::ended(
             &launched,
-            if failure.is_some() {
-                "failed"
-            } else {
-                "exited"
-            },
+            if failure.is_some() { "failed" } else { status },
             failure,
         )
         .await
@@ -625,15 +629,39 @@ impl Agents {
         self.resync(process_id).await;
     }
 
-    /// Stops an agent's CLI. Its rows end; the conversation stays resumable.
+    /// Stops an agent's CLI and marks it `stopped`; the conversation stays
+    /// resumable. A host that refuses to stop leaves the agent running. An
+    /// agent with no live session only has its rows ended.
     pub async fn stop(&self, process_id: &str) -> laravel::Result<()> {
-        let session_id = self.live(process_id)?;
-        laravel::resolve::<Harnesses>()
-            .await?
-            .stop(&session_id)
-            .await
-            .map_err(host_error)?;
-        self.exited(&session_id, process_id, None).await
+        if let Some(session_id) = self.session_of(process_id) {
+            laravel::resolve::<Harnesses>()
+                .await?
+                .stop(&session_id)
+                .await
+                .map_err(host_error)?;
+            return self.exited(&session_id, process_id, "stopped", None).await;
+        }
+        let session_id: Option<String> = db::connection(APP_READ)?
+            .query(
+                "select id from sessions where process_id = ?
+                 order by exited_at is null desc, started_at desc limit 1",
+            )
+            .bind(process_id)
+            .scalar()
+            .await?;
+        match session_id {
+            Some(session_id) => self.exited(&session_id, process_id, "stopped", None).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Stops an agent's CLI if a host still holds it, as when closing an
+    /// agent already marked ended.
+    pub async fn stop_if_live(&self, process_id: &str) -> laravel::Result<()> {
+        match self.session_of(process_id) {
+            Some(_) => self.stop(process_id).await,
+            None => Ok(()),
+        }
     }
 }
 

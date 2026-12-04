@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use patterm_protocol::agents::{
     AgentCommand, AgentConfigure, AgentConversation, AgentFormReply, AgentGoal,
-    AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentSend, AgentSent,
-    AgentSubscribe, AgentSubscribed, AgentTask, FormChoice, GoalChoice, PermissionChoice,
-    QueueAction,
+    AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentRestart,
+    AgentSend, AgentSent, AgentSubscribe, AgentSubscribed, AgentTask, FormChoice, GoalChoice,
+    PermissionChoice, QueueAction,
 };
 use patterm_protocol::harness_host::{Command, FormAction, GoalAction, PermissionReply};
 use serde_json::{Value, json};
@@ -185,6 +185,23 @@ pub fn register(operations: &mut Operations) {
                 )
                 .await
                 .map(|()| ok())
+        },
+    );
+    operations.add(
+        "patterm:agent:restart",
+        Lane::Ordered,
+        Access::Controller,
+        async |_caller: Caller, request: AgentRestart| {
+            let terminals = laravel::resolve::<crate::terminals::Terminals>().await?;
+            laravel::resolve::<super::restart::Restarts>()
+                .await?
+                .restart(
+                    &terminals,
+                    &request.process_id,
+                    &request.project_id,
+                    request.force,
+                )
+                .await
         },
     );
     operations.add(

@@ -280,6 +280,54 @@ pub struct AgentTask {
     pub task_id: String,
 }
 
+/// `patterm:agent:restart`: resume a top-level agent's conversation in a
+/// new process. A turn in progress needs `force`.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentRestart {
+    pub process_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub force: bool,
+}
+
+/// The agent that replaced a restarted one.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentRestarted {
+    pub session_id: String,
+    pub process_id: String,
+    pub harness: String,
+    pub name: String,
+    pub replaced_process_id: String,
+}
+
+/// `patterm:agents:restart-all`: every idle top-level agent restarted.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentsRestarted {
+    pub restarted: Vec<AgentRestartedEntry>,
+    /// Working agents keep their turn; failures name the reason.
+    pub skipped: Vec<AgentRestartSkipped>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentRestartedEntry {
+    pub from: String,
+    pub to: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentRestartSkipped {
+    pub process_id: String,
+    pub name: String,
+    pub reason: String,
+}
+
 /// `GET /api/agents/{process_id}/tasks/{task_id}/output`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[ts(export_to = "agents.ts")]

@@ -178,11 +178,12 @@ async fn directory(project_id: &str, worktree_id: Option<&str>) -> laravel::Resu
 
 /// Ends an agent whose start failed after its CLI came up.
 async fn abandon(agents: &Arc<Agents>, launched: &Launched, error: &str) {
-    if let Err(stop) = agents.stop(&launched.process_id).await {
-        tracing::debug!(%stop, process = launched.process_id, "a failed agent could not be stopped");
-    }
+    // Marked failed first: the stop then leaves the status alone.
     if let Err(end) = launch::ended(launched, "failed", Some(error)).await {
         tracing::warn!(%end, process = launched.process_id, "a failed agent's rows could not be ended");
+    }
+    if let Err(stop) = agents.stop(&launched.process_id).await {
+        tracing::debug!(%stop, process = launched.process_id, "a failed agent could not be stopped");
     }
 }
 

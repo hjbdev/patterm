@@ -39,6 +39,21 @@ export type AgentQueueUpdate = { process_id: string, message_id: string, action:
 export type AgentRequest = { process_id: string, };
 
 /**
+ * `patterm:agent:restart`: resume a top-level agent's conversation in a
+ * new process. A turn in progress needs `force`.
+ */
+export type AgentRestart = { process_id: string, project_id: string, force?: boolean, };
+
+export type AgentRestartSkipped = { process_id: string, name: string, reason: string, };
+
+/**
+ * The agent that replaced a restarted one.
+ */
+export type AgentRestarted = { session_id: string, process_id: string, harness: string, name: string, replaced_process_id: string, };
+
+export type AgentRestartedEntry = { from: string, to: string, name: string, };
+
+/**
  * `patterm:agent:send`. `message_id` makes a retry safe: the same id with
  * the same content is answered, not sent twice.
  */
@@ -72,6 +87,15 @@ controlling: boolean, conversation?: AgentConversation,
 snapshot_error?: string, };
 
 export type AgentTask = { process_id: string, task_id: string, };
+
+/**
+ * `patterm:agents:restart-all`: every idle top-level agent restarted.
+ */
+export type AgentsRestarted = { restarted: Array<AgentRestartedEntry>,
+/**
+ * Working agents keep their turn; failures name the reason.
+ */
+skipped: Array<AgentRestartSkipped>, };
 
 /**
  * Events for a conversation a client subscribes to. `resync`: the epoch

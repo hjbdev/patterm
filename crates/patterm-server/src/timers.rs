@@ -467,6 +467,64 @@ impl Timers {
         Ok(())
     }
 
+    /// Pauses a process's pending timers while it is replaced, so none
+    /// fires into the gap. Returns the IDs to resume once the replacement
+    /// owns them.
+    pub async fn hold_owner(&self, process_id: &str) -> laravel::Result<Vec<String>> {
+        let held: Vec<String> = lock(&self.state)
+            .timers
+            .iter()
+            .filter(|entry| {
+                entry.saved.timer.owner_process_id.as_deref() == Some(process_id)
+                    && entry.saved.timer.status == TimerStatus::Pending
+            })
+            .map(|entry| entry.saved.timer.id.clone())
+            .collect();
+        for id in &held {
+            self.pause(id).await?;
+        }
+        Ok(held)
+    }
+
+    /// Resumes timers [`Timers::hold_owner`] paused.
+    pub async fn release(&self, timer_ids: &[String]) -> laravel::Result<()> {
+        for id in timer_ids {
+            self.resume(id).await?;
+        }
+        Ok(())
+    }
+
+    /// Pending callbacks of replaced processes go to the process replacing
+    /// them.
+    pub async fn transfer_owner(&self, from: &[String], to: &str) -> laravel::Result<()> {
+        let moved: Vec<Saved> = {
+            let mut state = lock(&self.state);
+            state
+                .timers
+                .iter_mut()
+                .filter(|entry| {
+                    entry
+                        .saved
+                        .timer
+                        .owner_process_id
+                        .as_ref()
+                        .is_some_and(|owner| from.contains(owner))
+                })
+                .map(|entry| {
+                    entry.saved.timer.owner_process_id = Some(to.to_owned());
+                    entry.saved.clone()
+                })
+                .collect()
+        };
+        for saved in &moved {
+            persist(saved).await?;
+        }
+        if !moved.is_empty() {
+            changed().await?;
+        }
+        Ok(())
+    }
+
     pub async fn pause(&self, timer_id: &str) -> laravel::Result<()> {
         let saved = {
             let mut state = lock(&self.state);
