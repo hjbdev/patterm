@@ -271,6 +271,9 @@ Common to every request, so they come in Part A.
     refused.
   - One hello of at most 4 KiB. A larger one or a second is a protocol
     error and closes 4000. Nothing is charged past the bounds.
+  - Binary terminal frames (Part B) are charged like events, from receipt
+    until handled. Past a bound one is dropped unread, and the originating
+    host's terminal resyncs at the `frame_seq` gap.
 - **Deadlines.** A request carries the caller's timeout in `timeout_ms`:
   20 s for reads, 30 s for messages and relays, 60 s for uploads. Its clock
   starts at receipt. A request still waiting when its deadline passes gets

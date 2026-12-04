@@ -105,9 +105,7 @@ pub async fn api(peers: &Peers, caller: &PeerCaller, params: Value) -> laravel::
     }
     let query = request.query.unwrap_or_default();
     let query_value = Value::Object(query.clone());
-    if ids::routes_onward(&query_value)
-        || request.body.as_ref().is_some_and(ids::routes_onward)
-    {
+    if ids::routes_onward(&query_value) || request.body.as_ref().is_some_and(ids::routes_onward) {
         return Err(bad_request(ONWARD));
     }
     run_route(peers, caller, &method, &path, &query, request.body).await
@@ -175,7 +173,12 @@ async fn run_route(
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), crate::pairing::MAX_FRAME_BYTES)
         .await
-        .map_err(|_| laravel::abort_with(StatusCode::INSUFFICIENT_STORAGE, "The reply is too large to relay"))?;
+        .map_err(|_| {
+            laravel::abort_with(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "The reply is too large to relay",
+            )
+        })?;
     let value: Value = if bytes.is_empty() {
         Value::Null
     } else {
@@ -188,7 +191,10 @@ async fn run_route(
         let message = value["message"]
             .as_str()
             .or_else(|| value["error"].as_str())
-            .map_or_else(|| format!("Request failed ({})", status.as_u16()), str::to_owned);
+            .map_or_else(
+                || format!("Request failed ({})", status.as_u16()),
+                str::to_owned,
+            );
         return Err(laravel::abort_with(status, message));
     }
     // A fault here was reported where it happened, by the route; the other
@@ -202,7 +208,12 @@ pub async fn socket(peers: &Peers, caller: &PeerCaller, params: Value) -> larave
     run_socket(peers, caller, &request.op, request.args).await
 }
 
-async fn run_socket(peers: &Peers, caller: &PeerCaller, op: &str, args: Value) -> laravel::Result<Value> {
+async fn run_socket(
+    peers: &Peers,
+    caller: &PeerCaller,
+    op: &str,
+    args: Value,
+) -> laravel::Result<Value> {
     if allowlist::operation_seam(op) {
         return Err(laravel::abort_with(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -240,7 +251,10 @@ fn peer_client(peers: &Peers, sockets: &Sockets, caller: &PeerCaller) -> laravel
         return Ok(*client);
     }
     if peers.generation(&caller.host_id) != Some(caller.generation) {
-        return Err(laravel::abort_with(StatusCode::CONFLICT, "The link closed."));
+        return Err(laravel::abort_with(
+            StatusCode::CONFLICT,
+            "The link closed.",
+        ));
     }
     let (client, inbox) = sockets.connect_peer();
     inner
@@ -363,6 +377,8 @@ pub async fn tool(peers: &Peers, caller: &PeerCaller, params: Value) -> laravel:
                     "worktree" => "worktree_id",
                     "sha256" => "sha256",
                     "server" | "label" => "id",
+                    "routine" => "routine_id",
+                    "run" => "run_id",
                     other => other,
                 };
                 match arguments.remove(key)? {
@@ -379,7 +395,15 @@ pub async fn tool(peers: &Peers, caller: &PeerCaller, params: Value) -> laravel:
             if matches!(method, "GET" | "DELETE") {
                 run_route(peers, caller, method, &path, &arguments, None).await
             } else {
-                run_route(peers, caller, method, &path, &Map::new(), Some(Value::Object(arguments))).await
+                run_route(
+                    peers,
+                    caller,
+                    method,
+                    &path,
+                    &Map::new(),
+                    Some(Value::Object(arguments)),
+                )
+                .await
             }
         }
     }

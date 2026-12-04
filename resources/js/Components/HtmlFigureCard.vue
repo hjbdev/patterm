@@ -130,7 +130,7 @@ watch([source, images, videos, figureFontVersion, () => conversationHost?.value 
   }
   const html = current.html;
   const [urls, played, fonts] = await Promise.all([
-    Object.keys(storedImages).length ? figureImageUrls(storedImages) : new Map<string, string>(),
+    Object.keys(storedImages).length ? figureImageUrls(storedImages, host) : new Map<string, string>(),
     Object.keys(storedVideos).length ? figureVideoBlobs(storedVideos) : { placeholders: new Map<string, string>(), media: new Map<string, Blob>(), missing: 0 },
     figureFontCss()
   ]);

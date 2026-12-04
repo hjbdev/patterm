@@ -40,31 +40,63 @@ pub const ROUTES: &[Route] = &[
     route("POST", "/api/timers", "patterm:timers:set"),
     // BROWSER_TOOLS: processes.
     route("POST", "/api/processes", "process_create"),
-    route("PUT", "/api/processes/{process}", "process_restart (edit and restart)"),
+    route(
+        "PUT",
+        "/api/processes/{process}",
+        "process_restart (edit and restart)",
+    ),
     route("PUT", "/api/processes/{process}/name", "rename_process"),
-    route("POST", "/api/processes/{process}/restart", "process_restart"),
+    route(
+        "POST",
+        "/api/processes/{process}/restart",
+        "process_restart",
+    ),
     route("POST", "/api/processes/{process}/stop", "stop_process"),
     route("POST", "/api/processes/{process}/close", "close_process"),
-    route("PUT", "/api/processes/{process}/status-label", "process_status_set"),
+    route(
+        "PUT",
+        "/api/processes/{process}/status-label",
+        "process_status_set",
+    ),
     // BROWSER_TOOLS: SECRET_VIEW_TOOLS and BROWSER_VIEW_TOOLS.
-    route("GET", "/api/processes/{process}/secrets", "secret_session_list"),
+    route(
+        "GET",
+        "/api/processes/{process}/secrets",
+        "secret_session_list",
+    ),
     route("GET", "/api/browser/{process}/state", "browser_state"),
     route("GET", "/api/browser/{process}/frame", "browser_frame"),
     // BROWSER_TOOLS: projects.
     route("GET", "/api/projects", "project_list"),
     route("POST", "/api/projects", "project_create"),
     route("PUT", "/api/projects/{project}/name", "project_rename"),
-    route("GET", "/api/projects/{project}/logo-candidates", "project_logo_candidates"),
+    route(
+        "GET",
+        "/api/projects/{project}/logo-candidates",
+        "project_logo_candidates",
+    ),
     route("PUT", "/api/projects/{project}/logo", "project_set_logo"),
     route("DELETE", "/api/projects/{project}", "project_remove"),
     route("GET", "/api/directories", "fs_directories"),
     // BROWSER_TOOLS: contextSchemas, the project context tools. The
     // executing host checks `{operation}` against its own list.
-    route("POST", "/api/projects/{project}/context/{operation}", "contextSchemas (todo_*, scratchpad_*, reference_*, worktree_attach/detach, session_context, store_decision, list_decisions)"),
+    route(
+        "POST",
+        "/api/projects/{project}/context/{operation}",
+        "contextSchemas (todo_*, scratchpad_*, reference_*, worktree_attach/detach, session_context, store_decision, list_decisions)",
+    ),
     // BROWSER_TOOLS: worktrees and diffs.
     route("GET", "/api/projects/{project}/worktrees", "worktree_list"),
-    route("POST", "/api/projects/{project}/worktrees", "worktree_create"),
-    route("POST", "/api/projects/{project}/worktrees/link", "worktree_link"),
+    route(
+        "POST",
+        "/api/projects/{project}/worktrees",
+        "worktree_create",
+    ),
+    route(
+        "POST",
+        "/api/projects/{project}/worktrees/link",
+        "worktree_link",
+    ),
     route("DELETE", "/api/worktrees/{worktree}", "worktree_abandon"),
     route("GET", "/api/worktrees/{worktree}/diff", "diff_current"),
     route("GET", "/api/worktrees/{worktree}/diff/file", "diff_file"),
@@ -73,13 +105,77 @@ pub const ROUTES: &[Route] = &[
     // BROWSER_TOOLS: figures.
     route("GET", "/api/settings/figures", "settings_figures_get"),
     route("PUT", "/api/settings/figures", "settings_figures_update"),
-    route("GET", "/api/settings/figure-templates", "settings_figure_templates"),
+    route(
+        "GET",
+        "/api/settings/figure-templates",
+        "settings_figure_templates",
+    ),
     route("GET", "/api/figure-templates/page", "figure_template_page"),
     route("GET", "/api/figures/{sha256}", "figure_get"),
+    // BROWSER_TOOLS via patterm:mcp:call: the hidden integrated_image tool,
+    // with `sha256` in ID_KEYS. Stored transcript images and a figure's
+    // images (the Rust browser reads both here), at most 10 MiB, so the
+    // base64 reply fits a frame.
+    route("GET", "/api/transcript-images/{sha256}", "integrated_image"),
+    // BROWSER_TOOLS: harnesses and presets, reached by `?host=`.
+    route("GET", "/api/harnesses", "harness_list"),
+    route("POST", "/api/harnesses/discover", "harness_discover"),
+    route("GET", "/api/harnesses/models", "harness_models"),
+    route(
+        "POST",
+        "/api/harnesses/models/refresh",
+        "harness_models_refresh",
+    ),
+    route(
+        "GET",
+        "/api/settings/harness-presets",
+        "harness_presets, settings_harness_presets_get",
+    ),
+    route(
+        "PUT",
+        "/api/settings/harness-presets",
+        "settings_harness_presets_update",
+    ),
+    route(
+        "POST",
+        "/api/harnesses/opencode/restart",
+        "opencode_service_restart",
+    ),
+    route(
+        "GET",
+        "/api/settings/idle-compaction",
+        "settings_idle_compaction_get",
+    ),
+    route(
+        "PUT",
+        "/api/settings/idle-compaction",
+        "settings_idle_compaction_update",
+    ),
+    // BROWSER_TOOLS: routines, reached by `?host=`.
+    route("GET", "/api/routines", "routine_list"),
+    route("POST", "/api/routines", "routine_create"),
+    route("PUT", "/api/routines/{routine}", "routine_update"),
+    route("DELETE", "/api/routines/{routine}", "routine_delete"),
+    route("POST", "/api/routines/{routine}/run", "routine_run_now"),
+    route("GET", "/api/routines/{routine}/runs", "routine_runs"),
+    route("GET", "/api/routine-runs", "routine_log"),
+    route("GET", "/api/routine-runs/{run}", "routine_run"),
     // BROWSER_TOOLS: status labels.
-    route("GET", "/api/settings/status-labels", "settings_status_labels_get"),
-    route("POST", "/api/settings/status-labels", "settings_status_label_save"),
-    route("DELETE", "/api/settings/status-labels/{label}", "settings_status_label_delete"),
+    route(
+        "GET",
+        "/api/settings/status-labels",
+        "settings_status_labels_get",
+    ),
+    route(
+        "POST",
+        "/api/settings/status-labels",
+        "settings_status_label_save",
+    ),
+    route(
+        "DELETE",
+        "/api/settings/status-labels/{label}",
+        "settings_status_label_delete",
+    ),
     // BROWSER_TOOLS: MCP_SERVER_TOOLS. Configuration reaches paired hosts as
     // it did on a TypeScript server (PEER-V3: excluding it would be a
     // product change).
@@ -88,12 +184,36 @@ pub const ROUTES: &[Route] = &[
     route("POST", "/api/mcp-servers/import", "mcp_servers_import"),
     route("DELETE", "/api/mcp-servers/{server}", "mcp_servers_delete"),
     route("POST", "/api/mcp-servers/{server}/test", "mcp_servers_test"),
-    route("POST", "/api/mcp-servers/{server}/sign-in", "mcp_servers_signin_start"),
-    route("DELETE", "/api/mcp-servers/{server}/sign-in", "mcp_servers_signin_cancel"),
-    route("POST", "/api/mcp-servers/{server}/sign-out", "mcp_servers_signout"),
-    route("GET", "/api/mcp-servers/{server}/tools", "mcp_tool_permissions_list"),
-    route("PUT", "/api/mcp-servers/{server}/tools", "mcp_tool_permissions_set"),
-    route("POST", "/api/mcp-sign-in/complete", "mcp_servers_signin_complete"),
+    route(
+        "POST",
+        "/api/mcp-servers/{server}/sign-in",
+        "mcp_servers_signin_start",
+    ),
+    route(
+        "DELETE",
+        "/api/mcp-servers/{server}/sign-in",
+        "mcp_servers_signin_cancel",
+    ),
+    route(
+        "POST",
+        "/api/mcp-servers/{server}/sign-out",
+        "mcp_servers_signout",
+    ),
+    route(
+        "GET",
+        "/api/mcp-servers/{server}/tools",
+        "mcp_tool_permissions_list",
+    ),
+    route(
+        "PUT",
+        "/api/mcp-servers/{server}/tools",
+        "mcp_tool_permissions_set",
+    ),
+    route(
+        "POST",
+        "/api/mcp-sign-in/complete",
+        "mcp_servers_signin_complete",
+    ),
     route("POST", "/api/mcp-sign-in/paste", "mcp_callback_paste"),
     // BROWSER_TOOLS: UPDATE_TOOLS. The server applies updates the way a
     // TypeScript server did (the desktop exception left with Electron).
@@ -118,7 +238,10 @@ const fn operation(channel: &'static str, origin: &'static str) -> Operation {
 pub const OPERATIONS: &[Operation] = &[
     // RELAY_CHANNELS: every terminal operation.
     operation("patterm:terminal:subscribe", "patterm:terminal:subscribe"),
-    operation("patterm:terminal:take-control", "patterm:terminal:take-control"),
+    operation(
+        "patterm:terminal:take-control",
+        "patterm:terminal:take-control",
+    ),
     operation("patterm:terminal:input", "patterm:terminal:input"),
     operation("patterm:terminal:resize", "patterm:terminal:resize"),
     operation("patterm:terminal:configure", "patterm:terminal:configure"),
@@ -128,7 +251,10 @@ pub const OPERATIONS: &[Operation] = &[
     operation("patterm:terminal:focus", "patterm:terminal:focus"),
     operation("patterm:terminal:stop", "patterm:terminal:stop"),
     operation("patterm:terminal:select", "patterm:terminal:select"),
-    operation("patterm:terminal:selection-text", "patterm:terminal:selection-text"),
+    operation(
+        "patterm:terminal:selection-text",
+        "patterm:terminal:selection-text",
+    ),
     operation("patterm:terminal:search", "patterm:terminal:search"),
     operation("patterm:terminal:scroll", "patterm:terminal:scroll"),
     operation("patterm:terminal:wheel", "patterm:terminal:wheel"),
@@ -177,12 +303,24 @@ const fn socket(tool: &'static str, channel: &'static str) -> Tool {
     }
 }
 
+/// No Rust implementation yet; names the milestone that brings it.
 const fn later(tool: &'static str, milestone: &'static str) -> Tool {
     Tool {
         tool,
         replacement: Replacement::NotYet(milestone),
     }
 }
+
+/// Implemented on the Rust server but held back from paired hosts, by
+/// Part B's scope; names why.
+const fn seam(tool: &'static str, reason: &'static str) -> Tool {
+    Tool {
+        tool,
+        replacement: Replacement::NotYet(reason),
+    }
+}
+
+const INTEGRATED: &str = "seam: remote Integrated control (after M4 part 2)";
 
 const CONTEXT: &str = "/api/projects/{project}/context/{tool}";
 
@@ -225,101 +363,179 @@ pub const TOOLS: &[Tool] = &[
     api("project_create", "POST", "/api/projects"),
     api("fs_directories", "GET", "/api/directories"),
     api("project_list", "GET", "/api/projects"),
-    later("project_get", "M4"),
-    api("project_logo_candidates", "GET", "/api/projects/{project}/logo-candidates"),
+    later(
+        "project_get",
+        "M1 (no single-project route; GET /api/projects lists them)",
+    ),
+    api(
+        "project_logo_candidates",
+        "GET",
+        "/api/projects/{project}/logo-candidates",
+    ),
     api("project_set_logo", "PUT", "/api/projects/{project}/logo"),
-    later("project_snooze", "M4"),
-    later("project_wake", "M4"),
+    later("project_snooze", "M5"),
+    later("project_wake", "M5"),
     api("project_rename", "PUT", "/api/projects/{project}/name"),
     api("project_remove", "DELETE", "/api/projects/{project}"),
     // BROWSER_TOOLS: harnesses.
-    later("harness_launch", "M4"),
-    later("harness_list", "M4"),
-    later("harness_discover", "M4"),
-    later("harness_presets", "M4"),
-    later("harness_models", "M4"),
-    later("harness_models_refresh", "M4"),
-    later("settings_harness_presets_get", "M4"),
-    later("settings_harness_presets_update", "M4"),
-    later("opencode_service_restart", "M4"),
+    seam("harness_launch", INTEGRATED),
+    api("harness_list", "GET", "/api/harnesses"),
+    api("harness_discover", "POST", "/api/harnesses/discover"),
+    api("harness_presets", "GET", "/api/settings/harness-presets"),
+    api("harness_models", "GET", "/api/harnesses/models"),
+    api(
+        "harness_models_refresh",
+        "POST",
+        "/api/harnesses/models/refresh",
+    ),
+    api(
+        "settings_harness_presets_get",
+        "GET",
+        "/api/settings/harness-presets",
+    ),
+    api(
+        "settings_harness_presets_update",
+        "PUT",
+        "/api/settings/harness-presets",
+    ),
+    api(
+        "opencode_service_restart",
+        "POST",
+        "/api/harnesses/opencode/restart",
+    ),
     // BROWSER_TOOLS: Integrated agents (the M4 part 2 seam).
-    later("integrated_get", "M4 part 2"),
-    later("integrated_history", "M4 part 2"),
-    later("integrated_image", "M4 part 2"),
-    later("integrated_send", "M4 part 2"),
-    later("integrated_controls", "M4 part 2"),
-    later("integrated_files_search", "M4 part 2"),
-    later("integrated_delivery", "M4 part 2"),
-    later("integrated_configure", "M4 part 2"),
-    later("integrated_command", "M4 part 2"),
-    later("integrated_goal", "M4 part 2"),
-    later("integrated_interrupt", "M4 part 2"),
-    later("integrated_permission_reply", "M4 part 2"),
-    later("integrated_question_reply", "M4 part 2"),
-    later("integrated_form_reply", "M4 part 2"),
-    later("integrated_task_stop", "M4 part 2"),
-    later("integrated_task_output", "M4 part 2"),
-    later("integrated_queue_update", "M4 part 2"),
-    later("integrated_new", "M4 part 2"),
+    seam("integrated_get", INTEGRATED),
+    seam("integrated_history", INTEGRATED),
+    api("integrated_image", "GET", "/api/transcript-images/{sha256}"),
+    seam("integrated_send", INTEGRATED),
+    seam("integrated_controls", INTEGRATED),
+    seam("integrated_files_search", INTEGRATED),
+    seam("integrated_delivery", INTEGRATED),
+    seam("integrated_configure", INTEGRATED),
+    seam("integrated_command", INTEGRATED),
+    seam("integrated_goal", INTEGRATED),
+    seam("integrated_interrupt", INTEGRATED),
+    seam("integrated_permission_reply", INTEGRATED),
+    seam("integrated_question_reply", INTEGRATED),
+    seam("integrated_form_reply", INTEGRATED),
+    seam("integrated_task_stop", INTEGRATED),
+    seam("integrated_task_output", INTEGRATED),
+    seam("integrated_queue_update", INTEGRATED),
+    seam("integrated_new", INTEGRATED),
     // BROWSER_TOOLS: figures.
     api("settings_figures_get", "GET", "/api/settings/figures"),
     api("settings_figures_update", "PUT", "/api/settings/figures"),
-    api("settings_figure_templates", "GET", "/api/settings/figure-templates"),
+    api(
+        "settings_figure_templates",
+        "GET",
+        "/api/settings/figure-templates",
+    ),
     api("figure_template_page", "GET", "/api/figure-templates/page"),
     api("figure_get", "GET", "/api/figures/{sha256}"),
     // BROWSER_TOOLS: routines.
-    later("routine_list", "M4"),
-    later("routine_get", "M4"),
-    later("routine_create", "M4"),
-    later("routine_update", "M4"),
-    later("routine_delete", "M4"),
-    later("routine_run_now", "M4"),
-    later("routine_run", "M4"),
-    later("routine_runs", "M4"),
-    later("routine_log", "M4"),
+    api("routine_list", "GET", "/api/routines"),
+    later(
+        "routine_get",
+        "M7 (no owner route; the MCP tool and GET /api/routines cover it)",
+    ),
+    api("routine_create", "POST", "/api/routines"),
+    api("routine_update", "PUT", "/api/routines/{routine}"),
+    api("routine_delete", "DELETE", "/api/routines/{routine}"),
+    api("routine_run_now", "POST", "/api/routines/{routine}/run"),
+    api("routine_run", "GET", "/api/routine-runs/{run}"),
+    api("routine_runs", "GET", "/api/routines/{routine}/runs"),
+    api("routine_log", "GET", "/api/routine-runs"),
     // BROWSER_TOOLS: usage and summaries.
-    later("usage_summary", "M4"),
-    later("auto_summary_control", "M4"),
-    later("settings_summaries_get", "M4"),
-    later("settings_summaries_update", "M4"),
-    later("settings_summaries_test", "M4"),
-    // BROWSER_TOOLS: notifications (the M4 part 2 seam).
-    later("settings_notifications_get", "M4 part 2"),
-    later("settings_notifications_update", "M4 part 2"),
-    later("notifications_test", "M4 part 2"),
+    later("usage_summary", "M7"),
+    later("auto_summary_control", "M7"),
+    later("settings_summaries_get", "M7"),
+    later("settings_summaries_update", "M7"),
+    later("settings_summaries_test", "M7"),
+    // BROWSER_TOOLS: notification settings (no Rust route yet).
+    later("settings_notifications_get", "M5"),
+    later("settings_notifications_update", "M5"),
+    later("notifications_test", "M5"),
     // BROWSER_TOOLS: compaction, plans and onboarding.
-    later("settings_idle_compaction_get", "M4"),
-    later("settings_idle_compaction_update", "M4"),
-    later("settings_usage_plans_get", "M4"),
-    later("settings_usage_plans_update", "M4"),
-    later("onboarding_status", "M4"),
-    later("onboarding_update", "M4"),
+    api(
+        "settings_idle_compaction_get",
+        "GET",
+        "/api/settings/idle-compaction",
+    ),
+    api(
+        "settings_idle_compaction_update",
+        "PUT",
+        "/api/settings/idle-compaction",
+    ),
+    later("settings_usage_plans_get", "M7"),
+    later("settings_usage_plans_update", "M7"),
+    later("onboarding_status", "M5"),
+    later("onboarding_update", "M5"),
     // BROWSER_TOOLS: status labels.
-    api("settings_status_labels_get", "GET", "/api/settings/status-labels"),
-    api("settings_status_label_save", "POST", "/api/settings/status-labels"),
-    api("settings_status_label_delete", "DELETE", "/api/settings/status-labels/{label}"),
-    api("process_status_set", "PUT", "/api/processes/{process}/status-label"),
+    api(
+        "settings_status_labels_get",
+        "GET",
+        "/api/settings/status-labels",
+    ),
+    api(
+        "settings_status_label_save",
+        "POST",
+        "/api/settings/status-labels",
+    ),
+    api(
+        "settings_status_label_delete",
+        "DELETE",
+        "/api/settings/status-labels/{label}",
+    ),
+    api(
+        "process_status_set",
+        "PUT",
+        "/api/processes/{process}/status-label",
+    ),
     // BROWSER_TOOLS: bots.
-    later("settings_bots_get", "M4"),
-    later("settings_bots_update", "M4"),
-    later("bot_start", "M4"),
-    later("bot_state", "M4"),
-    later("bot_voice_start", "M4"),
-    later("bot_voice_stop", "M4"),
-    later("bot_set_focus_mode", "M4"),
+    later("settings_bots_get", "M7"),
+    later("settings_bots_update", "M7"),
+    later("bot_start", "M7"),
+    later("bot_state", "M7"),
+    later("bot_voice_start", "M7"),
+    later("bot_voice_stop", "M7"),
+    later("bot_set_focus_mode", "M7"),
     // BROWSER_TOOLS: MCP_SERVER_TOOLS.
     api("mcp_servers_list", "GET", "/api/mcp-servers"),
     api("mcp_servers_save", "POST", "/api/mcp-servers"),
     api("mcp_servers_delete", "DELETE", "/api/mcp-servers/{server}"),
     api("mcp_servers_import", "POST", "/api/mcp-servers/import"),
     api("mcp_servers_test", "POST", "/api/mcp-servers/{server}/test"),
-    api("mcp_servers_signin_start", "POST", "/api/mcp-servers/{server}/sign-in"),
-    api("mcp_servers_signin_complete", "POST", "/api/mcp-sign-in/complete"),
-    api("mcp_servers_signin_cancel", "DELETE", "/api/mcp-servers/{server}/sign-in"),
-    api("mcp_servers_signout", "POST", "/api/mcp-servers/{server}/sign-out"),
+    api(
+        "mcp_servers_signin_start",
+        "POST",
+        "/api/mcp-servers/{server}/sign-in",
+    ),
+    api(
+        "mcp_servers_signin_complete",
+        "POST",
+        "/api/mcp-sign-in/complete",
+    ),
+    api(
+        "mcp_servers_signin_cancel",
+        "DELETE",
+        "/api/mcp-servers/{server}/sign-in",
+    ),
+    api(
+        "mcp_servers_signout",
+        "POST",
+        "/api/mcp-servers/{server}/sign-out",
+    ),
     api("mcp_callback_paste", "POST", "/api/mcp-sign-in/paste"),
-    api("mcp_tool_permissions_list", "GET", "/api/mcp-servers/{server}/tools"),
-    api("mcp_tool_permissions_set", "PUT", "/api/mcp-servers/{server}/tools"),
+    api(
+        "mcp_tool_permissions_list",
+        "GET",
+        "/api/mcp-servers/{server}/tools",
+    ),
+    api(
+        "mcp_tool_permissions_set",
+        "PUT",
+        "/api/mcp-servers/{server}/tools",
+    ),
     // BROWSER_TOOLS: UPDATE_TOOLS.
     api("settings_updates_get", "GET", "/api/settings/updates"),
     api("settings_updates_update", "PUT", "/api/settings/updates"),
@@ -341,48 +557,78 @@ pub const TOOLS: &[Tool] = &[
     api("browser_state", "GET", "/api/browser/{process}/state"),
     api("browser_frame", "GET", "/api/browser/{process}/frame"),
     // BROWSER_TOOLS: SECRET_VIEW_TOOLS.
-    api("secret_session_list", "GET", "/api/processes/{process}/secrets"),
+    api(
+        "secret_session_list",
+        "GET",
+        "/api/processes/{process}/secrets",
+    ),
     // BROWSER_TOOLS: DISCORD_TOOLS.
-    later("bot_discord_status", "M4"),
-    later("bot_discord_token_set", "M4"),
+    later("bot_discord_status", "M7"),
+    later("bot_discord_token_set", "M7"),
     // BROWSER_TOOLS: processes.
     api("process_create", "POST", "/api/processes"),
-    api("process_restart", "POST", "/api/processes/{process}/restart"),
+    api(
+        "process_restart",
+        "POST",
+        "/api/processes/{process}/restart",
+    ),
     api("stop_process", "POST", "/api/processes/{process}/stop"),
     api("close_process", "POST", "/api/processes/{process}/close"),
-    later("close_request_answer", "M4"),
+    // POST /api/processes/{process}/close-request exists; held back with
+    // the notifications seam, whose close requests it answers.
+    seam(
+        "close_request_answer",
+        "seam: notifications.* (Part B scope)",
+    ),
     api("rename_process", "PUT", "/api/processes/{process}/name"),
-    later("agent_snooze", "M4"),
-    later("agent_unsnooze", "M4"),
-    later("agent_snooze_reminder_dismiss", "M4"),
+    later("agent_snooze", "M5"),
+    later("agent_unsnooze", "M5"),
+    later("agent_snooze_reminder_dismiss", "M5"),
     // BROWSER_TOOLS: history and media.
-    later("history_import", "M5"),
-    later("history_import_status", "M5"),
-    later("history_reset_imports", "M5"),
-    later("history_list", "M5"),
-    later("history_families", "M5"),
-    later("history_get", "M5"),
-    later("history_search", "M5"),
-    later("history_delete", "M5"),
-    later("history_resume", "M5"),
-    later("media_list", "M5"),
-    later("media_get", "M5"),
+    later("history_import", "M6"),
+    later("history_import_status", "M6"),
+    later("history_reset_imports", "M6"),
+    later("history_list", "M6"),
+    later("history_families", "M6"),
+    later("history_get", "M6"),
+    later("history_search", "M6"),
+    later("history_delete", "M6"),
+    later("history_resume", "M6"),
+    later("media_list", "M6"),
+    later("media_get", "M6"),
     // BROWSER_TOOLS: search, worktrees and diffs.
     api("search", "GET", "/api/search"),
-    api("worktree_create", "POST", "/api/projects/{project}/worktrees"),
-    api("worktree_link", "POST", "/api/projects/{project}/worktrees/link"),
+    api(
+        "worktree_create",
+        "POST",
+        "/api/projects/{project}/worktrees",
+    ),
+    api(
+        "worktree_link",
+        "POST",
+        "/api/projects/{project}/worktrees/link",
+    ),
     api("worktree_list", "GET", "/api/projects/{project}/worktrees"),
     api("worktree_abandon", "DELETE", "/api/worktrees/{worktree}"),
     api("diff_current", "GET", "/api/worktrees/{worktree}/diff"),
     api("diff_file", "GET", "/api/worktrees/{worktree}/diff/file"),
     // allowedTools extras: the command palette's timer controls, which have
     // no owner route on the Rust server yet.
-    later("timer_cancel", "M4"),
-    later("timer_pause", "M4"),
-    later("timer_resume", "M4"),
+    later(
+        "timer_cancel",
+        "M3 (MCP tool and palette only; no owner route)",
+    ),
+    later(
+        "timer_pause",
+        "M3 (MCP tool and palette only; no owner route)",
+    ),
+    later(
+        "timer_resume",
+        "M3 (MCP tool and palette only; no owner route)",
+    ),
     // allowedTools extras: socket-only for browsers.
-    later("integrated_restart", "M4 part 2"),
-    later("bot_restart", "M4"),
+    seam("integrated_restart", INTEGRATED),
+    later("bot_restart", "M7"),
     socket("secret_save", "patterm:secrets:save"),
     socket("secret_remove", "patterm:secrets:remove"),
 ];
@@ -418,17 +664,14 @@ pub const NEVER: &[(&str, &str)] = &[
         "Uploads have their own method, client.upload.",
     ),
     (
-        "/api/figure-images/{sha256}, /api/figure-video/{sha256}",
-        "Binary replies; client.api carries JSON.",
+        "/api/figure-video/{sha256}",
+        "Local-only, as in TS: figureVideo fetched only from its own host. Figure images go as transcript images.",
     ),
     (
         "patterm:browser:* (BROWSER_CONTROL_TOOLS)",
         "Not in TS's peer allowedTools: an agent's browser is driven from its own host.",
     ),
-    (
-        "patterm:presence:update",
-        "Presence is this host's.",
-    ),
+    ("patterm:presence:update", "Presence is this host's."),
     (
         "Agent secret tools (secret_request, secret_list, secret_run, secret_write, browser_fill_secret)",
         "Not browser tools, so the plane can't reach them; they also refuse remote callers.",
@@ -437,7 +680,10 @@ pub const NEVER: &[(&str, &str)] = &[
 
 /// The allowed route for a request, and the values of its `{name}`
 /// segments in order, with their names.
-pub fn route_for<'p>(method: &str, path: &'p str) -> Option<(&'static Route, Vec<(&'static str, &'p str)>)> {
+pub fn route_for<'p>(
+    method: &str,
+    path: &'p str,
+) -> Option<(&'static Route, Vec<(&'static str, &'p str)>)> {
     ROUTES.iter().find_map(|route| {
         (route.method == method)
             .then(|| matches(route.path, path))
@@ -447,7 +693,9 @@ pub fn route_for<'p>(method: &str, path: &'p str) -> Option<(&'static Route, Vec
 }
 
 pub fn operation_allowed(channel: &str) -> bool {
-    OPERATIONS.iter().any(|operation| operation.channel == channel)
+    OPERATIONS
+        .iter()
+        .any(|operation| operation.channel == channel)
 }
 
 pub fn operation_seam(channel: &str) -> bool {
@@ -489,7 +737,10 @@ fn matches<'p>(pattern: &'static str, path: &'p str) -> Option<Vec<(&'static str
 pub fn fill(pattern: &str, mut value: impl FnMut(&str) -> Option<String>) -> Option<String> {
     let mut out = Vec::new();
     for segment in pattern.split('/') {
-        match segment.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
+        match segment
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+        {
             Some(name) => out.push(encode_segment(&value(name)?)),
             None => out.push(segment.to_owned()),
         }

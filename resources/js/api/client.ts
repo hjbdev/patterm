@@ -11,7 +11,7 @@ import type { LaunchAgent, LaunchedAgent } from './generated/agents';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
 import type { CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, NotificationPage, NotificationRead, NotificationResolve, NotificationSettings, NotificationState, NotificationTested, NotificationsUpdated } from './generated/notifications';
 import type { PushPublicKey, PushSubscribe, PushSubscriptionSummary, PushUnsubscribe, PushUnsubscribed } from './generated/push';
-import type { HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted, TranscriptImage } from './generated/harnesses';
+import type { HarnessList, HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted, TranscriptImage } from './generated/harnesses';
 import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
@@ -218,14 +218,14 @@ export const contextApi = {
 
 // The Scheduled page's routines, in every project.
 export const routinesApi = {
-  list: () => apiRequest<RoutineList>('GET', '/api/routines'),
-  create: (input: RoutineChanges) => apiRequest<RoutineRecord>('POST', '/api/routines', input),
-  update: (routineId: string, changes: RoutineChanges) => apiRequest<RoutineRecord>('PUT', `/api/routines/${id(routineId)}`, changes),
-  delete: (routineId: string) => apiRequest<RoutineDeleted>('DELETE', `/api/routines/${id(routineId)}`),
-  runNow: (routineId: string) => apiRequest<RoutineRunRecord>('POST', `/api/routines/${id(routineId)}/run`),
-  runs: (routineId: string, limit?: number) => apiRequest<RoutineRuns>('GET', `/api/routines/${id(routineId)}/runs${query({ limit })}`),
-  log: (input: RoutineLogQuery = {}) => apiRequest<RoutineRuns>('GET', `/api/routine-runs${query(input)}`),
-  run: (runId: string) => apiRequest<RoutineRunRecord>('GET', `/api/routine-runs/${id(runId)}`)
+  list: (host?: Host) => apiRequest<RoutineList>('GET', on('/api/routines', host)),
+  create: (input: RoutineChanges, host?: Host) => apiRequest<RoutineRecord>('POST', on('/api/routines', host), input),
+  update: (routineId: string, changes: RoutineChanges, host?: Host) => apiRequest<RoutineRecord>('PUT', on(`/api/routines/${id(routineId)}`, host), changes),
+  delete: (routineId: string, host?: Host) => apiRequest<RoutineDeleted>('DELETE', on(`/api/routines/${id(routineId)}`, host)),
+  runNow: (routineId: string, host?: Host) => apiRequest<RoutineRunRecord>('POST', on(`/api/routines/${id(routineId)}/run`, host)),
+  runs: (routineId: string, limit?: number, host?: Host) => apiRequest<RoutineRuns>('GET', on(`/api/routines/${id(routineId)}/runs${query({ limit })}`, host)),
+  log: (input: RoutineLogQuery = {}, host?: Host) => apiRequest<RoutineRuns>('GET', on(`/api/routine-runs${query(input)}`, host)),
+  run: (runId: string, host?: Host) => apiRequest<RoutineRunRecord>('GET', on(`/api/routine-runs/${id(runId)}`, host))
 };
 
 const peer = (hostId: string) => `/api/hosts/peers/${id(hostId)}`;
@@ -251,10 +251,12 @@ export const timersApi = {
 export const harnessApi = {
   // Launches an agent for the user; its first message goes once it's ready.
   launch: (input: LaunchAgent) => apiRequest<LaunchedAgent>('POST', '/api/agents', input),
-  presets: () => apiRequest<HarnessPresetSettings>('GET', '/api/settings/harness-presets'),
-  updatePresets: (value: HarnessPresetSettings) => apiRequest<HarnessPresetSettings>('PUT', '/api/settings/harness-presets', value),
-  models: () => apiRequest<HarnessModelCatalog>('GET', '/api/harnesses/models'),
-  refreshModels: () => apiRequest<HarnessModelCatalog>('POST', '/api/harnesses/models/refresh'),
+  // Installed harnesses; the shell scan runs where the host is.
+  list: (host?: Host) => apiRequest<HarnessList>('GET', on('/api/harnesses', host)),
+  presets: (host?: Host) => apiRequest<HarnessPresetSettings>('GET', on('/api/settings/harness-presets', host)),
+  updatePresets: (value: HarnessPresetSettings, host?: Host) => apiRequest<HarnessPresetSettings>('PUT', on('/api/settings/harness-presets', host), value),
+  models: (host?: Host) => apiRequest<HarnessModelCatalog>('GET', on('/api/harnesses/models', host)),
+  refreshModels: (host?: Host) => apiRequest<HarnessModelCatalog>('POST', on('/api/harnesses/models/refresh', host)),
   // Restarts OpenCode's shared server with the installed CLI, interrupting
   // every running OpenCode turn.
   restartOpenCode: () => apiRequest<OpenCodeServiceRestarted>('POST', '/api/harnesses/opencode/restart'),
