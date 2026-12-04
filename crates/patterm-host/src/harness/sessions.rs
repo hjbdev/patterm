@@ -42,6 +42,8 @@ pub(super) struct Context {
     pub dir: PathBuf,
     pub images: Option<PathBuf>,
     pub sink: Sink,
+    /// The host's shared OpenCode daemon client.
+    pub opencode: Arc<opencode_shared::Slot>,
 }
 
 /// Where a session's events go: to the controller while it's subscribed.
@@ -185,7 +187,7 @@ pub(super) struct Registry {
     outbox: Mutex<Option<Outbox>>,
     draining: AtomicBool,
     pub emptied: Notify,
-    pub opencode: opencode_shared::Slot,
+    pub opencode: Arc<opencode_shared::Slot>,
 }
 
 pub(super) use super::opencode::shared as opencode_shared;
@@ -200,7 +202,7 @@ impl Registry {
             outbox: Mutex::new(None),
             draining: AtomicBool::new(false),
             emptied: Notify::new(),
-            opencode: opencode_shared::Slot::default(),
+            opencode: Arc::default(),
         })
     }
 
@@ -271,6 +273,7 @@ impl Registry {
                 session_id: start.session_id.clone().into(),
                 epoch: epoch.clone(),
             },
+            opencode: self.opencode.clone(),
         };
         let launch = start.launch;
         // A start that panics fails alone; its directory goes with it.
