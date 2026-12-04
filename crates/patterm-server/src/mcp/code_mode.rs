@@ -1016,12 +1016,21 @@ async fn run_external(
                     .await
                     .map_err(|denied| Failure::new("PermissionDenied", denied))?;
                 // The idle reaper may have closed the connection while the
-                // card waited, so the call takes a live one.
-                connection = hub
+                // card waited, so the call takes a live one, but only to the
+                // server and tool the user approved.
+                let fresh = hub
                     .prepare_call(&entry.id, tool)
                     .await
-                    .map_err(|error| Failure::new("ToolError", error.to_string()))?
-                    .connection;
+                    .map_err(|error| Failure::new("ToolError", error.to_string()))?;
+                if fresh.connection.server() != connection.server()
+                    || fresh.tool.as_ref() != Some(&descriptor)
+                {
+                    return Err(Failure::new(
+                        "ToolError",
+                        format!("{name} changed while {label} waited for approval; run it again."),
+                    ));
+                }
+                connection = fresh.connection;
             }
         }
         hub.dispatch_call(&connection, tool, args)
