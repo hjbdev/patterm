@@ -49,7 +49,7 @@ pub async fn read<S: Setting>() -> laravel::Result<S> {
     read_on(APP_READ).await
 }
 
-async fn read_on<S: Setting>(connection: &str) -> laravel::Result<S> {
+pub(crate) async fn read_on<S: Setting>(connection: &str) -> laravel::Result<S> {
     Ok(read_raw_on(connection, S::KEY).await?.map_or_else(S::default, |json| {
         serde_json::from_str(&json).unwrap_or_else(|error| {
             tracing::warn!(key = S::KEY, %error, "a stored setting no longer reads; using its defaults");

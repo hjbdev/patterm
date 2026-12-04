@@ -11,6 +11,9 @@ use ts_rs::TS;
 use crate::redact::Redactor;
 use crate::{Result, prose};
 
+/// Admission checks must not wait behind a long search on the shared pool.
+const PROJECT_LOOKUP_TIMEOUT: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export_to = "history.ts")]
@@ -360,6 +363,15 @@ pub struct Reader {
     redactor: Arc<Redactor>,
 }
 
+/// A conversation's current tenant and display label, without its messages or
+/// other columns, for bounded admission checks.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ConversationIdentity {
+    pub project_id: Option<String>,
+    /// The session's title when it has one, else the native title.
+    pub title: Option<String>,
+}
+
 impl Reader {
     pub(crate) fn new(
         pool: SqlitePool,
@@ -382,6 +394,26 @@ impl Reader {
         let mut snapshot = self.pool.begin().await?;
         crate::codec::set_deadline(&mut snapshot, Some(self.search_timeout)).await?;
         Ok(snapshot)
+    }
+
+    /// A conversation's current project and display title only. Bounded so
+    /// admission never waits behind a long search.
+    pub async fn conversation_identity(&self, id: &str) -> Result<Option<ConversationIdentity>> {
+        let lookup = async {
+            let mut connection = self.pool.acquire().await?;
+            sqlx::query_as(
+                "select project_id,
+                   case when session_title <> '' then session_title else title end as title
+                 from conversations where id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *connection)
+            .await
+        };
+        match tokio::time::timeout(PROJECT_LOOKUP_TIMEOUT, lookup).await {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(crate::Error::SearchTimeout),
+        }
     }
 
     pub async fn find_conversation(&self, id: &str) -> Result<Option<Conversation>> {
