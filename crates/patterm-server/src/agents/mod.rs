@@ -185,15 +185,20 @@ impl Agents {
         }
         self.mark_snapshot(&process_id, session_id, &subscribed.snapshot)
             .await?;
-        // Failures from before this subscription; each server's notice is
-        // raised once while it stays open, as TS's seed replay was.
+        // Failures from before this subscription, such as at launch. A
+        // replay never raises a notice the agent already had, read or not,
+        // and a notice that fails never stops the agent being followed.
         for failure in &subscribed.snapshot.mcp_failures {
-            crate::mcp::external::delivery::codex_failed(
+            if let Err(error) = crate::mcp::external::delivery::codex_failed(
                 &process_id,
                 &failure.server,
                 &failure.error,
+                true,
             )
-            .await?;
+            .await
+            {
+                tracing::warn!(process = %process_id, %error, "an MCP start-up notice failed");
+            }
         }
         if !early.is_empty() {
             self.forward(&process_id, &subscribed.epoch, &early).await;
@@ -285,7 +290,8 @@ impl Agents {
                     crate::notifications::activity::turn_boundary(process_id, None).await?;
                 }
                 Change::McpFailed { server, error } => {
-                    crate::mcp::external::delivery::codex_failed(process_id, server, error).await?;
+                    crate::mcp::external::delivery::codex_failed(process_id, server, error, false)
+                        .await?;
                 }
                 Change::Replace { .. } | Change::Append { .. } | Change::Error { .. } => {}
             }
@@ -552,6 +558,7 @@ impl Agents {
     fn forget(&self, session_id: &str) {
         if let Some(followed) = lock(&self.sessions).remove(session_id) {
             lock(&self.processes).remove(&followed.process_id);
+            lock(&self.preserved_attention).remove(&followed.process_id);
         }
     }
 

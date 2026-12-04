@@ -340,8 +340,14 @@ fn shell_quote(value: &str) -> String {
 /// Codex couldn't start `name`: when it is one of the user's servers that
 /// Patterm delivered (as `name`, `patterm_<name>` or `patterm_<name>_<n>`),
 /// the owner hears why, once per server. Codex's own servers are the
-/// user's to manage in Codex.
-pub async fn codex_failed(process_id: &str, name: &str, error: &str) -> laravel::Result<()> {
+/// user's to manage in Codex. A `replay` of a failure the agent already
+/// reported raises nothing when it has had that server's notice before.
+pub async fn codex_failed(
+    process_id: &str,
+    name: &str,
+    error: &str,
+    replay: bool,
+) -> laravel::Result<()> {
     let servers = super::servers::for_launch("codex").await?;
     let delivered_as = |server: &ServerConfig| {
         let ours = format!("patterm_{}", server.name);
@@ -358,6 +364,18 @@ pub async fn codex_failed(process_id: &str, name: &str, error: &str) -> laravel:
     else {
         return Ok(());
     };
+    let dedupe_key = format!("mcp-startup:{}", server.name);
+    if replay {
+        let had: Option<i64> = laravel::db::connection(crate::database::APP_READ)?
+            .query("select 1 from notifications where process_id = ? and dedupe_key = ? limit 1")
+            .bind(process_id)
+            .bind(&dedupe_key)
+            .scalar()
+            .await?;
+        if had.is_some() {
+            return Ok(());
+        }
+    }
     let (title, body) = codex_startup_notice(server, error);
     let messages = laravel::resolve::<crate::agent_messages::AgentMessages>().await?;
     crate::notifications::raise(
@@ -366,7 +384,7 @@ pub async fn codex_failed(process_id: &str, name: &str, error: &str) -> laravel:
             process_id: Some(process_id),
             title: Some(&title),
             body: Some(&body),
-            dedupe: crate::notifications::Dedupe::Key(format!("mcp-startup:{}", server.name)),
+            dedupe: crate::notifications::Dedupe::Key(dedupe_key),
             ..crate::notifications::Raise::new(
                 patterm_protocol::notifications::NotificationSource::Runtime,
                 patterm_protocol::notifications::NotificationKind::Failure,

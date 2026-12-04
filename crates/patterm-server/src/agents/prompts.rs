@@ -401,11 +401,16 @@ impl Agents {
                 ));
             }
         };
-        match result {
+        let sent = match result {
             Ok(value) => outcome(value).map(drop),
             Err(HostError::Refused(message)) => Err(Failed::Rejected(conflict(message))),
             Err(error) => Err(Failed::Uncertain(error.to_string())),
+        };
+        // No turn follows a refused prompt.
+        if let Err(Failed::Rejected(_)) = &sent {
+            lock(&self.preserved_attention).remove(process_id);
         }
+        sent
     }
 
     /// Brings an assistant's or bot's memory up to date before its prompt.
