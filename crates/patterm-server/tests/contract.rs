@@ -3447,6 +3447,33 @@ async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
         )
     );
 
+    // A local process written with this host's own prefix is normalised
+    // before the assistant/bot lookup, so it reaches the same guard.
+    let host = server
+        .app
+        .scope(async || patterm_server::pairing::hosts::identity().await)
+        .await
+        .expect("host identity")
+        .name;
+    let refused = mcp_request(
+        &socket,
+        &json!({
+            "tool": "send_message",
+            "identity": "identity-orch",
+            "args": {
+                "target_process_id": format!("{host}:process_assistant"),
+                "message": "hello",
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        refused["error"],
+        json!(
+            "send_message: the assistant is in Focus mode, and held message delivery is not available yet. Turn Focus off and try again."
+        )
+    );
+
     server
         .app
         .scope(async || {
@@ -3514,6 +3541,98 @@ async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
         .expect("quiet effects");
     assert!(resolved.is_some(), "the turn's notice was resolved");
     assert_eq!(marked.as_deref(), Some(r#"{"reason":"nothing to add"}"#));
+}
+
+/// Held prompts follow only an acknowledged replacement of the same native
+/// thread, and never a distinct thread or a session the host hasn't
+/// acknowledged.
+#[tokio::test]
+async fn held_prompts_follow_only_the_acknowledged_same_thread() {
+    let server = server(None).await;
+    let root = server._data.path().join("held");
+    let root = root.to_str().expect("UTF-8 path").to_owned();
+    server
+        .app
+        .scope(async || {
+            run_sql(&format!(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_held', 'Held', '{root}', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+                 insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, created_at, updated_at) values
+                   ('p_old', 'project_held', null, 'agent', 'Old', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z'),
+                   ('p_new', 'project_held', null, 'agent', 'New', 'running', '{root}', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z'),
+                   ('p_dist', 'project_held', null, 'agent', 'Distinct', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z'),
+                   ('p_pre', 'project_held', null, 'agent', 'Prestart', 'running', '{root}', '2026-12-01T03:00:00.000Z', '2026-12-01T03:00:00.000Z'),
+                   ('p_old_pre', 'project_held', null, 'agent', 'Old prestart', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, interface_mode, session_role, bot_id,
+                   started_at, cwd, resume_id, exited_at, runtime_state) values
+                   ('s_old', 'project_held', 'p_old', 'codex', 'integrated', 'assistant', 'assistant',
+                    '2026-12-01T01:00:00.000Z', '{root}', 'thread_a', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}'),
+                   ('s_new', 'project_held', 'p_new', 'codex', 'integrated', 'assistant', 'assistant',
+                    '2026-12-01T02:00:00.000Z', '{root}', 'thread_a', null, '{{\"hostKind\":\"harness\"}}'),
+                   ('s_dist', 'project_held', 'p_dist', 'codex', 'integrated', 'assistant', 'assistant',
+                    '2026-12-01T01:00:00.000Z', '{root}', 'thread_b', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}'),
+                   ('s_pre', 'project_held', 'p_pre', 'codex', 'integrated', 'assistant', 'assistant',
+                    '2026-12-01T03:00:00.000Z', '{root}', 'thread_c', null, '{{}}'),
+                   ('s_old_pre', 'project_held', 'p_old_pre', 'codex', 'integrated', 'assistant', 'assistant',
+                    '2026-12-01T01:00:00.000Z', '{root}', 'thread_c', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}');
+                 insert into integrated_held_prompts
+                   (process_id, message_id, payload, payload_hash, turn_kind, state, created_at) values
+                   ('p_old', 'msg_held', '{{\"text\":\"held\"}}', 'h1', 'review', 'held', '2026-12-01T01:05:00.000Z'),
+                   ('p_dist', 'msg_dist', '{{\"text\":\"distinct\"}}', 'h2', 'review', 'held', '2026-12-01T01:05:00.000Z'),
+                   ('p_old_pre', 'msg_pre', '{{\"text\":\"prestart\"}}', 'h3', 'review', 'held', '2026-12-01T01:05:00.000Z');
+                 insert into integrated_submissions
+                   (process_id, message_id, payload_hash, state, created_at) values
+                   ('p_old', 'msg_held', 'h1', 'accepted', '2026-12-01T01:05:00.000Z');"
+            ))
+            .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("fixture");
+    let agents = server.app.resolve::<patterm_server::agents::Agents>().await;
+    server
+        .app
+        .scope(async || {
+            agents.adopt_held("s_new", "p_new").await?;
+            agents.adopt_held("s_pre", "p_pre").await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("adopt");
+    let owners: Vec<(String, String)> = server
+        .app
+        .scope(async || {
+            laravel::db::connection(database::APP_READ)?
+                .query(
+                    "select message_id, process_id from integrated_held_prompts
+                     where message_id in ('msg_held', 'msg_dist', 'msg_pre') order by message_id",
+                )
+                .select_as()
+                .await
+        })
+        .await
+        .expect("held owners");
+    assert_eq!(
+        owners,
+        vec![
+            ("msg_dist".to_owned(), "p_dist".to_owned()),
+            ("msg_held".to_owned(), "p_new".to_owned()),
+            ("msg_pre".to_owned(), "p_old_pre".to_owned()),
+        ]
+    );
+    let submission_owner: Option<String> = server
+        .app
+        .scope(async || {
+            laravel::db::connection(database::APP_READ)?
+                .query(
+                    "select process_id from integrated_submissions where message_id = 'msg_held'",
+                )
+                .scalar()
+                .await
+        })
+        .await
+        .expect("submission owner");
+    assert_eq!(submission_owner.as_deref(), Some("p_new"));
 }
 
 /// Status labels as Settings and an agent's menu use them, and keyword

@@ -204,6 +204,16 @@ impl Agents {
         self.ledger.chain(process_id)
     }
 
+    /// Waits for a process's prompts to settle and holds its chain, so a
+    /// replacement can move its held rows without a drain re-inserting one
+    /// behind the move. The guard is released when the caller drops it.
+    pub(crate) async fn hold_send_chain(
+        &self,
+        process_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.send_chain(process_id).lock_owned().await
+    }
+
     /// Whether a prompt waits to go to the agent: held, or being flushed.
     pub(super) async fn prompt_pending(&self, process_id: &str) -> laravel::Result<bool> {
         if lock(&self.ledger.flushing).contains_key(process_id) {
@@ -912,14 +922,33 @@ impl Agents {
 
     /// Prompts held for an earlier process of the same native conversation
     /// move to its resumed process; an unconfirmed one's reservation moves
-    /// with it, so it can never be sent again there.
-    pub async fn adopt_held(&self, process_id: &str) -> laravel::Result<()> {
+    /// with it, so it can never be sent again there. The target must be the
+    /// same live, acknowledged session, and the earlier rows must share its
+    /// bot, role and project, all checked in the writer transaction.
+    pub async fn adopt_held(&self, session_id: &str, process_id: &str) -> laravel::Result<()> {
         const EARLIER: &str = "select earlier.process_id from sessions earlier
-             join sessions latest on latest.process_id = ?
+             join sessions latest on latest.id = ? and latest.process_id = ?
              where earlier.harness = latest.harness and earlier.resume_id = latest.resume_id
+               and earlier.project_id = latest.project_id
+               and earlier.session_role = latest.session_role
+               and earlier.bot_id is latest.bot_id
                and earlier.process_id != latest.process_id and earlier.exited_at is not null";
         db::connection(APP)?
             .transaction(async |tx| {
+                let target: Option<i64> = tx
+                    .query(
+                        "select 1 from sessions join processes on processes.id = sessions.process_id
+                         where sessions.id = ? and sessions.process_id = ? and sessions.exited_at is null
+                           and processes.status = 'running'
+                           and json_extract(sessions.runtime_state, '$.hostKind') = 'harness'",
+                    )
+                    .bind(session_id)
+                    .bind(process_id)
+                    .scalar()
+                    .await?;
+                if target.is_none() {
+                    return Ok(());
+                }
                 tx.query(db::sqlx::AssertSqlSafe(format!(
                     "insert or ignore into integrated_submissions
                        (process_id, message_id, payload_hash, state, result, error, created_at)
@@ -930,6 +959,7 @@ impl Agents {
                      where held.process_id in ({EARLIER})"
                 )))
                 .bind(process_id)
+                .bind(session_id)
                 .bind(process_id)
                 .statement()
                 .await?;
@@ -937,6 +967,7 @@ impl Agents {
                     "update or ignore integrated_held_prompts set process_id = ? where process_id in ({EARLIER})"
                 )))
                 .bind(process_id)
+                .bind(session_id)
                 .bind(process_id)
                 .statement()
                 .await?;

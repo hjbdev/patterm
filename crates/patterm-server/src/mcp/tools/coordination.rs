@@ -168,7 +168,10 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
     }
     let assistant = live_assistant().await?;
     let sender_is_assistant = sender.is_assistant();
-    let target = args.target_process_id.as_str();
+    // A local process may carry this host's own prefix. Strip it before the
+    // aliases and bot lookup; a paired host's address was handled above.
+    let target = crate::cross_host::local_process_id(&args.target_process_id).await?;
+    let target = target.as_str();
     let target_id = if target == "assistant" {
         let Some(assistant) = assistant.clone() else {
             return Err(refused("send_message: the assistant is not running"));

@@ -164,10 +164,13 @@ pub async fn deliver_agent_message(sender: &Caller, message: &str) -> laravel::R
     };
     let (sender, message) = (sender.clone(), message.to_owned());
     detached(async move {
-        laravel::resolve::<Relay>()
-            .await?
-            .deliver(&sender, &from_process_id, &message)
-            .await
+        let bots = laravel::resolve::<Bots>().await?;
+        let relay = laravel::resolve::<Relay>().await?;
+        bots.serial(
+            ASSISTANT_BOT_ID,
+            relay.deliver(&sender, &from_process_id, &message),
+        )
+        .await
     })
     .await
 }
