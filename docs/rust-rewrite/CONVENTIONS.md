@@ -78,6 +78,10 @@ and stop in reverse.
   it with `Context::scope`, so socket operations use `laravel::db` like any
   handler. `laravel::task::spawn` carries the context into spawned tasks;
   `tokio::spawn` does not, so wrap its future in `Context::scope`.
+- The same goes for any extra listener served with `axum::serve` outside
+  Laravel's router, such as the secret proxy: take `Context::current()` at
+  start-up and run both the serve task and each request's handler inside
+  `context.scope(..)`, or the first `laravel::db` call panics.
 - Laravel's transactions are always `BEGIN DEFERRED` (#466). With one writer
   connection that is harmless; don't add a second writer.
 - Laravel's `migrations!` macro compiles the migration files in; there is no
