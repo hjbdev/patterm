@@ -193,6 +193,7 @@ async fn golden(name: &str) {
         let output = read_task_output(&location, task_id, None, None, live)
             .await
             .unwrap();
+        let output = serde_json::to_value(output).unwrap();
         outputs.insert(task_id.into(), output);
     }
     driver.stop();

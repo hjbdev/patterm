@@ -654,6 +654,46 @@ pub struct OlderPage {
     pub cursor: Option<String>,
 }
 
+/// What the task drawer reads for one background task. `version` lets a
+/// poll skip output it already has: `since` that matches answers
+/// `unchanged`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "format", rename_all = "lowercase")]
+#[ts(export_to = "conversation.ts")]
+pub enum TaskOutput {
+    /// The task, or its output, is gone.
+    Missing {
+        version: Option<String>,
+    },
+    Unchanged {
+        version: String,
+    },
+    /// A subagent's rows, oldest first; `cursor` reads the page before them.
+    Messages {
+        version: String,
+        messages: Vec<Message>,
+        cursor: Option<String>,
+    },
+    /// The end of a shell's output.
+    Text {
+        version: String,
+        text: String,
+        truncated: bool,
+    },
+    /// A multi-agent workflow run, in the harness's own shape.
+    Workflow {
+        version: String,
+        #[ts(type = "Record<string, unknown>")]
+        workflow: Value,
+    },
+    /// A swarm's message board, in the harness's own shape.
+    Board {
+        version: String,
+        #[ts(type = "Record<string, unknown>")]
+        board: Value,
+    },
+}
+
 /// One change to a snapshot, numbered by the session's revision.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

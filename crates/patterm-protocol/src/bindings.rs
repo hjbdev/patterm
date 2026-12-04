@@ -31,6 +31,7 @@ fn export_bindings() {
             changes::ChangeTopic,
             conversation::Snapshot,
             conversation::OlderPage,
+            conversation::TaskOutput,
             conversation::Event,
             directories::DirectoryQuery,
             directories::DirectoryListing,

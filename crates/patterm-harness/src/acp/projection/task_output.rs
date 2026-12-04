@@ -14,7 +14,7 @@ use super::task_workflow::parse_workflow_log;
 use crate::acp::receipt::is_conversation_id;
 use crate::acp::subagents::{WorkflowLog, subagent_id_of};
 use crate::acp::{AcpDriver, AcpTask, AgentTask, TaskStatus};
-use crate::task_output::{self, TaskOutputError, missing};
+use crate::task_output::{self, TaskOutput, TaskOutputError, missing};
 
 /// What the drawer's read needs from the live session, taken under its lock
 /// so the files can then be read without it.
@@ -102,12 +102,12 @@ pub async fn read_task_output(
     task_id: &str,
     since: Option<&str>,
     cursor: Option<&str>,
-) -> Result<Value, TaskOutputError> {
+) -> Result<TaskOutput, TaskOutputError> {
     if task_id.starts_with("tool:") {
         return Ok(if query.tool_text.is_empty() {
             missing()
         } else {
-            task_output::text(&query.tool_text, false, since)
+            task_output::text(query.tool_text.clone(), false, since)
         });
     }
     let session = query

@@ -20,7 +20,7 @@ use crate::projection::{
     Change, Controls, DeliveryStatus, ImageStore, Limits, Message, MessageKind, OlderPage, Role,
     Snapshot, Transcript, now_iso,
 };
-use crate::task_output::TaskOutput;
+use crate::task_output::{self, TaskOutput};
 use crate::{BoundedSet, Event, lock};
 
 const LIMITS: Limits = Limits {
@@ -312,7 +312,7 @@ impl CodexProjection {
     ) -> Result<TaskOutput, CodexError> {
         if self.terminal(task_id).is_some() {
             let Some(row) = self.transcript.get(task_id) else {
-                return Ok(TaskOutput::Missing { version: None });
+                return Ok(task_output::missing());
             };
             let tool = row.tool.as_ref();
             let running =
@@ -322,7 +322,7 @@ impl CodexProjection {
                 .filter(|_| !running)
                 .map(|code| format!("\n[exited with code {code}]\n"))
                 .unwrap_or_default();
-            return Ok(TaskOutput::text(
+            return Ok(task_output::text(
                 format!("{}{exit}", row.text),
                 false,
                 since,
@@ -334,7 +334,7 @@ impl CodexProjection {
             .iter()
             .filter_map(|entry| self.entry(entry))
             .collect();
-        Ok(TaskOutput::messages(rows, page.cursor, since))
+        Ok(task_output::messages(rows, page.cursor, since))
     }
 
     // Clients keep the row's start time on its completion, and a tool's

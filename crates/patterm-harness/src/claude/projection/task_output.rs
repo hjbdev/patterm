@@ -13,11 +13,11 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use patterm_history::Provider;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::task_workflow::{build_workflow, text};
 use super::{ClaudeSession, LiveWorkflow};
-use crate::task_output::{self, TaskOutputError, file_version, missing};
+use crate::task_output::{self, TaskOutput, TaskOutputError, file_version, missing};
 
 const TEXT_LIMIT_BYTES: u64 = 256 * 1024;
 const JSON_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
@@ -48,7 +48,7 @@ enum Plan {
     Unchanged(String),
     Transcript(PathBuf),
     Workflow(Value),
-    Text(Value),
+    Text(TaskOutput),
 }
 
 /// The output of `task_id`: what's new `since` a previous read, or the
@@ -60,7 +60,7 @@ pub async fn read_task_output(
     since: Option<&str>,
     cursor: Option<&str>,
     live: Option<LiveWorkflow>,
-) -> Result<Value, TaskOutputError> {
+) -> Result<TaskOutput, TaskOutputError> {
     let (owned, id, since_owned) = (
         location.clone(),
         task_id.to_owned(),
@@ -74,7 +74,7 @@ pub async fn read_task_output(
     .map_err(|error| std::io::Error::other(error.to_string()))??;
     match plan {
         Plan::Missing => Ok(missing()),
-        Plan::Unchanged(version) => Ok(json!({ "format": "unchanged", "version": version })),
+        Plan::Unchanged(version) => Ok(TaskOutput::Unchanged { version }),
         Plan::Transcript(path) => {
             task_output::transcript(Provider::Claude, path, task_id, since, cursor, false).await
         }
@@ -148,13 +148,12 @@ fn plan(
     handle.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     handle.take(stat.len() - start).read_to_end(&mut bytes)?;
-    let output = json!({
-        "format": "text",
-        "version": version,
-        "text": String::from_utf8_lossy(&bytes),
-        "truncated": start > 0,
-    });
-    Ok(Plan::Text(output))
+    // The file's size and time are its version, as for transcripts.
+    Ok(Plan::Text(TaskOutput::Text {
+        version,
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        truncated: start > 0,
+    }))
 }
 
 pub(super) fn is_task_id(value: &str) -> bool {

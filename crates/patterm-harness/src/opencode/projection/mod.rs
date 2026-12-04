@@ -32,7 +32,7 @@ use crate::projection::{
     Change, Controls, ImageStore, Limits, Message, MessageKind, NoticeLevel, OlderPage, Role,
     Snapshot, Transcript, iso, now_iso,
 };
-use crate::task_output::TaskOutput;
+use crate::task_output::{self, TaskOutput};
 use crate::{Event, lock};
 use parts::{Parts, Update};
 
@@ -236,10 +236,10 @@ impl OpenCodeProjection {
     ) -> Result<TaskOutput, OpenCodeError> {
         Ok(match session.task_output(task_id, cursor).await? {
             NativeOutput::Messages { rows, cursor } => {
-                TaskOutput::messages(rows::project(&self.stored(rows)), cursor, since)
+                task_output::messages(rows::project(&self.stored(rows)), cursor, since)
             }
-            NativeOutput::Text { text, truncated } => TaskOutput::text(text, truncated, since),
-            NativeOutput::Missing => TaskOutput::Missing { version: None },
+            NativeOutput::Text { text, truncated } => task_output::text(text, truncated, since),
+            NativeOutput::Missing => task_output::missing(),
         })
     }
 

@@ -181,6 +181,13 @@ detail?: string, stoppable?: boolean,
  */
 stopsAll?: boolean, };
 
+/**
+ * What the task drawer reads for one background task. `version` lets a
+ * poll skip output it already has: `since` that matches answers
+ * `unchanged`.
+ */
+export type TaskOutput = { "format": "missing", version: string | null, } | { "format": "unchanged", version: string, } | { "format": "messages", version: string, messages: Array<Message>, cursor: string | null, } | { "format": "text", version: string, text: string, truncated: boolean, } | { "format": "workflow", version: string, workflow: Record<string, unknown>, } | { "format": "board", version: string, board: Record<string, unknown>, };
+
 export type TaskStatus = "pending" | "running" | "paused" | "completed" | "failed" | "stopped";
 
 /**

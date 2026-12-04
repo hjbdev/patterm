@@ -29,43 +29,57 @@ pub enum TaskOutputError {
     Io(#[from] std::io::Error),
 }
 
-pub fn missing() -> Value {
-    json!({ "format": "missing", "version": null })
+pub use crate::projection::TaskOutput;
+
+pub fn missing() -> TaskOutput {
+    TaskOutput::Missing { version: None }
 }
 
-fn unchanged(version: &str) -> Value {
-    json!({ "format": "unchanged", "version": version })
-}
-
-pub fn text(text: &str, truncated: bool, since: Option<&str>) -> Value {
-    let version = version(&json!([text, truncated]));
+pub fn messages(messages: Vec<Message>, cursor: Option<String>, since: Option<&str>) -> TaskOutput {
+    let version = version(&(&messages, &cursor));
     if since == Some(version.as_str()) {
-        return unchanged(&version);
+        return TaskOutput::Unchanged { version };
     }
-    json!({ "format": "text", "version": version, "text": text, "truncated": truncated })
+    TaskOutput::Messages {
+        version,
+        messages,
+        cursor,
+    }
 }
 
-pub fn workflow(workflow: Value, since: Option<&str>) -> Value {
+pub fn text(text: String, truncated: bool, since: Option<&str>) -> TaskOutput {
+    let version = version(&(&text, truncated));
+    if since == Some(version.as_str()) {
+        return TaskOutput::Unchanged { version };
+    }
+    TaskOutput::Text {
+        version,
+        text,
+        truncated,
+    }
+}
+
+pub fn workflow(workflow: Value, since: Option<&str>) -> TaskOutput {
     let version = version(&workflow);
     if since == Some(version.as_str()) {
-        return unchanged(&version);
+        return TaskOutput::Unchanged { version };
     }
-    json!({ "format": "workflow", "version": version, "workflow": workflow })
+    TaskOutput::Workflow { version, workflow }
 }
 
-pub fn board(board: Value, since: Option<&str>) -> Value {
+pub fn board(board: Value, since: Option<&str>) -> TaskOutput {
     let version = version(&board);
     if since == Some(version.as_str()) {
-        return unchanged(&version);
+        return TaskOutput::Unchanged { version };
     }
-    json!({ "format": "board", "version": version, "board": board })
+    TaskOutput::Board { version, board }
 }
 
-// Only this host compares versions, so any stable digest of the output
-// serves; TypeScript used SHA-1.
-fn version(value: &Value) -> String {
-    let json = serde_json::to_string(value).unwrap_or_default();
-    Sha256::digest(json.as_bytes())
+// The digest of the output a poll compares. Only this host compares
+// versions, so any stable digest serves; TypeScript used SHA-1.
+fn version(value: &impl Serialize) -> String {
+    let json = serde_json::to_vec(value).unwrap_or_default();
+    Sha256::digest(json)
         .iter()
         .take(20)
         .map(|byte| format!("{byte:02x}"))
@@ -110,13 +124,13 @@ pub(crate) async fn transcript(
     since: Option<&str>,
     cursor: Option<&str>,
     keep_pairs: bool,
-) -> Result<Value, TaskOutputError> {
+) -> Result<TaskOutput, TaskOutputError> {
     let Some(stat) = metadata(&path).await.filter(std::fs::Metadata::is_file) else {
         return Ok(missing());
     };
     let version = file_version(&stat);
     if since == Some(version.as_str()) && cursor.is_none_or(str::is_empty) {
-        return Ok(unchanged(&version));
+        return Ok(TaskOutput::Unchanged { version });
     }
     let end = cursor_index(cursor)?;
     let messages = tokio::task::spawn_blocking(move || {
@@ -129,12 +143,12 @@ pub(crate) async fn transcript(
     if keep_pairs && start > 0 {
         start = pair_start(&messages, start, end);
     }
-    Ok(json!({
-        "format": "messages",
-        "version": version,
-        "cursor": (start > 0).then(|| start.to_string()),
-        "messages": history_messages(task_id, &messages[start..end]),
-    }))
+    // The file's own version: it changes whenever the file grows.
+    Ok(TaskOutput::Messages {
+        version,
+        messages: history_messages(task_id, &messages[start..end]),
+        cursor: (start > 0).then(|| start.to_string()),
+    })
 }
 
 // Moves a page's start back to the call of any result it holds.
@@ -322,65 +336,4 @@ fn tool_input(summary: Option<&str>, name: &str) -> Option<Value> {
         .unwrap_or_default();
     input.insert("patch".into(), json!(patch));
     Some(Value::Object(input))
-}
-
-/// The typed form of the same shapes, which Codex and OpenCode build.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "format", rename_all = "lowercase")]
-pub enum TaskOutput {
-    Missing {
-        version: Option<String>,
-    },
-    Unchanged {
-        version: String,
-    },
-    /// A subagent's newest rows, oldest first; `cursor` reads the page
-    /// before them.
-    Messages {
-        version: String,
-        messages: Vec<Message>,
-        cursor: Option<String>,
-    },
-    Text {
-        version: String,
-        text: String,
-        truncated: bool,
-    },
-}
-
-impl TaskOutput {
-    pub fn messages(messages: Vec<Message>, cursor: Option<String>, since: Option<&str>) -> Self {
-        let version = typed_version(&(&messages, &cursor));
-        if since == Some(version.as_str()) {
-            Self::Unchanged { version }
-        } else {
-            Self::Messages {
-                version,
-                messages,
-                cursor,
-            }
-        }
-    }
-
-    pub fn text(text: String, truncated: bool, since: Option<&str>) -> Self {
-        let version = typed_version(&(&text, truncated));
-        if since == Some(version.as_str()) {
-            Self::Unchanged { version }
-        } else {
-            Self::Text {
-                version,
-                text,
-                truncated,
-            }
-        }
-    }
-}
-
-fn typed_version(value: &impl Serialize) -> String {
-    let json = serde_json::to_vec(value).unwrap_or_default();
-    Sha256::digest(json)
-        .iter()
-        .take(20)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }

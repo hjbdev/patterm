@@ -168,7 +168,10 @@ async fn golden(name: &str) {
         let query = projection.task_query(&driver, &brain, task_id);
         let output = read_task_output(query, task_id, None, None)
             .await
-            .unwrap_or_else(|error| json!({ "error": error.to_string() }));
+            .map_or_else(
+                |error| json!({ "error": error.to_string() }),
+                |output| serde_json::to_value(output).unwrap(),
+            );
         outputs.insert(task_id.into(), output);
     }
     driver.stop().await;
