@@ -367,6 +367,9 @@ struct Worker {
     reconnected: Notify,
     /// Bumped after each attempt, so a sender can wait for its outcome.
     progress: watch::Sender<u64>,
+    /// Messages whose sender waits on their first try, by ID: true once a
+    /// try has finished, settled or not.
+    waiting: Mutex<HashMap<String, bool>>,
     /// The head failed and waits to be sent again, holding up the rest.
     stalled: AtomicBool,
 }
@@ -552,13 +555,15 @@ pub async fn send(
     }
     let worker = worker(peers, &target.host_id);
     let mut progress = worker.progress.subscribe();
+    let waiter = Waiter::new(&worker, &message_id);
     worker.wake.notify_one();
     let deadline = tokio::time::Instant::now() + MESSAGE_TIMEOUT + Duration::from_secs(5);
-    // Its first try's outcome, unless it waits behind a head that failed.
+    // Its first try's outcome, once that try has finished, unless it waits
+    // behind a head that failed or the host is offline.
     let (status, error) = loop {
-        let (status, error, attempts) = out_state(&message_id).await?;
+        let (status, error, _) = out_state(&message_id).await?;
         if status != MessageStatus::Queued
-            || attempts > 0
+            || waiter.tried()
             || !peers.connected(&target.host_id)
             || worker.stalled.load(Ordering::Relaxed)
         {
@@ -570,6 +575,7 @@ pub async fn send(
             break (status, error);
         }
     };
+    drop(waiter);
     let detail = match status {
         MessageStatus::Queued if peers.connected(&target.host_id) => Some(format!(
             "{} has not taken the message yet. It is queued for retry.",
@@ -593,6 +599,33 @@ pub async fn send(
         peer_message_id: message_id,
         detail,
     })
+}
+
+/// A sender's place in its worker's `waiting`, removed on drop.
+struct Waiter<'a> {
+    worker: &'a Worker,
+    id: &'a str,
+}
+
+impl<'a> Waiter<'a> {
+    fn new(worker: &'a Worker, id: &'a str) -> Self {
+        lock(&worker.waiting).insert(id.to_owned(), false);
+        Self { worker, id }
+    }
+
+    /// Whether a try of this message has finished.
+    fn tried(&self) -> bool {
+        lock(&self.worker.waiting)
+            .get(self.id)
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        lock(&self.worker.waiting).remove(self.id);
+    }
 }
 
 enum Enqueued {
@@ -648,6 +681,7 @@ fn worker(peers: &Peers, host_id: &str) -> Arc<Worker> {
         wake: Notify::new(),
         reconnected: Notify::new(),
         progress: watch::channel(0).0,
+        waiting: Mutex::new(HashMap::new()),
         stalled: AtomicBool::new(false),
     });
     workers.insert(host_id.to_owned(), Arc::clone(&worker));
@@ -731,6 +765,9 @@ async fn work(peers: Peers, host_id: String, worker: Arc<Worker>) {
             }
         };
         worker.stalled.store(!settled, Ordering::Relaxed);
+        if let Some(tried) = lock(&worker.waiting).get_mut(&row.id) {
+            *tried = true;
+        }
         worker.progress.send_modify(|count| *count += 1);
         if settled {
             failures = 0;

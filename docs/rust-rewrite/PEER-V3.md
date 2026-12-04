@@ -202,7 +202,10 @@ hosts stop.
   link generation may end the wait early; a new send never does. A send
   queued behind a failed head returns at once: "<name> has not taken the
   message yet. It is queued for retry." TS flushes only on send or connect
-  and stops at a failed head.
+  and stops at a failed head. Otherwise, with the host connected, a send
+  waits until its message's first try has finished (settled or failed for
+  now), up to the message timeout plus 5 s, then answers from the row, as
+  TS read the row after its flush.
 - **A persistent 5xx.** Any other 5xx is retried the same way, but after 10
   such failures of one head, or 30 minutes since its first, the head
   settles `uncertain` with a `message.uncertain` timeline row giving the
