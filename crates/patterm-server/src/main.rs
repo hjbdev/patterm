@@ -102,6 +102,11 @@ async fn serve() -> anyhow::Result<u8> {
     if rebuilt {
         tracing::info!("rebuilt the app search index");
     }
+    // Tool listings read the figures switch without the database.
+    application
+        .scope(async || patterm_server::figures::enabled().await)
+        .await
+        .map_err(failed("the figures setting could not be read"))?;
     let lifecycle = application.resolve::<Lifecycle>().await;
     let sockets = application.resolve::<Sockets>().await;
     let terminals = application.resolve::<Terminals>().await;

@@ -7,6 +7,7 @@
 mod body;
 mod context;
 mod events;
+mod figures;
 mod frontend;
 mod palette;
 mod processes;
@@ -66,6 +67,7 @@ pub fn api_routes(route: &mut Router) {
         timers::routes(route);
         uploads::routes(route);
         search::routes(route);
+        figures::routes(route);
     });
 }
 

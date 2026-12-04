@@ -11,6 +11,7 @@ pub mod conversation;
 pub mod diffs;
 pub mod directories;
 pub mod error;
+pub mod figures;
 pub mod harness_host;
 pub mod mcp;
 pub mod palette;

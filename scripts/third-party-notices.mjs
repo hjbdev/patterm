@@ -46,6 +46,12 @@ const overrides = {
   oxc_span: { license: 'MIT', file: 'oxc.LICENSE' },
   oxc_str: { license: 'MIT', file: 'oxc.LICENSE' },
   oxc_syntax: { license: 'MIT', file: 'oxc.LICENSE' },
+  // jsonschema's helper crates; the text is the jsonschema repository's.
+  'jsonschema-regex': { license: 'MIT', file: 'jsonschema.LICENSE' },
+  'jsonschema-value': { license: 'MIT', file: 'jsonschema.LICENSE' },
+  // The text is the Nugine/simd repository's.
+  vsimd: { license: 'MIT', file: 'vsimd.LICENSE' },
+  'uuid-simd': { license: 'MIT', file: 'vsimd.LICENSE' },
   // Offered as Apache-2.0 OR GPL-2.0-only; Patterm uses it under Apache-2.0.
   self_cell: { license: 'Apache-2.0', file: 'self_cell.LICENSE-APACHE' }
 };

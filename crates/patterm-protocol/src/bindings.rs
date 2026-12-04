@@ -158,6 +158,15 @@ fn export_bindings() {
             context::StoredDecision,
             context::SessionWorktree,
             context::SessionContext,
+            figures::FigureSettings,
+            figures::FigurePage,
+            figures::FigureTemplateRef,
+            figures::StoredFigure,
+            figures::TemplatePageQuery,
+            figures::TemplatePage,
+            figures::TemplatePublisher,
+            figures::TemplateVersion,
+            figures::TemplateHistory,
         ]
     );
 

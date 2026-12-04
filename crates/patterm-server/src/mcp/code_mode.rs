@@ -224,7 +224,23 @@ struct Traced {
     error: Option<String>,
 }
 
-type Trace = Arc<Mutex<Vec<Traced>>>;
+/// A figure `html_render` stored during a run. The run's result lists
+/// them, latest per id, and the replies inside it keep no hash, so pages
+/// never travel back through the agent's context.
+#[derive(Serialize)]
+struct FigureRef {
+    id: String,
+    sha256: String,
+}
+
+/// What a run's calls leave behind for its result.
+#[derive(Default)]
+struct Run {
+    calls: Vec<Traced>,
+    figures: Vec<FigureRef>,
+}
+
+type Trace = Arc<Mutex<Run>>;
 
 /// `execute`'s result: the program's value or error, its logs, and the
 /// calls it made. Values are psychoscript's JSON text, so strings a
@@ -232,6 +248,8 @@ type Trace = Arc<Mutex<Vec<Traced>>>;
 #[derive(Serialize)]
 struct Executed {
     ok: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    figures: Vec<FigureRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     value: Option<Box<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -284,10 +302,12 @@ pub async fn execute(
         () = deadline.expired() => None,
         run = runtime.execute_async(code, &options) => Some(run),
     };
-    let calls = std::mem::take(&mut *trace.lock().unwrap_or_else(PoisonError::into_inner));
+    let Run { calls, figures } =
+        std::mem::take(&mut *trace.lock().unwrap_or_else(PoisonError::into_inner));
     let executed = match finished {
         None => Executed {
             ok: false,
+            figures,
             value: None,
             error: Some(RunError {
                 kind: "TimeoutOrCancelled".to_owned(),
@@ -302,6 +322,7 @@ pub async fn execute(
         },
         Some(Err(interrupted)) => Executed {
             ok: false,
+            figures,
             value: None,
             error: Some(RunError {
                 kind: "ExecutionFailure".to_owned(),
@@ -317,6 +338,7 @@ pub async fn execute(
             match run.result {
                 Ok(value) => Executed {
                     ok: true,
+                    figures,
                     value: Some(raw(&value)),
                     error: None,
                     logs,
@@ -326,6 +348,7 @@ pub async fn execute(
                 },
                 Err(error) => Executed {
                     ok: false,
+                    figures,
                     value: None,
                     error: Some(RunError {
                         kind: error.kind.name().to_owned(),
@@ -467,20 +490,52 @@ async fn run_tool(
         Ok(_) => (true, None),
         Err((_, message)) => (false, Some(message.clone())),
     };
-    trace
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(Traced {
-            server: PATTERM_SERVER,
-            tool: name.to_owned(),
-            ok,
-            ms,
-            error,
-        });
+    let mut run = trace.lock().unwrap_or_else(PoisonError::into_inner);
+    run.calls.push(Traced {
+        server: PATTERM_SERVER,
+        tool: name.to_owned(),
+        ok,
+        ms,
+        error,
+    });
     match outcome {
-        Ok(value) => Ok(HostValue::from_json(&value)),
+        Ok(mut value) => {
+            if name == "html_render" {
+                take_figure(&mut value, &mut run.figures);
+            }
+            Ok(HostValue::from_json(&value))
+        }
         Err((kind, message)) => Err(Failure::new(kind, message).into()),
     }
+}
+
+/// Moves a rendered figure's hash from `html_render`'s reply into the
+/// run's figures, replacing an earlier one with the same id.
+fn take_figure(reply: &mut Value, figures: &mut Vec<FigureRef>) {
+    let Some(fields) = reply.as_object_mut() else {
+        return;
+    };
+    let Some(sha256) = fields
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|sha256| crate::figures::is_sha256(sha256))
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let id = fields
+        .get("ref")
+        .and_then(Value::as_str)
+        .and_then(|reference| reference.strip_prefix("[patterm_figure:"))
+        .and_then(|rest| rest.strip_suffix(']'));
+    if let Some(id) = id {
+        figures.retain(|figure| figure.id != id);
+        figures.push(FigureRef {
+            id: id.to_owned(),
+            sha256,
+        });
+    }
+    fields.remove("sha256");
 }
 
 /// What a program sees of a failed call: the message of one it caused, or
