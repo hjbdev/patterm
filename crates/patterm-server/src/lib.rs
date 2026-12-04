@@ -162,6 +162,9 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(timers::Timers::default());
             let peers = pairing::Peers::default();
             peers.provide_deliver(cross_host::local_deliver());
+            peers.provide_routine(std::sync::Arc::new(|call| {
+                Box::pin(mcp::tools::routines::serve_remote(call))
+            }));
             app.instance(peers);
             app.instance(memory::review::MemoryReview::default());
             app.instance(memory::push::MemoryPush::default());

@@ -451,16 +451,59 @@ fn scope(call: &Call) -> laravel::Result<Scope> {
     })
 }
 
-/// Routines on a paired host are saved and read there, once pairing's
-/// routine forwarding (`agents.routine`) is ported.
+/// A call with `host` is forwarded to that host by the registry's router
+/// (`tools::hosts::route`) before it gets here. One that does get here came
+/// from another host, and goes no further.
 fn on_host(tool: &str, host: Option<&str>) -> laravel::Result<()> {
     match host {
         None => Ok(()),
-        Some("") => Err(refused("host must be a paired host name")),
         Some(_) => Err(refused(format!(
-            "{tool}: this server can't reach routines on paired hosts yet"
+            "{tool}: only agents in a linked project can use routines on other hosts"
         ))),
     }
+}
+
+tokio::task_local! {
+    /// The agent on a paired host a routine tool is running for.
+    static REMOTE_ACTOR: Actor;
+}
+
+/// Who a routine is created by: the calling agent, or the paired host's
+/// agent it runs for.
+fn actor(scope: &Scope) -> Actor {
+    REMOTE_ACTOR
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| Actor::Agent {
+            session_id: scope.session_id.clone(),
+        })
+}
+
+/// Runs a routine tool for an agent on a paired host (`agents.routine`), as
+/// the TypeScript server's `mcp.call(tool, args, {remote})` did: as a remote
+/// caller scoped to the linked project, recording that agent as the
+/// creator. The routine is saved and owned on this host.
+pub async fn serve_remote(call: crate::cross_host::RoutineCall) -> laravel::Result<Value> {
+    let host = &call.host.name;
+    let actor = Actor::Remote {
+        id: format!("{host}:{}", call.agent.session_id),
+        name: format!("{} on {host}", call.agent.name),
+        process_id: call
+            .agent
+            .process_id
+            .as_ref()
+            .map(|process_id| format!("{host}:{process_id}")),
+    };
+    let caller =
+        std::sync::Arc::new(crate::cross_host::remote_caller(&call.host, &call.project_id).await?);
+    let tools = laravel::resolve::<crate::mcp::Tools>().await?;
+    let run = Call {
+        caller,
+        tools: crate::mcp::Tools::clone(&tools),
+    };
+    let result = REMOTE_ACTOR
+        .scope(actor, tools.call_public(&call.tool, call.arguments, run))
+        .await?;
+    Ok(serde_json::from_str(result.get())?)
 }
 
 async fn routines() -> laravel::Result<laravel::container::Inject<Routines>> {
@@ -550,9 +593,7 @@ async fn create(call: Call, args: Create) -> laravel::Result<RoutineRecord> {
     let scope = scope(&call)?;
     let mut changes = args.fields.into_changes(Some(args.name));
     changes.project_id = project_for(&scope, changes.project_id)?;
-    let actor = Actor::Agent {
-        session_id: scope.session_id,
-    };
+    let actor = actor(&scope);
     routines()
         .await?
         .create(changes, &actor)
@@ -591,9 +632,7 @@ async fn schedule_once(call: Call, args: ScheduleOnce) -> laravel::Result<Routin
     };
     args.launch.into_changes(&mut changes);
     changes.project_id = project_for(&scope, changes.project_id)?;
-    let actor = Actor::Agent {
-        session_id: scope.session_id,
-    };
+    let actor = actor(&scope);
     routines()
         .await?
         .create(changes, &actor)

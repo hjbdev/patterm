@@ -81,6 +81,12 @@ async fn host_read(call: Call, args: HostRead) -> laravel::Result<Value> {
 /// host, as the TypeScript registry's router did. `None` leaves the call
 /// local. Agents on other hosts are read and messaged, never controlled.
 pub async fn route(name: &str, args: &Value, caller: &Caller) -> Option<laravel::Result<Value>> {
+    if let Some(host) = args
+        .get("host")
+        .filter(|_| cross_host::REMOTE_ROUTINE_TOOLS.contains(&name))
+    {
+        return Some(routine(name, host, args, caller).await);
+    }
     if caller.session_role == "remote" {
         return None;
     }
@@ -109,6 +115,51 @@ pub async fn route(name: &str, args: &Value, caller: &Caller) -> Option<laravel:
         }
         .await,
     )
+}
+
+/// A routine tool with `host` is saved or read on that paired host, which
+/// owns and runs the routine, as the TypeScript registry's forward did.
+async fn routine(
+    name: &str,
+    host: &Value,
+    args: &Value,
+    caller: &Caller,
+) -> laravel::Result<Value> {
+    let host = host
+        .as_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| refused("host must be a paired host name"))?;
+    let Some(process_id) = caller
+        .process_id
+        .clone()
+        .filter(|_| !caller.has_workspace_scope() && caller.session_role != "remote")
+    else {
+        return Err(refused(format!(
+            "{name}: only agents in a linked project can use routines on other hosts"
+        )));
+    };
+    let peer = cross_host::host_named(host).await?;
+    let mut rest = args.clone();
+    if let Value::Object(fields) = &mut rest {
+        fields.remove("host");
+    }
+    let peers = laravel::resolve::<Peers>().await?;
+    cross_host::routine(
+        &peers,
+        &caller.project_id,
+        &peer.host_id,
+        name,
+        rest,
+        cross_host::RoutineAgent {
+            session_id: caller.session_id.clone(),
+            process_id: Some(process_id),
+            name: caller
+                .title
+                .clone()
+                .unwrap_or_else(|| "An agent".to_owned()),
+        },
+    )
+    .await
 }
 
 /// Paired agents in the caller's project, for `list_processes` and

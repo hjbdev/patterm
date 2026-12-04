@@ -3903,5 +3903,46 @@
     "process_id": "beta:process_7"
    }
   }
+ },
+ {
+  "name": "routine_list with an empty host",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-orch",
+   "args": {
+    "host": ""
+   }
+  }
+ },
+ {
+  "name": "routine_create on an unknown host",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Nightly",
+    "host": "gamma"
+   }
+  }
+ },
+ {
+  "name": "routine_list on an unlinked paired host",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-orch",
+   "args": {
+    "host": "beta"
+   }
+  }
+ },
+ {
+  "name": "routine_list on a paired host from the assistant",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-assistant",
+   "args": {
+    "host": "beta"
+   }
+  }
  }
 ]

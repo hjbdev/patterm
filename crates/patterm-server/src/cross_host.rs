@@ -202,8 +202,8 @@ pub struct RoutineAgent {
 }
 
 /// Saves or reads routines on another host, in the project linked with
-/// `project_id`. The routine tools' `host` argument reaches this once
-/// routines are ported.
+/// `project_id`. The routine tools' `host` argument reaches this through
+/// the registry's router (`mcp::tools::hosts::route`).
 pub async fn routine(
     peers: &Peers,
     project_id: &str,
@@ -339,9 +339,9 @@ pub struct RoutineCall {
     pub agent: RoutineAgent,
 }
 
-/// Runs a routine tool for another host's agent. The routines port provides
-/// it with [`Peers::provide_routine`]; until then `agents.routine` answers
-/// 503.
+/// Runs a routine tool for another host's agent, provided with
+/// [`Peers::provide_routine`] (`mcp::tools::routines::serve_remote`).
+/// Without it `agents.routine` answers 503.
 pub type ServeRoutine =
     Arc<dyn Fn(RoutineCall) -> BoxFuture<'static, laravel::Result<Value>> + Send + Sync>;
 

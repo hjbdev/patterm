@@ -34828,5 +34828,58 @@
   "reply": {
    "error": "This project is not linked with beta. Link it in Settings → Hosts."
   }
+ },
+ {
+  "name": "routine_list with an empty host",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-orch",
+   "args": {
+    "host": ""
+   }
+  },
+  "reply": {
+   "error": "host must be a paired host name"
+  }
+ },
+ {
+  "name": "routine_create on an unknown host",
+  "request": {
+   "tool": "routine_create",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Nightly",
+    "host": "gamma"
+   }
+  },
+  "reply": {
+   "error": "No paired host is called gamma. Paired hosts: beta."
+  }
+ },
+ {
+  "name": "routine_list on an unlinked paired host",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-orch",
+   "args": {
+    "host": "beta"
+   }
+  },
+  "reply": {
+   "error": "This project is not linked with beta. Link it in Settings → Hosts."
+  }
+ },
+ {
+  "name": "routine_list on a paired host from the assistant",
+  "request": {
+   "tool": "routine_list",
+   "identity": "identity-assistant",
+   "args": {
+    "host": "beta"
+   }
+  },
+  "reply": {
+   "error": "routine_list: only agents in a linked project can use routines on other hosts"
+  }
  }
 ]

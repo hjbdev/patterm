@@ -28,8 +28,8 @@ use patterm_server::secrets::{self, Secrets, proxy::Proxy};
 use patterm_server::socket::Sockets;
 
 use patterm_server::browser::Browsers;
-use patterm_server::routines::Routines;
 use patterm_server::pairing::Peers;
+use patterm_server::routines::Routines;
 use patterm_server::terminals::{self, Terminals, frames};
 use patterm_server::timers::Timers;
 use patterm_server::updates::Updates;
