@@ -7,10 +7,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::link::OPENCODE_BACKING_REASON;
 use crate::read::{Conversation, Provider};
-use crate::search::GUARDIAN_PROMPT;
+use crate::search::{ConversationHit, GUARDIAN_PROMPT};
 use crate::{Reader, Result};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -44,19 +45,22 @@ pub struct ParentLink {
     pub parent_resume_id: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export_to = "history.ts")]
 pub struct FamilyConversation {
     #[serde(flatten)]
     pub conversation: Conversation,
     pub parent_conversation_id: Option<String>,
     pub descendant_count: usize,
     /// `approval_review` for a Codex Guardian thread.
+    #[ts(type = "\"approval_review\" | null")]
     pub thread_role: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export_to = "history.ts")]
 pub struct Families {
     pub conversations: Vec<FamilyConversation>,
     pub descendants: Vec<FamilyConversation>,
@@ -64,10 +68,32 @@ pub struct Families {
     pub has_more: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export_to = "history.ts")]
 pub struct FamilyRoot {
     pub id: String,
     pub title: Option<String>,
+}
+
+/// A search hit in the history browser.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "history.ts")]
+pub struct FamilyHit {
+    #[serde(flatten)]
+    pub hit: ConversationHit,
+    /// The top of its family, when the hit is a subagent's thread.
+    pub root: Option<FamilyRoot>,
+    #[ts(type = "\"approval_review\" | null")]
+    pub thread_role: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export_to = "history.ts")]
+pub struct FamilySearch {
+    pub conversations: Vec<FamilyHit>,
+    /// Whether semantic matches were fused in.
+    pub semantic: bool,
 }
 
 /// Codex runs a Guardian thread to judge each auto-approved action. It
@@ -200,6 +226,40 @@ impl Reader {
             }
         }
         Ok(roots)
+    }
+
+    /// The history browser's search: one hit per conversation, keyword and
+    /// semantic, each naming the family it belongs to when it is a
+    /// subagent's thread.
+    #[cfg(feature = "semantic")]
+    pub async fn search_families(
+        &self,
+        input: &crate::ConversationSearch,
+        sessions: &[crate::SessionState],
+        semantic: Option<crate::semantic::SemanticQuery<'_>>,
+        links: &[ParentLink],
+    ) -> Result<FamilySearch> {
+        let found = self
+            .hybrid_search_conversations(input, sessions, semantic)
+            .await?;
+        let ids: Vec<String> = found
+            .conversations
+            .iter()
+            .map(|hit| hit.conversation.id.clone())
+            .collect();
+        let mut roots = self.family_roots(&input.project_id, &ids, links).await?;
+        Ok(FamilySearch {
+            semantic: found.semantic,
+            conversations: found
+                .conversations
+                .into_iter()
+                .map(|hit| FamilyHit {
+                    root: roots.remove(&hit.conversation.id),
+                    thread_role: thread_role(&hit.conversation),
+                    hit,
+                })
+                .collect(),
+        })
     }
 
     async fn family_tree(&self, project_id: &str, links: &[ParentLink]) -> Result<Tree> {

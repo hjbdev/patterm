@@ -66,7 +66,8 @@ import ConversationTranscript from '../ConversationTranscript.vue';
 import { Button } from '../ui/button';
 import { archiveTranscript, isReasoningMessage, toolCallKey, type ArchiveDisplayCache } from '../../lib/historyTranscript';
 import { CONVERSATION_HOST, hostOfProcessId } from '../../lib/agentMentions';
-import { topicCall, trimQueries } from '../../lib/serverQuery';
+import { topicCall, topicRead, trimQueries } from '../../lib/serverQuery';
+import { historyApi } from '../../api/client';
 import { harnessLabel } from '../../lib/harnesses';
 import { threadDuration, threadTitle } from '../../lib/historyFamilies';
 import { historyFamiliesKey } from '../../Composables/useHistoryFamilies';
@@ -127,8 +128,12 @@ watch([positioning, loadingOlder, () => transcriptMessages.value.length], ([plac
   if (!placing && !loading && count === 0 && !error.value && conversation.value) void loadOlder();
 });
 
+// A paired host's conversation comes from its tools; this host's from the API.
 async function read(id: string, offset: number, limit: number, anchor?: string | null) {
-  const response = await topicCall('history', 'history_get', { conversation_id: id, anchor_message_id: anchor ?? undefined, limit, offset }) as { conversation?: ConversationRecord | null; messages?: ConversationMessageRecord[]; offset?: number };
+  const args = { conversation_id: id, anchor_message_id: anchor ?? undefined, limit, offset };
+  const response: { conversation?: ConversationRecord | null; messages?: ConversationMessageRecord[]; offset?: number } = id.includes(':')
+    ? await topicCall('history', 'history_get', args)
+    : await topicRead('history', ['history_get', args], () => historyApi.conversation(id, { ...(anchor ? { anchor_message_id: anchor } : {}), limit, offset }));
   trimQueries('history_get', TRANSCRIPT_CACHE);
   return response;
 }

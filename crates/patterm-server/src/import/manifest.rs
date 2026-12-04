@@ -22,10 +22,6 @@ pub enum Table {
     DropIfEmpty,
     /// Waits for the named owner's schema.
     Seam(&'static str),
-    /// The Rust schema has landed, but the owner's transform has not. An
-    /// empty table can proceed; rows fail a real run and are reported by a
-    /// rehearsal.
-    Deferred(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,12 +35,15 @@ pub enum Transform {
     SealMcpCredentials,
     /// The Web Push authentication secret is sealed by the vault.
     SealPushAuth,
+    /// The outbound peer credential is sealed by the vault.
+    SealPairCredential,
+    /// Queued peer messages are settled once, on the staging copy.
+    SettlePeerMessages,
     /// A `held_<uuid>` prompt that was never sent gets a stable native
     /// UUID; an ambiguous one stays unconfirmed.
     SettleHeldPrompts,
 }
 
-const PAIRING: &str = "pairing (patterm/rr-m7-pairing)";
 const USAGE: &str = "usage (patterm/rr-m7-usage)";
 const BOTS_A2: &str = "bots A2 (patterm/rr-m7-bots-a2)";
 const HISTORY: &str = "the history importer (patterm/rr-m8-history-import)";
@@ -78,7 +77,7 @@ pub const TABLES: &[(&str, Table)] = &[
     ("harness_installations", Table::Rebuild),
     ("harness_rate_limit_readings", Table::Seam(USAGE)),
     ("harness_rate_limits", Table::Seam(USAGE)),
-    ("host_identity", Table::Deferred(PAIRING)),
+    ("host_identity", Table::Carry),
     (
         "integrated_held_prompts",
         Table::Transform(Transform::SettleHeldPrompts),
@@ -98,11 +97,17 @@ pub const TABLES: &[(&str, Table)] = &[
     // Handed back to OpenCode's host on resume, which settles them against
     // the transcript; nothing is resent.
     ("opencode_pending_prompts", Table::Carry),
-    ("paired_hosts", Table::Deferred(PAIRING)),
-    ("peer_grants", Table::Deferred(PAIRING)),
-    ("peer_messages", Table::Deferred(PAIRING)),
+    (
+        "paired_hosts",
+        Table::Transform(Transform::SealPairCredential),
+    ),
+    ("peer_grants", Table::Carry),
+    (
+        "peer_messages",
+        Table::Transform(Transform::SettlePeerMessages),
+    ),
     ("processes", Table::Transform(Transform::ExitProcesses)),
-    ("project_links", Table::Deferred(PAIRING)),
+    ("project_links", Table::Carry),
     ("projects", Table::Carry),
     (
         "push_subscriptions",

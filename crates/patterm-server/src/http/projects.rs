@@ -51,7 +51,26 @@ async fn destroy(
     terminals: Inject<Terminals>,
     Params(project_id): Params<String>,
 ) -> laravel::Result<NoContent> {
-    projects::remove(&fence, &terminals, &project_id, &Actor::user()).await?;
+    // Once admitted, the removal owns the fence and its cleanup even if this
+    // request's client disconnects. It must not be dropped with the handler.
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let project = project_id.clone();
+    laravel::task::background(async move {
+        let result = projects::remove(&fence, &terminals, &project, &Actor::user()).await;
+        if let Err(error) = &result {
+            tracing::warn!(%error, project, "removing the project failed");
+        }
+        let _ = sender.send(result);
+        Ok(())
+    })?;
+    match receiver.await {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(laravel::Error::msg(
+                "the project removal stopped before it finished",
+            ));
+        }
+    }
     Ok(NoContent)
 }
 

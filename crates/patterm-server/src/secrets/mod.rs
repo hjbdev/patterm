@@ -17,7 +17,7 @@ pub mod vault;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -113,8 +113,6 @@ macro_rules! columns {
 /// The secrets service, one per server.
 pub struct Secrets {
     vault: Arc<Vault>,
-    /// Every stored value long enough to mask, until a change clears it.
-    known: Mutex<Option<Arc<Vec<String>>>>,
     proxy: OnceLock<proxy::Signer>,
     pub runner: runner::Runner,
     /// A reap of ended sessions' commands is due.
@@ -125,7 +123,6 @@ impl Secrets {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             vault: Arc::new(Vault::new(data_dir.join("secrets.key"))),
-            known: Mutex::new(None),
             proxy: OnceLock::new(),
             runner: runner::Runner::default(),
             reaping: AtomicBool::new(false),
@@ -428,7 +425,6 @@ impl Secrets {
                 .statement()
                 .await?;
         }
-        self.forget_known();
         let secret = self.get(&secret_id).await?;
         if let Some(process_id) = &session.process_id {
             SecretSettled {
@@ -478,7 +474,6 @@ impl Secrets {
                 return Err(fail("That secret changed meanwhile; try again"));
             }
         };
-        self.forget_known();
         if let Some(process_id) = live_process(&row.session_id).await? {
             SecretSettled {
                 process_id: process_id.clone(),
@@ -540,7 +535,6 @@ impl Secrets {
         if gone.is_empty() {
             return Ok(());
         }
-        self.forget_known();
         self.changed().await?;
         for (session_id, name) in gone {
             if let Some(process_id) = live_process(&session_id).await? {
@@ -673,11 +667,9 @@ impl Secrets {
     }
 
     /// Every stored value, so transcripts and summaries can mask them. The
-    /// history importer takes these as `ImportInputs::secrets`.
-    pub async fn known_values(&self) -> laravel::Result<Arc<Vec<String>>> {
-        if let Some(known) = self.known_lock().as_ref() {
-            return Ok(Arc::clone(known));
-        }
+    /// history importer reads these fresh for each job: a read that overlaps
+    /// a save must not publish an older snapshot for later imports.
+    pub async fn known_values(&self) -> laravel::Result<Vec<String>> {
         let rows: Vec<(String, Vec<u8>)> = db::connection(APP_READ)?
             .query(
                 "select id, ciphertext from session_secrets where status = 'ready' and ciphertext is not null",
@@ -696,19 +688,7 @@ impl Secrets {
                 }
             }
         }
-        let known = Arc::new(values);
-        *self.known_lock() = Some(Arc::clone(&known));
-        Ok(known)
-    }
-
-    fn known_lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<Vec<String>>>> {
-        self.known
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn forget_known(&self) {
-        *self.known_lock() = None;
+        Ok(values)
     }
 
     async fn changed(&self) -> laravel::Result<()> {

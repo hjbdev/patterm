@@ -20,6 +20,7 @@ pub mod figures;
 pub mod git;
 pub mod harness;
 pub mod harnesses;
+pub mod history;
 pub mod hosts;
 pub mod http;
 pub mod import;
@@ -49,6 +50,7 @@ pub mod snooze;
 pub mod socket;
 pub mod status_labels;
 pub mod tab_layouts;
+pub mod telemetry;
 pub mod terminals;
 pub mod time;
 pub mod timeline;
@@ -56,6 +58,7 @@ pub mod timers;
 pub mod transcript_images;
 pub mod updates;
 pub mod uploads;
+pub mod usage;
 pub mod workbench;
 pub mod worktrees;
 
@@ -176,6 +179,9 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(peers);
             app.instance(memory::review::MemoryReview::default());
             app.instance(memory::push::MemoryPush::default());
+            app.instance(history::HistoryService::default());
+            app.instance(usage::Usage::default());
+            app.instance(telemetry::Telemetry::default());
             // Each milestone's socket operations are added here.
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);
@@ -198,6 +204,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(notifications::activity::activity_changed);
             // After the notifications, which read a compaction's notice.
             events.listen(agents::compaction::activity_changed);
+            events.listen(history::checkpoints::activity_changed);
             events.listen(agents::requests::pending_changed);
             events.listen(secrets::reap_on_change);
             events.listen(browser::reap_on_change);

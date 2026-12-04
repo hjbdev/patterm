@@ -484,6 +484,7 @@ pub(super) fn parse(path: &str) -> std::io::Result<ParsedFile> {
     let mut cwd = None;
     let mut provider_version = None;
     let mut title: Option<String> = None;
+    let mut title_truncated: Option<usize> = None;
     let mut seq: i64 = 0;
     let mut started_at = None;
     let mut updated_at = None;
@@ -574,7 +575,9 @@ pub(super) fn parse(path: &str) -> std::io::Result<ParsedFile> {
                 && item.kind == "message"
                 && !item.text.is_empty()
             {
-                title = Some(first_line(&item.text));
+                let (line, truncated) = first_line(&item.text);
+                title = Some(line);
+                title_truncated = truncated;
             }
             is_event.push(row_type == "event_msg");
             explicit_id.push(item.provider_message_id.is_some());
@@ -628,6 +631,7 @@ pub(super) fn parse(path: &str) -> std::io::Result<ParsedFile> {
         let mut seq_map = HashMap::new();
         let mut kept = Vec::new();
         title = None;
+        title_truncated = None;
         for (index, message) in std::mem::take(&mut messages).into_iter().enumerate() {
             if is_event[index] {
                 continue;
@@ -639,7 +643,9 @@ pub(super) fn parse(path: &str) -> std::io::Result<ParsedFile> {
                 && message.kind == "message"
                 && !message.text.is_empty()
             {
-                title = Some(first_line(&message.text));
+                let (line, truncated) = first_line(&message.text);
+                title = Some(line);
+                title_truncated = truncated;
             }
             let provider_message_id = if explicit_id[index] {
                 message.provider_message_id.clone()
@@ -690,6 +696,7 @@ pub(super) fn parse(path: &str) -> std::io::Result<ParsedFile> {
         provider: Provider::Codex,
         provider_conversation_id: conversation_id,
         title,
+        title_truncated,
         cwd,
         provider_version,
         started_at,

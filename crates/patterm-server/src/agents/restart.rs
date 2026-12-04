@@ -472,7 +472,7 @@ async fn project_worktree_at(
 
 /// The recorded worktree when the directory still lies in it, otherwise
 /// the innermost live registered worktree it lies in.
-async fn worktree_for_directory(
+pub(super) async fn worktree_for_directory(
     project_id: &str,
     worktree_id: Option<&str>,
     directory: &Path,

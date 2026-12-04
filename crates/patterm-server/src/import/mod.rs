@@ -191,7 +191,20 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
                     refuse_seams(&options, &seams)?;
                 }
                 verified.source.verify(&source, true)?;
-                (verified.clone(), load_report(&target, verified)?)
+                let report = load_report(&target, verified)?;
+                if !options.rehearsal && !report.seams.is_empty() {
+                    bail!(
+                        "the stored report records data that wasn't imported:\n- {}\n\
+                         Use a fresh TARGET rather than reusing this output.",
+                        report
+                            .seams
+                            .iter()
+                            .map(|seam| format!("{} ({}, {})", seam.what, seam.count, seam.owner))
+                            .collect::<Vec<_>>()
+                            .join("\n- ")
+                    );
+                }
+                (verified.clone(), report)
             } else {
                 build(&options, &source, &target, &partial, marker).await?
             };
@@ -562,6 +575,8 @@ fn staging_application(partial: &Path) -> anyhow::Result<laravel::Application> {
         // The staging app never runs a server, so never touches Serve.
         service_data_dir: false,
         mcp_binary: std::env::current_exe()?.with_file_name("patterm-mcp"),
+        // The staging app never starts history; keep it away from the owner's.
+        history_home: crate::history::HistoryHome::Isolated(partial.join("history-home")),
     };
     let access = ServerAccess::load(partial)?;
     Ok(crate::configure(config, access).create())

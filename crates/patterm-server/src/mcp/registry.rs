@@ -182,6 +182,11 @@ impl Tools {
             .filter(move |tool| !tool.hidden && tool.unavailable(caller).is_none())
     }
 
+    /// Every tool, hidden ones included, by name.
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.tools.keys().copied()
+    }
+
     /// Every tool some agent may be offered, by name: those not hidden,
     /// whoever they are on for.
     pub fn offered(&self) -> impl Iterator<Item = &'static str> + '_ {
@@ -204,7 +209,11 @@ impl Tools {
         if let Some(routed) = super::tools::hosts::route(name, &args, &call.caller).await {
             return Ok(serde_json::value::to_raw_value(&routed?)?);
         }
-        let result = tool.run(call, args).await?;
+        let caller = Arc::clone(&call.caller);
+        let started = std::time::Instant::now();
+        let result = tool.run(call, args).await;
+        crate::telemetry::observe_tool(tool, &caller, result.is_ok(), started).await;
+        let result = result?;
         if !tool.changes().is_empty() {
             DataChanged {
                 topics: tool.changes().to_vec(),

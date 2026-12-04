@@ -56,4 +56,6 @@ pub fn register(registry: &mut Registry) {
     tools::browser::register(registry);
     tools::routines::register(registry);
     tools::hosts::register(registry);
+    tools::history::register(registry);
+    tools::usage::register(registry);
 }

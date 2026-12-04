@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection};
+use ts_rs::TS;
 
 use crate::link::OPENCODE_BACKING_REASON;
 use crate::read::{
@@ -118,7 +119,8 @@ pub struct ConversationHits {
     pub conversations: Vec<ConversationHit>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export_to = "history.ts")]
 pub struct ConversationHit {
     #[serde(flatten)]
     pub conversation: Conversation,
@@ -131,11 +133,16 @@ pub struct ConversationHit {
 }
 
 /// A message hit's excerpt; a title or path hit is already visible in the row.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export_to = "history.ts")]
 pub struct SearchMatch {
     pub message_id: Option<String>,
     pub preview: Option<String>,
+    /// Found by semantic search alone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub semantic: bool,
 }
 
 /// A history row for workspace search, merged with the app's own records.
@@ -163,14 +170,14 @@ static TERMS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\p{L}\p{N}_./#@:\-]+").unwrap()
 });
 
-fn terms(query: &str) -> Vec<&str> {
+pub(crate) fn terms(query: &str) -> Vec<&str> {
     TERMS.find_iter(query).map(|m| m.as_str()).collect()
 }
 
 /// Each term becomes a quoted phrase, ANDed, so paths and identifiers match
 /// as phrases and FTS5 syntax in the input means nothing. With `prefix`, a
 /// long enough last term also matches as a prefix.
-fn fts_query(terms: &[&str], prefix: bool) -> String {
+pub(crate) fn fts_query(terms: &[&str], prefix: bool) -> String {
     let last = terms.len().saturating_sub(1);
     terms
         .iter()
@@ -333,6 +340,7 @@ impl Reader {
                 SearchMatch {
                     message_id: None,
                     preview: None,
+                    semantic: false,
                 }
             } else {
                 let (message_id, text): (String, String) = sqlx::query_as(
@@ -347,6 +355,7 @@ impl Reader {
                 SearchMatch {
                     message_id: Some(message_id),
                     preview: matcher.preview(&text),
+                    semantic: false,
                 }
             };
             conversations.push(ConversationHit {

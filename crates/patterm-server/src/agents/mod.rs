@@ -21,6 +21,7 @@ pub mod opencode;
 pub mod prompts;
 pub mod requests;
 pub mod restart;
+pub mod resume;
 pub mod socket;
 pub mod start;
 
@@ -372,7 +373,38 @@ impl Agents {
         self.mark_goal(process_id, goal.as_deref()).await?;
         self.mark_asking(process_id, asking::pending_ask(snapshot).as_deref())
             .await?;
+        self.record_snapshot_limits(session_id, native).await;
         self.pending_changed(process_id, native).await
+    }
+
+    /// Records the quota windows a live snapshot carries, under the session's
+    /// harness, so the usage dashboard sees them beside imported observations.
+    /// Every snapshot repeats its session's latest windows; the usage store
+    /// keeps only a newer observation.
+    async fn record_snapshot_limits(&self, session_id: &str, snapshot: &Snapshot) {
+        let Some(limits) = snapshot
+            .usage
+            .as_ref()
+            .map(|usage| &usage.limits)
+            .filter(|limits| !limits.is_empty())
+        else {
+            return;
+        };
+        let Some(harness) = lock(&self.sessions)
+            .get(session_id)
+            .map(|followed| followed.harness.clone())
+        else {
+            return;
+        };
+        let Ok(limits) = serde_json::to_value(limits) else {
+            return;
+        };
+        let Ok(usage) = laravel::resolve::<crate::usage::Usage>().await else {
+            return;
+        };
+        if let Err(error) = usage.record_limits(&harness, &limits).await {
+            tracing::warn!(%error, harness, "an agent's live quota windows could not be recorded");
+        }
     }
 
     /// What the agent waits on, for a subagent's parent: the harness's own

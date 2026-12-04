@@ -16,7 +16,7 @@ use patterm_staging::{Cell, TableDigest, cells};
 
 use super::legacy;
 use super::manifest::{self, Table, Transform};
-use super::report::{Expectation, Report, Sealed, Seam, TableOutcome};
+use super::report::{Expectation, PeerSettlement, Report, Sealed, Seam, TableOutcome};
 use crate::mcp::external::{credentials, servers};
 use crate::push;
 use crate::secrets::vault::Vault;
@@ -38,6 +38,10 @@ const TOKEN_FIELDS: [&str; 5] = [
     "client_secret",
     "code_verifier",
 ];
+const PAIRED_HOSTS: &str = "paired_hosts";
+const PAIRED_CREDENTIAL: &str = "credential";
+/// PEER-V3: an outbound message whose first try never started.
+const UPGRADED_BOUNCE: &str = "Patterm was upgraded before this message was sent.";
 
 pub fn read_only(path: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new().filename(path).read_only(true)
@@ -187,21 +191,6 @@ pub async fn preflight(
                     });
                 }
                 outcome.verified = "seam".into();
-            }
-            Table::Deferred(owner) => {
-                if !target_tables.contains_key(table) {
-                    problems.push(format!(
-                        "{table} is marked deferred but is missing from the Rust schema"
-                    ));
-                }
-                if rows > 0 {
-                    plan.seams.push(Seam {
-                        what: table.clone(),
-                        owner: owner.into(),
-                        count: rows,
-                    });
-                }
-                outcome.verified = "deferred".into();
             }
             Table::Carry | Table::Transform(_) => {
                 if !target_tables.contains_key(table) {
@@ -457,6 +446,30 @@ impl<'a> Import<'a> {
                     ),
                 ]
             }
+            Some(Transform::SettlePeerMessages) => vec![
+                (
+                    "queued peer messages settled",
+                    "select count(*) from peer_messages where status = 'queued'".into(),
+                ),
+                (
+                    "outbound peer messages bounced before sending",
+                    "select count(*) from peer_messages
+                      where direction = 'out' and status = 'queued' and attempts = 0"
+                        .into(),
+                ),
+                (
+                    "outbound peer messages settled uncertain",
+                    "select count(*) from peer_messages
+                      where direction = 'out' and status = 'queued' and attempts > 0"
+                        .into(),
+                ),
+                (
+                    "inbound peer messages settled uncertain",
+                    "select count(*) from peer_messages
+                      where direction = 'in' and status = 'queued'"
+                        .into(),
+                ),
+            ],
             _ => Vec::new(),
         };
         for (what, query) in checks {
@@ -701,6 +714,60 @@ impl<'a> Import<'a> {
                     );
                 }
             }
+            Some(Transform::SealPairCredential) => {
+                let host = text(values, "host_id")
+                    .ok_or_else(|| anyhow!("a paired host has no host ID"))?;
+                let credential = match index(PAIRED_CREDENTIAL).map(|i| &values[i]) {
+                    Some(Cell::Text(value)) => value.clone(),
+                    _ => bail!("paired_hosts.credential isn't text for {host}"),
+                };
+                let sealed = self
+                    .vault
+                    .seal_field(PAIRED_HOSTS, &host, PAIRED_CREDENTIAL, &credential)
+                    .map_err(|error| anyhow!("sealing paired host credential: {error}"))?;
+                self.remember(PAIRED_HOSTS, &host, PAIRED_CREDENTIAL, credential);
+                set(values, index(PAIRED_CREDENTIAL), Cell::Blob(sealed));
+            }
+            Some(Transform::SettlePeerMessages) => {
+                if text(values, "status").as_deref() == Some("queued") {
+                    let id = text(values, "id")
+                        .ok_or_else(|| anyhow!("a queued peer message has no ID"))?;
+                    let direction = text(values, "direction")
+                        .ok_or_else(|| anyhow!("peer message {id} has no direction"))?;
+                    let attempts = match index("attempts").map(|i| &values[i]) {
+                        Some(Cell::Integer(attempts)) if *attempts >= 0 => *attempts,
+                        Some(Cell::Integer(_)) => {
+                            bail!("peer message {id} has a negative attempts count")
+                        }
+                        Some(_) => bail!("peer message {id} has a non-integer attempts count"),
+                        None => bail!("peer message {id} has no attempts count"),
+                    };
+                    let status = match direction.as_str() {
+                        "out" if attempts == 0 => {
+                            set(values, index("error"), Cell::Text(UPGRADED_BOUNCE.into()));
+                            self.actual("outbound peer messages bounced before sending");
+                            "bounced"
+                        }
+                        "out" => {
+                            self.actual("outbound peer messages settled uncertain");
+                            "uncertain"
+                        }
+                        "in" => {
+                            self.actual("inbound peer messages settled uncertain");
+                            "uncertain"
+                        }
+                        _ => bail!("peer message {id} has direction {direction}"),
+                    };
+                    set(values, index("status"), Cell::Text(status.into()));
+                    self.actual("queued peer messages settled");
+                    self.report.peer_settlements.push(PeerSettlement {
+                        id,
+                        direction,
+                        attempts,
+                        status: status.into(),
+                    });
+                }
+            }
             Some(Transform::SettleHeldPrompts) => {
                 let process = text(values, "process_id").unwrap_or_default();
                 let message = text(values, "message_id").unwrap_or_default();
@@ -842,6 +909,8 @@ impl<'a> Import<'a> {
         for value in &self.sealed {
             let key = if value.table == credentials::TABLE {
                 "server_id"
+            } else if value.table == PAIRED_HOSTS {
+                "host_id"
             } else {
                 "id"
             };
@@ -905,6 +974,13 @@ impl<'a> Import<'a> {
         self.report.checks.foreign_keys = violations.is_empty();
         if !violations.is_empty() {
             failures.push(format!("{} foreign key violations", violations.len()));
+        }
+        let queued: i64 =
+            sqlx::query_scalar("select count(*) from peer_messages where status = 'queued'")
+                .fetch_one(&mut target)
+                .await?;
+        if queued != 0 {
+            failures.push(format!("{queued} peer messages are still queued"));
         }
         target.close().await?;
         // FTS's integrity check writes nothing, but needs a writable handle.

@@ -625,7 +625,19 @@ unchanged.
 | # | Finding | Disposition |
 |---|---|---|
 | 1 | An orphaned `history.db-wal`/`-shm` was skipped, so an app-only run could publish an incomplete split snapshot | **Kept.** With `history.db` absent, either sidecar is a named history seam and blocks a non-rehearsal run; with it present, the sidecars are skipped with it, so a complete directory still reports one history seam. Neither the database nor its sidecars are copied or applied. Synthetic WAL-only, SHM-only, both and no-history fixtures were checked through the CLI. |
-| 2 | The deferred pairing credential's documented AAD was the bare host ID | **Kept.** `IMPORT.md` now names `paired_hosts/<host_id>/credential`, matching PEER-V3 and the landed reader. Pairing's transform remains deferred. |
+| 2 | The deferred pairing credential's documented AAD was the bare host ID | **Kept.** `IMPORT.md` now names `paired_hosts/<host_id>/credential`, matching PEER-V3 and the landed reader. Implemented by the M8 peer slice (`patterm/rr-m8-peer-import`). |
+
+### App importer peer tables at `66fb99fb`
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 | The five paired-host tables stayed deferred after their Rust schema landed | **Kept.** `host_identity`, `peer_grants` and `project_links` carry unchanged; `paired_hosts.credential` is sealed under `paired_hosts/<host_id>/credential`; only queued `peer_messages` settle, by PEER-V3's direction and attempt rules, with each `(id, direction)` outcome in the report and no queued row allowed to verify. Usage and history seams remain strict. |
+
+### App importer peer reuse at `4e6ab86d`
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 | A strict retry could reuse a pre-peer rehearsal report that omitted paired-host data | **Kept.** Strict Verified/Published reuse now loads the authenticated report and refuses non-empty recorded seams before publication or swap, telling the operator to use a fresh target. Clean strict reuse and rehearsal reuse remain; activation gates are unchanged. Synthetic Verified, Published, clean-control, rehearsal and swap fixtures were checked. |
 
 ## Open questions
 
