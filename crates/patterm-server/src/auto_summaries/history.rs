@@ -118,22 +118,27 @@ impl<'a> AutoSummaryHistory<'a> {
         Self { history }
     }
 
-    pub async fn snapshot(&self) -> laravel::Result<SummarySnapshot> {
+    pub async fn snapshot(&self) -> laravel::Result<SummarySnapshot<'_>> {
+        let reader = self.history.reader();
         Ok(SummarySnapshot {
-            history: self.history.reader().summary_snapshot().await?,
+            history: Some(reader.summary_snapshot().await?),
+            reader,
         })
     }
 
     /// Resets coverage to the beginning, or resumes a previous rebuild from
     /// its bounded tail, then exposes the rebuild up to the current end.
     pub async fn rebuild(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
-        let mut snapshot = self.snapshot().await?;
-        let source = snapshot
-            .source(identity)
-            .await?
-            .ok_or_else(history_not_ready)?;
-        snapshot.state(identity, &source).await?;
-        drop(snapshot);
+        let source = loop {
+            let mut snapshot = self.snapshot().await?;
+            let source = snapshot
+                .source(identity)
+                .await?
+                .ok_or_else(history_not_ready)?;
+            if snapshot.state(identity, &source).await?.is_some() {
+                break source;
+            }
+        };
         db::connection(APP)?
             .query(
                 "update auto_summary_memory set position = 0, byte_offset = 0, prefix_hash = '',
@@ -229,29 +234,36 @@ impl<'a> AutoSummaryHistory<'a> {
 
 /// One history transaction. Keeping every read for a batch on it means a
 /// source, its hashes and its text cannot disagree.
-pub struct SummarySnapshot {
-    history: patterm_history::SummarySnapshot,
+pub struct SummarySnapshot<'a> {
+    // Taken while a fresh history read replaces a superseded snapshot.
+    history: Option<patterm_history::SummarySnapshot>,
+    reader: &'a patterm_history::Reader,
 }
 
-impl SummarySnapshot {
+impl SummarySnapshot<'_> {
+    fn history(&mut self) -> laravel::Result<&mut patterm_history::SummarySnapshot> {
+        self.history.as_mut().ok_or_else(snapshot_released)
+    }
+
     pub async fn source(
         &mut self,
         identity: &SummaryIdentity<'_>,
     ) -> laravel::Result<Option<SummarySource>> {
-        Ok(self.history.source(identity).await?)
+        Ok(self.history()?.source(identity).await?)
     }
 
     /// The stored cursor, seeded on first sight and marked stale if the
-    /// history under it changed.
+    /// history under it changed. None when this snapshot was superseded;
+    /// reopen one and resolve the source again before using it.
     pub async fn state(
         &mut self,
         identity: &SummaryIdentity<'_>,
         source: &SummarySource,
-    ) -> laravel::Result<SummaryState> {
-        let mut state = match self.read_state(identity.project_id, source).await? {
+    ) -> laravel::Result<Option<SummaryState>> {
+        let state = match self.read_state(identity.project_id, source).await? {
             Some(state) => state,
             None => {
-                let seed = self.history.seed(source).await?;
+                let seed = self.history()?.seed(source).await?;
                 self.insert_state(identity.project_id, source, &seed)
                     .await?;
                 self.read_state(identity.project_id, source)
@@ -259,39 +271,49 @@ impl SummarySnapshot {
                     .ok_or_else(state_missing)?
             }
         };
-        loop {
-            if state.stale {
-                return Ok(state);
-            }
-            if self.history.valid(source, &state.cursor()).await? {
-                return Ok(state);
-            }
-            // Another writer may rebuild or save while the history check ran.
-            // Marking stale only against the revision we checked means a newer
-            // cursor survives; a lost guard re-reads and evaluates that state.
-            let marked = db::connection(APP)?
-                .query(
-                    "update auto_summary_memory set stale = 1, rebuild_end = null,
-                      revision = revision + 1
-                     where project_id = ? and provider = ? and native_id = ?
-                      and revision = ? and stale = 0",
-                )
-                .bind(identity.project_id)
-                .bind(&source.provider)
-                .bind(&source.native_id)
-                .bind(state.revision)
-                .statement()
-                .await?
-                .rows_affected()
-                > 0;
-            state = self
-                .read_state(identity.project_id, source)
-                .await?
-                .ok_or_else(state_missing)?;
-            if marked {
-                return Ok(state);
-            }
+        if state.stale {
+            return Ok(Some(state));
         }
+        if self.history()?.valid(source, &state.cursor()).await? {
+            return Ok(Some(state));
+        }
+
+        // The cursor is newer than this snapshot. Re-check it in fresh history
+        // rather than invalidating an append that landed after the source read.
+        // Release this reader first so a one-reader pool stays usable.
+        drop(self.history.take());
+        let mut fresh = self.reader.summary_snapshot().await?;
+        let Some(fresh_source) = fresh.source(identity).await? else {
+            return Ok(None);
+        };
+        if fresh_source.provider != source.provider
+            || fresh_source.native_id != source.native_id
+            || fresh_source.conversation_id != source.conversation_id
+        {
+            return Ok(None);
+        }
+        if fresh.valid(&fresh_source, &state.cursor()).await? {
+            return Ok(None);
+        }
+
+        // The fresh history genuinely invalidates the observed cursor. Mark
+        // stale only against that exact app revision; a lost CAS is a writer
+        // change this snapshot cannot judge, so the caller retries.
+        db::connection(APP)?
+            .query(
+                "update auto_summary_memory set stale = 1, rebuild_end = null,
+                  revision = revision + 1
+                 where project_id = ? and provider = ? and native_id = ?
+                  and revision = ? and stale = 0",
+            )
+            .bind(identity.project_id)
+            .bind(&source.provider)
+            .bind(&source.native_id)
+            .bind(state.revision)
+            .statement()
+            .await?;
+        // The stale state, if the CAS won, is visible to the next snapshot.
+        Ok(None)
     }
 
     pub async fn valid(
@@ -299,7 +321,7 @@ impl SummarySnapshot {
         source: &SummarySource,
         cursor: &SummaryCursor,
     ) -> laravel::Result<bool> {
-        Ok(self.history.valid(source, cursor).await?)
+        Ok(self.history()?.valid(source, cursor).await?)
     }
 
     /// Re-resolves the thread's source and checks the consumed cursor against
@@ -318,7 +340,7 @@ impl SummarySnapshot {
         if current.provider != batch.source.provider
             || current.native_id != batch.source.native_id
             || current.conversation_id != batch.source.conversation_id
-            || !self.history.valid(&current, &batch.cursor).await?
+            || !self.history()?.valid(&current, &batch.cursor).await?
         {
             return Ok(None);
         }
@@ -349,7 +371,7 @@ impl SummarySnapshot {
             .message_count
             .min(state.rebuild_end.unwrap_or(source.message_count));
         let first = self
-            .history
+            .history()?
             .first_user_text(&source.conversation_id)
             .await?;
         if state.updated_at.as_deref().is_some_and(|at| !at.is_empty()) {
@@ -379,7 +401,7 @@ impl SummarySnapshot {
         }
 
         let Some(page) = self
-            .history
+            .history()?
             .page(source, &state.cursor(), end, budget)
             .await?
         else {
@@ -448,6 +470,10 @@ impl SummarySnapshot {
 
 fn state_missing() -> laravel::Error {
     laravel::Error::msg("automatic summary state was not stored")
+}
+
+fn snapshot_released() -> laravel::Error {
+    laravel::Error::msg("summary snapshot was superseded; reopen it")
 }
 
 fn history_not_ready() -> laravel::Error {

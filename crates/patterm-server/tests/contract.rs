@@ -1904,7 +1904,11 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(source.conversation_id, "summary-conversation");
         assert_eq!(source.native_id, "native-summary");
         assert_eq!(source.message_count, 2);
-        let state = snapshot.state(&identity, &source).await.expect("state");
+        let state = snapshot
+            .state(&identity, &source)
+            .await
+            .expect("state")
+            .expect("current snapshot");
         assert_eq!(
             (state.position, state.byte_offset, state.revision),
             (0, 0, 0)
@@ -1952,7 +1956,11 @@ async fn auto_summary_history_round_trip() {
 
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let saved = snapshot.state(&identity, &source).await.expect("state");
+        let saved = snapshot
+            .state(&identity, &source)
+            .await
+            .expect("state")
+            .expect("current snapshot");
         assert_eq!((saved.position, saved.revision), (2, 1));
         assert!(saved.updated_at.is_some());
         assert_eq!(Coverage::of(&source, &saved), Coverage::Complete);
@@ -1961,7 +1969,20 @@ async fn auto_summary_history_round_trip() {
         change_summary_prefix(&database, "summary-conversation", 1, "changed").await;
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let stale = snapshot.state(&identity, &source).await.expect("state");
+        assert!(
+            snapshot
+                .state(&identity, &source)
+                .await
+                .expect("state")
+                .is_none()
+        );
+        drop(snapshot);
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let stale = snapshot
+            .state(&identity, &source)
+            .await
+            .expect("state")
+            .expect("stale snapshot");
         assert!(stale.stale);
         assert_eq!((stale.position, stale.revision), (2, 2));
         assert_eq!(Coverage::of(&source, &stale), Coverage::Stale);
@@ -1976,7 +1997,11 @@ async fn auto_summary_history_round_trip() {
         summary.rebuild(&identity).await.expect("rebuild");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let rebuilt = snapshot.state(&identity, &source).await.expect("state");
+        let rebuilt = snapshot
+            .state(&identity, &source)
+            .await
+            .expect("state")
+            .expect("current snapshot");
         assert!(!rebuilt.stale);
         assert_eq!(
             (rebuilt.position, rebuilt.byte_offset, rebuilt.revision),
@@ -1988,7 +2013,11 @@ async fn auto_summary_history_round_trip() {
         summary.cancel(&identity, &source).await.expect("pause");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let paused = snapshot.state(&identity, &source).await.expect("state");
+        let paused = snapshot
+            .state(&identity, &source)
+            .await
+            .expect("state")
+            .expect("current snapshot");
         assert!(paused.paused);
         assert_eq!(Coverage::of(&source, &paused), Coverage::Paused);
         assert!(
@@ -2005,6 +2034,7 @@ async fn auto_summary_history_round_trip() {
                 .state(&identity, &source)
                 .await
                 .expect("state")
+                .expect("current snapshot")
                 .paused
         );
 
@@ -2026,7 +2056,8 @@ async fn auto_summary_history_round_trip() {
         let large_state = snapshot
             .state(&large_identity, &large_source)
             .await
-            .expect("state");
+            .expect("state")
+            .expect("current snapshot");
         assert_eq!(large_state.origin, "partial");
         assert!(large_state.byte_offset > 0);
         assert_eq!(
@@ -2059,7 +2090,8 @@ async fn auto_summary_history_round_trip() {
         let revalidate_state = snapshot
             .state(&revalidate_identity, &revalidate_source)
             .await
-            .expect("state");
+            .expect("state")
+            .expect("current snapshot");
         let revalidate_batch = snapshot
             .batch(
                 &revalidate_source,
@@ -2300,6 +2332,162 @@ async fn change_summary_prefix(
     .execute(&mut connection)
     .await
     .expect("changed prefix");
+}
+
+/// A history snapshot older than an append must not invalidate the newer
+/// cursor it reads from app.db. The one-reader pool proves the fresh check
+/// releases the superseded snapshot before acquiring another.
+#[tokio::test]
+async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
+    use patterm_harness::auto_summary::SummaryContext;
+    use patterm_history::{Options, SummaryCursor, SummarySource};
+    use patterm_server::auto_summaries::history::{
+        AutoSummaryHistory, Coverage, SummaryBatch, SummaryIdentity, SummaryState,
+    };
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Race', '/tmp/race', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(
+        &database,
+        Options {
+            readers: 1,
+            ..Options::default()
+        },
+    )
+    .await
+    .expect("history");
+    let first = "First race message";
+    let second = "Second race message";
+    seed_summary_history(
+        &history,
+        "race-conversation",
+        "race-session",
+        Some("native-race"),
+        &[("user", first)],
+    )
+    .await;
+    publish_summary_prose(&database, "race-conversation", &[("User", first)]).await;
+
+    let first_hash = summary_hash(&format!("User\n{first}"));
+    let first_prefix = summary_hash(&format!("\n{first_hash}"));
+    app.scope(async || {
+        run_sql(&format!(
+            "insert into auto_summary_memory
+               (project_id, provider, native_id, position, byte_offset, prefix_hash,
+                message_hash, recap, origin, stale, paused, revision)
+             values ('summary_project', 'claude', 'native-race', 1, 0, '{first_prefix}',
+                '', '{{}}', 'beginning', 0, 0, 1)"
+        ))
+        .await
+    })
+    .await
+    .expect("state");
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "race-session",
+            resume_id: Some("native-race"),
+        };
+        // A reads the source at one row and keeps the pool's only reader.
+        let mut a = summary.snapshot().await.expect("snapshot");
+        let a_source = a
+            .source(&identity)
+            .await
+            .expect("source")
+            .expect("race conversation");
+        assert_eq!(a_source.message_count, 1);
+
+        // B appends and saves the newer cursor without another history reader.
+        append_summary_prose(&history, &database, "race-conversation", 1, "User", second).await;
+        let second_hash = summary_hash(&format!("User\n{second}"));
+        let second_prefix = summary_hash(&format!("{first_prefix}\n{second_hash}"));
+        let b_batch = SummaryBatch {
+            source: SummarySource {
+                conversation_id: "race-conversation".into(),
+                provider: "claude".into(),
+                native_id: "native-race".into(),
+                revision: 2,
+                message_count: 2,
+                total_bytes: (first.len() + second.len()) as i64,
+            },
+            state: SummaryState {
+                project_id: "summary_project".into(),
+                provider: "claude".into(),
+                native_id: "native-race".into(),
+                position: 1,
+                byte_offset: 0,
+                prefix_hash: first_prefix,
+                message_hash: String::new(),
+                recap: "{}".into(),
+                origin: "beginning".into(),
+                stale: false,
+                paused: false,
+                rebuild_end: None,
+                revision: 1,
+                updated_at: None,
+            },
+            context: SummaryContext::default(),
+            text: String::new(),
+            cursor: SummaryCursor {
+                position: 2,
+                byte_offset: 0,
+                prefix_hash: second_prefix,
+                message_hash: String::new(),
+            },
+            coverage: Coverage::Complete,
+        };
+        assert!(
+            summary
+                .save(&b_batch, "{}", "2024-01-01T00:00:02Z")
+                .await
+                .expect("save")
+        );
+
+        // A sees app position 2 against its one-row snapshot. It must abandon the
+        // superseded read and leave B's valid cursor untouched.
+        assert!(
+            a.state(&identity, &a_source)
+                .await
+                .expect("state")
+                .is_none()
+        );
+        drop(a);
+
+        let mut check = summary.snapshot().await.expect("snapshot");
+        let current = check
+            .source(&identity)
+            .await
+            .expect("source")
+            .expect("race conversation");
+        assert_eq!(current.message_count, 2);
+        let state = check
+            .state(&identity, &current)
+            .await
+            .expect("state")
+            .expect("current snapshot");
+        assert_eq!(
+            (state.position, state.byte_offset, state.revision),
+            (2, 0, 2)
+        );
+        assert!(!state.stale && !state.paused);
+        assert_eq!(Coverage::of(&current, &state), Coverage::Complete);
+    })
+    .await;
 }
 
 /// Runs `;`-separated statements against app.db.
