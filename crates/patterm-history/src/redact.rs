@@ -120,6 +120,14 @@ impl Redactor {
         self.revision.load(Ordering::Relaxed)
     }
 
+    /// Whether any pattern matches without consulting known values. Used
+    /// before known substitution, which can otherwise hide a credential.
+    pub(crate) fn patterns_match(&self, text: &str) -> bool {
+        PATTERNS
+            .iter()
+            .any(|(pattern, _)| pattern.is_match(text).unwrap_or(true))
+    }
+
     fn known(&self) -> std::sync::RwLockReadGuard<'_, Vec<String>> {
         self.known
             .read()

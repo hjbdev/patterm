@@ -204,8 +204,14 @@ impl<'a> AutoSummaryHistory<'a> {
         if let Some(title) = result.title.as_mut() {
             *title = mask.shape(title, 80);
         }
+        if result.title.as_deref().is_some_and(str::is_empty) {
+            result.title = None;
+        }
         if let Some(status) = result.status.as_mut() {
             *status = mask.shape(status, 120);
+        }
+        if result.status.as_deref().is_some_and(str::is_empty) {
+            result.status = None;
         }
         if let Some(memory) = result.memory.as_mut() {
             memory.goal = mask.shape(&memory.goal, 500);

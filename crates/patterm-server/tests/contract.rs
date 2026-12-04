@@ -2792,7 +2792,12 @@ async fn auto_summary_prepare_redacts_after_shaping() {
             session_id: "redaction-session",
             resume_id: Some("native-redaction"),
         };
+        let prefix = format!("{}-", "sk");
+        let raw_pattern = format!("{prefix}\u{7}FixtureVaultSegmentSyntheticRemainderXYZ");
         let secret_mask = SummaryMask::new(&["synthetic-secret".into()]);
+        let pattern_mask = SummaryMask::new(&["FixtureVaultSegment".into()]);
+        let save_mask =
+            SummaryMask::new(&["synthetic-secret".into(), "FixtureVaultSegment".into()]);
         let context = SummaryContext {
             thread_name: Some(Some("Thread synthetic-\u{7}secret name".into())),
             previous_summary: Some(Some("Recap synthetic-\u{7}secret".into())),
@@ -2886,6 +2891,46 @@ async fn auto_summary_prepare_redacts_after_shaping() {
             assert!(text.contains("[REDACTED]"), "{text}");
         }
 
+        let mut patterned = SummaryResult {
+            summary: raw_pattern.clone(),
+            title: Some(raw_pattern.clone()),
+            status: Some(raw_pattern.clone()),
+            memory: Some(SummaryMemory {
+                goal: raw_pattern.clone(),
+                decisions: raw_pattern.clone(),
+                completed: raw_pattern.clone(),
+                unresolved: raw_pattern.clone(),
+            }),
+        };
+        summary
+            .shape_result(&mut patterned, &pattern_mask)
+            .expect("shape pattern result");
+        for text in [
+            patterned.summary.as_str(),
+            patterned.title.as_deref().unwrap_or_default(),
+            patterned.status.as_deref().unwrap_or_default(),
+            patterned
+                .memory
+                .as_ref()
+                .map(|memory| memory.goal.as_str())
+                .unwrap_or_default(),
+        ] {
+            assert!(!text.contains("FixtureVaultSegment"), "{text}");
+            assert!(!text.contains("SyntheticRemainderXYZ"), "{text}");
+        }
+
+        let mut blank = SummaryResult {
+            summary: "ok".into(),
+            title: Some("\u{1b}[31m".into()),
+            status: Some("\u{7}".into()),
+            memory: None,
+        };
+        summary
+            .shape_result(&mut blank, &secret_mask)
+            .expect("shape blank optional fields");
+        assert!(blank.title.is_none());
+        assert!(blank.status.is_none());
+
         let mut empty = SummaryResult {
             summary: "\u{7}".into(),
             title: None,
@@ -2901,13 +2946,13 @@ async fn auto_summary_prepare_redacts_after_shaping() {
         // a fixed error that never quotes the stored value.
         let memory = SummaryMemory {
             goal: "synthetic-\u{7}secret goal".into(),
-            decisions: "synthetic-\u{7}secret decisions".into(),
+            decisions: raw_pattern.clone(),
             completed: "synthetic-\u{7}secret completed".into(),
             unresolved: "synthetic-\u{7}secret unresolved".into(),
         };
         assert!(
             summary
-                .save(&batch, &memory, &secret_mask, "2024-01-01T00:00:05Z")
+                .save(&batch, &memory, &save_mask, "2024-01-01T00:00:05Z")
                 .await
                 .expect("save")
         );
@@ -2923,7 +2968,7 @@ async fn auto_summary_prepare_redacts_after_shaping() {
             .expect("recap")
             .unwrap_or_default();
         assert!(!saved.contains("synthetic-secret"), "{saved}");
-        assert!(saved.contains("[REDACTED]"), "{saved}");
+        assert!(!saved.contains("SyntheticRemainderXYZ"), "{saved}");
 
         run_sql(
             "update auto_summary_memory set recap = '\"synthetic-secret\"'

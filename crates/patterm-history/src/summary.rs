@@ -53,8 +53,12 @@ impl SummaryMask {
     /// mask. A residual known value (for example a marker collision) is
     /// withheld with a safe repeated character.
     pub fn shape(&self, text: &str, max: usize) -> String {
+        let clean = crate::prose::clean(text);
+        if self.redactor.patterns_match(text) || self.redactor.patterns_match(&clean) {
+            return self.withheld(text.len().min(max));
+        }
         let shaped = crate::prose::shape(&self.redactor, text, max);
-        if self.contains_known(&shaped) {
+        if self.contains_known(&shaped) || self.redactor.patterns_match(&shaped) {
             self.withheld(shaped.len().min(max))
         } else {
             shaped
@@ -63,8 +67,11 @@ impl SummaryMask {
 
     /// Mask an already-shaped value without changing its shape.
     pub fn redact(&self, text: &str) -> String {
+        if self.redactor.patterns_match(text) {
+            return self.withheld(text.len());
+        }
         let redacted = self.redactor.redact(Some(text)).text;
-        if self.contains_known(&redacted) {
+        if self.contains_known(&redacted) || self.redactor.patterns_match(&redacted) {
             self.withheld(text.len())
         } else {
             redacted
@@ -86,7 +93,11 @@ impl SummaryMask {
 
     /// A same-byte-length row with every known span replaced, so slicing can
     /// never split a known value and logical source offsets do not move.
-    pub(crate) fn mask_row(&self, text: &str) -> String {
+    pub(crate) fn mask_row(&self, raw: &str, source: &str) -> String {
+        if self.redactor.patterns_match(raw) || self.redactor.patterns_match(source) {
+            return self.withheld(source.len());
+        }
+        let text = source;
         let spans = self.spans(text);
         let mut masked = String::with_capacity(text.len());
         let mut at = 0;
@@ -402,7 +413,7 @@ impl SummarySnapshot {
             let Some(normalized) = self.normalized(&row) else {
                 return Ok(None);
             };
-            let display = mask.mask_row(&normalized);
+            let display = mask.mask_row(&row.text, &normalized);
             let start = byte_offset as usize;
             let Some(body) = display.get(start..) else {
                 return Ok(None);
@@ -1093,7 +1104,7 @@ mod tests {
         assert!(shaped.len() <= 80, "{}", shaped.len());
         assert!(!shaped.contains("REDACT"), "{shaped}");
         let row = "before REDACT after".to_owned();
-        let masked = collision.mask_row(&row);
+        let masked = collision.mask_row(&row, &row);
         assert_eq!(masked.len(), row.len());
         assert!(!masked.contains("REDACT"), "{masked}");
     }
@@ -1102,7 +1113,7 @@ mod tests {
     fn mask_spans_union_self_overlapping_matches() {
         let mask = SummaryMask::new(&["ababa".into()]);
         assert_eq!(mask.spans("abababa"), vec![(0, 7)]);
-        let masked = mask.mask_row("abababa");
+        let masked = mask.mask_row("abababa", "abababa");
         assert_eq!(masked.len(), 7);
         assert!(!masked.contains("ababa"), "{masked}");
 
@@ -1111,10 +1122,81 @@ mod tests {
             "before -----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY----- after",
             "a".repeat(10)
         );
-        let withheld = pattern.mask_row(&row);
+        let withheld = pattern.mask_row(&row, &row);
         assert_eq!(withheld.len(), row.len());
         assert!(!withheld.contains("PRIVATE"), "{withheld}");
         assert!(withheld.chars().all(|ch| ch == '#'), "{withheld}");
+    }
+
+    #[tokio::test]
+    async fn pattern_scan_runs_before_known_substitution() {
+        let scratch = Scratch::new("pattern-overlap");
+        let history = database(&scratch).await;
+        let prefix = format!("{}-", "sk");
+        let raw_credential = format!("{prefix}\u{7}FixtureVaultSegmentSyntheticRemainderXYZ");
+        let joined_credential = format!("{prefix}FixtureVaultSegmentSyntheticRemainderXYZ");
+        let raw = format!(
+            "{} {} {}",
+            "x".repeat(8_000),
+            raw_credential,
+            "y".repeat(8_000)
+        );
+        let joined = format!(
+            "{} {} {}",
+            "x".repeat(8_000),
+            joined_credential,
+            "y".repeat(8_000)
+        );
+        conversation(
+            &history,
+            "overlap",
+            "s1",
+            Some("native-overlap"),
+            "2024-01-01",
+            &[("user", &raw)],
+        )
+        .await;
+        publish(&history, "overlap", &[("User", &joined)]).await;
+
+        let mask = SummaryMask::new(&["FixtureVaultSegment".into()]);
+        let source = source("overlap", 1, joined.len() as i64);
+        let mut snapshot = history.reader().summary_snapshot().await.unwrap();
+        let mut cursor = SummaryCursor {
+            position: 0,
+            byte_offset: 0,
+            prefix_hash: String::new(),
+            message_hash: String::new(),
+        };
+        let mut pages = 0;
+        loop {
+            let page = snapshot
+                .page(&source, &cursor, 1, 8192, &mask)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!page.text.contains("FixtureVaultSegment"), "{}", page.text);
+            assert!(
+                !page.text.contains("SyntheticRemainderXYZ"),
+                "{}",
+                page.text
+            );
+            pages += 1;
+            cursor = page.cursor;
+            if cursor.position == 1 {
+                break;
+            }
+            assert!(pages < 10, "page cursor stalled");
+        }
+        assert!(pages > 1);
+        assert!(snapshot.valid(&source, &cursor).await.unwrap());
+
+        let goal = snapshot.first_user_text("overlap").await.unwrap().unwrap();
+        let shaped = mask.shape(&goal, 1_000);
+        assert!(!shaped.contains("FixtureVaultSegment"), "{shaped}");
+        assert!(!shaped.contains("SyntheticRemainderXYZ"), "{shaped}");
+        let shaped = mask.shape(&raw_credential, 1_000);
+        assert!(!shaped.contains("FixtureVaultSegment"), "{shaped}");
+        assert!(!shaped.contains("SyntheticRemainderXYZ"), "{shaped}");
     }
 
     #[tokio::test]
