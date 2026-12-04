@@ -609,6 +609,12 @@ async fn serve() -> anyhow::Result<u8> {
         }
     };
 
+    // Close model-install admission as soon as shutdown begins, before the
+    // routine and bot launches resolve or drain. A request that already
+    // resolved history is refused by the installer slot; history.stop still
+    // cancels and settles later.
+    history.close_install();
+
     // Stop in the reverse of starting: sockets and listeners, the database,
     // then the lock. Upgraded sockets outlive axum's graceful shutdown, so
     // they're dropped first.
@@ -629,11 +635,8 @@ async fn serve() -> anyhow::Result<u8> {
     if drained.1.is_err() {
         tracing::warn!("bot launches were still under way at shutdown");
     }
-    // Close model-install admission before publishing the stopping flag and
-    // before the first awaited drain, so a Tokio worker that sees `stopping`
-    // cannot acquire the slot in between. history.stop still cancels and
-    // settles.
-    history.close_install();
+    // The stopping flag is published after the launches drain, as before;
+    // install admission already closed above.
     lifecycle.begin_stopping();
     mcp_socket.stop();
     // Other hosts reconnect when this one returns.
