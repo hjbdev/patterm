@@ -3,10 +3,10 @@
 //!
 //! A digest follows each agent's conversation: the user row that started the
 //! turn, the last assistant message and the last few tool names. A dropped
-//! stream marks it lost, so that turn is announced as before. When a turn
-//! ends, a small logistic model estimates how routine it looks; a quiet turn
-//! stays in the app instead of toasting and pushing. The setting is off by
-//! default.
+//! stream or a host resync marks it lost, so that turn is announced as before
+//! until a new user row starts the next one. When a turn ends, a small
+//! logistic model estimates how routine it looks; a quiet turn stays in the
+//! app instead of toasting and pushing. The setting is off by default.
 //!
 //! The digest keeps only what the model reads. A bot's reply and whether a
 //! turn was silent are shaping for its own notice (M7), on top of the same
@@ -108,6 +108,17 @@ impl TurnDigests {
         }
     }
 
+    /// A host resync or epoch rewind: rows before the new snapshot may be
+    /// missing, and a user row that started this turn may never arrive.
+    pub fn resync(&mut self, process_id: &str) {
+        self.current(process_id).lost = true;
+    }
+
+    /// The session ended: its digest and tool IDs are no longer needed.
+    pub fn forget(&mut self, process_id: &str) {
+        self.turns.retain(|(id, _)| id != process_id);
+    }
+
     /// The turn a finished notice is about, or none when the stream wasn't
     /// followed or the turn said nothing.
     pub fn get(&self, process_id: &str) -> Option<TurnDigest> {
@@ -145,18 +156,12 @@ impl TurnDigests {
         {
             return;
         }
-        self.turns.retain(|(id, _)| id != process_id);
-        if self.turns.len() >= TURN_LIMIT {
-            self.turns.remove(0);
-        }
-        self.turns.push((
-            process_id.to_owned(),
-            TurnState {
-                started_by: turn_starter(&message.text),
-                start_id: Some(message.id.clone()),
-                ..TurnState::unknown()
-            },
-        ));
+        let state = TurnState {
+            started_by: turn_starter(&message.text),
+            start_id: Some(message.id.clone()),
+            ..TurnState::unknown()
+        };
+        self.insert(process_id, state);
     }
 
     /// A turn already running when Patterm started; its starter is unknown.
@@ -164,10 +169,19 @@ impl TurnDigests {
         if let Some(index) = self.turns.iter().position(|(id, _)| id == process_id) {
             return &mut self.turns[index].1;
         }
-        let index = self.turns.len();
-        self.turns
-            .push((process_id.to_owned(), TurnState::unknown()));
+        self.insert(process_id, TurnState::unknown());
+        let index = self.turns.len() - 1;
         &mut self.turns[index].1
+    }
+
+    /// Adds or replaces a process's state, evicting the oldest process at the
+    /// bound whichever row or loss created it.
+    fn insert(&mut self, process_id: &str, state: TurnState) {
+        self.turns.retain(|(id, _)| id != process_id);
+        if self.turns.len() >= TURN_LIMIT {
+            self.turns.remove(0);
+        }
+        self.turns.push((process_id.to_owned(), state));
     }
 
     fn say(&mut self, process_id: &str, text: &str) {
@@ -204,6 +218,17 @@ fn digests() -> MutexGuard<'static, TurnDigests> {
 
 pub fn observe(process_id: &str, change: &Change) {
     digests().observe(process_id, change);
+}
+
+/// The host rewound or resynced this session before a fresh snapshot is
+/// followed.
+pub fn resync(process_id: &str) {
+    digests().resync(process_id);
+}
+
+/// The process's session ended.
+pub fn forget(process_id: &str) {
+    digests().forget(process_id);
 }
 
 /// Who sent the user row that started a turn. Agent messages, timers and
@@ -473,13 +498,17 @@ mod tests {
         message
     }
 
-    fn observe(digests: &mut TurnDigests, message: Message) {
+    fn observe_for(digests: &mut TurnDigests, process_id: &str, message: Message) {
         digests.observe(
-            "agent",
+            process_id,
             &Change::Replace {
                 message: Box::new(message),
             },
         );
+    }
+
+    fn observe(digests: &mut TurnDigests, message: Message) {
+        observe_for(digests, "agent", message);
     }
 
     #[test]
@@ -635,6 +664,104 @@ mod tests {
                 detail: "the host stopped".to_owned(),
             },
         );
+        assert_eq!(digests.get("agent"), None);
+    }
+
+    #[test]
+    fn a_resync_lost_turn_is_not_scored_until_a_new_user_row() {
+        let mut digests = TurnDigests::default();
+        observe(
+            &mut digests,
+            message("u1", Role::User, MessageKind::Text, "Ship it"),
+        );
+        observe(
+            &mut digests,
+            message(
+                "a1",
+                Role::Assistant,
+                MessageKind::Text,
+                "Still waiting on the reviewers.",
+            ),
+        );
+        digests.observe("agent", &Change::Pending);
+        assert!(digests.get("agent").is_some(), "pending is not a loss");
+
+        digests.resync("agent");
+        assert_eq!(digests.get("agent"), None);
+        // The user row that started this turn may never arrive after a gap.
+        observe(
+            &mut digests,
+            message(
+                "a2",
+                Role::Assistant,
+                MessageKind::Text,
+                "Still waiting on the reviewers.",
+            ),
+        );
+        assert_eq!(digests.get("agent"), None);
+
+        observe(
+            &mut digests,
+            message("u2", Role::User, MessageKind::Text, "Next one"),
+        );
+        observe(
+            &mut digests,
+            message("a3", Role::Assistant, MessageKind::Text, "Done and pushed."),
+        );
+        assert_eq!(
+            digests.get("agent").expect("the new turn").started_by,
+            TurnStarter::User
+        );
+    }
+
+    #[test]
+    fn every_insertion_respects_the_turn_bound() {
+        let mut digests = TurnDigests::default();
+        for i in 0..TURN_LIMIT {
+            observe_for(
+                &mut digests,
+                &format!("p{i}"),
+                message(
+                    &format!("a{i}"),
+                    Role::Assistant,
+                    MessageKind::Text,
+                    "working",
+                ),
+            );
+        }
+        assert_eq!(digests.turns.len(), TURN_LIMIT);
+        assert!(digests.find("p0").is_some());
+
+        observe_for(
+            &mut digests,
+            &format!("p{TURN_LIMIT}"),
+            message("last", Role::Assistant, MessageKind::Text, "working"),
+        );
+        assert_eq!(digests.turns.len(), TURN_LIMIT);
+        assert!(digests.find("p0").is_none());
+
+        let lost = TURN_LIMIT + 1;
+        digests.resync(&format!("p{lost}"));
+        assert_eq!(digests.turns.len(), TURN_LIMIT);
+        assert!(digests.find("p1").is_none());
+        assert!(digests.find(&format!("p{lost}")).is_some());
+        assert_eq!(digests.get(&format!("p{lost}")), None);
+    }
+
+    #[test]
+    fn forgetting_a_process_drops_its_digest() {
+        let mut digests = TurnDigests::default();
+        observe(
+            &mut digests,
+            message("u1", Role::User, MessageKind::Text, "Ship it"),
+        );
+        observe(
+            &mut digests,
+            message("a1", Role::Assistant, MessageKind::Text, "Done."),
+        );
+        assert!(digests.get("agent").is_some());
+        digests.forget("agent");
+        assert!(digests.turns.is_empty());
         assert_eq!(digests.get("agent"), None);
     }
 

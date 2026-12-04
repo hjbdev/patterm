@@ -86,7 +86,12 @@ impl Agents {
             };
             let result = match update {
                 Update::Events { session_id, events } => self.events(&session_id, events).await,
-                Update::Resync { session_id } => self.follow(&session_id).await,
+                Update::Resync { session_id } => {
+                    if let Some(process_id) = self.process_of(&session_id) {
+                        crate::notifications::triage::resync(&process_id);
+                    }
+                    self.follow(&session_id).await
+                }
                 Update::Session(info) => self.session_changed(info).await,
             };
             if let Err(error) = result {
@@ -574,6 +579,7 @@ impl Agents {
         if let Some(followed) = lock(&self.sessions).remove(session_id) {
             lock(&self.processes).remove(&followed.process_id);
             lock(&self.preserved_attention).remove(&followed.process_id);
+            crate::notifications::triage::forget(&followed.process_id);
             self.forget_hibernation(&followed.process_id);
         }
     }
