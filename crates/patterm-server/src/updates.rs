@@ -1,0 +1,948 @@
+//! Updates for release installs: a check of the signed release manifest
+//! shortly after start and every few hours, and the release installer for a
+//! version the owner confirmed. A copy built from source never checks; it
+//! updates with git.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering as Atomic};
+use std::time::Duration;
+
+use laravel::http::client;
+use laravel::time::ToSpan;
+use patterm_protocol::changes::ChangeTopic;
+use patterm_protocol::updates::{
+    LatestRelease, UpdateApplied, UpdateChannel, UpdateSettings, UpdateSettingsChange, UpdateState,
+    UpdateStatus,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::watch;
+
+use crate::events::DataChanged;
+use crate::settings::{self, Setting};
+use crate::time::now_iso;
+
+pub const RELEASE_REPO: &str = "hjbdev/patterm";
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
+const ANNOUNCED_VERSIONS: usize = 20;
+const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+/// Server variables the Linux installer reads, passed to its transient unit.
+const SERVER_INSTALLER_ENV: [&str; 5] = [
+    "PATTERM_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "PATTERM_PORT",
+    "PATTERM_RELEASE_URL",
+];
+const RESTART_DETAIL: &str = "The server restarts to install the update. Agents and commands keep running, and browsers reconnect.";
+
+impl Setting for UpdateSettings {
+    const KEY: &'static str = "updates.v1";
+    const CHANGES: &'static [ChangeTopic] = &[ChangeTopic::Updates];
+}
+
+/// What the updater remembers between launches: the releases it announced,
+/// and an update handed to an installer, which the next launch confirms.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateRecord {
+    #[serde(default)]
+    pub notified_versions: Vec<String>,
+    #[serde(default)]
+    pub pending: Option<PendingUpdate>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingUpdate {
+    pub version: String,
+    pub from: String,
+    pub started_at: String,
+    pub log: String,
+}
+
+impl Setting for UpdateRecord {
+    const KEY: &'static str = "updates.record.v1";
+    const CHANGES: &'static [ChangeTopic] = &[];
+}
+
+/// A release package, recognised by the `BUILD` file and signing key the
+/// release scripts put in it. Source checkouts have neither.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseInstall {
+    pub platform: &'static str,
+    pub arch: String,
+    pub root: PathBuf,
+    pub version: String,
+    pub public_key: String,
+}
+
+/// This machine's release install at `root`, if it is one.
+pub fn detect(root: &Path) -> Option<ReleaseInstall> {
+    detect_for(
+        root,
+        std::env::consts::OS,
+        node_arch(std::env::consts::ARCH),
+    )
+}
+
+pub fn detect_for(root: &Path, os: &str, arch: &str) -> Option<ReleaseInstall> {
+    let platform = match os {
+        "linux" => "linux",
+        "macos" => "macos",
+        "windows" => "windows",
+        _ => return None,
+    };
+    let build = std::fs::read_to_string(root.join("BUILD")).ok()?;
+    let version = build
+        .lines()
+        .find_map(|line| line.strip_prefix("version="))?
+        .trim()
+        .to_owned();
+    // The .pub file's last line is the key; the first is a comment.
+    let key = std::fs::read_to_string(root.join("scripts/minisign.pub")).ok()?;
+    let public_key = key.trim().lines().last()?.trim().to_owned();
+    if !is_version(&version) || public_key.is_empty() {
+        return None;
+    }
+    Some(ReleaseInstall {
+        platform,
+        arch: arch.to_owned(),
+        root: root.to_path_buf(),
+        version,
+        public_key,
+    })
+}
+
+/// Architectures as Node names them, which release packages use.
+fn node_arch(arch: &str) -> &str {
+    match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        other => other,
+    }
+}
+
+/// `1.2.3` or `1.2.3-pre.1`.
+pub fn is_version(version: &str) -> bool {
+    let (core, pre) = split_version(version);
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && pre.is_none_or(|pre| {
+            !pre.is_empty()
+                && pre
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+        })
+}
+
+/// Semantic version precedence, including numeric prerelease identifiers,
+/// as the installers' `version_lt` orders them.
+pub fn compare_versions(left: &str, right: &str) -> Ordering {
+    let (left_core, left_pre) = split_version(left);
+    let (right_core, right_pre) = split_version(right);
+    let core = compare_identifiers(left_core, right_core);
+    if core != Ordering::Equal {
+        return core;
+    }
+    match (left_pre, right_pre) {
+        (left, right) if left == right => Ordering::Equal,
+        (None, _) => Ordering::Greater,
+        (_, None) => Ordering::Less,
+        (Some(left), Some(right)) => compare_identifiers(left, right),
+    }
+}
+
+fn split_version(version: &str) -> (&str, Option<&str>) {
+    match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    }
+}
+
+fn compare_identifiers(left: &str, right: &str) -> Ordering {
+    let a: Vec<&str> = left.split('.').collect();
+    let b: Vec<&str> = right.split('.').collect();
+    for (x, y) in a.iter().zip(&b) {
+        if x == y {
+            continue;
+        }
+        let numeric =
+            |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        return match (numeric(x), numeric(y)) {
+            // As JavaScript's `Number` compares them.
+            (true, true) => {
+                let (x, y) = (
+                    x.parse::<f64>().unwrap_or(0.0),
+                    y.parse::<f64>().unwrap_or(0.0),
+                );
+                if x < y {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => x.cmp(y),
+        };
+    }
+    a.len().cmp(&b.len())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseManifest {
+    pub version: String,
+    pub prerelease: bool,
+    pub published_at: String,
+    pub packages: BTreeMap<String, Package>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Package {
+    pub file: String,
+    pub sha256: String,
+}
+
+/// Checks the manifest's minisign signature, and that the release workflow
+/// signed it for the version it names, then reads its packages.
+pub fn parse_manifest(
+    public_key: &str,
+    body: &[u8],
+    signature: &str,
+    expected_version: Option<&str>,
+) -> Result<ReleaseManifest, String> {
+    use minisign_verify::{Error, PublicKey, Signature};
+    let key = PublicKey::from_base64(public_key.trim())
+        .map_err(|_| "Malformed minisign public key".to_owned())?;
+    let signature =
+        Signature::decode(signature).map_err(|_| "Malformed minisign signature".to_owned())?;
+    key.verify(body, &signature, true)
+        .map_err(|error| match error {
+            Error::UnexpectedKeyId => "The signature was made with a different key".to_owned(),
+            Error::UnsupportedAlgorithm | Error::UnexpectedAlgorithm => {
+                "Unsupported minisign signature algorithm".to_owned()
+            }
+            _ => "Signature verification failed".to_owned(),
+        })?;
+    let malformed = || "the release manifest is malformed".to_owned();
+    let raw: serde_json::Map<String, Value> =
+        serde_json::from_slice(body).map_err(|_| malformed())?;
+    let text = |key: &str| raw.get(key).and_then(Value::as_str);
+    let (Some(version), Some(prerelease), Some(_), Some(published_at)) = (
+        text("version"),
+        raw.get("prerelease").and_then(Value::as_bool),
+        text("commit"),
+        text("published_at"),
+    ) else {
+        return Err(malformed());
+    };
+    if !is_version(version) {
+        return Err(malformed());
+    }
+    if signature.trusted_comment() != format!("patterm {version}") {
+        return Err("The release signature names a different version".to_owned());
+    }
+    if let Some(expected) = expected_version
+        && version != expected
+    {
+        return Err(format!("The manifest is for {version}, not {expected}"));
+    }
+    let packages = raw
+        .iter()
+        .filter(|(key, _)| is_package_key(key))
+        .filter_map(|(key, value)| {
+            let sha256 = text(&format!("{key}-sha256"))?;
+            let hex = sha256.len() == 64
+                && sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            Some((
+                key.clone(),
+                Package {
+                    file: value.as_str()?.to_owned(),
+                    sha256: hex.then(|| sha256.to_owned())?,
+                },
+            ))
+        })
+        .collect();
+    Ok(ReleaseManifest {
+        version: version.to_owned(),
+        prerelease,
+        published_at: published_at.to_owned(),
+        packages,
+    })
+}
+
+/// `linux-x64`, `macos-arm64` and the like.
+fn is_package_key(key: &str) -> bool {
+    let Some((platform, arch)) = key.split_once('-') else {
+        return false;
+    };
+    matches!(platform, "linux" | "macos" | "windows")
+        && !arch.is_empty()
+        && arch
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+/// How the server runs the release installer: in its own transient systemd
+/// unit, outside the service's control group, which the installer stops and
+/// starts again. The unit outlives a failure, so its result can be read, and
+/// is unloaded once it succeeds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallerPlan {
+    pub command: String,
+    pub args: Vec<String>,
+    pub log: String,
+    pub unit: String,
+    /// The installer, which the release package must contain.
+    pub installer: PathBuf,
+}
+
+/// `supervised` is whether systemd runs this server, which the installer
+/// restarts; `env` reads the variables passed on to the installer.
+pub fn installer_plan(
+    install: &ReleaseInstall,
+    version: &str,
+    supervised: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+    unit: &str,
+) -> Result<InstallerPlan, String> {
+    if install.platform != "linux" {
+        return Err("Update this server with its installer.".to_owned());
+    }
+    if !supervised {
+        return Err(
+            "This server is not running as the patterm service. Update it with install.sh --update."
+                .to_owned(),
+        );
+    }
+    let Some(home) = versions_home(&install.root) else {
+        return Err("This server was not installed by the release installer.".to_owned());
+    };
+    let installer = install.root.join("scripts/install-release.sh");
+    let mut variables: BTreeMap<&str, String> = SERVER_INSTALLER_ENV
+        .iter()
+        .filter_map(|name| Some((*name, env(name).filter(|value| !value.is_empty())?)))
+        .collect();
+    variables.insert("PATTERM_HOME", home.to_string_lossy().into_owned());
+    let mut args = vec![
+        "--user".to_owned(),
+        "--quiet".to_owned(),
+        format!("--unit={unit}"),
+    ];
+    args.extend(
+        SERVER_INSTALLER_ENV
+            .iter()
+            .filter_map(|name| Some(format!("--setenv={name}={}", variables.get(name)?))),
+    );
+    args.extend([
+        installer.to_string_lossy().into_owned(),
+        "--version".to_owned(),
+        version.to_owned(),
+        "--update".to_owned(),
+    ]);
+    Ok(InstallerPlan {
+        command: "systemd-run".to_owned(),
+        args,
+        log: format!("journalctl --user -u {unit}"),
+        unit: unit.to_owned(),
+        installer,
+    })
+}
+
+/// Release installers keep each version in `<home>/versions/<version>`.
+fn versions_home(root: &Path) -> Option<PathBuf> {
+    let parent = root.parent()?;
+    (parent.file_name()? == "versions").then(|| parent.parent().map(Path::to_path_buf))?
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    status: UpdateStatus,
+    checked_at: Option<String>,
+    error: Option<String>,
+    manifest: Option<ReleaseManifest>,
+    /// Bumped when the channel changes, so a check begun on the old channel
+    /// cannot publish its result.
+    generation: u64,
+}
+
+#[derive(Debug)]
+pub struct Updates {
+    install: Option<ReleaseInstall>,
+    supervised: bool,
+    releases_url: String,
+    api_url: String,
+    inner: Mutex<Inner>,
+    /// One check at a time.
+    checking: tokio::sync::Mutex<()>,
+    /// Checks finished, so a caller that waited on one uses its result.
+    checks: AtomicU64,
+    stop: watch::Sender<bool>,
+}
+
+impl Updates {
+    pub fn new(install: Option<ReleaseInstall>, supervised: bool) -> Self {
+        Self::with_urls(
+            install,
+            supervised,
+            &format!("https://github.com/{RELEASE_REPO}/releases"),
+            &format!("https://api.github.com/repos/{RELEASE_REPO}/releases"),
+        )
+    }
+
+    pub fn with_urls(
+        install: Option<ReleaseInstall>,
+        supervised: bool,
+        releases_url: &str,
+        api_url: &str,
+    ) -> Self {
+        Self {
+            install,
+            supervised,
+            releases_url: releases_url.trim_end_matches('/').to_owned(),
+            api_url: api_url.to_owned(),
+            inner: Mutex::default(),
+            checking: tokio::sync::Mutex::new(()),
+            checks: AtomicU64::new(0),
+            stop: watch::channel(false).0,
+        }
+    }
+
+    fn lock(&self) -> laravel::Result<std::sync::MutexGuard<'_, Inner>> {
+        self.inner
+            .lock()
+            .map_err(|_| laravel::Error::msg("the update state lock was poisoned"))
+    }
+
+    /// An installer runs after this process stops, so the next launch learns
+    /// whether it worked.
+    pub async fn confirm_pending(&self) -> laravel::Result<()> {
+        let Some(install) = &self.install else {
+            return Ok(());
+        };
+        let mut record = settings::read::<UpdateRecord>().await?;
+        let Some(pending) = record.pending.take() else {
+            return Ok(());
+        };
+        settings::update(record).await?;
+        if compare_versions(&install.version, &pending.version) != Ordering::Less {
+            return Ok(());
+        }
+        let mut inner = self.lock()?;
+        inner.status = UpdateStatus::Error;
+        inner.error = Some(format!(
+            "Patterm {} was not installed.{}",
+            pending.version,
+            if pending.log.is_empty() {
+                String::new()
+            } else {
+                format!(" See {}.", pending.log)
+            }
+        ));
+        Ok(())
+    }
+
+    /// Checks shortly after start and then every few hours while automatic
+    /// checks are on.
+    pub async fn run(&self) {
+        if self.install.is_none() {
+            return;
+        }
+        let mut stop = self.stop.subscribe();
+        let mut delay = FIRST_CHECK_DELAY;
+        loop {
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+            delay = CHECK_INTERVAL;
+            if settings::read::<UpdateSettings>()
+                .await
+                .is_ok_and(|settings| settings.auto_check)
+                && let Err(error) = self.check().await
+            {
+                tracing::debug!(%error, "updates.check_failed");
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stop.send_replace(true);
+    }
+
+    pub async fn state(&self) -> laravel::Result<UpdateState> {
+        let settings = settings::read::<UpdateSettings>().await?;
+        let inner = self.lock()?;
+        Ok(self.view(&inner, settings))
+    }
+
+    fn view(&self, inner: &Inner, settings: UpdateSettings) -> UpdateState {
+        let manifest = matches!(
+            inner.status,
+            UpdateStatus::Available | UpdateStatus::Installing
+        )
+        .then_some(inner.manifest.as_ref())
+        .flatten();
+        let latest = manifest.map(|manifest| LatestRelease {
+            version: manifest.version.clone(),
+            prerelease: manifest.prerelease,
+            published_at: manifest.published_at.clone(),
+            notes_url: format!("{}/tag/v{}", self.releases_url, manifest.version),
+        });
+        let apply_unavailable = match &self.install {
+            None => Some(
+                "This copy of Patterm was built from source, so it updates with git.".to_owned(),
+            ),
+            Some(install)
+                if manifest.is_some_and(|manifest| self.package_for(manifest).is_none()) =>
+            {
+                Some(format!(
+                    "This release has no package for {}-{}.",
+                    install.platform, install.arch
+                ))
+            }
+            Some(install) => installer_unavailable(install, self.supervised),
+        };
+        UpdateState {
+            supported: self.install.is_some(),
+            current_version: self.install.as_ref().map(|install| install.version.clone()),
+            settings,
+            status: inner.status,
+            checked_at: inner.checked_at.clone(),
+            error: inner.error.clone(),
+            can_apply: latest.is_some()
+                && inner.status == UpdateStatus::Available
+                && apply_unavailable.is_none(),
+            latest,
+            apply_unavailable,
+            requires_quit: false,
+            restart_detail: RESTART_DETAIL.to_owned(),
+        }
+    }
+
+    pub async fn update_settings(
+        &self,
+        change: UpdateSettingsChange,
+    ) -> laravel::Result<UpdateState> {
+        let before = settings::read::<UpdateSettings>().await?;
+        let saved = settings::update(change.apply(&before)).await?;
+        let check = {
+            let mut inner = self.lock()?;
+            // A changed channel makes the last result stale.
+            if saved.channel != before.channel && inner.status != UpdateStatus::Installing {
+                inner.generation += 1;
+                inner.manifest = None;
+                inner.status = UpdateStatus::Idle;
+                saved.auto_check
+            } else {
+                saved.auto_check && !before.auto_check && inner.checked_at.is_none()
+            }
+        };
+        if check {
+            laravel::task::spawn(async {
+                if let Ok(updates) = laravel::resolve::<Self>().await
+                    && let Err(error) = updates.check().await
+                {
+                    tracing::debug!(%error, "updates.check_failed");
+                }
+            });
+        }
+        self.state().await
+    }
+
+    pub async fn check(&self) -> laravel::Result<UpdateState> {
+        if self.install.is_none() || self.lock()?.status == UpdateStatus::Installing {
+            return self.state().await;
+        }
+        let (finished, generation) = (self.checks.load(Atomic::SeqCst), self.lock()?.generation);
+        let _checking = self.checking.lock().await;
+        // A check on the same channel finished while this one waited.
+        if self.checks.load(Atomic::SeqCst) != finished && self.lock()?.generation == generation {
+            return self.state().await;
+        }
+        let state = self.run_check().await;
+        self.checks.fetch_add(1, Atomic::SeqCst);
+        state
+    }
+
+    async fn run_check(&self) -> laravel::Result<UpdateState> {
+        let Some(install) = &self.install else {
+            return self.state().await;
+        };
+        let channel = settings::read::<UpdateSettings>().await?.channel;
+        let generation = {
+            let mut inner = self.lock()?;
+            inner.status = UpdateStatus::Checking;
+            inner.generation
+        };
+        changed().await?;
+        let found = match channel {
+            UpdateChannel::Prerelease => self.newest_manifest(install).await,
+            UpdateChannel::Stable => self
+                .manifest_at(
+                    install,
+                    &format!("{}/latest/download", self.releases_url),
+                    None,
+                )
+                .await
+                .map(Some),
+        };
+        // `None` when the channel changed during the check.
+        let announce = {
+            let mut inner = self.lock()?;
+            (inner.generation == generation).then(|| {
+                inner.checked_at = Some(now_iso());
+                match found {
+                    Ok(manifest) => {
+                        inner.error = None;
+                        let newer = manifest.filter(|manifest| {
+                            compare_versions(&manifest.version, &install.version)
+                                == Ordering::Greater
+                                && (channel == UpdateChannel::Prerelease || !manifest.prerelease)
+                        });
+                        inner.status = if newer.is_some() {
+                            UpdateStatus::Available
+                        } else {
+                            UpdateStatus::UpToDate
+                        };
+                        let version = newer.as_ref().map(|manifest| manifest.version.clone());
+                        inner.manifest = newer;
+                        version
+                    }
+                    Err(error) => {
+                        inner.status = UpdateStatus::Error;
+                        inner.error = Some(format!("Could not check for updates: {error}"));
+                        None
+                    }
+                }
+            })
+        };
+        let Some(announce) = announce else {
+            return self.state().await;
+        };
+        if let Some(version) = announce {
+            self.announce(version).await?;
+        }
+        changed().await?;
+        self.state().await
+    }
+
+    /// GitHub's latest release skips prereleases, so this lists releases.
+    async fn newest_manifest(
+        &self,
+        install: &ReleaseInstall,
+    ) -> Result<Option<ReleaseManifest>, String> {
+        #[derive(Deserialize)]
+        struct Release {
+            tag_name: String,
+            #[serde(default)]
+            draft: Option<bool>,
+        }
+        let url = format!("{}?per_page=30", self.api_url);
+        let body = request(&url, Some("application/vnd.github+json")).await?;
+        let releases: Vec<Release> = serde_json::from_slice(&body)
+            .map_err(|_| "the release manifest is malformed".to_owned())?;
+        let newest = releases
+            .iter()
+            .filter(|release| release.draft != Some(true))
+            .filter_map(|release| release.tag_name.strip_prefix('v'))
+            .filter(|version| is_version(version))
+            .max_by(|a, b| compare_versions(a, b));
+        let Some(newest) = newest else {
+            return Ok(None);
+        };
+        self.manifest_at(
+            install,
+            &format!("{}/download/v{newest}", self.releases_url),
+            Some(newest),
+        )
+        .await
+        .map(Some)
+    }
+
+    async fn manifest_at(
+        &self,
+        install: &ReleaseInstall,
+        base: &str,
+        expected: Option<&str>,
+    ) -> Result<ReleaseManifest, String> {
+        let (manifest, signature) = (
+            format!("{base}/manifest.json"),
+            format!("{base}/manifest.json.minisig"),
+        );
+        let (body, signature) =
+            tokio::try_join!(request(&manifest, None), request(&signature, None))?;
+        parse_manifest(
+            &install.public_key,
+            &body,
+            &String::from_utf8_lossy(&signature),
+            expected,
+        )
+    }
+
+    fn package_for<'m>(&self, manifest: &'m ReleaseManifest) -> Option<&'m Package> {
+        let install = self.install.as_ref()?;
+        manifest
+            .packages
+            .get(&format!("{}-{}", install.platform, install.arch))
+    }
+
+    /// Each release is announced once, even across restarts and channel
+    /// switches.
+    async fn announce(&self, version: String) -> laravel::Result<()> {
+        let mut record = settings::read::<UpdateRecord>().await?;
+        if record.notified_versions.contains(&version) {
+            return Ok(());
+        }
+        record.notified_versions.push(version.clone());
+        let excess = record
+            .notified_versions
+            .len()
+            .saturating_sub(ANNOUNCED_VERSIONS);
+        record.notified_versions.drain(..excess);
+        settings::update(record).await?;
+        // The owner's update notification arrives with notifications (M4).
+        tracing::info!(%version, "updates.available");
+        Ok(())
+    }
+
+    /// Installs `version`, the release the owner confirmed. A different one,
+    /// found by the fresh check, needs its own confirmation.
+    pub async fn apply(&self, version: &str) -> laravel::Result<UpdateApplied> {
+        let refused = |message: String| crate::mcp::refused(message);
+        let Some(install) = &self.install else {
+            let state = self.state().await?;
+            return Err(refused(state.apply_unavailable.unwrap_or_default()));
+        };
+        if self.lock()?.status == UpdateStatus::Installing {
+            return Err(refused("An update is already being installed".to_owned()));
+        }
+        // Checked again, so a stale result never installs a release the
+        // owner hasn't seen, or one that has since been replaced.
+        let state = self.check().await?;
+        let latest = self.lock()?.manifest.clone();
+        let (UpdateStatus::Available, Some(manifest)) = (state.status, latest) else {
+            return Err(refused(
+                state
+                    .error
+                    .unwrap_or_else(|| "No update is available".to_owned()),
+            ));
+        };
+        if manifest.version != version {
+            return Err(refused(format!(
+                "Patterm {} is now the latest release. Review it, then update again.",
+                manifest.version
+            )));
+        }
+        if !state.can_apply {
+            return Err(refused(
+                state
+                    .apply_unavailable
+                    .unwrap_or_else(|| "This install cannot update itself".to_owned()),
+            ));
+        }
+        let unit = format!(
+            "patterm-update-{}",
+            laravel::time::Timestamp::now().as_millisecond()
+        );
+        let plan = installer_plan(install, version, self.supervised, &forwarded, &unit)
+            .map_err(refused)?;
+        {
+            let mut inner = self.lock()?;
+            inner.status = UpdateStatus::Installing;
+            inner.error = None;
+        }
+        changed().await?;
+        let started_at = now_iso();
+        let pending = |log: &str| PendingUpdate {
+            version: version.to_owned(),
+            from: install.version.clone(),
+            started_at: started_at.clone(),
+            log: log.to_owned(),
+        };
+        // Recorded first: the installer may stop this process before it returns.
+        let mut record = settings::read::<UpdateRecord>().await?;
+        record.pending = Some(pending(""));
+        settings::update(record).await?;
+        if let Err(error) = start_installer(&plan).await {
+            self.failed(version, &error).await?;
+            return Err(refused(format!(
+                "Could not install Patterm {version}: {error}"
+            )));
+        }
+        let mut record = settings::read::<UpdateRecord>().await?;
+        record.pending = Some(pending(&plan.log));
+        settings::update(record).await?;
+        let version = version.to_owned();
+        laravel::task::spawn(async move {
+            let outcome = watch_installer(&plan.unit, &plan.log).await;
+            let Ok(updates) = laravel::resolve::<Self>().await else {
+                return;
+            };
+            let result = match outcome {
+                // A lost installer leaves the record for the next launch to confirm.
+                Ok(Watched::Lost) => Ok(()),
+                // Finished without restarting this process; the next check
+                // shows what is installed.
+                Ok(Watched::Finished) => updates.finished().await,
+                Err(error) => updates.failed(&version, &error).await,
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, "updates.record_failed");
+            }
+        });
+        Ok(UpdateApplied {
+            quit: false,
+            state: self.state().await?,
+        })
+    }
+
+    async fn finished(&self) -> laravel::Result<()> {
+        let mut record = settings::read::<UpdateRecord>().await?;
+        record.pending = None;
+        settings::update(record).await?;
+        self.lock()?.status = UpdateStatus::Idle;
+        changed().await
+    }
+
+    async fn failed(&self, version: &str, error: &str) -> laravel::Result<()> {
+        let mut record = settings::read::<UpdateRecord>().await?;
+        record.pending = None;
+        settings::update(record).await?;
+        {
+            let mut inner = self.lock()?;
+            inner.status = UpdateStatus::Error;
+            inner.error = Some(format!("Could not install Patterm {version}: {error}"));
+        }
+        changed().await
+    }
+}
+
+/// Why this install can't run its installer, if it can't.
+fn installer_unavailable(install: &ReleaseInstall, supervised: bool) -> Option<String> {
+    match installer_plan(install, "0.0.0", supervised, &forwarded, "patterm-update") {
+        Err(reason) => Some(reason),
+        Ok(plan) if !plan.installer.exists() => Some(format!(
+            "This release package has no {}; update it with its installer.",
+            plan.installer
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+        )),
+        Ok(_) => None,
+    }
+}
+
+/// This server's own variables, passed on to the installer.
+fn forwarded(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+async fn changed() -> laravel::Result<()> {
+    DataChanged {
+        topics: vec![ChangeTopic::Updates],
+    }
+    .dispatch()
+    .await
+}
+
+async fn request(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut pending = client::get(url)
+        .header("user-agent", "Patterm updater")
+        .total_timeout(30.seconds());
+    if let Some(accept) = accept {
+        pending = pending.accept(accept);
+    }
+    let response = pending.send().await.map_err(|error| error.to_string())?;
+    if !response.successful() {
+        let path =
+            url::Url::parse(url).map_or_else(|_| url.to_owned(), |url| url.path().to_owned());
+        return Err(format!("{path} returned {}", response.status().as_u16()));
+    }
+    Ok(response.bytes().to_vec())
+}
+
+async fn start_installer(plan: &InstallerPlan) -> Result<(), String> {
+    let status = tokio::process::Command::new(&plan.command)
+        .args(&plan.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "systemd-run exited with {}",
+        status
+            .code()
+            .map_or_else(|| "a signal".to_owned(), |code| code.to_string())
+    ))
+}
+
+enum Watched {
+    Finished,
+    /// This process can no longer tell, as when the installer stopped it.
+    Lost,
+}
+
+/// Follows the installer's unit until it ends. The installer stops this
+/// service when it succeeds, which also ends the watch: a check that cannot
+/// run reports the installer as lost, never as failed.
+async fn watch_installer(unit: &str, log: &str) -> Result<Watched, String> {
+    loop {
+        tokio::time::sleep(WATCH_INTERVAL).await;
+        let Ok(output) = tokio::process::Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "--property=LoadState,ActiveState,Result",
+                unit,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .await
+        else {
+            return Ok(Watched::Lost);
+        };
+        if !output.status.success() {
+            return Ok(Watched::Lost);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let property = |name: &str| {
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        if property("LoadState") == "not-found" {
+            return Ok(Watched::Finished);
+        }
+        let active = property("ActiveState");
+        if ["active", "activating", "deactivating", "reloading"].contains(&active.as_str()) {
+            continue;
+        }
+        let result = property("Result");
+        if result == "success" {
+            return Ok(Watched::Finished);
+        }
+        return Err(format!(
+            "the installer ended with {}; see {log}",
+            if result.is_empty() { active } else { result }
+        ));
+    }
+}

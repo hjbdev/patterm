@@ -1,20 +1,9 @@
 import { computed, onMounted, onScopeDispose, shallowRef, watch } from 'vue';
 import { topicChanged, topicRead, useTopicRefresh } from './serverQuery';
+import { updatesApi } from '../api/client';
+import type { UpdateApplied, UpdateState } from '../api/generated/updates';
 
-// Mirrors UpdateState in app/Services/UpdateService.ts.
-export interface UpdateState {
-  supported: boolean;
-  currentVersion: string | null;
-  settings: { autoCheck: boolean; channel: 'stable' | 'prerelease' };
-  status: 'idle' | 'checking' | 'up_to_date' | 'available' | 'installing' | 'error';
-  checkedAt: string | null;
-  error: string | null;
-  latest: { version: string; prerelease: boolean; publishedAt: string; notesUrl: string } | null;
-  canApply: boolean;
-  applyUnavailable: string | null;
-  requiresQuit?: boolean;
-  restartDetail: string;
-}
+export type { UpdateState };
 
 // One copy for the top bar's dot and Settings › About.
 const state = shallowRef<UpdateState | null>(null);
@@ -26,7 +15,7 @@ let reads = 0;
 async function load(): Promise<void> {
   const read = ++reads;
   try {
-    const next = await topicRead('updates', ['settings_updates_get'], async () => await window.patterm.call('settings_updates_get', {}) as UpdateState);
+    const next = await topicRead('updates', ['settings_updates_get'], updatesApi.state);
     if (read === reads) state.value = next;
   }
   catch { /* A failed read keeps the last state; the next announcement retries. */ }
@@ -92,21 +81,24 @@ export function useUpdates(host?: string | null) {
 }
 
 export async function saveUpdateSettings(settings: UpdateState['settings'], host?: string | null): Promise<UpdateState> {
-  const next = await window.patterm.call('settings_updates_update', settings, host ?? undefined) as UpdateState;
-  if (!host) remember(next);
+  if (host) return await window.patterm.call('settings_updates_update', settings, host) as UpdateState;
+  const next = await updatesApi.updateSettings(settings);
+  remember(next);
   return next;
 }
 
 export async function checkForUpdates(host?: string | null): Promise<UpdateState> {
-  const next = await window.patterm.call('settings_updates_check', {}, host ?? undefined) as UpdateState;
-  if (!host) remember(next);
+  if (host) return await window.patterm.call('settings_updates_check', {}, host) as UpdateState;
+  const next = await updatesApi.check();
+  remember(next);
   return next;
 }
 
 // Starts the installer for the version the owner confirmed. On the desktop
 // the caller then quits Patterm; a server restarts itself.
-export async function applyUpdate(version: string, host?: string | null): Promise<{ quit: boolean; state: UpdateState }> {
-  const result = await window.patterm.call('settings_updates_apply', { confirmed: true, version }, host ?? undefined) as { quit: boolean; state: UpdateState };
-  if (!host) remember(result.state);
+export async function applyUpdate(version: string, host?: string | null): Promise<UpdateApplied> {
+  if (host) return await window.patterm.call('settings_updates_apply', { confirmed: true, version }, host) as UpdateApplied;
+  const result = await updatesApi.apply(version);
+  remember(result.state);
   return result;
 }

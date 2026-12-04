@@ -48,6 +48,9 @@ pub struct ServerConfig {
     /// Whether a supervisor (systemd) restarts the server when it exits to
     /// restart, so a Remote access change can apply itself.
     pub supervised: bool,
+    /// The install: a release package, which updates itself, or a source
+    /// checkout, which doesn't.
+    pub app_root: PathBuf,
 }
 
 impl ServerConfig {
@@ -72,9 +75,13 @@ impl ServerConfig {
             Some(origin) => checked_origin(origin)?,
             None => format!("http://127.0.0.1:{port}"),
         };
+        let app_root = match var("PATTERM_APP_ROOT")? {
+            Some(dir) => absolute(Path::new(&dir)),
+            None => install_root()?,
+        };
         let renderer_dir = match var("PATTERM_RENDERER_DIR")? {
             Some(dir) => absolute(Path::new(&dir)),
-            None => install_root()?.join("dist/renderer"),
+            None => app_root.join("dist/renderer"),
         };
         Ok(Self {
             data_dir,
@@ -88,6 +95,7 @@ impl ServerConfig {
                 .with_file_name("patterm-host"),
             origin_from_env,
             supervised: var("INVOCATION_ID")?.is_some(),
+            app_root,
         })
     }
 

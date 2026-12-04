@@ -19,6 +19,7 @@ mod secrets;
 mod session;
 mod settings;
 mod timers;
+mod updates;
 mod uploads;
 mod workbench;
 mod worktrees;
@@ -62,6 +63,7 @@ pub fn api_routes(route: &mut Router) {
         route.get("/events", events::connect);
         route.post("/access/password", session::change_password);
         remote::routes(route);
+        updates::routes(route);
         settings::routes(route);
         projects::routes(route);
         processes::routes(route);

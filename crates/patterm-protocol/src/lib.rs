@@ -28,6 +28,7 @@ pub mod status_labels;
 pub mod tab_layouts;
 pub mod terminals;
 pub mod timers;
+pub mod updates;
 pub mod uploads;
 pub mod workbench;
 pub mod worktrees;

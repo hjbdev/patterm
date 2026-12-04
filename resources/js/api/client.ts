@@ -2,6 +2,7 @@
 // (crates/patterm-protocol) through ./generated, which `mbx test -p
 // patterm-protocol` rewrites.
 import type { RemoteAccess, RemoteAccessSaved, RemoteAccessView } from './generated/remote';
+import type { UpdateApplied, UpdateSettingsChange, UpdateState } from './generated/updates';
 import type { ApiError } from './generated/error';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
 import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
@@ -187,4 +188,12 @@ export const figuresApi = {
 export const accessApi = {
   remote: () => apiRequest<RemoteAccessView>('GET', '/api/access/remote'),
   updateRemote: (input: RemoteAccess) => apiRequest<RemoteAccessSaved>('POST', '/api/access/remote', input)
+};
+
+// Settings › About's updates on this server.
+export const updatesApi = {
+  state: () => apiRequest<UpdateState>('GET', '/api/settings/updates'),
+  updateSettings: (change: UpdateSettingsChange) => apiRequest<UpdateState>('PUT', '/api/settings/updates', change),
+  check: () => apiRequest<UpdateState>('POST', '/api/updates/check'),
+  apply: (version: string) => apiRequest<UpdateApplied>('POST', '/api/updates/apply', { confirmed: true, version })
 };

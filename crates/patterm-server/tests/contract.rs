@@ -60,6 +60,7 @@ async fn server_with(
         public_origin: format!("http://127.0.0.1:{port}"),
         owner_login: None,
         renderer_dir: data.path().join("renderer"),
+        app_root: data.path().join("app"),
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
         origin_from_env: false,
@@ -796,6 +797,7 @@ async fn remote_access_plans_routes_and_owner_checks() {
         public_origin: ORIGIN.to_owned(),
         owner_login: None,
         renderer_dir: data.path().join("renderer"),
+        app_root: data.path().join("app"),
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
         origin_from_env: false,
@@ -1048,6 +1050,349 @@ async fn remote_access_plans_routes_and_owner_checks() {
     stored["remote"] = json!({ "mode": "everywhere" });
     std::fs::write(data.path().join("server-access.json"), stored.to_string()).expect("write");
     assert!(ServerAccess::load(data.path()).is_err());
+}
+
+/// Signs like minisign before 0.11 (unhashed "Ed"), with a key made for the
+/// test: minisign's own format, which `minisign-verify` reads.
+struct Signer {
+    key: ring::signature::Ed25519KeyPair,
+    id: [u8; 8],
+}
+
+impl Signer {
+    fn new() -> Self {
+        let pkcs8 =
+            ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                .expect("key");
+        Self {
+            key: ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("key"),
+            id: *b"patterm!",
+        }
+    }
+
+    fn public_key(&self) -> String {
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+        base64::engine::general_purpose::STANDARD
+            .encode([b"Ed".as_slice(), &self.id, self.key.public_key().as_ref()].concat())
+    }
+
+    fn sign(&self, contents: &[u8], trusted: &str) -> String {
+        use base64::Engine as _;
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let signature = self.key.sign(contents);
+        let global = self
+            .key
+            .sign(&[signature.as_ref(), trusted.as_bytes()].concat());
+        format!(
+            "untrusted comment: test\n{}\ntrusted comment: {trusted}\n{}\n",
+            base64.encode([b"Ed".as_slice(), &self.id, signature.as_ref()].concat()),
+            base64.encode(global.as_ref())
+        )
+    }
+}
+
+/// A release manifest as `scripts/release/manifest.mjs` writes it.
+fn release_manifest(version: &str, platforms: &[&str]) -> Vec<u8> {
+    let mut body = json!({ "version": version, "prerelease": version.contains('-'), "commit": "0".repeat(40), "published_at": "2026-10-14T00:00:00Z" });
+    for platform in platforms {
+        body[*platform] = json!(format!("patterm-{version}-{platform}.tar.gz"));
+        body[format!("{platform}-sha256")] = json!("a".repeat(64));
+    }
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&body).expect("manifest")
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn updates_check_signed_releases_and_plan_the_installer() {
+    use patterm_server::updates::{self, Updates};
+
+    // Version order, from semver.org item 11 plus multi-digit numbers.
+    let order = [
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+        "1.0.1",
+        "1.2.0",
+        "1.10.0",
+        "2.0.0",
+    ];
+    for (i, a) in order.iter().enumerate() {
+        for (j, b) in order.iter().enumerate() {
+            assert_eq!(updates::compare_versions(a, b), i.cmp(&j), "{a} vs {b}");
+        }
+    }
+
+    // minisign 0.11's prehashed signatures, and older ones, from the
+    // fixtures the TypeScript tests used.
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/minisign");
+    let read = |name: &str| std::fs::read_to_string(fixtures.join(name)).expect("fixture");
+    let fixture_key = read("test.pub")
+        .trim()
+        .lines()
+        .last()
+        .expect("key")
+        .to_owned();
+    let body = read("manifest.json");
+    for signature in ["manifest.json.minisig", "manifest.json.legacy.minisig"] {
+        // Signed, but not a release manifest.
+        assert_eq!(
+            updates::parse_manifest(&fixture_key, body.as_bytes(), &read(signature), None),
+            Err("the release manifest is malformed".into())
+        );
+    }
+    assert_eq!(
+        updates::parse_manifest(
+            &fixture_key,
+            body.replace("1.2.0", "9.9.9").as_bytes(),
+            &read("manifest.json.minisig"),
+            None
+        ),
+        Err("Signature verification failed".into())
+    );
+    let other = Signer::new();
+    assert_eq!(
+        updates::parse_manifest(
+            &fixture_key,
+            body.as_bytes(),
+            &other.sign(body.as_bytes(), "patterm 1.2.0"),
+            None
+        )
+        .map(|_| ()),
+        Err("The signature was made with a different key".into())
+    );
+
+    // A release package has a BUILD file and its signing key; a source tree
+    // has neither.
+    let packages = tempfile::tempdir().expect("packages");
+    let root = packages.path().join("versions/1.2.0");
+    std::fs::create_dir_all(root.join("scripts")).expect("scripts");
+    assert_eq!(updates::detect_for(&root, "linux", "x64"), None);
+    std::fs::write(root.join("BUILD"), "version=1.2.0\ncommit=abc\n").expect("BUILD");
+    assert_eq!(updates::detect_for(&root, "linux", "x64"), None);
+    let key = Signer::new();
+    std::fs::write(
+        root.join("scripts/minisign.pub"),
+        format!(
+            "untrusted comment: minisign public key\n{}\n",
+            key.public_key()
+        ),
+    )
+    .expect("key");
+    let install = updates::detect_for(&root, "linux", "x64").expect("a release install");
+    assert_eq!(
+        (
+            install.platform,
+            install.arch.as_str(),
+            install.version.as_str()
+        ),
+        ("linux", "x64", "1.2.0")
+    );
+    assert_eq!(updates::detect_for(&root, "freebsd", "x64"), None);
+
+    // The installer runs in its own systemd unit, only under the service,
+    // and only for an install the release installer made.
+    let env = |name: &str| (name == "PATTERM_PORT").then(|| "8787".to_owned());
+    let plan =
+        updates::installer_plan(&install, "1.3.0", true, &env, "patterm-update-1").expect("a plan");
+    assert_eq!(plan.command, "systemd-run");
+    assert_eq!(
+        plan.args,
+        [
+            "--user".to_owned(),
+            "--quiet".into(),
+            "--unit=patterm-update-1".into(),
+            format!("--setenv=PATTERM_HOME={}", packages.path().display()),
+            "--setenv=PATTERM_PORT=8787".into(),
+            root.join("scripts/install-release.sh")
+                .display()
+                .to_string(),
+            "--version".into(),
+            "1.3.0".into(),
+            "--update".into(),
+        ]
+    );
+    assert_eq!(plan.log, "journalctl --user -u patterm-update-1");
+    assert_eq!(updates::installer_plan(&install, "1.3.0", false, &env, "u").map(|_| ()), Err("This server is not running as the patterm service. Update it with install.sh --update.".into()));
+    let loose = updates::ReleaseInstall {
+        root: packages.path().join("1.2.0"),
+        ..install.clone()
+    };
+    assert_eq!(
+        updates::installer_plan(&loose, "1.3.0", true, &env, "u").map(|_| ()),
+        Err("This server was not installed by the release installer.".into())
+    );
+    let mac = updates::ReleaseInstall {
+        platform: "macos",
+        ..install.clone()
+    };
+    assert_eq!(
+        updates::installer_plan(&mac, "1.3.0", true, &env, "u").map(|_| ()),
+        Err("Update this server with its installer.".into())
+    );
+
+    // A fake GitHub: release assets by URL, and the release listing.
+    let files: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> = Arc::default();
+    let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+    let publish = |version: &str, latest: bool, trusted: Option<&str>, tamper: bool| {
+        let body = release_manifest(version, &["linux-x64", "macos-arm64"]);
+        let signature = key.sign(
+            if tamper { b"other" } else { &body },
+            trusted.unwrap_or(&format!("patterm {version}")),
+        );
+        let mut files = files.lock().expect("files");
+        let mut bases = vec![format!("https://releases.test/download/v{version}")];
+        if latest {
+            bases.push("https://releases.test/latest/download".into());
+        }
+        for base in bases {
+            files.insert(format!("{base}/manifest.json"), body.clone());
+            files.insert(
+                format!("{base}/manifest.json.minisig"),
+                signature.clone().into_bytes(),
+            );
+        }
+    };
+
+    let data = tempfile::tempdir().expect("data directory");
+    let config = ServerConfig {
+        data_dir: data.path().to_path_buf(),
+        port: PORT,
+        public_origin: ORIGIN.to_owned(),
+        owner_login: None,
+        renderer_dir: data.path().join("renderer"),
+        listen: vec![[127, 0, 0, 1].into()],
+        host_binary: data.path().join("patterm-host"),
+        origin_from_env: false,
+        supervised: false,
+        app_root: data.path().join("app"),
+    };
+    let access = ServerAccess::load(data.path()).expect("access");
+    let service = Updates::with_urls(
+        Some(install),
+        false,
+        "https://releases.test/",
+        "https://api.test/releases",
+    );
+    let app = configure(config, access)
+        .with_services(move |app| {
+            app.instance(service);
+        })
+        .create();
+    app.boot().await.expect("boot");
+    let migrations = database::migrations();
+    app.scope(async || database::migrate(&migrations).await)
+        .await
+        .expect("migrate");
+    app.scope(async || {
+        let http = {
+            let (files, requests) = (Arc::clone(&files), Arc::clone(&requests));
+            laravel::http::client::fake().with("*", move |request: &laravel::http::client::Request| {
+                requests
+                    .lock()
+                    .expect("requests")
+                    .push(request.url().to_owned());
+                match files.lock().expect("files").get(request.url()) {
+                    Some(body) => laravel::http::client::response().body(body.clone()),
+                    None => laravel::http::client::response()
+                        .status(404)
+                        .body("missing"),
+                }
+            })
+        };
+        let send = |method: &str, path: &str, body: Option<serde_json::Value>| {
+            let request = match method {
+                "GET" => app.get(path),
+                "PUT" => app.put(path),
+                _ => app.post(path),
+            };
+            let request = request.header("host", HOST).header("origin", ORIGIN);
+            match body {
+                Some(body) => request.json(body),
+                None => request,
+            }
+        };
+        let state: serde_json::Value = send("GET", "/api/settings/updates", None).await.assert_ok().json();
+        assert_eq!((&state["supported"], &state["currentVersion"], &state["status"], &state["settings"]), (&json!(true), &json!("1.2.0"), &json!("idle"), &json!({ "autoCheck": true, "channel": "stable" })));
+        assert_eq!(state["restartDetail"], json!("The server restarts to install the update. Agents and commands keep running, and browsers reconnect."));
+
+        // Nothing published yet: GitHub's 404 is an error, by path.
+        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
+        assert_eq!((&state["status"], &state["error"]), (&json!("error"), &json!("Could not check for updates: /latest/download/manifest.json returned 404")));
+
+        publish("1.3.0", true, None, false);
+        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
+        assert_eq!(state["status"], json!("available"), "{state}");
+        assert_eq!(state["latest"], json!({ "version": "1.3.0", "prerelease": false, "publishedAt": "2026-10-14T00:00:00Z", "notesUrl": "https://releases.test/tag/v1.3.0" }));
+        assert_eq!((&state["canApply"], &state["applyUnavailable"], &state["error"]), (&json!(false), &json!("This server is not running as the patterm service. Update it with install.sh --update."), &json!(null)));
+        let record = patterm_server::settings::read::<updates::UpdateRecord>().await.expect("record");
+        assert_eq!(record.notified_versions, ["1.3.0"]);
+        // Applying checks again, and refuses what this install can't run.
+        send("POST", "/api/updates/apply", Some(json!({ "confirmed": true, "version": "1.3.0" })))
+            .await
+            .assert_status(422)
+            .assert_exact_json(json!({ "message": "This server is not running as the patterm service. Update it with install.sh --update." }));
+        send("POST", "/api/updates/apply", Some(json!({ "confirmed": true, "version": "1.2.9" })))
+            .await
+            .assert_status(422)
+            .assert_exact_json(json!({ "message": "Patterm 1.3.0 is now the latest release. Review it, then update again." }));
+        for refused in [json!({ "confirmed": false, "version": "1.3.0" }), json!({ "confirmed": true, "version": "" }), json!({ "confirmed": true })] {
+            send("POST", "/api/updates/apply", Some(refused)).await.assert_status(422);
+        }
+
+        // A tampered manifest, or one signed for another version.
+        publish("1.3.1", true, None, true);
+        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
+        assert_eq!((&state["status"], &state["error"], &state["latest"]), (&json!("error"), &json!("Could not check for updates: Signature verification failed"), &json!(null)));
+        publish("1.3.1", true, Some("patterm 1.3.0"), false);
+        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
+        assert_eq!(state["error"], json!("Could not check for updates: The release signature names a different version"));
+        // The stable channel skips a prerelease marked latest.
+        publish("1.4.0-rc.1", true, None, false);
+        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
+        assert_eq!(state["status"], json!("up_to_date"));
+
+        // Settings: fields left out keep their value; null and unknown
+        // fields are refused. A changed channel makes the last result stale.
+        for refused in [json!({ "channel": null }), json!({ "autoCheck": null }), json!({ "extra": 1 }), json!({ "channel": "nightly" })] {
+            send("PUT", "/api/settings/updates", Some(refused)).await.assert_status(422);
+        }
+        let state: serde_json::Value = send("PUT", "/api/settings/updates", Some(json!({ "autoCheck": false }))).await.assert_ok().json();
+        assert_eq!((&state["settings"], &state["status"]), (&json!({ "autoCheck": false, "channel": "stable" }), &json!("up_to_date")));
+        let state: serde_json::Value = send("PUT", "/api/settings/updates", Some(json!({ "channel": "prerelease" }))).await.assert_ok().json();
+        assert_eq!((&state["settings"], &state["status"]), (&json!({ "autoCheck": false, "channel": "prerelease" }), &json!("idle")));
+        // Prereleases come from the release listing: drafts and other tags
+        // don't count.
+        files.lock().expect("files").insert(
+            "https://api.test/releases?per_page=30".into(),
+            json!([{ "tag_name": "v9.0.0", "draft": true }, { "tag_name": "nightly" }, { "tag_name": "v1.4.0-rc.1" }, { "tag_name": "v1.3.1" }]).to_string().into_bytes(),
+        );
+        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
+        assert_eq!((&state["status"], &state["latest"]["version"], &state["latest"]["prerelease"]), (&json!("available"), &json!("1.4.0-rc.1"), &json!(true)));
+        let record = patterm_server::settings::read::<updates::UpdateRecord>().await.expect("record");
+        assert_eq!(record.notified_versions, ["1.3.0", "1.4.0-rc.1"]);
+        let api = requests.lock().expect("requests").iter().filter(|url| url.starts_with("https://api.test/")).count();
+        assert_eq!(api, 1);
+        assert!(requests.lock().expect("requests").iter().all(|url| url.starts_with("https://releases.test/") || url.starts_with("https://api.test/")));
+
+        // A source build never reaches the network.
+        let before = requests.lock().expect("requests").len();
+        let source = Updates::with_urls(None, false, "https://releases.test", "https://api.test/releases");
+        let state = source.check().await.expect("state");
+        assert_eq!((state.supported, state.apply_unavailable.as_deref()), (false, Some("This copy of Patterm was built from source, so it updates with git.")));
+        assert_eq!(requests.lock().expect("requests").len(), before);
+        drop(http);
+    })
+    .await;
 }
 
 #[tokio::test]

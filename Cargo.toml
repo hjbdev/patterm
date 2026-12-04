@@ -43,6 +43,7 @@ anyhow = "1.0.105"
 base64 = "0.22.1"
 futures-util = { version = "0.3.32", default-features = false, features = ["sink", "std"] }
 hmac = "0.12.1"
+minisign-verify = "0.3"
 nix = { version = "0.31.4", default-features = false, features = ["fs", "net", "user"] }
 percent-encoding = "2.3.2"
 # Code mode's sandbox; M0.1 matched it against the TypeScript runtime.
@@ -50,6 +51,7 @@ psychoscript = "=0.2.0"
 rand = "0.9.5"
 schemars = { version = "1.2.3", default-features = false, features = ["derive", "std"] }
 regex = "1.12"
+ring = "0.17"
 scrypt = { version = "0.11.0", default-features = false, features = ["std"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"

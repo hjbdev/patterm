@@ -27,6 +27,7 @@ use patterm_server::socket::Sockets;
 
 use patterm_server::terminals::{self, Terminals, frames};
 use patterm_server::timers::Timers;
+use patterm_server::updates::Updates;
 use patterm_server::{backup, configure, database, processes, projects, search};
 
 /// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
@@ -254,6 +255,7 @@ async fn serve() -> anyhow::Result<u8> {
     secrets.runner.stop(|_| false);
     secret_proxy.stop().await;
     external.stop().await;
+    application.resolve::<Updates>().await.stop();
     stop.send_replace(true);
     let drained = tokio::time::timeout(DRAIN, async {
         sockets.stop().await;
@@ -311,6 +313,9 @@ async fn start_terminals(
             timers.restore().await?;
             timers.activate();
             laravel::task::spawn(Timers::run(timers));
+            let updates = laravel::resolve::<Updates>().await?;
+            updates.confirm_pending().await?;
+            laravel::task::spawn(async move { updates.run().await });
             Ok::<_, laravel::Error>(())
         })
         .await

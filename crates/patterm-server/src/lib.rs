@@ -36,6 +36,7 @@ pub mod terminals;
 pub mod time;
 pub mod timeline;
 pub mod timers;
+pub mod updates;
 pub mod uploads;
 pub mod workbench;
 pub mod worktrees;
@@ -96,6 +97,10 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
                 Vec::new(),
             ));
             app.instance(remote::Tailscale::default());
+            app.instance(updates::Updates::new(
+                updates::detect(&config.app_root),
+                config.supervised,
+            ));
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());

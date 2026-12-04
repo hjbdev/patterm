@@ -33,6 +33,7 @@ hmac = { workspace = true }
 jsonschema = { version = "0.64", default-features = false }
 laravel = { workspace = true }
 laravel_database = { workspace = true }
+minisign-verify = { workspace = true }
 nix = { workspace = true, features = ["process", "signal"] }
 percent-encoding = { workspace = true }
 psychoscript = { workspace = true }
@@ -58,6 +59,7 @@ url = "2.5"
 
 [dev-dependencies]
 futures-util = { workspace = true }
+ring = { workspace = true }
 tempfile = { workspace = true }
 tokio-tungstenite = { workspace = true }
 

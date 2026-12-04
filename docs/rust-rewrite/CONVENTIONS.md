@@ -181,9 +181,10 @@ nothing it owns is edited concurrently.
 
 - `ServerConfig::from_process()` reads `PATTERM_DATA_DIR` (default
   `~/.local/share/patterm-server`), `PATTERM_PORT` (8787),
-  `PATTERM_PUBLIC_ORIGIN`, `PATTERM_OWNER_LOGIN` and `PATTERM_RENDERER_DIR`
-  (default `<root>/dist/renderer`, where the binary runs from
-  `<root>/target/<profile>/`). Add new settings there, validated, not as
+  `PATTERM_PUBLIC_ORIGIN`, `PATTERM_OWNER_LOGIN`, `PATTERM_APP_ROOT` (the
+  install, default `<root>`, where the binary runs from
+  `<root>/target/<profile>/`) and `PATTERM_RENDERER_DIR` (default
+  `<root>/dist/renderer`). Add new settings there, validated, not as
   scattered `std::env::var` calls.
 - Log with `tracing` through Laravel's logger, to stderr (journald under
   systemd). `RUST_LOG`, `LOG_LEVEL` and `LOG_FORMAT` pass through. Fields, not
