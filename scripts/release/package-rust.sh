@@ -2,13 +2,13 @@
 # Stages a Linux release tarball for the Rust server, host, shell and MCP
 # helper, plus the current renderer build. It packages existing artefacts
 # only: it never downloads, builds, signs, uploads or installs anything.
-# Usage: package-rust.sh --version VERSION --arch x64|arm64 --out DIR [--root DIR] [--commit SHA]
+# Usage: package-rust.sh --version VERSION --arch x64|arm64 --repo OWNER/NAME --out DIR [--root DIR] [--commit SHA]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="" ARCH="" OUT="" COMMIT="${PATTERM_COMMIT:-}"
+VERSION="" ARCH="" REPO="" OUT="" COMMIT="${PATTERM_COMMIT:-}"
 usage() {
-  printf 'Usage: package-rust.sh --version VERSION --arch x64|arm64 --out DIR [--root DIR] [--commit SHA]\n' >&2
+  printf 'Usage: package-rust.sh --version VERSION --arch x64|arm64 --repo OWNER/NAME --out DIR [--root DIR] [--commit SHA]\n' >&2
 }
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
@@ -16,6 +16,7 @@ while (( $# )); do
   case "$1" in
     --version) VERSION="${2:-}"; shift 2 ;;
     --arch) ARCH="${2:-}"; shift 2 ;;
+    --repo) REPO="${2:-}"; shift 2 ;;
     --out) OUT="${2:-}"; shift 2 ;;
     --root) ROOT="${2:-}"; shift 2 ;;
     --commit) COMMIT="${2:-}"; shift 2 ;;
@@ -26,6 +27,7 @@ done
 
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail '--version must be a semantic version without a leading v'
 [[ "$ARCH" == x64 || "$ARCH" == arm64 ]] || fail '--arch must be x64 or arm64'
+[[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail '--repo must be OWNER/NAME'
 [[ -n "$OUT" ]] || fail '--out is required'
 [[ -d "$ROOT" ]] || fail "--root is not a directory: $ROOT"
 ROOT="$(cd "$ROOT" && pwd)"
@@ -44,7 +46,8 @@ for name in "${BINARIES[@]}"; do
   [[ -f "$ROOT/target/release/$name" ]] || fail "missing target/release/$name; build the Rust binaries first"
   [[ -x "$ROOT/target/release/$name" ]] || fail "target/release/$name is not executable"
 done
-for file in dist/renderer/index.html LICENSE THIRD_PARTY_NOTICES.md scripts/release/minisign.pub; do
+for file in dist/renderer/index.html LICENSE THIRD_PARTY_NOTICES.md scripts/release/minisign.pub \
+  scripts/release/install-rust.sh scripts/release/patterm-rust.sh; do
   [[ -f "$ROOT/$file" ]] || fail "missing $file; build the renderer and keep the release files first"
 done
 
@@ -99,7 +102,16 @@ for name in "${BINARIES[@]}"; do
 done
 install -m 0644 "$ROOT/LICENSE" "$STAGE/LICENSE"
 install -m 0644 "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/THIRD_PARTY_NOTICES.md"
+# The installed copy carries the key and installer later updates trust.
+"$ROOT/scripts/release/render-installer.sh" "$REPO" "$ROOT/scripts/release/minisign.pub" \
+  "$ROOT/scripts/release/install-rust.sh" > "$STAGE/scripts/install-release.sh"
+chmod 0755 "$STAGE/scripts/install-release.sh"
+install -m 0755 "$ROOT/scripts/release/patterm-rust.sh" "$STAGE/scripts/patterm.sh"
 install -m 0644 "$ROOT/scripts/release/minisign.pub" "$STAGE/scripts/minisign.pub"
+# A Rust release carries no bundled runtime or desktop framework.
+for forbidden in runtime electron node_modules; do
+  [[ ! -e "$STAGE/$forbidden" ]] || fail "the Rust release must not include $forbidden"
+done
 {
   printf 'version=%s\n' "$VERSION"
   printf 'commit=%s\n' "$COMMIT"
@@ -143,4 +155,8 @@ ln -T -- "$TEMP_SHA" "$FINAL_SHA" || fail "refusing to overwrite $FINAL_SHA"
 PUBLISHED=true
 rm -rf -- "$TEMP_STAGE"
 TEMP_STAGE=""
+# The first-install asset is rendered from the same key as the tarball's copy.
+"$ROOT/scripts/release/render-installer.sh" "$REPO" "$ROOT/scripts/release/minisign.pub" \
+  "$ROOT/scripts/release/install-rust.sh" > "$OUT/install-rust.sh"
+chmod 0755 "$OUT/install-rust.sh"
 printf '%s\n' "$FINAL_TAR"

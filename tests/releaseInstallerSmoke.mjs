@@ -255,3 +255,163 @@ test('the release installer verifies, swaps versions, updates the service, and u
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('the Rust installer verifies, switches, updates in place, and rolls back', { skip: linuxOnly || !arch }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-rust-release-'));
+  try {
+    const key = signer();
+    const releases = path.join(root, 'releases');
+    const home = path.join(root, 'home');
+    const share = path.join(root, 'share');
+    const configHome = path.join(root, 'config');
+    const bin = path.join(root, 'bin');
+    const calls = path.join(root, 'calls');
+    fs.mkdirSync(bin, { recursive: true });
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(share, { recursive: true });
+    const executable = (file, script) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `#!/bin/bash\n${script}\n`, { mode: 0o755 }); };
+    executable(path.join(bin, 'systemctl'), 'echo "systemctl $*" >> "$CALLS"\ncase "$2" in is-active) exit "${ACTIVE:-3}" ;; is-failed) exit "${FAILED:-1}" ;; cat) exit 0 ;; esac\nexit 0');
+    executable(path.join(bin, 'curl'), 'echo "curl $*" >> "$CALLS"\nfor arg in "$@"; do [[ "$arg" == --output ]] && exec /usr/bin/curl "$@"; done\nexit 0');
+    executable(path.join(bin, 'minisign'), `echo "minisign $*" >> "$CALLS"\nwhile (( $# )); do case "$1" in -P) key="$2"; shift ;; -m) file="$2"; shift ;; -x) sig="$2"; shift ;; esac; shift; done\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$key" "$file" "$sig" >/dev/null`);
+    const keyFile = path.join(root, 'minisign.pub');
+    fs.writeFileSync(keyFile, `untrusted comment: test\n${key.publicKey}\n`);
+    const installer = path.join(root, 'install-rust.sh');
+    fs.writeFileSync(installer, execFileSync('scripts/release/render-installer.sh', ['example/patterm', keyFile, 'scripts/release/install-rust.sh']));
+    assert.doesNotMatch(fs.readFileSync(installer, 'utf8'), /@PATTERM_REPO@|@MINISIGN_PUBLIC_KEY@/);
+
+    // A stand-in for the real server: it checks the same signed inputs and
+    // writes the same service files, without touching systemd or the network.
+    const server = `#!/bin/bash
+set -e
+case "$1" in
+  verify-release)
+    while (( $# )); do case "$1" in --manifest) manifest="$2"; shift ;; --signature) signature="$2"; shift ;; --sha256) sha="$2"; shift ;; --archive) archive="$2"; shift ;; --version) version="$2"; shift ;; --platform) platform="$2"; shift ;; --arch) arch="$2"; shift ;; --public-key) key="$2"; shift ;; esac; shift; done
+    [[ "$(basename "$archive")" == "patterm-$version-$platform-$arch.tar.gz" ]] || { echo "bad name" >&2; exit 1; }
+    [[ "$(sha256sum "$archive" | cut -d' ' -f1)" == "$sha" ]] || { echo "bad sha" >&2; exit 1; }
+    ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$(tail -n 1 "$key")" "$manifest" "$signature" >/dev/null
+    ;;
+  install-service)
+    while (( $# )); do case "$1" in --output-dir) out="$2"; shift ;; esac; shift; done
+    mkdir -p "$out"
+    printf '[Service]\\nExecStart=%s/target/release/patterm-server\\n' "$PWD" > "$out/patterm.service"
+    printf 'PATTERM_PORT="8787"\\nPATTERM_PUBLIC_ORIGIN="http://127.0.0.1:8787"\\nPATTERM_DATA_DIR="%s/data"\\n' "$TEST_ROOT" > "$out/patterm.env"
+    ;;
+  *) echo "unexpected server command: $*" >&2; exit 1 ;;
+esac
+`;
+    const release = (version) => {
+      const directory = path.join(releases, version);
+      const name = `patterm-${version}-linux-${arch}`;
+      const stage = path.join(root, 'stage', name);
+      for (const [file, contents] of [
+        ['BUILD', `version=${version}\ncommit=${'a'.repeat(40)}\n`],
+        ['scripts/patterm.sh', '#!/bin/bash\nexit 0\n'],
+        ['scripts/install-release.sh', fs.readFileSync(installer)],
+        ['scripts/minisign.pub', fs.readFileSync(keyFile)],
+        ['target/release/patterm-server', server],
+        ['target/release/patterm-host', '#!/bin/bash\nexit 0\n'],
+        ['target/release/patterm-shell', '#!/bin/bash\nexit 0\n'],
+        ['target/release/patterm-mcp', '#!/bin/bash\nexit 0\n']
+      ]) {
+        fs.mkdirSync(path.dirname(path.join(stage, file)), { recursive: true });
+        fs.writeFileSync(path.join(stage, file), contents, { mode: file.startsWith('target/release/') || file === 'scripts/patterm.sh' ? 0o755 : 0o644 });
+      }
+      fs.mkdirSync(directory, { recursive: true });
+      execFileSync('tar', ['-czf', path.join(directory, `${name}.tar.gz`), '-C', path.dirname(stage), name]);
+      fs.rmSync(path.dirname(stage), { recursive: true });
+      const tarball = path.join(directory, `${name}.tar.gz`);
+      const sha = crypto.createHash('sha256').update(fs.readFileSync(tarball)).digest('hex');
+      fs.writeFileSync(`${tarball}.sha256`, `${sha}  ${name}.tar.gz\n`);
+      const manifest = { version, prerelease: false, commit: 'a'.repeat(40), published_at: '2026-10-14T00:00:00Z', [`linux-${arch}`]: `${name}.tar.gz`, [`linux-${arch}-sha256`]: sha };
+      const body = `${JSON.stringify(manifest, null, 2)}\n`;
+      fs.writeFileSync(path.join(directory, 'manifest.json'), body);
+      fs.writeFileSync(path.join(directory, 'manifest.json.minisig'), key.sign(Buffer.from(body), `patterm ${version}`));
+      return { directory, tarball, sha, manifest: path.join(directory, 'manifest.json'), signature: path.join(directory, 'manifest.json.minisig') };
+    };
+    const runInstaller = async (releaseUrl, args = [], extra = {}) => {
+      fs.writeFileSync(calls, '');
+      const result = await run('bash', [installer, ...args], {
+        PATH: `${bin}:/usr/bin:/bin`, HOME: home, XDG_DATA_HOME: share, XDG_CONFIG_HOME: configHome,
+        CALLS: calls, TEST_ROOT: root, PATTERM_RELEASE_URL: releaseUrl, ...extra
+      });
+      return { ...result, calls: fs.readFileSync(calls, 'utf8') };
+    };
+    const current = () => fs.readlinkSync(path.join(share, 'patterm/current'));
+    const versions = () => fs.readdirSync(path.join(share, 'patterm/versions')).filter((name) => !name.startsWith('.')).sort();
+
+    release('1.2.0');
+    let result = await runInstaller(`file://${path.join(releases, '1.2.0')}`);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.calls, /^minisign -q -V -P /m, 'a first install checks the signed manifest');
+    assert.equal(current(), 'versions/1.2.0');
+    assert.deepEqual(versions(), ['1.2.0']);
+    assert.doesNotMatch(result.calls, /stop|start/);
+    assert.ok(fs.existsSync(path.join(share, 'patterm/versions/1.2.0/scripts/install-release.sh')));
+    assert.match(fs.readFileSync(path.join(configHome, 'systemd/user/patterm.service'), 'utf8'), /patterm-server/);
+
+    const update = release('1.3.0');
+    result = await runInstaller(`file://${path.join(releases, '1.3.0')}`, ['--update'], { ACTIVE: '0' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(current(), 'versions/1.3.0');
+    assert.equal(fs.readFileSync(path.join(share, 'patterm/previous'), 'utf8').trim(), 'versions/1.2.0');
+    assert.match(result.calls, /stop patterm\.service/);
+    assert.match(result.calls, /start patterm\.service/);
+    assert.doesNotMatch(result.calls, /patterm-host|patterm-terminal/, 'hosts are independent units');
+    assert.deepEqual(versions(), ['1.2.0', '1.3.0']);
+
+    // The in-app path already has the exact package and signed manifest; the
+    // installed verifier decides whether they may replace it.
+    const inApp = release('1.4.0');
+    result = await runInstaller(`file://${path.join(releases, '1.4.0')}`, ['--update', '--version', '1.4.0', '--package', inApp.tarball, '--sha256', inApp.sha, '--manifest', inApp.manifest, '--signature', inApp.signature], { ACTIVE: '0' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(current(), 'versions/1.4.0');
+    assert.equal(fs.readFileSync(path.join(share, 'patterm/previous'), 'utf8').trim(), 'versions/1.3.0');
+    assert.equal(fs.existsSync(inApp.tarball), false, 'the staged package is consumed');
+
+    // A different digest for the same version is refused before the service stops.
+    const reissued = release('1.5.0');
+    result = await runInstaller(`file://${path.join(releases, '1.5.0')}`, ['--update', '--version', '1.5.0', '--package', reissued.tarball, '--sha256', '0'.repeat(64), '--manifest', reissued.manifest, '--signature', reissued.signature], { ACTIVE: '0' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /does not verify/);
+    assert.equal(current(), 'versions/1.4.0');
+    assert.doesNotMatch(result.calls, /stop patterm\.service/);
+
+    result = await runInstaller(`file://${path.join(releases, '1.3.0')}`, ['--rollback'], { ACTIVE: '0' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(current(), 'versions/1.3.0');
+    assert.equal(fs.readFileSync(path.join(share, 'patterm/previous'), 'utf8').trim(), 'versions/1.4.0');
+    assert.match(result.calls, /stop patterm\.service/);
+    assert.match(result.calls, /start patterm\.service/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the Rust packager stages an installer and no bundled runtime', { skip: linuxOnly || arch !== 'x64' }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-rust-package-'));
+  try {
+    const source = path.join(root, 'source');
+    const out = path.join(root, 'out');
+    fs.mkdirSync(source, { recursive: true });
+    for (const file of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) fs.writeFileSync(path.join(source, file), 'licence');
+    fs.mkdirSync(path.join(source, 'dist/renderer'), { recursive: true });
+    fs.writeFileSync(path.join(source, 'dist/renderer/index.html'), '<html></html>');
+    fs.mkdirSync(path.join(source, 'target/release'), { recursive: true });
+    for (const name of ['patterm-server', 'patterm-host', 'patterm-shell', 'patterm-mcp']) fs.copyFileSync('/bin/true', path.join(source, 'target/release', name));
+    fs.cpSync('scripts/release', path.join(source, 'scripts/release'), { recursive: true });
+    const result = spawnSync('scripts/release/package-rust.sh', [
+      '--version', '1.2.3', '--arch', 'x64', '--repo', 'example/patterm',
+      '--out', out, '--root', source, '--commit', 'a'.repeat(40)
+    ], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const names = fs.readdirSync(out);
+    assert.deepEqual(names.sort(), ['install-rust.sh', 'patterm-1.2.3-linux-x64.tar.gz', 'patterm-1.2.3-linux-x64.tar.gz.sha256']);
+    const listing = execFileSync('tar', ['-tzf', path.join(out, 'patterm-1.2.3-linux-x64.tar.gz')], { encoding: 'utf8' });
+    assert.match(listing, /patterm-1\.2\.3-linux-x64\/scripts\/install-release\.sh/);
+    assert.match(listing, /patterm-1\.2\.3-linux-x64\/scripts\/patterm\.sh/);
+    assert.doesNotMatch(listing, /\/runtime\/|\/electron\/|node_modules/);
+    assert.doesNotMatch(fs.readFileSync(path.join(out, 'install-rust.sh'), 'utf8'), /@PATTERM_REPO@|@MINISIGN_PUBLIC_KEY@/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
