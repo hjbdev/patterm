@@ -113,6 +113,9 @@ impl Sink {
 /// in revision order whatever else reads the projection meanwhile.
 pub(super) trait Pumped: Send + Sync + 'static {
     type Event: Send + 'static;
+    /// Whether the agent is gone after this event, which ends the session:
+    /// drivers keep their event channel open after their agent exits.
+    fn ends(event: &Self::Event) -> bool;
     /// Applies one driver event and sends what it changed. Returns whether
     /// streamed text is held back for [`Pumped::flush`].
     fn apply(&self, event: Self::Event) -> impl Future<Output = bool> + Send;
@@ -154,10 +157,15 @@ pub(super) async fn pump<P: Pumped>(
             session.flush().await;
             return;
         };
+        let ends = P::ends(&event);
         if !session.apply(event).await {
             flush_at = None;
         } else if flush_at.is_none() {
             flush_at = Some(tokio::time::Instant::now() + APPEND_FLUSH);
+        }
+        if ends {
+            session.flush().await;
+            return;
         }
     }
 }
@@ -183,6 +191,9 @@ pub(super) struct Registry {
     root: PathBuf,
     incarnation: String,
     epochs: AtomicU64,
+    /// Names session directories: `s/<n>`, never the session ID, whose
+    /// length would push Codex's `s/<n>/sock` past the AF_UNIX limit.
+    directories: AtomicU64,
     outbox: Mutex<Option<Outbox>>,
     draining: AtomicBool,
     pub emptied: Notify,
@@ -198,6 +209,7 @@ impl Registry {
             root,
             incarnation,
             epochs: AtomicU64::new(0),
+            directories: AtomicU64::new(0),
             outbox: Mutex::new(None),
             draining: AtomicBool::new(false),
             emptied: Notify::new(),
@@ -228,8 +240,24 @@ impl Registry {
 
     pub fn drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
-        if lock(&self.sessions).is_empty() {
+    }
+
+    /// Lets the host exit if it's draining and holds nothing. Called once
+    /// the reply that emptied it is queued, so the controller gets it.
+    pub fn retire_if_empty(&self) {
+        if self.draining.load(Ordering::SeqCst) && lock(&self.sessions).is_empty() {
             self.emptied.notify_one();
+        }
+    }
+
+    /// Waits, briefly, until the controller has been sent everything queued
+    /// for it.
+    pub async fn flushed(&self) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while lock(&self.outbox).as_ref().is_some_and(Outbox::pending)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
 
@@ -259,7 +287,9 @@ impl Registry {
             return Err(format!("session {} is already running", start.session_id));
         }
         let epoch: Epoch = Arc::new(Mutex::new(self.next_epoch()));
-        let dir = self.root.join(&start.session_id);
+        let dir = self
+            .root
+            .join(self.directories.fetch_add(1, Ordering::SeqCst).to_string());
         private_directory(&dir)
             .map_err(|error| format!("could not prepare the session: {error}"))?;
         let harness = start.launch.harness();
@@ -403,9 +433,6 @@ impl Registry {
         // A stop that panics still forgets the session.
         let _ = tokio::spawn(async move { live.stop().await }).await;
         let _ = std::fs::remove_dir_all(&entry.dir);
-        if self.draining.load(Ordering::SeqCst) && lock(&self.sessions).is_empty() {
-            self.emptied.notify_one();
-        }
         Ok(())
     }
 

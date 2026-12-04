@@ -111,6 +111,7 @@ impl State {
                 for (_, waiter) in waiters {
                     settle(self, waiter, Err(error.clone()));
                 }
+                self.emit(AcpEvent::Exited);
             }
         }
     }

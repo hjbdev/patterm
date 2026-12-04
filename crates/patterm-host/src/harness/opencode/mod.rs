@@ -338,6 +338,11 @@ impl OpenCode {
 impl Pumped for OpenCode {
     type Event = patterm_harness::Event<OpenCodeEvent>;
 
+    /// The daemon reconnects; a dead client fails its sessions instead.
+    fn ends(_: &Self::Event) -> bool {
+        false
+    }
+
     async fn apply(&self, event: Self::Event) -> bool {
         let attached = self.session().ok();
         let mut projection = self.projection.lock().await;

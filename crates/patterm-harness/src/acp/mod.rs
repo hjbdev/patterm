@@ -232,6 +232,9 @@ pub enum AcpEvent {
     Tasks,
     Usage,
     Subagent(SubagentEvent),
+    /// The agent process ended; no event follows. Its failure, if any, came
+    /// as a status first.
+    Exited,
 }
 
 #[derive(Debug, Clone, PartialEq)]

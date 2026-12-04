@@ -98,7 +98,7 @@ impl CodexDriver {
                 crate::replace_private(&launch.runtime_dir, IDENTITY, identity.as_bytes());
             files.push(written.map_err(CodexError::Spawn)?);
         }
-        let socket = cfg!(unix).then(|| launch.runtime_dir.join("app-server.sock"));
+        let socket = cfg!(unix).then(|| launch.runtime_dir.join("sock"));
         if let Some(socket) = &socket {
             std::fs::create_dir_all(&launch.runtime_dir).map_err(CodexError::Spawn)?;
             let _ = std::fs::remove_file(socket);

@@ -275,6 +275,10 @@ impl Agy {
 impl Pumped for Agy {
     type Event = patterm_harness::Event<acp::AcpEvent>;
 
+    fn ends(event: &Self::Event) -> bool {
+        matches!(event.event, acp::AcpEvent::Exited)
+    }
+
     async fn apply(&self, event: Self::Event) -> bool {
         let driver = self.driver.get().ok().map(|driver| driver.snapshot());
         let mut projection = lock(&self.projection);

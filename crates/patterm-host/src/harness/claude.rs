@@ -284,6 +284,10 @@ impl Claude {
 impl Pumped for Claude {
     type Event = patterm_harness::Event<claude::ClaudeEvent>;
 
+    fn ends(event: &Self::Event) -> bool {
+        matches!(event.event, claude::ClaudeEvent::Exited { .. })
+    }
+
     async fn apply(&self, event: Self::Event) -> bool {
         let driver = self.driver_snapshot();
         let mut projection = lock(&self.projection);

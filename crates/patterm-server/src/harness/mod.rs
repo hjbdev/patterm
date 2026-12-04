@@ -50,6 +50,8 @@ pub enum Update {
     Session(SessionInfo),
 }
 
+type Routes = Arc<Mutex<HashMap<String, String>>>;
+
 struct Host {
     connection: Arc<HostConnection>,
 }
@@ -63,7 +65,9 @@ struct State {
 pub struct Harnesses {
     state: tokio::sync::Mutex<State>,
     /// Which generation holds each session.
-    routes: Mutex<HashMap<String, String>>,
+    /// Session -> generation. Shared with each connection's reader, which
+    /// tells a drained generation's expected exit from a lost host.
+    routes: Routes,
     streams: Mutex<HashMap<String, Stream>>,
     frames: mpsc::Sender<Frame>,
     received: Mutex<Option<mpsc::Receiver<Frame>>>,
@@ -83,7 +87,7 @@ impl Default for Harnesses {
         let (frames, received) = mpsc::channel(1024);
         Self {
             state: tokio::sync::Mutex::default(),
-            routes: Mutex::default(),
+            routes: Arc::default(),
             streams: Mutex::default(),
             frames,
             received: Mutex::new(Some(received)),
@@ -113,17 +117,21 @@ impl Harnesses {
                 }
                 continue;
             }
-            let connection = self.connect(supervisor, &generation).await?;
-            if generation != current {
+            let older = generation != current;
+            let connection = self.connect(supervisor, &generation, older).await?;
+            let listed: Sessions = decode(connection.request("harness.list", json!({})).await?)?;
+            {
+                let mut routes = lock(&self.routes);
+                for session in listed.sessions {
+                    routes.insert(session.session_id.clone(), generation.id.clone());
+                    sessions.push(session);
+                }
+            }
+            // Listed first: a drained host with no sessions exits once it
+            // has answered. Nothing starts on an older generation meanwhile.
+            if older {
                 connection.request("harness.drain", json!({})).await?;
             }
-            let listed: Sessions = decode(connection.request("harness.list", json!({})).await?)?;
-            let mut routes = lock(&self.routes);
-            for session in listed.sessions {
-                routes.insert(session.session_id.clone(), generation.id.clone());
-                sessions.push(session);
-            }
-            drop(routes);
             if generation == current {
                 state.current = Some(generation.id.clone());
             }
@@ -282,9 +290,23 @@ impl Harnesses {
 
     /// Stops a session's agent and forgets it.
     pub async fn stop(&self, session_id: &str) -> Result<(), HostError> {
-        self.session_request(session_id, "harness.stop", Some(COMMAND_TIMEOUT))
-            .await?;
-        lock(&self.routes).remove(session_id);
+        let connection = self.route(session_id).await?;
+        // Forgotten before the request: a drained host stopping its last
+        // session exits right after answering, and that exit is expected
+        // only once no session routes to it.
+        let generation = lock(&self.routes).remove(session_id);
+        let params = serde_json::to_value(SessionRef {
+            session_id: session_id.to_owned(),
+        })?;
+        if let Err(error) = connection
+            .request_within("harness.stop", params, COMMAND_TIMEOUT)
+            .await
+        {
+            if let Some(generation) = generation {
+                lock(&self.routes).insert(session_id.to_owned(), generation);
+            }
+            return Err(error);
+        }
         lock(&self.streams).remove(session_id);
         Ok(())
     }
@@ -370,7 +392,7 @@ impl Harnesses {
         }
         let generation = supervisor.current(Role::Harness).await?;
         supervisor.start(&generation, &child_environment()).await?;
-        let connection = self.connect(supervisor, &generation).await?;
+        let connection = self.connect(supervisor, &generation, false).await?;
         state.current = Some(generation.id.clone());
         state.hosts.insert(
             generation.id.clone(),
@@ -385,9 +407,16 @@ impl Harnesses {
         &self,
         supervisor: &Supervisor,
         generation: &crate::hosts::Generation,
+        draining: bool,
     ) -> Result<Arc<HostConnection>, HostError> {
         let (connection, frames) = supervisor.connect(generation).await?;
-        tokio::spawn(forward(frames, self.frames.clone(), self.lost.clone()));
+        let retired = draining.then(|| (self.routes.clone(), generation.id.clone()));
+        tokio::spawn(forward(
+            frames,
+            self.frames.clone(),
+            self.lost.clone(),
+            retired,
+        ));
         Ok(Arc::new(connection))
     }
 
@@ -423,11 +452,24 @@ impl Harnesses {
     }
 }
 
-async fn forward(mut from: mpsc::Receiver<Frame>, to: mpsc::Sender<Frame>, lost: Arc<Loss>) {
+/// `retired` names a drained generation and the routes to check: once
+/// none leads to it, its exit is the drain finishing, not a lost host.
+async fn forward(
+    mut from: mpsc::Receiver<Frame>,
+    to: mpsc::Sender<Frame>,
+    lost: Arc<Loss>,
+    retired: Option<(Routes, String)>,
+) {
     while let Some(frame) = from.recv().await {
         if to.send(frame).await.is_err() {
             return;
         }
+    }
+    if let Some((routes, generation)) = retired
+        && !lock(&routes).values().any(|route| *route == generation)
+    {
+        tracing::info!(generation, "a drained harness host finished");
+        return;
     }
     lost.happened.store(true, Ordering::SeqCst);
     lost.changed.notify_waiters();

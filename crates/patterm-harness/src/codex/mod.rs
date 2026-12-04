@@ -50,7 +50,9 @@ pub struct CodexLaunch {
     /// The complete environment for app-server.
     pub env: Vec<(String, String)>,
     /// A private directory for this host alone: app-server's socket and the
-    /// identity file live here until the driver stops.
+    /// identity file live here until the driver stops. The socket is
+    /// `runtime_dir/sock`, so keep the path short: AF_UNIX paths stop at
+    /// 107 bytes.
     pub runtime_dir: PathBuf,
     /// `-c` overrides, such as MCP servers. They reach `ps`, so nothing
     /// private goes here, and start refuses inline MCP `env`,

@@ -34,7 +34,9 @@ pub(super) async fn serve(path: &Path, host_id: &str) -> Result<()> {
     let root = path
         .parent()
         .context("socket path needs a parent directory")?
-        .join("sessions");
+        // Short, so a session's sockets stay within the length the supervisor
+        // checked for control.sock beside it: see `Registry::start`.
+        .join("s");
     // A previous incarnation's sessions died with it.
     match fs::remove_dir_all(&root) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
@@ -68,7 +70,10 @@ pub(super) async fn serve(path: &Path, host_id: &str) -> Result<()> {
                     controlling.store(false, Ordering::SeqCst);
                 });
             }
-            () = registry.emptied.notified() => break,
+            () = registry.emptied.notified() => {
+                registry.flushed().await;
+                break;
+            }
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
         }
@@ -151,6 +156,7 @@ fn dispatch(line: &[u8], registry: &Arc<Registry>, handshake: &Handshake, outbox
         "harness.drain" => {
             registry.drain();
             reply(outbox, Ok(json!({})));
+            registry.retire_if_empty();
         }
         "harness.command" => {
             let request = match params::<CommandRequest>(request.params) {
@@ -183,6 +189,9 @@ fn dispatch(line: &[u8], registry: &Arc<Registry>, handshake: &Handshake, outbox
             tokio::spawn(async move {
                 let result = run(&registry, &method, request.params).await;
                 outbox.respond(Some(id), result);
+                if method == "harness.stop" {
+                    registry.retire_if_empty();
+                }
             });
         }
     }
@@ -356,6 +365,11 @@ impl Outbox {
 
     fn close(&self) {
         self.0.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Frames are still waiting to be written.
+    pub fn pending(&self) -> bool {
+        self.0.queued.load(Ordering::SeqCst) > 0
     }
 
     async fn overflowed(&self) {

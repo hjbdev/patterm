@@ -394,6 +394,10 @@ impl Codex {
 impl Pumped for Codex {
     type Event = patterm_harness::Event<codex::CodexEvent>;
 
+    fn ends(event: &Self::Event) -> bool {
+        matches!(event.event, codex::CodexEvent::Exited { .. })
+    }
+
     async fn apply(&self, event: Self::Event) -> bool {
         let driver = self.driver.get().ok().map(|driver| driver.snapshot());
         let mut projection = self.projection.lock().await;

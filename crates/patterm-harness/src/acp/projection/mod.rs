@@ -158,6 +158,7 @@ impl AcpProjection {
                 background_tasks: Some(views::running_tasks(&driver.tasks)),
             }),
             AcpEvent::Subagent(event) => self.subagent(event),
+            AcpEvent::Exited => {}
         }
     }
 
