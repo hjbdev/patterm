@@ -35,7 +35,7 @@ import { Dialog, DialogContent, DialogTitle } from './ui/dialog';
 import { matchSegments, relativeTime } from '../lib/format';
 import type { ConversationRecord } from '../types';
 import { topicCall, topicRead } from '../lib/serverQuery';
-import { historyApi } from '../api/client';
+import { historyApi, typedApi } from '../api/client';
 import type { HistoryProvider } from '../api/generated/historyQueries';
 import { useWorkbench } from '../Composables/useWorkbench';
 
@@ -176,13 +176,17 @@ async function resume(conversation: ConversationRecord | undefined): Promise<voi
       ? await readConversation(processId, { transcriptOnly: true }).catch(() => null) as { provider?: string; resume_id?: string } | null
       : null;
     const ownConversation = source?.provider === conversation.provider && Boolean(source?.resume_id) && source?.resume_id === conversation.providerConversationId;
-    const result = ownConversation
-      ? await agentWrite('restart', { process_id: processId, project_id: projectId })
-      : await window.patterm.call('history_resume', {
+    const args = {
       conversation_id: conversation.id,
       project_id: projectId,
       replace_process_id: processId
-    }) as { session_id?: unknown };
+    };
+    let result: { session_id?: unknown };
+    if (ownConversation) result = await agentWrite('restart', { process_id: processId, project_id: projectId });
+    // A paired host's conversation resumes on that host, and a
+    // TypeScript-served page keeps the tool call.
+    else if (projectId.includes(':') || !typedApi()) result = await window.patterm.call('history_resume', args) as { session_id?: unknown };
+    else result = await historyApi.resume(args);
     open.value = false;
     if (typeof result?.session_id === 'string') props.onLaunched?.(result.session_id);
   } catch (cause) {

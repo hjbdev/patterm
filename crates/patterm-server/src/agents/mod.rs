@@ -21,6 +21,7 @@ pub mod opencode;
 pub mod prompts;
 pub mod requests;
 pub mod restart;
+pub mod resume;
 pub mod socket;
 pub mod start;
 

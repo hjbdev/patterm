@@ -3,7 +3,7 @@ import { useRouter } from 'vue-router';
 import { toast } from 'vue-sonner';
 import { buildFamilies, type HistoryFamiliesPage, type HistoryNode, type HistorySearchHit, type HistoryThread } from '../lib/historyFamilies';
 import { topicCall, topicRead, useTopicRefresh } from '../lib/serverQuery';
-import { historyApi } from '../api/client';
+import { historyApi, typedApi } from '../api/client';
 import { isOpenCodeVersionMismatch } from '../../../app/Services/OpenCodeServiceErrors';
 import { toastLaunchError } from '../lib/launchErrors';
 import { useWorkbenchNavigation } from './useWorkbenchNavigation';
@@ -170,7 +170,12 @@ export function useHistoryFamilies(projectId: () => string | null) {
     if (!state.projectId || resuming.value) return;
     resuming.value = thread.id;
     try {
-      const result = await window.patterm.call('history_resume', { conversation_id: thread.id, project_id: state.projectId }) as { session_id?: unknown };
+      const args = { conversation_id: thread.id, project_id: state.projectId };
+      // A paired host's conversation resumes on that host, and a
+      // TypeScript-served page keeps the tool call.
+      const result = state.projectId.includes(':') || !typedApi()
+        ? await window.patterm.call('history_resume', args) as { session_id?: unknown }
+        : await historyApi.resume(args);
       if (typeof result?.session_id === 'string') await selectLaunchedAgent(result.session_id);
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);

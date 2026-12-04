@@ -1,6 +1,5 @@
 //! `/api/projects/{project}/history` and `/api/history`: the history
-//! browser's reads. Resuming a conversation arrives with the harness
-//! drivers (M4).
+//! browser's reads, and resuming an imported conversation as a live agent.
 
 use std::sync::{Arc, LazyLock};
 
@@ -12,12 +11,12 @@ use patterm_history::{
     GetQuery, ListQuery, MediaData, MediaList, Provider, ResumedConversation,
 };
 use patterm_protocol::history::{
-    HistoryFamiliesQuery, HistoryListQuery, HistoryPageQuery, HistoryProvider, HistorySearchQuery,
-    MediaQuery,
+    HistoryFamiliesQuery, HistoryListQuery, HistoryPageQuery, HistoryProvider, HistoryResume,
+    HistoryResumed, HistorySearchQuery, MediaQuery,
 };
 use regex::Regex;
 
-use super::ApiQuery;
+use super::{ApiJson, ApiQuery};
 use crate::history::{HistoryService, Running, sources};
 
 pub fn routes(route: &mut Router) {
@@ -27,6 +26,7 @@ pub fn routes(route: &mut Router) {
     route.get("/projects/{project}/media", media);
     route.get("/projects/{project}/media/{sha256}", media_data);
     route.get("/history/conversations/{conversation}", conversation);
+    route.post("/history/resume", resume);
 }
 
 static SHA256: LazyLock<Regex> =
@@ -147,6 +147,22 @@ async fn search(
         .await
         .map_err(failed)?;
     Ok(Json(found))
+}
+
+/// Continues an imported conversation as a top-level agent, replacing an
+/// empty one when the client names it.
+async fn resume(ApiJson(input): ApiJson<HistoryResume>) -> laravel::Result<Json<HistoryResumed>> {
+    let resumed = crate::agents::resume::resume(crate::agents::resume::Conversation {
+        conversation_id: input.conversation_id,
+        project_id: input.project_id,
+        actor_id: None,
+        parent_process_id: None,
+        name: None,
+        initial_prompt: None,
+        replace_process_id: input.replace_process_id,
+    })
+    .await?;
+    Ok(Json(resumed))
 }
 
 async fn conversation(

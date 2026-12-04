@@ -13,7 +13,7 @@ const executable = parsed.statements.filter((statement) => !ts.isImportDeclarati
 const { outputText } = ts.transpileModule(executable, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } });
 const flush = async () => { await new Promise((resolve) => setImmediate(resolve)); await nextTick(); };
 
-function mount({ initialQuery = '', onLaunched, currentEnded = false } = {}) {
+function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi = true } = {}) {
   const calls = [];
   const timers = [];
   const open = ref(false);
@@ -29,7 +29,8 @@ function mount({ initialQuery = '', onLaunched, currentEnded = false } = {}) {
       call: (tool, args) => new Promise((resolve) => calls.push({ tool, args, resolve })),
       integratedCall: (tool, args) => new Promise((resolve) => calls.push({ tool, args, resolve, channel: 'integrated' }))
     } },
-    document: { getElementById: () => null }
+    document: { getElementById: () => null },
+    typedApi: () => typedApi
   };
   // Cached reads go straight to the server here.
   bindings.topicCall = (_topic, tool, args) => bindings.window.patterm.call(tool, args);
@@ -37,8 +38,18 @@ function mount({ initialQuery = '', onLaunched, currentEnded = false } = {}) {
   // This host's history arrives over the typed API, recorded as the tool it replaces.
   bindings.historyApi = {
     list: (projectId, input) => bindings.window.patterm.call('history_list', { project_id: projectId, ...input }),
-    search: (projectId, input) => bindings.window.patterm.call('history_search', { project_id: projectId, ...input })
+    search: (projectId, input) => bindings.window.patterm.call('history_search', { project_id: projectId, ...input }),
+    resume: (input) => new Promise((resolve) => calls.push({ tool: 'history_resume', args: input, resolve, channel: 'typed' }))
   };
+  // The current conversation's native identity and its restart are the
+  // desktop conversation helpers; record them as the tools they call.
+  bindings.readConversation = (processId, options = {}) => bindings.window.patterm.call('integrated_get', {
+    process_id: processId,
+    ...(options.transcriptOnly ? { transcript_only: true } : {})
+  });
+  bindings.agentWrite = (operation, args) => operation === 'restart'
+    ? bindings.window.patterm.integratedCall('integrated_restart', args)
+    : Promise.reject(new Error(`unsupported agent write: ${operation}`));
   bindings.useWorkbench = () => ({ lifecycleRevision: ref(0) });
   const setup = new Function(...Object.keys(bindings), `${outputText}\nreturn { query, results, visible, hasMore, loading, reload, loadMore, onScroll, searching, resume };`);
   const dialog = setup(...Object.values(bindings));
@@ -102,6 +113,7 @@ test('a resume that replaces the tab still opens the new session', async () => {
   const resuming = dialog.resume(dialog.visible.value[0]);
   const request = calls.at(-1);
   assert.equal(request.tool, 'history_resume');
+  assert.equal(request.channel, 'typed', 'the Rust page uses the typed route');
   assert.equal(request.args.replace_process_id, 'process_self');
   request.resolve({ session_id: 'session_new' });
   await resuming;
@@ -137,13 +149,15 @@ for (const linkedProcess of ['process_self', 'later_closed_process', null]) {
 }
 
 test('a different saved conversation uses ordinary history resume from a dead parent', async () => {
-  const { dialog, calls } = mount({ currentEnded: true });
+  // A TypeScript-served page has no typed API marker, so resume keeps the
+  // RPC tool call.
+  const { dialog, calls } = mount({ currentEnded: true, typedApi: false });
   const resuming = dialog.resume(conversation('other', { providerConversationId: 'native_other' }));
   calls.at(-1).resolve({ provider: 'claude', resume_id: 'native_current' });
   await flush();
   const request = calls.at(-1);
   assert.equal(request.tool, 'history_resume');
-  assert.equal(request.channel, undefined);
+  assert.equal(request.channel, undefined, 'a TypeScript page keeps the RPC transport');
   request.resolve({ session_id: 'other_root' });
   await resuming;
 });
