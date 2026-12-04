@@ -18133,6 +18133,7 @@
  },
  {
   "name": "report_to_parent bad input",
+  "setup": "update sessions set exited_at = null where id = 'session_child'",
   "request": {
    "tool": "report_to_parent",
    "identity": "identity-child",
@@ -18140,7 +18141,6 @@
     "body": ""
    }
   },
-  "setup": "update sessions set exited_at = null where id = 'session_child'",
   "reply": {
    "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"type\": \"string\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"String must contain at least 1 character(s)\",\n    \"path\": [\n      \"body\"\n    ]\n  }\n]"
   }
@@ -18173,350 +18173,151 @@
   }
  },
  {
-  "name": "secret_request new",
+  "name": "get_conversation_output bad input",
   "request": {
-   "tool": "secret_request",
+   "tool": "get_conversation_output",
    "identity": "identity-orch",
    "args": {
-    "name": "demo_key",
-    "purpose": "  Call the demo API  "
+    "process_id": ""
    }
   },
   "reply": {
-   "result": {
-    "ok": true,
-    "secret": {
-     "name": "demo_key",
-     "kind": "api_key",
-     "status": "requested",
-     "purpose": "Call the demo API",
-     "allowed_hosts": [],
-     "uses": [
-      "env"
-     ],
-     "expires_at": null,
-     "usage": [
-      "The user has not filled it in yet; you will get a message when they do."
-     ]
-    },
-    "message": "Asked the user to enter \"demo_key\" in Patterm. You will get a message when it is ready; carry on with other work meanwhile, or stop and wait."
-   }
+   "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"type\": \"string\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"String must contain at least 1 character(s)\",\n    \"path\": [\n      \"process_id\"\n    ]\n  }\n]"
   }
  },
  {
-  "name": "secret_request remind",
+  "name": "get_conversation_output bad limit",
   "request": {
-   "tool": "secret_request",
+   "tool": "get_conversation_output",
    "identity": "identity-orch",
    "args": {
-    "name": "demo_key",
-    "kind": "api_key",
-    "purpose": "Call the demo API again",
-    "hosts": [
-     "API.Example.test."
+    "process_id": "process_11",
+    "limit": 101
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_big\",\n    \"maximum\": 100,\n    \"type\": \"number\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"Number must be less than or equal to 100\",\n    \"path\": [\n      \"limit\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "get_conversation_output bad include",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_11",
+    "include": [
+     "everything"
     ]
    }
   },
   "reply": {
+   "error": "[\n  {\n    \"received\": \"everything\",\n    \"code\": \"invalid_enum_value\",\n    \"options\": [\n      \"tools\",\n      \"reasoning\",\n      \"notices\"\n    ],\n    \"path\": [\n      \"include\",\n      0\n    ],\n    \"message\": \"Invalid enum value. Expected 'tools' | 'reasoning' | 'notices', received 'everything'\"\n  }\n]"
+  }
+ },
+ {
+  "name": "get_conversation_output unknown process",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_missing"
+   }
+  },
+  "reply": {
+   "error": "process is outside the current caller scope"
+  }
+ },
+ {
+  "name": "get_conversation_output another project's process",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_13"
+   }
+  },
+  "reply": {
+   "error": "process is outside the current caller scope"
+  }
+ },
+ {
+  "name": "get_conversation_output non-agent process",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_12"
+   }
+  },
+  "reply": {
+   "error": "Integrated agent session not found"
+  }
+ },
+ {
+  "name": "get_conversation_output invalid cursor",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_11",
+    "before": "not-a-cursor"
+   }
+  },
+  "reply": {
+   "error": "get_conversation_output: invalid cursor; pass next_before unchanged"
+  }
+ },
+ {
+  "name": "get_conversation_output exited agent",
+  "setup": "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z', updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11'; update sessions set exited_at = '2026-12-01T05:00:00.000Z' where id = 'session_child'; insert into timeline_events (id, event_type, project_id, session_id, process_id, actor_type, actor_id, metadata, created_at) values ('event_report', 'agent.reported', 'project_alpha', 'session_child', 'process_11', 'agent', 'session_child', '{\"parent_process_id\":\"process_10\",\"status\":\"blocked\",\"title\":\"Stuck\",\"body\":\"Needs a key.\"}', '2026-12-01T04:59:00.000Z')",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_11",
+    "limit": 5
+   }
+  },
+  "reply": {
    "result": {
-    "ok": true,
-    "secret": {
-     "name": "demo_key",
-     "kind": "api_key",
-     "status": "requested",
-     "purpose": "Call the demo API again",
-     "allowed_hosts": [
-      "api.example.test"
-     ],
-     "uses": [
-      "proxy"
-     ],
-     "expires_at": null,
-     "usage": [
-      "The user has not filled it in yet; you will get a message when they do."
-     ]
+    "process_id": "process_11",
+    "name": "Child",
+    "status": "exited",
+    "activity": "idle",
+    "turn": {
+     "state": "exited"
     },
-    "message": "Reminded the user to enter \"demo_key\" in Patterm. You will get a message when it is ready; carry on with other work meanwhile, or stop and wait."
-   }
-  }
- },
- {
-  "name": "secret_request bad name",
-  "request": {
-   "tool": "secret_request",
-   "identity": "identity-orch",
-   "args": {
-    "name": "Bad-Name",
-    "purpose": "Call the demo API"
-   }
-  },
-  "reply": {
-   "error": "[\n  {\n    \"validation\": \"regex\",\n    \"code\": \"invalid_string\",\n    \"message\": \"Use lower-case letters, digits and underscores, starting with a letter\",\n    \"path\": [\n      \"name\"\n    ]\n  }\n]"
-  }
- },
- {
-  "name": "secret_request without a live session",
-  "request": {
-   "tool": "secret_request",
-   "identity": "identity-gone",
-   "args": {
-    "name": "demo_key",
-    "purpose": "Call the demo API"
-   }
-  },
-  "setup": "insert into session_secrets (id, project_id, session_id, name, kind, purpose, status, allowed_hosts, uses, injection, ciphertext, expires_at, created_at, updated_at) values\n  ('secret_00000000-0000-4000-8000-000000000001', 'project_alpha', 'session_orch', 'demo_token', 'api_key', 'Call the demo API', 'ready', '[]', '[\"env\"]', null, X'd0e390658994f972bc9e7264e986d3edaeeba6bfc5292324ede5bb7851819e0acfbed86db5d3197cdcc906cb956d437c221393598cde713615f6c044', '2099-01-01T00:00:00.000Z', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z'),\n  ('secret_00000000-0000-4000-8000-000000000002', 'project_alpha', 'session_orch', 'demo_proxy', 'api_key', 'Call the demo API', 'ready', '[\"api.example.test\"]', '[\"proxy\"]', '{\"in\":\"header\",\"name\":\"Authorization\",\"prefix\":\"Bearer \"}', X'e000229811b8227fb8903886d8723b7ea296bbd8938517ed97b2ea55b76db8da333b4293d4aa746a1c0ea3f72ec4846e1dbd7a8fae0125125cb86c9339', '2099-01-01T00:00:00.000Z', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z');\ninsert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity, exited_at) values\n  ('session_gone', 'project_alpha', 'process_10', 'codex', 'orchestrator', '2026-12-01T00:30:00.000Z', null, 'identity-gone', '2026-12-01T00:59:00.000Z')",
-  "reply": {
-   "error": "Unknown or inactive agent identity"
-  }
- },
- {
-  "name": "secret_request already ready",
-  "request": {
-   "tool": "secret_request",
-   "identity": "identity-orch",
-   "args": {
-    "name": "demo_token",
-    "purpose": "Call the demo API"
-   }
-  },
-  "reply": {
-   "result": {
-    "ok": true,
-    "secret": {
-     "name": "demo_token",
-     "kind": "api_key",
-     "status": "ready",
-     "purpose": "Call the demo API",
-     "allowed_hosts": [],
-     "uses": [
-      "env"
-     ],
-     "expires_at": "2099-01-01T00:00:00.000Z",
-     "usage": [
-      "It works until 2099-01-01T00:00:00.000Z, then expires.",
-      "Run a command with it: secret_run with env {\"DEMO_TOKEN\": \"demo_token\"}, or write it to a git-excluded file with secret_write. Output that contains it is masked."
-     ]
+    "latest_answer": null,
+    "last_report": {
+     "event_id": "event_report",
+     "status": "blocked",
+     "title": "Stuck",
+     "body": "Needs a key.",
+     "created_at": "2026-12-01T04:59:00.000Z"
     },
-    "message": "\"demo_token\" is already available."
+    "messages": [],
+    "next_before": null,
+    "has_more": false,
+    "sources": [],
+    "conversation_id": null,
+    "source_updated_at": null,
+    "stale": true
    }
   }
  },
  {
-  "name": "secret_list",
+  "name": "get_conversation_output exited agent, history cursor",
   "request": {
-   "tool": "secret_list",
-   "identity": "identity-orch",
-   "args": {}
-  },
-  "reply": {
-   "result": {
-    "secrets": [
-     {
-      "name": "demo_token",
-      "kind": "api_key",
-      "status": "ready",
-      "purpose": "Call the demo API",
-      "allowed_hosts": [],
-      "uses": [
-       "env"
-      ],
-      "expires_at": "2099-01-01T00:00:00.000Z",
-      "usage": [
-       "It works until 2099-01-01T00:00:00.000Z, then expires.",
-       "Run a command with it: secret_run with env {\"DEMO_TOKEN\": \"demo_token\"}, or write it to a git-excluded file with secret_write. Output that contains it is masked."
-      ]
-     },
-     {
-      "name": "demo_proxy",
-      "kind": "api_key",
-      "status": "ready",
-      "purpose": "Call the demo API",
-      "allowed_hosts": [
-       "api.example.test"
-      ],
-      "uses": [
-       "proxy"
-      ],
-      "expires_at": "2099-01-01T00:00:00.000Z",
-      "usage": [
-       "It works until 2099-01-01T00:00:00.000Z, then expires.",
-       "Call api.example.test through Patterm's proxy, which adds the credential: secret_run with urls {\"DEMO_PROXY_URL\": \"demo_proxy\"} gives the command DEMO_PROXY_URL, a local address that stands in for https://<host>/. Use it as the API's base URL and leave out your own authentication."
-      ]
-     },
-     {
-      "name": "demo_key",
-      "kind": "api_key",
-      "status": "requested",
-      "purpose": "Call the demo API again",
-      "allowed_hosts": [
-       "api.example.test"
-      ],
-      "uses": [
-       "proxy"
-      ],
-      "expires_at": null,
-      "usage": [
-       "The user has not filled it in yet; you will get a message when they do."
-      ]
-     }
-    ]
-   }
-  }
- },
- {
-  "name": "secret_run with env and masking",
-  "request": {
-   "tool": "secret_run",
+   "tool": "get_conversation_output",
    "identity": "identity-orch",
    "args": {
-    "command": "printf '%s|' \"$DEMO\"; printf '%s' \"$DEMO\" | base64; printf 'patterm=%s\\n' \"${PATTERM_DATA_DIR:-none}\"; echo oops >&2; exit 3",
-    "env": {
-     "DEMO": "demo_token"
-    },
-    "cwd": "/"
+    "process_id": "process_11",
+    "before": "eyJrIjoibGl2ZSIsImIiOm51bGwsImlkIjpudWxsfQ"
    }
   },
   "reply": {
-   "result": {
-    "exit_code": 3,
-    "signal": null,
-    "timed_out": false,
-    "stdout": "[secret:demo_token]|[secret:demo_token]\npatterm=none\n",
-    "stderr": "oops\n",
-    "truncated": false
-   }
-  }
- },
- {
-  "name": "secret_run without secrets",
-  "request": {
-   "tool": "secret_run",
-   "identity": "identity-orch",
-   "args": {
-    "command": "true"
-   }
-  },
-  "reply": {
-   "error": "secret_run needs at least one secret in env or urls; run other commands in your own shell"
-  }
- },
- {
-  "name": "secret_run bad variable name",
-  "request": {
-   "tool": "secret_run",
-   "identity": "identity-orch",
-   "args": {
-    "command": "true",
-    "env": {
-     "1BAD": "demo_token"
-    }
-   }
-  },
-  "reply": {
-   "error": "[\n  {\n    \"validation\": \"regex\",\n    \"code\": \"invalid_string\",\n    \"message\": \"Not an environment variable name\",\n    \"path\": [\n      \"env\",\n      \"1BAD\"\n    ]\n  }\n]"
-  }
- },
- {
-  "name": "secret_run env not allowed",
-  "request": {
-   "tool": "secret_run",
-   "identity": "identity-orch",
-   "args": {
-    "command": "true",
-    "env": {
-     "DEMO": "demo_proxy"
-    }
-   }
-  },
-  "reply": {
-   "error": "The user did not allow \"demo_proxy\" in commands"
-  }
- },
- {
-  "name": "secret_run unknown secret",
-  "request": {
-   "tool": "secret_run",
-   "identity": "identity-orch",
-   "args": {
-    "command": "true",
-    "urls": {
-     "API_URL": "nope"
-    }
-   }
-  },
-  "reply": {
-   "error": "No secret named \"nope\" in this session. Ask for it with secret_request."
-  }
- },
- {
-  "name": "secret_run proxy URL for another host",
-  "request": {
-   "tool": "secret_run",
-   "identity": "identity-orch",
-   "args": {
-    "command": "true",
-    "urls": {
-     "API_URL": "demo_proxy@other.example.test"
-    }
-   }
-  },
-  "reply": {
-   "error": "The user allowed \"demo_proxy\" only for api.example.test"
-  }
- },
- {
-  "name": "secret_run proxy URL for a bad host",
-  "request": {
-   "tool": "secret_run",
-   "identity": "identity-orch",
-   "args": {
-    "command": "true",
-    "urls": {
-     "API_URL": "demo_proxy@not a host"
-    }
-   }
-  },
-  "reply": {
-   "error": "Not a hostname: not a host"
-  }
- },
- {
-  "name": "secret_run field it lacks",
-  "request": {
-   "tool": "secret_run",
-   "identity": "identity-orch",
-   "args": {
-    "command": "true",
-    "env": {
-     "DEMO": "demo_token.password"
-    }
-   }
-  },
-  "reply": {
-   "error": "\"demo_token\" has no password; its fields are value"
-  }
- },
- {
-  "name": "secret_write",
-  "request": {
-   "tool": "secret_write",
-   "identity": "identity-orch",
-   "args": {
-    "path": "secrets/.env.demo",
-    "env": {
-     "DEMO_TOKEN": "demo_token"
-    }
-   }
-  },
-  "reply": {
-   "result": {
-    "ok": true,
-    "path": "<root>/alpha/secrets/.env.demo",
-    "written": [
-     "DEMO_TOKEN"
-    ],
-    "excluded_by": null
-   }
+   "error": "get_conversation_output: cursor expired; read again without before"
   }
  },
  {

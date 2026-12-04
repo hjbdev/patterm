@@ -1935,8 +1935,12 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
             let field = issues[0]["path"][0].as_str().expect("field");
             let tool = case["request"]["tool"].as_str().expect("tool");
             let message = reply["error"].as_str().unwrap_or_default();
+            // An item in a list is named by its index, as `include[0]`.
+            let named = format!("invalid arguments for {tool}: {field}");
             assert!(
-                message.starts_with(&format!("invalid arguments for {tool}: {field} ")),
+                message
+                    .strip_prefix(&named)
+                    .is_some_and(|rest| rest.starts_with([' ', '['])),
                 "{name}: {reply}"
             );
         } else if name.starts_with("catalog") {

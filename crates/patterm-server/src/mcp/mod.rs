@@ -40,6 +40,7 @@ pub fn register(registry: &mut Registry) {
     tools::timers::register(registry);
     tools::context::register(registry);
     tools::processes::register(registry);
+    tools::conversation::register(registry);
     tools::requests::register(registry);
     tools::agents::register(registry);
     tools::coordination::register(registry);

@@ -618,56 +618,101 @@
   }
  },
  {
-  "name": "browser_fill_secret without a browser",
+  "name": "get_conversation_output bad input",
   "request": {
-   "tool": "browser_fill_secret",
+   "tool": "get_conversation_output",
    "identity": "identity-orch",
    "args": {
-    "secret": "demo_proxy",
-    "selector": "#api-key"
-   }
-  },
-  "setup": "update session_secrets set uses = '[\"proxy\",\"browser\"]' where name = 'demo_proxy';"
- },
- {
-  "name": "browser_fill_secret not allowed in the browser",
-  "request": {
-   "tool": "browser_fill_secret",
-   "identity": "identity-orch",
-   "args": {
-    "secret": "demo_token",
-    "selector": "#api-key"
+    "process_id": ""
    }
   }
  },
  {
-  "name": "browser_fill_secret unknown field",
+  "name": "get_conversation_output bad limit",
   "request": {
-   "tool": "browser_fill_secret",
+   "tool": "get_conversation_output",
    "identity": "identity-orch",
    "args": {
-    "secret": "demo_proxy",
-    "field": "pin",
-    "selector": "#api-key"
+    "process_id": "process_11",
+    "limit": 101
    }
   }
  },
  {
-  "name": "browser_request_help blank reason",
+  "name": "get_conversation_output bad include",
   "request": {
-   "tool": "browser_request_help",
+   "tool": "get_conversation_output",
    "identity": "identity-orch",
    "args": {
-    "reason": "   "
+    "process_id": "process_11",
+    "include": [
+     "everything"
+    ]
    }
   }
  },
  {
-  "name": "browser_open without a process",
+  "name": "get_conversation_output unknown process",
   "request": {
-   "tool": "browser_open",
-   "identity": "identity-assistant",
-   "args": {}
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_missing"
+   }
+  }
+ },
+ {
+  "name": "get_conversation_output another project's process",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_13"
+   }
+  }
+ },
+ {
+  "name": "get_conversation_output non-agent process",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_12"
+   }
+  }
+ },
+ {
+  "name": "get_conversation_output invalid cursor",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_11",
+    "before": "not-a-cursor"
+   }
+  }
+ },
+ {
+  "name": "get_conversation_output exited agent",
+  "setup": "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z', updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11'; update sessions set exited_at = '2026-12-01T05:00:00.000Z' where id = 'session_child'; insert into timeline_events (id, event_type, project_id, session_id, process_id, actor_type, actor_id, metadata, created_at) values ('event_report', 'agent.reported', 'project_alpha', 'session_child', 'process_11', 'agent', 'session_child', '{\"parent_process_id\":\"process_10\",\"status\":\"blocked\",\"title\":\"Stuck\",\"body\":\"Needs a key.\"}', '2026-12-01T04:59:00.000Z')",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_11",
+    "limit": 5
+   }
+  }
+ },
+ {
+  "name": "get_conversation_output exited agent, history cursor",
+  "request": {
+   "tool": "get_conversation_output",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_11",
+    "before": "eyJrIjoibGl2ZSIsImIiOm51bGwsImlkIjpudWxsfQ"
+   }
   }
  }
 ]

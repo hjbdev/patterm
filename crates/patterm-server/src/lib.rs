@@ -6,7 +6,7 @@ pub mod agents;
 pub mod backup;
 pub mod browser;
 pub mod config;
-pub mod context;
+pub mod conversations;
 pub mod database;
 pub mod diffs;
 pub mod directories;

@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod attention;
 pub mod context;
+pub mod conversation;
 pub mod coordination;
 pub mod harness;
 pub mod meta;
