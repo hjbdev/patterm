@@ -402,11 +402,14 @@ impl Agents {
     }
 }
 
-/// The user sent the agent work: a label the agent set on itself clears.
-/// Best effort, as the work goes either way.
+/// The user sent the agent work: a label the agent set on itself clears,
+/// and a snoozed agent wakes. Best effort, as the work goes either way.
 async fn user_moved_on(process_id: &str) {
     if let Err(error) = crate::status_labels::user_input(process_id).await {
         tracing::warn!(process = process_id, %error, "an agent's status label could not be cleared");
+    }
+    if let Err(error) = crate::snooze::user_input(process_id).await {
+        tracing::warn!(process = process_id, %error, "a snoozed agent could not be woken");
     }
 }
 

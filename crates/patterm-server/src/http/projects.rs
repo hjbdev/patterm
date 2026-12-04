@@ -1,4 +1,4 @@
-//! `/api/projects`: list, create, rename, logos and remove; and
+//! `/api/projects`: list, create, rename, logos, snooze and remove; and
 //! `/api/directories`, for choosing a new project's folder.
 
 use laravel::container::Inject;
@@ -8,10 +8,12 @@ use patterm_protocol::directories::{DirectoryListing, DirectoryQuery};
 use patterm_protocol::projects::{
     CreatedProject, LogoCandidates, NewProject, Project, ProjectLogo, ProjectRename,
 };
+use patterm_protocol::snooze::{ProjectSnoozed, ProjectWoke, SnoozeProject};
 
 use super::{ApiJson, ApiQuery};
 use crate::directories;
 use crate::projects::{self, LaunchFence};
+use crate::snooze::ProjectSnoozes;
 use crate::terminals::Terminals;
 use crate::timeline::Actor;
 
@@ -22,6 +24,8 @@ pub fn routes(route: &mut Router) {
     route.get("/projects/{project}/logo-candidates", logo_candidates);
     route.put("/projects/{project}/logo", set_logo);
     route.delete("/projects/{project}", destroy);
+    route.put("/projects/{project}/snooze", snooze);
+    route.delete("/projects/{project}/snooze", wake);
     route.get("/directories", directories);
 }
 
@@ -64,6 +68,23 @@ async fn set_logo(
     Ok(Json(
         projects::logo::set(&project_id, input.logo, &Actor::user()).await?,
     ))
+}
+
+/// Snoozes a project until a time, holding its notifications.
+async fn snooze(
+    snoozes: Inject<ProjectSnoozes>,
+    Params(project_id): Params<String>,
+    ApiJson(input): ApiJson<SnoozeProject>,
+) -> laravel::Result<Json<ProjectSnoozed>> {
+    Ok(Json(snoozes.snooze(&project_id, &input.until).await?))
+}
+
+/// Wakes it now and summarises what was held.
+async fn wake(
+    snoozes: Inject<ProjectSnoozes>,
+    Params(project_id): Params<String>,
+) -> laravel::Result<Json<ProjectWoke>> {
+    Ok(Json(snoozes.wake(&project_id).await?))
 }
 
 async fn directories(

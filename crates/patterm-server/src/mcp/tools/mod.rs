@@ -16,5 +16,6 @@ pub mod routines;
 pub mod search;
 pub mod secrets;
 pub mod session;
+pub mod snooze;
 pub mod timers;
 pub mod worktrees;

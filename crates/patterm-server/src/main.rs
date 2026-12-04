@@ -364,6 +364,10 @@ async fn start_terminals(
             timers.restore().await?;
             timers.activate();
             laravel::task::spawn(Timers::run(timers));
+            // A project wake that fell due while the server was down happens
+            // now, after reconciliation, as routines do.
+            let snoozes = laravel::resolve::<patterm_server::snooze::ProjectSnoozes>().await?;
+            laravel::task::spawn(patterm_server::snooze::ProjectSnoozes::run(snoozes));
             // Before any activity event, as agents reconnect after this.
             laravel::resolve::<patterm_server::agents::compaction::IdleCompaction>()
                 .await?

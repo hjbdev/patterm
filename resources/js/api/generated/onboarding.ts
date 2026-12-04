@@ -15,7 +15,7 @@ signIn: HarnessSignIn | null,
 signInOptional: boolean, signInCommand: string | null, installUrl: string | null, };
 
 /**
- * `GET /api/onboarding`'s query.
+ * `GET /api/settings/onboarding`'s query.
  */
 export type OnboardingQuery = {
 /**

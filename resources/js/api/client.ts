@@ -20,6 +20,7 @@ import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs
 import type { SearchQuery, SearchResponse } from './generated/search';
 import type { SessionSecrets } from './generated/secrets';
 import type { OnboardingStatus, OnboardingUpdated, UpdateOnboarding } from './generated/onboarding';
+import type { AgentSnoozed, ProjectSnoozed, ProjectWoke, ReminderDismissed, SnoozeAgent } from './generated/snooze';
 import type { PinnedStatusLabel, SaveStatusLabel, StatusLabelSettings } from './generated/statusLabels';
 import type { SaveTabLayout, StoredTabLayout } from './generated/tabLayouts';
 import type {
@@ -75,6 +76,9 @@ export const projectsApi = {
   remove: (id: string) => apiRequest<null>('DELETE', project(id)),
   logoCandidates: (id: string) => apiRequest<LogoCandidates>('GET', `${project(id)}/logo-candidates`),
   setLogo: (id: string, logo: string | null) => apiRequest<Project>('PUT', `${project(id)}/logo`, { logo }),
+  // Holds its notifications until `until`, an ISO date-time in the future.
+  snooze: (id: string, until: string) => apiRequest<ProjectSnoozed>('PUT', `${project(id)}/snooze`, { until }),
+  wake: (id: string) => apiRequest<ProjectWoke>('DELETE', `${project(id)}/snooze`),
   directories: (query: DirectoryQuery) => {
     const params = new URLSearchParams();
     if (query.path) params.set('path', query.path);
@@ -105,7 +109,11 @@ export const processesApi = {
   close: (processId: string) => apiRequest<ClosedProcesses>('POST', `/api/processes/${id(processId)}/close`, {}),
   answerCloseRequest: (processId: string, input: CloseRequestAnswer) => apiRequest<CloseRequestAnswered>('POST', `/api/processes/${id(processId)}/close-request`, input),
   // Pins a status label, by id or name, on an agent, or clears it with null.
-  setStatusLabel: (processId: string, label: string | null) => apiRequest<PinnedStatusLabel>('PUT', `/api/processes/${id(processId)}/status-label`, { label })
+  setStatusLabel: (processId: string, label: string | null) => apiRequest<PinnedStatusLabel>('PUT', `/api/processes/${id(processId)}/status-label`, { label }),
+  // Sleeps until the agent's next message; the reminder shows when it wakes.
+  snooze: (processId: string, input: SnoozeAgent) => apiRequest<AgentSnoozed>('POST', `/api/processes/${id(processId)}/snooze`, input),
+  unsnooze: (processId: string) => apiRequest<AgentSnoozed>('DELETE', `/api/processes/${id(processId)}/snooze`),
+  dismissReminder: (processId: string) => apiRequest<ReminderDismissed>('DELETE', `/api/processes/${id(processId)}/snooze/reminder`)
 };
 
 export const notificationsApi = {

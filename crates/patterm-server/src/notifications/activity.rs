@@ -9,9 +9,13 @@
 //! none is stored. A turn that ends idle is announced, unless it reported,
 //! stayed quiet or asked to be closed.
 //!
+//! A snoozed agent wakes at its next message (`snooze::activity`), before
+//! any notice is raised; a turn that woke it announces that instead of
+//! finishing.
+//!
 //! Not yet here, each with the service that brings it: parent request
-//! routing (`ParentRequestService`), snooze wakes (M5), triage (M5), and a
-//! bot's reply as the notice's text (`TurnDigests`, M7).
+//! routing (`ParentRequestService`), triage (M5), and a bot's reply as the
+//! notice's text (`TurnDigests`, M7).
 
 use laravel::db;
 use laravel::event::Event;
@@ -231,6 +235,9 @@ async fn follow(messages: &AgentMessages, change: &ActivityChanged) -> laravel::
     );
     let reported = turn_activity(process_id, previous, activity, snapshot).await?;
     let compacting = compacting(process_id).await?;
+    // An automatic compaction is not a message, so it never wakes an agent.
+    let woke =
+        !compacting && crate::snooze::activity(messages, process_id, previous, activity).await?;
     // Real work after a failure starts a new episode. Reconnect snapshots
     // and automatic compactions must not make the same failure fire again.
     if !snapshot && !compacting && working(activity) {
@@ -316,10 +323,11 @@ async fn follow(messages: &AgentMessages, change: &ActivityChanged) -> laravel::
                 return Ok(());
             }
             // A turn that asked to be closed announces that instead of
-            // finishing; one that reported or stayed quiet isn't announced.
+            // finishing; one that reported, stayed quiet or woke a snoozed
+            // agent isn't announced.
             if close_requests::pending(process_id).await? {
                 close_requests::announce(messages, process_id).await?;
-            } else if !reported {
+            } else if !reported && !woke {
                 // A bot's earlier reply gives way to this one, raised afresh
                 // so it still notifies.
                 if is_bot(process_id).await? {

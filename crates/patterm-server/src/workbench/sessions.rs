@@ -1,11 +1,12 @@
 //! Agent sessions as the workbench lists them, from the TypeScript
 //! `WorkbenchRepository` (`SESSION_COLUMNS`, `mapSessions`,
-//! `mapCloseRequest`, `mapStatusLabel`). Summaries and snoozes are null
+//! `mapCloseRequest`, `mapStatusLabel`, `mapSnooze`). Summaries are null
 //! until their columns arrive.
 
 use std::collections::HashMap;
 
 use laravel::db;
+use patterm_protocol::snooze::AgentSnooze;
 use patterm_protocol::status_labels::StatusLabel;
 use patterm_protocol::workbench::{
     CloseRequestDto, SessionDto, SessionStatusLabel, StatusLabelSetter,
@@ -27,7 +28,7 @@ macro_rules! select_sessions {
                 processes.goal_status, processes.updated_at as activity_at, processes.asking,
                 processes.close_requested_at, processes.close_request_summary,
                 processes.status_label_id, processes.status_label_set_at,
-                processes.status_label_set_by
+                processes.status_label_set_by, processes.snoozed_at, processes.snooze_reminder
              from sessions
              left join processes on processes.id = sessions.process_id
                and processes.project_id = sessions.project_id
@@ -67,6 +68,8 @@ struct Row {
     status_label_id: Option<String>,
     status_label_set_at: Option<String>,
     status_label_set_by: Option<String>,
+    snoozed_at: Option<String>,
+    snooze_reminder: Option<String>,
 }
 
 /// A project's sessions: running, ended since `since`, or the agent behind
@@ -145,6 +148,7 @@ fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>) -> Vec<SessionDto>
     rows.into_iter()
         .map(|row| {
             let status_label = status_label(&row, labels);
+            let snooze = snooze(&row);
             let joined = row.joined_process_id.is_some();
             let parent_process_id = row.parent_process_id.filter(|_| joined);
             let close_request = match (&row.close_requested_at, row.process_status.as_deref()) {
@@ -161,7 +165,7 @@ fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>) -> Vec<SessionDto>
             SessionDto {
                 summary: None,
                 close_request,
-                snooze: None,
+                snooze,
                 parent_id: parent_process_id
                     .as_ref()
                     .and_then(|parent| session_by_process.get(parent).cloned()),
@@ -203,6 +207,18 @@ async fn labels() -> laravel::Result<HashMap<String, StatusLabel>> {
 }
 
 /// Only a running agent shows its label, and a deleted label reads as none.
+/// Only a running agent sleeps; a reminder shows until dismissed.
+fn snooze(row: &Row) -> Option<AgentSnooze> {
+    let snoozed_at = row
+        .snoozed_at
+        .clone()
+        .filter(|_| row.process_status.as_deref() == Some("running"));
+    (snoozed_at.is_some() || row.snooze_reminder.is_some()).then(|| AgentSnooze {
+        snoozed_at,
+        reminder: row.snooze_reminder.clone(),
+    })
+}
+
 fn status_label(row: &Row, labels: &HashMap<String, StatusLabel>) -> Option<SessionStatusLabel> {
     if row.process_status.as_deref() != Some("running") {
         return None;

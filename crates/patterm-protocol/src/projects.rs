@@ -14,6 +14,8 @@ pub struct Project {
     /// An image data URL, or none for the default mark.
     pub logo: Option<String>,
     pub kind: ProjectKind,
+    /// Snoozed until this time, holding its notifications.
+    pub snoozed_until: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]

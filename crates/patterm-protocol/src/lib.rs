@@ -29,6 +29,7 @@ pub mod search;
 pub mod secrets;
 pub mod session;
 pub mod settings;
+pub mod snooze;
 pub mod socket;
 pub mod status_labels;
 pub mod tab_layouts;

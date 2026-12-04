@@ -45,7 +45,11 @@ path: string,
 /**
  * An image data URL, or none for the default mark.
  */
-logo: string | null, kind: ProjectKind, };
+logo: string | null, kind: ProjectKind,
+/**
+ * Snoozed until this time, holding its notifications.
+ */
+snoozedUntil: string | null, };
 
 export type ProjectKind = "workspace" | "personal";
 

@@ -225,9 +225,9 @@ pub struct SessionDto {
     pub summary: Option<Value>,
     /// The agent asked to be closed and is waiting for the user's answer.
     pub close_request: Option<CloseRequestDto>,
-    /// Snoozed until its next message. Always null until snoozes arrive.
-    #[ts(type = "null")]
-    pub snooze: Option<Value>,
+    /// Snoozed until its next message, or woken with a reminder still to
+    /// dismiss. Only a running agent sleeps.
+    pub snooze: Option<crate::snooze::AgentSnooze>,
     pub id: String,
     /// The session of the agent that spawned this one.
     pub parent_id: Option<String>,

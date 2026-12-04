@@ -1,5 +1,6 @@
 import { reactive } from 'vue';
 import { toast } from 'vue-sonner';
+import { projectsApi } from '../api/client';
 import type { ProjectSummary } from '../types';
 
 // Menus open the one project snooze dialog the workbench renders.
@@ -22,7 +23,7 @@ export async function snoozeProjectUntil(until: Date): Promise<void> {
   if (projectSnoozeDialog.busy) return;
   projectSnoozeDialog.busy = true;
   try {
-    await window.patterm.call('project_snooze', { project_id: projectSnoozeDialog.projectId, until: until.toISOString() });
+    await projectsApi.snooze(projectSnoozeDialog.projectId, until.toISOString());
     projectSnoozeDialog.open = false;
   } catch (caught) {
     toast.error(caught instanceof Error ? caught.message : 'Could not snooze the project');
@@ -32,6 +33,6 @@ export async function snoozeProjectUntil(until: Date): Promise<void> {
 }
 
 export function wakeProject(projectId: string): void {
-  void window.patterm.call('project_wake', { project_id: projectId })
+  void projectsApi.wake(projectId)
     .catch((caught: unknown) => toast.error(caught instanceof Error ? caught.message : 'Could not wake the project'));
 }

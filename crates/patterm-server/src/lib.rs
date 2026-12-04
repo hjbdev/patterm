@@ -38,6 +38,7 @@ pub mod secrets;
 pub mod session_worktrees;
 pub mod settings;
 pub mod shell_environment;
+pub mod snooze;
 pub mod socket;
 pub mod status_labels;
 pub mod tab_layouts;
@@ -148,6 +149,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
                 config.supervised,
             ));
             app.instance(routines::Routines::new(&config.data_dir));
+            app.instance(snooze::ProjectSnoozes::default());
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());

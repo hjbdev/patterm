@@ -6,7 +6,7 @@
 //! own requests are rate-limited, and a child agent's requests go to its
 //! parent as a message instead of to the user. Each change reaches clients
 //! as a `notifications-changed` event. Delivery beyond the app (desktop,
-//! Web Push), triage, presence and project snoozes arrive in M5.
+//! Web Push), triage and presence arrive in M5.
 
 pub mod activity;
 pub mod close_requests;
@@ -294,8 +294,13 @@ pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Resul
         .as_ref()
         .map(|process| process.project_id.clone())
         .or_else(|| input.project_id.map(str::to_owned));
-    // Project snoozes arrive in M5; until then nothing is held.
-    let held = false;
+    // A snoozed project's notifications wait for its summary. System
+    // notices, such as that summary, are never held.
+    let held = input.source != NotificationSource::System
+        && match project_id.as_deref() {
+            Some(project_id) => project_snoozed(project_id).await?,
+            None => false,
+        };
     let delivery = if level == DeliveryLevel::All
         && !child
         && !input.quiet
@@ -822,24 +827,63 @@ struct UnreadRow {
     project_id: Option<String>,
     count: i64,
     rank: i64,
+    snoozed: i64,
     preview: Option<String>,
+}
+
+/// Whether `project_id` is snoozed now. A deadline that has passed but not
+/// yet woken counts as awake.
+async fn project_snoozed(project_id: &str) -> laravel::Result<bool> {
+    let until: Option<Option<String>> = db::connection(APP_READ)?
+        .query("select snoozed_until from projects where id = ?")
+        .bind(project_id)
+        .scalar()
+        .await?;
+    Ok(until
+        .flatten()
+        .is_some_and(|until| until > crate::time::now_iso()))
+}
+
+/// Ends a project's hold: its held notifications become ordinary unread
+/// ones. Returns how many were meant for the user; a child agent's records
+/// are for its parent.
+pub async fn release_held(project_id: &str) -> laravel::Result<u64> {
+    db::connection(APP)?
+        .transaction(async |tx| {
+            let count: i64 = tx
+                .query(
+                    "select count(*) from notifications
+                     where project_id = ? and held = 1 and audience = 'user'",
+                )
+                .bind(project_id)
+                .scalar()
+                .await?
+                .unwrap_or_default();
+            tx.query("update notifications set held = 0 where project_id = ? and held = 1")
+                .bind(project_id)
+                .statement()
+                .await?;
+            Ok(u64::try_from(count).unwrap_or_default())
+        })
+        .await
 }
 
 /// Unread, unresolved counts per process for tab and project indicators.
 pub async fn unread() -> laravel::Result<Vec<NotificationUnread>> {
-    // Project snoozes arrive in M5, so nothing is snoozed yet.
     let rows = db::connection(APP_READ)?
         .query(
             "select notifications.process_id, notifications.project_id, count(*) as count,
                 max(case notifications.urgency when 'high' then 2 when 'normal' then 1 else 0 end) as rank,
+                coalesce(projects.snoozed_until > ?, 0) as snoozed,
                 (select newest.body from notifications newest
                   where newest.process_id = notifications.process_id and newest.resolved_at is null
                     and newest.read_at is null
                   order by newest.updated_at desc, newest.id desc limit 1) as preview
-             from notifications
+             from notifications left join projects on projects.id = notifications.project_id
              where notifications.resolved_at is null and notifications.read_at is null
              group by notifications.process_id, notifications.project_id",
         )
+        .bind(crate::time::now_iso())
         .select_as::<UnreadRow>()
         .await?;
     Ok(rows
@@ -853,7 +897,7 @@ pub async fn unread() -> laravel::Result<Vec<NotificationUnread>> {
                 1 => NotificationUrgency::Normal,
                 _ => NotificationUrgency::Low,
             },
-            snoozed: false,
+            snoozed: row.snoozed != 0,
             preview: row.preview.filter(|preview| !preview.is_empty()),
         })
         .collect())
@@ -967,12 +1011,13 @@ pub async fn resolve_handled(process_id: &str) -> laravel::Result<u64> {
     .await
 }
 
-/// Input from the user answers any open request on that process and
-/// withdraws its close request. The Integrated session service calls it
-/// when the user sends an agent a message.
+/// Input from the user answers any open request on that process, withdraws
+/// its close request and wakes it from a snooze. The Integrated session
+/// service calls it when the user sends an agent a message.
 pub async fn user_input(process_id: &str) -> laravel::Result<()> {
     resolve_handled(process_id).await?;
     close_requests::clear(process_id).await?;
+    crate::snooze::user_input(process_id).await?;
     Ok(())
 }
 

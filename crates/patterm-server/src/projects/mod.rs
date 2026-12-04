@@ -30,6 +30,7 @@ struct Row {
     path: String,
     logo: Option<String>,
     kind: String,
+    snoozed_until: Option<String>,
 }
 
 impl From<Row> for Project {
@@ -44,6 +45,7 @@ impl From<Row> for Project {
             name: row.name,
             path: row.path,
             logo: row.logo,
+            snoozed_until: row.snoozed_until,
         }
     }
 }
@@ -82,7 +84,7 @@ pub async fn list() -> laravel::Result<Vec<Project>> {
         .personal_project;
     let rows = db::connection(APP_READ)?
         .query(
-            "select id, name, path, logo, kind from projects
+            "select id, name, path, logo, kind, snoozed_until from projects
              where kind in ('workspace', 'personal')
                and (kind <> 'personal' or ?
                     or not exists (select 1 from projects workspaces where workspaces.kind = 'workspace')
@@ -109,7 +111,7 @@ pub async fn context_revisions() -> laravel::Result<std::collections::HashMap<St
 pub async fn find(project_id: &str) -> laravel::Result<Project> {
     db::connection(APP_READ)?
         .query(
-            "select id, name, path, logo, kind from projects
+            "select id, name, path, logo, kind, snoozed_until from projects
              where id = ? and kind in ('workspace', 'personal')",
         )
         .bind(project_id)
@@ -152,7 +154,7 @@ pub async fn create(input: NewProject, actor: &Actor) -> laravel::Result<Created
     let created = db::transaction(async |_| {
         let connection = db::connection(APP)?;
         let existing = connection
-            .query("select id, name, path, logo, kind from projects where path = ?")
+            .query("select id, name, path, logo, kind, snoozed_until from projects where path = ?")
             .bind(&path)
             .select_one_as::<Row>()
             .await?;
@@ -203,6 +205,7 @@ pub async fn create(input: NewProject, actor: &Actor) -> laravel::Result<Created
                 path: path.clone(),
                 logo: None,
                 kind: ProjectKind::Workspace,
+                snoozed_until: None,
             },
             existed: false,
             created_directory,
@@ -309,7 +312,7 @@ pub async fn remove(
 async fn find_for_update(project_id: &str) -> laravel::Result<Project> {
     db::connection(APP)?
         .query(
-            "select id, name, path, logo, kind from projects
+            "select id, name, path, logo, kind, snoozed_until from projects
              where id = ? and kind in ('workspace', 'personal')",
         )
         .bind(project_id)

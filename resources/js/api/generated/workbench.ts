@@ -3,6 +3,7 @@ import type { HarnessInstallation } from "./harnesses";
 import type { Process } from "./processes";
 import type { ProjectKind } from "./projects";
 import type { SidebarState } from "./settings";
+import type { AgentSnooze } from "./snooze";
 import type { StatusLabelColor } from "./statusLabels";
 import type { Timer } from "./timers";
 import type { Worktree } from "./worktrees";
@@ -62,9 +63,10 @@ summary: null,
  */
 closeRequest: CloseRequestDto | null,
 /**
- * Snoozed until its next message. Always null until snoozes arrive.
+ * Snoozed until its next message, or woken with a reminder still to
+ * dismiss. Only a running agent sleeps.
  */
-snooze: null, id: string,
+snooze: AgentSnooze | null, id: string,
 /**
  * The session of the agent that spawned this one.
  */
@@ -129,7 +131,11 @@ path: string,
 /**
  * An image data URL, or none for the default mark.
  */
-logo: string | null, kind: ProjectKind, };
+logo: string | null, kind: ProjectKind,
+/**
+ * Snoozed until this time, holding its notifications.
+ */
+snoozedUntil: string | null, };
 
 /**
  * What a client lacks: nothing, the patches it missed, or the whole
