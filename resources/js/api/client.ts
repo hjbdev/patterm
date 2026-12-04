@@ -3,6 +3,7 @@
 // patterm-protocol` rewrites.
 import type { ApiError } from './generated/error';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
+import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
@@ -136,4 +137,14 @@ export const workbenchApi = {
 export const commandsApi = {
   list: (context: CommandContext) => apiRequest<CommandList>('GET', `/api/commands${query(context)}`),
   run: (input: RunCommand) => apiRequest<CommandResult>('POST', '/api/commands/run', input)
+};
+
+// HTML figures: the switch, saved template versions, and the stored pages
+// and template pages the renderer draws.
+export const figuresApi = {
+  settings: () => apiRequest<FigureSettings>('GET', '/api/settings/figures'),
+  updateSettings: (value: FigureSettings) => apiRequest<FigureSettings>('PUT', '/api/settings/figures', value),
+  templates: () => apiRequest<TemplateHistory>('GET', '/api/settings/figure-templates'),
+  stored: (sha256: string) => apiRequest<StoredFigure>('GET', `/api/figures/${id(sha256)}`),
+  templatePage: (input: TemplatePageQuery) => apiRequest<TemplatePage>('GET', `/api/figure-templates/page${query(input)}`)
 };

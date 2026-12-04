@@ -8,6 +8,7 @@ import { FIGURE_FRAME_PATH, FIGURE_FRAME_SCHEME, storedFigureData, type StoredFi
 import type { FontSettings } from '../../../app/Services/FontFamilies';
 import type { TranscriptMessage } from '../../../app/Services/TranscriptProjection';
 import { transcriptImageData } from './transcriptImages';
+import { figuresApi } from '../api/client';
 
 // Sending answers belongs to the live conversation. History and other
 // read-only transcripts provide nothing, so pages there cannot answer.
@@ -147,7 +148,9 @@ export function figureTemplatePage(name: string, version: number, host?: string 
   const key = `${host ?? ''}:${name}@${version}`;
   let page = templatePages.get(key);
   if (!page) {
-    page = (window.patterm.call('figure_template_page', { name, version }, host ?? undefined) as Promise<{ html?: unknown }>).then((result) => {
+    // A paired host's template is read on that host.
+    const read = host ? window.patterm.call('figure_template_page', { name, version }, host) as Promise<{ html?: unknown }> : figuresApi.templatePage({ name, version });
+    page = read.then((result) => {
       if (typeof result?.html !== 'string') throw new Error('This template is not saved here');
       return result.html;
     });
@@ -170,7 +173,8 @@ export function figureStoredPage(sha256: string, host?: string | null): Promise<
     storedFigures.set(key, cached);
     return cached;
   }
-  const loading = (window.patterm.call('figure_get', { sha256 }, host ?? undefined) as Promise<unknown>).then((result) => {
+  const read: Promise<unknown> = host ? window.patterm.call('figure_get', { sha256 }, host) : figuresApi.stored(sha256);
+  const loading = read.then((result) => {
     const figure = storedFigureData(result);
     if (!figure) throw new Error('This page is not saved on this host');
     return figure;
