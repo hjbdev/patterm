@@ -2,6 +2,7 @@
 //! history.db and from auto summaries' own records in app.db; quota windows
 //! come from transcripts and from live Integrated sessions.
 
+pub mod alerts;
 pub mod attribution;
 pub mod plans;
 pub mod prices;
@@ -820,7 +821,7 @@ pub async fn run() {
             Err(error) => tracing::debug!(%error, "usage is not available"),
         }
     };
-    tokio::join!(prices::run(), writer, warm);
+    tokio::join!(prices::run(), alerts::run(), writer, warm);
 }
 
 async fn collect(reader: &Reader, since: &str, now: i64) -> laravel::Result<Cache> {
