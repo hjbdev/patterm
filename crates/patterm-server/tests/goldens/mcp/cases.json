@@ -3761,5 +3761,104 @@
    "identity": "identity-assistant",
    "args": {}
   }
+ },
+ {
+  "name": "host_read without a paired host",
+  "request": {
+   "tool": "host_read",
+   "identity": "identity-orch",
+   "args": {
+    "host": "beta",
+    "tool": "list_processes"
+   }
+  }
+ },
+ {
+  "name": "get_process_status on an unknown host",
+  "request": {
+   "tool": "get_process_status",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "beta:process_7"
+   }
+  }
+ },
+ {
+  "name": "host_read on an unlinked paired host",
+  "setup": "insert into paired_hosts (host_id, name, url, credential, created_at, updated_at) values ('host_00000000-0000-4000-8000-0000000000be', 'beta', 'https://beta.example.test', X'00', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+  "request": {
+   "tool": "host_read",
+   "identity": "identity-orch",
+   "args": {
+    "host": "beta",
+    "tool": "todo_list"
+   }
+  }
+ },
+ {
+  "name": "get_process_status on an unlinked paired agent",
+  "request": {
+   "tool": "get_process_status",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "beta:process_7"
+   }
+  }
+ },
+ {
+  "name": "get_process_status with a bad address",
+  "request": {
+   "tool": "get_process_status",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "Beta:process_7"
+   }
+  }
+ },
+ {
+  "name": "stop_process on a paired agent",
+  "request": {
+   "tool": "stop_process",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "beta:process_7"
+   }
+  }
+ },
+ {
+  "name": "timer_fire_when_idle_any on a paired agent",
+  "request": {
+   "tool": "timer_fire_when_idle_any",
+   "identity": "identity-orch",
+   "args": {
+    "watched": [
+     "beta:process_7"
+    ],
+    "body": "wake"
+   }
+  }
+ },
+ {
+  "name": "timer_fire_when_reported_any on an unlinked paired agent",
+  "request": {
+   "tool": "timer_fire_when_reported_any",
+   "identity": "identity-orch",
+   "args": {
+    "watched": [
+     "beta:process_7"
+    ],
+    "body": "wake"
+   }
+  }
+ },
+ {
+  "name": "list_processes with an unlinked paired host",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "kind": "command"
+   }
+  }
  }
 ]

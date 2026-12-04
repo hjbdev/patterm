@@ -34637,5 +34637,141 @@
     ]
    }
   }
+ },
+ {
+  "name": "host_read without a paired host",
+  "request": {
+   "tool": "host_read",
+   "identity": "identity-orch",
+   "args": {
+    "host": "beta",
+    "tool": "list_processes"
+   }
+  },
+  "reply": {
+   "error": "No paired host is called beta. Paired hosts: none."
+  }
+ },
+ {
+  "name": "get_process_status on an unknown host",
+  "request": {
+   "tool": "get_process_status",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "beta:process_7"
+   }
+  },
+  "reply": {
+   "error": "No paired host is called beta. Paired hosts: none."
+  }
+ },
+ {
+  "name": "host_read on an unlinked paired host",
+  "setup": "insert into paired_hosts (host_id, name, url, credential, created_at, updated_at) values ('host_00000000-0000-4000-8000-0000000000be', 'beta', 'https://beta.example.test', X'00', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+  "request": {
+   "tool": "host_read",
+   "identity": "identity-orch",
+   "args": {
+    "host": "beta",
+    "tool": "todo_list"
+   }
+  },
+  "reply": {
+   "error": "This project is not linked with beta. Link it in Settings → Hosts."
+  }
+ },
+ {
+  "name": "get_process_status on an unlinked paired agent",
+  "request": {
+   "tool": "get_process_status",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "beta:process_7"
+   }
+  },
+  "reply": {
+   "error": "This project is not linked with beta. Link it in Settings → Hosts."
+  }
+ },
+ {
+  "name": "get_process_status with a bad address",
+  "request": {
+   "tool": "get_process_status",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "Beta:process_7"
+   }
+  },
+  "reply": {
+   "error": "process is outside the current caller scope"
+  }
+ },
+ {
+  "name": "stop_process on a paired agent",
+  "request": {
+   "tool": "stop_process",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "beta:process_7"
+   }
+  },
+  "reply": {
+   "error": "stop_process cannot act on beta:process_7, an agent on another host. Send it a message with send_message instead."
+  }
+ },
+ {
+  "name": "timer_fire_when_idle_any on a paired agent",
+  "request": {
+   "tool": "timer_fire_when_idle_any",
+   "identity": "identity-orch",
+   "args": {
+    "watched": [
+     "beta:process_7"
+    ],
+    "body": "wake"
+   }
+  },
+  "reply": {
+   "error": "Idle timers cannot watch beta:process_7 on another host. Use timer_fire_when_reported_any, which fires when it messages you."
+  }
+ },
+ {
+  "name": "timer_fire_when_reported_any on an unlinked paired agent",
+  "request": {
+   "tool": "timer_fire_when_reported_any",
+   "identity": "identity-orch",
+   "args": {
+    "watched": [
+     "beta:process_7"
+    ],
+    "body": "wake"
+   }
+  },
+  "reply": {
+   "error": "This project is not linked with beta. Link it in Settings → Hosts."
+  }
+ },
+ {
+  "name": "list_processes with an unlinked paired host",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "kind": "command"
+   }
+  },
+  "reply": {
+   "result": {
+    "current_process_id": "process_10",
+    "processes": [
+     {
+      "process_id": "process_12",
+      "name": "shell two",
+      "kind": "command",
+      "status": "running"
+     }
+    ]
+   }
+  }
  }
 ]
