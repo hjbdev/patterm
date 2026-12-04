@@ -78,33 +78,43 @@ impl SummaryMask {
         }
     }
 
-    /// The TypeScript visible title/status shape. Folding the original can
-    /// join a stored value that contains whitespace, so check raw, cleaned
-    /// and folded forms before any substitution, then mask and cap.
+    /// The TypeScript visible title/status shape. Folding after cleanup can
+    /// join a stored value that contains whitespace or controls, so check raw,
+    /// cleaned and both folded forms before any substitution, then render the
+    /// cleaned-then-folded line with a final cap.
     pub fn visible_line(&self, text: &str, max: usize) -> Option<String> {
-        let folded = fold_whitespace(text);
-        if self.folded_secret(text) {
-            let masked = self.withheld(folded.len().min(max));
+        let clean = crate::prose::clean(text);
+        let folded_clean = fold_whitespace(&clean);
+        if self.folded_secret(text, &clean) {
+            let masked = self.withheld(folded_clean.len().min(max));
             return (!masked.is_empty()).then_some(masked);
         }
-        let shaped = self.shape(&folded, max);
+        let shaped = self.shape(&folded_clean, max);
         (!shaped.is_empty()).then_some(shaped)
     }
 
-    fn folded_secret(&self, text: &str) -> bool {
-        let clean = crate::prose::clean(text);
-        if self.pattern_hit(text, &clean) {
+    fn folded_secret(&self, text: &str, clean: &str) -> bool {
+        if self.pattern_hit(text, clean) {
             return true;
         }
         let folded = fold_whitespace(text);
-        let folded_clean = crate::prose::clean(&folded);
+        let folded_clean = fold_whitespace(clean);
         if self.redactor.patterns_match(&folded) || self.redactor.patterns_match(&folded_clean) {
             return true;
         }
         self.values.iter().any(|value| {
-            text.contains(value)
-                || clean.contains(value)
-                || folded.contains(&fold_whitespace(value))
+            if text.contains(value) || clean.contains(value) {
+                return true;
+            }
+            let value_clean = crate::prose::clean(value);
+            [
+                fold_whitespace(value),
+                fold_whitespace(&value_clean),
+                crate::prose::clean(&fold_whitespace(value)),
+            ]
+            .into_iter()
+            .filter(|alias| !alias.is_empty())
+            .any(|alias| folded.contains(&alias) || folded_clean.contains(&alias))
         })
     }
 
@@ -1200,6 +1210,34 @@ mod tests {
         let shaped = spaced.visible_line("review\rfixture", 80).expect("visible");
         assert!(!shaped.contains("review"), "{shaped}");
         assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+
+        // ANSI removal can create the same joined form after folding.
+        let raw = SummaryMask::new(&["review\rfixture".into()]);
+        for text in ["review \u{1b}[31mfixture", "review\u{1b}[31mfixture"] {
+            let shaped = raw.visible_line(text, 80).expect("visible");
+            assert!(!shaped.contains("review"), "{shaped}");
+            assert!(!shaped.contains("fixture"), "{shaped}");
+            assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+        }
+        let spaced = SummaryMask::new(&["review fixture".into()]);
+        let shaped = spaced
+            .visible_line("review \u{1b}[31mfixture", 80)
+            .expect("visible");
+        assert!(!shaped.contains("review"), "{shaped}");
+        assert!(shaped.chars().all(|c| c == '#'), "{shaped}");
+        assert_eq!(
+            spaced
+                .visible_line("review\u{1b}[31mfixture", 80)
+                .as_deref(),
+            Some("reviewfixture")
+        );
+
+        // A whitespace-only stored value must not match every folded line.
+        let blank = SummaryMask::new(&["        ".into()]);
+        assert_eq!(
+            blank.visible_line("Title with lines", 80).as_deref(),
+            Some("Title with lines")
+        );
 
         let plain = SummaryMask::new(&[]);
         assert_eq!(
