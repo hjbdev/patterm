@@ -99,12 +99,30 @@ pub async fn start(request: Request) -> laravel::Result<Launched> {
     let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
     // Followed before the first prompt, so its turn is tracked even when
     // nobody opens the conversation.
-    let tracked = agents.track(&launched.session_id).await;
-    drop(entry);
-    if let Err(error) = tracked {
+    if let Err(error) = agents.track(&launched.session_id).await {
         abandon(&agents, &launched, &error.to_string()).await;
         return Err(error);
     }
+    // A close that found the agent before it was followed ended its rows
+    // but had no CLI to stop. Its rows are ended before that close stops
+    // anything, so a close either stops the followed agent or is seen here.
+    let ended = match launch::ended_meanwhile(&launched.session_id).await {
+        Ok(ended) => ended,
+        Err(error) => {
+            abandon(&agents, &launched, &error.to_string()).await;
+            return Err(error);
+        }
+    };
+    if ended {
+        if let Err(error) = agents.stop(&launched.process_id).await {
+            tracing::warn!(%error, process = launched.process_id, "an agent closed while it started would not stop");
+        }
+        return Err(laravel::abort_with(
+            StatusCode::CONFLICT,
+            format!("process {} closed while it started", launched.process_id),
+        ));
+    }
+    drop(entry);
     let prompt = request
         .initial_prompt
         .as_deref()

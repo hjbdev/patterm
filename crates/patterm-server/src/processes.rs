@@ -169,6 +169,9 @@ pub async fn create(
     let now = now_iso();
     let inserted = db::connection(APP)?
         .transaction(async |tx| {
+            if let Some(parent) = input.parent_process_id.as_deref() {
+                refuse_closed_parent(tx, parent).await?;
+            }
             let id = next_id(tx).await?;
             tx.query(
                 "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, argv,
@@ -252,14 +255,15 @@ pub async fn update(
         pty = Some(spawn(terminals, name, &argv, cwd.as_deref()).await?);
     }
     let updated = db::transaction(async |_| {
-        db::connection(APP)?
+        let updated = db::connection(APP)?
         .query(
             "update processes set name = ?, cwd = ?, argv = ?, auto_restart = ?, pty_process_id = ?,
                status = case when ? then 'running' else status end,
                exited_at = case when ? then null else exited_at end,
                exit_code = case when ? then null else exit_code end,
                updated_at = ?
-             where id = ?",
+             where id = ? and pty_process_id is ?
+               and (? = 0 or status not in ('closed', 'stopped'))",
         )
         .bind(name)
         .bind(cwd.as_deref())
@@ -271,8 +275,16 @@ pub async fn update(
         .bind(restart)
         .bind(now_iso())
         .bind(&row.id)
-        .statement()
+        .bind(&row.pty_process_id)
+        .bind(restart)
+        .update()
         .await?;
+        if updated == 0 {
+            return Err(laravel::abort_with(
+                StatusCode::CONFLICT,
+                format!("process {} changed while it was being updated", row.id),
+            ));
+        }
         TimelineEvent {
             event_type: if restart {
                 "process.updated_restarted"
@@ -442,9 +454,7 @@ pub async fn stop(terminals: &Terminals, process_id: &str) -> laravel::Result<St
     ))
 }
 
-/// Closes a process and its descendants: stops what runs, then forgets
-/// their terminals. A terminal that refuses to stop leaves every row as it
-/// was.
+/// Closes a process and its descendants once their running hosts have stopped.
 pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<ClosedProcesses> {
     let root = find(process_id).await?;
     let mut family = vec![root];
@@ -464,59 +474,44 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
     }
     family.retain(|process| seen.remove(&process.id));
     let agents = agents().await?;
-    // A stop that fails leaves every row as it was: a live host that
-    // refused to stop is never marked closed.
-    for process in &family {
-        if process.is_agent() {
-            if process.running() {
-                agents.stop(&process.id).await?;
-            } else if let Err(error) = agents.stop_if_live(&process.id).await {
-                // A host can outlive an agent wrongly marked ended.
-                tracing::debug!(process_id = process.id, %error, "an ended agent's host would not stop");
+    let mut ids = Vec::new();
+    let mut next = 0;
+    let current = loop {
+        for process in &family[next..] {
+            if process.is_agent() {
+                if process.running() {
+                    agents.stop(&process.id).await?;
+                } else if let Err(error) = agents.stop_if_live(&process.id).await {
+                    // A host can outlive an agent wrongly marked ended.
+                    tracing::debug!(process_id = process.id, %error, "an ended agent's host would not stop");
+                }
+            } else if process.running()
+                && let Some(pty) = &process.pty_process_id
+            {
+                terminals.stop(pty).await.map_err(HostError::into_http)?;
             }
-        } else if process.running()
+            ids.push(process.id.clone());
+        }
+        next = family.len();
+
+        match finish_close(&ids).await? {
+            CloseBatch::Closed(current) => break current,
+            CloseBatch::More(children) => family.extend(children),
+        }
+    };
+    for (process, pty) in family.iter().zip(current) {
+        if let Some(pty) = pty.filter(|pty| process.pty_process_id.as_ref() != Some(pty)) {
+            if let Err(error) = terminals.stop(&pty).await {
+                tracing::warn!(process_id = process.id, %error, "a restarted terminal would not stop");
+            }
+            terminals.close(&pty).await;
+        }
+        if process.status != "closed"
             && let Some(pty) = &process.pty_process_id
         {
-            terminals.stop(pty).await.map_err(HostError::into_http)?;
+            terminals.close(pty).await;
         }
     }
-    let ids = family
-        .iter()
-        .map(|process| process.id.clone())
-        .collect::<Vec<_>>();
-    let now = now_iso();
-    // A restart can swap in a fresh terminal until the row is closed; read
-    // each row's terminal as it closes, so a newer one goes too.
-    let current = db::connection(APP)?
-        .transaction(async |tx| {
-            let mut current = Vec::new();
-            for id in &ids {
-                tx.query(
-                    "update processes set status = 'closed', exited_at = coalesce(exited_at, ?),
-                       updated_at = ? where id = ?",
-                )
-                .bind(&now)
-                .bind(&now)
-                .bind(id)
-                .statement()
-                .await?;
-                tx.query(
-                    "update sessions set exited_at = coalesce(exited_at, ?) where process_id = ?",
-                )
-                .bind(&now)
-                .bind(id)
-                .statement()
-                .await?;
-                let pty: Option<Option<String>> = tx
-                    .query("select pty_process_id from processes where id = ?")
-                    .bind(id)
-                    .scalar()
-                    .await?;
-                current.push(pty.flatten());
-            }
-            Ok(current)
-        })
-        .await?;
     // Closing a process dismisses everything it asked for and frees the
     // todos it held.
     for id in &ids {
@@ -532,20 +527,82 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
         crate::context::todos::release_process_leases(id).await?;
     }
     changed(&[ChangeTopic::Workbench, ChangeTopic::Context]).await?;
-    for (process, pty) in family.iter().zip(current) {
-        if let Some(pty) = pty.filter(|pty| process.pty_process_id.as_ref() != Some(pty)) {
-            if let Err(error) = terminals.stop(&pty).await {
-                tracing::warn!(process_id = process.id, %error, "a restarted terminal would not stop");
-            }
-            terminals.close(&pty).await;
-        }
-        if process.status != "closed"
-            && let Some(pty) = &process.pty_process_id
-        {
-            terminals.close(pty).await;
-        }
-    }
     Ok(ClosedProcesses { closed: ids })
+}
+
+enum CloseBatch {
+    More(Vec<Row>),
+    Closed(Vec<Option<String>>),
+}
+
+async fn finish_close(ids: &[String]) -> laravel::Result<CloseBatch> {
+    let family_ids = serde_json::to_string(ids)?;
+    let now = now_iso();
+    db::connection(APP)?
+        .transaction(async |tx| {
+            // The same writer admits children and closes their parents. If a
+            // child joined while a host was stopping, stop it before closing
+            // any rows. Include closed children, which can have descendants.
+            let children = tx
+                .query(select_rows!(
+                    "where parent_process_id in (select value from json_each(?1))
+                       and id not in (select value from json_each(?1))"
+                ))
+                .bind(&family_ids)
+                .select_as::<Row>()
+                .await?;
+            if !children.is_empty() {
+                return Ok(CloseBatch::More(children));
+            }
+            tx.query(
+                "update processes set status = 'closed', exited_at = coalesce(exited_at, ?),
+                   updated_at = ? where id in (select value from json_each(?))",
+            )
+            .bind(&now)
+            .bind(&now)
+            .bind(&family_ids)
+            .statement()
+            .await?;
+            tx.query(
+                "update sessions set exited_at = coalesce(exited_at, ?)
+                 where process_id in (select value from json_each(?))",
+            )
+            .bind(&now)
+            .bind(&family_ids)
+            .statement()
+            .await?;
+            // A restart may have swapped terminals while the old one stopped.
+            let mut current = Vec::new();
+            for id in ids {
+                let pty: Option<Option<String>> = tx
+                    .query("select pty_process_id from processes where id = ?")
+                    .bind(id)
+                    .scalar()
+                    .await?;
+                current.push(pty.flatten());
+            }
+            Ok(CloseBatch::Closed(current))
+        })
+        .await
+}
+
+/// A close sees the child or this check rejects it in the writer transaction.
+pub(crate) async fn refuse_closed_parent(
+    tx: &mut AnyTransaction<'_>,
+    parent_process_id: &str,
+) -> laravel::Result<()> {
+    let status: Option<String> = tx
+        .query("select status from processes where id = ?")
+        .bind(parent_process_id)
+        .scalar()
+        .await?;
+    if status.as_deref().is_none_or(|status| status == "closed") {
+        return Err(laravel::abort_with(
+            StatusCode::CONFLICT,
+            format!("process {parent_process_id} has closed, so it can't start a child"),
+        ));
+    }
+    Ok(())
 }
 
 /// Stops the project's live Integrated agents and stops and forgets every

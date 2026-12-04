@@ -617,6 +617,9 @@ async fn register(plan: &Plan, identity: &str, name: &str) -> laravel::Result<Re
                     replacing.process_id.clone()
                 }
                 None => {
+                    if let Some(parent) = plan.parent_process_id.as_deref() {
+                        crate::processes::refuse_closed_parent(tx, parent).await?;
+                    }
                     let process_id = crate::processes::next_id(tx).await?;
                     tx.query(
                         "insert into processes (id, project_id, parent_process_id, kind, name, status,
@@ -900,6 +903,17 @@ async fn move_context(
         .await?;
     }
     Ok(())
+}
+
+/// Whether a launched agent's session ended while it started, as a close
+/// of its parent does.
+pub async fn ended_meanwhile(session_id: &str) -> laravel::Result<bool> {
+    let exited: Option<Option<String>> = db::connection(APP)?
+        .query("select exited_at from sessions where id = ?")
+        .bind(session_id)
+        .scalar()
+        .await?;
+    Ok(!matches!(exited, Some(None)))
 }
 
 /// The harness took the session: its native ID is the one to resume.

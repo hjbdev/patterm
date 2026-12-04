@@ -762,10 +762,24 @@ impl Agents {
             .bind(process_id)
             .scalar()
             .await?;
-        match session_id {
-            Some(session_id) => self.exited(&session_id, process_id, "stopped", None).await,
-            None => Ok(()),
+        let Some(session_id) = session_id else {
+            return Ok(());
+        };
+        self.exited(&session_id, process_id, "stopped", None)
+            .await?;
+        // End the rows first: a launch that installs its route after this
+        // stop will see the ended session when it starts following.
+        match laravel::resolve::<Harnesses>()
+            .await?
+            .stop(&session_id)
+            .await
+        {
+            Ok(()) => self.forget(&session_id),
+            Err(error) => {
+                tracing::debug!(%error, process = process_id, "the unfollowed agent could not be stopped");
+            }
         }
+        Ok(())
     }
 
     /// Stops an agent's CLI if a host still holds it, as when closing an

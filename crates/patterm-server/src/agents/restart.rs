@@ -231,8 +231,9 @@ async fn restart(
             return Err(error);
         }
     };
-    db::connection(APP)?
+    let transferred = db::connection(APP)?
         .transaction(async |tx| {
+            crate::processes::refuse_closed_parent(tx, &launched.process_id).await?;
             tx.query("update processes set parent_process_id = ? where parent_process_id = ?")
                 .bind(&launched.process_id)
                 .bind(process_id)
@@ -255,7 +256,11 @@ async fn restart(
             }
             Ok(())
         })
-        .await?;
+        .await;
+    if let Err(error) = transferred {
+        timers.release(&held).await?;
+        return Err(error);
+    }
     crate::search::reindex_session(&launched.session_id).await;
     timers
         .transfer_owner(&[process_id.to_owned()], &launched.process_id)
