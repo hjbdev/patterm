@@ -594,10 +594,28 @@ fn rows(value: &Value) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-// OpenCode times are epoch milliseconds.
+// OpenCode times are epoch milliseconds. They stay whole: through seconds
+// as a float, 1767225601123 ms came back as …122. A fraction is dropped, as
+// JavaScript's `Date` drops it.
 fn native_time(value: Option<&Value>) -> Option<SystemTime> {
-    let millis = value?.as_f64().filter(|millis| *millis > 0.0)?;
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs_f64(millis / 1000.0))
+    let value = value?;
+    let millis = match value.as_u64() {
+        Some(millis) => millis,
+        None => {
+            // Past any date JavaScript can hold, a time is not one.
+            let millis = value
+                .as_f64()
+                .filter(|millis| millis.is_finite() && (1.0..8.64e15).contains(millis))?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "checked to be a positive time above"
+            )]
+            let whole = millis.trunc() as u64;
+            whole
+        }
+    };
+    (millis > 0).then(|| SystemTime::UNIX_EPOCH + Duration::from_millis(millis))
 }
 
 // The subagent tool (alias task) reports the session it started in its
