@@ -1,23 +1,22 @@
 //! Keeps the assistant's and bots' saved memory current in their own
 //! conversations, so they never spend a tool call per message checking it.
-//! A port of `MemoryPushService.ts`, plus the Claude prompt hook's settings
-//! from `ClaudeStreamService.ts`.
+//! A port of `MemoryPushService.ts`. The Claude hook's settings are the
+//! host's (`patterm_harness::claude::memory_hook_settings`).
 //!
 //! Before each prompt the harness gets what changed since the
 //! conversation's last update, through its native hidden context: Claude's
 //! `UserPromptSubmit` hook file, Codex's injected items, OpenCode's memory
 //! entry. After a failed update it gets the whole current state. What each
-//! process received is kept in memory only: after a restart it gets the
-//! whole memory once more, which is always safe.
+//! process received is kept in memory only, and forgotten whenever a new
+//! session starts in it (launch, resume, restart, reconnect) or it ends, so
+//! its next update is the whole memory, which is always safe.
 
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::future::Future;
-use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::db;
-use serde_json::{Value, json};
 
 use super::{MemoryCaller, Role, pushed};
 use crate::database::APP_READ;
@@ -184,16 +183,4 @@ async fn push_caller(process_id: &str) -> laravel::Result<Option<MemoryCaller>> 
 /// conversations. Claude's hook runs in a POSIX shell.
 pub fn supported(harness: Option<&str>) -> bool {
     matches!(harness, Some("opencode" | "codex")) || (harness == Some("claude") && cfg!(unix))
-}
-
-/// The Claude `--settings` that add a `UserPromptSubmit` hook printing the
-/// memory the driver left at `hook_path`, at most once: renaming the file
-/// takes it, so a later prompt never repeats it.
-pub fn claude_hook_settings(hook_path: &Path) -> Value {
-    let path = hook_path.to_string_lossy();
-    let quoted = format!("'{}'", path.replace('\'', "'\\''"));
-    let command = format!(
-        "cat >/dev/null; f={quoted}; if mv \"$f\" \"$f.$$\" 2>/dev/null; then cat \"$f.$$\"; rm -f \"$f.$$\"; fi"
-    );
-    json!({ "hooks": { "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": command }] }] } })
 }
