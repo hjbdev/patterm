@@ -10,6 +10,7 @@
 
 pub mod activity;
 pub mod close_requests;
+pub mod listeners;
 pub mod text;
 
 use laravel::db;

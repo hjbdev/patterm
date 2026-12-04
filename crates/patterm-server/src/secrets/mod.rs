@@ -4,11 +4,10 @@
 //! ([`proxy`]), or a field in the agent's browser (M7's browser service,
 //! through [`browser_fill`]).
 //!
-//! The TypeScript server raised a "Needs a secret" notification and wrote
-//! `[secrets] ..` messages into the agent's conversation. Notifications and
-//! agent messages arrive with M4, so this module dispatches
-//! [`SecretRequested`], [`SecretSettled`] and [`SecretAgentMessage`] for
-//! M4's listeners instead.
+//! This module dispatches [`SecretRequested`], [`SecretSettled`] and
+//! [`SecretAgentMessage`]; `notifications::listeners` raises the "Needs a
+//! secret" notification and writes the `[secrets] ..` messages into the
+//! agent's conversation, as the TypeScript server did.
 
 pub mod proxy;
 pub mod runner;
@@ -991,7 +990,7 @@ fn check_values(kind: SecretKind, values: &SecretValues) -> laravel::Result<Valu
     }
 }
 
-/// Sends `[secrets] ..` text to an agent, which M4 delivers.
+/// Sends `[secrets] ..` text to an agent, through `notifications::listeners`.
 async fn message_agent(process_id: &str, text: String) {
     let sent = SecretAgentMessage {
         process_id: process_id.to_owned(),

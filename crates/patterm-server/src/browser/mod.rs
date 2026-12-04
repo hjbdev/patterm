@@ -4,10 +4,10 @@
 //! drive it over CDP; Patterm attaches only to stream what it shows, to pass
 //! on the user's input, and to type secrets the user allowed.
 //!
-//! The TypeScript server raised a "Needs you in its browser" notification
-//! and wrote `[browser] ..` messages into the agent's conversation. Both
-//! arrive with M4, so this module dispatches [`BrowserHelpRequested`],
-//! [`BrowserHelpSettled`] and [`BrowserAgentMessage`] for M4's listeners.
+//! This module dispatches [`BrowserHelpRequested`], [`BrowserHelpSettled`]
+//! and [`BrowserAgentMessage`]; `notifications::listeners` raises the
+//! "Needs you in its browser" notification and writes the `[browser] ..`
+//! messages into the agent's conversation, as the TypeScript server did.
 
 pub mod cdp;
 pub mod chrome;
@@ -1395,7 +1395,7 @@ async fn settle(process_id: &str) {
     }
 }
 
-/// Sends `[browser] ..` text to an agent, which M4 delivers.
+/// Sends `[browser] ..` text to an agent, through `notifications::listeners`.
 async fn message_agent(process_id: &str, text: String) {
     let sent = BrowserAgentMessage {
         process_id: process_id.to_owned(),

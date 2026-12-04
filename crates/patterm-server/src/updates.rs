@@ -721,9 +721,11 @@ impl Updates {
             .saturating_sub(ANNOUNCED_VERSIONS);
         record.notified_versions.drain(..excess);
         settings::update(record).await?;
-        // The owner's update notification arrives with notifications (M4).
         tracing::info!(%version, "updates.available");
-        Ok(())
+        let can_apply = self.state().await?.can_apply;
+        crate::events::UpdateAvailable { version, can_apply }
+            .dispatch()
+            .await
     }
 
     /// Installs `version`, the release the owner confirmed. A different one,

@@ -177,6 +177,13 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(agents::requests::pending_changed);
             events.listen(secrets::reap_on_change);
             events.listen(browser::reap_on_change);
+            events.listen(notifications::listeners::secret_requested);
+            events.listen(notifications::listeners::secret_settled);
+            events.listen(notifications::listeners::secret_agent_message);
+            events.listen(notifications::listeners::browser_help_requested);
+            events.listen(notifications::listeners::browser_help_settled);
+            events.listen(notifications::listeners::browser_agent_message);
+            events.listen(notifications::listeners::update_available);
         })
         .with_middleware(|middleware, _| {
             // The API takes JSON as sent: no trimming, no "" -> null.
