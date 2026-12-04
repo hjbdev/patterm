@@ -313,6 +313,23 @@ pub enum Delivery {
 pub type Deliver =
     Arc<dyn Fn(String, String) -> BoxFuture<'static, laravel::Result<Delivery>> + Send + Sync>;
 
+/// The Deliver seam as the TypeScript server's `App.ts` provided it: the
+/// message is typed into the agent and submitted, and only an uncertain
+/// prompt counts as uncertain; one held behind a turn counts as delivered.
+pub fn local_deliver() -> Deliver {
+    Arc::new(|process_id: String, text: String| {
+        Box::pin(async move {
+            Ok(
+                match crate::agent_messages::type_into(&process_id, &text, false).await? {
+                    crate::agent_messages::Typed::Uncertain => Delivery::Uncertain,
+                    crate::agent_messages::Typed::Sent
+                    | crate::agent_messages::Typed::Queued(_) => Delivery::Delivered,
+                },
+            )
+        })
+    })
+}
+
 /// A routine tool another host's agent called, within a local project.
 pub struct RoutineCall {
     pub host: PeerCaller,

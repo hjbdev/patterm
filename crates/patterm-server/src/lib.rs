@@ -160,7 +160,9 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(workbench::Workbench::default());
             app.instance(diffs::Diffs::default());
             app.instance(timers::Timers::default());
-            app.instance(pairing::Peers::default());
+            let peers = pairing::Peers::default();
+            peers.provide_deliver(cross_host::local_deliver());
+            app.instance(peers);
             app.instance(memory::review::MemoryReview::default());
             app.instance(memory::push::MemoryPush::default());
             // Each milestone's socket operations are added here.
