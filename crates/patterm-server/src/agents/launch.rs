@@ -218,6 +218,148 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
     }
 }
 
+/// Starts a hibernated agent's CLI again under its own session, MCP
+/// identity and conversation, with the settings it last saved (TypeScript
+/// `HarnessLauncher.wakeIntegrated`). A failed wake leaves the rows as they
+/// are: the agent stays hibernated.
+pub async fn wake(session_id: &str) -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct Row {
+        process_id: String,
+        project_id: String,
+        harness: String,
+        model: Option<String>,
+        reasoning: Option<String>,
+        service_tier: Option<String>,
+        cwd: Option<String>,
+        process_cwd: Option<String>,
+        worktree_id: Option<String>,
+        resume_id: Option<String>,
+        session_role: String,
+        bot_id: Option<String>,
+        mcp_identity: Option<String>,
+        display_name: Option<String>,
+        parent_process_id: Option<String>,
+        saved: Option<String>,
+    }
+    let row = db::connection(APP_READ)?
+        .query(
+            "select sessions.process_id, sessions.project_id, sessions.harness, sessions.model,
+               sessions.reasoning, sessions.service_tier, sessions.cwd, processes.cwd as process_cwd,
+               sessions.worktree_id, sessions.resume_id, sessions.session_role, sessions.bot_id,
+               sessions.mcp_identity, sessions.display_name, processes.parent_process_id,
+               json_extract(sessions.runtime_state, '$.saved') as saved
+             from sessions join processes on processes.id = sessions.process_id
+             where sessions.id = ? and sessions.exited_at is null and processes.status = 'running'",
+        )
+        .bind(session_id)
+        .select_one_as::<Row>()
+        .await?
+        .ok_or_else(|| unwakeable("it has ended".to_owned()))?;
+    let (Some(resume_id), Some(identity)) = (row.resume_id.clone(), row.mcp_identity.clone())
+    else {
+        return Err(unwakeable("it has no conversation to resume".to_owned()));
+    };
+    let harness = patterm_protocol::harnesses::HarnessId::parse(&row.harness)
+        .ok_or_else(|| unwakeable(format!("unknown harness: {}", row.harness)))?;
+    let executable = crate::harnesses::executable(harness)
+        .await?
+        .ok_or_else(|| unwakeable(format!("harness not available: {}", row.harness)))?;
+    let config = laravel::resolve::<ServerConfig>().await?;
+    let harnesses = laravel::resolve::<Harnesses>().await?;
+    let supervisor = laravel::resolve::<Supervisor>().await?;
+    let plan = Plan {
+        harness: row.harness.clone(),
+        executable,
+        model: row.model,
+        reasoning: row.reasoning,
+        service_tier: row.service_tier,
+        project_id: row.project_id,
+        worktree_id: row.worktree_id,
+        cwd: row
+            .cwd
+            .or(row.process_cwd)
+            .unwrap_or_else(|| "/".to_owned()),
+        actor_id: None,
+        parent_process_id: row.parent_process_id,
+        session_role: row.session_role,
+        bot_id: row.bot_id,
+        name: row.display_name,
+        resume: Some(Resume {
+            resume_id,
+            source_session_id: None,
+            reconnect_mcp: false,
+            restore_saved_settings: true,
+        }),
+        replacing: Some(Replacing {
+            process_id: row.process_id,
+        }),
+    };
+    let saved = row
+        .saved
+        .and_then(|saved| serde_json::from_str(&saved).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let files = SessionFiles::create(&config, session_id)
+        .map_err(|error| unwakeable(format!("the agent's files could not be written: {error}")))?;
+    let figures = crate::figures::enabled().await?;
+    let context = with_memory(
+        &plan,
+        context_for(&plan.session_role, &plan.project_id, &plan.harness, figures),
+    )
+    .await?;
+    let helper = Helper::of(&config);
+    let external = crate::mcp::external::delivery::launch_entries(
+        &plan.harness,
+        &helper.binary,
+        &helper.socket,
+        &files.identity_file(),
+        Path::new(&plan.cwd),
+    )
+    .await?;
+    let launch = assemble(&config, &plan, &files, &identity, &saved, context, external)?;
+    let info = harnesses
+        .start(
+            &supervisor,
+            Start {
+                session_id: session_id.to_owned(),
+                images: Some(config.transcript_images()),
+                launch,
+            },
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, session_id, "a hibernated agent's host would not start it");
+            unwakeable(match error {
+                crate::hosts::HostError::Refused(message) => message,
+                _ => "its host did not start it".to_owned(),
+            })
+        })?;
+    // Decided by the write: a session that ended while its CLI started
+    // keeps its end, and the CLI stops again.
+    let woken = db::connection(APP)?
+        .query(
+            "update sessions set resume_id = ?, runtime_state = json_set(
+               json_remove(coalesce(runtime_state, '{}'), '$.hibernatedAt'),
+               '$.hostKind', 'harness', '$.epoch', ?)
+             where id = ? and exited_at is null",
+        )
+        .bind(&info.native_id)
+        .bind(&info.epoch)
+        .bind(session_id)
+        .statement()
+        .await?;
+    if woken.rows_affected() == 0 {
+        if let Err(error) = harnesses.stop(session_id).await {
+            tracing::warn!(%error, session_id, "a woken agent whose session ended would not stop");
+        }
+        return Err(unwakeable("it has ended".to_owned()));
+    }
+    if let Some(saved) = &info.saved {
+        save_settings(session_id, saved).await?;
+    }
+    Ok(())
+}
+
 /// Each harness's launch, with Patterm's MCP server in its own form.
 fn assemble(
     config: &ServerConfig,
@@ -887,6 +1029,17 @@ fn system() -> Actor {
         kind: ActorKind::System,
         id: None,
     }
+}
+
+/// A wake that failed: the caller hears why, and the agent stays
+/// hibernated.
+fn unwakeable(reason: String) -> laravel::Error {
+    laravel::abort_with(
+        StatusCode::CONFLICT,
+        format!(
+            "The agent was hibernating and could not wake: {reason}. Its conversation is saved; try again, or restart the agent."
+        ),
+    )
 }
 
 fn failed(message: String) -> laravel::Error {

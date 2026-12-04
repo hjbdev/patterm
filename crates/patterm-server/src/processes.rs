@@ -659,6 +659,14 @@ pub async fn mark_all_stopped() -> laravel::Result<()> {
         .query("update processes set pty_process_id = null where pty_process_id is not null")
         .statement()
         .await?;
+    // Hibernated agents ended with the rest, as TS's stopAll had them.
+    db::connection(APP)?
+        .query(
+            "update sessions set runtime_state = json_remove(runtime_state, '$.hibernatedAt')
+             where json_extract(runtime_state, '$.hibernatedAt') is not null",
+        )
+        .statement()
+        .await?;
     Ok(())
 }
 

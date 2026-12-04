@@ -199,6 +199,19 @@ const HELD_SELECT: &str =
      from integrated_held_prompts";
 
 impl Agents {
+    /// The agent's send chain: prompts and turn commands go one at a time.
+    pub(super) fn send_chain(&self, process_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.ledger.chain(process_id)
+    }
+
+    /// Whether a prompt waits to go to the agent: held, or being flushed.
+    pub(super) async fn prompt_pending(&self, process_id: &str) -> laravel::Result<bool> {
+        if lock(&self.ledger.flushing).contains_key(process_id) {
+            return Ok(true);
+        }
+        Ok(next_held(process_id).await?.is_some())
+    }
+
     /// A new prompt ID: a bare UUID, the key Patterm stores, as the
     /// TypeScript server did. Each harness adapter puts it in its native
     /// form (OpenCode adds `msg_`).
@@ -383,6 +396,12 @@ impl Agents {
                 preserved.remove(process_id);
             }
         }
+        // A hibernated agent wakes first; one that can't never got the
+        // prompt, and the caller hears why.
+        if let Err(error) = self.ensure_awake(process_id).await {
+            lock(&self.preserved_attention).remove(process_id);
+            return Err(Failed::Rejected(error));
+        }
         let result = match self.session_of(process_id) {
             Some(session_id) => {
                 let harnesses = laravel::resolve::<crate::harness::Harnesses>()
@@ -517,6 +536,7 @@ impl Agents {
         let session_id = self.live(process_id)?;
         let chain = self.ledger.chain(process_id);
         let _sending = chain.lock().await;
+        self.ensure_awake(process_id).await?;
         let harnesses = laravel::resolve::<crate::harness::Harnesses>().await?;
         let compacting = matches!(&command, Command::Compact)
             || matches!(&command, Command::Command { name, .. } if name == "compact");

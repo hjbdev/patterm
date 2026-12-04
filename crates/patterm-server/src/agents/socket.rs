@@ -294,6 +294,13 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> laravel::Result<A
 impl Agents {
     /// The conversation with Patterm's held prompts in its queue.
     pub async fn conversation(&self, process_id: &str) -> laravel::Result<AgentConversation> {
+        // Opening a hibernated agent's conversation wakes it, as TS's
+        // controls read did. One that can't wake shows what it had.
+        if self.is_hibernated(process_id)
+            && let Err(error) = self.ensure_awake(process_id).await
+        {
+            tracing::warn!(%error, process = process_id, "a hibernated agent could not wake for its conversation");
+        }
         let subscribed = self.snapshot(process_id).await?;
         let mut snapshot = subscribed.snapshot;
         self.with_approvals(process_id, &mut snapshot).await;

@@ -14,6 +14,7 @@ pub mod context;
 pub mod delivery;
 pub mod files;
 pub mod finished;
+pub mod hibernation;
 pub mod launch;
 pub mod new_session;
 pub mod opencode;
@@ -69,6 +70,7 @@ pub struct Agents {
     /// the prompt reaches the harness, so a status it streams first keeps
     /// them too; dropped when the turn ends, as TS's `preservedAttention`.
     preserved_attention: Mutex<HashSet<String>>,
+    hibernation: hibernation::State,
 }
 
 impl Agents {
@@ -93,17 +95,22 @@ impl Agents {
         }
     }
 
-    /// Follows the sessions the hosts still hold after a restart, and ends
-    /// the agents whose sessions are gone.
+    /// Follows the sessions the hosts still hold after a restart, keeps
+    /// hibernated agents hibernated, and ends the agents whose sessions are
+    /// gone.
     pub async fn reconcile(self: &Arc<Self>, held: Vec<SessionInfo>) -> laravel::Result<()> {
         #[derive(db::FromRow)]
         struct Row {
             session_id: String,
             process_id: String,
+            harness: String,
+            hibernated: i64,
         }
         let live: Vec<Row> = db::connection(APP_READ)?
             .query(
-                "select sessions.id as session_id, sessions.process_id from sessions
+                "select sessions.id as session_id, sessions.process_id, sessions.harness,
+                   json_extract(sessions.runtime_state, '$.hibernatedAt') is not null as hibernated
+                 from sessions
                  join processes on processes.id = sessions.process_id
                  where sessions.exited_at is null and processes.status = 'running'
                    and processes.kind = 'agent' and sessions.interface_mode = 'integrated'",
@@ -117,11 +124,18 @@ impl Agents {
         for row in live {
             match held.get(&row.session_id) {
                 Some(info) if !info.ended => {
+                    // A hibernate whose stop never finished: it runs.
+                    if row.hibernated != 0 {
+                        hibernation::clear_hibernated(&row.session_id).await?;
+                    }
                     if let Err(error) = self.track(&row.session_id).await {
                         tracing::warn!(%error, session = %row.session_id, "a live agent could not be followed");
                     }
                 }
                 Some(info) => self.session_changed(info.clone()).await?,
+                None if row.hibernated != 0 => {
+                    self.restore_hibernated(&row.session_id, &row.process_id, &row.harness);
+                }
                 None => {
                     // The host and its native process are gone; the agent can
                     // be resumed from its conversation.
@@ -559,6 +573,7 @@ impl Agents {
         if let Some(followed) = lock(&self.sessions).remove(session_id) {
             lock(&self.processes).remove(&followed.process_id);
             lock(&self.preserved_attention).remove(&followed.process_id);
+            self.forget_hibernation(&followed.process_id);
         }
     }
 
@@ -598,9 +613,15 @@ impl Agents {
         })
     }
 
-    /// The conversation as its host holds it now.
+    /// The conversation as its host holds it now. A hibernated agent's is
+    /// what it was when it hibernated; reading it doesn't wake it.
     pub async fn snapshot(&self, process_id: &str) -> laravel::Result<Subscribed> {
         let session_id = self.live(process_id)?;
+        if let Some(hibernated) = self.hibernated_snapshot(process_id) {
+            return Ok(hibernated);
+        }
+        // Reading a conversation counts as using the agent, as in TS.
+        self.touch(process_id);
         laravel::resolve::<Harnesses>()
             .await?
             .snapshot(&session_id)
@@ -614,6 +635,9 @@ impl Agents {
         cursor: &str,
     ) -> laravel::Result<patterm_protocol::conversation::OlderPage> {
         let session_id = self.live(process_id)?;
+        if let Some(page) = self.hibernated_older(process_id) {
+            return Ok(page);
+        }
         laravel::resolve::<Harnesses>()
             .await?
             .older(&session_id, cursor)
@@ -621,9 +645,16 @@ impl Agents {
             .map_err(host_error)
     }
 
-    /// One driver call on a live agent.
+    /// One driver call on a live agent. A hibernated agent wakes for it,
+    /// except to be interrupted, which it can't be, or asked for a title.
     pub async fn command(&self, process_id: &str, command: Command) -> laravel::Result<Value> {
         let session_id = self.live(process_id)?;
+        if matches!(command, Command::Interrupt | Command::Title { .. })
+            && self.is_hibernated(process_id)
+        {
+            return Ok(Value::Null);
+        }
+        self.ensure_awake(process_id).await?;
         laravel::resolve::<Harnesses>()
             .await?
             .command(&session_id, command)
@@ -704,6 +735,11 @@ impl Agents {
     /// resumable. A host that refuses to stop leaves the agent running. An
     /// agent with no live session only has its rows ended.
     pub async fn stop(&self, process_id: &str) -> laravel::Result<()> {
+        // A hibernated agent has no CLI to stop. This waits for a hibernate
+        // or wake in flight, so the two never cross.
+        if let Some(session_id) = self.end_hibernation(process_id).await? {
+            return self.exited(&session_id, process_id, "stopped", None).await;
+        }
         if let Some(session_id) = self.session_of(process_id) {
             laravel::resolve::<Harnesses>()
                 .await?

@@ -197,6 +197,10 @@ async fn serve() -> anyhow::Result<u8> {
                 laravel::task::spawn(std::sync::Arc::clone(&agents).run(frames));
             }
             agents.reconcile(held).await?;
+            // Hibernated agents are known only once reconciled.
+            laravel::task::spawn(patterm_server::agents::hibernation::run(
+                std::sync::Arc::clone(&agents),
+            ));
             // Turns running before this start count from their last change.
             patterm_server::notifications::activity::resume_turns().await?;
             Ok::<_, laravel::Error>(())
