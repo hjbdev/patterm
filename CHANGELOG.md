@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Rust Linux release now has a signed first-install and update path: `install-rust.sh` verifies the signed manifest and package, switches `<home>/current` with a recorded previous version, renders and restarts only `patterm.service`, and can roll back with `--rollback`. `package-rust.sh` includes the installer, signing key and launcher without Node or Electron, and a manual `release-rust.yml` builds and signs the artefacts.
 - The Rust server's Conversation history settings let the signed-in owner install or cancel the local semantic search model, follow download and indexing progress, and turn semantic search on once the verified model is installed.
 - The M8 app importer now also checks a nonzero source assistant_inbox AUTOINCREMENT high-water against the authenticated report’s Carry digest, equal counts and sequence expectation when reusing Verified/Published output, while zero-water historical reuse stays valid.
 - The M8 app importer now reruns its hard Focus-source checks under the source lock when reusing an authenticated Verified or Published staging/output, so a report written before those checks cannot publish an ambiguous claim or a legacy `focusDigestId` held marker. Ordinary reuse remains unchanged.
@@ -24,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Settings › About's update approval now carries the exact signed package digest as well as the version. The Rust server downloads that package, verifies it against the signed manifest and approved digest, stages the exact bytes privately, and only then runs the release installer; a reissued package with another digest needs a fresh review.
 - On desktop, the far-left project dock is now a rail of three modes that the sidebar follows. **Threads** lists every shown project's agents (formerly All agents) and badges how many need you. **Bots** lists the bots with their latest line. **Projects** shows the project you're in: its name opens a searchable project switcher, then its pages (Worktrees, History, Todos, Scratchpads, Media) and its threads. Projects without logos are now named in the switcher rather than shown as bare letter icons. The chosen mode is remembered on each device.
 - Background processes (such as dev servers) no longer mark an idle agent or process as working in the sidebar, status icons, or project overview.
 - All agents now groups the sidebar by day of last activity (Today, Yesterday, Previous 7 days, Previous 30 days, then by month), with each day's agents kept together by project. Each row shows its project's logo in place of the status ring, circled by the working spinner while the agent works. Days fold, and a folded day shows its projects and how many agents need you. Today, Yesterday and the newest day start open. The view option is now **Group by day and project**, and replaces the per-project headings and their hover **+**.
