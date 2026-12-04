@@ -157,7 +157,9 @@ fn now_ms() -> i64 {
 }
 
 /// A deletion changes history rows without moving the usage marker, so the
-/// usage and alert attribution caches must not outlive it.
+/// usage and alert attribution caches must not outlive it. The combined
+/// history branch's `RemoveProject` job must call this after its purge and
+/// before deleting app records.
 async fn forget_usage_history() {
     if let Ok(usage) = laravel::resolve::<crate::usage::Usage>().await {
         usage.invalidate_history();

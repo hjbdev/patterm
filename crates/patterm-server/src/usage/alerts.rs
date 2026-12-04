@@ -100,14 +100,27 @@ async fn check_limits(
             let Some(reason) = runaway(thread, now) else {
                 continue;
             };
+            // Compare the fresh history row with the cached attribution. A
+            // later import can link an unlinked thread, or move it, without
+            // changing its usage rows or the cache marker.
+            let fresh = match history
+                .reader()
+                .conversation_project(&thread.conversation_id)
+                .await
+            {
+                Ok(Some(project)) => project,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::debug!(%error, conversation = %thread.conversation_id, "a runaway alert's conversation could not be checked");
+                    continue;
+                }
+            };
+            if fresh.as_deref() != thread.project_id.as_deref() {
+                continue;
+            }
             let key = dedupe_key(limit, &history_window.start, thread);
-            let project_id = thread.project_id.clone();
-            let admitted = admission(
-                history.clone(),
-                project_id.clone(),
-                thread.conversation_id.clone(),
-                key.clone(),
-            );
+            let project_id = fresh;
+            let admitted = admission(project_id.clone(), key.clone());
             let title = title(limit, thread);
             let body = describe(limit, thread, reason, now);
             let mut input = Raise::new(NotificationSource::System, NotificationKind::Attention);
@@ -136,14 +149,10 @@ async fn check_limits(
 }
 
 /// The alert's tenant, dedupe and opt-in, checked on the writer transaction
-/// that inserts it. A cache can still name a deleted conversation or project;
-/// that candidate is skipped rather than becoming a global notice.
-async fn admission(
-    history: Arc<History>,
-    project: Option<String>,
-    conversation: String,
-    key: String,
-) -> laravel::Result<bool> {
+/// that inserts it. Fresh history has already confirmed the project; a
+/// scoped project deleted since is skipped rather than becoming a global
+/// notice.
+async fn admission(project: Option<String>, key: String) -> laravel::Result<bool> {
     if !settings::read_on::<UsagePlanSettings>(APP)
         .await?
         .runaway_alerts
@@ -165,16 +174,7 @@ async fn admission(
         .bind(&key)
         .scalar()
         .await?;
-    if found.is_some() {
-        return Ok(false);
-    }
-    // A project-less conversation can be valid; only skip when history no
-    // longer has the conversation at all.
-    Ok(history
-        .reader()
-        .find_conversation(&conversation)
-        .await?
-        .is_some())
+    Ok(found.is_none())
 }
 
 fn runaway(thread: &QuotaThread, now: i64) -> Option<Reason> {

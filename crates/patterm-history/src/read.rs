@@ -11,6 +11,9 @@ use ts_rs::TS;
 use crate::redact::Redactor;
 use crate::{Result, prose};
 
+/// Admission checks must not wait behind a long search on the shared pool.
+const PROJECT_LOOKUP_TIMEOUT: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export_to = "history.ts")]
@@ -382,6 +385,22 @@ impl Reader {
         let mut snapshot = self.pool.begin().await?;
         crate::codec::set_deadline(&mut snapshot, Some(self.search_timeout)).await?;
         Ok(snapshot)
+    }
+
+    /// A conversation's current project only, with no message count or other
+    /// columns. Bounded so admission never waits behind a long search.
+    pub async fn conversation_project(&self, id: &str) -> Result<Option<Option<String>>> {
+        let lookup = async {
+            let mut connection = self.pool.acquire().await?;
+            sqlx::query_scalar("select project_id from conversations where id = ?")
+                .bind(id)
+                .fetch_optional(&mut *connection)
+                .await
+        };
+        match tokio::time::timeout(PROJECT_LOOKUP_TIMEOUT, lookup).await {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(crate::Error::SearchTimeout),
+        }
     }
 
     pub async fn find_conversation(&self, id: &str) -> Result<Option<Conversation>> {
