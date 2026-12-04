@@ -42,7 +42,12 @@ fn walk(
     let directory = root.join(prefix);
     let mut names: Vec<String> = std::fs::read_dir(&directory)
         .with_context(|| format!("reading {}", directory.display()))?
-        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .map(|entry| {
+            entry?
+                .file_name()
+                .into_string()
+                .map_err(|_| std::io::Error::other("a manifest entry is not valid UTF-8"))
+        })
         .collect::<Result<_, _>>()?;
     names.sort();
     let default = manifest::MIXED
@@ -56,6 +61,9 @@ fn walk(
             format!("{prefix}/{name}")
         };
         if manifest::MIXED.iter().any(|(mixed, _)| *mixed == path) {
+            if !std::fs::symlink_metadata(root.join(&path))?.is_dir() {
+                bail!("{} must be a real directory", root.join(&path).display());
+            }
             walk(root, &path, planned, unknown)?;
         } else if let Some(plan) = manifest::file(&path).or(default) {
             planned.push((path, plan));

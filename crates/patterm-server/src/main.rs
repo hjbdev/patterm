@@ -452,8 +452,8 @@ const IMPORT_USAGE: &str = "usage: patterm-server import SOURCE TARGET [--reserv
      \x20      patterm-server import SOURCE TARGET --cutover --ts-stopped [--swap]  (the live data directory, M8 runbook)";
 
 /// `import`: imports a stopped TypeScript data directory into TARGET, which
-/// must not exist, and prints the report as JSON. With `--swap`, the live
-/// directory is moved aside and TARGET put in its place.
+/// must not exist for a fresh import. With `--swap`, the live directory is
+/// atomically exchanged with the verified output.
 async fn import(args: Vec<String>) -> anyhow::Result<()> {
     let mut paths = Vec::new();
     let mut options = patterm_server::import::Options {

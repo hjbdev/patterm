@@ -6,29 +6,53 @@ the swap, is a later phase of the same command.
 
 ```sh
 patterm-server import SOURCE_DIR TARGET_DIR [--reserve-gib N] [--rehearsal]
-patterm-server import --cutover --ts-stopped --swap   # live data directory only
+patterm-server import SOURCE_DIR TARGET_DIR --cutover --ts-stopped --swap
 ```
 
 ## Safety
 
-- **Source:** read only, from `mode=ro` connections. The importer holds the
-  source's `runtime.lock.db` for the whole run, by the TypeScript
-  `ApplicationLock` protocol, so a TS server that is still running makes it
-  fail and one can't start mid-import. That lock file is the only thing
-  written in the source directory.
-- **Live directory:** the command refuses if either directory resolves to the
-  configured data directory (default `~/.local/share/patterm-server`). It
-  goes ahead only with `--cutover --ts-stopped`, the flags the runbook will
-  use. A source that holds plaintext secrets is never copied anywhere except
-  the staging directory, created with mode 0700.
-- **Staging:** writes go to `TARGET_DIR.partial/`, under
-  `TARGET_DIR.import-lock`. An fsynced phase marker records each step:
-  `staging`, then `verified`, then `published`, then `swapped`. A run that
-  finds `staging` left behind discards it and starts again. At `verified` or
-  later, the run picks up from the next step.
-- **Publishing:** a rename that does not replace an existing target, followed
-  by an fsync of the parent directory. The free-disk reserve is checked
-  before every write transaction.
+- **Source.** The databases are opened read-only. The Linux importer holds an
+  open-file-description write lock on `runtime.lock.db` throughout the run.
+  It conflicts with the SQLite locks taken by both servers. The importer
+  writes the runtime lock directly. SQLite may update its shared-memory
+  coordination file while reading.
+- **Paths.** The configured live tree needs `--cutover --ts-stopped`. The
+  importer checks source and target against the derived staging and sidecar
+  paths, including their resolved parents. A partial directory without a
+  matching durable ownership marker is preserved. An interrupted, owned
+  stage is cleared and rebuilt in its private directory.
+- **Verification and publication.** The marker records the canonical source
+  path, source and output directory identities, and SHA-256 fingerprints of
+  the import inputs, output and report. Database inputs include WAL bytes;
+  SQLite shared-memory files and manifest entries deliberately skipped at
+  import are outside the source fingerprint. Symlinks in copied assets are
+  fingerprinted by their link targets. A retry verifies these pins under the
+  source runtime lock. Publication renames the verified staging into an empty
+  target pathname and fsyncs its parent. If the rename already happened, the
+  importer recognises the verified tree at the target and records publication.
+- **Activation.** `--swap` requires the live source and an output without
+  seams. It checks that the paths are on one Linux mount and reserves an
+  unused backup name beside live. A durable `swapping` marker pins the backup
+  path and the lock inode. The importer links the original empty runtime
+  lock into the output and fsyncs a temporary invalid SQLite header on that
+  inode. The
+  old and replacement trees then share the blocked lock, including for a
+  TypeScript process that opened it just before the importer acquired it.
+  The importer moves the output to the reserved backup name and atomically
+  exchanges it with live. The original source ends up at the backup name.
+  Both server versions remain blocked until the rename and the `swapped`
+  marker are durable. The importer then returns the same inode to an empty
+  SQLite lock file. Keep the TypeScript service stopped throughout cutover.
+- **Recovery.** Rerun with the original arguments. The importer identifies
+  the source and output by their recorded identities, wherever the exchange
+  left them. Recovery refuses changed inputs, changed output or unexpected
+  occupants. If a crash left the lock blocked after writing `swapped`, the
+  importer verifies both snapshots before unblocking it. Older markers
+  without identity pins and staging created before its ownership marker
+  became durable require manual inspection. Preserve those paths and use a
+  fresh target for another import.
+
+The free-disk reserve is checked before each write transaction.
 
 ## Shared pieces
 

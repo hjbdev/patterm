@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, TypeInfo, ValueRef};
@@ -214,6 +214,28 @@ pub fn publish_database(staging: &Path, target: &Path) -> Result<()> {
 /// Renames `from` to `to`, failing rather than replacing anything at `to`,
 /// then fsyncs both parents.
 pub fn rename_no_replace(from: &Path, to: &Path) -> Result<()> {
+    rename_durable(from, to, rename_noreplace)
+}
+
+/// Atomically exchanges two existing paths and syncs their parents.
+pub fn exchange(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    return rename_durable(from, to, |from, to| {
+        rename_at2(from, to, libc::RENAME_EXCHANGE)
+    });
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        let _ = (from, to);
+        Err(refused("atomic directory exchange needs Linux renameat2"))
+    }
+}
+
+fn rename_durable(
+    from: &Path,
+    to: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
     let failed = |error: std::io::Error| {
         refused(format!(
             "could not move {} to {}: {error}",
@@ -221,7 +243,7 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> Result<()> {
             to.display()
         ))
     };
-    rename_noreplace(from, to).map_err(failed)?;
+    rename(from, to).map_err(failed)?;
     sync_dir(parent(to))?;
     if parent(from) != parent(to) {
         sync_dir(parent(from))?;
@@ -231,6 +253,11 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> Result<()> {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_at2(from, to, libc::RENAME_NOREPLACE)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rename_at2(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let path = |p: &Path| {
         std::ffi::CString::new(p.as_os_str().as_bytes())
@@ -245,7 +272,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
             from.as_ptr(),
             libc::AT_FDCWD,
             to.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            flags,
         )
     };
     if status == 0 {
@@ -265,31 +292,11 @@ fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
-/// Where a directory import has got to, kept in `<target>.import-phase`.
-/// Each phase is written durably before the step it names begins
-/// (`Swapping`) or after the step it names has finished (the rest), so a
-/// crash leaves a marker that says what to resume or discard.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "snake_case")]
-pub enum Phase {
-    /// `<target>.partial` is being built; a new run discards it.
-    Staging,
-    /// `<target>.partial` passed every check; publishing renames it.
-    Verified,
-    /// `<target>` holds the finished import.
-    Published,
-    /// The live directory is moving to `backup` and `<target>` into its
-    /// place.
-    Swapping { live: PathBuf, backup: PathBuf },
-    /// `live` is the import and `backup` the TypeScript directory.
-    Swapped { live: PathBuf, backup: PathBuf },
-}
-
 pub fn phase_path(target: &Path) -> PathBuf {
     sidecar(target, ".import-phase")
 }
 
-pub fn read_phase(target: &Path) -> Result<Option<Phase>> {
+pub fn read_phase<T: serde::de::DeserializeOwned>(target: &Path) -> Result<Option<T>> {
     let path = phase_path(target);
     match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -305,7 +312,7 @@ pub fn read_phase(target: &Path) -> Result<Option<Phase>> {
 
 /// Replaces the marker durably: a new file, fsynced, renamed over the old
 /// one, and the directory fsynced.
-pub fn write_phase(target: &Path, phase: &Phase) -> Result<()> {
+pub fn write_phase(target: &Path, phase: &impl Serialize) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = phase_path(target);

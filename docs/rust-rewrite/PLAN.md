@@ -434,10 +434,13 @@ Secrets and voice notes (M0.6, M0.7):
    goldens match. Also check an already-deleted native conversation, an
    incremental scan, an expired timer, a pending native submit, an existing
    sealed secret and a locally stored image.
-5. **Swap:** move `~/.local/share/patterm-server` to
-   `~/.local/share/patterm-server.ts-backup-<date>`, then move staging into
-   place, behind an fsynced phase marker so a crash at any point resumes or
-   rolls back. The live path never changes.
+5. **Swap:** verify the pinned source snapshot and published output. Check
+   that the paths share a Linux mount and reserve a unique backup name beside
+   live. Block both trees through the shared SQLite runtime-lock inode, place
+   the output at the backup name and atomically exchange it with the live
+   directory. Fsync the exchange and the completed phase before restoring
+   normal SQLite locking on that same inode. The source remains at the backup
+   name. Retry by identity after an interruption. See [IMPORT.md](IMPORT.md).
 6. **Install** the Rust systemd units and start the server.
 7. **Check:** peer v3 reconnects without re-pairing; `host_identity`,
    `paired_hosts`, `peer_grants`, `project_links`, `peer_messages` and remote
@@ -447,8 +450,9 @@ Secrets and voice notes (M0.6, M0.7):
 9. **Delete** the TS backend, Electron and the bundled Node from the repo and
    the release.
 
-Rollback: stop the Rust server and swap the backup directory back. Never run
-the TS server against the Rust data directory.
+Rollback: stop the Rust server, then atomically exchange the live and backup
+directories. Start the TypeScript server only with the original directory
+restored at the live path.
 
 Rehearse the whole sequence on each host first; budget 25 minutes for the
 history import (M0.5 projects 13–18). If a build ever fails embedding parity,
@@ -553,6 +557,24 @@ Earlier concerns, still standing:
 | Peer v2 compatibility | Rejected: v3, hosts upgrade together. |
 | OpenCode never sees memory tools (no identity in its catalogue) | Kept: a bug, fixed in M5. |
 | macOS and Windows wait | Kept. See Platforms. |
+
+### App importer review at `c29bd3de`
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 | Derived path aliases could delete the source or unowned staging | **Kept.** Check resolved path containment and directory identities. A staging marker must match both the directory and its ownership token before anything is cleared. |
+| 2 | Reuse or swap could activate an older import or another source or output | **Kept.** Pin the source path and source/output directory identities, input/output fingerprints and report digest. Reverify before reuse and during interrupted activation. |
+| 3 | A publication rename before the `published` marker stranded retries | **Kept.** Recognise the verified output at either legal pathname and sync publication before recording it. |
+| 4 | Cross-filesystem activation could strand the live pathname | **Kept.** Check mount IDs and backup placement before relocation. Reserve the unused sibling with a no-replace rename before exchanging it with live. |
+| 5 | The old runtime-lock inode stopped guarding the live pathname | **Kept.** The live pathname stays present through the atomic exchange. Both trees share the original runtime-lock inode, with a durable SQLite startup block until the exchange is recorded. A Rust-only flag was rejected because deployed TypeScript does not read it. |
+| — | Pending push, pairing and other schema transforms, and a real cutover | **Out of scope.** This round hardens and rehearses the app importer on synthetic fixtures. |
+
+The file and lock assumptions were checked using temporary directories and
+synthetic TypeScript migrations. The importer was killed at actual rename
+and marker boundaries. A separate Node SQLite process used the deployed
+`BEGIN EXCLUSIVE` protocol, including with a connection opened before the
+exchange. The filesystem refusal was exercised using directories on two
+mounts.
 
 ## Open questions
 

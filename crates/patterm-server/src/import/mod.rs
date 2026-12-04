@@ -1,39 +1,29 @@
 //! `patterm-server import`: turns a stopped TypeScript data directory into
 //! a Rust one (PLAN M8 steps 4–5, IMPORT.md).
 //!
-//! The import is built at `<target>.partial`, under `<target>.import-lock`,
-//! and its progress is kept in the fsynced `<target>.import-phase`:
-//!
-//! - `staging`: building `.partial`. A new run discards it and starts again.
-//! - `verified`: `.partial` passed every check; publishing comes next.
-//! - `published`: `<target>` holds the import.
-//! - `swapping`: the live directory is moving aside and `<target>` into its
-//!   place. A new run finishes whichever rename is left.
-//! - `swapped`: done.
-//!
-//! The source is only read, except its `runtime.lock.db`, which the import
-//! holds by the TypeScript server's protocol for the whole run: a server
-//! still running makes the import fail, and none can start during it.
-//! The live data directory is refused unless `--cutover --ts-stopped` are
-//! given, and the swap needs `--swap` as well.
-
 pub mod app;
 pub mod files;
 mod legacy;
 pub mod manifest;
 pub mod report;
+mod snapshot;
+mod swap;
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 use laravel::db::sqlx::Connection as _;
 use laravel::db::sqlx::sqlite::SqliteConnection;
-use patterm_staging::{Phase, read_phase, rename_no_replace, sidecar, write_phase};
+use patterm_staging::{phase_path, read_phase, rename_no_replace, sidecar, write_phase};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use snapshot::{Identity, Snapshot, directory, metadata};
+use swap::{LOCK_NAME, SourceLock, Swap};
 
 use crate::access::ServerAccess;
 use crate::config::ServerConfig;
-use crate::runtime_lock::RuntimeLock;
 use crate::secrets::vault::Vault;
 use report::Report;
 
@@ -57,149 +47,273 @@ pub struct Options {
     pub swap: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum Marker {
+    Staging {
+        source: PathBuf,
+        source_tree: Identity,
+        tree: Identity,
+        owner: String,
+    },
+    Verified {
+        verified: Verified,
+    },
+    Published {
+        verified: Verified,
+    },
+    Swapping {
+        verified: Verified,
+        swap: Swap,
+    },
+    Swapped {
+        verified: Verified,
+        swap: Swap,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Verified {
+    source_path: PathBuf,
+    source: Snapshot,
+    output: Snapshot,
+    report_hash: [u8; 32],
+}
+
+const OWNER_FILE: &str = ".import-owner";
+
 pub async fn run(options: Options) -> anyhow::Result<Report> {
     let started = Instant::now();
-    // The source is missing while a swap is interrupted between its renames.
-    let source = std::fs::canonicalize(&options.source).or_else(|_| resolve(&options.source))?;
+    let source = fs::canonicalize(&options.source)?;
     let target = resolve(&options.target)?;
-    // The live directory may not exist on a fresh host; only compared.
-    let live = resolve(&options.live).or_else(|_| std::path::absolute(&options.live))?;
+    let live_path = resolve(&options.live).or_else(|_| std::path::absolute(&options.live))?;
+    let live = fs::canonicalize(&live_path).unwrap_or_else(|_| live_path.clone());
     check_flags(&options, &source, &target, &live)?;
+    ensure!(
+        !options.swap || live_path == live,
+        "an atomic swap requires the live pathname to be a real directory"
+    );
 
+    let partial = sidecar(&target, ".partial");
+    let phase = phase_path(&target);
+    let lock = sidecar(&target, ".import-lock");
+    let report_path = report_path(&target);
+    let phase_next = sidecar(&phase, ".next");
+    let source_tree = directory(&source)?.context("SOURCE must be a directory")?;
+    for path in [&target, &partial] {
+        ensure!(
+            !directories_overlap(&source, path)?,
+            "SOURCE overlaps {}",
+            path.display()
+        );
+    }
+    for path in [&lock, &phase, &phase_next, &report_path] {
+        ensure!(
+            !paths_overlap(&source, path),
+            "SOURCE overlaps {}",
+            path.display()
+        );
+        check_sidecar(path)?;
+    }
+    ensure!(
+        options.cutover && options.ts_stopped || !directories_overlap(&partial, &live)?,
+        "{} overlaps the live data directory",
+        partial.display()
+    );
+
+    if options.swap {
+        swap::check_placement(&live, &target)?;
+    }
     let _lock = patterm_staging::lock(&target)?;
-    if let Some(Phase::Swapping {
-        live: swapping,
-        backup,
-    }) = read_phase(&target)?
-    {
-        return resume_swap(&options, &target, &live, &swapping, &backup, started).await;
-    }
-    if !source.is_dir() {
-        bail!("{} isn't a directory", source.display());
-    }
-    // Held until the run ends, swap included.
-    let source_lock = RuntimeLock::acquire(&source).await.with_context(|| {
-        format!(
-            "{} is in use. Stop the TypeScript server and its host units first",
-            source.display()
-        )
-    })?;
-    let mut report = match read_phase(&target)? {
-        None | Some(Phase::Staging) => {
-            if std::fs::symlink_metadata(&target).is_ok() {
-                bail!("{} already exists", target.display());
-            }
-            let mut report = Report {
-                source: source.display().to_string(),
-                target: target.display().to_string(),
-                rehearsal: options.rehearsal,
-                started_at: crate::time::now_iso(),
-                ..Report::default()
+    let marker = read_phase::<Marker>(&target)?;
+    let report = match marker {
+        Some(Marker::Swapping { verified, swap }) => {
+            finish_swap(&options, &source, &target, &live, &verified, &swap, false)?
+        }
+        Some(Marker::Swapped { verified, swap }) => {
+            finish_swap(&options, &source, &target, &live, &verified, &swap, true)?
+        }
+        marker => {
+            let fresh = marker.is_none();
+            let verified_state = match &marker {
+                Some(Marker::Verified { verified } | Marker::Published { verified }) => {
+                    Some(verified)
+                }
+                _ => None,
             };
-            build(&options, &source, &target, &mut report).await?;
-            publish(&target)?;
-            report
-        }
-        Some(Phase::Verified) => {
-            let report = load_report(&target)?;
-            publish(&target)?;
-            report
-        }
-        Some(Phase::Published) => load_report(&target)?,
-        Some(Phase::Swapped { .. }) => load_report(&target)?,
-        Some(Phase::Swapping { .. }) => bail!("the swap marker changed during the run"),
-    };
-    if options.swap && !matches!(read_phase(&target)?, Some(Phase::Swapped { .. })) {
-        if report.rehearsal || !report.seams.is_empty() {
-            bail!(
-                "{} came from a rehearsal, which leaves seams out; it can't be swapped in",
-                target.display()
+            if let Some(verified) = verified_state {
+                ensure!(
+                    verified.source_path == source && verified.source.tree == source_tree,
+                    "SOURCE does not match the recorded import"
+                );
+            }
+            if let Some(Marker::Staging {
+                source: staged_source,
+                source_tree: staged_tree,
+                ..
+            }) = &marker
+            {
+                ensure!(
+                    *staged_source == source && *staged_tree == source_tree,
+                    "SOURCE does not own this staging"
+                );
+            }
+            if fresh {
+                ensure!(
+                    metadata(&partial)?.is_none(),
+                    "{} is unowned staging",
+                    partial.display()
+                );
+                ensure!(
+                    metadata(&report_path)?.is_none(),
+                    "{} already exists",
+                    report_path.display()
+                );
+            }
+            if verified_state.is_none() {
+                ensure!(
+                    directory(&target)?.is_none(),
+                    "{} already exists",
+                    target.display()
+                );
+            }
+            let source_lock = SourceLock::acquire(&source, fresh)?;
+            source_lock.require_unblocked()?;
+            let published = matches!(&marker, Some(Marker::Published { .. }));
+            let reusing = verified_state.is_some();
+            let (verified, report) = if let Some(verified) = verified_state {
+                verified.source.verify(&source, true)?;
+                (verified.clone(), load_report(&target, verified)?)
+            } else {
+                build(&options, &source, &target, &partial, marker).await?
+            };
+            let output = match (directory(&partial)?, directory(&target)?) {
+                (Some(tree), None) if !published && tree == verified.output.tree => &partial,
+                (None, Some(tree)) if tree == verified.output.tree => &target,
+                _ => bail!("the staging and target directories do not match the verified import"),
+            };
+            ensure!(
+                metadata(&output.join(LOCK_NAME))?.is_none(),
+                "the verified output already has a runtime lock"
             );
+            if reusing {
+                verified.output.verify(output, false)?;
+            }
+            if !published {
+                if output == &partial {
+                    rename_no_replace(&partial, &target)?;
+                }
+                // Also makes a publish inferred on retry durable before recording it.
+                patterm_staging::sync_dir(target.parent().context("TARGET has no parent")?)?;
+                write_phase(
+                    &target,
+                    &Marker::Published {
+                        verified: verified.clone(),
+                    },
+                )?;
+            }
+            if options.swap {
+                ensure!(
+                    !report.rehearsal && report.seams.is_empty(),
+                    "a rehearsal can't be swapped in"
+                );
+                let swap = Swap::start(&live, &target, &source_lock)?;
+                write_phase(
+                    &target,
+                    &Marker::Swapping {
+                        verified: verified.clone(),
+                        swap: swap.clone(),
+                    },
+                )?;
+                swap.finish(&live, &target, &verified, false, Some(&source_lock))?;
+            }
+            report
         }
-        swap(&target, &live)?;
-    }
-    source_lock.release().await;
-    report.phase = match read_phase(&target)? {
-        Some(Phase::Swapped { .. }) => "swapped",
-        _ => "published",
-    }
-    .into();
-    report.seconds = started.elapsed().as_secs_f64();
-    Ok(report)
+    };
+    Ok(Report {
+        phase: if options.swap { "swapped" } else { "published" }.into(),
+        seconds: started.elapsed().as_secs_f64(),
+        ..report
+    })
 }
 
-/// Finishes a swap a crash interrupted, holding the TypeScript directory's
-/// runtime lock wherever the first rename left it.
-async fn resume_swap(
+fn finish_swap(
     options: &Options,
+    source: &Path,
     target: &Path,
     live: &Path,
-    swapping: &Path,
-    backup: &Path,
-    started: Instant,
+    verified: &Verified,
+    swap: &Swap,
+    committed: bool,
 ) -> anyhow::Result<Report> {
-    if !options.swap {
-        bail!(
-            "a swap of {} was interrupted; finish it with --cutover --ts-stopped --swap",
-            swapping.display()
-        );
-    }
-    if swapping != live {
-        bail!(
-            "the interrupted swap was of {}, not {}",
-            swapping.display(),
-            live.display()
-        );
-    }
-    let typescript = if backup.exists() { backup } else { swapping };
-    let lock = RuntimeLock::acquire(typescript)
-        .await
-        .with_context(|| format!("{} is in use", typescript.display()))?;
-    finish_swap(target, swapping, backup)?;
-    lock.release().await;
-    let mut report = load_report(target)?;
-    report.phase = "swapped".into();
-    report.seconds = started.elapsed().as_secs_f64();
+    ensure!(
+        options.swap && verified.source_path == source,
+        "finish the recorded swap with the original SOURCE and --cutover --ts-stopped --swap"
+    );
+    let report = load_report(target, verified)?;
+    swap.finish(live, target, verified, committed, None)?;
     Ok(report)
 }
 
-/// An absolute path without resolving its last component, which may not
-/// exist yet.
+/// Canonicalise the parent while preserving a possibly absent leaf.
 fn resolve(path: &Path) -> anyhow::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
         bail!("{} has no parent directory", path.display());
     };
     let parent =
-        std::fs::canonicalize(parent).with_context(|| format!("reading {}", parent.display()))?;
+        fs::canonicalize(parent).with_context(|| format!("reading {}", parent.display()))?;
     Ok(parent.join(name))
 }
 
-fn check_flags(options: &Options, source: &Path, target: &Path, live: &Path) -> anyhow::Result<()> {
-    if options.swap && !(options.cutover && options.ts_stopped) {
-        bail!("--swap replaces the live data directory; it needs --cutover and --ts-stopped too");
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+fn directories_overlap(left: &Path, right: &Path) -> anyhow::Result<bool> {
+    if paths_overlap(left, right) {
+        return Ok(true);
     }
-    if options.swap && options.rehearsal {
-        bail!("a rehearsal leaves seams out, so it can't be swapped in");
+    for (root, child) in [(left, right), (right, left)] {
+        if let Some(tree) = directory(root)? {
+            for ancestor in child.ancestors() {
+                if directory(ancestor)? == Some(tree) {
+                    return Ok(true);
+                }
+            }
+        }
     }
-    let live_real = std::fs::canonicalize(live).unwrap_or_else(|_| live.to_owned());
-    let touches_live = source == live_real
-        || target.starts_with(&live_real)
-        || live_real.starts_with(target)
-        || source.starts_with(&live_real);
-    if touches_live && !(options.cutover && options.ts_stopped) {
-        bail!(
-            "{} is the live data directory. Import from a copy, or follow the M8 runbook, \
-             which passes --cutover --ts-stopped",
-            live_real.display()
+    Ok(false)
+}
+
+fn check_sidecar(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    if let Some(meta) = metadata(path)? {
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "{} must be a regular, unaliased file",
+            path.display()
         );
     }
-    if options.swap && source != live_real {
-        bail!("--swap moves the live data directory aside, so SOURCE must be it");
+    Ok(())
+}
+
+fn check_flags(options: &Options, source: &Path, target: &Path, live: &Path) -> anyhow::Result<()> {
+    let cutover = options.cutover && options.ts_stopped;
+    ensure!(
+        !options.swap || (cutover && !options.rehearsal),
+        "--swap needs --cutover and --ts-stopped and can't be used with --rehearsal"
+    );
+    if !cutover && (directories_overlap(source, live)? || directories_overlap(target, live)?) {
+        bail!(
+            "{} is the live data directory. Import from a copy, or follow the M8 runbook, which passes --cutover --ts-stopped",
+            live.display()
+        );
     }
-    if target.starts_with(source) || source.starts_with(target) {
-        bail!("SOURCE and TARGET must not contain each other");
-    }
+    ensure!(
+        !options.swap || source == live,
+        "SOURCE must be the live directory for --swap"
+    );
     Ok(())
 }
 
@@ -207,27 +321,101 @@ async fn build(
     options: &Options,
     source: &Path,
     target: &Path,
-    report: &mut Report,
-) -> anyhow::Result<()> {
-    let partial = sidecar(target, ".partial");
-    write_phase(target, &Phase::Staging)?;
-    if std::fs::symlink_metadata(&partial).is_ok() {
-        std::fs::remove_dir_all(&partial)
-            .with_context(|| format!("discarding {}", partial.display()))?;
+    partial: &Path,
+    marker: Option<Marker>,
+) -> anyhow::Result<(Verified, Report)> {
+    let snapshot = Snapshot::capture(source, true)?;
+    let mut report = Report {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        rehearsal: options.rehearsal,
+        started_at: crate::time::now_iso(),
+        ..Report::default()
+    };
+    if let Some(Marker::Staging { tree, owner, .. }) = marker {
+        ensure!(
+            directory(partial)? == Some(tree)
+                && metadata(&partial.join(OWNER_FILE))?.is_some_and(|meta| meta.is_file())
+                && fs::read_to_string(partial.join(OWNER_FILE))? == owner,
+            "{} is not the staging directory owned by this marker",
+            partial.display()
+        );
+        clear_staging(partial)?;
         report.discarded_staging = true;
-    }
-    {
+    } else {
         use std::os::unix::fs::DirBuilderExt as _;
-        std::fs::DirBuilder::new().mode(0o700).create(&partial)?;
+        fs::DirBuilder::new().mode(0o700).create(partial)?;
+        let owner = uuid::Uuid::new_v4().to_string();
+        use std::io::Write as _;
+        let mut token = fs::File::create_new(partial.join(OWNER_FILE))?;
+        token.write_all(owner.as_bytes())?;
+        token.sync_all()?;
+        let tree = directory(partial)?.context("created staging directory disappeared")?;
+        patterm_staging::sync_dir(partial)?;
+        write_phase(
+            target,
+            &Marker::Staging {
+                source: source.to_owned(),
+                source_tree: snapshot.tree,
+                tree,
+                owner,
+            },
+        )?;
     }
-    let result = stage(options, source, &partial, report).await;
-    if result.is_err() {
-        // Plaintext from the source may be in it.
-        let _ = std::fs::remove_dir_all(&partial);
+
+    if let Err(error) = stage(options, source, partial, &mut report).await {
+        // Keep ownership available for a retry, with the partial files cleared.
+        if let Err(cleanup) = clear_staging(partial) {
+            return Err(error.context(format!("could not clear staging: {cleanup:#}")));
+        }
+        return Err(error);
     }
-    result?;
-    write_report(target, report)?;
-    write_phase(target, &Phase::Verified).map_err(anyhow::Error::from)
+    snapshot.verify(source, true)?;
+    let verified = Verified {
+        source_path: source.to_owned(),
+        source: snapshot,
+        output: Snapshot::capture(partial, false)?,
+        report_hash: write_report(target, &report)?,
+    };
+    write_phase(
+        target,
+        &Marker::Verified {
+            verified: verified.clone(),
+        },
+    )?;
+    Ok((verified, report))
+}
+
+fn clear_staging(partial: &Path) -> anyhow::Result<()> {
+    let mount = swap::mount_id(partial.parent().context("staging has no parent")?)?;
+    check_staging_mount(partial, mount)?;
+    for entry in fs::read_dir(partial)? {
+        let entry = entry?;
+        if entry.file_name() == OWNER_FILE {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn check_staging_mount(path: &Path, mount: u64) -> anyhow::Result<()> {
+    ensure!(
+        swap::mount_id(path)? == mount,
+        "{} is on a different mount from its staging parent",
+        path.display()
+    );
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            check_staging_mount(&entry.path(), mount)?;
+        }
+    }
+    Ok(())
 }
 
 async fn stage(
@@ -334,70 +522,6 @@ fn staging_application(partial: &Path) -> anyhow::Result<laravel::Application> {
     Ok(crate::configure(config, access).create())
 }
 
-fn publish(target: &Path) -> anyhow::Result<()> {
-    rename_no_replace(&sidecar(target, ".partial"), target)?;
-    write_phase(target, &Phase::Published)?;
-    Ok(())
-}
-
-/// Moves the live directory aside and the import into its place. The
-/// marker names both paths before the first rename, so a crash between the
-/// renames is finished by the next run.
-fn swap(target: &Path, live: &Path) -> anyhow::Result<()> {
-    let name = live
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let stamp = chrono_stamp();
-    let backup = live.with_file_name(format!("{name}.ts-backup-{stamp}"));
-    write_phase(
-        target,
-        &Phase::Swapping {
-            live: live.to_owned(),
-            backup: backup.clone(),
-        },
-    )?;
-    finish_swap(target, live, &backup)
-}
-
-fn finish_swap(target: &Path, live: &Path, backup: &Path) -> anyhow::Result<()> {
-    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
-    match (exists(live), exists(backup), exists(target)) {
-        (true, false, true) => {
-            rename_no_replace(live, backup)?;
-            rename_no_replace(target, live)?;
-        }
-        (false, true, true) => rename_no_replace(target, live)?,
-        (true, true, false) => {}
-        (live_exists, backup_exists, target_exists) => bail!(
-            "the swap can't continue: live {} {}, backup {} {}, import {} {}. Nothing was moved; \
-             restore by hand",
-            live.display(),
-            if live_exists { "exists" } else { "is missing" },
-            backup.display(),
-            if backup_exists {
-                "exists"
-            } else {
-                "is missing"
-            },
-            target.display(),
-            if target_exists {
-                "exists"
-            } else {
-                "is missing"
-            },
-        ),
-    }
-    write_phase(
-        target,
-        &Phase::Swapped {
-            live: live.to_owned(),
-            backup: backup.to_owned(),
-        },
-    )?;
-    Ok(())
-}
-
 /// `YYYYMMDD-HHMMSS` in UTC, from the server's ISO time.
 fn chrono_stamp() -> String {
     crate::time::now_iso()
@@ -413,7 +537,7 @@ fn report_path(target: &Path) -> PathBuf {
     sidecar(target, ".import-report.json")
 }
 
-fn write_report(target: &Path, report: &Report) -> anyhow::Result<()> {
+fn write_report(target: &Path, report: &Report) -> anyhow::Result<[u8; 32]> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = report_path(target);
@@ -423,15 +547,20 @@ fn write_report(target: &Path, report: &Report) -> anyhow::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&path)?;
-    file.write_all(&serde_json::to_vec_pretty(report)?)?;
+    let bytes = serde_json::to_vec_pretty(report)?;
+    file.write_all(&bytes)?;
     file.sync_all()?;
-    Ok(())
+    Ok(Sha256::digest(&bytes).into())
 }
 
-/// The report the verified run wrote, for a run that resumes after it.
-fn load_report(target: &Path) -> anyhow::Result<Report> {
+fn load_report(target: &Path, verified: &Verified) -> anyhow::Result<Report> {
     let path = report_path(target);
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(serde_json::from_str(&text)?)
+    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    ensure!(
+        digest == verified.report_hash,
+        "{} does not match the verified report",
+        path.display()
+    );
+    Ok(serde_json::from_slice(&bytes)?)
 }
