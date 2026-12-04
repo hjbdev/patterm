@@ -94,7 +94,9 @@ impl Snapshot {
                         root.join(path).display()
                     );
                 }
-                if (database && !empty_wal) || matches!(plan, File::Copy | File::Seam(_)) {
+                if (database && !empty_wal)
+                    || matches!(plan, File::Copy | File::Seam(_) | File::DiscordTokens)
+                {
                     hash_entry(root, path, &mut hash)?;
                 }
             }

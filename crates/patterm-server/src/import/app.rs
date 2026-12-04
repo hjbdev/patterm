@@ -456,6 +456,57 @@ impl<'a> Import<'a> {
         Ok(())
     }
 
+    /// Seals the TypeScript `discord-tokens.json` into `bot_discord_tokens`,
+    /// with the same vault format the running server writes. The file is
+    /// never copied, and every value joins the plaintext scan.
+    pub async fn seal_discord_tokens(&mut self, source: &Path) -> anyhow::Result<()> {
+        let tokens = crate::bots::discord::tokens::read_file(source)?;
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        self.report.expected_vs_actual.push(Expectation {
+            what: "discord bot tokens sealed".into(),
+            expected: tokens.len() as u64,
+            actual: 0,
+        });
+        let mut rows = Vec::with_capacity(tokens.len());
+        for (bot_id, token) in tokens {
+            let sealed = crate::bots::discord::tokens::seal(self.vault, &bot_id, &token)
+                .map_err(|error| anyhow!("sealing a Discord token for {bot_id}: {error}"))?;
+            self.remember(
+                crate::bots::discord::tokens::TABLE,
+                &bot_id,
+                crate::bots::discord::tokens::COLUMN,
+                token,
+            );
+            rows.push((bot_id, sealed));
+        }
+        let sealed_count = rows.len() as u64;
+        let now = self.now.clone();
+        let target = self.target().await?;
+        let mut tx = target.begin().await?;
+        for (bot_id, sealed) in rows {
+            sqlx::query(
+                "insert into bot_discord_tokens (bot_id, token, updated_at) values (?, ?, ?)
+                 on conflict(bot_id) do update set token = excluded.token, updated_at = excluded.updated_at",
+            )
+            .bind(bot_id)
+            .bind(sealed)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        self.checkpoint(true).await?;
+        if let Some(target) = self.target.take() {
+            target.close().await?;
+        }
+        for _ in 0..sealed_count {
+            self.actual("discord bot tokens sealed");
+        }
+        Ok(())
+    }
+
     /// Counts in the source what each transform will change, before it
     /// runs, and loads what the transform needs from other tables.
     async fn expect(&mut self, copy: &Copy) -> anyhow::Result<()> {
@@ -1041,6 +1092,8 @@ impl<'a> Import<'a> {
                 "server_id"
             } else if value.table == PAIRED_HOSTS {
                 "host_id"
+            } else if value.table == crate::bots::discord::tokens::TABLE {
+                "bot_id"
             } else {
                 "id"
             };
@@ -1215,5 +1268,84 @@ fn collect_tokens(value: &serde_json::Value, out: &mut Vec<Vec<u8>>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bots::discord::tokens;
+
+    #[tokio::test]
+    async fn discord_tokens_are_sealed_into_the_staging_database() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let staging = dir.path().to_path_buf();
+        let source_path = dir.path().join("source.db");
+        std::fs::File::create(&source_path).expect("source file");
+        let mut source = SqliteConnection::connect_with(&writer(&source_path))
+            .await
+            .expect("source database");
+        let target = staging.join("app.db");
+        std::fs::File::create(&target).expect("staging file");
+        let mut setup = SqliteConnection::connect_with(&writer(&target))
+            .await
+            .expect("staging database");
+        sqlx::query(
+            "create table bot_discord_tokens (
+                bot_id text primary key,
+                token blob not null,
+                updated_at text not null
+            ) strict",
+        )
+        .execute(&mut setup)
+        .await
+        .expect("token table");
+        setup.close().await.expect("close setup");
+
+        let vault = Vault::new(staging.join("secrets.key"));
+        let mut report = Report::default();
+        let mut import = Import::new(
+            &mut source,
+            staging,
+            &vault,
+            "2026-01-01T00:00:00Z".into(),
+            0,
+            &mut report,
+        );
+        let file = dir.path().join("discord-tokens.json");
+        let token = "a".repeat(50);
+        std::fs::write(
+            &file,
+            serde_json::json!({"bot_1": token.clone()}).to_string(),
+        )
+        .expect("token file");
+        import
+            .seal_discord_tokens(&file)
+            .await
+            .expect("seal tokens");
+        drop(import);
+
+        let sealed_count = report
+            .expected_vs_actual
+            .iter()
+            .find(|entry| entry.what == "discord bot tokens sealed")
+            .expect("an expectation");
+        assert_eq!((sealed_count.expected, sealed_count.actual), (1, 1));
+
+        let mut staged = SqliteConnection::connect_with(&read_only(&target))
+            .await
+            .expect("read staging");
+        let sealed: Vec<u8> = sqlx::query_scalar("select token from bot_discord_tokens")
+            .fetch_one(&mut staged)
+            .await
+            .expect("a sealed token");
+        assert_eq!(
+            vault
+                .open_field(tokens::TABLE, "bot_1", tokens::COLUMN, &sealed)
+                .expect("open"),
+            token
+        );
+        staged.close().await.expect("close");
+        source.close().await.expect("close source");
     }
 }

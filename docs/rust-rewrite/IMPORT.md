@@ -147,7 +147,6 @@ tables instead of failing.
 | **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, push_subscriptions, paired_hosts, peer_messages, integrated_held_prompts, todo_leases (all below) |
 | **Rebuild** | app_artifacts_fts and its row map (from content, in bounded commits), migrations (the source ledger is recorded in the report), sqlite_sequence, sqlite_stat1, harness_installations (rediscovered on the host) |
 | **Drop if empty, otherwise refuse** | the legacy history tables (conversation_deletions, conversation_import_batches, conversation_import_files, conversation_import_watermarks, conversation_messages, conversations), diff_snapshots, revisions |
-| **Seam: rows exist, owner unmerged** | Bots B (000610): `discord-tokens.json`, sealed into bot_discord_tokens. |
 
 A seam whose schema has since merged is refused, so it must become a carry or
 transform entry. Each seam is filled in as its owner lands. It takes the PLAN
@@ -342,8 +341,8 @@ stages `history.db` and carries the usage tables. Current dispositions:
   auto-summary usage rows) matched row for row, including IDs, NULLs and a
   quoted source path; `foreign_key_check` was clean. A source-only column was
   refused at preflight, and the report records all 75 source migrations.
-- **`discord-tokens.json`** waits for bots B: each `{bot_id: token}` entry
-  becomes a `bot_discord_tokens` row sealed under
+- **`discord-tokens.json`** is sealed by the bots' Discord token owner: each
+  `{bot_id: token}` entry becomes a `bot_discord_tokens` row sealed under
   `bot_discord_tokens/<bot_id>/token`, checked to open and added to the
   plaintext scan. The file is never copied.
 

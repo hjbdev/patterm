@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Rust server now runs bots' Discord connections: mentions and DMs from the allowed user IDs reach the bot's conversation, and `discord_reply` answers the message that asked in its own channel with the 300/350-character limit. Tokens live sealed in `bot_discord_tokens` (never returned or logged), settings changes reconnect the right bots, gateway sessions resume after a reconnect, and Quit or shutdown closes them.
+- The M8 app importer now seals `discord-tokens.json` into `bot_discord_tokens` with the same vault format the running server uses, checks every value opens, includes it in the plaintext scan, and never copies the plaintext file. The file is no longer a seam.
 - The Rust server's Conversation history settings let the signed-in owner install or cancel the local semantic search model, follow download and indexing progress, and turn semantic search on once the verified model is installed.
 - The M8 app importer now also checks a nonzero source assistant_inbox AUTOINCREMENT high-water against the authenticated report’s Carry digest, equal counts and sequence expectation when reusing Verified/Published output, while zero-water historical reuse stays valid.
 - The M8 app importer now reruns its hard Focus-source checks under the source lock when reusing an authenticated Verified or Published staging/output, so a report written before those checks cannot publish an ambiguous claim or a legacy `focusDigestId` held marker. Ordinary reuse remains unchanged.
