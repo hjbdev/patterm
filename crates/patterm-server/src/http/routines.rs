@@ -10,7 +10,7 @@ use patterm_protocol::routines::{
 };
 
 use super::{ApiJson, ApiQuery};
-use crate::routines::{Actor, Problem, Routines};
+use crate::routines::{Actor, Problem, Routines, Within};
 
 pub fn routes(route: &mut Router) {
     route.get("/routines", list);
@@ -67,7 +67,7 @@ async fn update(
 ) -> laravel::Result<Json<RoutineRecord>> {
     Ok(Json(
         routines
-            .update(&routine_id, changes)
+            .update(&routine_id, changes, Within::Workspace)
             .await
             .map_err(Problem::for_http)?,
     ))
@@ -78,7 +78,7 @@ async fn delete(
     Params(routine_id): Params<String>,
 ) -> laravel::Result<Json<RoutineDeleted>> {
     routines
-        .delete(&routine_id)
+        .delete(&routine_id, Within::Workspace)
         .await
         .map_err(Problem::for_http)?;
     Ok(Json(RoutineDeleted { ok: true }))
@@ -90,7 +90,7 @@ async fn run_now(
 ) -> laravel::Result<Json<RoutineRunRecord>> {
     Ok(Json(
         routines
-            .run_now(&routine_id)
+            .run_now(&routine_id, Within::Workspace)
             .await
             .map_err(Problem::for_http)?,
     ))

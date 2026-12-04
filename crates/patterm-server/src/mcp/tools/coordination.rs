@@ -264,6 +264,17 @@ enum ReportStatus {
     NoFindings,
 }
 
+impl From<ReportStatus> for patterm_protocol::routines::RoutineReportStatus {
+    fn from(status: ReportStatus) -> Self {
+        match status {
+            ReportStatus::Completed => Self::Completed,
+            ReportStatus::Blocked => Self::Blocked,
+            ReportStatus::Failed => Self::Failed,
+            ReportStatus::NoFindings => Self::NoFindings,
+        }
+    }
+}
+
 impl ReportStatus {
     fn as_str(self) -> &'static str {
         match self {
@@ -294,6 +305,20 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
         .process_id
         .as_deref()
         .ok_or_else(|| refused("report_to_parent: caller has no process"))?;
+    // A routine run reports to the scheduler that started it.
+    let routine_report = laravel::resolve::<crate::routines::Routines>()
+        .await?
+        .report(
+            process_id,
+            args.status.into(),
+            args.title.as_deref(),
+            &args.body,
+        )
+        .await?;
+    if let Some(reported) = routine_report {
+        notifications::reported(process_id).await?;
+        return Ok(serde_json::to_value(reported)?);
+    }
     let Some(parent) = sender.parent_process_id.as_deref() else {
         return Err(refused(
             "report_to_parent: you have no parent agent (opened by the user or spawned detached), so nothing was reported. Reply to the user in your conversation instead, or call notify_user if you need their attention.",

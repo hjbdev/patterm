@@ -11,13 +11,15 @@ pub mod schedule;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use laravel::container::Inject;
 use laravel::db;
 use laravel::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
+use patterm_protocol::harnesses::{AgentCapabilities, HarnessId};
+use patterm_protocol::notifications::{NotificationKind, NotificationSource};
 use patterm_protocol::routines::{
     RoutineChanges, RoutineCreator, RoutineCreatorType, RoutineDelivery, RoutineHarness,
     RoutineRecord, RoutineReportStatus, RoutineRunRecord, RoutineRunStatus,
@@ -28,10 +30,12 @@ use serde_json::json;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::agent_messages::AgentMessages;
 use crate::database::{APP, APP_READ};
-use crate::events::{DataChanged, RoutineNotice, RoutineNoticeKind};
+use crate::events::DataChanged;
 use crate::mcp::callers::{Purview, is_user_project};
 use crate::memory::{ASSISTANT_BOT_ID, ASSISTANT_PROJECT_ID};
+use crate::notifications::{self, Dedupe, Raise};
 use crate::timeline::{Actor as TimelineActor, ActorKind, TimelineEvent};
 use schedule::Schedule;
 
@@ -146,6 +150,72 @@ pub enum Actor {
     },
 }
 
+/// A notice for the owner, from the runtime: about `process_id` (a run's
+/// agent), or else `project_id`.
+#[derive(Clone, Debug)]
+struct Notice {
+    process_id: Option<String>,
+    project_id: Option<String>,
+    kind: NotificationKind,
+    title: String,
+    body: String,
+    dedupe_key: Option<String>,
+}
+
+impl Notice {
+    async fn raise(self) -> laravel::Result<()> {
+        let messages = laravel::resolve::<AgentMessages>().await?;
+        notifications::raise(
+            &messages,
+            Raise {
+                process_id: self.process_id.as_deref(),
+                project_id: self.project_id.as_deref(),
+                title: Some(&self.title),
+                body: Some(&self.body),
+                dedupe: self.dedupe_key.map_or(Dedupe::Off, Dedupe::Key),
+                ..Raise::new(NotificationSource::Runtime, self.kind)
+            },
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// Which routines a caller reaches: every one, or its own project's.
+#[derive(Clone, Copy, Debug)]
+pub enum Within<'a> {
+    Workspace,
+    Project(&'a str),
+}
+
+impl<'a> Within<'a> {
+    fn allows(self, project_id: Option<&str>) -> bool {
+        match self {
+            Self::Workspace => true,
+            Self::Project(own) => project_id == Some(own),
+        }
+    }
+
+    /// `(? or project_id = ?)`'s binds.
+    fn bounds(self) -> (bool, Option<&'a str>) {
+        match self {
+            Self::Workspace => (true, None),
+            Self::Project(own) => (false, Some(own)),
+        }
+    }
+}
+
+#[derive(db::FromRow)]
+struct Deleted {
+    id: String,
+    name: String,
+    project_id: Option<String>,
+}
+
+const OUT_OF_SCOPE: &str = "routine is outside the current caller scope";
+/// Attempts at an edit that keeps meeting a change made after its read.
+const UPDATE_ATTEMPTS: usize = 3;
+
 /// A completed run's answer to its agent's `report_to_parent`.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Reported {
@@ -237,30 +307,32 @@ pub struct Routines {
     active: AtomicBool,
     wake: Notify,
     /// Routines starting a run now.
-    firing: Mutex<HashSet<String>>,
+    firing: Arc<Mutex<HashSet<String>>>,
     /// Runs whose agent is being stopped.
-    stopping: Mutex<HashSet<String>>,
+    stopping: Arc<Mutex<HashSet<String>>>,
 }
 
-/// Holds a routine's place in `firing` while its run begins. A run that
-/// goes on to start keeps the place until [`Routines::fired`].
-struct Firing<'a> {
-    routines: &'a Routines,
+/// A routine's place in `firing`, from admitting a run until its agent has
+/// started or failed to. It moves into the task that starts the agent, so a
+/// caller that goes away can't strand it; dropping it frees the place.
+struct Firing {
+    firing: Arc<Mutex<HashSet<String>>>,
     routine_id: String,
-    held: bool,
 }
 
-impl Firing<'_> {
-    fn keep(mut self) {
-        self.held = false;
+impl Firing {
+    /// The routine's place, unless a run of it is already starting.
+    fn take(firing: &Arc<Mutex<HashSet<String>>>, routine_id: &str) -> Option<Self> {
+        lock(firing).insert(routine_id.to_owned()).then(|| Self {
+            firing: Arc::clone(firing),
+            routine_id: routine_id.to_owned(),
+        })
     }
 }
 
-impl Drop for Firing<'_> {
+impl Drop for Firing {
     fn drop(&mut self) {
-        if self.held {
-            self.routines.fired(&self.routine_id);
-        }
+        lock(&self.firing).remove(&self.routine_id);
     }
 }
 
@@ -270,8 +342,8 @@ impl Routines {
             data_dir: data_dir.to_owned(),
             active: AtomicBool::new(false),
             wake: Notify::new(),
-            firing: Mutex::default(),
-            stopping: Mutex::default(),
+            firing: Arc::default(),
+            stopping: Arc::default(),
         }
     }
 
@@ -477,13 +549,40 @@ impl Routines {
         self.get(&id).await
     }
 
+    /// Applies `changes` to a routine `within` reaches. The write lands
+    /// only on the routine as read, so a change the scheduler or another
+    /// edit made meanwhile, or a move out of reach, isn't overwritten: the
+    /// edit is applied again to what's there now.
     pub async fn update(
         &self,
         routine_id: &str,
         changes: RoutineChanges,
+        within: Within<'_>,
     ) -> Outcome<RoutineRecord> {
         let input = Fields::read(changes)?;
+        for _ in 0..UPDATE_ATTEMPTS {
+            if let Some(routine_id) = self.update_once(routine_id, &input, within).await? {
+                self.changed(false).await?;
+                return self.get(&routine_id).await;
+            }
+        }
+        Err(Problem::Refused(
+            "The routine kept changing while it was saved; try again".to_owned(),
+        ))
+    }
+
+    /// One attempt at [`Routines::update`]: the routine's ID once written,
+    /// or `None` when it changed after it was read.
+    async fn update_once(
+        &self,
+        routine_id: &str,
+        input: &Fields,
+        within: Within<'_>,
+    ) -> Outcome<Option<String>> {
         let current = row(routine_id).await?;
+        if !within.allows(current.project_id.as_deref()) {
+            return Err(Problem::Refused(OUT_OF_SCOPE.to_owned()));
+        }
         let current_delivery =
             RoutineDelivery::parse(&current.delivery).unwrap_or(RoutineDelivery::Notification);
         let delivery = input.delivery.unwrap_or(current_delivery);
@@ -578,11 +677,11 @@ impl Routines {
         } else {
             current.next_run_at.clone()
         };
-        db::connection(APP)?
+        let written = db::connection(APP)?
             .query(
                 "update routines set name = ?, enabled = ?, project_id = ?, days = ?, time = ?, timezone = ?, prompt = ?, harness = ?,
                  preset = ?, model = ?, reasoning = ?, service_tier = ?, delivery = ?, delivery_bot_id = ?, next_run_at = ?, run_at = ?, worktree_id = ?, updated_at = ?
-                 where id = ?",
+                 where id = ? and updated_at = ? and enabled = ? and next_run_at is ? and project_id is ?",
             )
             .bind(input.name.as_deref().unwrap_or(&current.name))
             .bind(i64::from(enabled))
@@ -603,19 +702,38 @@ impl Routines {
             .bind(worktree_id.as_deref())
             .bind(crate::time::now_iso())
             .bind(&current.id)
+            .bind(&current.updated_at)
+            .bind(current.enabled)
+            .bind(current.next_run_at.as_deref())
+            .bind(current.project_id.as_deref())
             .statement()
-            .await?;
-        self.changed(false).await?;
-        self.get(&current.id).await
+            .await?
+            .rows_affected();
+        Ok((written == 1).then_some(current.id))
     }
 
-    pub async fn delete(&self, routine_id: &str) -> Outcome<()> {
-        let current = row(routine_id).await?;
-        db::connection(APP)?
-            .query("delete from routines where id = ?")
-            .bind(&current.id)
-            .statement()
-            .await?;
+    /// Deletes a routine `within` reaches, and its runs with it.
+    pub async fn delete(&self, routine_id: &str, within: Within<'_>) -> Outcome<()> {
+        let (workspace, own) = within.bounds();
+        // The scope is checked by the delete itself, so a routine moved out
+        // of reach after it was read is left alone.
+        let Some(current) = db::connection(APP)?
+            .query(
+                "delete from routines where id = ? and (? or project_id = ?) returning id, name, project_id",
+            )
+            .bind(routine_id)
+            .bind(workspace)
+            .bind(own)
+            .select_one_as::<Deleted>()
+            .await?
+        else {
+            let current = row(routine_id).await?;
+            return Err(if within.allows(current.project_id.as_deref()) {
+                Problem::Refused("The routine changed while it was deleted; try again".to_owned())
+            } else {
+                Problem::Refused(OUT_OF_SCOPE.to_owned())
+            });
+        };
         TimelineEvent {
             event_type: "routine.deleted",
             project_id: current.project_id.as_deref(),
@@ -682,21 +800,42 @@ impl Routines {
             .ok_or_else(|| Problem::Missing("routine run not found".to_owned()))
     }
 
-    /// Starts a run now, outside the schedule, and waits for its agent to
-    /// start or fail to.
-    pub async fn run_now(&self, routine_id: &str) -> Outcome<RoutineRunRecord> {
-        let row = row(routine_id).await?;
-        let scheduled_for = now_ms();
-        let run_id = match self.begin(&row, scheduled_for, false).await? {
-            Begun::Skipped(run_id) => run_id,
-            Begun::Starting(run_id) => {
-                let started = self.start(&row, scheduled_for, &run_id).await;
-                self.fired(&row.id);
-                started?;
-                run_id
-            }
+    /// Starts a run of a routine `within` reaches now, outside the
+    /// schedule, and waits for its agent to start or fail to.
+    pub async fn run_now(&self, routine_id: &str, within: Within<'_>) -> Outcome<RoutineRunRecord> {
+        // Before agents are reconciled, a launch could race their recovery.
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(Problem::Refused(
+                "Routines start once the server has reconnected its agents; try again shortly"
+                    .to_owned(),
+            ));
+        }
+        let Some(firing) = Firing::take(&self.firing, routine_id) else {
+            return Err(Problem::Refused(
+                "This routine is already starting a run".to_owned(),
+            ));
         };
-        self.get_run(&run_id).await
+        match self.admit(routine_id, Trigger::Now { within }).await? {
+            Admission::Gone | Admission::NotDue => {
+                Err(Problem::Missing(format!("unknown routine: {routine_id}")))
+            }
+            Admission::OutOfScope => Err(Problem::Refused(OUT_OF_SCOPE.to_owned())),
+            Admission::Admitted(admitted) => {
+                let run_id = admitted.run_id.clone();
+                if admitted.running {
+                    let routines = laravel::resolve::<Self>().await?;
+                    Self::launch(routines, firing, admitted)
+                        .await
+                        .map_err(|_| {
+                            Problem::Failed(laravel::abort_with(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "the routine's run ended before its agent started",
+                            ))
+                        })??;
+                }
+                self.get_run(&run_id).await
+            }
+        }
     }
 
     /// Completes the run whose agent is `process_id`. `None` for any other
@@ -742,7 +881,8 @@ impl Routines {
         };
         db::connection(APP)?
             .query(
-                "update routine_runs set status = 'reported', report_status = ?, reported_at = ?, excerpt = ?, report = ? where id = ?",
+                "update routine_runs set status = 'reported', report_status = ?, reported_at = ?, excerpt = ?, report = ?
+                 where id = ? and status in ('running', 'reported')",
             )
             .bind(status.as_str())
             .bind(crate::time::now_iso())
@@ -773,16 +913,16 @@ impl Routines {
         }
         .append()
         .await?;
-        let notice = RoutineNotice {
+        let notice = Notice {
             process_id: Some(process_id.to_owned()),
             project_id: None,
             kind: if matches!(
                 status,
                 RoutineReportStatus::Blocked | RoutineReportStatus::Failed
             ) {
-                RoutineNoticeKind::Attention
+                NotificationKind::Attention
             } else {
-                RoutineNoticeKind::Message
+                NotificationKind::Message
             },
             title: format!("{}: {}", run.name, report_label(status)),
             body: match title {
@@ -792,11 +932,11 @@ impl Routines {
             dedupe_key: Some(format!("routine-report:{}", run.id)),
         };
         match RoutineDelivery::parse(&run.delivery) {
-            Some(RoutineDelivery::Notification) => notice.dispatch().await?,
+            Some(RoutineDelivery::Notification) => notice.raise().await?,
             Some(RoutineDelivery::Assistant | RoutineDelivery::Bot) => match status {
                 // Problems reach the user directly; a quiet run says nothing.
                 RoutineReportStatus::Blocked | RoutineReportStatus::Failed => {
-                    notice.dispatch().await?;
+                    notice.raise().await?;
                 }
                 RoutineReportStatus::Completed => {
                     let target = if run.delivery == "bot" {
@@ -821,7 +961,7 @@ impl Routines {
                     match receiver {
                         None => {
                             tracing::info!(routine_id = run.routine_id, run_id = run.id, bot_id = ?target, "routine report: the bot can't take it");
-                            notice.dispatch().await?;
+                            notice.raise().await?;
                         }
                         Some(bot_id) => {
                             let process_id = process_id.to_owned();
@@ -853,7 +993,7 @@ impl Routines {
                                         true
                                     }
                                 };
-                                if fallback && let Err(error) = notice.dispatch().await {
+                                if fallback && let Err(error) = notice.raise().await {
                                     tracing::warn!(%error, "raising a routine's report failed");
                                 }
                             });
@@ -875,30 +1015,32 @@ impl Routines {
     /// Fires the routines that are due and says when to look again.
     async fn tick(routines: &Inject<Self>) -> laravel::Result<Duration> {
         let now = now_ms();
-        let due: Vec<RoutineRow> = db::connection(APP_READ)?
-            .query(routine_select!("where routines.enabled = 1 and routines.next_run_at is not null and routines.next_run_at <= ?"))
+        let due: Vec<(String, String)> = db::connection(APP_READ)?
+            .query("select id, next_run_at from routines where enabled = 1 and next_run_at is not null and next_run_at <= ?")
             .bind(schedule::iso(now))
             .select_as()
             .await?;
-        for row in due {
-            let Some(scheduled_for) = row.next_run_at.as_deref().and_then(schedule::parse_iso)
-            else {
+        for (routine_id, next_run_at) in due {
+            // One already starting is admitted again once it has started,
+            // if it's still due then.
+            let Some(firing) = Firing::take(&routines.firing, &routine_id) else {
                 continue;
             };
-            let catch_up = now - scheduled_for > CATCH_UP_GRACE_MS;
-            match routines.begin(&row, scheduled_for, catch_up).await {
-                Ok(Begun::Starting(run_id)) => {
-                    let routines = Inject::clone(routines);
-                    laravel::task::spawn(async move {
-                        if let Err(error) = routines.start(&row, scheduled_for, &run_id).await {
-                            tracing::warn!(routine_id = row.id, %error, "starting a routine's run failed");
-                        }
-                        routines.fired(&row.id);
-                    });
+            match routines
+                .admit(
+                    &routine_id,
+                    Trigger::Due {
+                        next_run_at: &next_run_at,
+                    },
+                )
+                .await
+            {
+                Ok(Admission::Admitted(admitted)) if admitted.running => {
+                    drop(Self::launch(Inject::clone(routines), firing, admitted));
                 }
-                Ok(Begun::Skipped(_)) => {}
+                Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(routine_id = row.id, ?error, "firing a routine failed")
+                    tracing::warn!(routine_id, %error, "firing a routine failed");
                 }
             }
         }
@@ -915,102 +1057,150 @@ impl Routines {
         Ok(Duration::from_millis(u64::try_from(delay).unwrap_or(1_000)))
     }
 
-    /// The routine's run has started or failed to, so it may fire again.
-    fn fired(&self, routine_id: &str) {
-        lock(&self.firing).remove(routine_id);
-    }
-
-    /// A run's first half: the routine moves to its next time, then the run
-    /// is recorded as skipped, when the last one still runs, or as running.
-    async fn begin(&self, row: &RoutineRow, scheduled_for: i64, catch_up: bool) -> Outcome<Begun> {
-        if !lock(&self.firing).insert(row.id.clone()) {
-            return Err(Problem::Refused(
-                "This routine is already starting a run".to_owned(),
-            ));
-        }
-        let firing = Firing {
-            routines: self,
-            routine_id: row.id.clone(),
-            held: true,
-        };
-        let days = row.days();
-        // Advance first, so a failed launch isn't retried every tick. A
-        // one-off turns itself off once its time has come.
-        if row.enabled != 0
-            && row
-                .next_run_at
-                .as_deref()
-                .and_then(schedule::parse_iso)
-                .is_some_and(|at| at <= now_ms())
-        {
-            let next = schedule::next_run(
-                Schedule {
-                    days: &days,
-                    time: &row.time,
-                    timezone: &row.timezone,
-                    run_at: row.run_at.as_deref(),
-                },
-                now_ms().max(scheduled_for),
-            );
-            db::connection(APP)?
-                .query("update routines set next_run_at = ?, enabled = ? where id = ?")
-                .bind(next.and_then(schedule::iso))
-                .bind(i64::from(row.run_at.is_none()))
+    /// A run's first half, in one write, so nothing changes between the
+    /// check and the run: the routine moves on to its next time, and the run
+    /// is recorded as skipped while the last one still runs, or as running.
+    /// The caller holds the routine's place in `firing`.
+    async fn admit(&self, routine_id: &str, trigger: Trigger<'_>) -> laravel::Result<Admission> {
+        let admission = db::connection(APP)?
+            .transaction(async |tx| {
+                let Some(row) = tx
+                    .query(routine_select!("where routines.id = ?"))
+                    .bind(routine_id)
+                    .select_one_as::<RoutineRow>()
+                    .await?
+                else {
+                    return Ok(Admission::Gone);
+                };
+                let now = now_ms();
+                let (scheduled_for, catch_up) = match trigger {
+                    // Only as the schedule was read: a pause, edit or run
+                    // since then has moved it on.
+                    Trigger::Due { next_run_at } => {
+                        let at = schedule::parse_iso(next_run_at)
+                            .filter(|_| row.enabled != 0)
+                            .filter(|_| row.next_run_at.as_deref() == Some(next_run_at));
+                        match at {
+                            Some(at) => (at, now - at > CATCH_UP_GRACE_MS),
+                            None => return Ok(Admission::NotDue),
+                        }
+                    }
+                    Trigger::Now { within } => {
+                        if !within.allows(row.project_id.as_deref()) {
+                            return Ok(Admission::OutOfScope);
+                        }
+                        (now, false)
+                    }
+                };
+                // Advance first, so a failed launch isn't retried every
+                // tick. A one-off turns itself off once its time has come.
+                if row.enabled != 0
+                    && row
+                        .next_run_at
+                        .as_deref()
+                        .and_then(schedule::parse_iso)
+                        .is_some_and(|at| at <= now)
+                {
+                    let days = row.days();
+                    let next = schedule::next_run(
+                        Schedule {
+                            days: &days,
+                            time: &row.time,
+                            timezone: &row.timezone,
+                            run_at: row.run_at.as_deref(),
+                        },
+                        now.max(scheduled_for),
+                    );
+                    tx.query("update routines set next_run_at = ?, enabled = ? where id = ?")
+                        .bind(next.and_then(schedule::iso))
+                        .bind(i64::from(row.run_at.is_none()))
+                        .bind(&row.id)
+                        .statement()
+                        .await?;
+                }
+                let busy: Option<i64> = tx
+                    .query(
+                        "select 1 from routine_runs join processes on processes.id = routine_runs.process_id
+                         where routine_runs.routine_id = ? and routine_runs.finished_at is null and processes.status = 'running' limit 1",
+                    )
+                    .bind(&row.id)
+                    .scalar()
+                    .await?;
+                let (status, excerpt) = if busy.is_some() {
+                    (
+                        RoutineRunStatus::Skipped,
+                        Some("The previous run was still going.".to_owned()),
+                    )
+                } else {
+                    let excerpt = catch_up.then(|| {
+                        format!(
+                            "Catch-up for {}, when Patterm was not running.",
+                            schedule::format_local(scheduled_for, &row.timezone)
+                                .unwrap_or_default()
+                        )
+                    });
+                    (RoutineRunStatus::Running, excerpt)
+                };
+                // Each run keeps the project it started in, even if the
+                // routine moves later.
+                let run_id = format!("routine_run_{}", laravel::str::uuid());
+                let at = crate::time::now_iso();
+                let running = status == RoutineRunStatus::Running;
+                tx.query(
+                    "insert into routine_runs
+                     (id, routine_id, project_id, scheduled_for, status, excerpt, created_at, started_at, finished_at)
+                     values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&run_id)
                 .bind(&row.id)
+                .bind(row.project_id.as_deref())
+                .bind(schedule::iso(scheduled_for))
+                .bind(status.as_str())
+                .bind(excerpt.as_deref())
+                .bind(&at)
+                .bind(running.then_some(at.as_str()))
+                .bind((!running).then_some(at.as_str()))
                 .statement()
                 .await?;
+                Ok(Admission::Admitted(Box::new(Admitted {
+                    row,
+                    run_id,
+                    scheduled_for,
+                    running,
+                })))
+            })
+            .await?;
+        if matches!(admission, Admission::Admitted(_)) {
+            self.changed(false).await?;
         }
-        let run_id = format!("routine_run_{}", laravel::str::uuid());
-        let busy: Option<i64> = db::connection(APP_READ)?
-            .query(
-                "select 1 from routine_runs join processes on processes.id = routine_runs.process_id
-                 where routine_runs.routine_id = ? and routine_runs.finished_at is null and processes.status = 'running' limit 1",
-            )
-            .bind(&row.id)
-            .scalar()
-            .await?;
-        let (status, excerpt) = if busy.is_some() {
-            (
-                RoutineRunStatus::Skipped,
-                Some("The previous run was still going.".to_owned()),
-            )
-        } else {
-            let excerpt = catch_up.then(|| {
-                format!(
-                    "Catch-up for {}, when Patterm was not running.",
-                    schedule::format_local(scheduled_for, &row.timezone).unwrap_or_default()
-                )
-            });
-            (RoutineRunStatus::Running, excerpt)
-        };
-        // Each run keeps the project it started in, even if the routine
-        // moves later.
-        let at = crate::time::now_iso();
-        let running = status == RoutineRunStatus::Running;
-        db::connection(APP)?
-            .query(
-                "insert into routine_runs
-                 (id, routine_id, project_id, scheduled_for, status, excerpt, created_at, started_at, finished_at)
-                 values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&run_id)
-            .bind(&row.id)
-            .bind(row.project_id.as_deref())
-            .bind(schedule::iso(scheduled_for))
-            .bind(status.as_str())
-            .bind(excerpt.as_deref())
-            .bind(&at)
-            .bind(running.then_some(at.as_str()))
-            .bind((!running).then_some(at.as_str()))
-            .statement()
-            .await?;
-        self.changed(false).await?;
-        Ok(if running {
-            firing.keep();
-            Begun::Starting(run_id)
-        } else {
-            Begun::Skipped(run_id)
-        })
+        Ok(admission)
+    }
+
+    /// Starts an admitted run's agent in a task of its own, which holds the
+    /// routine's place in `firing` until the agent has started or the run
+    /// has failed. The receiver says how that went; nobody has to wait.
+    fn launch(
+        routines: Inject<Self>,
+        firing: Firing,
+        admitted: Box<Admitted>,
+    ) -> tokio::sync::oneshot::Receiver<laravel::Result<()>> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        laravel::task::spawn(async move {
+            let Admitted {
+                row,
+                run_id,
+                scheduled_for,
+                ..
+            } = *admitted;
+            let started = routines.start(&row, scheduled_for, &run_id).await;
+            drop(firing);
+            if let Err(error) = &started {
+                tracing::warn!(routine_id = row.id, run_id, %error, "starting a routine's run failed");
+            }
+            // The caller may have gone; the run is settled either way.
+            sender.send(started).ok();
+        });
+        receiver
     }
 
     /// A run's second half: its agent starts, or the run fails with why.
@@ -1056,15 +1246,15 @@ impl Routines {
                     .bind(run_id)
                     .statement()
                     .await?;
-                RoutineNotice {
+                Notice {
                     process_id: None,
                     project_id: row.project_id.clone(),
-                    kind: RoutineNoticeKind::Failure,
+                    kind: NotificationKind::Failure,
                     title: format!("{} could not start", row.name),
                     body: message,
                     dedupe_key: None,
                 }
-                .dispatch()
+                .raise()
                 .await?;
             }
         }
@@ -1164,104 +1354,53 @@ impl Routines {
         Ok(cwd.to_string_lossy().into_owned())
     }
 
-    /// Ends runs whose agent has gone, and stops agents that reported and
-    /// then stayed idle for [`IDLE_STOP_MS`]. A run counts as finished only
-    /// once its agent has stopped, so a failed stop is retried and still
-    /// blocks overlap.
+    /// Ends runs whose agent has gone or never started, and stops agents
+    /// that reported and then stayed idle for [`IDLE_STOP_MS`]. A run counts
+    /// as finished only once its agent has stopped, so a failed stop is
+    /// retried and still blocks overlap. Each change applies only to the run
+    /// as it was read, so a report or reply that lands meanwhile wins.
     pub async fn sweep(&self) -> laravel::Result<()> {
         let rows: Vec<RunRow> = db::connection(APP_READ)?
             .query(run_select!("where routine_runs.finished_at is null and routine_runs.status in ('running', 'reported')"))
             .select_as()
             .await?;
-        let at = crate::time::now_iso();
         let mut changed = false;
         for row in rows {
             let Some(process_id) = row.process_id.clone() else {
+                // Its start was cut short, as by a crash. A start still under
+                // way holds its routine's place in `firing` from before the
+                // run was recorded until the agent is bound or the run fails.
+                if row.status == "running" && !lock(&self.firing).contains(&row.routine_id) {
+                    changed |=
+                        fail_run(&row, "The run's agent never started.", "never started").await?;
+                }
                 continue;
             };
             if row.process_status.as_deref() != Some("running") {
-                if row.status == "running" {
-                    db::connection(APP)?
-                        .query("update routine_runs set status = 'failed', excerpt = coalesce(excerpt, ?), finished_at = ? where id = ?")
-                        .bind("The agent ended before it reported.")
-                        .bind(&at)
-                        .bind(&row.id)
-                        .statement()
-                        .await?;
-                    // Routines the assistant or a bot filters have no other
-                    // sign that a run went missing.
-                    let routine: Option<(String, String, Option<String>)> =
-                        db::connection(APP_READ)?
-                            .query("select name, delivery, project_id from routines where id = ?")
-                            .bind(&row.routine_id)
-                            .select_one_as()
-                            .await?;
-                    if let Some((name, delivery, project_id)) = routine
-                        && matches!(delivery.as_str(), "assistant" | "bot")
-                    {
-                        RoutineNotice {
-                            process_id: None,
-                            project_id,
-                            kind: RoutineNoticeKind::Failure,
-                            title: format!("{name} ended before it reported"),
-                            body:
-                                "The run stopped without a report, so its work may be incomplete."
-                                    .to_owned(),
-                            dedupe_key: Some(format!("routine-report:{}", row.id)),
-                        }
-                        .dispatch()
-                        .await?;
-                    }
+                changed |= if row.status == "running" {
+                    fail_run(
+                        &row,
+                        "The agent ended before it reported.",
+                        "ended before it reported",
+                    )
+                    .await?
                 } else {
-                    db::connection(APP)?
-                        .query("update routine_runs set finished_at = ? where id = ?")
-                        .bind(&at)
-                        .bind(&row.id)
-                        .statement()
-                        .await?;
-                }
-                changed = true;
+                    finish_stopped(&row.id).await?
+                };
                 continue;
             }
-            if row.status != "reported"
-                || row.activity.as_deref() != Some("idle")
-                || lock(&self.stopping).contains(&row.id)
+            if idle_since(&row).is_none_or(|since| now_ms() - since < IDLE_STOP_MS)
+                || !lock(&self.stopping).insert(row.id.clone())
             {
                 continue;
             }
-            // Activity changes stamp processes.updated_at, so idle time
-            // restarts whenever the agent works again, such as on a
-            // follow-up from the user. Unrelated updates only lengthen the
-            // wait.
-            let reported = row.reported_at.as_deref().and_then(schedule::parse_iso);
-            let updated = row
-                .process_updated_at
-                .as_deref()
-                .and_then(schedule::parse_iso)
-                .or(reported);
-            let Some(idle_since) = reported.max(updated) else {
-                continue;
-            };
-            if now_ms() - idle_since < IDLE_STOP_MS {
-                continue;
-            }
-            lock(&self.stopping).insert(row.id.clone());
             let run_id = row.id;
+            let stopping = Arc::clone(&self.stopping);
             laravel::task::spawn(async move {
-                let stopped = launch::stop(&process_id).await;
-                let result = match stopped {
-                    Ok(()) => finish_stopped(&run_id).await,
-                    Err(error) => {
-                        tracing::info!(run_id, %error, "stopping a routine's agent failed");
-                        Ok(())
-                    }
-                };
-                if let Err(error) = result {
-                    tracing::warn!(run_id, %error, "finishing a routine's run failed");
+                if let Err(error) = stop_idle(&run_id, &process_id).await {
+                    tracing::warn!(run_id, %error, "stopping a routine's agent failed");
                 }
-                if let Ok(routines) = laravel::resolve::<Routines>().await {
-                    lock(&routines.stopping).remove(&run_id);
-                }
+                lock(&stopping).remove(&run_id);
             });
         }
         if changed {
@@ -1282,26 +1421,131 @@ impl Routines {
     }
 }
 
-/// A run's first half's result.
-enum Begun {
-    /// Its agent starts next; the routine stays in `firing` until
-    /// [`Routines::fired`].
-    Starting(String),
-    Skipped(String),
+/// Why a run is being admitted.
+#[derive(Clone, Copy)]
+enum Trigger<'a> {
+    /// The schedule, with the time it read as due.
+    Due { next_run_at: &'a str },
+    /// Run now, by a caller that reaches `within`.
+    Now { within: Within<'a> },
 }
 
-async fn finish_stopped(run_id: &str) -> laravel::Result<()> {
-    db::connection(APP)?
+/// What admitting a run found.
+enum Admission {
+    Gone,
+    OutOfScope,
+    /// Paused, rescheduled or already run since the schedule was read.
+    NotDue,
+    Admitted(Box<Admitted>),
+}
+
+/// A recorded run: `running` when its agent starts next, else skipped.
+struct Admitted {
+    row: RoutineRow,
+    run_id: String,
+    scheduled_for: i64,
+    running: bool,
+}
+
+/// Ends a run whose agent has stopped; false if it had already ended.
+async fn finish_stopped(run_id: &str) -> laravel::Result<bool> {
+    let finished = db::connection(APP)?
         .query("update routine_runs set finished_at = ? where id = ? and finished_at is null")
         .bind(crate::time::now_iso())
         .bind(run_id)
         .statement()
-        .await?;
-    DataChanged {
-        topics: vec![ChangeTopic::Routines, ChangeTopic::Workbench],
+        .await?
+        .rows_affected();
+    Ok(finished == 1)
+}
+
+/// Fails a run that is still running as `row` read it, unbound or bound to
+/// the same agent. A report or start that landed since leaves it alone.
+async fn fail_run(row: &RunRow, excerpt: &str, what: &str) -> laravel::Result<bool> {
+    let failed = db::connection(APP)?
+        .query(
+            "update routine_runs set status = 'failed', excerpt = coalesce(excerpt, ?), finished_at = ?
+             where id = ? and status = 'running' and finished_at is null and process_id is ?",
+        )
+        .bind(excerpt)
+        .bind(crate::time::now_iso())
+        .bind(&row.id)
+        .bind(row.process_id.as_deref())
+        .statement()
+        .await?
+        .rows_affected();
+    if failed == 0 {
+        return Ok(false);
     }
-    .dispatch()
-    .await
+    // Routines the assistant or a bot filters have no other sign that a run
+    // went missing.
+    let routine: Option<(String, String, Option<String>)> = db::connection(APP_READ)?
+        .query("select name, delivery, project_id from routines where id = ?")
+        .bind(&row.routine_id)
+        .select_one_as()
+        .await?;
+    if let Some((name, delivery, project_id)) = routine
+        && matches!(delivery.as_str(), "assistant" | "bot")
+    {
+        Notice {
+            process_id: None,
+            project_id,
+            kind: NotificationKind::Failure,
+            title: format!("{name} {what}"),
+            body: "The run stopped without a report, so its work may be incomplete.".to_owned(),
+            dedupe_key: Some(format!("routine-report:{}", row.id)),
+        }
+        .raise()
+        .await?;
+    }
+    Ok(true)
+}
+
+/// Since when a reported run's agent has been idle. Activity changes stamp
+/// `processes.updated_at`, so idle time restarts whenever the agent works
+/// again, such as on a follow-up from the user. Unrelated updates only
+/// lengthen the wait.
+fn idle_since(row: &RunRow) -> Option<i64> {
+    if row.status != "reported"
+        || row.finished_at.is_some()
+        || row.process_status.as_deref() != Some("running")
+        || row.activity.as_deref() != Some("idle")
+    {
+        return None;
+    }
+    let reported = row.reported_at.as_deref().and_then(schedule::parse_iso);
+    let updated = row
+        .process_updated_at
+        .as_deref()
+        .and_then(schedule::parse_iso)
+        .or(reported);
+    reported.max(updated)
+}
+
+/// Stops a reported run's agent if it is still the run's and has still
+/// been idle long enough, as read now rather than when the sweep began.
+async fn stop_idle(run_id: &str, process_id: &str) -> laravel::Result<()> {
+    let Some(row) = db::connection(APP_READ)?
+        .query(run_select!("where routine_runs.id = ?"))
+        .bind(run_id)
+        .select_one_as::<RunRow>()
+        .await?
+    else {
+        return Ok(());
+    };
+    let idle = idle_since(&row).is_some_and(|since| now_ms() - since >= IDLE_STOP_MS);
+    if !idle || row.process_id.as_deref() != Some(process_id) {
+        return Ok(());
+    }
+    launch::stop(process_id).await?;
+    if finish_stopped(run_id).await? {
+        DataChanged {
+            topics: vec![ChangeTopic::Routines, ChangeTopic::Workbench],
+        }
+        .dispatch()
+        .await?;
+    }
+    Ok(())
 }
 
 async fn row(routine_id: &str) -> Outcome<RoutineRow> {
@@ -1598,7 +1842,9 @@ async fn validate_launch(harness: &str, settings: LaunchSettings) -> Outcome<Lau
     {
         return Err(Problem::Refused("Effort and speed need a model".to_owned()));
     }
-    if settings.service_tier.is_some() && harness != RoutineHarness::Codex.as_str() {
+    let supports_speed = HarnessId::parse(harness)
+        .is_some_and(|harness| AgentCapabilities::of(harness).features.service_tier);
+    if settings.service_tier.is_some() && !supports_speed {
         return Err(Problem::Refused(
             "Only Codex routines choose a speed".to_owned(),
         ));

@@ -2814,6 +2814,69 @@ async fn routines_round_trip() {
         .await
         .assert_status(404);
 
+    // Before agents are reconciled, nothing starts and the schedule stays.
+    send("POST", format!("/api/routines/{routine}/run"), json!({}))
+        .await
+        .assert_status(422);
+    let kept: serde_json::Value = get("/api/routines").await.assert_ok().json();
+    assert_eq!(kept["routines"][0]["next_run_at"], updated["next_run_at"]);
+
+    // The sweep settles runs whose agent never started or has ended, and
+    // leaves a live one alone.
+    app.scope(async || {
+        run_sql(&format!(
+            "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+               ('process_gone', 'project_personal', 'agent', 'Gone', 'exited', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+               ('process_done', 'project_personal', 'agent', 'Done', 'exited', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+               ('process_live', 'project_personal', 'agent', 'Live', 'running', 'working', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+             insert into routine_runs (id, routine_id, scheduled_for, started_at, reported_at, process_id, status, report_status, created_at) values
+               ('run_unbound', '{routine}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z', null, null, 'running', null, '2026-12-01T01:00:00.000Z'),
+               ('run_gone', '{routine}', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z', null, 'process_gone', 'running', null, '2026-12-01T02:00:00.000Z'),
+               ('run_done', '{routine}', '2026-12-01T03:00:00.000Z', '2026-12-01T03:00:00.000Z', '2026-12-01T03:05:00.000Z', 'process_done', 'reported', 'completed', '2026-12-01T03:00:00.000Z'),
+               ('run_live', '{routine}', '2026-12-01T04:00:00.000Z', '2026-12-01T04:00:00.000Z', null, 'process_live', 'running', null, '2026-12-01T04:00:00.000Z')"
+        ))
+        .await?;
+        laravel::resolve::<patterm_server::routines::Routines>()
+            .await?
+            .sweep()
+            .await
+    })
+    .await
+    .expect("sweep");
+    let swept: serde_json::Value = get(&format!("/api/routines/{routine}/runs"))
+        .await
+        .assert_ok()
+        .json();
+    let settled = |run_id: &str| {
+        let run = swept["runs"]
+            .as_array()
+            .and_then(|runs| runs.iter().find(|run| run["run_id"] == run_id))
+            .expect("run");
+        (
+            run["status"].as_str().unwrap_or_default().to_owned(),
+            run["excerpt"].as_str().map(str::to_owned),
+            run["finished_at"].is_string(),
+        )
+    };
+    assert_eq!(
+        settled("run_unbound"),
+        (
+            "failed".into(),
+            Some("The run's agent never started.".into()),
+            true
+        )
+    );
+    assert_eq!(
+        settled("run_gone"),
+        (
+            "failed".into(),
+            Some("The agent ended before it reported.".into()),
+            true
+        )
+    );
+    assert_eq!(settled("run_done"), ("reported".into(), None, true));
+    assert_eq!(settled("run_live"), ("running".into(), None, false));
+
     send("DELETE", format!("/api/routines/{routine}"), json!({}))
         .await
         .assert_ok()

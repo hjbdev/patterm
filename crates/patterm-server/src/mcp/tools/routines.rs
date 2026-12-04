@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::mcp::{Call, Registry, refused};
-use crate::routines::{Actor, MAX_ONCE_AHEAD_MS, Problem, Routines};
+use crate::routines::{Actor, MAX_ONCE_AHEAD_MS, Problem, Routines, Within};
 
 const HOST_NOTE: &str = "Pass host, a paired host's name, to save or read routines on that host in the project linked with yours. They are owned by that host and run there, and routine IDs are that host's. Its worktree IDs come from host_read worktree_list.";
 const USAGE_NOTES: [&str; 7] = [
@@ -429,6 +429,16 @@ struct Scope {
     workspace: bool,
 }
 
+impl Scope {
+    fn within(&self) -> Within<'_> {
+        if self.workspace {
+            Within::Workspace
+        } else {
+            Within::Project(&self.project_id)
+        }
+    }
+}
+
 fn scope(call: &Call) -> laravel::Result<Scope> {
     // Routines would run where nobody sees them, in a bot's private project.
     if call.caller.is_bot() {
@@ -602,7 +612,7 @@ async fn update(call: Call, args: Update) -> laravel::Result<RoutineRecord> {
         changes.project_id = project_for(&scope, changes.project_id)?;
     }
     let updated = routines
-        .update(&args.routine_id, changes)
+        .update(&args.routine_id, changes, scope.within())
         .await
         .map_err(|problem| problem.for_tool(TOOL))?;
     Ok(with_visible_runs(&scope, updated))
@@ -615,7 +625,7 @@ async fn delete(call: Call, args: RoutineId) -> laravel::Result<Value> {
     let routines = routines().await?;
     let routine = scoped(TOOL, &scope, &routines, &args.routine_id).await?;
     routines
-        .delete(&routine.routine_id)
+        .delete(&routine.routine_id, scope.within())
         .await
         .map_err(|problem| problem.for_tool(TOOL))?;
     Ok(json!({ "ok": true }))
@@ -627,7 +637,7 @@ async fn run_now(call: Call, args: RunNow) -> laravel::Result<RoutineRunRecord> 
     let routines = routines().await?;
     let routine = scoped(TOOL, &scope, &routines, &args.routine_id).await?;
     routines
-        .run_now(&routine.routine_id)
+        .run_now(&routine.routine_id, scope.within())
         .await
         .map_err(|problem| problem.for_tool(TOOL))
 }

@@ -1,9 +1,11 @@
-//! What a routine needs from agent launching (M4) and bots (M7), one
-//! function each. Until those land, each says it can't, and the routine
-//! does what the TypeScript server did when that dependency failed: a run
-//! that can't start fails with the reason, and a report a bot can't take
-//! reaches the owner as a notification instead.
+//! What a routine needs from agents and bots, one function each. Bots
+//! aren't ported yet, so a report a bot can't take reaches the owner as a
+//! notification instead, as the TypeScript server did when a bot was down.
 
+use patterm_protocol::harnesses::HarnessId;
+
+use crate::agents;
+use crate::harnesses::presets;
 use crate::mcp::refused;
 
 /// A run's agent, as `HarnessLauncher.launch` took it.
@@ -34,31 +36,50 @@ pub struct Started {
     pub session_id: String,
 }
 
-/// Starts a run's agent, with no actor and no parent: the scheduler is its
-/// parent, and its `report_to_parent` comes to [`super::Routines::report`].
-///
-/// M4 wires this to `agents::launch` with the plan above.
-pub async fn start(_launch: Launch) -> laravel::Result<Started> {
-    Err(refused(
-        "this server can't start agents yet; agent launching arrives with M4",
-    ))
+/// Starts a run's agent with its first prompt, with no actor and no parent:
+/// the scheduler is its parent, and its `report_to_parent` comes to
+/// [`super::Routines::report`].
+pub async fn start(launch: Launch) -> laravel::Result<Started> {
+    let harness = HarnessId::parse(&launch.harness)
+        .ok_or_else(|| refused(format!("unknown harness: {}", launch.harness)))?;
+    let launched = agents::start::start(agents::start::Request {
+        harness: Some(harness),
+        preset: launch.preset,
+        model: launch.model,
+        reasoning: launch.reasoning,
+        service_tier: launch.service_tier,
+        project_id: launch.project_id,
+        worktree_id: launch.worktree_id,
+        cwd: launch.cwd,
+        actor_id: None,
+        parent_process_id: None,
+        session_role: launch.session_role.to_owned(),
+        bot_id: None,
+        name: Some(launch.name),
+        initial_prompt: Some(launch.initial_prompt),
+        initial_attachments: Vec::new(),
+        resume: None,
+    })
+    .await?;
+    Ok(Started {
+        process_id: launched.process_id,
+        session_id: launched.session_id,
+    })
 }
 
-/// Stops a run's agent once it has reported and stayed idle. M4 wires this
-/// to stopping an Integrated agent.
-pub async fn stop(_process_id: &str) -> laravel::Result<()> {
-    Err(refused(
-        "this server can't stop agents yet; agent launching arrives with M4",
-    ))
+/// Stops a run's agent once it has reported and stayed idle.
+pub async fn stop(process_id: &str) -> laravel::Result<()> {
+    laravel::resolve::<agents::Agents>()
+        .await?
+        .stop(process_id)
+        .await
 }
 
 /// Whether `reference`, a preset's ID or name in any case, names one of
-/// `harness`'s presets, as `findPresetByRef` read the harness preset
-/// settings. M4 wires this to `harness::presets::read`.
-pub async fn preset_exists(_harness: &str, _reference: &str) -> laravel::Result<bool> {
-    Err(refused(
-        "this server can't read harness presets yet, so a routine can't name one; choose a model or the harness default",
-    ))
+/// `harness`'s presets.
+pub async fn preset_exists(harness: &str, reference: &str) -> laravel::Result<bool> {
+    let settings = presets::read().await?;
+    Ok(presets::find_by_ref(&settings, reference, HarnessId::parse(harness)).is_some())
 }
 
 /// How a bot took a report.
