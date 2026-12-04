@@ -81,6 +81,8 @@ const error = ref('');
 const lastError = ref<string | null>(null);
 const testPassed = ref(false);
 let saved = '';
+let uncertain = false;
+let unconfirmed: Settings | null = null;
 type Settings = ReturnType<typeof autoSummarySettingsInput.parse>;
 
 // The fields this panel changed since its last load or save, with model and
@@ -112,6 +114,26 @@ function applyChanges(settings: Settings, changes: Record<string, unknown>): Set
       : value;
   }
   return next as Settings;
+}
+// Fields this panel edited since the last confirmed settings: the live draft's
+// changes plus any fields a failed request carried, read at their live values.
+// Another panel's fields stay out, so reconciliation cannot send them back.
+function touchedFields(before: Settings, attempt: Settings | null): Record<string, unknown> {
+  const touched = changedFields(before, draft.value);
+  if (!attempt) return touched;
+  for (const [key, value] of Object.entries(changedFields(before, attempt))) {
+    const live: unknown = draft.value[key as keyof Settings];
+    if (value && typeof value === 'object' && live && typeof live === 'object') {
+      const fields = new Set([
+        ...Object.keys(value as Record<string, unknown>),
+        ...Object.keys((touched[key] ?? {}) as Record<string, unknown>)
+      ]);
+      touched[key] = Object.fromEntries([...fields].map((field) => [field, (live as Record<string, unknown>)[field]]));
+    } else {
+      touched[key] = live;
+    }
+  }
+  return touched;
 }
 const selectedProvider = computed(() => providers.value.find((item) => item.provider === draft.value.provider));
 const selectedAvailable = computed(() => selectedProvider.value?.available === true);
@@ -204,6 +226,20 @@ function createBatch(): SaveBatch {
   const promise = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
   return { promise, resolve, reject, payload: null };
 }
+// A failed reply does not say whether its write committed. Read the server's
+// settings before showing success or computing the next field patch, keeping
+// this panel's raw edits over the fields it actually touched.
+async function reconcile(attempt: Settings | null): Promise<void> {
+  const result = await (host
+    ? window.patterm.call('settings_summaries_get', {}, host)
+    : window.patterm.autoSummarySettings()) as { settings: unknown };
+  const actual = autoSummarySettingsInput.parse(result.settings);
+  const before = autoSummarySettingsInput.parse(JSON.parse(saved));
+  saved = JSON.stringify(actual);
+  draft.value = applyChanges(actual, touchedFields(before, attempt));
+  unconfirmed = null;
+  uncertain = false;
+}
 // Every edit made while a request is in flight joins one queued batch. The
 // batch that carries it settles on its own, so a rejected provider change does
 // not fail edits the user made after it.
@@ -214,7 +250,7 @@ function save(): Promise<void> {
     queued ??= createBatch();
     return queued.promise;
   }
-  if (JSON.stringify(draft.value) === saved) return Promise.resolve();
+  if (!uncertain && JSON.stringify(draft.value) === saved) return Promise.resolve();
   const first = createBatch();
   active = first;
   void run(first);
@@ -226,27 +262,42 @@ async function run(first: SaveBatch): Promise<void> {
     let payload: Settings | null = null;
     let failed: unknown = null;
     try {
+      if (uncertain) await reconcile(unconfirmed);
       payload = autoSummarySettingsInput.parse(draft.value);
       current.payload = payload;
-      const changed = changedFields(autoSummarySettingsInput.parse(JSON.parse(saved)), payload);
-      // A paired host may replace the whole value, so it gets all of it.
-      const response = autoSummarySettingsInput.parse(await (host
-        ? window.patterm.call('settings_summaries_update', payload, host)
-        : window.patterm.autoSummarySettingsUpdate(payload, changed)));
-      saved = JSON.stringify(response);
-      // Keep raw edits made while this request was in flight on top of the reply.
-      draft.value = applyChanges(response, changedFields(payload, draft.value));
+      if (JSON.stringify(payload) !== saved) {
+        const changed = changedFields(autoSummarySettingsInput.parse(JSON.parse(saved)), payload);
+        // A paired host may replace the whole value, so it gets all of it.
+        const response = autoSummarySettingsInput.parse(await (host
+          ? window.patterm.call('settings_summaries_update', payload, host)
+          : window.patterm.autoSummarySettingsUpdate(payload, changed)));
+        saved = JSON.stringify(response);
+        // Keep raw edits made while this request was in flight on top of the reply.
+        draft.value = applyChanges(response, changedFields(payload, draft.value));
+      }
       current.resolve();
     } catch (error) {
       failed = error;
       current.reject(error);
+      if (payload) {
+        unconfirmed = payload;
+        try { await reconcile(payload); }
+        catch { uncertain = true; }
+      }
     }
     const next = queued;
     queued = null;
     if (!next) { active = null; return; }
+    if (uncertain) {
+      // The failed write may have committed. Keep the newer draft edit and its
+      // failure rather than resolving or patching against an unknown state.
+      next.reject(failed);
+      active = null;
+      return;
+    }
     const state = JSON.stringify(draft.value);
     if (state === saved) {
-      // The queued edits were reverted to the acknowledged state.
+      // Reconciliation confirmed the server already matches the queued edits.
       next.resolve();
       active = null;
       return;
