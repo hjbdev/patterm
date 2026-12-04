@@ -1823,112 +1823,6 @@
   }
  },
  {
-  "name": "session_rename",
-  "request": {
-   "tool": "session_rename",
-   "identity": "identity-child",
-   "args": {
-    "name": "  Reviewing the parser "
-   }
-  },
-  "setup": "update sessions set display_name = null where id = 'session_child'"
- },
- {
-  "name": "whoami after session_rename",
-  "request": {
-   "tool": "whoami",
-   "identity": "identity-child",
-   "args": {}
-  }
- },
- {
-  "name": "session_rename bad input",
-  "request": {
-   "tool": "session_rename",
-   "identity": "identity-child",
-   "args": {
-    "name": ""
-   }
-  }
- },
- {
-  "name": "search own project",
-  "request": {
-   "tool": "search",
-   "identity": "identity-child",
-   "args": {
-    "query": "parser"
-   }
-  },
-  "setup": "delete from app_artifacts_fts; delete from app_artifacts_fts_rows; insert into app_artifacts_fts (kind, owner_id, project_id, title, body) values ('session', 'session_child', 'project_alpha', 'claude child', 'claude\nchild\nreview the parser'), ('timeline', 'event_fixture_1', 'project_alpha', 'agent.status_set', 'agent\nlabel_id\nblocked\nname\nBlocked on the parser'), ('timeline', 'event_fixture_2', 'project_beta', 'project.created', 'user\nparser in beta'), ('timeline', 'event_fixture_3', 'project_alpha', 'worktree.created', 'agent\nparser.rs parser parser')"
- },
- {
-  "name": "search by kind",
-  "request": {
-   "tool": "search",
-   "identity": "identity-child",
-   "args": {
-    "query": "parser",
-    "kinds": [
-     "session"
-    ]
-   }
-  }
- },
- {
-  "name": "search with a limit",
-  "request": {
-   "tool": "search",
-   "identity": "identity-child",
-   "args": {
-    "query": "parser review",
-    "limit": 1
-   }
-  }
- },
- {
-  "name": "search punctuation only",
-  "request": {
-   "tool": "search",
-   "identity": "identity-child",
-   "args": {
-    "query": "!!! ?"
-   }
-  }
- },
- {
-  "name": "search another project",
-  "request": {
-   "tool": "search",
-   "identity": "identity-child",
-   "args": {
-    "query": "parser",
-    "project_id": "project_beta"
-   }
-  }
- },
- {
-  "name": "search bad limit",
-  "request": {
-   "tool": "search",
-   "identity": "identity-child",
-   "args": {
-    "query": "parser",
-    "limit": 0
-   }
-  }
- },
- {
-  "name": "search empty query",
-  "request": {
-   "tool": "search",
-   "identity": "identity-child",
-   "args": {
-    "query": ""
-   }
-  }
- },
- {
   "name": "history_list in the caller's project",
   "request": {
    "tool": "history_list",
@@ -2057,6 +1951,122 @@
    "tool": "search_conversation_history",
    "identity": "identity-orch",
    "args": {}
+  }
+ },
+ {
+  "name": "session_rename",
+  "request": {
+   "tool": "session_rename",
+   "identity": "identity-child",
+   "args": {
+    "name": "  Reviewing the parser "
+   }
+  },
+  "setup": "update sessions set display_name = null where id = 'session_child'"
+ },
+ {
+  "name": "whoami after session_rename",
+  "request": {
+   "tool": "whoami",
+   "identity": "identity-child",
+   "args": {}
+  }
+ },
+ {
+  "name": "session_rename bad input",
+  "request": {
+   "tool": "session_rename",
+   "identity": "identity-child",
+   "args": {
+    "name": ""
+   }
+  }
+ },
+ {
+  "name": "search own project",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser"
+   }
+  },
+  "setup": "delete from app_artifacts_fts; delete from app_artifacts_fts_rows; insert into app_artifacts_fts (kind, owner_id, project_id, title, body) values ('session', 'session_child', 'project_alpha', 'claude child', 'claude\nchild\nreview the parser'), ('timeline', 'event_fixture_1', 'project_alpha', 'agent.status_set', 'agent\nlabel_id\nblocked\nname\nBlocked on the parser'), ('timeline', 'event_fixture_2', 'project_beta', 'project.created', 'user\nparser in beta'), ('timeline', 'event_fixture_3', 'project_alpha', 'worktree.created', 'agent\nparser.rs parser parser')"
+ },
+ {
+  "name": "search history in the caller's project",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "invoice"
+   }
+  }
+ },
+ {
+  "name": "search by kind",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser",
+    "kinds": [
+     "session"
+    ]
+   }
+  }
+ },
+ {
+  "name": "search with a limit",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser review",
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "search punctuation only",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "!!! ?"
+   }
+  }
+ },
+ {
+  "name": "search another project",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser",
+    "project_id": "project_beta"
+   }
+  }
+ },
+ {
+  "name": "search bad limit",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser",
+    "limit": 0
+   }
+  }
+ },
+ {
+  "name": "search empty query",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": ""
+   }
   }
  }
 ]

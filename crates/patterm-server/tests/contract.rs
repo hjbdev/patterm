@@ -1129,19 +1129,87 @@ fn registered_only(
     reply
 }
 
-/// Search results in their order, without bm25 scores: history.db's index
-/// holds the same documents in a different layout, so its corpus
-/// statistics, and with them the scores, differ slightly from TypeScript's.
+/// Search results as a set, without bm25 scores or titles. history.db's
+/// index holds the same documents in a different layout, so its scores
+/// differ slightly from TypeScript's. Until sessions record resume IDs (M4),
+/// TypeScript also indexed conversations under the titles of the sessions
+/// that resumed them, which changes titles and order.
 fn unscored(reply: &serde_json::Value) -> serde_json::Value {
     let mut reply = as_read(reply);
     if let Some(results) = reply["result"]["results"].as_array_mut() {
-        for result in results {
+        for result in results.iter_mut() {
             if let Some(result) = result.as_object_mut() {
                 result.remove("score");
+                result.remove("title");
             }
         }
+        results.sort_by_key(ToString::to_string);
     }
     reply
+}
+
+/// A conversation's title, as the one its CLI gave it. TypeScript showed the
+/// title of the session that resumed it, matched by the session's resume
+/// ID, which sessions gain in M4.
+fn native_titles(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if let Some(native) = object.get("nativeTitle").cloned() {
+                object.insert("title".to_owned(), native);
+            }
+            object.values_mut().for_each(native_titles);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(native_titles),
+        _ => {}
+    }
+}
+
+/// App search's own rows. Its history rows carry conversation titles that
+/// TypeScript copied from the sessions that resumed them, which needs
+/// sessions' resume IDs (M4), so until then only app rows compare.
+fn app_rows(reply: &serde_json::Value) -> serde_json::Value {
+    let mut reply = as_read(reply);
+    let result = &mut reply["result"];
+    if let Some(results) = result["results"].as_array_mut() {
+        results.retain(|row| {
+            !row["kind"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("conversation")
+        });
+    }
+    if let Some(groups) = result["groups"].as_object_mut() {
+        groups.retain(|kind, _| !kind.starts_with("conversation"));
+    }
+    reply
+}
+
+/// App search's history rows as a set, without titles or scores, so which
+/// conversations and messages it merges, and from which projects, still
+/// compares until M4.
+fn history_rows(reply: &serde_json::Value) -> Vec<String> {
+    let reply = as_read(reply);
+    let mut rows: Vec<String> = reply["result"]["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["kind"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("conversation")
+        })
+        .map(|row| {
+            let mut row = row.clone();
+            if let Some(row) = row.as_object_mut() {
+                row.remove("title");
+                row.remove("score");
+            }
+            row.to_string()
+        })
+        .collect();
+    rows.sort();
+    rows
 }
 
 /// Catalogue entries by name: the order isn't part of the contract.
@@ -1219,12 +1287,21 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         .await
         .expect("import");
     let ids = imported_ids(&data_dir.join("history.db")).await;
-    // The memory review reads the same history.
-    server
-        .app
-        .resolve::<patterm_server::memory::review::MemoryReview>()
-        .await
-        .set_history(Some(running.history.clone()));
+    let mut conversations: Vec<&str> = ids
+        .iter()
+        .filter(|(_, name)| name.starts_with("<conversation:"))
+        .map(|(_, name)| name.as_str())
+        .collect();
+    conversations.sort_unstable();
+    assert_eq!(
+        conversations,
+        [
+            "<conversation:019a0000-0000-7000-8000-000000000003>",
+            "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+            "<conversation:bbbbbbbb-0000-4000-8000-000000000002>",
+        ],
+        "every fixture transcript imports"
+    );
     let registered: Vec<String> = tools.offered().map(str::to_owned).collect();
 
     let cases: Vec<serde_json::Value> = serde_json::from_str(MCP_GOLDENS).expect("goldens");
@@ -1244,20 +1321,27 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
             });
         let request: serde_json::Value = serde_json::from_str(&request).expect("request");
         let reply = mcp_request(&socket, &request).await;
-        let reply: serde_json::Value =
-            serde_json::from_str(
-                &name_ids(
-                    &reply.to_string(),
-                    &ids,
-                    matches!(
-                        case["request"]["tool"].as_str(),
-                        Some("history_list" | "history_get" | "search_conversation_history")
-                    ),
-                )
-                .replace(&root, "<root>"),
+        let reply: serde_json::Value = serde_json::from_str(
+            &name_ids(
+                &reply.to_string(),
+                &ids,
+                matches!(
+                    case["request"]["tool"].as_str(),
+                    Some("history_list" | "history_get" | "search_conversation_history")
+                ),
             )
-                .expect("reply");
-        let golden = registered_only(name, &case["reply"], &registered);
+            .replace(&root, "<root>"),
+        )
+        .expect("reply");
+        let mut golden = registered_only(name, &case["reply"], &registered);
+        let mut reply = reply;
+        if matches!(
+            case["request"]["tool"].as_str(),
+            Some("history_list" | "history_get" | "search_conversation_history")
+        ) {
+            native_titles(&mut golden);
+            native_titles(&mut reply);
+        }
         if let Some(error) = golden["error"]
             .as_str()
             .filter(|error| error.starts_with("[\n"))
@@ -1277,6 +1361,9 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
                 by_name(&as_read(&golden["result"])),
                 "{name}"
             );
+        } else if case["request"]["tool"] == json!("search") {
+            assert_eq!(app_rows(&reply), app_rows(&golden), "{name}");
+            assert_eq!(history_rows(&reply), history_rows(&golden), "{name}");
         } else if case["request"]["tool"] == json!("search_conversation_history") {
             assert_eq!(unscored(&reply), unscored(&golden), "{name}");
         } else {
