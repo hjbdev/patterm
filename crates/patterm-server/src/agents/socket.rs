@@ -148,6 +148,10 @@ pub fn register(operations: &mut Operations) {
         Lane::Interruptible,
         Access::Controller,
         async |_caller: Caller, request: AgentGoal| {
+            // Setting or resuming a goal starts work, as a message does.
+            if matches!(request.action, GoalChoice::Set | GoalChoice::Resume) {
+                user_moved_on(&request.process_id).await;
+            }
             let action = match request.action {
                 GoalChoice::Set => GoalAction::Set,
                 GoalChoice::Pause => GoalAction::Pause,
@@ -182,6 +186,9 @@ pub fn register(operations: &mut Operations) {
         Lane::Ordered,
         Access::Controller,
         async |_caller: Caller, request: AgentQueueUpdate| {
+            if request.action == QueueAction::Steer {
+                user_moved_on(&request.process_id).await;
+            }
             agents()
                 .await?
                 .update_queued(
@@ -294,16 +301,22 @@ impl Agents {
             &request.attachments,
         )
         .await?;
-        self.send(
-            &request.process_id,
-            Resolved {
-                text: request.text,
-                message_id: Some(request.message_id),
-                references,
-                attachments,
-            },
-        )
-        .await
+        let sent = self
+            .send(
+                &request.process_id,
+                Resolved {
+                    text: request.text,
+                    message_id: Some(request.message_id),
+                    references,
+                    attachments,
+                    ..Resolved::default()
+                },
+            )
+            .await?;
+        // The user moved the agent on, even when the message waits.
+        crate::notifications::close_requests::clear(&request.process_id).await?;
+        user_moved_on(&request.process_id).await;
+        Ok(sent)
     }
 
     pub async fn reply_permission(
@@ -367,6 +380,14 @@ impl Agents {
         )
         .await
         .map(drop)
+    }
+}
+
+/// The user sent the agent work: a label the agent set on itself clears.
+/// Best effort, as the work goes either way.
+async fn user_moved_on(process_id: &str) {
+    if let Err(error) = crate::status_labels::user_input(process_id).await {
+        tracing::warn!(process = process_id, %error, "an agent's status label could not be cleared");
     }
 }
 

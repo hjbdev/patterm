@@ -1,12 +1,15 @@
 //! Agent sessions as the workbench lists them, from the TypeScript
 //! `WorkbenchRepository` (`SESSION_COLUMNS`, `mapSessions`,
-//! `mapCloseRequest`). Summaries, snoozes and status labels are null until
-//! their columns arrive.
+//! `mapCloseRequest`, `mapStatusLabel`). Summaries and snoozes are null
+//! until their columns arrive.
 
 use std::collections::HashMap;
 
 use laravel::db;
-use patterm_protocol::workbench::{CloseRequestDto, SessionDto};
+use patterm_protocol::status_labels::StatusLabel;
+use patterm_protocol::workbench::{
+    CloseRequestDto, SessionDto, SessionStatusLabel, StatusLabelSetter,
+};
 
 use crate::database::APP_READ;
 
@@ -22,7 +25,9 @@ macro_rules! select_sessions {
                 processes.id as joined_process_id, processes.parent_process_id,
                 processes.status as process_status, processes.activity, processes.background_tasks,
                 processes.goal_status, processes.updated_at as activity_at, processes.asking,
-                processes.close_requested_at, processes.close_request_summary
+                processes.close_requested_at, processes.close_request_summary,
+                processes.status_label_id, processes.status_label_set_at,
+                processes.status_label_set_by
              from sessions
              left join processes on processes.id = sessions.process_id
                and processes.project_id = sessions.project_id
@@ -59,6 +64,9 @@ struct Row {
     asking: Option<String>,
     close_requested_at: Option<String>,
     close_request_summary: Option<String>,
+    status_label_id: Option<String>,
+    status_label_set_at: Option<String>,
+    status_label_set_by: Option<String>,
 }
 
 /// A project's sessions: running, ended since `since`, or the agent behind
@@ -85,7 +93,7 @@ pub async fn for_workbench(project_id: &str, since: &str) -> laravel::Result<Vec
         .bind(since)
         .select_as::<Row>()
         .await?;
-    Ok(map(rows))
+    Ok(map(rows, &labels().await?))
 }
 
 /// One session, whether or not the snapshot still lists it. An agent's
@@ -121,20 +129,22 @@ pub async fn record(
         }
         (None, None) => None,
     };
+    let labels = labels().await?;
     Ok(row
-        .map(|row| map(vec![row]))
+        .map(|row| map(vec![row], &labels))
         .and_then(|mut sessions| sessions.pop()))
 }
 
 /// Each session's parent session comes through the process tree: session,
 /// its process, the parent process, then the latest session owning that.
-fn map(rows: Vec<Row>) -> Vec<SessionDto> {
+fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>) -> Vec<SessionDto> {
     let session_by_process: HashMap<String, String> = rows
         .iter()
         .filter_map(|row| Some((row.process_id.clone()?, row.id.clone())))
         .collect();
     rows.into_iter()
         .map(|row| {
+            let status_label = status_label(&row, labels);
             let joined = row.joined_process_id.is_some();
             let parent_process_id = row.parent_process_id.filter(|_| joined);
             let close_request = match (&row.close_requested_at, row.process_status.as_deref()) {
@@ -168,7 +178,7 @@ fn map(rows: Vec<Row>) -> Vec<SessionDto> {
                 goal_status: row.goal_status,
                 activity_at: row.activity_at,
                 asking: row.asking,
-                status_label: None,
+                status_label,
                 last_title: row.last_title,
                 display_name: row.display_name,
                 title: row.title,
@@ -181,4 +191,32 @@ fn map(rows: Vec<Row>) -> Vec<SessionDto> {
             }
         })
         .collect()
+}
+
+async fn labels() -> laravel::Result<HashMap<String, StatusLabel>> {
+    Ok(crate::status_labels::settings()
+        .await?
+        .labels
+        .into_iter()
+        .map(|label| (label.id.clone(), label))
+        .collect())
+}
+
+/// Only a running agent shows its label, and a deleted label reads as none.
+fn status_label(row: &Row, labels: &HashMap<String, StatusLabel>) -> Option<SessionStatusLabel> {
+    if row.process_status.as_deref() != Some("running") {
+        return None;
+    }
+    let label = labels.get(row.status_label_id.as_deref()?)?;
+    Some(SessionStatusLabel {
+        id: label.id.clone(),
+        name: label.name.clone(),
+        color: label.color,
+        set_by: if row.status_label_set_by.as_deref() == Some("user") {
+            StatusLabelSetter::User
+        } else {
+            StatusLabelSetter::Agent
+        },
+        set_at: row.status_label_set_at.clone()?,
+    })
 }

@@ -3,6 +3,7 @@ import type { HarnessInstallation } from "./harnesses";
 import type { Process } from "./processes";
 import type { ProjectKind } from "./projects";
 import type { SidebarState } from "./settings";
+import type { StatusLabelColor } from "./statusLabels";
 import type { Timer } from "./timers";
 import type { Worktree } from "./worktrees";
 
@@ -89,13 +90,20 @@ activityAt: string | null,
  */
 asking: string | null,
 /**
- * A pinned status label. Always null until status labels arrive.
+ * The label pinned on a running agent; a deleted label reads as none.
  */
-statusLabel: null, lastTitle: string | null, displayName: string | null,
+statusLabel: SessionStatusLabel | null, lastTitle: string | null, displayName: string | null,
 /**
  * The name to show: chosen, then generated, then native.
  */
 title: string | null, model: string | null, reasoning: string | null, startedAt: string, exitedAt: string | null, };
+
+/**
+ * A status label as a session shows it, with who pinned it and when.
+ */
+export type SessionStatusLabel = { id: string, name: string, color: StatusLabelColor, setBy: StatusLabelSetter, setAt: string, };
+
+export type StatusLabelSetter = "agent" | "user";
 
 /**
  * New projects arrive whole; changed ones carry list patches only.

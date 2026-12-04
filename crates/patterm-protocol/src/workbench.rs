@@ -9,6 +9,7 @@ use crate::harnesses::HarnessInstallation;
 use crate::processes::Process;
 use crate::projects::Project;
 use crate::settings::SidebarState;
+use crate::status_labels::StatusLabelColor;
 use crate::timers::Timer;
 use crate::worktrees::Worktree;
 
@@ -250,9 +251,8 @@ pub struct SessionDto {
     pub activity_at: Option<String>,
     /// What an agent waiting on the user asks, in one line.
     pub asking: Option<String>,
-    /// A pinned status label. Always null until status labels arrive.
-    #[ts(type = "null")]
-    pub status_label: Option<Value>,
+    /// The label pinned on a running agent; a deleted label reads as none.
+    pub status_label: Option<SessionStatusLabel>,
     pub last_title: Option<String>,
     pub display_name: Option<String>,
     /// The name to show: chosen, then generated, then native.
@@ -270,4 +270,24 @@ pub struct SessionDto {
 pub struct CloseRequestDto {
     pub summary: String,
     pub requested_at: String,
+}
+
+/// A status label as a session shows it, with who pinned it and when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "workbench.ts")]
+pub struct SessionStatusLabel {
+    pub id: String,
+    pub name: String,
+    pub color: StatusLabelColor,
+    pub set_by: StatusLabelSetter,
+    pub set_at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "workbench.ts")]
+pub enum StatusLabelSetter {
+    Agent,
+    User,
 }
