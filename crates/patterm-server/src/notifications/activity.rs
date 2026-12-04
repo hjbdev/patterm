@@ -237,6 +237,11 @@ async fn follow(messages: &AgentMessages, change: &ActivityChanged) -> laravel::
         prompt_dispatched(process_id).await?;
     }
     if awaiting_user(activity) {
+        // A child's request goes to its parent first; the user hears of it
+        // only once it's escalated past every parent.
+        if crate::agents::requests::ParentRequests::handles(process_id).await? {
+            return Ok(());
+        }
         let waiting = if activity == "permission" {
             Waiting::Permission
         } else {

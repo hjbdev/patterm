@@ -408,6 +408,49 @@ impl Agents {
         .await
     }
 
+    /// A parent's review of a child's request. Offers expire, so one is
+    /// never held: it goes now, or the request moves on.
+    pub async fn review_prompt(
+        self: &Arc<Self>,
+        process_id: &str,
+        text: &str,
+        offer_id: &str,
+    ) -> laravel::Result<()> {
+        self.live(process_id)?;
+        let chain = self.ledger.chain(process_id);
+        let _sending = chain.lock().await;
+        let requests = laravel::resolve::<super::requests::ParentRequests>().await?;
+        let activity: Option<String> = db::connection(APP_READ)?
+            .query("select activity from processes where id = ?")
+            .bind(process_id)
+            .scalar()
+            .await?;
+        if !requests.is_current(offer_id).await?
+            || next_held(process_id).await?.is_some()
+            || matches!(activity.as_deref(), Some("permission" | "question"))
+        {
+            return Err(conflict("Parent cannot review this offer now"));
+        }
+        let resolved = Resolved {
+            text: text.to_owned(),
+            ..Resolved::default()
+        };
+        let message_id = format!("review_{offer_id}");
+        match self.native_send(process_id, &message_id, &resolved).await {
+            Ok(()) => {
+                self.admitted(process_id, &resolved).await;
+                Ok(())
+            }
+            // The parent may have it: keep the offer's deadline rather than
+            // escalate now or risk a second prompt.
+            Err(Failed::Uncertain(_)) => Ok(()),
+            Err(Failed::Busy(turn_kind)) => Err(conflict(format!(
+                "Parent cannot review this offer now: it is running a {turn_kind} turn"
+            ))),
+            Err(Failed::Rejected(error)) => Err(error),
+        }
+    }
+
     /// A command that starts a turn: a native slash command, a goal or a
     /// compaction. It waits its place behind prompts, and a busy agent or
     /// an uncertain send is reported rather than retried.

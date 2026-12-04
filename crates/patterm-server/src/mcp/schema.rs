@@ -39,7 +39,33 @@ fn tidy(schema: &mut Value) {
         return;
     };
     object.remove("title");
-    object.remove("format");
+    // Rust's number formats are schemars's; a format a field asks for,
+    // such as `uuid`, is the TypeScript schema's.
+    let rust_number = object
+        .get("format")
+        .and_then(Value::as_str)
+        .is_some_and(|format| {
+            matches!(
+                format,
+                "int"
+                    | "int8"
+                    | "int16"
+                    | "int32"
+                    | "int64"
+                    | "int128"
+                    | "uint"
+                    | "uint8"
+                    | "uint16"
+                    | "uint32"
+                    | "uint64"
+                    | "uint128"
+                    | "float"
+                    | "double"
+            )
+        });
+    if rust_number {
+        object.remove("format");
+    }
     if object
         .get("required")
         .and_then(Value::as_array)

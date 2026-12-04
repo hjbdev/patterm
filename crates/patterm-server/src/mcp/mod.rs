@@ -40,5 +40,5 @@ pub fn register(registry: &mut Registry) {
     tools::timers::register(registry);
     tools::context::register(registry);
     tools::processes::register(registry);
-    tools::coordination::register(registry);
+    tools::requests::register(registry);
 }

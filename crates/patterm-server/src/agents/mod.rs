@@ -14,6 +14,7 @@ pub mod delivery;
 pub mod files;
 pub mod launch;
 pub mod prompts;
+pub mod requests;
 pub mod socket;
 
 use std::collections::HashMap;
@@ -279,6 +280,7 @@ impl Agents {
         session_id: &str,
         snapshot: &Snapshot,
     ) -> laravel::Result<()> {
+        let native = snapshot;
         let mut snapshot = snapshot.clone();
         self.with_approvals(process_id, &mut snapshot).await;
         let snapshot = &snapshot;
@@ -310,11 +312,12 @@ impl Agents {
         self.mark_goal(process_id, goal.as_deref()).await?;
         self.mark_asking(process_id, asking::pending_ask(snapshot).as_deref())
             .await?;
+        // The harness's own requests: Patterm's approvals go to the user.
         PendingChanged {
             process_id: process_id.to_owned(),
-            permissions: snapshot.permissions.clone(),
-            questions: snapshot.questions.clone(),
-            forms: snapshot.forms.clone(),
+            permissions: native.permissions.clone(),
+            questions: native.questions.clone(),
+            forms: native.forms.clone(),
         }
         .dispatch()
         .await
@@ -462,6 +465,11 @@ impl Agents {
         self.forget(session_id);
         if let Ok(approvals) = laravel::resolve::<Approvals>().await {
             approvals.cancel_for(process_id);
+        }
+        if let Ok(requests) = laravel::resolve::<requests::ParentRequests>().await
+            && let Err(error) = requests.clear(process_id).await
+        {
+            tracing::debug!(%error, "an agent's routed requests could not be cleared");
         }
         let launched = launch::Launched {
             session_id: session_id.to_owned(),
