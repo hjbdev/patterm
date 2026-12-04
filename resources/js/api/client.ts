@@ -8,6 +8,8 @@ import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, Sto
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
 import type { AppearanceSettings, WorkspaceLayout } from './generated/settings';
 import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs';
+import type { SearchQuery, SearchResponse } from './generated/search';
+import type { PinnedStatusLabel, SaveStatusLabel, StatusLabelSettings } from './generated/statusLabels';
 import type { SetTimer, Timer } from './generated/timers';
 import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
 import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
@@ -81,7 +83,20 @@ export const processesApi = {
   rename: (processId: string, input: RenameProcess) => apiRequest<RenameProcess>('PUT', `/api/processes/${id(processId)}/name`, input),
   restart: (processId: string) => apiRequest<CreatedProcess>('POST', `/api/processes/${id(processId)}/restart`, {}),
   stop: (processId: string) => apiRequest<StoppedProcess>('POST', `/api/processes/${id(processId)}/stop`, {}),
-  close: (processId: string) => apiRequest<ClosedProcesses>('POST', `/api/processes/${id(processId)}/close`, {})
+  close: (processId: string) => apiRequest<ClosedProcesses>('POST', `/api/processes/${id(processId)}/close`, {}),
+  // Pins a status label, by id or name, on an agent, or clears it with null.
+  setStatusLabel: (processId: string, label: string | null) => apiRequest<PinnedStatusLabel>('PUT', `/api/processes/${id(processId)}/status-label`, { label })
+};
+
+export const statusLabelsApi = {
+  list: () => apiRequest<StatusLabelSettings>('GET', '/api/settings/status-labels'),
+  // Adds a label, or edits the one `id` names.
+  save: (input: SaveStatusLabel) => apiRequest<StatusLabelSettings>('POST', '/api/settings/status-labels', input),
+  remove: (labelId: string) => apiRequest<StatusLabelSettings>('DELETE', `/api/settings/status-labels/${id(labelId)}`)
+};
+
+export const searchApi = {
+  search: (input: SearchQuery) => apiRequest<SearchResponse>('GET', `/api/search${query(input)}`)
 };
 
 export const worktreesApi = {

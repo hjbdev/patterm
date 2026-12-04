@@ -51,29 +51,13 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Input } from './ui/input';
 import { ScrollArea } from './ui/scroll-area';
 import { useAutofocus } from '../Composables/useAutofocus';
+import { searchApi } from '../api/client';
+import type { SearchResult, SearchTarget } from '../api/generated/search';
 
-const emit = defineEmits<{ navigate: [target: SearchResultTarget] }>();
+const emit = defineEmits<{ navigate: [target: SearchTarget] }>();
 const props = defineProps<{ initialQuery?: string }>();
 const open = defineModel<boolean>('open', { default: false });
 const queryInput = ref<{ $el?: unknown } | null>(null);
-
-interface SearchResult {
-  kind: string;
-  owner_id: string;
-  project_id: string | null;
-  title: string;
-  preview: string;
-  score: number;
-  target: SearchResultTarget;
-}
-
-interface SearchResultTarget {
-  project_id: string | null;
-  tab: string | null;
-  terminal_process_id: string | null;
-  conversation_id?: string | null;
-  conversation_message_id?: string | null;
-}
 
 const query = ref('');
 const searching = ref(false);
@@ -110,8 +94,8 @@ async function runSearch(): Promise<void> {
   searching.value = true;
   hasSearched.value = true;
   try {
-    const response = (await window.patterm.call('search', { query: text, limit: 40 })) as { results?: SearchResult[] };
-    if (generation === searchGeneration) results.value = response.results ?? [];
+    const response = await searchApi.search({ query: text, limit: 40 });
+    if (generation === searchGeneration) results.value = response.results;
   } catch (caught) {
     if (generation !== searchGeneration) return;
     results.value = [];

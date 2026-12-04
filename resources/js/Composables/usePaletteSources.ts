@@ -1,5 +1,6 @@
 import { computed, onBeforeUnmount, reactive, ref, watch, type Ref } from 'vue';
 import { useWorkbench } from './useWorkbench';
+import { searchApi } from '../api/client';
 import { launchableHarnesses } from '../lib/harnesses';
 import { harnessPresets, latestQueryData, topicCall } from '../lib/serverQuery';
 import {
@@ -171,8 +172,8 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
     searchRunning = true;
     const token = ++searchToken;
     try {
-      const result = await window.patterm.call('search', { query: text, limit: SEARCH_LIMIT }) as { results?: WorkspaceSearchResult[] };
-      if (token === searchToken && queuedSearch === null) searchResults.value = result.results ?? [];
+      const result = await searchApi.search({ query: text, limit: SEARCH_LIMIT });
+      if (token === searchToken && queuedSearch === null) searchResults.value = result.results;
     } catch {
       if (token === searchToken && queuedSearch === null) searchResults.value = [];
     } finally {
