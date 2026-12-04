@@ -17,6 +17,7 @@ import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, Sto
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
 import type { AppearanceSettings, IdleCompaction, IdleCompactionSettings, WorkspaceLayout } from './generated/settings';
 import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs';
+import type { HostOverview, HostProjects, LinkProject, PairHost, PairingCode, ProjectLink } from './generated/hosts';
 import type { SearchQuery, SearchResponse } from './generated/search';
 import type { SessionSecrets } from './generated/secrets';
 import type { OnboardingStatus, OnboardingUpdated, UpdateOnboarding } from './generated/onboarding';
@@ -203,6 +204,22 @@ export const routinesApi = {
   runs: (routineId: string, limit?: number) => apiRequest<RoutineRuns>('GET', `/api/routines/${id(routineId)}/runs${query({ limit })}`),
   log: (input: RoutineLogQuery = {}) => apiRequest<RoutineRuns>('GET', `/api/routine-runs${query(input)}`),
   run: (runId: string) => apiRequest<RoutineRunRecord>('GET', `/api/routine-runs/${id(runId)}`)
+};
+
+const peer = (hostId: string) => `/api/hosts/peers/${id(hostId)}`;
+
+// Settings › Hosts. Pairing changes this host only, so it is never relayed.
+export const hostsApi = {
+  read: () => apiRequest<HostOverview>('GET', '/api/hosts'),
+  rename: (name: string) => apiRequest<HostOverview>('PUT', '/api/hosts/name', { name }),
+  pair: (input: PairHost) => apiRequest<HostOverview>('POST', '/api/hosts/pair', input),
+  createCode: () => apiRequest<PairingCode>('POST', '/api/hosts/pairing-code'),
+  cancelCode: () => apiRequest<{ ok: true }>('DELETE', '/api/hosts/pairing-code'),
+  unpair: (hostId: string) => apiRequest<HostOverview>('DELETE', peer(hostId)),
+  showAgents: (hostId: string, show: boolean) => apiRequest<HostOverview>('PUT', `${peer(hostId)}/show-agents`, { show_agents: show }),
+  projects: (hostId: string) => apiRequest<HostProjects>('GET', `${peer(hostId)}/projects`),
+  link: (hostId: string, input: LinkProject) => apiRequest<ProjectLink[]>('POST', `${peer(hostId)}/links`, input),
+  unlink: (hostId: string, projectId: string) => apiRequest<ProjectLink[]>('DELETE', `${peer(hostId)}/links/${id(projectId)}`)
 };
 
 export const timersApi = {
