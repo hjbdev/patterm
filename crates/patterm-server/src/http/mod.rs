@@ -17,6 +17,7 @@ mod session;
 mod settings;
 mod timers;
 mod uploads;
+mod usage;
 mod workbench;
 mod worktrees;
 
@@ -68,6 +69,7 @@ pub fn api_routes(route: &mut Router) {
         timers::routes(route);
         uploads::routes(route);
         search::routes(route);
+        usage::routes(route);
     });
 }
 

@@ -1060,6 +1060,16 @@ fn as_read(value: &serde_json::Value) -> serde_json::Value {
             serde_json::Value::Array(items.iter().map(as_read).collect())
         }
         serde_json::Value::String(text) => json!(made_anew(text)),
+        // JavaScript has one number type: 0.0 and 0 read the same.
+        serde_json::Value::Number(number)
+            if number.as_f64().is_some_and(|value| {
+                value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0
+            }) && number.is_f64() =>
+        {
+            #[allow(clippy::cast_possible_truncation, reason = "a whole number within 2^53")]
+            let whole = number.as_f64().map_or(0, |value| value as i64);
+            json!(whole)
+        }
         other => other.clone(),
     }
 }
@@ -1164,6 +1174,22 @@ fn native_titles(value: &mut serde_json::Value) {
     }
 }
 
+/// A usage summary without the dates of the day it was read: its range
+/// and the days in it read `<since>` and `<day>`.
+fn undated(value: &mut serde_json::Value) {
+    let result = &mut value["result"];
+    let Some(days) = result["dayKeys"].as_array().cloned() else {
+        return;
+    };
+    result["since"] = json!("<since>");
+    result["dayKeys"] = json!(vec!["<day>"; days.len()]);
+    for row in result["daily"].as_array_mut().into_iter().flatten() {
+        if days.contains(&row["day"]) {
+            row["day"] = json!("<day>");
+        }
+    }
+}
+
 /// App search's own rows. Its history rows carry conversation titles that
 /// TypeScript copied from the sessions that resumed them, which needs
 /// sessions' resume IDs (M4), so until then only app rows compare.
@@ -1226,9 +1252,300 @@ fn by_name(list: &serde_json::Value) -> std::collections::BTreeMap<String, serde
         .collect()
 }
 
+/// Model prices are the process's, so the test that sets them and the
+/// goldens, captured unpriced, take turns.
+static PRICES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Synthetic usage at 2026-12-03T12:00:00Z: a Codex week and 5-hour window
+/// from transcripts, with last week's readings; live Claude windows; priced,
+/// unpriced and free models; a subagent and free reviews under their thread;
+/// and OpenCode GPT usage, which Codex's quota counts.
+const USAGE_HISTORY: &str = r#"insert into conversations (id, provider, provider_conversation_id, project_id, title, metadata, status, started_at, updated_at, created_at, imported_at) values ('c_codex_a', 'codex', 'thread-a', 'project_u', 'Refactor parser', '{}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z'), ('c_codex_review', 'codex', 'thread-r', null, 'Review', '{"parentThreadId":"thread-a"}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z'), ('c_codex_sub', 'codex', 'thread-s', null, 'Subagent', '{"parentThreadId":"thread-a"}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z'), ('c_codex_b', 'codex', 'thread-b', null, 'Scratch', '{}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z'), ('c_open', 'opencode', 'ses-o', null, 'OpenCode work', '{}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z'), ('c_claude', 'claude', 'claude-1', 'project_u', 'Claude task', '{}', 'imported', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z', '2026-11-23T12:00:00.000Z', '2026-12-03T11:54:00.000Z');
+insert into conversation_usage (conversation_id, provider, model, occurred_at, input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens, subagent) values ('c_codex_a', 'codex', 'gpt-6-sol', '2026-11-29T23:00:00.000Z', 1000, 5000, 0, 0, 200, 0, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-12-01T05:00:00.000Z', 2000, 1000, 0, 0, 300, 50, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-12-02T11:00:00.000Z', 1500, 0, 0, 0, 100, 0, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-12-03T11:00:00.000Z', 800, 200, 0, 0, 50, 0, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-12-03T11:45:00.000Z', 500, 0, 0, 0, 40, 0, 0), ('c_codex_review', 'codex', 'codex-auto-review', '2026-12-02T10:00:00.000Z', 300, 0, 0, 0, 20, 0, 0), ('c_codex_review', 'codex', 'codex-auto-review', '2026-12-03T11:30:00.000Z', 100, 0, 0, 0, 10, 0, 0), ('c_codex_sub', 'codex', 'gpt-6-sol', '2026-12-01T10:00:00.000Z', 400, 0, 0, 0, 60, 0, 0), ('c_codex_b', 'codex', 'gpt-unknown-x', '2026-12-01T20:00:00.000Z', 1000, 0, 0, 0, 100, 0, 0), ('c_open', 'opencode', 'gpt-6-sol', '2026-12-02T16:00:00.000Z', 600, 100, 0, 0, 80, 0, 0), ('c_open', 'opencode', 'claude-opus-5-5', '2026-12-02T16:00:00.000Z', 500, 0, 0, 0, 50, 0, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-11-24T00:00:00.000Z', 3000, 0, 0, 0, 300, 0, 0), ('c_codex_a', 'codex', 'gpt-6-sol', '2026-11-25T07:00:00.000Z', 2000, 0, 0, 0, 200, 0, 0), ('c_claude', 'claude', 'claude-opus-5-5', '2026-12-03T08:30:00.000Z', 100, 2000, 300, 100, 120, 30, 0), ('c_claude', 'claude', 'claude-opus-5-5', '2026-12-03T10:00:00.000Z', 50, 500, 0, 0, 60, 0, 0), ('c_claude', 'claude', 'claude-haiku-4-5', '2026-12-03T10:30:00.000Z', 30, 0, 0, 0, 10, 0, 1);
+insert into provider_rate_limits (provider, limit_key, label, used_percent, window_minutes, resets_at, observed_at) values ('codex', 'secondary', 'Weekly limit', 31, 10080, '2026-12-06T12:00:00.000Z', '2026-12-03T11:48:00.000Z'), ('codex', 'primary', '5h limit', 8, 300, '2026-12-03T14:00:00.000Z', '2026-12-03T11:48:00.000Z');
+insert into provider_rate_limit_readings (provider, label, used_percent, observed_at) values ('codex', 'Weekly limit', 2, '2026-11-23T12:00:00.000Z'), ('codex', 'Weekly limit', 20, '2026-11-24T12:00:00.000Z'), ('codex', 'Weekly limit', 35, '2026-11-25T12:00:00.000Z'), ('codex', 'Weekly limit', 3, '2026-11-29T18:00:00.000Z'), ('codex', 'Weekly limit', 6, '2026-11-30T04:00:00.000Z'), ('codex', 'Weekly limit', 12, '2026-12-01T08:00:00.000Z'), ('codex', 'Weekly limit', 20, '2026-12-02T12:00:00.000Z'), ('codex', 'Weekly limit', 27, '2026-12-03T11:06:00.000Z'), ('codex', 'Weekly limit', 31, '2026-12-03T11:48:00.000Z'), ('codex', '5h limit', 2, '2026-12-03T10:00:00.000Z'), ('codex', '5h limit', 5, '2026-12-03T11:00:00.000Z'), ('codex', '5h limit', 8, '2026-12-03T11:48:00.000Z');"#;
+const USAGE_APP: &str = r#"insert into harness_rate_limits (harness, label, used_percent, resets_at, observed_at) values ('claude', '5h limit', 45, '2026-12-03T13:00:00.000Z', '2026-12-03T11:55:00.000Z'), ('claude', 'Weekly limit', 18, '2026-12-08T12:00:00.000Z', '2026-12-03T11:55:00.000Z');
+insert into harness_rate_limit_readings (harness, label, used_percent, observed_at) values ('claude', '5h limit', 10, '2026-12-03T08:00:00.000Z'), ('claude', '5h limit', 22, '2026-12-03T09:00:00.000Z'), ('claude', '5h limit', 35, '2026-12-03T10:12:00.000Z'), ('claude', '5h limit', 45, '2026-12-03T11:55:00.000Z'), ('claude', 'Weekly limit', 15, '2026-12-03T09:00:00.000Z'), ('claude', 'Weekly limit', 18, '2026-12-03T11:55:00.000Z');"#;
+
+/// The TypeScript `UsageService.summary(7, now)` on the same rows and prices
+/// gave these figures.
+#[tokio::test]
+async fn usage_and_quota_attribution_match_the_typescript_server() {
+    let _prices = PRICES.lock().await;
+    let server = server(None).await;
+    let home = tempfile::tempdir().expect("history home");
+    let data_dir = server._data.path().to_path_buf();
+    let history = server
+        .app
+        .resolve::<patterm_server::history::HistoryService>()
+        .await;
+    server
+        .app
+        .scope(async || {
+            history
+                .start(
+                    &data_dir,
+                    &patterm_server::history::HistoryHome::Isolated(home.path().to_path_buf()),
+                    false,
+                )
+                .await
+        })
+        .await
+        .expect("history");
+    {
+        use laravel::db::sqlx::{self, Connection as _};
+        let mut connection = sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            data_dir.join("history.db").display()
+        ))
+        .await
+        .expect("history.db");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(USAGE_HISTORY))
+            .execute(&mut connection)
+            .await
+            .expect("history rows");
+    }
+    let summaries = server
+        .app
+        .scope(async || {
+            run_sql("insert into projects (id, name, path, created_at, updated_at, kind) values ('project_u', 'Usage project', '/tmp/usage-project', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')").await?;
+            run_sql(USAGE_APP).await?;
+            let price = |input, output, cache_read, cache_write, cache_write_1h| patterm_server::usage::prices::ModelPrice { input, output, cache_read, cache_write, cache_write_1h };
+            patterm_server::usage::prices::apply(&patterm_server::usage::prices::ModelPriceCatalog {
+                refreshed_at: Some("parity".into()),
+                prices: [
+                    ("claude-opus-5-5".to_owned(), price(4.0, 20.0, 0.2, 5.0, 8.0)),
+                    ("claude-haiku-4-5".to_owned(), price(1.0, 5.0, 0.1, 1.25, 2.0)),
+                    ("gpt-6-sol".to_owned(), price(2.0, 10.0, 0.2, 2.0, 2.0)),
+                ]
+                .into(),
+                ..Default::default()
+            });
+            let usage = laravel::resolve::<patterm_server::usage::Usage>().await?;
+            let now = 1_796_299_200_000;
+            let plain = serde_json::to_value(usage.summary(7, now, false).await?)?;
+            let detail = serde_json::to_value(usage.summary(7, now, true).await?)?;
+            patterm_server::usage::prices::apply(&Default::default());
+            Ok::<_, laravel::Error>((plain, detail))
+        })
+        .await;
+    patterm_server::usage::prices::apply(&Default::default());
+    let (plain, detail) = summaries.expect("summaries");
+    let close = |value: &serde_json::Value, expected: f64| {
+        value
+            .as_f64()
+            .is_some_and(|value| (value - expected).abs() < 1e-9)
+    };
+    let totals = &plain["totals"];
+    assert_eq!(
+        [
+            &totals["inputTokens"],
+            &totals["cacheReadTokens"],
+            &totals["outputTokens"],
+            &totals["responses"],
+            &totals["unpricedTokens"]
+        ],
+        [
+            &json!(8880),
+            &json!(8800),
+            &json!(1200),
+            &json!(14),
+            &json!(1100)
+        ]
+    );
+    assert!(
+        close(&totals["costUsd"], 0.03274),
+        "API cost {}",
+        totals["costUsd"]
+    );
+    let limit = |harness: &str, label: &str| {
+        plain["limits"]
+            .as_array()
+            .and_then(|limits| {
+                limits.iter().find(|limit| {
+                    limit["harness"] == json!(harness) && limit["label"] == json!(label)
+                })
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("{harness} {label}"))
+    };
+    // (used, unseen, attributed, value, priced points, [(thread, points, cost, responses, free, last hour)])
+    type Expected<'a> = (
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        &'a [(&'a str, f64, f64, i64, i64, f64)],
+    );
+    let expected: [(&str, &str, Expected); 4] = [
+        (
+            "claude",
+            "5h limit",
+            (
+                45.0,
+                20.0,
+                45.0,
+                0.00658,
+                25.0,
+                &[("c_claude", 25.0, 0.00658, 3, 0, 0.0)],
+            ),
+        ),
+        (
+            "claude",
+            "Weekly limit",
+            (
+                18.0,
+                0.0,
+                18.0,
+                0.00658,
+                18.0,
+                &[("c_claude", 18.0, 0.00658, 3, 0, 0.0)],
+            ),
+        ),
+        (
+            "codex",
+            "5h limit",
+            (
+                8.0,
+                2.0,
+                8.0,
+                0.00354,
+                6.0,
+                &[("c_codex_a", 6.0, 0.00354, 2, 1, 6.0)],
+            ),
+        ),
+        (
+            "codex",
+            "Weekly limit",
+            (
+                31.0,
+                3.0,
+                31.0,
+                0.02316,
+                26.0,
+                &[
+                    (
+                        "c_codex_a",
+                        22.600_961_538_461_537,
+                        0.02114,
+                        6,
+                        2,
+                        7.600_961_538_461_538,
+                    ),
+                    ("c_open", 3.399_038_461_538_461, 0.00202, 1, 0, 0.0),
+                    ("c_codex_b", 2.0, 0.0, 1, 0, 0.0),
+                ],
+            ),
+        ),
+    ];
+    for (harness, label, (used, unseen, attributed, value, points, threads)) in expected {
+        let limit = limit(harness, label);
+        let attribution = &limit["history"]["attribution"];
+        assert!(close(&limit["usedPercent"], used), "{harness} {label} used");
+        assert!(
+            close(&attribution["unseenPercent"], unseen),
+            "{harness} {label} unseen: {}",
+            attribution["unseenPercent"]
+        );
+        assert!(
+            close(&attribution["attributedPercent"], attributed),
+            "{harness} {label} attributed"
+        );
+        assert!(
+            close(&attribution["valueUsd"], value),
+            "{harness} {label} value: {}",
+            attribution["valueUsd"]
+        );
+        assert!(
+            close(&attribution["valuePoints"], points),
+            "{harness} {label} priced points"
+        );
+        let found = attribution["threads"].as_array().expect("threads");
+        assert_eq!(found.len(), threads.len(), "{harness} {label} threads");
+        for (thread, (id, percent, cost, responses, free, last_hour)) in found.iter().zip(threads) {
+            assert_eq!(
+                thread["conversationId"],
+                json!(id),
+                "{harness} {label} ranking"
+            );
+            assert!(
+                close(&thread["percent"], *percent),
+                "{harness} {label} {id} points: {}",
+                thread["percent"]
+            );
+            assert!(
+                close(&thread["costUsd"], *cost),
+                "{harness} {label} {id} cost"
+            );
+            assert_eq!(
+                [&thread["responses"], &thread["freeResponses"]],
+                [&json!(responses), &json!(free)],
+                "{harness} {label} {id} responses"
+            );
+            assert!(
+                close(&thread["lastHourPercent"], *last_hour),
+                "{harness} {label} {id} last hour"
+            );
+        }
+    }
+    // The pace over the last seventh of each window, as JavaScript counts it.
+    for (harness, label, projected) in [
+        ("claude", "5h limit", Some(58.999_999_999_430_34)),
+        ("claude", "Weekly limit", None),
+        ("codex", "5h limit", Some(16.399_999_999_658_203)),
+        ("codex", "Weekly limit", Some(64.0)),
+    ] {
+        let found = &limit(harness, label)["projectedPercent"];
+        match projected {
+            Some(projected) => assert!(close(found, projected), "{harness} {label} pace: {found}"),
+            None => assert!(found.is_null(), "{harness} {label} has no pace"),
+        }
+    }
+    // Agents get the window's points without the page's chart series: each
+    // thread's cumulative share and last week's readings.
+    let codex_week = limit("codex", "Weekly limit");
+    assert_eq!(
+        codex_week["history"]["points"].as_array().map(Vec::len),
+        Some(7)
+    );
+    assert!(
+        codex_week["history"]["attribution"]
+            .get("cumulative")
+            .is_none()
+    );
+    assert!(codex_week["history"]["previous"].is_null());
+    let page_week = detail["limits"]
+        .as_array()
+        .and_then(|limits| {
+            limits.iter().find(|limit| {
+                limit["harness"] == json!("codex") && limit["label"] == json!("Weekly limit")
+            })
+        })
+        .expect("page week");
+    assert_eq!(page_week["history"]["lengthMinutes"], json!(10080));
+    assert_eq!(
+        page_week["history"]["points"].as_array().map(Vec::len),
+        Some(7)
+    );
+    assert_eq!(
+        page_week["history"]["previous"]["points"]
+            .as_array()
+            .map(Vec::len),
+        Some(4)
+    );
+    assert!(page_week["history"]["attribution"]["cumulative"].is_array());
+    assert!(
+        close(&page_week["history"]["previousPeak"], 35.0),
+        "previous peak {}",
+        page_week["history"]["previousPeak"]
+    );
+}
+
 #[tokio::test]
 async fn mcp_tools_answer_as_the_typescript_server_did() {
     let server = server_with(48018, None, None).await;
+    let _prices = PRICES.lock().await;
     // Shaped like the capture script's, since header snippets that include
     // the path are cut after a number of tokens.
     let fixture = tempfile::Builder::new()
@@ -1341,6 +1658,10 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         ) {
             native_titles(&mut golden);
             native_titles(&mut reply);
+        }
+        if case["request"]["tool"] == json!("usage_summary") {
+            undated(&mut golden);
+            undated(&mut reply);
         }
         if let Some(error) = golden["error"]
             .as_str()

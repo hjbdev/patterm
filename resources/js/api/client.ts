@@ -14,6 +14,7 @@ import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs
 import type { SearchQuery, SearchResponse } from './generated/search';
 import type { PinnedStatusLabel, SaveStatusLabel, StatusLabelSettings } from './generated/statusLabels';
 import type { SetTimer, Timer } from './generated/timers';
+import type { UsagePlanSettings, UsageSummary } from './generated/usage';
 import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
 import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
 
@@ -142,4 +143,10 @@ export const historyApi = {
   conversation: (conversationId: string, input: HistoryPageQuery = {}) => apiRequest<ConversationPage>('GET', `/api/history/conversations/${id(conversationId)}${query(input)}`),
   media: (projectId: string, input: MediaQuery = {}) => apiRequest<MediaList>('GET', `${project(projectId)}/media${query(input)}`),
   mediaData: (projectId: string, sha256: string) => apiRequest<MediaData>('GET', `${project(projectId)}/media/${id(sha256)}`)
+};
+
+export const usageApi = {
+  summary: (days: number) => apiRequest<UsageSummary>('GET', `/api/usage${query({ days })}`),
+  plans: () => apiRequest<UsagePlanSettings>('GET', '/api/settings/usage-plans'),
+  updatePlans: (settings: UsagePlanSettings) => apiRequest<UsagePlanSettings>('PUT', '/api/settings/usage-plans', settings)
 };

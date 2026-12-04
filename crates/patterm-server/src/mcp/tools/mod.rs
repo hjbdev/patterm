@@ -8,4 +8,5 @@ pub mod project;
 pub mod search;
 pub mod session;
 pub mod timers;
+pub mod usage;
 pub mod worktrees;

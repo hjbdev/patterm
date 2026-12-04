@@ -18195,8 +18195,8 @@
     "priority": "high",
     "revision": 2,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:58:52.505Z",
-    "completed_at": "2026-12-04T00:58:52.505Z",
+    "updated_at": "2026-12-04T01:18:52.166Z",
+    "completed_at": "2026-12-04T01:18:52.166Z",
     "created_by_actor": "user",
     "assignments": [
      "session_orch",
@@ -18233,10 +18233,10 @@
   },
   "reply": {
    "result": {
-    "token": "e85d2bda-ae72-4741-854e-1aefc0766268",
+    "token": "e6e8b1ea-ca78-4c85-95ae-ce040fe48b72",
     "holder_actor": "session_orch",
     "holder_session_id": "session_orch",
-    "expires_at": 1796345992505
+    "expires_at": 1796347192167
    }
   }
  },
@@ -18250,7 +18250,7 @@
    }
   },
   "reply": {
-   "error": "Lease conflict: held by session_orch until 2026-12-04T00:59:52.505Z"
+   "error": "Lease conflict: held by session_orch until 2026-12-04T01:19:52.167Z"
   }
  },
  {
@@ -18335,15 +18335,15 @@
   },
   "reply": {
    "result": {
-    "id": "todo_9f6f3656-17ca-4af8-b993-c58553405078",
+    "id": "todo_97eb2a99-91bf-4e72-bc0a-10276a3394d2",
     "project_id": "project_alpha",
     "title": "New",
     "notes": "n",
     "status": "open",
     "priority": "high",
     "revision": 2,
-    "created_at": "2026-12-04T00:58:52.508Z",
-    "updated_at": "2026-12-04T00:58:52.508Z",
+    "created_at": "2026-12-04T01:18:52.170Z",
+    "updated_at": "2026-12-04T01:18:52.171Z",
     "completed_at": null,
     "created_by_actor": "session_orch",
     "assignments": [
@@ -18374,7 +18374,7 @@
     "priority": "medium",
     "revision": 4,
     "created_at": "2026-12-01T02:00:01.000Z",
-    "updated_at": "2026-12-04T00:58:52.508Z",
+    "updated_at": "2026-12-04T01:18:52.171Z",
     "completed_at": null,
     "created_by_actor": "session_orch",
     "assignments": [
@@ -18390,7 +18390,7 @@
     "lease": {
      "holder_actor": "session_orch",
      "holder_session_id": "session_orch",
-     "expires_at": 1796345992505
+     "expires_at": 1796347192167
     },
     "blocked": false
    }
@@ -18416,7 +18416,7 @@
     "priority": "medium",
     "revision": 4,
     "created_at": "2026-12-01T02:00:01.000Z",
-    "updated_at": "2026-12-04T00:58:52.508Z",
+    "updated_at": "2026-12-04T01:18:52.171Z",
     "completed_at": null,
     "created_by_actor": "session_orch",
     "assignments": [
@@ -18432,7 +18432,7 @@
     "lease": {
      "holder_actor": "session_orch",
      "holder_session_id": "session_orch",
-     "expires_at": 1796345992505
+     "expires_at": 1796347192167
     },
     "blocked": false
    }
@@ -18451,14 +18451,14 @@
    "result": {
     "items": [
      {
-      "id": "todo_9f6f3656-17ca-4af8-b993-c58553405078",
+      "id": "todo_97eb2a99-91bf-4e72-bc0a-10276a3394d2",
       "project_id": "project_alpha",
       "title": "New",
       "status": "open",
       "priority": "high",
       "revision": 2,
-      "created_at": "2026-12-04T00:58:52.508Z",
-      "updated_at": "2026-12-04T00:58:52.508Z",
+      "created_at": "2026-12-04T01:18:52.170Z",
+      "updated_at": "2026-12-04T01:18:52.171Z",
       "completed_at": null,
       "assignments": [
        "user"
@@ -18475,8 +18475,8 @@
       "priority": "high",
       "revision": 2,
       "created_at": "2026-12-01T02:00:00.000Z",
-      "updated_at": "2026-12-04T00:58:52.505Z",
-      "completed_at": "2026-12-04T00:58:52.505Z",
+      "updated_at": "2026-12-04T01:18:52.166Z",
+      "completed_at": "2026-12-04T01:18:52.166Z",
       "assignments": [
        "session_orch",
        "user"
@@ -18493,7 +18493,7 @@
       "priority": "medium",
       "revision": 4,
       "created_at": "2026-12-01T02:00:01.000Z",
-      "updated_at": "2026-12-04T00:58:52.508Z",
+      "updated_at": "2026-12-04T01:18:52.171Z",
       "completed_at": null,
       "assignments": [
        "session_orch"
@@ -18508,7 +18508,7 @@
       "lease": {
        "holder_actor": "session_orch",
        "holder_session_id": "session_orch",
-       "expires_at": 1796345992505
+       "expires_at": 1796347192167
       },
       "blocked": false
      },
@@ -18695,7 +18695,7 @@
     "status": "active",
     "revision": 3,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:58:52.511Z",
+    "updated_at": "2026-12-04T01:18:52.175Z",
     "created_by_actor": "user"
    }
   }
@@ -18736,7 +18736,7 @@
     "status": "archived",
     "revision": 4,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:58:52.511Z",
+    "updated_at": "2026-12-04T01:18:52.176Z",
     "created_by_actor": "user"
    }
   }
@@ -18829,7 +18829,7 @@
   },
   "reply": {
    "result": {
-    "id": "reference_b9b260a3-e262-4a99-a800-e2503b6a79ea",
+    "id": "reference_26394ff6-467c-4bd8-a676-dddbd1de4409",
     "project_id": "project_alpha",
     "url": "https://example.com/b?q=1#frag",
     "provider": "generic",
@@ -18838,8 +18838,8 @@
     "identifier": null,
     "title": "Preview",
     "revision": 1,
-    "created_at": "2026-12-04T00:58:52.514Z",
-    "updated_at": "2026-12-04T00:58:52.514Z"
+    "created_at": "2026-12-04T01:18:52.179Z",
+    "updated_at": "2026-12-04T01:18:52.179Z"
    }
   }
  },
@@ -18857,7 +18857,7 @@
   },
   "reply": {
    "result": {
-    "id": "reference_b9b260a3-e262-4a99-a800-e2503b6a79ea",
+    "id": "reference_26394ff6-467c-4bd8-a676-dddbd1de4409",
     "project_id": "project_alpha",
     "url": "https://example.com/b?q=1#frag",
     "provider": "generic",
@@ -18866,8 +18866,8 @@
     "identifier": null,
     "title": "Preview",
     "revision": 1,
-    "created_at": "2026-12-04T00:58:52.514Z",
-    "updated_at": "2026-12-04T00:58:52.514Z"
+    "created_at": "2026-12-04T01:18:52.179Z",
+    "updated_at": "2026-12-04T01:18:52.179Z"
    }
   }
  },
@@ -18953,7 +18953,7 @@
       "updated_at": "2026-12-01T02:00:00.000Z"
      },
      {
-      "id": "reference_b9b260a3-e262-4a99-a800-e2503b6a79ea",
+      "id": "reference_26394ff6-467c-4bd8-a676-dddbd1de4409",
       "project_id": "project_alpha",
       "url": "https://example.com/b?q=1#frag",
       "provider": "generic",
@@ -18962,8 +18962,8 @@
       "identifier": null,
       "title": "Preview",
       "revision": 1,
-      "created_at": "2026-12-04T00:58:52.514Z",
-      "updated_at": "2026-12-04T00:58:52.514Z"
+      "created_at": "2026-12-04T01:18:52.179Z",
+      "updated_at": "2026-12-04T01:18:52.179Z"
      }
     ],
     "total": 2
@@ -19009,7 +19009,7 @@
     "title": "Renamed",
     "revision": 2,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:58:52.517Z"
+    "updated_at": "2026-12-04T01:18:52.182Z"
    }
   }
  },
@@ -19051,8 +19051,8 @@
        "priority": "high",
        "revision": 2,
        "created_at": "2026-12-01T02:00:00.000Z",
-       "updated_at": "2026-12-04T00:58:52.505Z",
-       "completed_at": "2026-12-04T00:58:52.505Z",
+       "updated_at": "2026-12-04T01:18:52.166Z",
+       "completed_at": "2026-12-04T01:18:52.166Z",
        "assignments": [
         "session_orch",
         "user"
@@ -19071,7 +19071,7 @@
     "references": {
      "items": [
       {
-       "id": "reference_b9b260a3-e262-4a99-a800-e2503b6a79ea",
+       "id": "reference_26394ff6-467c-4bd8-a676-dddbd1de4409",
        "project_id": "project_alpha",
        "url": "https://example.com/b?q=1#frag",
        "provider": "generic",
@@ -19080,8 +19080,8 @@
        "identifier": null,
        "title": "Preview",
        "revision": 1,
-       "created_at": "2026-12-04T00:58:52.514Z",
-       "updated_at": "2026-12-04T00:58:52.514Z"
+       "created_at": "2026-12-04T01:18:52.179Z",
+       "updated_at": "2026-12-04T01:18:52.179Z"
       }
      ],
      "total": 1
@@ -19148,8 +19148,8 @@
   },
   "reply": {
    "result": {
-    "id": "decision_824ad04c-ef4a-4660-9a8b-ad59f47f8cae",
-    "created_at": "2026-12-04T00:58:52.519Z"
+    "id": "decision_74c25b28-72c6-4e7f-a325-bffc91d18c76",
+    "created_at": "2026-12-04T01:18:52.184Z"
    }
   }
  },
@@ -19195,7 +19195,7 @@
       "created_at": "2026-12-01T02:00:00.000Z"
      },
      {
-      "id": "decision_824ad04c-ef4a-4660-9a8b-ad59f47f8cae",
+      "id": "decision_74c25b28-72c6-4e7f-a325-bffc91d18c76",
       "project_id": "project_alpha",
       "session_id": "session_orch",
       "created_by_actor": "session_orch",
@@ -19205,7 +19205,7 @@
       "evidence": "commit abc1234",
       "result": "kept",
       "supersedes_id": "decision_a",
-      "created_at": "2026-12-04T00:58:52.519Z"
+      "created_at": "2026-12-04T01:18:52.184Z"
      }
     ],
     "total": 2
@@ -26299,6 +26299,354 @@
   },
   "reply": {
    "error": "[\n  {\n    \"code\": \"invalid_type\",\n    \"expected\": \"string\",\n    \"received\": \"undefined\",\n    \"path\": [\n      \"query\"\n    ],\n    \"message\": \"Required\"\n  }\n]"
+  }
+ },
+ {
+  "name": "usage_summary for the assistant",
+  "request": {
+   "tool": "usage_summary",
+   "identity": "identity-assistant",
+   "args": {
+    "days": 7
+   }
+  },
+  "setup": "insert into auto_summary_usage (project_id, provider, model, occurred_at, input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens, cost_usd) values ('project_alpha', 'claude', 'claude-haiku-5-5', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 1200, 300, 40, 0, 90, 0, null), ('project_beta', 'codex', 'gpt-6.2-sol-mini', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 800, 0, 0, 0, 60, 20, 0.25)",
+  "reply": {
+   "result": {
+    "since": "2026-11-27T23:00:00.000Z",
+    "days": 7,
+    "dayKeys": [
+     "2026-11-28",
+     "2026-11-29",
+     "2026-11-30",
+     "2026-12-01",
+     "2026-12-02",
+     "2026-12-03",
+     "2026-12-04"
+    ],
+    "historyAvailable": true,
+    "totals": {
+     "inputTokens": 2050,
+     "cacheReadTokens": 300,
+     "cacheWriteTokens": 40,
+     "outputTokens": 195,
+     "reasoningTokens": 20,
+     "responses": 5,
+     "costUsd": 0.25,
+     "unpricedTokens": 1425
+    },
+    "autoSummaries": {
+     "inputTokens": 2000,
+     "cacheReadTokens": 300,
+     "cacheWriteTokens": 40,
+     "outputTokens": 150,
+     "reasoningTokens": 20,
+     "responses": 2,
+     "costUsd": 0.25,
+     "unpricedTokens": 1330
+    },
+    "daily": [
+     {
+      "day": "2026-12-04",
+      "provider": "claude",
+      "inputTokens": 1200,
+      "cacheReadTokens": 300,
+      "cacheWriteTokens": 40,
+      "outputTokens": 90,
+      "reasoningTokens": 0,
+      "responses": 1,
+      "costUsd": 0,
+      "unpricedTokens": 1330
+     },
+     {
+      "day": "2026-12-04",
+      "provider": "codex",
+      "inputTokens": 800,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 60,
+      "reasoningTokens": 20,
+      "responses": 1,
+      "costUsd": 0.25,
+      "unpricedTokens": 0
+     },
+     {
+      "day": "2099-01-03",
+      "provider": "claude",
+      "inputTokens": 50,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 45,
+      "reasoningTokens": 0,
+      "responses": 3,
+      "costUsd": 0,
+      "unpricedTokens": 95
+     }
+    ],
+    "models": [
+     {
+      "provider": "claude",
+      "model": "claude-haiku-5-5",
+      "inputTokens": 1200,
+      "cacheReadTokens": 300,
+      "cacheWriteTokens": 40,
+      "outputTokens": 90,
+      "reasoningTokens": 0,
+      "responses": 1,
+      "costUsd": 0,
+      "unpricedTokens": 1330
+     },
+     {
+      "provider": "codex",
+      "model": "gpt-6.2-sol-mini",
+      "inputTokens": 800,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 60,
+      "reasoningTokens": 20,
+      "responses": 1,
+      "costUsd": 0.25,
+      "unpricedTokens": 0
+     },
+     {
+      "provider": "claude",
+      "model": "claude-opus-5-5",
+      "inputTokens": 50,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 45,
+      "reasoningTokens": 0,
+      "responses": 3,
+      "costUsd": 0,
+      "unpricedTokens": 95
+     }
+    ],
+    "projects": [
+     {
+      "projectId": "project_alpha",
+      "inputTokens": 1242,
+      "cacheReadTokens": 300,
+      "cacheWriteTokens": 40,
+      "outputTokens": 124,
+      "reasoningTokens": 0,
+      "responses": 3,
+      "costUsd": 0,
+      "unpricedTokens": 1406,
+      "name": "Alpha"
+     },
+     {
+      "projectId": "project_beta",
+      "inputTokens": 808,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 71,
+      "reasoningTokens": 20,
+      "responses": 2,
+      "costUsd": 0.25,
+      "unpricedTokens": 19,
+      "name": "Beta"
+     }
+    ],
+    "limits": [],
+    "plans": [],
+    "skills": []
+   }
+  }
+ },
+ {
+  "name": "usage_summary default range",
+  "request": {
+   "tool": "usage_summary",
+   "identity": "identity-assistant",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "since": "2026-11-04T23:00:00.000Z",
+    "days": 30,
+    "dayKeys": [
+     "2026-11-05",
+     "2026-11-06",
+     "2026-11-07",
+     "2026-11-08",
+     "2026-11-09",
+     "2026-11-10",
+     "2026-11-11",
+     "2026-11-12",
+     "2026-11-13",
+     "2026-11-14",
+     "2026-11-15",
+     "2026-11-16",
+     "2026-11-17",
+     "2026-11-18",
+     "2026-11-19",
+     "2026-11-20",
+     "2026-11-21",
+     "2026-11-22",
+     "2026-11-23",
+     "2026-11-24",
+     "2026-11-25",
+     "2026-11-26",
+     "2026-11-27",
+     "2026-11-28",
+     "2026-11-29",
+     "2026-11-30",
+     "2026-12-01",
+     "2026-12-02",
+     "2026-12-03",
+     "2026-12-04"
+    ],
+    "historyAvailable": true,
+    "totals": {
+     "inputTokens": 2050,
+     "cacheReadTokens": 300,
+     "cacheWriteTokens": 40,
+     "outputTokens": 195,
+     "reasoningTokens": 20,
+     "responses": 5,
+     "costUsd": 0.25,
+     "unpricedTokens": 1425
+    },
+    "autoSummaries": {
+     "inputTokens": 2000,
+     "cacheReadTokens": 300,
+     "cacheWriteTokens": 40,
+     "outputTokens": 150,
+     "reasoningTokens": 20,
+     "responses": 2,
+     "costUsd": 0.25,
+     "unpricedTokens": 1330
+    },
+    "daily": [
+     {
+      "day": "2026-12-04",
+      "provider": "claude",
+      "inputTokens": 1200,
+      "cacheReadTokens": 300,
+      "cacheWriteTokens": 40,
+      "outputTokens": 90,
+      "reasoningTokens": 0,
+      "responses": 1,
+      "costUsd": 0,
+      "unpricedTokens": 1330
+     },
+     {
+      "day": "2026-12-04",
+      "provider": "codex",
+      "inputTokens": 800,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 60,
+      "reasoningTokens": 20,
+      "responses": 1,
+      "costUsd": 0.25,
+      "unpricedTokens": 0
+     },
+     {
+      "day": "2099-01-03",
+      "provider": "claude",
+      "inputTokens": 50,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 45,
+      "reasoningTokens": 0,
+      "responses": 3,
+      "costUsd": 0,
+      "unpricedTokens": 95
+     }
+    ],
+    "models": [
+     {
+      "provider": "claude",
+      "model": "claude-haiku-5-5",
+      "inputTokens": 1200,
+      "cacheReadTokens": 300,
+      "cacheWriteTokens": 40,
+      "outputTokens": 90,
+      "reasoningTokens": 0,
+      "responses": 1,
+      "costUsd": 0,
+      "unpricedTokens": 1330
+     },
+     {
+      "provider": "codex",
+      "model": "gpt-6.2-sol-mini",
+      "inputTokens": 800,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 60,
+      "reasoningTokens": 20,
+      "responses": 1,
+      "costUsd": 0.25,
+      "unpricedTokens": 0
+     },
+     {
+      "provider": "claude",
+      "model": "claude-opus-5-5",
+      "inputTokens": 50,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 45,
+      "reasoningTokens": 0,
+      "responses": 3,
+      "costUsd": 0,
+      "unpricedTokens": 95
+     }
+    ],
+    "projects": [
+     {
+      "projectId": "project_alpha",
+      "inputTokens": 1242,
+      "cacheReadTokens": 300,
+      "cacheWriteTokens": 40,
+      "outputTokens": 124,
+      "reasoningTokens": 0,
+      "responses": 3,
+      "costUsd": 0,
+      "unpricedTokens": 1406,
+      "name": "Alpha"
+     },
+     {
+      "projectId": "project_beta",
+      "inputTokens": 808,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "outputTokens": 71,
+      "reasoningTokens": 20,
+      "responses": 2,
+      "costUsd": 0.25,
+      "unpricedTokens": 19,
+      "name": "Beta"
+     }
+    ],
+    "limits": [],
+    "plans": [],
+    "skills": []
+   }
+  }
+ },
+ {
+  "name": "usage_summary for a project agent",
+  "request": {
+   "tool": "usage_summary",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "error": "Only the assistant and workspace routines can read usage, which covers every project."
+  }
+ },
+ {
+  "name": "usage_summary bad days",
+  "request": {
+   "tool": "usage_summary",
+   "identity": "identity-assistant",
+   "args": {
+    "days": 5
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"invalid_union\",\n    \"unionErrors\": [\n      {\n        \"issues\": [\n          {\n            \"received\": 5,\n            \"code\": \"invalid_literal\",\n            \"expected\": 1,\n            \"path\": [\n              \"days\"\n            ],\n            \"message\": \"Invalid literal value, expected 1\"\n          }\n        ],\n        \"name\": \"ZodError\"\n      },\n      {\n        \"issues\": [\n          {\n            \"received\": 5,\n            \"code\": \"invalid_literal\",\n            \"expected\": 7,\n            \"path\": [\n              \"days\"\n            ],\n            \"message\": \"Invalid literal value, expected 7\"\n          }\n        ],\n        \"name\": \"ZodError\"\n      },\n      {\n        \"issues\": [\n          {\n            \"received\": 5,\n            \"code\": \"invalid_literal\",\n            \"expected\": 30,\n            \"path\": [\n              \"days\"\n            ],\n            \"message\": \"Invalid literal value, expected 30\"\n          }\n        ],\n        \"name\": \"ZodError\"\n      },\n      {\n        \"issues\": [\n          {\n            \"received\": 5,\n            \"code\": \"invalid_literal\",\n            \"expected\": 90,\n            \"path\": [\n              \"days\"\n            ],\n            \"message\": \"Invalid literal value, expected 90\"\n          }\n        ],\n        \"name\": \"ZodError\"\n      }\n    ],\n    \"path\": [\n      \"days\"\n    ],\n    \"message\": \"Invalid input\"\n  }\n]"
   }
  },
  {

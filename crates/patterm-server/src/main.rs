@@ -166,6 +166,12 @@ async fn serve() -> anyhow::Result<u8> {
         })
         .await
         .map_err(failed("conversation history could not open"))?;
+    let usage = application
+        .scope(async || {
+            Ok::<_, laravel::Error>(laravel::task::spawn(patterm_server::usage::run()))
+        })
+        .await
+        .map_err(failed("usage could not start"))?;
     let tools = application.resolve::<mcp::Tools>().await;
     let mcp_path = config.data_dir.join("mcp.sock");
     let mcp_socket = application
@@ -227,6 +233,7 @@ async fn serve() -> anyhow::Result<u8> {
     lifecycle.begin_stopping();
     mcp_socket.stop();
     history.stop().await;
+    usage.abort();
     stop.send_replace(true);
     let drained = tokio::time::timeout(DRAIN, async {
         sockets.stop().await;

@@ -64,7 +64,12 @@ const server = spawn(process.execPath, [path.join(build, 'dist/server/server/mai
     PATTERM_DATA_DIR: data,
     PATTERM_PORT: String(port),
     PATTERM_SIDECAR: sidecar,
-    PATTERM_MCP_SHIM: path.join(build, 'mcp/patterm-mcp.js')
+    PATTERM_MCP_SHIM: path.join(build, 'mcp/patterm-mcp.js'),
+    // The server fetches nothing, so model prices stay unset, as in the
+    // Rust contract test.
+    NODE_USE_ENV_PROXY: '1',
+    HTTP_PROXY: 'http://127.0.0.1:9',
+    HTTPS_PROXY: 'http://127.0.0.1:9'
   },
   stdio: ['ignore', 'pipe', 'pipe']
 });

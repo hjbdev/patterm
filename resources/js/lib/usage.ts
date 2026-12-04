@@ -1,4 +1,5 @@
 import { onBeforeUnmount, ref, shallowRef, watch, type Ref } from 'vue';
+import { usageApi } from '../api/client';
 
 export type UsageRange = 1 | 7 | 30 | 90;
 
@@ -91,12 +92,15 @@ export interface UsagePlanSettings {
   runawayAlerts: boolean;
 }
 
+// This host's settings come from the API; a paired host's from its tools.
 export async function loadUsagePlanSettings(host?: string | null): Promise<UsagePlanSettings> {
-  return await window.patterm.call('settings_usage_plans_get', {}, host ?? undefined) as UsagePlanSettings;
+  if (!host) return await usageApi.plans();
+  return await window.patterm.call('settings_usage_plans_get', {}, host) as UsagePlanSettings;
 }
 
 export async function saveUsagePlanSettings(settings: UsagePlanSettings, host?: string | null): Promise<UsagePlanSettings> {
-  return await window.patterm.call('settings_usage_plans_update', settings, host ?? undefined) as UsagePlanSettings;
+  if (!host) return await usageApi.updatePlans(settings);
+  return await window.patterm.call('settings_usage_plans_update', settings, host) as UsagePlanSettings;
 }
 
 export function formatMoney(value: number, currency: string): string {
@@ -267,7 +271,10 @@ export function useUsage(days: Ref<UsageRange>, host?: Ref<string | null>) {
   async function refresh(): Promise<void> {
     const current = ++request;
     try {
-      const result = await window.patterm.call('usage_summary', { days: days.value }, host?.value ?? undefined) as UsageSummary;
+      const remote = host?.value;
+      const result = remote
+        ? await window.patterm.call('usage_summary', { days: days.value }, remote) as UsageSummary
+        : await usageApi.summary(days.value);
       if (current !== request) return;
       summary.value = result;
       error.value = '';

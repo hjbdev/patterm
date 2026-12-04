@@ -33,6 +33,7 @@ pub mod time;
 pub mod timeline;
 pub mod timers;
 pub mod uploads;
+pub mod usage;
 pub mod workbench;
 pub mod worktrees;
 
@@ -93,6 +94,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(memory::review::MemoryReview::default());
             app.instance(memory::push::MemoryPush::default());
             app.instance(history::HistoryService::default());
+            app.instance(usage::Usage::default());
             // Each milestone's socket operations are added here.
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);
