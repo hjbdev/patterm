@@ -11,6 +11,8 @@ use base64::Engine as _;
 use patterm_protocol::settings::{AppearanceSettings, TerminalFontPreset, UiFontPreset};
 use regex::{Captures, Regex};
 
+use super::{CSS_URL, IMG_SRC, VIDEO_POSTER};
+
 /// Patterm is dark only. Full colours, so pages use `var(--x)` directly.
 const THEME: &[(&str, &str)] = &[
     ("--background", "hsl(0 0% 8.2%)"),
@@ -138,19 +140,6 @@ fn insert_head(page: &str, head: &str) -> String {
         None => format!("<!doctype html><head>{head}</head>{page}"),
     }
 }
-
-static IMG_SRC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(<img(?-u:\b)[^>]*?(?-u:\b)src\s*=\s*)(?:"([^"']+)"|'([^"']+)')"#)
-        .expect("img pattern")
-});
-static VIDEO_POSTER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(<video(?-u:\b)[^>]*?(?-u:\b)poster\s*=\s*)(?:"([^"']+)"|'([^"']+)')"#)
-        .expect("poster pattern")
-});
-static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(url\(\s*)(?:"([^"')\s]+)"|'([^"')\s]+)'|([^"')\s]+))(\s*\))"#)
-        .expect("url pattern")
-});
 
 /// Swaps each stored local path for its data URL; the frame cannot read
 /// files.

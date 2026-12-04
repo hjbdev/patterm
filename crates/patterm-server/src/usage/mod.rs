@@ -199,26 +199,7 @@ async fn history() -> Option<Arc<crate::history::Running>> {
 
 /// Bots' names by ID, the assistant's included.
 pub async fn bot_names() -> laravel::Result<HashMap<String, String>> {
-    let stored: Option<String> = db::connection(APP_READ)?
-        .query("select value from settings where key = 'bots.v1'")
-        .scalar()
-        .await?;
-    let mut names = HashMap::new();
-    if let Some(bots) = stored
-        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
-        .and_then(|value| value.get("bots").cloned())
-        .and_then(|bots| bots.as_array().cloned())
-    {
-        for bot in bots {
-            if let (Some(id), Some(name)) = (bot["id"].as_str(), bot["name"].as_str()) {
-                names.insert(id.to_owned(), name.to_owned());
-            }
-        }
-    }
-    names
-        .entry("assistant".to_owned())
-        .or_insert_with(|| "Assistant".to_owned());
-    Ok(names)
+    crate::bots::settings::names().await
 }
 
 impl Usage {

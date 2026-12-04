@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::text::{BODY_LIMIT, clean, display_name};
-use super::{Dedupe, Raise, Selection};
+use super::{Dedupe, ProcessLookup, Raise, Selection, process_context};
 use crate::agent_messages::AgentMessages;
 use crate::database::APP;
 use crate::events::DataChanged;
@@ -27,37 +27,6 @@ pub enum RequestClose {
     RoutedToParent { parent_process_id: String },
 }
 
-#[derive(Debug, db::FromRow)]
-struct ProcessContext {
-    id: String,
-    project_id: String,
-    session_id: Option<String>,
-    parent_process_id: Option<String>,
-    parent_running: i64,
-    status: String,
-    name: String,
-    close_requested_at: Option<String>,
-    close_request_summary: Option<String>,
-}
-
-async fn process(process_id: &str) -> laravel::Result<Option<ProcessContext>> {
-    db::connection(APP)?
-        .query(
-            "select processes.id, processes.project_id, processes.parent_process_id, processes.status,
-                processes.close_requested_at, processes.close_request_summary,
-                coalesce(sessions.title, processes.name) as name, sessions.id as session_id,
-                exists(select 1 from processes parent where parent.id = processes.parent_process_id
-                  and parent.status = 'running') as parent_running
-             from processes
-             left join sessions on sessions.process_id = processes.id
-             where processes.id = ?
-             order by processes.status = 'running' desc, sessions.started_at desc limit 1",
-        )
-        .bind(process_id)
-        .select_one_as::<ProcessContext>()
-        .await
-}
-
 /// `request_close` from the agent running as `process_id`. `summary` is
 /// what it finished, already checked to be 1 to 1,000 characters.
 pub async fn request(
@@ -65,7 +34,7 @@ pub async fn request(
     process_id: &str,
     summary: &str,
 ) -> laravel::Result<RequestClose> {
-    let process = process(process_id)
+    let process = process_context(process_id, ProcessLookup::Id)
         .await?
         .filter(|process| process.status == "running")
         .ok_or_else(|| crate::mcp::refused("request_close: your process is not running"))?;
@@ -141,14 +110,14 @@ pub async fn request(
 
 /// Whether the agent has asked to be closed and is waiting for the user.
 pub async fn pending(process_id: &str) -> laravel::Result<bool> {
-    Ok(process(process_id)
+    Ok(process_context(process_id, ProcessLookup::Id)
         .await?
         .is_some_and(|process| process.close_requested_at.is_some()))
 }
 
 /// Announces a pending request when the agent's turn ends.
 pub async fn announce(messages: &AgentMessages, process_id: &str) -> laravel::Result<()> {
-    let Some(process) = process(process_id)
+    let Some(process) = process_context(process_id, ProcessLookup::Id)
         .await?
         .filter(|process| process.close_requested_at.is_some())
     else {
@@ -204,7 +173,7 @@ pub async fn answer(
             "feedback must be at most {BODY_LIMIT} characters"
         )));
     }
-    let process = process(process_id)
+    let process = process_context(process_id, ProcessLookup::Id)
         .await?
         .filter(|process| process.close_requested_at.is_some())
         .ok_or_else(|| crate::mcp::refused("This agent has no pending close request"))?;
