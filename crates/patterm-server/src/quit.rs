@@ -29,7 +29,8 @@ pub async fn quit(
     hosts.harnesses.begin_stopping();
     hosts.supervisor.stop_all().await.map_err(|error| {
         tracing::error!(%error, "Quit could not stop every host");
-        terminals.end_stopping();
+        hosts.terminals.end_stopping();
+        hosts.harnesses.end_stopping();
         laravel::abort_with(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Quit could not stop every managed process; check the service journal",
