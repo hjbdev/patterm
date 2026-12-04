@@ -6,10 +6,92 @@ import { test } from 'node:test';
 import { build } from 'esbuild';
 import ts from 'typescript';
 import { computed, effectScope, nextTick, reactive, ref, watch } from 'vue';
+import { createMemoryHistory, createRouter } from 'vue-router';
 
 // Run the component's actual handlers and watchers with a harmless window.close.
 function transpile(source) {
   return ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+}
+
+const settle = async () => {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await nextTick();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await nextTick();
+};
+
+// A palette on a real memory-history router, with the real sources, so a
+// host-only browser Back is exercised rather than a prop change.
+async function mountPaletteAtHistory(usePaletteSources, entries) {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:pathMatch(.*)*', component: { render: () => null } }] });
+  for (const entry of entries) await router.push(entry);
+  await router.isReady();
+  const routeView = reactive({ query: {}, params: {}, path: '', name: null });
+  const routeScope = effectScope();
+  routeScope.run(() => watch(() => router.currentRoute.value, (route) => {
+    routeView.query = { ...route.query };
+    routeView.params = { ...route.params };
+    routeView.path = route.path;
+    routeView.name = route.name ?? null;
+  }, { immediate: true }));
+
+  const project = {
+    project: { id: 'project_local', name: 'Local', path: '/local', remotes: [
+      { host: 'alpha', projectId: 'alpha:project_remote' },
+      { host: 'beta', projectId: 'beta:project_remote' }
+    ] },
+    projectSessions: [], processes: [], worktrees: [], timers: []
+  };
+  const workbench = {
+    revision: ref(0), lifecycleRevision: ref(0), projects: ref([project]), harnesses: ref([]),
+    archivedSessions: ref(new Map()), assistantProject: ref(null), botProjects: ref([])
+  };
+  const conversation = (id, title) => ({
+    id, provider: 'claude', projectId: 'project_local', providerConversationId: 'native', title,
+    messageCount: 2, updatedAt: '2026-12-04T11:55:00Z', importedAt: '2026-12-04T11:00:00Z'
+  });
+  const byProject = {
+    'alpha:project_remote': [conversation('alpha:conversation_1', 'Alpha')],
+    'beta:project_remote': [conversation('beta:conversation_1', 'Beta')],
+    'project_local': [conversation('conversation_local_1', 'Local')]
+  };
+  globalThis.__paletteWorkbench = workbench;
+  globalThis.__paletteApi = {
+    typedApi: true,
+    list: async (projectId) => ({ conversations: byProject[projectId] ?? [] }),
+    call: async () => ({ conversations: [] })
+  };
+  globalThis.__paletteQuery = { cached: undefined };
+
+  const runs = [];
+  const openTargets = [];
+  const navigated = [];
+  const scope = effectScope();
+  const customDeps = {
+    ...dependencies,
+    useRoute: () => routeView,
+    useWorkbench: () => workbench,
+    usePaletteSources,
+    defineEmits: () => (event, payload) => {
+      if (event === 'openTarget') openTargets.push(payload);
+      if (event === 'navigate') navigated.push(payload);
+    }
+  };
+  const palette = scope.run(() => setup(...Object.values(customDeps),
+    () => ({ context: { active_project_id: 'project_local', active_terminal_id: null, active_tab: 'history' } }), () => ref(false),
+    { close: () => {}, patterm: { commandsList: async () => ({ commands: [] }), commandsRun: async payload => { runs.push(payload); return { refresh: true }; }, timerSet: async () => {} } }));
+  palette.open.value = true;
+  await settle();
+  return {
+    router, palette, runs, openTargets, navigated,
+    stop() {
+      scope.stop();
+      routeScope.stop();
+      delete globalThis.__paletteWorkbench;
+      delete globalThis.__paletteApi;
+      delete globalThis.__paletteQuery;
+    }
+  };
 }
 
 // The real palette sources, with only the workbench, transport, and cache
@@ -60,7 +142,7 @@ const dependencies = { computed, nextTick, reactive, ref, watch, ...library, use
     const empty = computed(() => []);
     return { launch: reactive({ harness: '', presetId: null, worktreeId: null, prompt: '' }), launchHarnesses: empty, launchPresets: empty, launchWorktrees: empty, presetSettings: ref({ presets: [], defaultPresetIdByHarness: {} }), chooseHarness: () => {}, rememberHarness: () => {}, readProjectId: ref(null), readContextKey: ref(null), conversationCommands: empty, timers: empty, timerCommands: empty, searchCommands: empty, searching: ref(false), now: ref(0) };
   } };
-const setup = new Function(...Object.keys(dependencies), 'defineProps', 'defineModel', 'window', `${transpile(executable)}\nreturn { open, query, highlighted, visibleRows, runHighlighted, runCommand, handleEscape, handleEscapeKey, reloadCommands, page, error };`);
+const setup = new Function(...Object.keys(dependencies), 'defineProps', 'defineModel', 'window', `${transpile(executable)}\nreturn { open, query, highlighted, visibleRows, runHighlighted, runCommand, handleEscape, handleEscapeKey, reloadCommands, page, pages, openPage, error };`);
 const quit = { id: 'renderer:quit', label: 'Quit', hint: 'close Patterm Desktop', confirmation: 'This stops running agents, commands, and timers.', group: 'quit', kind: 'renderer' };
 
 async function mount(t, { listed = [quit], query = 'quit', runs = [], timerSets = [] } = {}) {
@@ -320,7 +402,7 @@ test('a stale paired row cannot resume into the next project', async t => {
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.deepEqual(historyResumes, [], 'an old row does not resume on the new context');
   assert.deepEqual(runs, []);
-  assert.deepEqual(toastErrors, ['That conversation belongs to another project.']);
+  assert.equal(palette.error.value, 'That conversation belongs to another project.', 'the stale row is refused inline');
 });
 
 test('a failed paired history resume reports the error and never falls back', async t => {
@@ -445,6 +527,67 @@ test('a cold alpha to beta palette switch never shows stale rows', async t => {
   assert.equal(sources.conversationCommands.value[0].params.project_id, 'beta:project_remote');
   assert.equal(sources.conversationCommands.value[0].params.navigation_project_id, 'project_local');
   assert.equal(sources.conversationCommands.value[0].params.read_context_key, 'project_local\0beta:project_remote');
+});
+
+test('host-only Back while a conversation menu is open drops stale actions', async t => {
+  const { usePaletteSources } = await loadPaletteSources();
+  const cases = [
+    {
+      name: 'alpha to beta',
+      entries: [
+        { path: '/projects/project_local/history', query: { host: 'beta' } },
+        { path: '/projects/project_local/history', query: { host: 'alpha' } }
+      ],
+      title: 'Alpha'
+    },
+    {
+      name: 'local to beta',
+      entries: [
+        { path: '/projects/project_local/history', query: { host: 'beta' } },
+        { path: '/projects/project_local/history' }
+      ],
+      title: 'Local'
+    }
+  ];
+  for (const entry of cases) {
+    const mounted = await mountPaletteAtHistory(usePaletteSources, entry.entries);
+    try {
+      await mounted.palette.runCommand({ id: 'page:conversations', label: 'Resume conversation…', group: 'create', kind: 'page' });
+      await settle();
+      const conversation = mounted.palette.visibleRows.value.find(row => row.command.id.startsWith('history:resume:'))?.command;
+      assert.ok(conversation, `${entry.name}: the conversations page lists a row`);
+      mounted.palette.openPage(conversation);
+      await nextTick();
+      assert.equal(mounted.palette.page.value?.title, entry.title, `${entry.name}: the actions page names the conversation`);
+      const [staleResume, staleOpen] = mounted.palette.page.value.commands;
+      historyResumes.length = 0;
+
+      const navigated = new Promise((resolve) => { const remove = mounted.router.afterEach(() => { remove(); resolve(); }); });
+      mounted.router.back();
+      await navigated;
+      await settle();
+      assert.equal(mounted.router.currentRoute.value.query.host, 'beta', `${entry.name}: Back changes only the host`);
+      assert.equal(mounted.palette.page.value, null, `${entry.name}: the nested page closes`);
+
+      mounted.palette.error.value = '';
+      await mounted.palette.runCommand(staleResume);
+      await settle();
+      assert.equal(mounted.palette.error.value, 'That conversation belongs to another project.', `${entry.name}: stale Resume is refused`);
+
+      mounted.palette.error.value = '';
+      await mounted.palette.runCommand(staleOpen);
+      await settle();
+      assert.equal(mounted.palette.error.value, 'That conversation belongs to another project.', `${entry.name}: stale Open is refused`);
+
+      assert.deepEqual(mounted.runs, [], `${entry.name}: no backend dispatch`);
+      assert.deepEqual(historyResumes, [], `${entry.name}: no history resume`);
+      assert.deepEqual(mounted.openTargets, [], `${entry.name}: no combine navigation`);
+      assert.deepEqual(mounted.navigated, [], `${entry.name}: no palette navigation`);
+      assert.equal(mounted.router.currentRoute.value.query.host, 'beta', `${entry.name}: no host navigation from a stale action`);
+    } finally {
+      mounted.stop();
+    }
+  }
 });
 
 test('Agent launches from the palette use optimistic onLaunch and close immediately', async t => {

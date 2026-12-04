@@ -336,6 +336,19 @@ watch(contextKey, () => {
   loadedFor = '';
   if (open.value) void reloadCommands();
 });
+// A host-only change, such as browser Back between `?host=` pages, leaves the
+// routed context alone. Close nested saved-conversation pages so their rows
+// cannot outlive the read context that built them.
+watch(sources.readContextKey, () => {
+  if (!pages.value.length) return;
+  const base = pages.value[0];
+  pages.value = [];
+  if (base) query.value = base.query;
+  highlighted.value = 0;
+  armedId.value = null;
+  error.value = '';
+  selectionMoved = false;
+});
 watch([workbenchRevision, () => topicGeneration('settings')], () => {
   if (!open.value || revisionTimer) return;
   revisionTimer = setTimeout(() => {
@@ -776,10 +789,6 @@ async function resumeHistoryCommand(command: CommandDescriptor): Promise<Command
   const conversationId = command.id.slice('history:resume:'.length);
   const projectId = typeof command.params?.project_id === 'string' ? command.params.project_id : null;
   if (!projectId) throw new Error('No project for this conversation');
-  // A row is bound to the read context it was loaded from. If the palette has
-  // moved on, never apply the old row to the new project or host.
-  const key = typeof command.params?.read_context_key === 'string' ? command.params.read_context_key : null;
-  if (key && key !== sources.readContextKey.value) throw new Error('That conversation belongs to another project.');
   const navigationProjectId = typeof command.params?.navigation_project_id === 'string'
     ? command.params.navigation_project_id
     : props.context.active_project_id ?? projectId;
@@ -796,6 +805,15 @@ async function execute(command: CommandDescriptor, input: Record<string, unknown
   const localResult: CommandRunResult | null = command.result
     ?? localCommands.value.find(item => item.id === command.id)?.result
     ?? resolveNavigateCommand(command.id);
+
+  // Saved-conversation rows carry the read context they were built for. Check
+  // it before either the backend or the router can act on a stale row.
+  const boundKey = localResult?.read_context_key
+    ?? (typeof command.params?.read_context_key === 'string' ? command.params.read_context_key : null);
+  if (boundKey && boundKey !== sources.readContextKey.value) {
+    error.value = 'That conversation belongs to another project.';
+    return;
+  }
 
   if (localResult) {
     try {

@@ -23,6 +23,8 @@ export interface CommandRunResult {
   // A workspace search target, such as a conversation in the history page.
   // `host` names an explicit paired host whose project holds the conversation.
   target?: { project_id: string | null; tab: string | null; terminal_process_id: string | null; conversation_id?: string | null; conversation_message_id?: string | null; host?: string | null };
+  // A saved-conversation action bound to the read context it was listed under.
+  read_context_key?: string;
   // A launch choice to change, such as the preset.
   field?: 'harness' | 'presetId' | 'worktreeId';
 }

@@ -91,7 +91,7 @@ export function conversationRows(conversations: readonly ConversationRecord[], n
           label: 'Open in conversation history',
           group: 'conversation',
           kind: 'renderer',
-          result: { rendererAction: 'openTarget', target: { project_id: projectId, tab: 'history', terminal_process_id: null, conversation_id: conversation.id, ...(host ? { host } : {}) } }
+          result: { rendererAction: 'openTarget', target: { project_id: projectId, tab: 'history', terminal_process_id: null, conversation_id: conversation.id, ...(host ? { host } : {}) }, ...(key ? { read_context_key: key } : {}) }
         }
       ]
     } satisfies CommandDescriptor;
