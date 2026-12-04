@@ -152,6 +152,10 @@ tables instead of failing.
 A seam whose schema has since merged is refused, so it must become a carry or
 transform entry. Each seam is filled in as its owner lands. It takes the PLAN
 treatment from DISPOSITION and is verified the same way as every other table.
+The hard Focus source checks (ambiguous `assistant_inbox` claims and legacy
+`focusDigestId` held markers) run on fresh staging and again, under the source
+lock, when reusing an authenticated Verified or Published output. A report
+written before those checks cannot be reused to publish unsafe source data.
 The processes `auto_summary*` and `auto_status` columns and the auto-summary
 tables are carried now that their schema has merged.
 

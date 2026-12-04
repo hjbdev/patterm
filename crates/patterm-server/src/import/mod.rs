@@ -205,6 +205,25 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
                             .join("\n- ")
                     );
                 }
+                // The source lock is held. Re-run the hard Focus source
+                // checks on the authenticated source as well as on the
+                // stored report/seams: an older Verified/Published marker
+                // predates those checks.
+                let mut source_db =
+                    SqliteConnection::connect_with(&app::read_only(&source.join("app.db")))
+                        .await
+                        .with_context(|| {
+                            format!("opening {} read-only", source.join("app.db").display())
+                        })?;
+                let focus = app::focus_problems(&mut source_db).await?;
+                source_db.close().await?;
+                if !focus.is_empty() {
+                    bail!(
+                        "the source has unsafe Focus data that the stored import didn't check:\n- {}\n\
+                         Refusing to reuse this output; keep the source and report for inspection.",
+                        focus.join("\n- ")
+                    );
+                }
                 (verified.clone(), report)
             } else {
                 build(&options, &source, &target, &partial, marker).await?

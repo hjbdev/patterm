@@ -158,6 +158,46 @@ async fn count(connection: &mut SqliteConnection, text: &str) -> anyhow::Result<
     Ok(u64::try_from(count).unwrap_or(0))
 }
 
+/// Hard Focus-source checks shared by fresh staging and authenticated reuse.
+/// They run before any copy or publication and return sanitised, count-only
+/// diagnostics.
+pub async fn focus_problems(source: &mut SqliteConnection) -> anyhow::Result<Vec<String>> {
+    let present = tables(source).await?;
+    let mut problems = Vec::new();
+    if present.contains_key("assistant_inbox") {
+        let ambiguous = count(
+            source,
+            "select count(*) from assistant_inbox
+             where digest_id is not null and delivered_at is null",
+        )
+        .await?;
+        if ambiguous > 0 {
+            problems.push(format!(
+                "assistant_inbox has {ambiguous} in-flight claim(s) with a digest_id but no delivered_at; \
+                 their delivery is ambiguous. Refusing to drop, requeue or map them: resolve the delivery \
+                 while preserving the original source"
+            ));
+        }
+    }
+    if present.contains_key("integrated_held_prompts") {
+        let focused = count(
+            source,
+            "select count(*) from integrated_held_prompts
+             where json_valid(payload)
+               and json_extract(payload, '$.focusDigestId') is not null",
+        )
+        .await?;
+        if focused > 0 {
+            problems.push(format!(
+                "integrated_held_prompts has {focused} legacy Focus marker(s) carrying focusDigestId; \
+                 their placeholder text cannot be drained as an ordinary prompt without losing its scope. \
+                 Refusing to import them while preserving the original source"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
 /// Checks every source table and column against the manifest and the Rust
 /// schema, before anything is copied.
 pub async fn preflight(
@@ -166,13 +206,13 @@ pub async fn preflight(
 ) -> anyhow::Result<Plan> {
     let source_tables = tables(source).await?;
     let target_tables = tables(target).await?;
+    let mut problems = focus_problems(source).await?;
     let mut plan = Plan {
         copies: Vec::new(),
         seams: Vec::new(),
         outcomes: Vec::new(),
     };
     let mut unknown = Vec::new();
-    let mut problems = Vec::new();
     for (table, &without_rowid) in &source_tables {
         let Some(disposition) = manifest::table(table) else {
             unknown.push(table.clone());
@@ -217,45 +257,6 @@ pub async fn preflight(
                 if !target_tables.contains_key(table) {
                     problems.push(format!("{table} is missing from the Rust schema"));
                     continue;
-                }
-                if table == "integrated_held_prompts" {
-                    // A TS Focus digest can leave a neutral held prompt
-                    // carrying focusDigestId. The Rust prompt does not know
-                    // the key and would drain the placeholder as a real,
-                    // unscoped prompt. Refuse any state, including a
-                    // terminal digest with an orphan companion.
-                    let focused = count(
-                        source,
-                        "select count(*) from integrated_held_prompts
-                         where json_valid(payload)
-                           and json_extract(payload, '$.focusDigestId') is not null",
-                    )
-                    .await?;
-                    if focused > 0 {
-                        problems.push(format!(
-                            "integrated_held_prompts has {focused} legacy Focus marker(s) carrying focusDigestId; \
-                             their placeholder text cannot be drained as an ordinary prompt without losing its scope. \
-                             Refusing to import them while preserving the original source"
-                        ));
-                    }
-                }
-                if table == "assistant_inbox" {
-                    // TypeScript's claim is a digest ID written before the
-                    // native send; a missing acknowledgement is genuinely
-                    // ambiguous. Do not drop, requeue or map it.
-                    let ambiguous = count(
-                        source,
-                        "select count(*) from assistant_inbox
-                         where digest_id is not null and delivered_at is null",
-                    )
-                    .await?;
-                    if ambiguous > 0 {
-                        problems.push(format!(
-                            "assistant_inbox has {ambiguous} in-flight claim(s) with a digest_id but no delivered_at; \
-                             their delivery is ambiguous. Refusing to drop, requeue or map them: resolve the delivery \
-                             while preserving the original source"
-                        ));
-                    }
                 }
                 let target_columns = columns(target, table).await?;
                 let writable: Vec<&str> = target_columns
