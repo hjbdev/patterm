@@ -2,21 +2,35 @@
 //! compressed layout (PLAN M8 step 4).
 //!
 //! The source is opened read-only and read in short statements. The target
-//! is written in bounded transactions, its WAL checkpointed whenever it
-//! grows, and free disk checked after every commit. Every message is read
-//! back through `history_text` and compared with its source bytes. A failed
-//! import deletes the target, so staging restarts from nothing.
+//! is staged beside its final path, written in bounded transactions, its WAL
+//! checkpointed whenever it grows, and free disk checked after every commit.
+//! Every message is read back through `history_text` and compared with its
+//! source bytes, every carried table is compared with what was read from the
+//! source, and keyword search is compared with the source's. Only then is
+//! the staged database linked into place, which fails rather than replace a
+//! target that appeared meanwhile. A failed import deletes the staging, and
+//! one a crash left behind is discarded when the next starts, so staging
+//! always restarts from nothing.
+//!
+//! An exclusive lock on `<target>.import-lock` is held from before the
+//! staging is touched until the target is published, and a source that is
+//! the target, the staging or one of their sidecars is refused. Free disk is
+//! checked before the staging is created and before every write
+//! transaction, with room for the largest one, so the reserve is never
+//! spent.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
 use sqlx::{Connection, Row, Sqlite, SqliteConnection, TypeInfo, ValueRef};
 
 use crate::codec::{RAW_BELOW, train};
+use crate::parity::{SearchParity, check_search};
 use crate::write::{NewConversation, NewMessage, write_conversation, write_message};
 use crate::{Error, HEADER_DOCS, History, Options, Result};
 
@@ -27,8 +41,12 @@ const BATCH_BYTES: usize = 8 << 20;
 const PAGE: i64 = 256;
 /// The WAL is checkpointed once it passes this, and must never reach twice it.
 const WAL_CHECKPOINT: u64 = 64 << 20;
-/// Index documents per transaction.
+/// Free disk a write transaction needs above the reserve: the most the WAL
+/// may hold, and a batch with its indexes several times over.
+const WRITE_HEADROOM: u64 = 2 * WAL_CHECKPOINT + 4 * BATCH_BYTES as u64;
+/// Index documents per transaction, and the most payload they may expand to.
 const FTS_WINDOW: i64 = 500;
+const FTS_WINDOW_BYTES: f64 = BATCH_BYTES as f64;
 /// Dictionary training: evenly spaced windows of consecutive messages, each
 /// sample cut to a size zstd trains on quickly.
 const TRAINING_WINDOWS: i64 = 600;
@@ -45,7 +63,7 @@ pub enum Selection {
 }
 
 impl Selection {
-    fn includes(self, conversation_id: &str) -> bool {
+    pub(crate) fn includes(self, conversation_id: &str) -> bool {
         match self {
             Self::All => true,
             Self::Bucket(bucket) => {
@@ -75,32 +93,170 @@ pub struct ImportReport {
     pub copy_seconds: f64,
     pub index_seconds: f64,
     pub verify_seconds: f64,
+    pub search_seconds: f64,
     pub longest_source_read_ms: f64,
     pub peak_wal_bytes: u64,
+    /// The most the staged database and its WAL took on disk together.
+    pub peak_disk_bytes: u64,
     pub database_bytes: u64,
+    /// A staging an earlier, interrupted import left behind was discarded.
+    pub discarded_staging: bool,
+    pub search: SearchParity,
 }
 
 /// Imports `source` into a new database at `target`, which must not exist.
-/// `min_free_bytes` is the disk reserve the import never eats into.
+/// The database is built at `<target>.partial` and renamed to `target` once
+/// verified. `min_free_bytes` is the disk reserve the import never eats into.
 pub async fn import(
     source: &Path,
     target: &Path,
     selection: Selection,
     min_free_bytes: u64,
 ) -> Result<ImportReport> {
-    if target.exists() {
-        return Err(Error::Verification(format!(
-            "{} already exists",
-            target.display()
-        )));
-    }
-    let outcome = run(source, target, selection, min_free_bytes).await;
-    if outcome.is_err() {
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(sidecar(target, suffix));
+    let staging = sidecar(target, ".partial");
+    let _lock = lock(target)?;
+    refuse_aliases(source, target, &staging)?;
+    refuse_existing(target)?;
+    check_free(target, min_free_bytes)?;
+    let discarded = remove_database(&staging)?;
+    let outcome = run(source, &staging, selection, min_free_bytes).await;
+    let outcome = match outcome {
+        Ok(report) => publish(&staging, target).map(|()| report),
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(mut report) => {
+            report.discarded_staging = discarded;
+            Ok(report)
+        }
+        Err(error) => {
+            let _ = remove_database(&staging);
+            Err(error)
         }
     }
-    outcome
+}
+
+/// Holds `<target>.import-lock` exclusively until dropped, so two imports
+/// never share a staging. The file is kept, as unlinking it would let
+/// another import lock a different inode for the same target.
+fn lock(target: &Path) -> Result<std::fs::File> {
+    let path = sidecar(target, ".import-lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|error| {
+            Error::Verification(format!("could not open {}: {error}", path.display()))
+        })?;
+    file.try_lock().map_err(|error| {
+        Error::Verification(format!("another import holds {}: {error}", path.display()))
+    })?;
+    Ok(file)
+}
+
+/// Refuses a source that is the target, the staging or one of their
+/// sidecars, which the import would delete or overwrite.
+fn refuse_aliases(source: &Path, target: &Path, staging: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let source_meta = std::fs::metadata(source).map_err(|error| {
+        Error::Verification(format!("could not read {}: {error}", source.display()))
+    })?;
+    for base in [target, staging] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = sidecar(base, suffix);
+            if let Ok(meta) = std::fs::metadata(&path)
+                && meta.dev() == source_meta.dev()
+                && meta.ino() == source_meta.ino()
+            {
+                return Err(Error::Verification(format!(
+                    "the source is {}, which the import writes",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a target that exists, or whose WAL, shared-memory or journal
+/// file does: SQLite would replay a stale WAL over the imported database.
+/// Each is named, so it can be recovered or moved deliberately.
+fn refuse_existing(target: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = sidecar(target, suffix);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(Error::Verification(format!(
+                "{} already exists",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless the disk holds the reserve and room for a write
+/// transaction.
+fn check_free(path: &Path, min_free_bytes: u64) -> Result<()> {
+    let free = free_bytes(path)?;
+    let needed = min_free_bytes.saturating_add(WRITE_HEADROOM);
+    if free < needed {
+        return Err(Error::Verification(format!(
+            "only {free} bytes of disk left, and the import needs {needed} free"
+        )));
+    }
+    Ok(())
+}
+
+/// Deletes a database and its WAL and shared-memory files, saying whether
+/// there was anything to delete.
+fn remove_database(path: &Path) -> Result<bool> {
+    let mut removed = false;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        match std::fs::remove_file(sidecar(path, suffix)) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::Verification(format!(
+                    "could not remove the earlier staging: {error}"
+                )));
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Links the closed, checkpointed staging into place, durably. Linking
+/// fails if the target exists, so a target created during the import is
+/// never replaced.
+fn publish(staging: &Path, target: &Path) -> Result<()> {
+    let failed = |what: &str, error: std::io::Error| {
+        Error::Verification(format!("could not {what} the staged database: {error}"))
+    };
+    for suffix in ["-wal", "-shm"] {
+        let path = sidecar(staging, suffix);
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if suffix == "-wal" && meta.len() > 0 {
+                return Err(Error::Verification(
+                    "the staged database's WAL was not checkpointed".to_owned(),
+                ));
+            }
+            std::fs::remove_file(&path).map_err(|error| failed("tidy", error))?;
+        }
+    }
+    std::fs::File::open(staging)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| failed("sync", error))?;
+    refuse_existing(target)?;
+    std::fs::hard_link(staging, target).map_err(|error| failed("publish", error))?;
+    std::fs::remove_file(staging).map_err(|error| failed("unlink", error))?;
+    let directory = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::File::open(directory)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| failed("sync the directory of", error))
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -147,6 +303,8 @@ async fn run(
         min_free_bytes,
         report,
         pending: Pending::default(),
+        digests: BTreeMap::new(),
+        max_expansion: 1.0,
     };
 
     let started = Instant::now();
@@ -159,7 +317,21 @@ async fn run(
 
     let started = Instant::now();
     import.verify().await?;
+    import.verify_digests().await?;
     import.report.verify_seconds = started.elapsed().as_secs_f64();
+
+    let started = Instant::now();
+    let parity = check_search(import.source, &history, selection).await?;
+    import.report.search_seconds = started.elapsed().as_secs_f64();
+    if !parity.mismatches.is_empty() {
+        return Err(Error::Verification(format!(
+            "search differs from the source in {} of {} queries: {}",
+            parity.mismatches.len(),
+            parity.queries,
+            parity.mismatches[..parity.mismatches.len().min(5)].join("; ")
+        )));
+    }
+    import.report.search = parity;
 
     let mut report = import.report;
     drop(import.target);
@@ -187,9 +359,61 @@ struct Import<'a> {
     min_free_bytes: u64,
     report: ImportReport,
     pending: Pending,
+    /// What was read from the source for each carried table.
+    digests: BTreeMap<&'static str, TableDigest>,
+    /// The most any message's payload expanded from its stored bytes, which
+    /// bounds what an index window decompresses to.
+    max_expansion: f64,
 }
 
+/// An order-independent digest of a table's rows: their count and the sum of
+/// each row's hash over its columns by name, with each value's storage class.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TableDigest {
+    columns: Vec<String>,
+    rows: u64,
+    sum: u128,
+}
+
+impl TableDigest {
+    fn add(&mut self, columns: &[&str], cells: &[Cell]) {
+        if self.columns.is_empty() {
+            self.columns = columns.iter().map(|c| (*c).to_owned()).collect();
+        }
+        let mut fields: Vec<(&str, &Cell)> = columns.iter().copied().zip(cells).collect();
+        fields.sort_by_key(|(name, _)| *name);
+        let mut hash = Sha256::new();
+        for (name, cell) in fields {
+            hash.update(name.as_bytes());
+            let (tag, bytes): (u8, std::borrow::Cow<'_, [u8]>) = match cell {
+                Cell::Null => (0, (&[][..]).into()),
+                Cell::Integer(value) => (1, value.to_le_bytes().to_vec().into()),
+                Cell::Real(value) => (2, value.to_bits().to_le_bytes().to_vec().into()),
+                Cell::Text(value) => (3, value.as_bytes().into()),
+                Cell::Blob(value) => (4, value.as_slice().into()),
+            };
+            hash.update([0, tag]);
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(&bytes);
+        }
+        let digest = hash.finalize();
+        let mut low = [0u8; 16];
+        low.copy_from_slice(&digest[..16]);
+        self.rows += 1;
+        self.sum = self.sum.wrapping_add(u128::from_le_bytes(low));
+    }
+}
+
+/// Message columns stored compressed, read back through `history_text`.
+const PAYLOADS: &[&str] = &[
+    "text",
+    "tool_input_summary",
+    "tool_output_summary",
+    "metadata",
+];
+
 /// A source value with its storage class, so it is written back unchanged.
+#[derive(Debug, Clone, PartialEq)]
 enum Cell {
     Null,
     Integer(i64),
@@ -222,6 +446,7 @@ impl Import<'_> {
     }
 
     async fn begin(&mut self) -> Result<()> {
+        check_free(self.path, self.min_free_bytes)?;
         sqlx::raw_sql("begin immediate")
             .execute(&mut *self.target)
             .await?;
@@ -249,13 +474,25 @@ impl Import<'_> {
             .map(|meta| meta.len())
             .unwrap_or(0);
         self.report.peak_wal_bytes = self.report.peak_wal_bytes.max(wal);
+        let database = std::fs::metadata(self.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        self.report.peak_disk_bytes = self.report.peak_disk_bytes.max(database + wal);
         if wal >= 2 * WAL_CHECKPOINT {
             return Err(Error::Verification(format!("the WAL reached {wal} bytes")));
         }
         if wal >= WAL_CHECKPOINT {
-            sqlx::raw_sql("pragma wal_checkpoint(truncate)")
-                .execute(&mut *self.target)
+            let (busy, _, _): (i64, i64, i64) = sqlx::query_as("pragma wal_checkpoint(truncate)")
+                .fetch_one(&mut *self.target)
                 .await?;
+            let left = std::fs::metadata(sidecar(self.path, "-wal"))
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            if busy != 0 || left != 0 {
+                return Err(Error::Verification(format!(
+                    "the WAL checkpoint left {left} bytes"
+                )));
+            }
         }
         let free = free_bytes(self.path)?;
         if free < self.min_free_bytes {
@@ -294,6 +531,90 @@ impl Import<'_> {
         Ok(())
     }
 
+    /// Adds a source row, less any leading `rowid`, to its table's digest.
+    fn digest(&mut self, table: &'static str, row: &SqliteRow) -> Result<()> {
+        let columns: Vec<&str> = row
+            .columns()
+            .iter()
+            .map(sqlx::Column::name)
+            .filter(|c| *c != "rowid")
+            .collect();
+        let skip = row.len() - columns.len();
+        let values: Vec<Cell> = cells(row)?.into_iter().skip(skip).collect();
+        self.digests
+            .entry(table)
+            .or_default()
+            .add(&columns, &values);
+        Ok(())
+    }
+
+    /// Reads every carried table back, column for column as the source had
+    /// them and with payloads decompressed, and compares it with what was
+    /// read from the source: IDs, text bytes, null versus empty, timestamps
+    /// and vectors.
+    async fn verify_digests(&mut self) -> Result<()> {
+        let digests = std::mem::take(&mut self.digests);
+        for (table, expected) in &digests {
+            let select: Vec<String> = expected
+                .columns
+                .iter()
+                .map(|column| {
+                    if *table == "conversation_messages" && PAYLOADS.contains(&column.as_str()) {
+                        format!("history_text({column}, dict_id) as {column}")
+                    } else {
+                        column.clone()
+                    }
+                })
+                .collect();
+            let columns: Vec<&str> = expected.columns.iter().map(String::as_str).collect();
+            let mut actual = TableDigest::default();
+            if *table == "history_embedding_vectors" {
+                let mut after = (String::new(), String::new());
+                loop {
+                    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "select {} from {table} where (model_key, content_hash) > (?, ?)
+                        order by model_key, content_hash limit {PAGE}",
+                        select.join(", ")
+                    )))
+                    .bind(&after.0)
+                    .bind(&after.1)
+                    .fetch_all(&mut *self.target)
+                    .await?;
+                    let Some(last) = rows.last() else { break };
+                    after = (last.try_get("model_key")?, last.try_get("content_hash")?);
+                    for row in &rows {
+                        actual.add(&columns, &cells(row)?);
+                    }
+                }
+            } else {
+                let mut after = i64::MIN;
+                loop {
+                    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "select rowid, {} from {table} where rowid > {after} order by rowid limit {PAGE}",
+                        select.join(", ")
+                    )))
+                    .fetch_all(&mut *self.target)
+                    .await?;
+                    let Some(last) = rows.last() else { break };
+                    after = last.try_get(0)?;
+                    for row in &rows {
+                        let values: Vec<Cell> = cells(row)?.into_iter().skip(1).collect();
+                        actual.add(&columns, &values);
+                    }
+                }
+            }
+            actual.columns.clone_from(&expected.columns);
+            if actual != *expected {
+                return Err(Error::Verification(format!(
+                    "{table}: {} rows read back differently from the {} read from the source",
+                    actual.rows, expected.rows
+                )));
+            }
+        }
+        self.digests = digests;
+        Ok(())
+    }
+
     fn count(&mut self, table: &'static str, rows: usize) {
         *self.report.rows.entry(table).or_default() += rows as u64;
         self.pending.rows += rows;
@@ -311,14 +632,6 @@ impl Import<'_> {
         ] {
             self.copy_table(table).await?;
         }
-        // The TypeScript server is quit before the import, so a batch still
-        // marked running was cut short.
-        self.report.interrupted_batches = sqlx::query(
-            "update conversation_import_batches set status = 'interrupted' where status = 'running'",
-        )
-        .execute(&mut *self.target)
-        .await?
-        .rows_affected();
         let mut vectors = HashSet::new();
         let mut after = i64::MIN;
         loop {
@@ -425,7 +738,21 @@ impl Import<'_> {
         );
         for row in rows {
             let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.clone()));
-            for cell in cells(row)?.into_iter().skip(skip) {
+            let mut values: Vec<Cell> = cells(row)?.into_iter().skip(skip).collect();
+            // The TypeScript server is quit before the import, so a batch
+            // still marked running was cut short.
+            if table == "conversation_import_batches"
+                && let Some(status) = columns.iter().position(|c| *c == "status")
+                && values[status] == Cell::Text("running".to_owned())
+            {
+                values[status] = Cell::Text("interrupted".to_owned());
+                self.report.interrupted_batches += 1;
+            }
+            self.digests
+                .entry(table)
+                .or_default()
+                .add(&columns, &values);
+            for cell in values {
                 self.pending.bytes += match &cell {
                     Cell::Text(text) => text.len(),
                     Cell::Blob(blob) => blob.len(),
@@ -440,8 +767,9 @@ impl Import<'_> {
                 };
             }
             query.execute(&mut *self.target).await?;
+            self.count(table, 1);
+            self.maybe_commit().await?;
         }
-        self.count(table, rows.len());
         Ok(())
     }
 
@@ -481,6 +809,7 @@ impl Import<'_> {
             .execute(&mut *self.target)
             .await?;
         self.count("conversations", 1);
+        self.digest("conversations", row)?;
 
         let mut after = i64::MIN;
         loop {
@@ -496,10 +825,14 @@ impl Import<'_> {
             let Some(last) = rows.last() else { break };
             after = last.try_get("seq")?;
             for row in rows {
+                self.digest("conversation_messages", &row)?;
                 let message = message(&row)?;
                 let encoded = self.history.writer.encode(&message)?;
                 self.report.payload_bytes += payload_bytes(&message);
                 self.report.stored_payload_bytes += encoded.stored_bytes();
+                self.max_expansion = self
+                    .max_expansion
+                    .max(payload_bytes(&message) as f64 / encoded.stored_bytes().max(1) as f64);
                 write_message(&mut self.target, &id, &message, encoded).await?;
                 self.pending.bytes += payload_bytes(&message) as usize;
                 self.count("conversation_messages", 1);
@@ -543,7 +876,11 @@ impl Import<'_> {
             .await?;
             let mut at = first;
             while let Some(last) = last.filter(|last| at < *last) {
-                let end = (at + FTS_WINDOW).min(last);
+                let end = if table == "conversation_messages" {
+                    self.message_window(at, last).await?
+                } else {
+                    (at + FTS_WINDOW).min(last)
+                };
                 self.begin().await?;
                 sqlx::query(
                     "insert into conversation_history_fts (rowid, kind, owner_id, conversation_id, project_id, title, body)
@@ -561,6 +898,7 @@ impl Import<'_> {
         // A few bounded merges leave the index in fewer segments without one
         // huge optimise transaction.
         for _ in 0..16 {
+            check_free(self.path, self.min_free_bytes)?;
             let before: i64 = sqlx::query_scalar("select total_changes()")
                 .fetch_one(&mut *self.target)
                 .await?;
@@ -576,6 +914,31 @@ impl Import<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The last message document of the index window after `at`: at most
+    /// [`FTS_WINDOW`] documents whose payloads, at the largest expansion
+    /// seen, stay within [`FTS_WINDOW_BYTES`], and at least one.
+    async fn message_window(&mut self, at: i64, last: i64) -> Result<i64> {
+        let stored: Vec<(i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select doc_id, length(text) + coalesce(length(tool_input_summary), 0)
+               + coalesce(length(tool_output_summary), 0) + length(metadata)
+             from conversation_messages where doc_id > ? and doc_id <= ? order by doc_id limit {FTS_WINDOW}"
+        )))
+        .bind(at)
+        .bind(last)
+        .fetch_all(&mut *self.target)
+        .await?;
+        let mut end = (at + FTS_WINDOW).min(last);
+        let mut bytes = 0.0;
+        for (position, (doc_id, length)) in stored.iter().enumerate() {
+            bytes += *length as f64 * self.max_expansion;
+            if position > 0 && bytes > FTS_WINDOW_BYTES {
+                return Ok(stored[position - 1].0);
+            }
+            end = *doc_id;
+        }
+        Ok(end)
     }
 
     async fn verify(&mut self) -> Result<()> {

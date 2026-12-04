@@ -15,6 +15,7 @@ mod ingest;
 mod js;
 mod link;
 mod media;
+mod parity;
 mod prose;
 mod read;
 mod redact;
@@ -44,6 +45,7 @@ pub use ingest::{
 };
 pub use link::{LinkContext, LinkProject, LinkSession, LinkWorktree};
 pub use media::{MediaData, MediaItem, MediaList, MediaQuery, ResumedConversation};
+pub use parity::{SearchParity, check_search};
 pub use read::{
     Archive, ArchiveQuery, Conversation, ConversationList, ConversationPage, GetQuery, ImportBatch,
     ImportFile, ImportStatus, ListQuery, Media, Message, MessageText, ProseConversation,

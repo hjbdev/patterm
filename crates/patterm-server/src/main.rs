@@ -47,8 +47,11 @@ fn main() -> ExitCode {
             None | Some("serve") => serve().await,
             Some("migrate") => migrate().await.map(|()| 0),
             Some("migrate:status") => migration_status().await.map(|()| 0),
+            Some("import:history") => import_history(std::env::args().skip(2).collect())
+                .await
+                .map(|()| 0),
             Some(other) => Err(anyhow::anyhow!(
-                "unknown command `{other}`; use serve, migrate or migrate:status"
+                "unknown command `{other}`; use serve, migrate, migrate:status or import:history"
             )),
         }
     });
@@ -60,6 +63,54 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+const IMPORT_USAGE: &str =
+    "usage: patterm-server import:history SOURCE TARGET [--bucket 0-19] [--reserve-gib N]";
+
+/// `import:history`: imports a TypeScript server's `history.db` into a new
+/// database in the compressed layout and verifies it, for the cutover (PLAN
+/// M8 step 4). The source is only read. Prints the import's report as JSON.
+async fn import_history(args: Vec<String>) -> anyhow::Result<()> {
+    let mut paths = Vec::new();
+    let mut selection = patterm_history::Selection::All;
+    let mut reserve_gib: u64 = 8;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .ok_or_else(|| anyhow::anyhow!("{name} needs a value\n{IMPORT_USAGE}"))
+        };
+        match arg.as_str() {
+            "--bucket" => {
+                let bucket: u64 = value("--bucket")?.parse().context(IMPORT_USAGE)?;
+                anyhow::ensure!(bucket < 20, "{IMPORT_USAGE}");
+                selection = patterm_history::Selection::Bucket(bucket);
+            }
+            "--reserve-gib" => {
+                reserve_gib = value("--reserve-gib")?.parse().context(IMPORT_USAGE)?;
+            }
+            flag if flag.starts_with("--") => {
+                anyhow::bail!("unknown option {flag}\n{IMPORT_USAGE}")
+            }
+            path => paths.push(std::path::PathBuf::from(path)),
+        }
+    }
+    let [source, target] = <[_; 2]>::try_from(paths).map_err(|_| anyhow::anyhow!(IMPORT_USAGE))?;
+    anyhow::ensure!(source.is_file(), "{} is not a file", source.display());
+    // No Patterm server may use the target's data directory meanwhile.
+    let directory = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let lock = RuntimeLock::acquire(directory)
+        .await
+        .context("stop the Patterm server that uses the target's directory first")?;
+    let imported = patterm_history::import(&source, &target, selection, reserve_gib << 30).await;
+    lock.release().await;
+    let report = imported.context("importing history failed")?;
+    println!("{report}");
+    Ok(())
 }
 
 /// Everything before serving: the lock, then the files it guards, then the

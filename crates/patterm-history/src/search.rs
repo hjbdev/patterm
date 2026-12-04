@@ -170,14 +170,14 @@ static TERMS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\p{L}\p{N}_./#@:\-]+").unwrap()
 });
 
-fn terms(query: &str) -> Vec<&str> {
+pub(crate) fn terms(query: &str) -> Vec<&str> {
     TERMS.find_iter(query).map(|m| m.as_str()).collect()
 }
 
 /// Each term becomes a quoted phrase, ANDed, so paths and identifiers match
 /// as phrases and FTS5 syntax in the input means nothing. With `prefix`, a
 /// long enough last term also matches as a prefix.
-fn fts_query(terms: &[&str], prefix: bool) -> String {
+pub(crate) fn fts_query(terms: &[&str], prefix: bool) -> String {
     let last = terms.len().saturating_sub(1);
     terms
         .iter()
