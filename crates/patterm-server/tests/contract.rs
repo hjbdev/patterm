@@ -2215,6 +2215,53 @@ async fn notifications_round_trip() {
         .expect("child");
     assert_eq!(child["parentId"], "session_orch");
     assert_eq!(child["parentProcessId"], "process_10");
+
+    // Launches are checked before any harness starts.
+    for (body, message) in [
+        (
+            json!({ "project_id": "project_alpha" }),
+            "harness or preset is required",
+        ),
+        (
+            json!({ "harness": "codex", "project_id": "project_alpha", "preset": "  " }),
+            "preset must not be blank",
+        ),
+        (
+            json!({ "harness": "codex", "project_id": "project_missing" }),
+            "unknown project: project_missing",
+        ),
+        (
+            json!({ "harness": "codex", "project_id": "project_alpha", "worktree_id": "worktree_none" }),
+            "unknown worktree: worktree_none",
+        ),
+    ] {
+        post("/api/agents", body)
+            .await
+            .assert_status(422)
+            .assert_json_path("message", message);
+    }
+    post(
+        "/api/agents",
+        json!({ "harness": "nope", "project_id": "project_alpha" }),
+    )
+    .await
+    .assert_status(422);
+    let started = app
+        .scope(async || {
+            let terminals = laravel::resolve::<patterm_server::terminals::Terminals>().await?;
+            patterm_server::agents::new_session::new_session(
+                &terminals,
+                "process_12",
+                "project_alpha",
+            )
+            .await
+        })
+        .await;
+    let error = started.err().map(|error| error.to_string());
+    assert_eq!(
+        error.as_deref(),
+        Some("unknown Integrated agent: process_12")
+    );
     mcp.stop();
 }
 

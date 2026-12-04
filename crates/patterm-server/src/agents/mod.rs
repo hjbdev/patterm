@@ -13,6 +13,7 @@ pub mod context;
 pub mod delivery;
 pub mod files;
 pub mod launch;
+pub mod new_session;
 pub mod prompts;
 pub mod requests;
 pub mod restart;

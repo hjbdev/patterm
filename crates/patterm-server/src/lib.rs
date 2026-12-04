@@ -113,6 +113,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);
             agents::socket::register(&mut operations);
+            agents::new_session::register(&mut operations);
             app.instance(Sockets::new(operations));
             app.instance(mcp::Tools::build(mcp::register));
         })
