@@ -11,7 +11,8 @@
 //! A sealed value is `iv (12) | tag (16) | ciphertext`, with the record ID as
 //! the additional data, so a value copied onto another record fails to open.
 //! The M8 importer carries sealed values as they are, so neither the layout
-//! nor the IDs may change.
+//! nor the IDs may change. `session_secrets` binds to the bare record ID, as
+//! TypeScript did; everything sealed since binds to [`field`].
 
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -51,6 +52,13 @@ struct KeyFile {
     key: String,
 }
 
+/// The additional data for a sealed column: `<table>/<id>/<column>`
+/// (CONVENTIONS, "Sealed values"). Table and column names never contain
+/// `/`, so the first and last segments are unambiguous whatever the ID.
+pub fn field(table: &str, id: &str, column: &str) -> String {
+    format!("{table}/{id}/{column}")
+}
+
 pub struct Vault {
     path: PathBuf,
     key: Mutex<Option<[u8; KEY_BYTES]>>,
@@ -64,17 +72,47 @@ impl Vault {
         }
     }
 
-    /// Seals `plaintext` for the record `record_id`.
+    /// Seals `plaintext` for the record `record_id`: `session_secrets`'
+    /// scheme, which TypeScript-sealed values keep. Everything sealed since
+    /// uses [`seal_field`](Self::seal_field).
     pub fn seal(&self, record_id: &str, plaintext: &str) -> Result<Vec<u8>, VaultError> {
+        self.seal_with(record_id.as_bytes(), plaintext)
+    }
+
+    /// Opens a value sealed for `record_id` by [`seal`](Self::seal).
+    pub fn open(&self, record_id: &str, sealed: &[u8]) -> Result<String, VaultError> {
+        self.open_with(record_id.as_bytes(), sealed)
+    }
+
+    /// Seals one column of one row, bound to [`field`] so it opens nowhere
+    /// else: not in another column, row or table.
+    pub fn seal_field(
+        &self,
+        table: &str,
+        id: &str,
+        column: &str,
+        plaintext: &str,
+    ) -> Result<Vec<u8>, VaultError> {
+        self.seal_with(field(table, id, column).as_bytes(), plaintext)
+    }
+
+    /// Opens a value [`seal_field`](Self::seal_field) sealed.
+    pub fn open_field(
+        &self,
+        table: &str,
+        id: &str,
+        column: &str,
+        sealed: &[u8],
+    ) -> Result<String, VaultError> {
+        self.open_with(field(table, id, column).as_bytes(), sealed)
+    }
+
+    fn seal_with(&self, aad: &[u8], plaintext: &str) -> Result<Vec<u8>, VaultError> {
         let cipher = self.cipher()?;
         let iv: [u8; IV_BYTES] = rand::random();
         let mut body = plaintext.as_bytes().to_vec();
         let tag = cipher
-            .encrypt_inout_detached(
-                &Nonce::from(iv),
-                record_id.as_bytes(),
-                body.as_mut_slice().into(),
-            )
+            .encrypt_inout_detached(&Nonce::from(iv), aad, body.as_mut_slice().into())
             // Only for inputs past GCM's limit of 64 GiB.
             .map_err(|_| VaultError::Unreadable)?;
         let mut sealed = Vec::with_capacity(IV_BYTES + TAG_BYTES + body.len());
@@ -84,8 +122,7 @@ impl Vault {
         Ok(sealed)
     }
 
-    /// Opens a value sealed for `record_id`.
-    pub fn open(&self, record_id: &str, sealed: &[u8]) -> Result<String, VaultError> {
+    fn open_with(&self, aad: &[u8], sealed: &[u8]) -> Result<String, VaultError> {
         if sealed.len() < IV_BYTES + TAG_BYTES {
             return Err(VaultError::Short);
         }
@@ -96,12 +133,7 @@ impl Vault {
         let tag = Tag::try_from(tag).map_err(|_| VaultError::Short)?;
         let mut body = body.to_vec();
         cipher
-            .decrypt_inout_detached(
-                &nonce,
-                record_id.as_bytes(),
-                body.as_mut_slice().into(),
-                &tag,
-            )
+            .decrypt_inout_detached(&nonce, aad, body.as_mut_slice().into(), &tag)
             .map_err(|_| VaultError::Unreadable)?;
         // Node decodes invalid UTF-8 as U+FFFD; sealed text never has any.
         Ok(String::from_utf8(body)

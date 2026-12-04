@@ -112,7 +112,7 @@ macro_rules! columns {
 
 /// The secrets service, one per server.
 pub struct Secrets {
-    vault: Vault,
+    vault: Arc<Vault>,
     /// Every stored value long enough to mask, until a change clears it.
     known: Mutex<Option<Arc<Vec<String>>>>,
     proxy: OnceLock<proxy::Signer>,
@@ -124,7 +124,7 @@ pub struct Secrets {
 impl Secrets {
     pub fn new(data_dir: &Path) -> Self {
         Self {
-            vault: Vault::new(data_dir.join("secrets.key")),
+            vault: Arc::new(Vault::new(data_dir.join("secrets.key"))),
             known: Mutex::new(None),
             proxy: OnceLock::new(),
             runner: runner::Runner::default(),
@@ -132,10 +132,9 @@ impl Secrets {
         }
     }
 
-    /// The vault, for other sealed columns such as a paired host's
-    /// credential.
-    pub fn vault(&self) -> &Vault {
-        &self.vault
+    /// The vault shared by services that seal values at rest.
+    pub fn vault(&self) -> Arc<Vault> {
+        Arc::clone(&self.vault)
     }
 
     /// Whether the system keyring seals the vault key: never on the server.

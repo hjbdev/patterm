@@ -146,6 +146,24 @@ Two kinds, both kept from the TypeScript schema by behaviour, not shape:
 M1's tables need neither yet: `projects` holds `context_revision`, and
 nothing it owns is edited concurrently.
 
+### Sealed values
+
+Secrets at rest are sealed by the vault (`secrets::vault`): AES-256-GCM with
+the data-directory key `secrets.key`, created 0600 on first need, and stored
+as a `blob` column.
+
+- **Additional data is `<table>/<id>/<column>`** (`vault::field`), such as
+  `mcp_server_credentials/mcpsrv_…/tokens` or
+  `paired_hosts/host_…/credential`. A value copied into another column, row
+  or table fails to open.
+- **The one exception is `session_secrets.ciphertext`**, bound to the bare
+  record ID, because TypeScript sealed those and they must keep opening.
+- Seal before the value reaches SQL, so plaintext never lands in a page, the
+  WAL or a staging copy. Every write path seals. Read paths open, and treat a
+  value that won't open (the key was replaced) as absent, logging the
+  record's ID; never fall back to reading it as plain text.
+- Only names and IDs reach logs and errors, never an opened value.
+
 ## Errors
 
 - Library code returns typed `thiserror` enums (`AccessError`,
