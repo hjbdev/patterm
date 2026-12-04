@@ -223,6 +223,18 @@ async fn headers(
         .map_err(|error| refused(error.to_string()))
 }
 
+/// The URL and headers together, from one read of the server's settings.
+async fn endpoint(
+    tokens: &Tokens,
+    server_id: &str,
+    rejected: Option<&str>,
+) -> laravel::Result<(String, BTreeMap<String, String>)> {
+    tokens
+        .endpoint(server_id, rejected.filter(|token| !token.is_empty()))
+        .await
+        .map_err(|error| refused(error.to_string()))
+}
+
 /// The socket's helper ops: `mcp-headers`, `mcp-proxy-headers`,
 /// `mcp-endpoint` and `mcp-exec`.
 pub async fn helper_op(
@@ -238,8 +250,9 @@ pub async fn helper_op(
             Ok(json!({ "headers": headers(&inner.tokens, server_id, rejected).await? }))
         }
         "mcp-endpoint" => {
-            let url = remote(&row)?;
-            Ok(json!({ "url": url, "headers": headers(&inner.tokens, server_id, rejected).await? }))
+            remote(&row)?;
+            let (url, headers) = endpoint(&inner.tokens, server_id, rejected).await?;
+            Ok(json!({ "url": url, "headers": headers }))
         }
         "mcp-proxy-headers" => {
             let HelperCaller::Agent(identity) = caller else {
@@ -298,8 +311,8 @@ impl Upstream for Helpers {
             .clone()
             .scope(async move {
                 let row = delivered(&server_id, &HelperCaller::Agent(&identity)).await?;
-                let url = remote(&row)?;
-                let headers = headers(&tokens, &server_id, rejected.as_deref()).await?;
+                remote(&row)?;
+                let (url, headers) = endpoint(&tokens, &server_id, rejected.as_deref()).await?;
                 Ok::<_, laravel::Error>(Endpoint {
                     url,
                     headers: headers.into_iter().collect(),

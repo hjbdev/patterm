@@ -358,13 +358,25 @@ impl Tokens {
         server_id: &str,
         rejected: Option<&str>,
     ) -> Result<BTreeMap<String, String>, Error> {
+        self.endpoint(server_id, rejected)
+            .await
+            .map(|(_, headers)| headers)
+    }
+
+    /// The server's URL with its headers, as [`Tokens::headers`], from one
+    /// read of its settings so the two always belong together.
+    pub async fn endpoint(
+        &self,
+        server_id: &str,
+        rejected: Option<&str>,
+    ) -> Result<(String, BTreeMap<String, String>), Error> {
         let server = self.core.server(server_id).await?;
-        let Some((_, headers, auth)) = server.http() else {
+        let Some((url, headers, auth)) = server.http() else {
             return Err(Error::NotRemote(server.name));
         };
-        let mut headers = headers.clone();
+        let (url, mut headers) = (url.to_owned(), headers.clone());
         if !matches!(auth, Auth::Oauth { .. }) {
-            return Ok(headers);
+            return Ok((url, headers));
         }
         let mut record = self.core.record(server_id).await?;
         if let Some(token) = record.access_token().map(str::to_owned) {
@@ -382,7 +394,7 @@ impl Tokens {
         if let Some(token) = record.access_token() {
             headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
         }
-        Ok(headers)
+        Ok((url, headers))
     }
 
     /// Refreshes unless the token has already changed from `seen`. One
