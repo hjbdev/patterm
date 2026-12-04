@@ -299,7 +299,7 @@ pub fn opencode_daemon(
 fn antigravity_brain() -> PathBuf {
     std::env::home_dir()
         .unwrap_or_else(|| PathBuf::from("/"))
-        .join(".gemini/antigravity/brain")
+        .join(".gemini/antigravity-cli/brain")
 }
 
 /// A harness conversation is attached to one live agent at most.
