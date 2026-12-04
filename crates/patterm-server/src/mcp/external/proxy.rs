@@ -190,6 +190,7 @@ impl McpHttpProxy {
             .map_err(|source| ProxyError::Bind { port, source })?
             .port();
         write_state(state_path, port, &secret)?;
+        patterm_mcp_client::ensure_crypto();
         let client = reqwest::Client::builder()
             // A redirect could send credentials elsewhere; it's refused below.
             .redirect(reqwest::redirect::Policy::none())

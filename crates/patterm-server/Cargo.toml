@@ -39,7 +39,8 @@ psychoscript = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 # The MCP proxy's upstream client: streams, no redirects, no system proxy.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+# TLS through ring, the provider Laravel installs; `rustls` would add aws-lc.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 schemars = { workspace = true }
 scrypt = { workspace = true }
 serde = { workspace = true }

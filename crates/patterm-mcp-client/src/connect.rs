@@ -67,6 +67,7 @@ pub(crate) struct AuthorisedHttp {
 
 impl AuthorisedHttp {
     pub fn new(tokens: Tokens, server_id: &str) -> Self {
+        crate::ensure_crypto();
         let http = reqwest::Client::builder()
             // A redirect could carry the bearer to another host.
             .redirect(reqwest::redirect::Policy::none())

@@ -34,6 +34,7 @@ pub(crate) type Object = Map<String, Value>;
 /// request (discovery follows same-origin ones; token and registration
 /// requests none), and proxies are ignored as Node's `fetch` ignores them.
 pub(crate) fn http_client() -> reqwest::Client {
+    crate::ensure_crypto();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(HTTP_TIMEOUT)

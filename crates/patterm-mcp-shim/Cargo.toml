@@ -16,8 +16,8 @@ path = "src/main.rs"
 patterm-protocol = { workspace = true }
 
 anyhow = { workspace = true }
-# The bridge's TLS: aws-lc-rs, the provider reqwest already brings in.
-rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+# The bridge's TLS: ring, the provider the server uses.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = { workspace = true }
 # The bridge's HTTP client: blocking, like the rest of the shim, so it needs
 # no async runtime.

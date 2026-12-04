@@ -18,8 +18,10 @@ base64 = { workspace = true }
 futures-util = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
-rmcp = { version = "=3.12.1", default-features = false, features = ["client", "auth", "reqwest", "transport-streamable-http-client-reqwest", "transport-child-process", "elicitation"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rmcp = { version = "=3.12.1", default-features = false, features = ["client", "auth", "reqwest-tls-no-provider", "transport-streamable-http-client-reqwest", "transport-child-process", "elicitation"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+# ring, the provider Laravel installs; see `ensure_crypto`.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { workspace = true }
 # preserve_order: credential rows are written back in the key order they
 # were read, as the TypeScript server wrote them.

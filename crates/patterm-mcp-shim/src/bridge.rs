@@ -140,13 +140,16 @@ pub(crate) fn run(cfg: &EnvConfig, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+// rustls deprecates ring's provider for lacking post-quantum key exchange;
+// it is deliberate, as the provider the server uses, keeping aws-lc's C
+// build out.
+#[allow(deprecated)]
 fn agent() -> Agent {
-    // aws-lc-rs, as reqwest uses elsewhere in Patterm, and the platform's
-    // trust store.
+    // ring, as the server uses, and the platform's trust store.
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::Rustls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .build();
     Agent::config_builder()
         .tls_config(tls)

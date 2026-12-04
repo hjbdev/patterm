@@ -34,3 +34,16 @@ pub use oauth::{
     SignInStart, SignInStatus, SignedIn, Via, client_metadata_url_from_env,
 };
 pub use tokens::{ChangeHook, Clock, Tokens, TokensOptions};
+
+/// Installs ring as rustls's process-wide provider unless one is set.
+/// HTTPS clients here are built without a provider of their own, so call
+/// this before building one; Laravel's boot installs the same provider.
+// rustls deprecates ring's provider for lacking post-quantum key exchange;
+// it is deliberate here, to match the provider Laravel installs and keep
+// aws-lc's C build out.
+#[allow(deprecated)]
+pub fn ensure_crypto() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
