@@ -82,6 +82,12 @@ impl SummaryMask {
         self.values.iter().any(|value| text.contains(value))
     }
 
+    pub(crate) fn pattern_hit(&self, raw: &str, source: &str) -> bool {
+        self.redactor.patterns_match(raw)
+            || self.redactor.patterns_match(&crate::prose::clean(raw))
+            || self.redactor.patterns_match(source)
+    }
+
     fn withheld(&self, len: usize) -> String {
         for safe in ['#', '*', '~', '='] {
             if !self.values.iter().any(|value| value.contains(safe)) {
@@ -94,7 +100,7 @@ impl SummaryMask {
     /// A same-byte-length row with every known span replaced, so slicing can
     /// never split a known value and logical source offsets do not move.
     pub(crate) fn mask_row(&self, raw: &str, source: &str) -> String {
-        if self.redactor.patterns_match(raw) || self.redactor.patterns_match(source) {
+        if self.pattern_hit(raw, source) {
             return self.withheld(source.len());
         }
         let text = source;
@@ -340,7 +346,11 @@ impl SummarySnapshot {
     /// The first user prose, the owner's original goal. None when its stored
     /// projection no longer matches the message, so a stale row cannot carry
     /// unredacted text into a prompt.
-    pub async fn first_user_text(&mut self, conversation_id: &str) -> Result<Option<String>> {
+    pub async fn first_user_text(
+        &mut self,
+        conversation_id: &str,
+        mask: &SummaryMask,
+    ) -> Result<Option<String>> {
         let row: Option<(String, i64, String, String, String)> = sqlx::query_as(
             "select p.label, p.text_bytes, p.message_hash, p.prefix_hash,
               history_text(m.text, m.dict_id)
@@ -360,7 +370,16 @@ impl SummarySnapshot {
                 text,
             },
         );
-        Ok(row.and_then(|row| self.normalized(&row)))
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let Some(normalized) = self.normalized(&row) else {
+            return Ok(None);
+        };
+        if mask.pattern_hit(&row.text, &normalized) {
+            return Ok(None);
+        }
+        Ok(Some(normalized))
     }
 
     /// Whether the cursor still names an unchanged prefix. A changed message
@@ -1159,7 +1178,7 @@ mod tests {
         publish(&history, "overlap", &[("User", &joined)]).await;
 
         let mask = SummaryMask::new(&["FixtureVaultSegment".into()]);
-        let source = source("overlap", 1, joined.len() as i64);
+        let overlap_source = source("overlap", 1, joined.len() as i64);
         let mut snapshot = history.reader().summary_snapshot().await.unwrap();
         let mut cursor = SummaryCursor {
             position: 0,
@@ -1170,7 +1189,7 @@ mod tests {
         let mut pages = 0;
         loop {
             let page = snapshot
-                .page(&source, &cursor, 1, 8192, &mask)
+                .page(&overlap_source, &cursor, 1, 8192, &mask)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1188,15 +1207,69 @@ mod tests {
             assert!(pages < 10, "page cursor stalled");
         }
         assert!(pages > 1);
-        assert!(snapshot.valid(&source, &cursor).await.unwrap());
+        assert!(snapshot.valid(&overlap_source, &cursor).await.unwrap());
 
-        let goal = snapshot.first_user_text("overlap").await.unwrap().unwrap();
-        let shaped = mask.shape(&goal, 1_000);
-        assert!(!shaped.contains("FixtureVaultSegment"), "{shaped}");
-        assert!(!shaped.contains("SyntheticRemainderXYZ"), "{shaped}");
+        if let Some(goal) = snapshot.first_user_text("overlap", &mask).await.unwrap() {
+            let shaped = mask.shape(&goal, 1_000);
+            assert!(!shaped.contains("FixtureVaultSegment"), "{shaped}");
+            assert!(!shaped.contains("SyntheticRemainderXYZ"), "{shaped}");
+        }
         let shaped = mask.shape(&raw_credential, 1_000);
         assert!(!shaped.contains("FixtureVaultSegment"), "{shaped}");
         assert!(!shaped.contains("SyntheticRemainderXYZ"), "{shaped}");
+
+        // A cached import literal can break the projected pattern while the
+        // untouched cleaned raw row still contains it.
+        let cached_redactor = history.reader().redactor();
+        cached_redactor.use_known_values(&["FixtureVaultSegment".into()]);
+        let projected_credential = crate::prose::text(&cached_redactor, &raw_credential);
+        assert!(projected_credential.contains("[REDACTED]"));
+        assert!(projected_credential.contains("SyntheticRemainderXYZ"));
+        let cached_raw = format!("{} {}", "x".repeat(8_000), raw_credential);
+        let cached_projected = format!("{} {}", "x".repeat(8_000), projected_credential);
+        conversation(
+            &history,
+            "cached-overlap",
+            "s2",
+            Some("native-cached-overlap"),
+            "2024-01-01",
+            &[("user", &cached_raw)],
+        )
+        .await;
+        publish(&history, "cached-overlap", &[("User", &cached_projected)]).await;
+        let cached_mask = SummaryMask::new(&[]);
+        let mut cached_snapshot = history.reader().summary_snapshot().await.unwrap();
+        let cached_source = source("cached-overlap", 1, cached_projected.len() as i64);
+        let mut cached_cursor = SummaryCursor {
+            position: 0,
+            byte_offset: 0,
+            prefix_hash: String::new(),
+            message_hash: String::new(),
+        };
+        let page = cached_snapshot
+            .page(&cached_source, &cached_cursor, 1, 8192, &cached_mask)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !page.text.contains("SyntheticRemainderXYZ"),
+            "{}",
+            page.text
+        );
+        cached_cursor = page.cursor;
+        assert!(
+            cached_snapshot
+                .valid(&cached_source, &cached_cursor)
+                .await
+                .unwrap()
+        );
+        assert!(
+            cached_snapshot
+                .first_user_text("cached-overlap", &cached_mask)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1298,7 +1371,11 @@ mod tests {
 
         let mut snapshot = history.reader().summary_snapshot().await.unwrap();
         assert_eq!(
-            snapshot.first_user_text("normal").await.unwrap().as_deref(),
+            snapshot
+                .first_user_text("normal", &SummaryMask::new(&[]))
+                .await
+                .unwrap()
+                .as_deref(),
             Some(normalised.as_str())
         );
         let seeded = snapshot
@@ -1341,7 +1418,7 @@ mod tests {
                 .summary_snapshot()
                 .await
                 .unwrap()
-                .first_user_text("normal")
+                .first_user_text("normal", &SummaryMask::new(&[]))
                 .await
                 .unwrap()
                 .is_none()

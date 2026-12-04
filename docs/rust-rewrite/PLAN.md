@@ -382,8 +382,9 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   budget reduction or retry, which is not implemented.
 - Run the shared pattern predicate on untouched raw and cleaned value/row text
   before any known-value substitution, then run it again on the rendered value.
-  Any hit withholds the field/row conservatively, so a known replacement cannot
-  hide a separate credential pattern or leave its suffix.
+  Apply the same precheck in the scoped owner-goal reader. Any hit withholds
+  the field/row conservatively, so a known replacement cannot hide a separate
+  credential pattern or leave its suffix.
 - Drop shaped-empty optional title and status fields; the required summary keeps
   the fixed empty-result error, and memory fields may be empty. The exact UTF-8
   and escaped envelope/page limits still fail closed after masking; bounded

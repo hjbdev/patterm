@@ -2678,7 +2678,7 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
         assert!(history_a.source(&old).await.expect("source").is_some());
         assert_eq!(
             history_a
-                .first_user_text("relink-conversation")
+                .first_user_text("relink-conversation", &no_mask())
                 .await
                 .expect("first user")
                 .as_deref(),

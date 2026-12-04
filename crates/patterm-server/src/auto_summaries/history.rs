@@ -493,7 +493,7 @@ impl SummarySnapshot<'_> {
         );
         let first = self
             .history()?
-            .first_user_text(&source.conversation_id)
+            .first_user_text(&source.conversation_id, mask)
             .await?;
         if state.updated_at.as_deref().is_some_and(|at| !at.is_empty()) {
             context.previous_summary = None;
