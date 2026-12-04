@@ -99,8 +99,10 @@ function changedFields(before: Settings, after: Settings): Record<string, unknow
   }
   return changed;
 }
-// A server reply is authoritative for what it accepted; edits made while the
-// request ran are layered back on top, per provider for model and reasoning.
+// A server reply is authoritative for what it accepted; raw local edits made
+// while the request ran are layered back on top, per provider for model and
+// reasoning. The draft may hold a half-typed field, so the next send validates
+// only the payload it actually sends.
 function applyChanges(settings: Settings, changes: Record<string, unknown>): Settings {
   const next: Record<string, unknown> = { ...settings };
   for (const [key, value] of Object.entries(changes)) {
@@ -109,7 +111,7 @@ function applyChanges(settings: Settings, changes: Record<string, unknown>): Set
       ? { ...(current as Record<string, unknown>), ...(value as Record<string, unknown>) }
       : value;
   }
-  return autoSummarySettingsInput.parse(next);
+  return next as Settings;
 }
 const selectedProvider = computed(() => providers.value.find((item) => item.provider === draft.value.provider));
 const selectedAvailable = computed(() => selectedProvider.value?.available === true);
@@ -187,27 +189,77 @@ function onModelChange(): void {
   const level = draft.value.reasoning[provider];
   if (level && selectedModel.value && !reasoningOptions.value.includes(level)) draft.value.reasoning[provider] = null;
 }
-let saving: Promise<void> | null = null;
-// One save runs at a time. Edits made while it is in flight join that save,
-// and the loop rebases them onto each acknowledged reply and patches again.
+interface SaveBatch {
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+  payload: Settings | null;
+}
+let active: SaveBatch | null = null;
+let queued: SaveBatch | null = null;
+
+function createBatch(): SaveBatch {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject, payload: null };
+}
+// Every edit made while a request is in flight joins one queued batch. The
+// batch that carries it settles on its own, so a rejected provider change does
+// not fail edits the user made after it.
 function save(): Promise<void> {
   if (!saved || loading.value) return Promise.resolve();
-  if (saving) return saving;
+  if (active) {
+    if (active.payload && JSON.stringify(draft.value) === JSON.stringify(active.payload)) return active.promise;
+    queued ??= createBatch();
+    return queued.promise;
+  }
   if (JSON.stringify(draft.value) === saved) return Promise.resolve();
-  saving = flush().finally(() => { saving = null; });
-  return saving;
+  const first = createBatch();
+  active = first;
+  void run(first);
+  return first.promise;
 }
-async function flush(): Promise<void> {
-  while (JSON.stringify(draft.value) !== saved) {
-    const payload = autoSummarySettingsInput.parse(draft.value);
-    const changed = changedFields(autoSummarySettingsInput.parse(JSON.parse(saved)), payload);
-    // A paired host may replace the whole value, so it gets all of it.
-    const response = autoSummarySettingsInput.parse(await (host
-      ? window.patterm.call('settings_summaries_update', payload, host)
-      : window.patterm.autoSummarySettingsUpdate(payload, changed)));
-    saved = JSON.stringify(response);
-    // Keep edits made while this request was in flight on top of the reply.
-    draft.value = applyChanges(response, changedFields(payload, autoSummarySettingsInput.parse(draft.value)));
+async function run(first: SaveBatch): Promise<void> {
+  let current = first;
+  for (;;) {
+    let payload: Settings | null = null;
+    let failed: unknown = null;
+    try {
+      payload = autoSummarySettingsInput.parse(draft.value);
+      current.payload = payload;
+      const changed = changedFields(autoSummarySettingsInput.parse(JSON.parse(saved)), payload);
+      // A paired host may replace the whole value, so it gets all of it.
+      const response = autoSummarySettingsInput.parse(await (host
+        ? window.patterm.call('settings_summaries_update', payload, host)
+        : window.patterm.autoSummarySettingsUpdate(payload, changed)));
+      saved = JSON.stringify(response);
+      // Keep raw edits made while this request was in flight on top of the reply.
+      draft.value = applyChanges(response, changedFields(payload, draft.value));
+      current.resolve();
+    } catch (error) {
+      failed = error;
+      current.reject(error);
+    }
+    const next = queued;
+    queued = null;
+    if (!next) { active = null; return; }
+    const state = JSON.stringify(draft.value);
+    if (state === saved) {
+      // The queued edits were reverted to the acknowledged state.
+      next.resolve();
+      active = null;
+      return;
+    }
+    // Retry only when newer edits differ from the request that failed; repeating
+    // an unchanged invalid request would fail the same way for ever.
+    if (failed !== null && payload && state === JSON.stringify(payload)) {
+      next.reject(failed);
+      active = null;
+      return;
+    }
+    active = next;
+    current = next;
   }
 }
 function persist(key: string): void {
