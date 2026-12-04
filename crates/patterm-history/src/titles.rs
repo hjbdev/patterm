@@ -70,10 +70,6 @@ fn title_cap(provider: &str) -> Option<usize> {
     }
 }
 
-/// TypeScript clips a provider's learned session title at this many UTF-16
-/// units before storing it.
-const LEARNED_TITLE_CAP: usize = 500;
-
 #[derive(sqlx::FromRow)]
 struct StoredTitle {
     doc_id: i64,
@@ -119,12 +115,8 @@ impl Writer {
                         .as_deref()
                         .is_some_and(|title| js::len16(title) == *cap)
                 });
-                let session_cap = session_title
-                    .as_deref()
-                    .filter(|title| js::len16(title) == LEARNED_TITLE_CAP)
-                    .map(|_| LEARNED_TITLE_CAP);
                 let new_title = redactor.title(title.as_deref(), cap);
-                let new_session = redactor.title(session_title.as_deref(), session_cap);
+                let new_session = redactor.learned_title(session_title.as_deref());
                 if new_title == title && new_session == session_title {
                     continue;
                 }
@@ -157,10 +149,7 @@ impl Writer {
         for session in sessions {
             let candidates: Vec<String> = candidates(session)
                 .into_iter()
-                .filter_map(|title| {
-                    let cap = (js::len16(&title) >= LEARNED_TITLE_CAP).then_some(LEARNED_TITLE_CAP);
-                    redactor.title(Some(&title), cap)
-                })
+                .filter_map(|title| redactor.learned_title(Some(&title)))
                 .filter(|title| !title.is_empty())
                 .collect();
             if !candidates.is_empty() {

@@ -14,6 +14,9 @@ pub(crate) const TOOL_OUTPUT_CAP: usize = 16_384;
 pub(crate) const MESSAGE_TEXT_CAP: usize = 128_000;
 
 const REDACTED: &str = "[REDACTED]";
+/// TypeScript clips a provider's learned session title at this many UTF-16
+/// units, then normalises it before storing the result.
+pub(crate) const LEARNED_TITLE_CAP: usize = 500;
 
 /// JavaScript's `\s`, which differs from Unicode White_Space at U+0085 and
 /// U+FEFF.
@@ -197,6 +200,13 @@ impl Redactor {
             text = js::slice16(&text, 0, cap).into_owned();
         }
         Some(text)
+    }
+
+    /// A learned session title. The stored value may be shorter than the cap
+    /// because TypeScript normalises it after clipping, so every learned
+    /// title carries the cap guard rather than trusting its final length.
+    pub(crate) fn learned_title(&self, input: Option<&str>) -> Option<String> {
+        self.title(input, Some(LEARNED_TITLE_CAP))
     }
 
     /// Stored secret values anywhere in structured data. Patterns are left
