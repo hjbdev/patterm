@@ -114,6 +114,14 @@ impl Sockets {
         lock(&self.0.control).subscribed(process_id)
     }
 
+    /// Whether this client subscribes to a process.
+    pub fn client_subscribed(&self, client: ClientId, process_id: &str) -> bool {
+        lock(&self.0.control)
+            .subscriptions
+            .get(&client)
+            .is_some_and(|subscriptions| subscriptions.contains(process_id))
+    }
+
     /// Sends a terminal's binary frame to each client subscribed to it.
     pub fn send_frame(&self, process_id: &str, frame: Bytes) {
         for client in lock(&self.0.control).subscribers(process_id) {

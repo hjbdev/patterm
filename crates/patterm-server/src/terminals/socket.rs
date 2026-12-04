@@ -138,6 +138,9 @@ async fn subscribe(
             resized: false,
         });
     }
+    // A client can already subscribe to this process as an agent. A refused
+    // terminal subscription then leaves that one, and its control, alone.
+    let held = caller.sockets.client_subscribed(caller.client, &process_id);
     let controlling = caller.sockets.subscribe(caller.client, &process_id)?;
     let sized = request.size.filter(|_| controlling);
     let subscribed = async {
@@ -149,7 +152,9 @@ async fn subscribe(
     }
     .await;
     if let Err(error) = subscribed {
-        caller.sockets.unsubscribe(caller.client, &process_id);
+        if !held {
+            caller.sockets.unsubscribe(caller.client, &process_id);
+        }
         return Err(error);
     }
     Ok(TerminalSubscribed {
