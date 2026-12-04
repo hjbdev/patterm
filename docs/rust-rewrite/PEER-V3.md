@@ -344,6 +344,27 @@ Part B also needs these:
   upload. Check them against the 16 MiB frame, the 32 MiB peer buffer and
   the browser socket's 4 MiB outbox. Anything that doesn't fit gets chunked
   replies, not deflate.
+  - **Measured (Part B, two loopback hosts).** Nothing the relay adds needs
+    chunking; the limits it reaches are the local ones.
+  - *Terminal snapshot:* always the full grid, `cols × rows × 16 + rows × 6
+    + ~90` bytes. The relay adds 5 bytes plus the ID on the peer hop and
+    `<name>:` on the browser hop. 400×200 is 1,281,283 B (1,281,289 B
+    relayed). 511×511, 4,181,091 B relayed, is the largest a browser's
+    4 MiB outbox takes; 520×520 drops the browser socket on the local host
+    and through the relay alike. The terminal host's 8 MiB output bound
+    caps a local snapshot at about 720×720. The server allows 1000×1000:
+    16.0 MB, which would fit the 16 MiB frame by about 0.77 MB (less with
+    hyperlinks) and the 32 MiB buffer, but resets the terminal host first.
+    That is a pre-existing M2 bug, fixed separately.
+  - *Workbench, 2,000 processes:* 753,335 B on the executing host, 795,389 B
+    merged, and 795,163 B for the patch that brings them to a browser,
+    about 375 B a process.
+  - *Upload, 10 MiB:* 13,981,016 B of base64, about 2.8 MB under the frame.
+    The browser hop is HTTP; over 10 MiB is refused with 413 before it
+    crosses.
+  - A paired host's socket client holds one frame (16 MiB) rather than a
+    browser's 4 MiB, so it fails where a browser here would. If it still
+    falls behind, the link closes and the terminals resync.
 
 ## Status mapping (Part B)
 
