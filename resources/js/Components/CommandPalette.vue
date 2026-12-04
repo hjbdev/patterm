@@ -171,15 +171,27 @@ const pages = ref<PalettePage[]>([]);
 const page = computed(() => pages.value.at(-1) ?? null);
 const parentPage = computed(() => pages.value.at(-2) ?? null);
 const subject = computed(() => page.value?.subject?.() || '');
+const activeProject = computed(() => projects.value.find(project => project.project.id === props.context.active_project_id) ?? null);
+const currentSession = computed(() => props.context.active_session_id ? activeProject.value?.projectSessions.find(session => session.id === props.context.active_session_id) ?? null : null);
+const currentProcess = computed(() => props.context.active_process_id ? activeProject.value?.processes.find(process => process.id === props.context.active_process_id) ?? null : null);
 const route = useRoute();
-// A page such as History names a paired host in `?host=`; a routed agent or
-// process names one in its qualified ID. Neither is inferred from links.
+// A page such as History names a paired host in `?host=`. A routed agent may
+// only carry a session ID, so use that session's host; a routed terminal
+// names its host in the process ID. Neither is inferred from links.
 const pageHost = computed(() => typeof route.query.host === 'string' && route.query.host.trim() ? route.query.host.trim() : null);
+const routedSession = computed(() => {
+  const id = props.context.active_session_id;
+  if (!id) return null;
+  return workbench.archivedSessions.value.get(id) ?? currentSession.value;
+});
+const routedHost = computed(() => routedSession.value?.host ?? null);
+const routedProcessId = computed(() => routedSession.value?.processId ?? props.context.active_process_id ?? null);
+const paletteHost = computed(() => pageHost.value ?? routedHost.value);
 const sources = usePaletteSources({
   open,
   projectId: computed(() => props.context.active_project_id),
-  host: pageHost,
-  processId: computed(() => props.context.active_process_id ?? null),
+  host: paletteHost,
+  processId: routedProcessId,
   query,
   // Workspace results join the top-level list, not pages.
   searchEnabled: computed(() => !page.value)
@@ -192,9 +204,6 @@ let openedAt = '';
 // Until the selection moves, the top row stays selected as rows arrive.
 let selectionMoved = false;
 
-const activeProject = computed(() => projects.value.find(project => project.project.id === props.context.active_project_id) ?? null);
-const currentSession = computed(() => props.context.active_session_id ? activeProject.value?.projectSessions.find(session => session.id === props.context.active_session_id) ?? null : null);
-const currentProcess = computed(() => props.context.active_process_id ? activeProject.value?.processes.find(process => process.id === props.context.active_process_id) ?? null : null);
 const currentTitle = computed(() => currentSession.value ? agentLabel(currentSession.value) : currentProcess.value?.name ?? SECTION_TITLES.current);
 const currentControls = computed(() => {
   const session = currentSession.value;
@@ -767,10 +776,17 @@ async function resumeHistoryCommand(command: CommandDescriptor): Promise<Command
   const conversationId = command.id.slice('history:resume:'.length);
   const projectId = typeof command.params?.project_id === 'string' ? command.params.project_id : null;
   if (!projectId) throw new Error('No project for this conversation');
+  // A row is bound to the read context it was loaded from. If the palette has
+  // moved on, never apply the old row to the new project or host.
+  const key = typeof command.params?.read_context_key === 'string' ? command.params.read_context_key : null;
+  if (key && key !== sources.readContextKey.value) throw new Error('That conversation belongs to another project.');
+  const navigationProjectId = typeof command.params?.navigation_project_id === 'string'
+    ? command.params.navigation_project_id
+    : props.context.active_project_id ?? projectId;
   const replace = typeof command.params?.replace_process_id === 'string' ? command.params.replace_process_id : undefined;
   const resumed = await historyApi.resume({ conversation_id: conversationId, project_id: projectId, ...(replace ? { replace_process_id: replace } : {}) });
   return {
-    navigate: { projectId: props.context.active_project_id ?? projectId, sessionId: resumed.session_id },
+    navigate: { projectId: navigationProjectId, sessionId: resumed.session_id },
     refresh: true
   };
 }

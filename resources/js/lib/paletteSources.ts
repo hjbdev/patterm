@@ -55,6 +55,9 @@ export interface ConversationRowContext {
   projectId?: string | null;
   // The linked project the rows were read from, when an explicit host names one.
   readProjectId?: string | null;
+  // The resolved read context the rows belong to. Rows carry it so a late
+  // switch cannot relabel them with the next project or host.
+  key?: string | null;
 }
 
 export function conversationRows(conversations: readonly ConversationRecord[], now = Date.now(), context: ConversationRowContext = {}): CommandDescriptor[] {
@@ -64,7 +67,13 @@ export function conversationRows(conversations: readonly ConversationRecord[], n
     const readProjectId = context.readProjectId ?? conversation.projectId;
     const projectId = context.projectId ?? conversation.projectId;
     const host = historyHostOf(readProjectId);
-    const resume = { id, label: 'Resume conversation', group: 'conversation', kind: 'backend', ...(readProjectId ? { params: { project_id: readProjectId } } : {}) };
+    const key = context.key ?? (projectId && readProjectId ? `${projectId}\0${readProjectId}` : null);
+    const params = {
+      ...(readProjectId ? { project_id: readProjectId } : {}),
+      ...(projectId ? { navigation_project_id: projectId } : {}),
+      ...(key ? { read_context_key: key } : {})
+    };
+    const resume = { id, label: 'Resume conversation', group: 'conversation', kind: 'backend', ...(Object.keys(params).length ? { params } : {}) };
     return {
       id,
       label: title,
@@ -74,7 +83,7 @@ export function conversationRows(conversations: readonly ConversationRecord[], n
       group: 'conversation',
       kind: 'backend',
       primary: 'Resume',
-      ...(readProjectId ? { params: { project_id: readProjectId } } : {}),
+      ...(Object.keys(params).length ? { params } : {}),
       actions: [
         resume,
         {

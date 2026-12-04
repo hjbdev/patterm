@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `stay_quiet` lets any local agent end its turn without a finished notice; it resolves only that turn's notice and leaves other notifications alone.
 - Sidebar view options now include **Hide working**, hiding actively working agent families from the sidebar and rail until they finish or need your attention.
 - Right-clicking a project, in the sidebar, the project switcher or the Projects page, opens a menu to start a conversation, show or hide it in Threads, rename it, change its logo, snooze or wake it, copy its path, or remove it.
-- The command palette lists and resumes a paired host's conversations when the page or the routed tab names that host explicitly. Resuming uses the host's owner route, opens the new agent under the linked local project, and never replaces an empty tab on another host.
+- The command palette lists and resumes a paired host's conversations when the page or the routed tab names that host explicitly, including an agent route that carries only a session ID. Resuming uses the host's owner route, opens the new agent under the linked local project, and never replaces an empty tab on another host. Rows stay bound to the project and host they were read from, so switching peers hides them and a late reply cannot relabel or resume an old row.
 
 ### Changed
 

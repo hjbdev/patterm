@@ -209,11 +209,11 @@ test('palette conversation rows carry the read project and its host', () => {
   const now = Date.parse('2026-12-04T12:00:00Z');
   const conversation = (id, projectId) => ({ id, provider: 'claude', projectId, providerConversationId: 'native', title: 'Conversation', messageCount: 2, updatedAt: '2026-12-04T11:55:00Z', importedAt: '2026-12-04T11:00:00Z' });
   const [remote] = conversationRows([conversation('workstation:conversation_1', 'project_local')], now, { projectId: 'project_local', readProjectId: 'workstation:project_remote' });
-  assert.deepEqual(remote.params, { project_id: 'workstation:project_remote' }, 'resume names the host project');
-  assert.deepEqual(remote.actions[0].params, { project_id: 'workstation:project_remote' }, 'the action carries it too');
+  assert.deepEqual(remote.params, { project_id: 'workstation:project_remote', navigation_project_id: 'project_local', read_context_key: 'project_local\0workstation:project_remote' }, 'resume names the host project and its navigation context');
+  assert.deepEqual(remote.actions[0].params, remote.params, 'the action carries it too');
   assert.deepEqual(remote.actions[1].result.target, { project_id: 'project_local', tab: 'history', terminal_process_id: null, conversation_id: 'workstation:conversation_1', host: 'workstation' }, 'opening history keeps the local project and explicit host');
   const [local] = conversationRows([conversation('conversation_1', 'project_local')], now, { projectId: 'project_local', readProjectId: 'project_local' });
-  assert.deepEqual(local.params, { project_id: 'project_local' });
+  assert.deepEqual(local.params, { project_id: 'project_local', navigation_project_id: 'project_local', read_context_key: 'project_local\0project_local' });
   assert.equal(local.actions[1].result.target.host, undefined, 'a local row names no host');
 });
 
