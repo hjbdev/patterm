@@ -25048,5 +25048,762 @@
     "pressure": null
    }
   }
+ },
+ {
+  "name": "status_label_list defaults",
+  "request": {
+   "tool": "status_label_list",
+   "identity": "identity-child",
+   "args": {}
+  },
+  "setup": "update sessions set exited_at = null, exit_code = null where id = 'session_child'; update processes set status = 'running', exited_at = null, exit_code = null where id = 'process_11'",
+  "reply": {
+   "result": {
+    "labels": [
+     {
+      "id": "waiting-for-review",
+      "name": "Waiting for review",
+      "color": "amber",
+      "description": "A review of your work is running, such as a review loop, and you are waiting for its findings."
+     },
+     {
+      "id": "waiting-on-ci",
+      "name": "Waiting on CI",
+      "color": "sky",
+      "description": "Your change is pushed and you are waiting for CI checks."
+     },
+     {
+      "id": "blocked",
+      "name": "Blocked",
+      "color": "red",
+      "description": "You cannot go on until something outside your control changes."
+     },
+     {
+      "id": "needs-input",
+      "name": "Needs input",
+      "color": "violet",
+      "description": "You need a decision or information from the user before going on."
+     },
+     {
+      "id": "ready-to-merge",
+      "name": "Ready to merge",
+      "color": "green",
+      "description": "Your work is reviewed and green, waiting for the user to merge or ship it."
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "status_set unknown label",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-child",
+   "args": {
+    "label": "Nope"
+   }
+  },
+  "reply": {
+   "error": "Unknown status label \"Nope\". Configured labels: Waiting for review, Waiting on CI, Blocked, Needs input, Ready to merge. Status labels are configured in Settings › Status labels."
+  }
+ },
+ {
+  "name": "status_set bad input",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-child",
+   "args": {
+    "label": ""
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"type\": \"string\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"String must contain at least 1 character(s)\",\n    \"path\": [\n      \"label\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "status_set missing label",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-child",
+   "args": {}
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"invalid_type\",\n    \"expected\": \"string\",\n    \"received\": \"undefined\",\n    \"path\": [\n      \"label\"\n    ],\n    \"message\": \"Required\"\n  }\n]"
+  }
+ },
+ {
+  "name": "status_set by name",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-child",
+   "args": {
+    "label": "  waiting FOR review "
+   }
+  },
+  "reply": {
+   "result": {
+    "label": {
+     "id": "waiting-for-review",
+     "name": "Waiting for review",
+     "color": "amber"
+    }
+   }
+  }
+ },
+ {
+  "name": "list_processes with a status label",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "current_process_id": "process_10",
+    "processes": [
+     {
+      "process_id": "process_11",
+      "name": "Child",
+      "kind": "agent",
+      "status": "running",
+      "parent_process_id": "process_10",
+      "activity": "idle",
+      "updated_at": "2026-12-01T01:00:01.000Z",
+      "status_label": "Waiting for review"
+     },
+     {
+      "process_id": "process_10",
+      "name": "Orchestrator",
+      "kind": "agent",
+      "status": "running",
+      "is_current": true,
+      "activity": "idle",
+      "updated_at": "2026-12-01T01:00:00.000Z"
+     },
+     {
+      "process_id": "process_12",
+      "name": "shell two",
+      "kind": "command",
+      "status": "running"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "get_project_status with a status label",
+  "request": {
+   "tool": "get_project_status",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "project": {
+     "key": "project_alpha",
+     "path": "<root>/alpha"
+    },
+    "caller": {
+     "process_id": "process_10",
+     "name": "Orchestrator",
+     "role": "orchestrator",
+     "project": {
+      "key": "project_alpha",
+      "path": "<root>/alpha"
+     }
+    },
+    "current_process_id": "process_10",
+    "processes": [
+     {
+      "process_id": "process_11",
+      "name": "Child",
+      "kind": "agent",
+      "status": "running",
+      "parent_process_id": "process_10",
+      "activity": "idle",
+      "updated_at": "2026-12-01T01:00:01.000Z",
+      "status_label": "Waiting for review"
+     },
+     {
+      "process_id": "process_10",
+      "name": "Orchestrator",
+      "kind": "agent",
+      "status": "running",
+      "is_current": true,
+      "activity": "idle",
+      "updated_at": "2026-12-01T01:00:00.000Z"
+     },
+     {
+      "process_id": "process_12",
+      "name": "shell two",
+      "kind": "command",
+      "status": "running"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "get_process_status with a status label",
+  "request": {
+   "tool": "get_process_status",
+   "identity": "identity-orch",
+   "args": {
+    "process_id": "process_11"
+   }
+  },
+  "reply": {
+   "result": {
+    "process_id": "process_11",
+    "name": "Child",
+    "kind": "agent",
+    "status": "running",
+    "parent_process_id": "process_10",
+    "activity": "idle",
+    "updated_at": "2026-12-01T01:00:01.000Z",
+    "status_label": "Waiting for review"
+   }
+  }
+ },
+ {
+  "name": "status_label_create new",
+  "request": {
+   "tool": "status_label_create",
+   "identity": "identity-child",
+   "args": {
+    "name": " Deploying now ",
+    "color": "teal",
+    "description": "Shipping a release."
+   }
+  },
+  "reply": {
+   "result": {
+    "label": {
+     "id": "deploying-now",
+     "name": "Deploying now",
+     "color": "teal",
+     "description": "Shipping a release."
+    },
+    "created": true
+   }
+  }
+ },
+ {
+  "name": "status_label_create existing",
+  "request": {
+   "tool": "status_label_create",
+   "identity": "identity-child",
+   "args": {
+    "name": "BLOCKED",
+    "color": "pink"
+   }
+  },
+  "reply": {
+   "result": {
+    "label": {
+     "id": "blocked",
+     "name": "Blocked",
+     "color": "red",
+     "description": "You cannot go on until something outside your control changes."
+    },
+    "created": false
+   }
+  }
+ },
+ {
+  "name": "status_label_create bad color",
+  "request": {
+   "tool": "status_label_create",
+   "identity": "identity-child",
+   "args": {
+    "name": "Odd",
+    "color": "magenta"
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"received\": \"magenta\",\n    \"code\": \"invalid_enum_value\",\n    \"options\": [\n      \"red\",\n      \"orange\",\n      \"amber\",\n      \"yellow\",\n      \"lime\",\n      \"green\",\n      \"teal\",\n      \"cyan\",\n      \"sky\",\n      \"blue\",\n      \"indigo\",\n      \"violet\",\n      \"purple\",\n      \"pink\",\n      \"graphite\"\n    ],\n    \"path\": [\n      \"color\"\n    ],\n    \"message\": \"Invalid enum value. Expected 'red' | 'orange' | 'amber' | 'yellow' | 'lime' | 'green' | 'teal' | 'cyan' | 'sky' | 'blue' | 'indigo' | 'violet' | 'purple' | 'pink' | 'graphite', received 'magenta'\"\n  }\n]"
+  }
+ },
+ {
+  "name": "status_label_list after create",
+  "request": {
+   "tool": "status_label_list",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "labels": [
+     {
+      "id": "waiting-for-review",
+      "name": "Waiting for review",
+      "color": "amber",
+      "description": "A review of your work is running, such as a review loop, and you are waiting for its findings."
+     },
+     {
+      "id": "waiting-on-ci",
+      "name": "Waiting on CI",
+      "color": "sky",
+      "description": "Your change is pushed and you are waiting for CI checks."
+     },
+     {
+      "id": "blocked",
+      "name": "Blocked",
+      "color": "red",
+      "description": "You cannot go on until something outside your control changes."
+     },
+     {
+      "id": "needs-input",
+      "name": "Needs input",
+      "color": "violet",
+      "description": "You need a decision or information from the user before going on."
+     },
+     {
+      "id": "ready-to-merge",
+      "name": "Ready to merge",
+      "color": "green",
+      "description": "Your work is reviewed and green, waiting for the user to merge or ship it."
+     },
+     {
+      "id": "deploying-now",
+      "name": "Deploying now",
+      "color": "teal",
+      "description": "Shipping a release."
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "status_set by id",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-orch",
+   "args": {
+    "label": "deploying-now"
+   }
+  },
+  "reply": {
+   "result": {
+    "label": {
+     "id": "deploying-now",
+     "name": "Deploying now",
+     "color": "teal"
+    }
+   }
+  }
+ },
+ {
+  "name": "list_processes with two status labels",
+  "request": {
+   "tool": "list_processes",
+   "identity": "identity-orch",
+   "args": {
+    "kind": "agent"
+   }
+  },
+  "reply": {
+   "result": {
+    "current_process_id": "process_10",
+    "processes": [
+     {
+      "process_id": "process_11",
+      "name": "Child",
+      "kind": "agent",
+      "status": "running",
+      "parent_process_id": "process_10",
+      "activity": "idle",
+      "updated_at": "2026-12-01T01:00:01.000Z",
+      "status_label": "Waiting for review"
+     },
+     {
+      "process_id": "process_10",
+      "name": "Orchestrator",
+      "kind": "agent",
+      "status": "running",
+      "is_current": true,
+      "activity": "idle",
+      "updated_at": "2026-12-01T01:00:00.000Z",
+      "status_label": "Deploying now"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "status_set clear",
+  "request": {
+   "tool": "status_set",
+   "identity": "identity-child",
+   "args": {
+    "label": null
+   }
+  },
+  "reply": {
+   "result": {
+    "label": null
+   }
+  }
+ },
+ {
+  "name": "get_project_status after clearing",
+  "request": {
+   "tool": "get_project_status",
+   "identity": "identity-child",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "project": {
+     "key": "project_alpha",
+     "path": "<root>/alpha"
+    },
+    "caller": {
+     "process_id": "process_11",
+     "name": "Child",
+     "role": "sub-agent",
+     "parent_process_id": "process_10",
+     "project": {
+      "key": "project_alpha",
+      "path": "<root>/alpha"
+     }
+    },
+    "current_process_id": "process_11",
+    "processes": [
+     {
+      "process_id": "process_11",
+      "name": "Child",
+      "kind": "agent",
+      "status": "running",
+      "is_current": true,
+      "parent_process_id": "process_10",
+      "activity": "idle",
+      "updated_at": "2026-12-01T01:00:01.000Z"
+     },
+     {
+      "process_id": "process_10",
+      "name": "Orchestrator",
+      "kind": "agent",
+      "status": "running",
+      "activity": "idle",
+      "updated_at": "2026-12-01T01:00:00.000Z",
+      "status_label": "Deploying now"
+     },
+     {
+      "process_id": "process_12",
+      "name": "shell two",
+      "kind": "command",
+      "status": "running"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "session_rename",
+  "request": {
+   "tool": "session_rename",
+   "identity": "identity-child",
+   "args": {
+    "name": "  Reviewing the parser "
+   }
+  },
+  "setup": "update sessions set display_name = null where id = 'session_child'",
+  "reply": {
+   "result": {
+    "renamed": true
+   }
+  }
+ },
+ {
+  "name": "whoami after session_rename",
+  "request": {
+   "tool": "whoami",
+   "identity": "identity-child",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "process_id": "process_11",
+    "name": "Reviewing the parser",
+    "role": "sub-agent",
+    "parent_process_id": "process_10",
+    "project": {
+     "key": "project_alpha",
+     "path": "<root>/alpha"
+    }
+   }
+  }
+ },
+ {
+  "name": "session_rename bad input",
+  "request": {
+   "tool": "session_rename",
+   "identity": "identity-child",
+   "args": {
+    "name": ""
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"type\": \"string\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"String must contain at least 1 character(s)\",\n    \"path\": [\n      \"name\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "search own project",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser"
+   }
+  },
+  "setup": "delete from app_artifacts_fts; delete from app_artifacts_fts_rows; insert into app_artifacts_fts (kind, owner_id, project_id, title, body) values ('session', 'session_child', 'project_alpha', 'claude child', 'claude\nchild\nreview the parser'), ('timeline', 'event_fixture_1', 'project_alpha', 'agent.status_set', 'agent\nlabel_id\nblocked\nname\nBlocked on the parser'), ('timeline', 'event_fixture_2', 'project_beta', 'project.created', 'user\nparser in beta'), ('timeline', 'event_fixture_3', 'project_alpha', 'worktree.created', 'agent\nparser.rs parser parser')",
+  "reply": {
+   "result": {
+    "query": "parser",
+    "results": [
+     {
+      "kind": "timeline",
+      "owner_id": "event_fixture_3",
+      "project_id": "project_alpha",
+      "title": "worktree.created",
+      "preview": "agent\n[parser].rs [parser] [parser]",
+      "score": -1.593220338983051e-06,
+      "target": {
+       "project_id": "project_alpha",
+       "tab": "timeline",
+       "terminal_process_id": null
+      }
+     },
+     {
+      "kind": "session",
+      "owner_id": "session_child",
+      "project_id": "project_alpha",
+      "title": "claude child",
+      "preview": "claude\nchild\nreview the [parser]",
+      "score": -1.0648815653964983e-06,
+      "target": {
+       "project_id": "project_alpha",
+       "tab": "agents",
+       "terminal_process_id": "process_11"
+      }
+     },
+     {
+      "kind": "timeline",
+      "owner_id": "event_fixture_1",
+      "project_id": "project_alpha",
+      "title": "agent.status_set",
+      "preview": "agent\nlabel_id\nblocked\nname\nBlocked on the [parser]",
+      "score": -8.711036225779276e-07,
+      "target": {
+       "project_id": "project_alpha",
+       "tab": "timeline",
+       "terminal_process_id": null
+      }
+     }
+    ],
+    "groups": {
+     "timeline": [
+      {
+       "kind": "timeline",
+       "owner_id": "event_fixture_3",
+       "project_id": "project_alpha",
+       "title": "worktree.created",
+       "preview": "agent\n[parser].rs [parser] [parser]",
+       "score": -1.593220338983051e-06,
+       "target": {
+        "project_id": "project_alpha",
+        "tab": "timeline",
+        "terminal_process_id": null
+       }
+      },
+      {
+       "kind": "timeline",
+       "owner_id": "event_fixture_1",
+       "project_id": "project_alpha",
+       "title": "agent.status_set",
+       "preview": "agent\nlabel_id\nblocked\nname\nBlocked on the [parser]",
+       "score": -8.711036225779276e-07,
+       "target": {
+        "project_id": "project_alpha",
+        "tab": "timeline",
+        "terminal_process_id": null
+       }
+      }
+     ],
+     "session": [
+      {
+       "kind": "session",
+       "owner_id": "session_child",
+       "project_id": "project_alpha",
+       "title": "claude child",
+       "preview": "claude\nchild\nreview the [parser]",
+       "score": -1.0648815653964983e-06,
+       "target": {
+        "project_id": "project_alpha",
+        "tab": "agents",
+        "terminal_process_id": "process_11"
+       }
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "search by kind",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser",
+    "kinds": [
+     "session"
+    ]
+   }
+  },
+  "reply": {
+   "result": {
+    "query": "parser",
+    "results": [
+     {
+      "kind": "session",
+      "owner_id": "session_child",
+      "project_id": "project_alpha",
+      "title": "claude child",
+      "preview": "claude\nchild\nreview the [parser]",
+      "score": -1.0648815653964983e-06,
+      "target": {
+       "project_id": "project_alpha",
+       "tab": "agents",
+       "terminal_process_id": "process_11"
+      }
+     }
+    ],
+    "groups": {
+     "session": [
+      {
+       "kind": "session",
+       "owner_id": "session_child",
+       "project_id": "project_alpha",
+       "title": "claude child",
+       "preview": "claude\nchild\nreview the [parser]",
+       "score": -1.0648815653964983e-06,
+       "target": {
+        "project_id": "project_alpha",
+        "tab": "agents",
+        "terminal_process_id": "process_11"
+       }
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "search with a limit",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser review",
+    "limit": 1
+   }
+  },
+  "reply": {
+   "result": {
+    "query": "parser review",
+    "results": [
+     {
+      "kind": "session",
+      "owner_id": "session_child",
+      "project_id": "project_alpha",
+      "title": "claude child",
+      "preview": "claude\nchild\n[review] the [parser]",
+      "score": -0.9022729368077946,
+      "target": {
+       "project_id": "project_alpha",
+       "tab": "agents",
+       "terminal_process_id": "process_11"
+      }
+     }
+    ],
+    "groups": {
+     "session": [
+      {
+       "kind": "session",
+       "owner_id": "session_child",
+       "project_id": "project_alpha",
+       "title": "claude child",
+       "preview": "claude\nchild\n[review] the [parser]",
+       "score": -0.9022729368077946,
+       "target": {
+        "project_id": "project_alpha",
+        "tab": "agents",
+        "terminal_process_id": "process_11"
+       }
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "search punctuation only",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "!!! ?"
+   }
+  },
+  "reply": {
+   "result": {
+    "query": "!!! ?",
+    "results": [],
+    "groups": {}
+   }
+  }
+ },
+ {
+  "name": "search another project",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser",
+    "project_id": "project_beta"
+   }
+  },
+  "reply": {
+   "error": "project is outside the current caller scope"
+  }
+ },
+ {
+  "name": "search bad limit",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "parser",
+    "limit": 0
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 0,\n    \"type\": \"number\",\n    \"inclusive\": false,\n    \"exact\": false,\n    \"message\": \"Number must be greater than 0\",\n    \"path\": [\n      \"limit\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "search empty query",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": ""
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"type\": \"string\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"String must contain at least 1 character(s)\",\n    \"path\": [\n      \"query\"\n    ]\n  }\n]"
+  }
  }
 ]
