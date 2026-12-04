@@ -17,6 +17,106 @@ const SEED_THREAD_BYTES: i64 = 32 * 1024;
 /// The tail a large thread starts from, and its byte budget.
 const SEED_TAIL_ROWS: i64 = 64;
 const SEED_TAIL_BYTES: i64 = 6 * 1024;
+/// Above this many matches in one row, withhold the whole row rather than
+/// spend unbounded time assembling spans.
+const MASK_SPANS_LIMIT: usize = 4_096;
+const REDACTED_MARKER: &str = "[REDACTED]";
+
+/// Known values supplied by one operation, independent of history's cached
+/// import redactor. Boundary shaping and page masking use these values.
+pub struct SummaryMask {
+    redactor: Redactor,
+    values: Vec<String>,
+}
+
+impl SummaryMask {
+    pub fn new(values: &[String]) -> Self {
+        let mut known: Vec<String> = Vec::new();
+        for value in values.iter().filter(|value| !value.is_empty()) {
+            if !known.contains(value) {
+                known.push(value.clone());
+            }
+            let cleaned = crate::prose::clean(value);
+            if !cleaned.is_empty() && !known.contains(&cleaned) {
+                known.push(cleaned);
+            }
+        }
+        let redactor = Redactor::default();
+        redactor.use_known_values(&known);
+        Self {
+            redactor,
+            values: known,
+        }
+    }
+
+    /// Clean, mask raw and normalised forms, clip, and cap after the final
+    /// mask. Redaction may expand, so the cap is applied again at the end.
+    pub fn shape(&self, text: &str, max: usize) -> String {
+        crate::prose::shape(&self.redactor, text, max)
+    }
+
+    /// Mask an already-shaped value without changing its shape.
+    pub fn redact(&self, text: &str) -> String {
+        self.redactor.redact(Some(text)).text
+    }
+
+    /// A same-byte-length row with every known span replaced, so slicing can
+    /// never split a known value and logical source offsets do not move.
+    pub(crate) fn mask_row(&self, text: &str) -> String {
+        let spans = self.spans(text);
+        if spans.is_empty() {
+            return text.to_owned();
+        }
+        let mut masked = String::with_capacity(text.len());
+        let mut at = 0;
+        for (start, end) in spans {
+            masked.push_str(&text[at..start]);
+            masked.push_str(&replacement(end - start));
+            at = end;
+        }
+        masked.push_str(&text[at..]);
+        masked
+    }
+
+    pub(crate) fn spans(&self, text: &str) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        for value in &self.values {
+            let mut at = 0;
+            while let Some(found) = text[at..].find(value) {
+                let start = at + found;
+                spans.push((start, start + value.len()));
+                at = start + value.len();
+                if spans.len() > MASK_SPANS_LIMIT {
+                    return vec![(0, text.len())];
+                }
+            }
+        }
+        spans.sort_by(|(a_start, a_end), (b_start, b_end)| {
+            a_start.cmp(b_start).then(b_end.cmp(a_end))
+        });
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in spans {
+            match merged.last_mut() {
+                Some((_, previous_end)) if start <= *previous_end => {
+                    *previous_end = (*previous_end).max(end);
+                }
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
+    }
+}
+
+fn replacement(bytes: usize) -> String {
+    if bytes >= REDACTED_MARKER.len() {
+        let mut marker = String::with_capacity(bytes);
+        marker.push_str(REDACTED_MARKER);
+        marker.push_str(&" ".repeat(bytes - REDACTED_MARKER.len()));
+        marker
+    } else {
+        REDACTED_MARKER[..bytes].to_owned()
+    }
+}
 
 /// The thread's own identity, not a process's. A known native identity wins;
 /// a session link is used only when exactly one conversation claims it.
@@ -84,16 +184,6 @@ impl Reader {
 }
 
 impl SummarySnapshot {
-    /// Final boundary shape: clean, clip and mask, with redaction last.
-    pub fn shape(&self, text: &str, max: usize) -> String {
-        crate::prose::shape(&self.redactor, text, max)
-    }
-
-    /// Mask an already-shaped field without changing its shape.
-    pub fn redact(&self, text: &str) -> String {
-        self.redactor.redact(Some(text)).text
-    }
-
     /// The one conversation this thread unambiguously names, with a complete
     /// prose projection. A conflicting native identity is never a fallback,
     /// and an ambiguous session-only link is not evidence to spend usage.
@@ -147,7 +237,11 @@ impl SummarySnapshot {
 
     /// Where a new cursor starts. A large existing thread gets a bounded
     /// recent tail and keeps a partial origin; a small one starts at zero.
-    pub async fn seed(&mut self, source: &SummarySource) -> Result<SummarySeed> {
+    pub async fn seed(
+        &mut self,
+        source: &SummarySource,
+        mask: &SummaryMask,
+    ) -> Result<SummarySeed> {
         let large = source.total_bytes > SEED_THREAD_BYTES;
         let mut position = 0;
         let mut byte_offset = 0;
@@ -187,7 +281,15 @@ impl SummarySnapshot {
                     )
                 })?;
                 let end = normalized.len();
-                byte_offset = normalized.ceil_char_boundary(end - SEED_TAIL_BYTES as usize);
+                let mut offset = normalized.ceil_char_boundary(end - SEED_TAIL_BYTES as usize);
+                if let Some((start, _)) = mask
+                    .spans(&normalized)
+                    .into_iter()
+                    .find(|(start, end)| offset > *start && offset < *end)
+                {
+                    offset = start;
+                }
+                byte_offset = offset;
                 message_hash = row.message_hash;
             }
         }
@@ -267,6 +369,7 @@ impl SummarySnapshot {
         start: &SummaryCursor,
         end: i64,
         budget: i64,
+        mask: &SummaryMask,
     ) -> Result<Option<SummaryPage>> {
         let mut position = start.position;
         let mut byte_offset = start.byte_offset;
@@ -282,7 +385,8 @@ impl SummarySnapshot {
             let Some(normalized) = self.normalized(&row) else {
                 return Ok(None);
             };
-            let Some(body) = normalized.get(byte_offset as usize..) else {
+            let display = mask.mask_row(&normalized);
+            let Some(body) = display.get(byte_offset as usize..) else {
                 return Ok(None);
             };
             let label = format!(
@@ -656,7 +760,10 @@ mod tests {
 
         let mut snapshot = history.reader().summary_snapshot().await.unwrap();
         let seeded = snapshot
-            .seed(&source("small", 1, small.len() as i64))
+            .seed(
+                &source("small", 1, small.len() as i64),
+                &SummaryMask::new(&[]),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -666,7 +773,10 @@ mod tests {
         assert!(seeded.prefix_hash.is_empty() && seeded.message_hash.is_empty());
 
         let seeded = snapshot
-            .seed(&source("large", 1, large.len() as i64))
+            .seed(
+                &source("large", 1, large.len() as i64),
+                &SummaryMask::new(&[]),
+            )
             .await
             .unwrap();
         assert_eq!((seeded.position, seeded.origin), (0, "partial"));
@@ -724,7 +834,7 @@ mod tests {
         };
         let mut snapshot = history.reader().summary_snapshot().await.unwrap();
         let page = snapshot
-            .page(&source, &cursor, 70, BUDGET)
+            .page(&source, &cursor, 70, BUDGET, &SummaryMask::new(&[]))
             .await
             .unwrap()
             .unwrap();
@@ -734,7 +844,7 @@ mod tests {
 
         cursor = page.cursor;
         let page = snapshot
-            .page(&source, &cursor, 70, BUDGET)
+            .page(&source, &cursor, 70, BUDGET, &SummaryMask::new(&[]))
             .await
             .unwrap()
             .unwrap();
@@ -770,7 +880,7 @@ mod tests {
         let mut pages = 0;
         loop {
             let page = snapshot
-                .page(&source, &cursor, 1, BUDGET)
+                .page(&source, &cursor, 1, BUDGET, &SummaryMask::new(&[]))
                 .await
                 .unwrap()
                 .unwrap();
@@ -811,7 +921,8 @@ mod tests {
                         message_hash: String::new()
                     },
                     1,
-                    BUDGET
+                    BUDGET,
+                    &SummaryMask::new(&[])
                 )
                 .await
                 .unwrap()
@@ -820,15 +931,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn masked_rows_do_not_split_known_values_across_pages_or_seed() {
+        let scratch = Scratch::new("masked-boundary");
+        let history = database(&scratch).await;
+        let secret = "PREFIXSECRETSUFFIX";
+
+        // Adjacent pages: many copies straddle the real 8192-byte escaped
+        // page boundary, so any unsliced marker would leak a prefix/suffix.
+        let mut text = "x".repeat(8_000);
+        text.push_str(&secret.repeat(50));
+        text.push_str(&"y".repeat(8_000));
+        conversation(
+            &history,
+            "pages",
+            "s1",
+            Some("native-pages"),
+            "2024-01-01",
+            &[("user", &text)],
+        )
+        .await;
+        publish(&history, "pages", &[("User", &text)]).await;
+
+        // A partial seed whose 6 KiB offset lands inside the same value must
+        // move to the span start and still emit a masked, continuable page.
+        let mut large = "x".repeat(40_000 - 6 * 1024 - 5);
+        let secret_at = large.len();
+        large.push_str(secret);
+        large.push_str(&"y".repeat(40_000 - large.len()));
+        conversation(
+            &history,
+            "seed",
+            "s2",
+            Some("native-seed"),
+            "2024-01-01",
+            &[("user", &large)],
+        )
+        .await;
+        publish(&history, "seed", &[("User", &large)]).await;
+
+        let mask = SummaryMask::new(&[secret.into()]);
+        let pages_source = source("pages", 1, text.len() as i64);
+        let mut snapshot = history.reader().summary_snapshot().await.unwrap();
+        let mut cursor = SummaryCursor {
+            position: 0,
+            byte_offset: 0,
+            prefix_hash: String::new(),
+            message_hash: String::new(),
+        };
+        let mut pages = 0;
+        loop {
+            let page = snapshot
+                .page(&pages_source, &cursor, 1, 8192, &mask)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!page.text.contains("PREFIX"), "{}", page.text);
+            assert!(!page.text.contains("SUFFIX"), "{}", page.text);
+            pages += 1;
+            cursor = page.cursor;
+            if cursor.position == 1 {
+                break;
+            }
+        }
+        assert!(pages > 1);
+        assert!(snapshot.valid(&pages_source, &cursor).await.unwrap());
+
+        let seeded = snapshot
+            .seed(&source("seed", 1, large.len() as i64), &mask)
+            .await
+            .unwrap();
+        assert_eq!(seeded.byte_offset, secret_at as i64);
+        let page = snapshot
+            .page(
+                &source("seed", 1, large.len() as i64),
+                &SummaryCursor {
+                    position: seeded.position,
+                    byte_offset: seeded.byte_offset,
+                    prefix_hash: seeded.prefix_hash.clone(),
+                    message_hash: seeded.message_hash.clone(),
+                },
+                1,
+                8192,
+                &mask,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            page.text.starts_with("User (continued): [REDACTED]"),
+            "{}",
+            page.text
+        );
+        assert!(!page.text.contains("PREFIX"), "{}", page.text);
+        assert!(!page.text.contains("SUFFIX"), "{}", page.text);
+        assert!(
+            snapshot
+                .valid(&source("seed", 1, large.len() as i64), &page.cursor)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn mask_shapes_raw_and_normalised_known_values_and_caps_after_masking() {
+        let raw = SummaryMask::new(&["review\rfixture".into()]);
+        let shaped = raw.shape("review\rfixture", 160);
+        assert!(!shaped.contains("review"), "{shaped}");
+        assert!(shaped.contains("[REDACTED]"), "{shaped}");
+
+        let normalised = SummaryMask::new(&["reviewfixture".into()]);
+        let shaped = normalised.shape("review\rfixture", 160);
+        assert!(!shaped.contains("review"), "{shaped}");
+        assert!(shaped.contains("[REDACTED]"), "{shaped}");
+
+        let growth = SummaryMask::new(&["ABCDEF".into()]);
+        let shaped = growth.shape(&format!("{}ABCDEF", "x".repeat(74)), 80);
+        assert!(shaped.len() <= 80, "{}", shaped.len());
+        assert!(!shaped.contains("ABCDEF"), "{shaped}");
+    }
+
+    #[tokio::test]
     async fn prose_reads_normalise_redact_and_verify_the_stored_projection() {
         let scratch = Scratch::new("normalise");
         let history = database(&scratch).await;
-        let redactor = history.reader().redactor();
-        redactor.use_known_values(&["synthetic-secret".into()]);
+        let redactor = crate::redact::Redactor::default();
 
         let raw = " \u{1b}[31m  synthetic-secret goal \u{7}  ";
         let normalised = crate::prose::text(&redactor, raw);
-        assert!(!normalised.contains("synthetic-secret"));
+        assert!(normalised.contains("synthetic-secret"));
         conversation(
             &history,
             "normal",
@@ -845,7 +1075,7 @@ mod tests {
             "🙂".repeat(10_000)
         );
         let large = crate::prose::text(&redactor, &raw_large);
-        assert!(!large.contains("synthetic-secret"));
+        assert!(large.contains("synthetic-secret"));
         conversation(
             &history,
             "large",
@@ -856,6 +1086,10 @@ mod tests {
         )
         .await;
         publish(&history, "large", &[("User", &large)]).await;
+        let mask = SummaryMask::new(&["synthetic-secret".into()]);
+        let shaped = mask.shape(&normalised, 1_000);
+        assert!(!shaped.contains("synthetic-secret"));
+        assert!(shaped.contains("[REDACTED]"));
 
         let mut snapshot = history.reader().summary_snapshot().await.unwrap();
         assert_eq!(
@@ -863,13 +1097,31 @@ mod tests {
             Some(normalised.as_str())
         );
         let seeded = snapshot
-            .seed(&source("large", 1, large.len() as i64))
+            .seed(&source("large", 1, large.len() as i64), &mask)
             .await
             .unwrap();
         assert_eq!(seeded.origin, "partial");
         assert!(seeded.byte_offset > 0 && seeded.byte_offset < large.len() as i64);
         let expected = large.ceil_char_boundary(large.len() - 6 * 1024);
         assert_eq!(seeded.byte_offset, expected as i64);
+        let page = snapshot
+            .page(
+                &source("large", 1, large.len() as i64),
+                &SummaryCursor {
+                    position: seeded.position,
+                    byte_offset: seeded.byte_offset,
+                    prefix_hash: seeded.prefix_hash.clone(),
+                    message_hash: seeded.message_hash.clone(),
+                },
+                1,
+                8192,
+                &mask,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!page.text.contains("synthetic-secret"));
+        assert!(page.text.contains("[REDACTED]"));
         drop(snapshot);
 
         sqlx::query(
@@ -901,7 +1153,7 @@ mod tests {
                 .summary_snapshot()
                 .await
                 .unwrap()
-                .seed(&source("large", 1, large.len() as i64))
+                .seed(&source("large", 1, large.len() as i64), &mask)
                 .await,
             Err(crate::Error::Verification(_))
         ));

@@ -359,13 +359,25 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
 - Order the short publication against history rewrites and removal, for example
   on the history queue. Keep the existing history-before-APP lock order, and
   never hold a snapshot or writer across a model call.
-- Normalise and redact supplied context before the provider uses it, and
-  returned memory, summary and title before persistence.
-- Shape caller context and carried memory by cleaning, masking the full field,
-  clipping, then masking the shaped value; the runner envelope plus system
-  prompt and the page's escaped prose budget are checked again after masking
-  because redaction can expand text. Save typed memory through the same mask,
-  and shape returned memory, summary, status and title before persistence.
+- Callers supply an operation-local summary mask from fresh local vault values
+  at preparation, and fetch it again before admission. History's cached import
+  redactor still owns publication normalisation and hash coordinates.
+- Shape standalone context and carried memory by masking exact raw known values
+  (vault values can contain controls), cleaning, masking normalised forms,
+  clipping, masking the shaped value and applying the cap again. Do the same to
+  returned memory, summary, status and title; reject an empty summary with a
+  fixed message that never quotes content.
+- Mask whole prepared rows at equal byte length before page slicing, and move a
+  partial seed offset to the containing span start. Original projection bytes,
+  hashes, logical source offsets and append revalidation stay intact while a
+  value cannot straddle two pages or the seed edge. Above a bounded match count
+  the whole row is withheld.
+- After final masking, check the full runner envelope, system prompt and
+  escaped page budget. Over-budget output fails closed with no batch or save
+  and no cursor advancement. A stable over-budget slice needs admission-side
+  budget reduction or retry, which is not implemented.
+- Save typed memory through the same mask before serialising recap, so raw
+  result memory cannot reach persistence.
 - Result admission reuses the shared History-alert admission ordering across
   whole import jobs, including prose publication. Do not add a second barrier.
   Until that shared API is composable with the summary commit, leave admission

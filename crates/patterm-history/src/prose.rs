@@ -136,14 +136,20 @@ pub(crate) fn clean(text: &str) -> String {
     js::trim(&CONTROL.replace_all(&stripped, "")).to_owned()
 }
 
-/// A final boundary shape: clean the whole field, mask it before clipping so
-/// a marker crossing the clip cannot leave a fragment, clip at a UTF-8
-/// boundary, then mask the shaped value again.
+/// A final boundary shape: mask the raw field first (vault values can contain
+/// controls), clean it, mask again so values joined by cleanup are caught,
+/// clip, then mask and cap the shaped value again.
 pub(crate) fn shape(redactor: &Redactor, text: &str, max: usize) -> String {
-    let clean = clean(text);
+    let raw = redactor.redact(Some(text)).text;
+    let clean = clean(&raw);
     let masked = redactor.redact(Some(&clean)).text;
     let clipped = &masked[..masked.floor_char_boundary(max)];
-    redactor.redact(Some(clipped)).text
+    let shaped = redactor.redact(Some(clipped)).text;
+    if shaped.len() <= max {
+        shaped
+    } else {
+        shaped[..shaped.floor_char_boundary(max)].to_owned()
+    }
 }
 
 /// Rewrites a conversation's prose rows and bumps its revision when they

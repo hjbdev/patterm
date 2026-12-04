@@ -16,6 +16,7 @@ use hmac::{Hmac, Mac as _};
 
 use laravel::Application;
 use laravel::testing::prelude::*;
+use patterm_history::SummaryMask;
 use patterm_protocol::remote::{RemoteAccess, RemoteAccessMode};
 use patterm_server::access::ServerAccess;
 use patterm_server::config::ServerConfig;
@@ -2054,7 +2055,7 @@ async fn auto_summary_history_round_trip() {
         };
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity)
+            .load(&identity, &no_mask())
             .await
             .expect("load")
             .expect("one conversation");
@@ -2072,7 +2073,7 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(Coverage::of(&source, &state), Coverage::CatchingUp);
 
         let batch = summary
-            .prepare(&identity, SummaryContext::default())
+            .prepare(&identity, SummaryContext::default(), &no_mask())
             .await
             .expect("batch")
             .expect("new prose");
@@ -2102,13 +2103,13 @@ async fn auto_summary_history_round_trip() {
         };
         assert!(
             summary
-                .save(&batch, &memory, "2024-01-01T00:00:01Z")
+                .save(&batch, &memory, &no_mask(), "2024-01-01T00:00:01Z")
                 .await
                 .expect("save")
         );
         assert!(
             !summary
-                .save(&batch, &memory, "2024-01-01T00:00:02Z")
+                .save(&batch, &memory, &no_mask(), "2024-01-01T00:00:02Z")
                 .await
                 .expect("guarded")
         );
@@ -2116,7 +2117,7 @@ async fn auto_summary_history_round_trip() {
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let saved_thread = snapshot
-            .load(&identity)
+            .load(&identity, &no_mask())
             .await
             .expect("load")
             .expect("current snapshot");
@@ -2129,11 +2130,17 @@ async fn auto_summary_history_round_trip() {
         change_summary_prefix(&database, "summary-conversation", 1, "changed").await;
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        assert!(snapshot.load(&identity).await.expect("load").is_none());
+        assert!(
+            snapshot
+                .load(&identity, &no_mask())
+                .await
+                .expect("load")
+                .is_none()
+        );
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let stale_thread = snapshot
-            .load(&identity)
+            .load(&identity, &no_mask())
             .await
             .expect("load")
             .expect("stale snapshot");
@@ -2143,17 +2150,20 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(Coverage::of(&source, &stale), Coverage::Stale);
         assert!(
             summary
-                .prepare(&identity, SummaryContext::default())
+                .prepare(&identity, SummaryContext::default(), &no_mask())
                 .await
                 .expect("batch")
                 .is_none()
         );
 
-        summary.rebuild(&identity).await.expect("rebuild");
+        summary
+            .rebuild(&identity, &no_mask())
+            .await
+            .expect("rebuild");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let rebuilt_thread = snapshot
-            .load(&identity)
+            .load(&identity, &no_mask())
             .await
             .expect("load")
             .expect("current snapshot");
@@ -2170,7 +2180,7 @@ async fn auto_summary_history_round_trip() {
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let paused_thread = snapshot
-            .load(&identity)
+            .load(&identity, &no_mask())
             .await
             .expect("load")
             .expect("current snapshot");
@@ -2179,7 +2189,7 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(Coverage::of(&source, &paused), Coverage::Paused);
         assert!(
             !summary
-                .save(&batch, &memory, "2024-01-01T00:00:03Z")
+                .save(&batch, &memory, &no_mask(), "2024-01-01T00:00:03Z")
                 .await
                 .expect("guarded")
         );
@@ -2188,7 +2198,7 @@ async fn auto_summary_history_round_trip() {
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         assert!(
             !snapshot
-                .load(&identity)
+                .load(&identity, &no_mask())
                 .await
                 .expect("load")
                 .expect("current snapshot")
@@ -2207,7 +2217,7 @@ async fn auto_summary_history_round_trip() {
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let large_thread = snapshot
-            .load(&large_identity)
+            .load(&large_identity, &no_mask())
             .await
             .expect("load")
             .expect("large conversation");
@@ -2220,7 +2230,7 @@ async fn auto_summary_history_round_trip() {
             Coverage::CatchingUp
         );
         let page = summary
-            .prepare(&large_identity, SummaryContext::default())
+            .prepare(&large_identity, SummaryContext::default(), &no_mask())
             .await
             .expect("batch")
             .expect("tail prose");
@@ -2237,7 +2247,7 @@ async fn auto_summary_history_round_trip() {
             resume_id: Some("native-revalidate"),
         };
         let revalidate_batch = summary
-            .prepare(&revalidate_identity, SummaryContext::default())
+            .prepare(&revalidate_identity, SummaryContext::default(), &no_mask())
             .await
             .expect("batch")
             .expect("first prose");
@@ -2261,7 +2271,12 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(coverage, Coverage::CatchingUp);
         assert!(
             summary
-                .save(&revalidate_batch, &memory, "2024-01-01T00:00:04Z")
+                .save(
+                    &revalidate_batch,
+                    &memory,
+                    &no_mask(),
+                    "2024-01-01T00:00:04Z"
+                )
                 .await
                 .expect("save")
         );
@@ -2517,17 +2532,20 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
         };
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity)
+            .load(&identity, &no_mask())
             .await
             .expect("load")
             .expect("empty conversation");
         assert_eq!(thread.source().message_count, 0);
         drop(snapshot);
-        summary.rebuild(&identity).await.expect("rebuild");
+        summary
+            .rebuild(&identity, &no_mask())
+            .await
+            .expect("rebuild");
 
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let rebuilt = snapshot
-            .load(&identity)
+            .load(&identity, &no_mask())
             .await
             .expect("load")
             .expect("rebuilt conversation");
@@ -2544,13 +2562,13 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
         .await;
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity)
+            .load(&identity, &no_mask())
             .await
             .expect("load")
             .expect("appended conversation");
         assert_eq!(thread.source().message_count, 1);
         let batch = summary
-            .prepare(&identity, SummaryContext::default())
+            .prepare(&identity, SummaryContext::default(), &no_mask())
             .await
             .expect("batch")
             .expect("appended prose is buildable");
@@ -2569,14 +2587,14 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
         .expect("carried zero");
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity)
+            .load(&identity, &no_mask())
             .await
             .expect("load")
             .expect("carried zero conversation");
         assert_eq!(thread.state().rebuild_end, Some(0));
         assert!(
             summary
-                .prepare(&identity, SummaryContext::default())
+                .prepare(&identity, SummaryContext::default(), &no_mask())
                 .await
                 .expect("batch")
                 .is_some()
@@ -2640,7 +2658,7 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
         };
 
         let old_batch = summary
-            .prepare(&old, SummaryContext::default())
+            .prepare(&old, SummaryContext::default(), &no_mask())
             .await
             .expect("prepare")
             .expect("old prose");
@@ -2649,7 +2667,7 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
         // Two WAL snapshots overlap: A keeps the old project's prose, while a
         // second writer relinks the conversation and replaces its message.
         let mut a = summary.snapshot().await.expect("snapshot");
-        assert!(a.load(&old).await.expect("load").is_some());
+        assert!(a.load(&old, &no_mask()).await.expect("load").is_some());
         let mut history_a = history
             .reader()
             .summary_snapshot()
@@ -2678,16 +2696,16 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
                 .as_deref(),
             Some("Old project prose")
         );
-        assert!(a.load(&old).await.expect("load").is_some());
+        assert!(a.load(&old, &no_mask()).await.expect("load").is_some());
         assert!(
             summary
-                .prepare(&old, SummaryContext::default())
+                .prepare(&old, SummaryContext::default(), &no_mask())
                 .await
                 .expect("prepare")
                 .is_none()
         );
         let batch = summary
-            .prepare(&new, SummaryContext::default())
+            .prepare(&new, SummaryContext::default(), &no_mask())
             .await
             .expect("prepare")
             .expect("relinked prose");
@@ -2757,21 +2775,6 @@ async fn auto_summary_prepare_redacts_after_shaping() {
         &[("User", "Goal synthetic-secret tail")],
     )
     .await;
-    let split = format!("{}a\u{7}a", "a\u{7}a ".repeat(999));
-    let joined = format!("{}aa", "aa ".repeat(999));
-    seed_summary_history(
-        &history,
-        "overflow-conversation",
-        "overflow-session",
-        Some("native-overflow"),
-        &[("user", &split)],
-    )
-    .await;
-    publish_summary_prose(&database, "overflow-conversation", &[("User", &joined)]).await;
-    history
-        .redact_titles(&["synthetic-secret".into()])
-        .await
-        .expect("known values");
 
     let recap = serde_json::json!({
         "goal": "synthetic-\u{7}secret goal",
@@ -2801,6 +2804,7 @@ async fn auto_summary_prepare_redacts_after_shaping() {
             session_id: "redaction-session",
             resume_id: Some("native-redaction"),
         };
+        let secret_mask = SummaryMask::new(&["synthetic-secret".into()]);
         let context = SummaryContext {
             thread_name: Some(Some("Thread synthetic-\u{7}secret name".into())),
             previous_summary: Some(Some("Recap synthetic-\u{7}secret".into())),
@@ -2811,7 +2815,7 @@ async fn auto_summary_prepare_redacts_after_shaping() {
             ..SummaryContext::default()
         };
         let batch = summary
-            .prepare(&identity, context)
+            .prepare(&identity, context, &secret_mask)
             .await
             .expect("prepare")
             .expect("prepared prose");
@@ -2877,7 +2881,9 @@ async fn auto_summary_prepare_redacts_after_shaping() {
                 unresolved: "synthetic-\u{7}secret unresolved".into(),
             }),
         };
-        summary.shape_result(&mut result).expect("shape result");
+        summary
+            .shape_result(&mut result, &secret_mask)
+            .expect("shape result");
         for text in [
             result.summary.as_str(),
             result.title.as_deref().unwrap_or_default(),
@@ -2892,6 +2898,17 @@ async fn auto_summary_prepare_redacts_after_shaping() {
             assert!(text.contains("[REDACTED]"), "{text}");
         }
 
+        let mut empty = SummaryResult {
+            summary: "\u{7}".into(),
+            title: None,
+            status: None,
+            memory: None,
+        };
+        let error = summary
+            .shape_result(&mut empty, &secret_mask)
+            .expect_err("empty summary");
+        assert_eq!(error.to_string(), "Summary result was empty.");
+
         // Typed save masks memory itself, and malformed carried memory yields
         // a fixed error that never quotes the stored value.
         let memory = SummaryMemory {
@@ -2902,7 +2919,7 @@ async fn auto_summary_prepare_redacts_after_shaping() {
         };
         assert!(
             summary
-                .save(&batch, &memory, "2024-01-01T00:00:05Z")
+                .save(&batch, &memory, &secret_mask, "2024-01-01T00:00:05Z")
                 .await
                 .expect("save")
         );
@@ -2927,7 +2944,10 @@ async fn auto_summary_prepare_redacts_after_shaping() {
         )
         .await
         .expect("malformed recap");
-        let error = match summary.prepare(&identity, SummaryContext::default()).await {
+        let error = match summary
+            .prepare(&identity, SummaryContext::default(), &secret_mask)
+            .await
+        {
             Err(error) => error,
             Ok(_) => panic!("malformed memory prepared"),
         };
@@ -2940,27 +2960,6 @@ async fn auto_summary_prepare_redacts_after_shaping() {
         )
         .await
         .expect("reset recap");
-
-        // A known value shorter than its marker can expand the final page past
-        // the prose budget even when the pre-mask page and envelope fit.
-        history
-            .redact_titles(&["aa".into()])
-            .await
-            .expect("known values");
-        let overflow = SummaryIdentity {
-            project_id: "summary_project",
-            provider: "claude",
-            session_id: "overflow-session",
-            resume_id: Some("native-overflow"),
-        };
-        let error = match summary.prepare(&overflow, SummaryContext::default()).await {
-            Err(error) => error,
-            Ok(_) => panic!("oversized page prepared"),
-        };
-        assert_eq!(
-            error.to_string(),
-            "Summary text exceeded the limit after redaction."
-        );
     })
     .await;
 }
@@ -3034,7 +3033,7 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
         // A resolves the thread at one row and keeps the pool's only reader.
         let mut a = summary.snapshot().await.expect("snapshot");
         let a_thread = a
-            .load(&identity)
+            .load(&identity, &no_mask())
             .await
             .expect("load")
             .expect("race conversation");
@@ -3056,12 +3055,12 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
 
         // A sees app position 2 against its one-row snapshot. It must abandon the
         // superseded read and leave B's valid cursor untouched.
-        assert!(a.load(&identity).await.expect("load").is_none());
+        assert!(a.load(&identity, &no_mask()).await.expect("load").is_none());
         drop(a);
 
         let mut check = summary.snapshot().await.expect("snapshot");
         let current_thread = check
-            .load(&identity)
+            .load(&identity, &no_mask())
             .await
             .expect("load")
             .expect("race conversation");
@@ -3221,6 +3220,10 @@ fn name_ids(text: &str, ids: &[(String, String)], imported: bool) -> String {
             }
         })
         .into_owned()
+}
+
+fn no_mask() -> SummaryMask {
+    SummaryMask::new(&[])
 }
 
 /// Runs `;`-separated statements against app.db.

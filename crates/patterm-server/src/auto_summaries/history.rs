@@ -9,7 +9,7 @@ use patterm_harness::auto_summary::{
     SummaryResult, input_envelope,
 };
 pub use patterm_history::SummaryIdentity;
-use patterm_history::{History, SummaryCursor, SummarySeed, SummarySource};
+use patterm_history::{History, SummaryCursor, SummaryMask, SummarySeed, SummarySource};
 
 use crate::database::APP;
 
@@ -181,43 +181,55 @@ impl<'a> AutoSummaryHistory<'a> {
         &self,
         identity: &SummaryIdentity<'_>,
         context: SummaryContext,
+        mask: &SummaryMask,
     ) -> laravel::Result<Option<SummaryBatch>> {
         let mut snapshot = self.snapshot().await?;
-        let Some(thread) = snapshot.load(identity).await? else {
+        let Some(thread) = snapshot.load(identity, mask).await? else {
             return Ok(None);
         };
-        snapshot.batch(&thread, context).await
+        snapshot.batch(&thread, context, mask).await
     }
 
     /// Final result shape before persistence: clean, clip and mask every
     /// returned field. No text-bearing error or Debug form is produced.
-    pub fn shape_result(&self, result: &mut SummaryResult) -> laravel::Result<()> {
-        result.summary = self.history.shape_summary_text(&result.summary, 600);
+    pub fn shape_result(
+        &self,
+        result: &mut SummaryResult,
+        mask: &SummaryMask,
+    ) -> laravel::Result<()> {
+        result.summary = mask.shape(&result.summary, 600);
+        if result.summary.is_empty() {
+            return Err(laravel::Error::msg("Summary result was empty."));
+        }
         if let Some(title) = result.title.as_mut() {
-            *title = self.history.shape_summary_text(title, 80);
+            *title = mask.shape(title, 80);
         }
         if let Some(status) = result.status.as_mut() {
-            *status = self.history.shape_summary_text(status, 120);
+            *status = mask.shape(status, 120);
         }
         if let Some(memory) = result.memory.as_mut() {
-            memory.goal = self.history.shape_summary_text(&memory.goal, 500);
-            memory.decisions = self.history.shape_summary_text(&memory.decisions, 500);
-            memory.completed = self.history.shape_summary_text(&memory.completed, 500);
-            memory.unresolved = self.history.shape_summary_text(&memory.unresolved, 500);
+            memory.goal = mask.shape(&memory.goal, 500);
+            memory.decisions = mask.shape(&memory.decisions, 500);
+            memory.completed = mask.shape(&memory.completed, 500);
+            memory.unresolved = mask.shape(&memory.unresolved, 500);
         }
         Ok(())
     }
 
     /// Resets coverage to the beginning, or resumes a previous rebuild from
     /// its bounded tail, then exposes the rebuild up to the current end.
-    pub async fn rebuild(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
+    pub async fn rebuild(
+        &self,
+        identity: &SummaryIdentity<'_>,
+        mask: &SummaryMask,
+    ) -> laravel::Result<()> {
         let source = loop {
             let mut snapshot = self.snapshot().await?;
             let source = snapshot
                 .source(identity)
                 .await?
                 .ok_or_else(history_not_ready)?;
-            if snapshot.state(identity, &source).await?.is_some() {
+            if snapshot.state(identity, &source, mask).await?.is_some() {
                 break source;
             }
         };
@@ -247,24 +259,17 @@ impl<'a> AutoSummaryHistory<'a> {
         &self,
         batch: &SummaryBatch,
         memory: &SummaryMemory,
+        mask: &SummaryMask,
         now: &str,
     ) -> laravel::Result<bool> {
         let cursor = &batch.cursor;
         let thread = &batch.thread;
         let state = thread.state();
         let memory = SummaryMemory {
-            goal: self
-                .history
-                .shape_summary_text(&memory.goal, MEMORY_FIELD_BYTES),
-            decisions: self
-                .history
-                .shape_summary_text(&memory.decisions, MEMORY_FIELD_BYTES),
-            completed: self
-                .history
-                .shape_summary_text(&memory.completed, MEMORY_FIELD_BYTES),
-            unresolved: self
-                .history
-                .shape_summary_text(&memory.unresolved, MEMORY_FIELD_BYTES),
+            goal: mask.shape(&memory.goal, MEMORY_FIELD_BYTES),
+            decisions: mask.shape(&memory.decisions, MEMORY_FIELD_BYTES),
+            completed: mask.shape(&memory.completed, MEMORY_FIELD_BYTES),
+            unresolved: mask.shape(&memory.unresolved, MEMORY_FIELD_BYTES),
         };
         let recap = serde_json::to_string(&memory)
             .map_err(|_| laravel::Error::msg("Summary memory could not be stored."))?;
@@ -341,14 +346,6 @@ impl SummarySnapshot<'_> {
         self.history.as_mut().ok_or_else(snapshot_released)
     }
 
-    fn shape(&mut self, text: &str, max: usize) -> laravel::Result<String> {
-        Ok(self.history()?.shape(text, max))
-    }
-
-    fn redact(&mut self, text: &str) -> laravel::Result<String> {
-        Ok(self.history()?.redact(text))
-    }
-
     async fn source(
         &mut self,
         identity: &SummaryIdentity<'_>,
@@ -363,11 +360,12 @@ impl SummarySnapshot<'_> {
     pub async fn load(
         &mut self,
         identity: &SummaryIdentity<'_>,
+        mask: &SummaryMask,
     ) -> laravel::Result<Option<SummaryThread>> {
         let Some(source) = self.source(identity).await? else {
             return Ok(None);
         };
-        let Some(state) = self.state(identity, &source).await? else {
+        let Some(state) = self.state(identity, &source, mask).await? else {
             return Ok(None);
         };
         Ok(Some(SummaryThread { source, state }))
@@ -380,11 +378,12 @@ impl SummarySnapshot<'_> {
         &mut self,
         identity: &SummaryIdentity<'_>,
         source: &SummarySource,
+        mask: &SummaryMask,
     ) -> laravel::Result<Option<SummaryState>> {
         let state = match self.read_state(identity.project_id, source).await? {
             Some(state) => state,
             None => {
-                let seed = self.history()?.seed(source).await?;
+                let seed = self.history()?.seed(source, mask).await?;
                 self.insert_state(identity.project_id, source, &seed)
                     .await?;
                 self.read_state(identity.project_id, source)
@@ -479,6 +478,7 @@ impl SummarySnapshot<'_> {
         &mut self,
         thread: &SummaryThread,
         mut context: SummaryContext,
+        mask: &SummaryMask,
     ) -> laravel::Result<Option<SummaryBatch>> {
         let source = &thread.source;
         let state = &thread.state;
@@ -499,36 +499,36 @@ impl SummarySnapshot<'_> {
             context.previous_summary = None;
         }
         if let Some(Some(text)) = context.thread_name.as_mut() {
-            *text = self.shape(text, SHAPED_FIELD_BYTES)?;
+            *text = mask.shape(text, SHAPED_FIELD_BYTES);
         }
         if let Some(Some(text)) = context.previous_summary.as_mut() {
-            *text = self.shape(text, PREVIOUS_SUMMARY_BYTES)?;
+            *text = mask.shape(text, PREVIOUS_SUMMARY_BYTES);
         }
         if let Some(Some(text)) = context.previous_title.as_mut() {
-            *text = self.shape(text, SHAPED_FIELD_BYTES)?;
+            *text = mask.shape(text, SHAPED_FIELD_BYTES);
         }
         if let Some(Some(text)) = context.native_title.as_mut() {
-            *text = self.shape(text, SHAPED_FIELD_BYTES)?;
+            *text = mask.shape(text, SHAPED_FIELD_BYTES);
         }
         if let Some(references) = context.references.as_mut() {
             for text in references {
-                *text = self.shape(text, SHAPED_FIELD_BYTES)?;
+                *text = mask.shape(text, SHAPED_FIELD_BYTES);
             }
         }
         if let Some(todos) = context.todos.as_mut() {
             for text in todos {
-                *text = self.shape(text, SHAPED_FIELD_BYTES)?;
+                *text = mask.shape(text, SHAPED_FIELD_BYTES);
             }
         }
         let mut memory = memory(&state.recap)
             .map_err(|_| laravel::Error::msg("Stored summary memory is invalid."))?;
-        memory.goal = self.shape(&memory.goal, MEMORY_FIELD_BYTES)?;
-        memory.decisions = self.shape(&memory.decisions, MEMORY_FIELD_BYTES)?;
-        memory.completed = self.shape(&memory.completed, MEMORY_FIELD_BYTES)?;
-        memory.unresolved = self.shape(&memory.unresolved, MEMORY_FIELD_BYTES)?;
+        memory.goal = mask.shape(&memory.goal, MEMORY_FIELD_BYTES);
+        memory.decisions = mask.shape(&memory.decisions, MEMORY_FIELD_BYTES);
+        memory.completed = mask.shape(&memory.completed, MEMORY_FIELD_BYTES);
+        memory.unresolved = mask.shape(&memory.unresolved, MEMORY_FIELD_BYTES);
         context.memory = Some(memory);
         context.owner_goal =
-            Some(self.shape(first.as_deref().unwrap_or_default(), OWNER_GOAL_BYTES)?);
+            Some(mask.shape(first.as_deref().unwrap_or_default(), OWNER_GOAL_BYTES));
         context.coverage = Some(SummaryCoverage::CatchingUp);
 
         let overhead =
@@ -540,7 +540,7 @@ impl SummarySnapshot<'_> {
 
         let Some(page) = self
             .history()?
-            .page(source, &state.cursor(), end, budget)
+            .page(source, &state.cursor(), end, budget, mask)
             .await?
         else {
             return Ok(None);
@@ -552,7 +552,7 @@ impl SummarySnapshot<'_> {
             &state.origin,
         );
         context.coverage = coverage.context();
-        let text = self.redact(&page.text)?;
+        let text = mask.redact(&page.text);
         let escaped = serde_json::to_string(&text)
             .map_err(|_| laravel::Error::msg("Summary text could not be encoded."))?
             .len() as i64
