@@ -272,11 +272,6 @@ pub async fn remove(
     }
     let _closed = fence.close(project_id).await?;
     crate::processes::stop_project(terminals, project_id).await?;
-    let process_ids: Vec<String> = db::connection(APP_READ)?
-        .query("select id from processes where project_id = ?")
-        .bind(project_id)
-        .select_as()
-        .await?;
     // The queue purges history and then deletes the app records in one job,
     // so an import cannot start between the two. A failure before the app
     // delete leaves the project in place to try again.
@@ -295,11 +290,7 @@ pub async fn remove(
         }
         Err(_) => delete_records(project_id, &project.name, actor).await?,
     }
-    // Their processes are gone, so nothing would answer these.
-    laravel::resolve::<crate::timers::Timers>()
-        .await?
-        .cancel_owned_by(&process_ids)
-        .await
+    Ok(())
 }
 
 /// Deletes the project's app records after the history queue has purged its
@@ -309,7 +300,17 @@ pub(crate) async fn delete_records(
     project_name: &str,
     actor: &Actor,
 ) -> laravel::Result<()> {
-    db::transaction(async |_| {
+    let timers = laravel::resolve::<crate::timers::Timers>().await?;
+    let _removal = timers.lock_removal().await;
+    let (timer_ids, process_ids) = db::transaction(async |_| {
+        // The process rows still exist here, so their durable timers can be
+        // deleted in the same commit as the project and processes.
+        let process_ids: Vec<String> = db::connection(APP)?
+            .query("select id from processes where project_id = ?")
+            .bind(project_id)
+            .select_as()
+            .await?;
+        let timer_ids = timers.delete_owned(&process_ids).await?;
         crate::processes::record_id_high_water().await?;
         // Search rows don't cascade with the project.
         crate::search::forget_project(project_id).await?;
@@ -329,9 +330,12 @@ pub(crate) async fn delete_records(
         }
         .append()
         .await?;
-        changed().await
+        changed().await?;
+        Ok::<_, laravel::Error>((timer_ids, process_ids))
     })
-    .await
+    .await?;
+    // Only now that the delete committed does the in-memory timer state go.
+    timers.finish_removal(&timer_ids, &process_ids).await
 }
 
 /// The project inside a write transaction, so what's read can't change

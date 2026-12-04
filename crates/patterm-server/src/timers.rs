@@ -66,6 +66,9 @@ struct State {
 #[derive(Debug)]
 pub struct Timers {
     state: Mutex<State>,
+    /// Serialises writes to timer rows and the state they mirror, including
+    /// project removal's durable delete.
+    mutations: tokio::sync::Mutex<()>,
     wake: Notify,
     active: AtomicBool,
     started_at: i64,
@@ -75,6 +78,7 @@ impl Default for Timers {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            mutations: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             active: AtomicBool::new(false),
             started_at: now_ms(),
@@ -233,6 +237,16 @@ impl Timers {
         self.active.load(Ordering::Relaxed)
     }
 
+    /// Holds timer mutations while a project's owner timers are deleted in
+    /// the caller's APP transaction and then cleared from memory.
+    pub(crate) async fn lock_removal(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutations.lock().await
+    }
+
+    async fn mutate(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutations.lock().await
+    }
+
     pub fn list(&self) -> Vec<Timer> {
         lock(&self.state)
             .timers
@@ -344,6 +358,7 @@ impl Timers {
         let timer = if remote_hosts.is_empty() {
             self.register(saved).await?
         } else {
+            let _mutation = self.mutate().await;
             db::transaction(async |_| {
                 for host_id in remote_hosts {
                     crate::cross_host::remote_project_on(APP, host_id, project_id).await?;
@@ -448,37 +463,70 @@ impl Timers {
         Ok(())
     }
 
-    /// Cancels the timers a set of processes owns, and forgets their
-    /// instructions, as when their project goes.
-    pub async fn cancel_owned_by(&self, process_ids: &[String]) -> laravel::Result<()> {
-        let owned: Vec<String> = {
+    /// Deletes the durable timers those processes own inside the caller's APP
+    /// transaction, returning their IDs for the in-memory cleanup after the
+    /// transaction commits. The rows must go while the process IDs exist.
+    pub(crate) async fn delete_owned(
+        &self,
+        process_ids: &[String],
+    ) -> laravel::Result<Vec<String>> {
+        if process_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owners = serde_json::to_string(process_ids)?;
+        let ids: Vec<String> = db::connection(APP)?
+            .query(
+                "select id from runtime_timers
+                 where json_extract(record, '$.ownerProcessId') in (select value from json_each(?))",
+            )
+            .bind(&owners)
+            .select_as()
+            .await?;
+        db::connection(APP)?
+            .query(
+                "delete from runtime_timers
+                 where json_extract(record, '$.ownerProcessId') in (select value from json_each(?))",
+            )
+            .bind(&owners)
+            .statement()
+            .await?;
+        Ok(ids)
+    }
+
+    /// Forgets the timers whose transaction committed, under the same state
+    /// lock as every other timer mutation. Unrelated owners stay.
+    pub(crate) async fn finish_removal(
+        &self,
+        timer_ids: &[String],
+        process_ids: &[String],
+    ) -> laravel::Result<()> {
+        let changed_timers = {
             let mut state = lock(&self.state);
             state.instructions.retain(|(key, _)| {
                 key.split_once('>')
                     .is_none_or(|(from, to)| !process_ids.iter().any(|id| id == from || id == to))
             });
-            state
-                .timers
-                .iter()
-                .filter(|entry| {
-                    entry
+            let before = state.timers.len();
+            state.timers.retain(|entry| {
+                !timer_ids.contains(&entry.saved.timer.id)
+                    && !entry
                         .saved
                         .timer
                         .owner_process_id
                         .as_ref()
                         .is_some_and(|owner| process_ids.contains(owner))
-                })
-                .map(|entry| entry.saved.timer.id.clone())
-                .collect()
+            });
+            state.timers.len() != before
         };
-        for id in owned {
-            self.remove(&id).await?;
+        if changed_timers {
+            changed().await?;
         }
         Ok(())
     }
 
     /// Quit: every timer goes.
     pub async fn cancel_all(&self) -> laravel::Result<()> {
+        let _mutation = self.mutate().await;
         db::connection(APP)?
             .query("delete from runtime_timers")
             .statement()
@@ -524,6 +572,7 @@ impl Timers {
     /// Pending callbacks of replaced processes go to the process replacing
     /// them.
     pub async fn transfer_owner(&self, from: &[String], to: &str) -> laravel::Result<()> {
+        let _mutation = self.mutate().await;
         let moved: Vec<Saved> = {
             let mut state = lock(&self.state);
             state
@@ -553,6 +602,7 @@ impl Timers {
     }
 
     pub async fn pause(&self, timer_id: &str) -> laravel::Result<()> {
+        let _mutation = self.mutate().await;
         let saved = {
             let mut state = lock(&self.state);
             let Some(entry) = state
@@ -578,6 +628,7 @@ impl Timers {
     }
 
     pub async fn resume(&self, timer_id: &str) -> laravel::Result<()> {
+        let _mutation = self.mutate().await;
         let saved = {
             let mut state = lock(&self.state);
             let Some(entry) = state
@@ -834,6 +885,7 @@ impl Timers {
     }
 
     async fn register(&self, saved: Saved) -> laravel::Result<Timer> {
+        let _mutation = self.mutate().await;
         persist(&saved).await?;
         self.publish(saved).await
     }
@@ -848,6 +900,7 @@ impl Timers {
 
     /// Forgets a timer; false when it was already gone.
     async fn remove(&self, timer_id: &str) -> laravel::Result<bool> {
+        let _mutation = self.mutate().await;
         forget(timer_id).await?;
         let removed = {
             let mut state = lock(&self.state);
@@ -866,6 +919,7 @@ impl Timers {
     /// Forgets a timer that is due, unless it was paused or removed since
     /// it was checked; false then.
     async fn consume(&self, timer_id: &str) -> laravel::Result<bool> {
+        let _mutation = self.mutate().await;
         let consumed = {
             let mut state = lock(&self.state);
             let before = state.timers.len();
@@ -882,6 +936,7 @@ impl Timers {
     }
 
     async fn update_seen(&self, saved: &Saved) -> laravel::Result<()> {
+        let _mutation = self.mutate().await;
         let updated = {
             let mut state = lock(&self.state);
             let Some(entry) = state
