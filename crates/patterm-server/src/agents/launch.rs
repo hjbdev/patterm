@@ -198,7 +198,14 @@ fn assemble(
                     .clone()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 resume: resume_id.is_some(),
-                mcp_config: helper.claude_config(files).map_err(io)?,
+                // The user's MCP servers join here once the hub's
+                // `mcp::external::delivery::launch_entries` lands (M7):
+                // Claude's beside `patterm`, agy's appended to
+                // `mcp_servers`, Codex's to `config` and `env`, and
+                // OpenCode's as its `mcp_servers`.
+                mcp_config: helper
+                    .claude_config(files, serde_json::Map::new())
+                    .map_err(io)?,
                 context,
                 settings: None,
                 // The assistant and bots get their memory before each prompt.

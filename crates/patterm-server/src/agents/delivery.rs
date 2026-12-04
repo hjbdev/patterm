@@ -108,17 +108,24 @@ impl Helper {
         })
     }
 
-    /// Claude's `--mcp-config` file, written owner-only beside the identity.
-    pub fn claude_config(&self, files: &SessionFiles) -> std::io::Result<PathBuf> {
-        let config = json!({
-            "mcpServers": {
-                "patterm": {
-                    "command": self.binary.to_string_lossy(),
-                    "args": [],
-                    "env": self.env(&files.identity_file()),
-                }
-            }
-        });
+    /// Claude's `--mcp-config` file, written owner-only beside the identity:
+    /// Patterm's server, then the user's (`external`, already in Claude's
+    /// form behind Patterm's shims). Patterm's own entry always wins.
+    pub fn claude_config(
+        &self,
+        files: &SessionFiles,
+        external: serde_json::Map<String, Value>,
+    ) -> std::io::Result<PathBuf> {
+        let mut servers = external;
+        servers.insert(
+            "patterm".to_owned(),
+            json!({
+                "command": self.binary.to_string_lossy(),
+                "args": [],
+                "env": self.env(&files.identity_file()),
+            }),
+        );
+        let config = json!({ "mcpServers": servers });
         let path = files.dir.join("mcp.json");
         replace_private(&path, serde_json::to_string_pretty(&config)?.as_bytes())?;
         Ok(path)
