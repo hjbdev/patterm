@@ -15,7 +15,7 @@ let reads = 0;
 async function load(): Promise<void> {
   const read = ++reads;
   try {
-    const next = await topicRead('updates', ['settings_updates_get'], updatesApi.state);
+    const next = await topicRead('updates', ['settings_updates_get'], () => updatesApi.state());
     if (read === reads) state.value = next;
   }
   catch { /* A failed read keeps the last state; the next announcement retries. */ }
