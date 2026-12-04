@@ -31,6 +31,21 @@ pub enum Action {
     },
     DeleteConversation(String),
     DeleteProjectHistory(String),
+    /// Internal: confirm an alert's tenant and insert it in order with
+    /// history mutations, without exposing a new owner tool.
+    AdmitAlert(AlertAdmission),
+}
+
+/// The alert facts needed for an admission job. Attribution is computed
+/// outside the queue; this job only re-reads the project and inserts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertAdmission {
+    pub conversation_id: String,
+    /// The project the cached attribution named, including `None`.
+    pub project_id: Option<String>,
+    pub dedupe_key: String,
+    pub harness: String,
+    pub body: String,
 }
 
 impl Action {
@@ -40,6 +55,7 @@ impl Action {
             Self::ResetImports { .. } => "reset_imports",
             Self::DeleteConversation(_) => "delete_conversation",
             Self::DeleteProjectHistory(_) => "delete_project_history",
+            Self::AdmitAlert(_) => "admit_alert",
         }
     }
 
@@ -461,6 +477,10 @@ impl ImportQueue {
                 forget_usage_history().await;
                 Ok(json!({ "deletedConversations": deleted }))
             }
+            Action::AdmitAlert(admission) => crate::usage::alerts::admit(history, admission)
+                .await
+                .map(|raised| json!({ "raised": raised }))
+                .map_err(|error| error.to_string()),
         }
     }
 

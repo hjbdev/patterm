@@ -16,7 +16,7 @@ use patterm_history::{History, HistoryWatcher, ImportRequest, Options, Trigger, 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-pub use queue::{Action, ImportQueue};
+pub use queue::{Action, AlertAdmission, ImportQueue};
 pub use semantic::Semantic;
 
 /// The first import waits this long, so startup isn't competing with it.
@@ -98,7 +98,11 @@ impl HistoryService {
         let woken = semantic.clone();
         let (queue, worker) = ImportQueue::start(
             history.clone(),
-            Arc::new(move |_action, _result| woken.wake()),
+            Arc::new(move |action, _result| {
+                if !matches!(action, Action::AdmitAlert(_)) {
+                    woken.wake();
+                }
+            }),
         );
         let mut tasks = vec![worker, laravel::task::spawn(semantic.clone().run())];
         let (stopping, _) = watch::channel(false);

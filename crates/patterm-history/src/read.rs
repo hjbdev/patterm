@@ -363,6 +363,15 @@ pub struct Reader {
     redactor: Arc<Redactor>,
 }
 
+/// A conversation's current tenant and display label, without its messages or
+/// other columns, for bounded admission checks.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ConversationIdentity {
+    pub project_id: Option<String>,
+    /// The session's title when it has one, else the native title.
+    pub title: Option<String>,
+}
+
 impl Reader {
     pub(crate) fn new(
         pool: SqlitePool,
@@ -387,15 +396,19 @@ impl Reader {
         Ok(snapshot)
     }
 
-    /// A conversation's current project only, with no message count or other
-    /// columns. Bounded so admission never waits behind a long search.
-    pub async fn conversation_project(&self, id: &str) -> Result<Option<Option<String>>> {
+    /// A conversation's current project and display title only. Bounded so
+    /// admission never waits behind a long search.
+    pub async fn conversation_identity(&self, id: &str) -> Result<Option<ConversationIdentity>> {
         let lookup = async {
             let mut connection = self.pool.acquire().await?;
-            sqlx::query_scalar("select project_id from conversations where id = ?")
-                .bind(id)
-                .fetch_optional(&mut *connection)
-                .await
+            sqlx::query_as(
+                "select project_id,
+                   case when session_title <> '' then session_title else title end as title
+                 from conversations where id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *connection)
+            .await
         };
         match tokio::time::timeout(PROJECT_LOOKUP_TIMEOUT, lookup).await {
             Ok(result) => Ok(result?),

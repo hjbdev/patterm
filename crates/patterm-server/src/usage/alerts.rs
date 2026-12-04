@@ -1,7 +1,6 @@
 //! Runaway quota alerts, from TypeScript `UsageAlertService`: tells the owner
 //! once per thread and weekly window when one thread burns a quota fast.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use patterm_protocol::usage::{QuotaThread, UsageLimit, UsagePlanSettings};
 use super::time::{now_ms, parse_ms};
 use crate::agent_messages::AgentMessages;
 use crate::database::APP;
-use crate::history::HistoryService;
+use crate::history::{Action, AlertAdmission, HistoryService, ImportQueue};
 use crate::notifications::{self, Dedupe, Raise, Raised};
 use crate::settings;
 
@@ -65,26 +64,26 @@ async fn check_once() -> laravel::Result<usize> {
     if !settings::read::<UsagePlanSettings>().await?.runaway_alerts {
         return Ok(0);
     }
-    let history = match laravel::resolve::<HistoryService>().await {
-        Ok(service) => service.get().ok().map(|running| running.history.clone()),
+    let queue = match laravel::resolve::<HistoryService>().await {
+        Ok(service) => service.get().ok().map(|running| running.queue.clone()),
         Err(_) => None,
     };
-    // Attribution lives in history; without it there is nothing to qualify.
-    let Some(history) = history else {
+    // Attribution lives in history; without its queue there is nothing to
+    // qualify or admit in order.
+    let Some(queue) = queue else {
         return Ok(0);
     };
     let usage = laravel::resolve::<crate::usage::Usage>().await?;
     let now = now_ms();
     let limits = usage.current_limits(now).await?;
-    check_limits(&limits, now, history).await
+    check_limits(&limits, now, queue).await
 }
 
 async fn check_limits(
     limits: &[UsageLimit],
     now: i64,
-    history: Arc<History>,
+    queue: ImportQueue,
 ) -> laravel::Result<usize> {
-    let messages = laravel::resolve::<AgentMessages>().await?;
     let mut raised = 0;
     for limit in limits {
         let Some(history_window) = limit.history.as_ref() else {
@@ -100,59 +99,72 @@ async fn check_limits(
             let Some(reason) = runaway(thread, now) else {
                 continue;
             };
-            // Compare the fresh history row with the cached attribution. A
-            // later import can link an unlinked thread, or move it, without
-            // changing its usage rows or the cache marker.
-            let fresh = match history
-                .reader()
-                .conversation_project(&thread.conversation_id)
-                .await
-            {
-                Ok(Some(project)) => project,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::debug!(%error, conversation = %thread.conversation_id, "a runaway alert's conversation could not be checked");
-                    continue;
-                }
+            let admission = AlertAdmission {
+                conversation_id: thread.conversation_id.clone(),
+                project_id: thread.project_id.clone(),
+                dedupe_key: dedupe_key(limit, &history_window.start, thread),
+                harness: limit.harness.clone(),
+                body: describe(limit, thread, reason, now),
             };
-            if fresh.as_deref() != thread.project_id.as_deref() {
-                continue;
-            }
-            let key = dedupe_key(limit, &history_window.start, thread);
-            let project_id = fresh;
-            let admitted = admission(project_id.clone(), key.clone());
-            let title = title(limit, thread);
-            let body = describe(limit, thread, reason, now);
-            let mut input = Raise::new(NotificationSource::System, NotificationKind::Attention);
-            input.project_id = project_id.as_deref();
-            input.urgency = Some(NotificationUrgency::Normal);
-            input.title = Some(&title);
-            input.body = Some(&body);
-            input.dedupe = Dedupe::Key(key);
-            let admit = move || Box::pin(admitted) as BoxFuture<'static, laravel::Result<bool>>;
-            let outcome = match notifications::raise_admitted(&messages, input, admit).await {
+            let outcome = match queue.run_now(Action::AdmitAlert(admission)).await {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    // A project deleted after commit can cascade the record
-                    // before it is read back; other candidates still run.
-                    tracing::debug!(%error, harness = %limit.harness, "a runaway usage alert could not be raised");
+                    // A vanished tenant or a busy writer affects only this
+                    // candidate; the rest of the sweep still runs.
+                    tracing::debug!(%error, harness = %limit.harness, "a runaway usage alert could not be admitted");
                     continue;
                 }
             };
-            if matches!(outcome, Raised::Suppressed | Raised::RoutedToParent { .. }) {
-                continue;
+            if outcome["raised"].as_bool() == Some(true) {
+                raised += 1;
             }
-            raised += 1;
         }
     }
     Ok(raised)
+}
+
+/// Runs inside the history queue, so a relink or deletion cannot interleave
+/// between the fresh project read and the notification insert.
+pub(crate) async fn admit(history: &History, admission: &AlertAdmission) -> laravel::Result<bool> {
+    // Compare fresh history with the attribution computed outside the queue.
+    // A later import can link an unlinked thread, or move it, without changing
+    // its usage rows or the cache marker.
+    let identity = match history
+        .reader()
+        .conversation_identity(&admission.conversation_id)
+        .await
+    {
+        Ok(Some(identity)) => identity,
+        Ok(None) => return Ok(false),
+        Err(error) => {
+            tracing::debug!(%error, conversation = %admission.conversation_id, "a runaway alert's conversation could not be checked");
+            return Ok(false);
+        }
+    };
+    if identity.project_id.as_deref() != admission.project_id.as_deref() {
+        return Ok(false);
+    }
+    let messages = laravel::resolve::<AgentMessages>().await?;
+    let title = title(&admission.harness, identity.title.as_deref());
+    let mut input = Raise::new(NotificationSource::System, NotificationKind::Attention);
+    input.project_id = identity.project_id.as_deref();
+    input.urgency = Some(NotificationUrgency::Normal);
+    input.title = Some(&title);
+    input.body = Some(&admission.body);
+    input.dedupe = Dedupe::Key(admission.dedupe_key.clone());
+    let guard = admission_guard(identity.project_id.clone(), admission.dedupe_key.clone());
+    let admit = move || Box::pin(guard) as BoxFuture<'static, laravel::Result<bool>>;
+    Ok(!matches!(
+        notifications::raise_admitted(&messages, input, admit).await?,
+        Raised::Suppressed | Raised::RoutedToParent { .. }
+    ))
 }
 
 /// The alert's tenant, dedupe and opt-in, checked on the writer transaction
 /// that inserts it. Fresh history has already confirmed the project; a
 /// scoped project deleted since is skipped rather than becoming a global
 /// notice.
-async fn admission(project: Option<String>, key: String) -> laravel::Result<bool> {
+async fn admission_guard(project: Option<String>, key: String) -> laravel::Result<bool> {
     if !settings::read_on::<UsagePlanSettings>(APP)
         .await?
         .runaway_alerts
@@ -205,17 +217,12 @@ fn provider_name(harness: &str) -> &str {
     }
 }
 
-fn title(limit: &UsageLimit, thread: &QuotaThread) -> String {
-    let thread = thread
-        .title
-        .as_deref()
+fn title(harness: &str, thread_title: Option<&str>) -> String {
+    let thread = thread_title
         .map(str::trim)
         .filter(|title| !title.is_empty())
         .unwrap_or("A thread");
-    format!(
-        "{thread} is using {} quota fast",
-        provider_name(&limit.harness)
-    )
+    format!("{thread} is using {} quota fast", provider_name(harness))
 }
 
 fn describe(limit: &UsageLimit, thread: &QuotaThread, reason: Reason, now: i64) -> String {
