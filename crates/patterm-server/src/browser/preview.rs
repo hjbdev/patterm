@@ -43,14 +43,23 @@ pub struct Preview {
     pub console: Vec<ConsoleMessage>,
 }
 
+const STOPPING: &str = "Patterm is shutting down";
+
 /// Draws `html`, already prepared with the theme and bootstrap, `width`
-/// pixels wide. The service owns the capture, so a caller that gives up
-/// never leaves its Chrome or profile behind.
+/// pixels wide. A preview waits for a slot as part of its caller, so one
+/// whose caller gives up leaves the queue; once admitted, the service owns
+/// the capture, so its Chrome and profile never outlive it.
 pub async fn capture(html: String, width: u32) -> Result<Preview, String> {
+    let browsers = laravel::resolve::<Browsers>()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut stop = browsers.stop.subscribe();
+    let slot = tokio::select! {
+        _ = stop.wait_for(|stopped| *stopped) => return Err(STOPPING.to_owned()),
+        slot = SLOTS.acquire() => slot.map_err(|_| STOPPING.to_owned())?,
+    };
     laravel::task::spawn(async move {
-        let browsers = laravel::resolve::<Browsers>()
-            .await
-            .map_err(|error| error.to_string())?;
+        let _slot = slot;
         capture_owned(&browsers, &html, width).await
     })
     .await
@@ -58,13 +67,7 @@ pub async fn capture(html: String, width: u32) -> Result<Preview, String> {
 }
 
 async fn capture_owned(browsers: &Browsers, html: &str, width: u32) -> Result<Preview, String> {
-    const STOPPING: &str = "Patterm is shutting down";
     let mut stop = browsers.stop.subscribe();
-    // A preview waiting for a slot gives up when Patterm stops.
-    let _slot = tokio::select! {
-        _ = stop.wait_for(|stopped| *stopped) => return Err(STOPPING.to_owned()),
-        slot = SLOTS.acquire() => slot.map_err(|_| STOPPING.to_owned())?,
-    };
     let _previewing = Previewing::new(browsers);
     if browsers.disposed.load(std::sync::atomic::Ordering::Acquire) {
         return Err(STOPPING.to_owned());
