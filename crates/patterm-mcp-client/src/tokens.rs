@@ -1,0 +1,468 @@
+//! The one place that hands out bearer tokens and refreshes them. The hub,
+//! the HTTP proxy and the bridge helpers all ask [`Tokens::headers`], so a
+//! public client's rotating refresh token is only ever used once.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Value};
+
+use crate::config::{Auth, ServerConfig, ServerSource};
+use crate::credentials::{CredentialRecord, CredentialStore};
+use crate::error::Error;
+use crate::wire::{self, Discovery, Object, TokenError};
+
+/// Refresh a minute early so a token doesn't expire mid-request.
+const EXPIRY_MARGIN_MS: i64 = 60_000;
+
+/// Milliseconds since the Unix epoch. Tests swap it to move time.
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+/// Called with a server's ID when its sign-in state changes, so the server
+/// can refresh Settings and reset the hub's client.
+pub type ChangeHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct TokensOptions {
+    pub on_changed: Option<ChangeHook>,
+    pub clock: Option<Clock>,
+}
+
+/// State shared by [`Tokens`] and sign-in.
+pub(crate) struct Core {
+    pub store: Arc<dyn CredentialStore>,
+    pub servers: Arc<dyn ServerSource>,
+    pub http: reqwest::Client,
+    clock: Clock,
+    on_changed: Option<ChangeHook>,
+    refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+fn lock_for(
+    locks: &Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    server_id: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.entry(server_id.to_owned()).or_default().clone()
+}
+
+/// A remote server that signs in with OAuth.
+pub(crate) struct OAuthServer {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub scopes: Option<String>,
+}
+
+impl Core {
+    pub fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
+    pub fn changed(&self, server_id: &str) {
+        if let Some(hook) = &self.on_changed {
+            hook(server_id);
+        }
+    }
+
+    pub async fn server(&self, server_id: &str) -> Result<ServerConfig, Error> {
+        self.servers
+            .server(server_id)
+            .await
+            .ok_or_else(|| Error::UnknownServer(server_id.to_owned()))
+    }
+
+    pub async fn oauth_server(&self, server_id: &str) -> Result<OAuthServer, Error> {
+        let server = self.server(server_id).await?;
+        oauth_server(&server).ok_or(Error::NotOAuth(server.name))
+    }
+
+    pub async fn record(&self, server_id: &str) -> Result<CredentialRecord, Error> {
+        Ok(self.store.load(server_id).await?.unwrap_or_default())
+    }
+
+    /// Read, change and write the record as one step, as TypeScript's
+    /// synchronous `writeCredentials` was.
+    pub async fn update(
+        &self,
+        server_id: &str,
+        change: impl FnOnce(&mut CredentialRecord),
+    ) -> Result<(), Error> {
+        let lock = lock_for(&self.write_locks, server_id);
+        let _guard = lock.lock().await;
+        let mut record = self.record(server_id).await?;
+        change(&mut record);
+        self.store.save(server_id, &record).await?;
+        Ok(())
+    }
+
+    /// The client to authenticate as: a configured one, else the saved
+    /// registration when it was made for this redirect and issuer. With
+    /// `fresh_cimd`, a saved URL-based client ID other than the one Patterm
+    /// would use now is dropped, so a changed metadata URL re-registers.
+    pub async fn client_information(
+        &self,
+        server: &OAuthServer,
+        record: &CredentialRecord,
+        redirect_uri: &str,
+        issuer: &str,
+        fresh_cimd: Option<Option<&str>>,
+    ) -> Result<Option<Object>, Error> {
+        if let Some(client_id) = &server.client_id {
+            let mut client = Map::new();
+            client.insert("client_id".to_owned(), Value::String(client_id.clone()));
+            if let Some(secret) = &server.client_secret {
+                client.insert("client_secret".to_owned(), Value::String(secret.clone()));
+            }
+            return Ok(Some(client));
+        }
+        if record.redirect_uri.as_deref() != Some(redirect_uri) {
+            return Ok(None);
+        }
+        let Some(mut client) = record
+            .client_information
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let client_id = client
+            .get("client_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(eligible) = fresh_cimd
+            && wire::is_https_url(client_id)
+            && Some(client_id) != eligible
+        {
+            return Ok(None);
+        }
+        match client.get("issuer").and_then(Value::as_str) {
+            Some(saved) if !issuers_match(saved, issuer) => return Ok(None),
+            Some(_) => {}
+            None => {
+                client.insert("issuer".to_owned(), Value::String(issuer.to_owned()));
+                let saved = Value::Object(client.clone());
+                let redirect = redirect_uri.to_owned();
+                self.update(&server.id, move |record| {
+                    record.client_information = Some(saved);
+                    record.redirect_uri = Some(redirect);
+                })
+                .await?;
+            }
+        }
+        Ok(Some(client))
+    }
+
+    /// Stores a token response as TypeScript did: the response, `issuer`,
+    /// and `expires_at` when the server gave a lifetime.
+    pub async fn save_tokens(
+        &self,
+        server_id: &str,
+        redirect_uri: &str,
+        previous_refresh_token: Option<String>,
+        response: Object,
+        issuer: &str,
+    ) -> Result<(), Error> {
+        let mut tokens = Map::new();
+        // A refresh response may omit the refresh token; the old one stays.
+        if let Some(refresh) = previous_refresh_token {
+            tokens.insert("refresh_token".to_owned(), Value::String(refresh));
+        }
+        tokens.extend(response);
+        tokens.insert("issuer".to_owned(), Value::String(issuer.to_owned()));
+        if let Some(lifetime) = tokens.get("expires_in").and_then(Value::as_f64) {
+            let at = self.now() as f64 + lifetime * 1000.0;
+            let at = if at.fract() == 0.0 {
+                Value::from(at as i64)
+            } else {
+                serde_json::Number::from_f64(at).map_or(Value::Null, Value::Number)
+            };
+            tokens.insert("expires_at".to_owned(), at);
+        }
+        let tokens = Value::Object(tokens);
+        let redirect = redirect_uri.to_owned();
+        self.update(server_id, move |record| {
+            record.tokens = Some(tokens);
+            record.redirect_uri = Some(redirect);
+        })
+        .await
+    }
+
+    /// The saved discovery, filled in where it lacks metadata, or fresh
+    /// discovery when there is none. Saved again if it changed.
+    pub async fn discovery(
+        &self,
+        server: &OAuthServer,
+        record: &CredentialRecord,
+    ) -> Result<Discovery, wire::OAuthFailure> {
+        let cached = record
+            .discovery_state
+            .as_ref()
+            .and_then(Discovery::from_json);
+        let (discovery, changed) = match cached {
+            Some(mut discovery) => {
+                let changed =
+                    wire::complete_discovery(&self.http, &server.url, &mut discovery).await?;
+                (discovery, changed)
+            }
+            None => (wire::discover(&self.http, &server.url, None).await?, true),
+        };
+        if changed {
+            let state = discovery.to_json();
+            // Discovery is a cache; a failed write just means doing it again.
+            let _ = self
+                .update(&server.id, move |record| {
+                    record.discovery_state = Some(state)
+                })
+                .await;
+        }
+        Ok(discovery)
+    }
+}
+
+pub(crate) fn oauth_server(server: &ServerConfig) -> Option<OAuthServer> {
+    let (url, headers, auth) = server.http()?;
+    let Auth::Oauth {
+        client_id,
+        client_secret,
+        scopes,
+    } = auth
+    else {
+        return None;
+    };
+    let present = |value: &Option<String>| value.clone().filter(|value| !value.trim().is_empty());
+    Some(OAuthServer {
+        id: server.id.clone(),
+        name: server.name.clone(),
+        url: url.to_owned(),
+        headers: headers.clone(),
+        client_id: present(client_id),
+        client_secret: present(client_secret),
+        scopes: present(scopes),
+    })
+}
+
+/// SEP-2352's issuer comparison, which tolerates one trailing slash.
+pub(crate) fn issuers_match(a: &str, b: &str) -> bool {
+    a == b || a.strip_suffix('/') == Some(b) || b.strip_suffix('/') == Some(a)
+}
+
+/// Why a refresh didn't produce a token.
+#[derive(Debug)]
+enum RefreshFailure {
+    /// Nothing to refresh with, or the saved state belongs to another
+    /// authorization server: the person has to sign in.
+    SignInRequired,
+    /// The server refused the refresh token (`invalid_grant`).
+    GrantRejected,
+    /// The server no longer knows the client.
+    ClientRejected,
+    /// Anything else, including network failures and server errors. The
+    /// tokens stay, so the next request tries again.
+    Transient,
+}
+
+/// Hands out request headers for remote servers and keeps their tokens
+/// fresh. Cheap to clone; clones share one coordinator.
+#[derive(Clone)]
+pub struct Tokens {
+    pub(crate) core: Arc<Core>,
+}
+
+impl Tokens {
+    pub fn new(store: Arc<dyn CredentialStore>, servers: Arc<dyn ServerSource>) -> Self {
+        Self::with_options(store, servers, TokensOptions::default())
+    }
+
+    pub fn with_options(
+        store: Arc<dyn CredentialStore>,
+        servers: Arc<dyn ServerSource>,
+        options: TokensOptions,
+    ) -> Self {
+        let clock = options.clock.unwrap_or_else(|| {
+            Arc::new(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_millis() as i64)
+            })
+        });
+        Self {
+            core: Arc::new(Core {
+                store,
+                servers,
+                http: wire::http_client(),
+                clock,
+                on_changed: options.on_changed,
+                refresh_locks: Mutex::default(),
+                write_locks: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Headers for one request to a remote server: its static headers plus
+    /// `Authorization: Bearer` with a current token. Pass `rejected` with a
+    /// bearer token the server just refused (401) to get a refreshed one;
+    /// if another request already replaced it, the new token comes back
+    /// without another exchange. Without a token the headers carry no
+    /// `Authorization`, so the server's own 401 tells the harness to sign
+    /// in.
+    pub async fn headers(
+        &self,
+        server_id: &str,
+        rejected: Option<&str>,
+    ) -> Result<BTreeMap<String, String>, Error> {
+        let server = self.core.server(server_id).await?;
+        let Some((_, headers, auth)) = server.http() else {
+            return Err(Error::NotRemote(server.name));
+        };
+        let mut headers = headers.clone();
+        if !matches!(auth, Auth::Oauth { .. }) {
+            return Ok(headers);
+        }
+        let mut record = self.core.record(server_id).await?;
+        if let Some(token) = record.access_token().map(str::to_owned) {
+            let now = self.core.now();
+            let expired = |margin: i64| record.expires_at().is_some_and(|at| at - margin <= now);
+            if rejected == Some(token.as_str()) || expired(0) {
+                self.refresh(&server, &token).await;
+                record = self.core.record(server_id).await?;
+            } else if expired(EXPIRY_MARGIN_MS) {
+                // Still valid: refresh behind it rather than stall a harness.
+                let this = self.clone();
+                tokio::spawn(async move { this.refresh(&server, &token).await });
+            }
+        }
+        if let Some(token) = record.access_token() {
+            headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
+        }
+        Ok(headers)
+    }
+
+    /// Refreshes unless the token has already changed from `seen`. One
+    /// refresh per server at a time; whoever waits re-reads afterwards and
+    /// finds the new token.
+    async fn refresh(&self, server: &ServerConfig, seen: &str) {
+        let lock = lock_for(&self.core.refresh_locks, &server.id);
+        let _guard = lock.lock().await;
+        let record = match self.core.record(&server.id).await {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(server_id = %server.id, %error, "could not read MCP credentials");
+                return;
+            }
+        };
+        if record.access_token() != Some(seen) {
+            return;
+        }
+        let Some(oauth) = oauth_server(server) else {
+            return;
+        };
+        let outcome = self.exchange_refresh(&oauth, &record).await;
+        let failure = match outcome {
+            Ok(()) => return,
+            Err(failure) => failure,
+        };
+        // Only the classification is logged: refresh errors can echo
+        // provider text and URLs.
+        tracing::warn!(server_id = %server.id, outcome = ?failure, "MCP token refresh failed");
+        let cleared = match failure {
+            RefreshFailure::GrantRejected => {
+                self.core
+                    .update(&server.id, |record| record.tokens = None)
+                    .await
+            }
+            RefreshFailure::ClientRejected => {
+                self.core
+                    .update(&server.id, |record| {
+                        record.client_information = None;
+                        record.tokens = None;
+                    })
+                    .await
+            }
+            RefreshFailure::SignInRequired | RefreshFailure::Transient => Ok(()),
+        };
+        if let Err(error) = cleared {
+            tracing::warn!(server_id = %server.id, %error, "could not clear rejected MCP credentials");
+        }
+        self.core.changed(&server.id);
+    }
+
+    async fn exchange_refresh(
+        &self,
+        server: &OAuthServer,
+        record: &CredentialRecord,
+    ) -> Result<(), RefreshFailure> {
+        // Only a completed sign-in leaves a redirect behind.
+        let Some(redirect_uri) = record.redirect_uri.clone() else {
+            return Err(RefreshFailure::SignInRequired);
+        };
+        let discovery = self
+            .core
+            .discovery(server, record)
+            .await
+            .map_err(|_| RefreshFailure::Transient)?;
+        let issuer = discovery.issuer();
+        let resource =
+            wire::resource(&server.url, &discovery).map_err(|_| RefreshFailure::Transient)?;
+        let client = self
+            .core
+            .client_information(server, record, &redirect_uri, &issuer, None)
+            .await
+            .map_err(|_| RefreshFailure::Transient)?
+            .ok_or(RefreshFailure::SignInRequired)?;
+        let tokens = record.tokens.as_ref().and_then(Value::as_object);
+        if let Some(saved) = tokens
+            .and_then(|tokens| tokens.get("issuer"))
+            .and_then(Value::as_str)
+            && !issuers_match(saved, &issuer)
+        {
+            return Err(RefreshFailure::SignInRequired);
+        }
+        let refresh_token = tokens
+            .and_then(|tokens| tokens.get("refresh_token"))
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .ok_or(RefreshFailure::SignInRequired)?
+            .to_owned();
+        let params = vec![
+            ("grant_type", "refresh_token".to_owned()),
+            ("refresh_token", refresh_token.clone()),
+        ];
+        let response = wire::token_request(
+            &self.core.http,
+            &discovery,
+            &client,
+            params,
+            resource.as_deref(),
+        )
+        .await
+        .map_err(|error| match error {
+            TokenError::OAuth { code, .. } if code == "invalid_grant" => {
+                RefreshFailure::GrantRejected
+            }
+            TokenError::OAuth { code, .. }
+                if code == "invalid_client" || code == "unauthorized_client" =>
+            {
+                RefreshFailure::ClientRejected
+            }
+            _ => RefreshFailure::Transient,
+        })?;
+        self.core
+            .save_tokens(
+                &server.id,
+                &redirect_uri,
+                Some(refresh_token),
+                response,
+                &issuer,
+            )
+            .await
+            .map_err(|_| RefreshFailure::Transient)
+    }
+}

@@ -1,0 +1,359 @@
+//! Connections to one server through rmcp: Streamable HTTP with Patterm's
+//! headers, or a stdio child.
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::stream::BoxStream;
+use reqwest::header::{HeaderName, HeaderValue};
+use rmcp::model::ClientJsonRpcMessage;
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::auth::AuthError;
+use rmcp::transport::streamable_http_client::{
+    SseError, StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
+    StreamableHttpPostResponse, StreamableHttpResponseLimits,
+};
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::{ClientHandler, ServiceExt as _};
+use sse_stream::Sse;
+use tokio::io::AsyncReadExt as _;
+
+use crate::config::{ServerConfig, Transport};
+use crate::error::Error;
+use crate::tokens::Tokens;
+
+/// How long `initialize` may take, as in TypeScript.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The largest JSON response or SSE event accepted from a server. rmcp's
+/// default, set here so a change upstream can't move it.
+pub const RESPONSE_CAP: usize = 16 * 1024 * 1024;
+/// Characters of a stdio server's stderr kept for connection errors.
+const STDERR_TAIL: usize = 2000;
+
+/// Headers rmcp sets itself and refuses from callers.
+const RESERVED: &[&str] = &["accept", "mcp-session-id", "last-event-id"];
+
+#[derive(Clone, Debug)]
+pub struct ConnectOptions {
+    /// The environment stdio servers start from, before their own. `None`
+    /// means this process's.
+    pub env: Option<BTreeMap<String, String>>,
+    pub timeout: Duration,
+}
+
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self {
+            env: None,
+            timeout: CONNECT_TIMEOUT,
+        }
+    }
+}
+
+type HttpError = StreamableHttpError<reqwest::Error>;
+
+/// rmcp's reqwest client with Patterm's headers on every request. On any
+/// 401, bare or with a challenge, it asks [`Tokens`] again with the refused
+/// bearer and retries once, only if that produced a different one.
+#[derive(Clone)]
+pub(crate) struct AuthorisedHttp {
+    http: reqwest::Client,
+    tokens: Tokens,
+    server_id: Arc<str>,
+}
+
+impl AuthorisedHttp {
+    pub fn new(tokens: Tokens, server_id: &str) -> Self {
+        let http = reqwest::Client::builder()
+            // A redirect could carry the bearer to another host.
+            .redirect(reqwest::redirect::Policy::none())
+            // rmcp's default: reusing a half-read connection stalls on
+            // delayed ACKs.
+            .pool_max_idle_per_host(0)
+            .no_proxy()
+            .build()
+            .unwrap_or_default();
+        Self {
+            http,
+            tokens,
+            server_id: server_id.into(),
+        }
+    }
+
+    async fn headers(&self, rejected: Option<&str>) -> Result<BTreeMap<String, String>, HttpError> {
+        self.tokens
+            .headers(&self.server_id, rejected)
+            .await
+            .map_err(|error| HttpError::Auth(AuthError::InternalError(error.to_string())))
+    }
+
+    async fn authorised<T, F, Fut>(&self, send: F) -> Result<T, HttpError>
+    where
+        F: Fn(HashMap<HeaderName, HeaderValue>) -> Fut,
+        Fut: Future<Output = Result<T, HttpError>>,
+    {
+        let headers = self.headers(None).await?;
+        let sent = bearer(&headers);
+        let result = send(header_map(&headers)).await;
+        if let Some(token) = sent.as_deref()
+            && unauthorised(&result)
+        {
+            let next = self.headers(Some(token)).await?;
+            if bearer(&next).is_some_and(|next| next != token) {
+                return send(header_map(&next)).await;
+            }
+        }
+        result
+    }
+}
+
+fn bearer(headers: &BTreeMap<String, String>) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, value)| {
+            let (scheme, token) = value.split_once(' ')?;
+            scheme
+                .eq_ignore_ascii_case("bearer")
+                .then(|| token.trim().to_owned())
+        })
+}
+
+fn header_map(headers: &BTreeMap<String, String>) -> HashMap<HeaderName, HeaderValue> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            !RESERVED
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        })
+        .filter_map(|(name, value)| {
+            let parsed = HeaderName::try_from(name.as_str())
+                .ok()
+                .zip(HeaderValue::try_from(value.as_str()).ok());
+            if parsed.is_none() {
+                // The name only: values can be credentials.
+                tracing::debug!(header = %name, "skipping an MCP header that isn't valid HTTP");
+            }
+            parsed
+        })
+        .collect()
+}
+
+/// rmcp reports a 401 three ways: with a challenge, as an unexpected
+/// response on POST, or as a status error on GET.
+fn unauthorised<T>(result: &Result<T, HttpError>) -> bool {
+    match result {
+        Err(HttpError::AuthRequired(_)) => true,
+        Err(HttpError::UnexpectedServerResponse(message)) => message.starts_with("HTTP 401 "),
+        Err(HttpError::Client(error)) => error.status() == Some(reqwest::StatusCode::UNAUTHORIZED),
+        _ => false,
+    }
+}
+
+impl StreamableHttpClient for AuthorisedHttp {
+    type Error = reqwest::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        _auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, HttpError> {
+        self.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            None,
+            custom_headers,
+            response_limits(),
+        )
+        .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        _auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> Result<StreamableHttpPostResponse, HttpError> {
+        self.authorised(|mut headers| {
+            headers.extend(custom_headers.clone());
+            self.http.post_message_with_response_limits(
+                uri.clone(),
+                message.clone(),
+                session_id.clone(),
+                None,
+                headers,
+                limits,
+            )
+        })
+        .await
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        _auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), HttpError> {
+        self.authorised(|mut headers| {
+            headers.extend(custom_headers.clone());
+            self.http
+                .delete_session(uri.clone(), session_id.clone(), None, headers)
+        })
+        .await
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        _auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, HttpError> {
+        self.get_stream_with_max_sse_event_size(
+            uri,
+            session_id,
+            last_event_id,
+            None,
+            custom_headers,
+            RESPONSE_CAP,
+        )
+        .await
+    }
+
+    async fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        _auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, HttpError> {
+        self.authorised(|mut headers| {
+            headers.extend(custom_headers.clone());
+            self.http.get_stream_with_max_sse_event_size(
+                uri.clone(),
+                session_id.clone(),
+                last_event_id.clone(),
+                None,
+                headers,
+                max_sse_event_size,
+            )
+        })
+        .await
+    }
+}
+
+fn response_limits() -> StreamableHttpResponseLimits {
+    let mut limits = StreamableHttpResponseLimits::default();
+    limits.max_json_response_size = RESPONSE_CAP;
+    limits.max_sse_event_size = RESPONSE_CAP;
+    limits
+}
+
+/// The Streamable HTTP settings Patterm pins. A 404 on a session fails the
+/// request: rmcp would otherwise start a new session and replay the POST,
+/// which could run a tool twice.
+pub(crate) fn http_config(url: &str) -> StreamableHttpClientTransportConfig {
+    StreamableHttpClientTransportConfig::with_uri(url)
+        .reinit_on_expired_session(false)
+        .max_json_response_size(RESPONSE_CAP)
+        .max_sse_event_size(RESPONSE_CAP)
+}
+
+/// Connects to a server and completes `initialize` within the deadline.
+/// Dropping the returned service closes the connection.
+pub async fn connect<H: ClientHandler>(
+    server: &ServerConfig,
+    tokens: &Tokens,
+    handler: H,
+    options: &ConnectOptions,
+) -> Result<RunningService<RoleClient, H>, Error> {
+    if !server.enabled {
+        return Err(Error::Disabled(server.name.clone()));
+    }
+    let stderr = Arc::new(Mutex::new(String::new()));
+    let served = match &server.transport {
+        Transport::Http { url, .. } => {
+            let transport = StreamableHttpClientTransport::with_client(
+                AuthorisedHttp::new(tokens.clone(), &server.id),
+                http_config(url),
+            );
+            tokio::time::timeout(options.timeout, handler.serve(transport))
+                .await
+                .map(|served| served.map_err(|error| error.to_string()))
+        }
+        Transport::Stdio { command, args, env } => {
+            let mut merged: BTreeMap<String, String> = match &options.env {
+                Some(base) => base.clone(),
+                None => std::env::vars().collect(),
+            };
+            merged.extend(env.iter().map(|(key, value)| (key.clone(), value.clone())));
+            let mut child = tokio::process::Command::new(command);
+            child.args(args).env_clear().envs(&merged);
+            let (transport, pipe) = TokioChildProcess::builder(child)
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| Error::Connect(format!("{}: {error}", server.name)))?;
+            if let Some(pipe) = pipe {
+                tokio::spawn(keep_tail(pipe, stderr.clone()));
+            }
+            tokio::time::timeout(options.timeout, handler.serve(transport))
+                .await
+                .map(|served| served.map_err(|error| error.to_string()))
+        }
+    };
+    let message = match served {
+        Ok(Ok(service)) => return Ok(service),
+        Ok(Err(message)) => format!("{}: {message}", server.name),
+        Err(_) => format!(
+            "{} did not answer within {} seconds",
+            server.name,
+            options.timeout.as_secs_f64().round()
+        ),
+    };
+    let tail = stderr
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let lines: Vec<&str> = tail.trim().lines().collect();
+    let detail = lines[lines.len().saturating_sub(3)..].join("\n");
+    Err(Error::Connect(if detail.is_empty() {
+        message
+    } else {
+        format!("{message}\n{detail}")
+    }))
+}
+
+/// Keeps the last [`STDERR_TAIL`] characters a stdio server wrote.
+async fn keep_tail(mut pipe: tokio::process::ChildStderr, tail: Arc<Mutex<String>>) {
+    let mut buffer = [0u8; 4096];
+    while let Ok(read) = pipe.read(&mut buffer).await {
+        if read == 0 {
+            break;
+        }
+        let mut tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        tail.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        let excess = tail.chars().count().saturating_sub(STDERR_TAIL);
+        if excess > 0 {
+            let cut = tail
+                .char_indices()
+                .nth(excess)
+                .map_or(tail.len(), |(at, _)| at);
+            tail.drain(..cut);
+        }
+    }
+}

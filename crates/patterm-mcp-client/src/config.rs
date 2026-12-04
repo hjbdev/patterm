@@ -69,3 +69,11 @@ impl ServerConfig {
             if matches!(auth, Auth::Oauth { .. }) || !headers.is_empty())
     }
 }
+
+/// Where the hub and token service read server configuration. The server
+/// backs it with the `mcp_servers` table; reads are per use, so an edit
+/// takes effect on the next request.
+#[async_trait::async_trait]
+pub trait ServerSource: Send + Sync + 'static {
+    async fn server(&self, id: &str) -> Option<ServerConfig>;
+}

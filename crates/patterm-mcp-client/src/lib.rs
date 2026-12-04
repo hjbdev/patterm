@@ -1,13 +1,36 @@
 //! Patterm's client for the user's external MCP servers (M7).
 //!
-//! - [`config`]: one server as the `mcp_servers` table holds it.
+//! - [`config`]: one server as the `mcp_servers` table holds it, and
+//!   [`ServerSource`], where the server supplies them.
 //! - [`credentials`]: one server's saved OAuth state, in the
 //!   `mcp_server_credentials` row shape, behind [`CredentialStore`].
+//! - [`Tokens`]: request headers and the one refresh coordinator shared by
+//!   the hub, the HTTP proxy and the bridge helpers.
+//! - [`OAuth`]: sign-in, sign-out and the callback page.
+//! - [`connect()`] and [`Hub`]: connections through rmcp, and the pool
+//!   code mode calls tools through.
 //!
 //! The server owns SQLite; this crate owns OAuth policy and the wire.
 
 pub mod config;
+pub mod connect;
 pub mod credentials;
+pub mod error;
+pub mod hub;
+pub mod oauth;
+pub mod tokens;
+mod wire;
 
-pub use config::{Auth, Delivery, ServerConfig, Transport};
+pub use config::{Auth, Delivery, ServerConfig, ServerSource, Transport};
+pub use connect::{CONNECT_TIMEOUT, ConnectOptions, RESPONSE_CAP, connect};
 pub use credentials::{CredentialRecord, CredentialStore, StoreError};
+pub use error::Error;
+pub use hub::{
+    CallResult, Connection, ExternalImage, ExternalTool, Hub, HubOptions, PreparedCall,
+    ToolAnnotations,
+};
+pub use oauth::{
+    CALLBACK_PATH, CallbackPage, DEFAULT_CLIENT_METADATA_URL, OAuth, OAuthOptions, PendingSignIn,
+    SignInStart, SignInStatus, SignedIn, Via, client_metadata_url_from_env,
+};
+pub use tokens::{ChangeHook, Clock, Tokens, TokensOptions};

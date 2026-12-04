@@ -4687,10 +4687,17 @@ name = "patterm-mcp-client"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "rand 0.9.5",
+ "regex",
  "reqwest",
  "rmcp",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "sse-stream",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
