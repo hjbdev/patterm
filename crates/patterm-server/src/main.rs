@@ -7,6 +7,8 @@
 //!   directory (PLAN M8, IMPORT.md) and prints its report.
 //! - `patterm-server install-service --output-dir DIR` renders the systemd
 //!   user unit and environment file for a Rust server install.
+//! - `patterm-server verify-release ...` verifies a local release manifest,
+//!   signature and archive for the installer without fetching anything.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -87,8 +89,9 @@ fn main() -> ExitCode {
                     .map(|()| 0)
                     .map_err(Into::into)
             }
+            Some("verify-release") => verify_release(args[2..].to_vec()).map(|()| 0),
             Some(other) => Err(anyhow::anyhow!(
-                "unknown command `{other}`; use serve, migrate, migrate:status, import or install-service"
+                "unknown command `{other}`; use serve, migrate, migrate:status, import, install-service or verify-release"
             )),
         }
     });
@@ -100,6 +103,89 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+const VERIFY_RELEASE_USAGE: &str = "usage: patterm-server verify-release --manifest FILE --signature FILE --archive FILE --version VERSION --platform PLATFORM --arch ARCH --public-key FILE";
+
+fn verify_release(args: Vec<String>) -> anyhow::Result<()> {
+    let mut manifest = None;
+    let mut signature = None;
+    let mut archive = None;
+    let mut version = None;
+    let mut platform = None;
+    let mut arch = None;
+    let mut public_key = None;
+    let mut index = 0;
+    while index < args.len() {
+        let slot = match args[index].as_str() {
+            "--manifest" => &mut manifest,
+            "--signature" => &mut signature,
+            "--archive" => &mut archive,
+            "--version" => &mut version,
+            "--platform" => &mut platform,
+            "--arch" => &mut arch,
+            "--public-key" => &mut public_key,
+            "-h" | "--help" => {
+                println!("{VERIFY_RELEASE_USAGE}");
+                return Ok(());
+            }
+            other => anyhow::bail!("unknown option `{other}`\n{VERIFY_RELEASE_USAGE}"),
+        };
+        index += 1;
+        *slot = Some(
+            args.get(index)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("{} needs a value", args[index - 1]))?,
+        );
+        index += 1;
+    }
+    let required = |value: Option<String>, name: &str| {
+        value.ok_or_else(|| anyhow::anyhow!("{name} is required\n{VERIFY_RELEASE_USAGE}"))
+    };
+    let manifest = required(manifest, "--manifest")?;
+    let signature = required(signature, "--signature")?;
+    let archive = required(archive, "--archive")?;
+    let version = required(version, "--version")?;
+    let platform = required(platform, "--platform")?;
+    let arch = required(arch, "--arch")?;
+    let public_key = required(public_key, "--public-key")?;
+
+    // Read each input once. verify_local_release never reopens these paths,
+    // so a replacement at the source cannot change the verified bytes.
+    let key = std::fs::read_to_string(&public_key)
+        .with_context(|| format!("reading {public_key}"))?
+        .trim()
+        .lines()
+        .last()
+        .map(str::to_owned)
+        .with_context(|| format!("{public_key} has no public key"))?;
+    let manifest = std::fs::read(&manifest).with_context(|| format!("reading {manifest}"))?;
+    let signature =
+        std::fs::read_to_string(&signature).with_context(|| format!("reading {signature}"))?;
+    let path = std::path::PathBuf::from(&archive);
+    let name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .with_context(|| format!("{archive} has no file name"))?;
+    let bytes = std::fs::read(&path).with_context(|| format!("reading {archive}"))?;
+    let verified = patterm_server::updates::verify_local_release(
+        &key,
+        patterm_server::updates::LocalRelease {
+            manifest: &manifest,
+            signature: &signature,
+            archive_name: name,
+            archive: bytes,
+            expected_version: &version,
+            platform: &platform,
+            arch: &arch,
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    println!(
+        "verified Patterm {} {}-{} {} sha256={}",
+        verified.version, verified.platform, verified.arch, verified.file, verified.sha256
+    );
+    Ok(())
 }
 
 /// Everything before serving: the lock, then the files it guards, then the
