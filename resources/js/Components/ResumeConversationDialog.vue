@@ -35,7 +35,7 @@ import { Dialog, DialogContent, DialogTitle } from './ui/dialog';
 import { matchSegments, relativeTime } from '../lib/format';
 import type { ConversationRecord } from '../types';
 import { topicCall, topicRead } from '../lib/serverQuery';
-import { historyApi } from '../api/client';
+import { historyApi, typedApi } from '../api/client';
 import type { HistoryProvider } from '../api/generated/historyQueries';
 import { useWorkbench } from '../Composables/useWorkbench';
 
@@ -90,7 +90,7 @@ async function reload(): Promise<void> {
   error.value = '';
   try {
     if (text) {
-      const result: { conversations?: ConversationResult[] } = props.projectId.includes(':')
+      const result: { conversations?: ConversationResult[] } = props.projectId.includes(':') && !typedApi()
         ? await window.patterm.call('history_search', { query: text, project_id: props.projectId, provider: props.provider, resumable: true, limit: SEARCH_LIMIT }) as { conversations?: ConversationResult[] }
         : await historyApi.search(props.projectId, { query: text, provider: props.provider as HistoryProvider, resumable: true, limit: SEARCH_LIMIT });
       if (token !== loadToken) return;
@@ -134,7 +134,7 @@ async function listPage(offset: number): Promise<ConversationResult[]> {
   // Closing a session reorders resumable conversations without an import.
   const args = { project_id: props.projectId, provider: props.provider, resumable: true, limit: PAGE_SIZE, offset };
   const key = ['history_list', args, lifecycleRevision.value];
-  const result: { conversations?: ConversationResult[] } = props.projectId.includes(':')
+  const result: { conversations?: ConversationResult[] } = props.projectId.includes(':') && !typedApi()
     ? await topicCall('history', 'history_list', args, key)
     : await topicRead('history', key, () => historyApi.list(props.projectId, { provider: props.provider as HistoryProvider, resumable: true, limit: PAGE_SIZE, offset }));
   return result.conversations ?? [];
@@ -183,9 +183,9 @@ async function resume(conversation: ConversationRecord | undefined): Promise<voi
     };
     let result: { session_id?: unknown };
     if (ownConversation) result = await agentWrite('restart', { process_id: processId, project_id: projectId });
-    // A paired host's conversation resumes on that host; this host's
-    // resumes over whichever transport its page advertises.
-    else if (projectId.includes(':')) result = await window.patterm.call('history_resume', args) as { session_id?: unknown };
+    // A qualified project on a TypeScript page resumes through its host's
+    // tools; a Rust page relays the typed route.
+    else if (projectId.includes(':') && !typedApi()) result = await window.patterm.call('history_resume', args) as { session_id?: unknown };
     else result = await historyApi.resume(args);
     open.value = false;
     if (typeof result?.session_id === 'string') props.onLaunched?.(result.session_id);

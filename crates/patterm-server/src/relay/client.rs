@@ -73,6 +73,66 @@ fn target<'n>(
     Ok(chosen)
 }
 
+/// A linked project's history list and search name this host's local
+/// project. Resolve the one paired host it is linked to; none or several
+/// stay local. A resume already names its conversation, which carries the
+/// host when it came from the peer.
+async fn linked_history_target(
+    route: &allowlist::Route,
+    segments: &[(&'static str, String)],
+    query: &Map<String, Value>,
+    names: &Names,
+) -> laravel::Result<Option<(String, String)>> {
+    // Only the resume picker asks for resumable rows. A palette's recent list
+    // keeps its existing local path until its command resume can relay too.
+    let resumable = match query.get("resumable") {
+        Some(Value::Bool(resumable)) => *resumable,
+        Some(Value::String(value)) => value == "true",
+        _ => false,
+    };
+    if !resumable {
+        return Ok(None);
+    }
+    let project = match route.origin {
+        "history_list" | "history_search" => segments
+            .iter()
+            .find(|(name, _)| *name == "project")
+            .map(|(_, value)| value.as_str()),
+        _ => None,
+    };
+    let Some(project) = project.filter(|project| !project.contains(':')) else {
+        return Ok(None);
+    };
+    let links = crate::pairing::projects::links(None)
+        .await?
+        .into_iter()
+        .map(|link| (link.project_id, link.host_id))
+        .collect::<Vec<_>>();
+    Ok(linked_peer(project, &links, names))
+}
+
+/// The one paired host a local project is linked to, if any.
+fn linked_peer(
+    project: &str,
+    links: &[(String, String)],
+    names: &Names,
+) -> Option<(String, String)> {
+    let mut found = links
+        .iter()
+        .filter(|(local, _)| local == project)
+        .filter_map(|(_, host_id)| {
+            names
+                .peers
+                .iter()
+                .find(|(_, names_host_id, _)| names_host_id == host_id)
+                .map(|(name, host_id, _)| (name.clone(), host_id.clone()))
+        })
+        .collect::<Vec<_>>();
+    found.sort();
+    found.dedup();
+    (found.len() == 1).then(|| found.remove(0))
+}
+
 /// Runs an allowed typed route on the paired host it names. Others pass.
 #[middleware]
 pub async fn routes(
@@ -121,7 +181,13 @@ pub async fn routes(
         ids::prefixes(body, &mut found);
     }
     let names = names(&peers).await?;
-    let Some((name, host_id)) = target(&names, &found, host.as_deref())? else {
+    let chosen = match target(&names, &found, host.as_deref())? {
+        Some((name, host_id)) => Some((name.to_owned(), host_id.to_owned())),
+        // A linked project's history names this host's local project, so
+        // resolve the one peer it is linked to.
+        None => linked_history_target(route, &segments, &query, &names).await?,
+    };
+    let Some((name, host_id)) = chosen else {
         *http.body_mut() = Body::from(bytes);
         if host.as_deref() == Some(names.me.as_str()) {
             // `host` naming this host is this host.
@@ -129,7 +195,7 @@ pub async fn routes(
         }
         return Ok(next.run(Request::from_http(http)).await);
     };
-    let view = view(name, host_id, &names.me).await?;
+    let view = view(&name, &host_id, &names.me).await?;
     let remote_path = allowlist::fill(route.path, |param| {
         let value = segments
             .iter()
@@ -152,9 +218,9 @@ pub async fn routes(
         params["body"] = view.unqualify(body);
     }
     let reply = peers
-        .request(host_id, "client.api", Some(params), RELAY_TIMEOUT)
+        .request(&host_id, "client.api", Some(params), RELAY_TIMEOUT)
         .await
-        .map_err(|error| error.for_owner(name))?;
+        .map_err(|error| error.for_owner(&name))?;
     let mut response = Response::new(laravel::http::Json(view.qualify(reply)));
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
@@ -439,5 +505,47 @@ pub async fn upload(
             StatusCode::BAD_GATEWAY,
             format!("The request failed on {host_name}."),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_linked_project_targets_only_its_one_peer() {
+        let names = Names {
+            me: "laptop".to_owned(),
+            peers: vec![
+                ("workstation".to_owned(), "host_a".to_owned(), true),
+                ("server".to_owned(), "host_b".to_owned(), true),
+            ],
+        };
+        let one = [("project_local".to_owned(), "host_a".to_owned())];
+        assert_eq!(
+            linked_peer("project_local", &one, &names),
+            Some(("workstation".to_owned(), "host_a".to_owned()))
+        );
+        assert_eq!(linked_peer("other_project", &one, &names), None);
+        let two = [
+            ("project_local".to_owned(), "host_a".to_owned()),
+            ("project_local".to_owned(), "host_b".to_owned()),
+        ];
+        assert_eq!(linked_peer("project_local", &two, &names), None);
+        let unpaired = [("project_local".to_owned(), "host_gone".to_owned())];
+        assert_eq!(linked_peer("project_local", &unpaired, &names), None);
+    }
+
+    #[test]
+    fn ids_on_two_hosts_are_refused() {
+        let names = Names {
+            me: "laptop".to_owned(),
+            peers: vec![
+                ("workstation".to_owned(), "host_a".to_owned(), true),
+                ("server".to_owned(), "host_b".to_owned(), true),
+            ],
+        };
+        let found = ["workstation".to_owned(), "server".to_owned()];
+        assert!(target(&names, &found, None).is_err());
     }
 }

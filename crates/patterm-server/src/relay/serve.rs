@@ -492,3 +492,66 @@ pub fn percent_decode(segment: &str) -> String {
         .decode_utf8_lossy()
         .into_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caller() -> PeerCaller {
+        PeerCaller {
+            host_id: "host_a".to_owned(),
+            name: "workstation".to_owned(),
+            generation: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn history_picker_relay_admits_its_routes_and_never_goes_onward() {
+        let peers = Peers::default();
+        // An admitted picker route reaches the peer's router; this test host
+        // has none, which is the admission seam.
+        let error = api(
+            &peers,
+            &caller(),
+            json!({ "method": "GET", "path": "/api/projects/project_a/history" }),
+        )
+        .await
+        .expect_err("the route is admitted");
+        assert!(error.to_string().contains(NOT_AVAILABLE), "{error}");
+        let error = api(
+            &peers,
+            &caller(),
+            json!({
+                "method": "POST",
+                "path": "/api/history/resume",
+                "body": { "conversation_id": "conversation_1", "project_id": "project_a" }
+            }),
+        )
+        .await
+        .expect_err("the route is admitted");
+        assert!(error.to_string().contains(NOT_AVAILABLE), "{error}");
+        // Imports and management stay local.
+        let error = api(
+            &peers,
+            &caller(),
+            json!({ "method": "POST", "path": "/api/history/import", "body": {} }),
+        )
+        .await
+        .expect_err("imports are not relayed");
+        assert!(error.to_string().contains(NOT_RELAYED), "{error}");
+        // A second host's record in the body is refused before the router.
+        for body in [
+            json!({ "conversation_id": "other:conversation_1", "project_id": "project_a" }),
+            json!({ "conversation_id": "conversation_1", "project_id": "other:project_b" }),
+        ] {
+            let error = api(
+                &peers,
+                &caller(),
+                json!({ "method": "POST", "path": "/api/history/resume", "body": body }),
+            )
+            .await
+            .expect_err("onward IDs are refused");
+            assert!(error.to_string().contains(ONWARD), "{error}");
+        }
+    }
+}
