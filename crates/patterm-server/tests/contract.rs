@@ -4930,6 +4930,199 @@ async fn held_prompts_follow_only_the_acknowledged_same_thread() {
     assert_eq!(submission_owner.as_deref(), Some("p_new"));
 }
 
+/// An empty string is a valid pending dedupe key, so recovery must fold a
+/// newer repeat under it rather than trip the pending unique index.
+#[tokio::test]
+async fn focus_inbox_empty_dedupe_key_recovers() {
+    use patterm_server::bots::inbox::{self, Input, Kind};
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+            )
+            .await?;
+            inbox::set_focus("assistant", true).await?;
+            let item = |body: &str| Input {
+                kind: Kind::AgentMessage,
+                source_process_id: None,
+                source_scope: "project:project_a".to_owned(),
+                title: String::new(),
+                body: body.to_owned(),
+                dedupe_key: Some(String::new()),
+            };
+            assert!(inbox::hold_for("assistant", item("old")).await?);
+            inbox::claim("assistant").await?.expect("claim");
+            assert!(inbox::hold_for("assistant", item("newer")).await?);
+            let recovered = inbox::recover().await?;
+            assert_eq!(recovered.released, 1);
+            let waiting = inbox::items("assistant", None).await?;
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(waiting[0].occurrences, 2);
+            assert_eq!(waiting[0].body, "newer");
+            assert!(waiting[0].digest_id.is_none());
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("empty dedupe recovery");
+}
+
+/// The Focus inbox keeps scope with each item, dedupes only within one
+/// scope, releases a pre-dispatch claim, and settles an interrupted dispatch
+/// as uncertain rather than sending it again.
+#[tokio::test]
+async fn focus_inbox_state_claims_and_recovery() {
+    use patterm_server::bots::inbox::{self, Delivery, Input, Kind};
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+                   ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+            )
+            .await?;
+            assert!(!inbox::focus("assistant").await?.enabled);
+            inbox::set_focus("assistant", true).await?;
+            assert!(inbox::focus("assistant").await?.enabled);
+
+            let item = |scope: &str, body: &str, key: &str| Input {
+                kind: Kind::AgentMessage,
+                source_process_id: Some("process_sender".to_owned()),
+                source_scope: scope.to_owned(),
+                title: "Message".to_owned(),
+                body: body.to_owned(),
+                dedupe_key: Some(key.to_owned()),
+            };
+            assert!(
+                inbox::hold_for("assistant", item("project:project_a", "first", "shared")).await?
+            );
+            assert!(
+                inbox::hold_for("assistant", item("project:project_a", "second", "shared")).await?
+            );
+            assert!(
+                inbox::hold_for("assistant", item("project:project_b", "other", "shared")).await?
+            );
+            assert!(
+                inbox::hold_for("assistant", item("project:missing", "gone", "missing"))
+                    .await
+                    .is_err(),
+                "a missing project scope fails closed"
+            );
+            assert_eq!(inbox::items("assistant", None).await?.len() as i64, 2);
+
+            let listed = inbox::list("assistant", None, 20, 0).await?;
+            assert_eq!(listed.total, 2);
+            assert_eq!(listed.items[0].source_scope.as_deref(), Some("project:project_a"));
+            assert_eq!(listed.items[0].occurrences, 2, "same-scope repeats coalesce");
+            assert_eq!(listed.items[1].source_scope.as_deref(), Some("project:project_b"));
+            assert_ne!(listed.items[0].id, listed.items[1].id, "scopes dedupe apart");
+
+            // Revoking a project after enqueue hides its existing row before
+            // counting, paging or rendering a digest.
+            run_sql("delete from projects where id = 'project_b'").await?;
+            let revoked = inbox::list("assistant", None, 20, 0).await?;
+            assert_eq!(revoked.total, 1);
+            let paged = inbox::list("assistant", None, 1, 1).await?;
+            assert_eq!(paged.total, 1);
+            assert!(paged.items.is_empty(), "the revoked row is not pageable");
+            assert_eq!(inbox::items("assistant", None).await?.len(), 2, "raw rows remain");
+
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            assert_eq!(claim.items.len(), 2);
+            assert!(
+                inbox::claim("assistant").await?.is_none(),
+                "one in-flight digest at a time"
+            );
+            let digest = inbox::list("assistant", Some(&claim.digest_id), 20, 0).await?;
+            assert_eq!(digest.total, 1, "the revoked row is absent from the digest page");
+            assert_eq!(
+                digest.items[0].source_scope.as_deref(),
+                Some("project:project_a")
+            );
+            // A scoped repeat arrives while the old item is claimed. Recovery
+            // must fold it through release rather than trip the pending index.
+            assert!(
+                inbox::hold_for("assistant", item("project:project_a", "newer", "shared")).await?
+            );
+            let recovered = inbox::recover().await?;
+            assert_eq!(recovered.released, 2);
+            assert_eq!(inbox::items("assistant", None).await?.len() as i64, 2);
+            let waiting = inbox::items("assistant", None).await?;
+            let folded = waiting
+                .iter()
+                .find(|item| item.source_scope.as_deref() == Some("project:project_a"))
+                .expect("folded repeat");
+            assert_eq!(folded.occurrences, 3);
+            assert_eq!(folded.body, "newer");
+            for item in waiting {
+                assert!(item.digest_id.is_none());
+                assert!(item.dispatch_started_at.is_none());
+                assert!(item.delivery.is_none());
+            }
+
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            assert!(inbox::dispatch_started("assistant", &claim.digest_id).await?);
+            for item in inbox::items("assistant", Some(&claim.digest_id)).await? {
+                assert!(item.dispatch_started_at.is_some());
+                assert!(item.delivery.is_none());
+                assert!(item.delivered_at.is_none());
+            }
+            let recovered = inbox::recover().await?;
+            assert_eq!(recovered.uncertain, 2);
+            assert_eq!(inbox::items("assistant", None).await?.len() as i64, 0);
+            for item in inbox::items("assistant", Some(&claim.digest_id)).await? {
+                assert!(item.delivered_at.is_some());
+                assert_eq!(item.delivery, Some(Delivery::Uncertain));
+            }
+
+            assert!(
+                inbox::hold_for("assistant", item("project:project_a", "confirmed", "confirmed"))
+                    .await?
+            );
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            assert!(inbox::dispatch_started("assistant", &claim.digest_id).await?);
+            inbox::confirm("assistant", &claim.digest_id, Delivery::Uncertain).await?;
+            let recovered = inbox::recover().await?;
+            assert_eq!(recovered.uncertain, 0, "an explicit uncertain stays settled");
+            assert_eq!(inbox::items("assistant", None).await?.len() as i64, 0);
+
+            assert!(
+                inbox::hold_for("assistant", item("project:project_a", "retry", "retry")).await?
+            );
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            assert_eq!(inbox::release("assistant", &claim.digest_id).await?, 1);
+            assert_eq!(inbox::items("assistant", None).await?.len() as i64, 1);
+            let waiting = inbox::items("assistant", None).await?;
+            assert!(waiting[0].digest_id.is_none());
+            assert!(waiting[0].dispatch_started_at.is_none());
+            assert!(waiting[0].delivery.is_none());
+
+            // A definitive refusal releases a claimed digest and clears its
+            // dispatch marker, so the next claim can start it again.
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            assert!(inbox::dispatch_started("assistant", &claim.digest_id).await?);
+            assert_eq!(inbox::release("assistant", &claim.digest_id).await?, 1);
+            let claim = inbox::claim("assistant").await?.expect("reclaim");
+            assert!(
+                inbox::dispatch_started("assistant", &claim.digest_id).await?,
+                "release cleared the dispatch marker"
+            );
+            inbox::release("assistant", &claim.digest_id).await?;
+
+            inbox::set_focus("assistant", false).await?;
+            assert!(!inbox::focus("assistant").await?.enabled);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("Focus inbox");
+}
+
 /// Status labels as Settings and an agent's menu use them, and keyword
 /// search over the timeline events they write and the sessions a rebuild
 /// indexes.
