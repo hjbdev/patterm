@@ -354,10 +354,10 @@ impl<'a> Import<'a> {
     /// writer with its WAL checkpointed away.
     pub async fn copy(&mut self, plan: &Plan) -> anyhow::Result<()> {
         self.report.source_migrations =
-            sqlx::query_scalar("select name from migrations order by id")
+            sqlx::query_scalar("select migration from migrations order by id")
                 .fetch_all(&mut *self.source)
                 .await
-                .unwrap_or_default();
+                .context("reading the source migration ledger")?;
         for copy in &plan.copies {
             self.expect(copy).await?;
             self.copy_table(copy)
