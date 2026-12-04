@@ -8,8 +8,8 @@
 //! sending can lose that one callback instead.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use laravel::container::Inject;
@@ -79,7 +79,7 @@ struct State {
 pub struct Timers {
     state: Mutex<State>,
     /// Serialises timer mutations through their durable write and in-memory update.
-    writes: tokio::sync::Mutex<()>,
+    writes: Arc<tokio::sync::Mutex<()>>,
     wake: Notify,
     active: AtomicBool,
     started_at: i64,
@@ -89,7 +89,7 @@ impl Default for Timers {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
-            writes: tokio::sync::Mutex::const_new(()),
+            writes: Arc::new(tokio::sync::Mutex::const_new(())),
             wake: Notify::new(),
             active: AtomicBool::new(false),
             started_at: now_ms(),
@@ -282,7 +282,7 @@ impl Timers {
             Some(now + delay),
             now,
         );
-        self.register(saved, None).await
+        self.register(saved, None).await?.ok_or_else(owner_gone)
     }
 
     /// `idle_any` or `idle_all`.
@@ -305,7 +305,7 @@ impl Timers {
             deadline(now, max_wait_seconds),
             now,
         );
-        self.register(saved, None).await
+        self.register(saved, None).await?.ok_or_else(owner_gone)
     }
 
     /// `report_any` or `report_all`. A timer the watched processes have
@@ -350,7 +350,10 @@ impl Timers {
                 return Ok((saved.timer, Some(text)));
             }
         }
-        let timer = self.register(saved, Some(project_id)).await?;
+        let timer = self
+            .register(saved, Some(project_id))
+            .await?
+            .ok_or_else(owner_gone)?;
         Ok((timer, None))
     }
 
@@ -376,7 +379,7 @@ impl Timers {
             now,
         );
         saved.timer.pattern = Some(pattern);
-        self.register(saved, None).await
+        self.register(saved, None).await?.ok_or_else(owner_gone)
     }
 
     /// Records that one agent gave another work, such as a follow-up
@@ -439,13 +442,73 @@ impl Timers {
     /// Puts back timers taken for a delivery that failed.
     pub async fn restore_taken(&self, taken: TakenCallbacks) -> laravel::Result<()> {
         for saved in taken.taken {
-            self.register(saved, None).await?;
+            let _ = self.register(saved, None).await?;
         }
         Ok(())
     }
 
     pub async fn cancel(&self, timer_id: &str) -> laravel::Result<()> {
         self.remove(timer_id).await?;
+        Ok(())
+    }
+
+    /// Holds timer mutations while a project's owner timers are deleted in
+    /// the caller's APP transaction and then cleared from memory.
+    pub(crate) async fn lock_removal(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.writes).lock_owned().await
+    }
+
+    /// Deletes the durable timers those processes own inside the caller's APP
+    /// transaction, returning their IDs for the in-memory cleanup after the
+    /// transaction commits. The rows must go while the process IDs exist.
+    pub(crate) async fn delete_owned(
+        &self,
+        process_ids: &[String],
+    ) -> laravel::Result<Vec<String>> {
+        if process_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owners = serde_json::to_string(process_ids)?;
+        let ids: Vec<String> = db::connection(APP)?
+            .query(
+                "select id from runtime_timers
+                 where json_extract(record, '$.ownerProcessId') in (select value from json_each(?))",
+            )
+            .bind(&owners)
+            .select_as()
+            .await?;
+        db::connection(APP)?
+            .query(
+                "delete from runtime_timers
+                 where json_extract(record, '$.ownerProcessId') in (select value from json_each(?))",
+            )
+            .bind(&owners)
+            .statement()
+            .await?;
+        Ok(ids)
+    }
+
+    /// Forgets the timers whose transaction committed, under the same state
+    /// lock as every other timer mutation. Unrelated owners stay.
+    pub(crate) async fn finish_removal(
+        &self,
+        timer_ids: &[String],
+        process_ids: &[String],
+    ) -> laravel::Result<()> {
+        let mut state = lock(&self.state);
+        state.instructions.retain(|(key, _)| {
+            key.split_once('>')
+                .is_none_or(|(from, to)| !process_ids.iter().any(|id| id == from || id == to))
+        });
+        state.timers.retain(|entry| {
+            !timer_ids.contains(&entry.saved.timer.id)
+                && !entry
+                    .saved
+                    .timer
+                    .owner_process_id
+                    .as_ref()
+                    .is_some_and(|owner| process_ids.contains(owner))
+        });
         Ok(())
     }
 
@@ -980,31 +1043,42 @@ impl Timers {
         Ok(())
     }
 
-    async fn register(&self, saved: Saved, watch_project: Option<&str>) -> laravel::Result<Timer> {
+    async fn register(
+        &self,
+        saved: Saved,
+        watch_project: Option<&str>,
+    ) -> laravel::Result<Option<Timer>> {
         let timer = saved.timer.clone();
-        {
+        let written = {
             let _writing = self.writes.lock().await;
             let remote_hosts: Vec<_> = timer
                 .watched
                 .iter()
                 .filter_map(|process_id| process_id.split_once(':').map(|(host_id, _)| host_id))
                 .collect();
-            if let Some(project_id) = watch_project.filter(|_| !remote_hosts.is_empty()) {
-                db::transaction(async |_| {
-                    for host_id in remote_hosts {
-                        crate::cross_host::remote_project_on(APP, host_id, project_id).await?;
-                    }
-                    persist(&saved).await
-                })
-                .await?;
-            } else {
-                persist(&saved).await?;
+            let written =
+                if let Some(project_id) = watch_project.filter(|_| !remote_hosts.is_empty()) {
+                    db::transaction(async |_| {
+                        for host_id in remote_hosts {
+                            crate::cross_host::remote_project_on(APP, host_id, project_id).await?;
+                        }
+                        persist_guarded(&saved).await
+                    })
+                    .await?
+                } else {
+                    persist_guarded(&saved).await?
+                };
+            if written {
+                lock(&self.state).timers.push(entry(saved));
             }
-            lock(&self.state).timers.push(entry(saved));
+            written
+        };
+        if !written {
+            return Ok(None);
         }
         self.wake.notify_one();
         changed().await?;
-        Ok(timer)
+        Ok(Some(timer))
     }
 
     async fn remove(&self, timer_id: &str) -> laravel::Result<()> {
@@ -1054,7 +1128,22 @@ impl Timers {
         if !apply(&mut saved) {
             return Ok(false);
         }
-        persist(&saved).await?;
+        if !update_guarded(&saved).await? {
+            // The row or its owner is gone. Drop the stale memory entry so a
+            // retry or restart cannot adopt it, and report only a real change.
+            let removed = {
+                let mut state = lock(&self.state);
+                let before = state.timers.len();
+                state
+                    .timers
+                    .retain(|entry| entry.saved.timer.id != timer_id);
+                state.timers.len() != before
+            };
+            if removed {
+                changed().await?;
+            }
+            return Ok(false);
+        }
         let entry = &mut lock(&self.state).timers[index];
         // Idle observations do not invalidate the check that recorded them.
         if entry.saved.timer.status != saved.timer.status {
@@ -1672,17 +1761,54 @@ fn excerpt(text: &str) -> String {
     cut
 }
 
-async fn persist(saved: &Saved) -> laravel::Result<()> {
-    db::connection(APP)?
+fn owner_gone() -> laravel::Error {
+    laravel::Error::msg("The timer's owner process no longer exists")
+}
+
+/// Inserts or updates a timer only while its owner still exists. A null
+/// owner, a paused timer and a stopped process are all valid; only a missing
+/// process rejects the write.
+async fn persist_guarded(saved: &Saved) -> laravel::Result<bool> {
+    let owner = saved.timer.owner_process_id.as_deref();
+    let written = db::connection(APP)?
         .query(
-            "insert into runtime_timers (id, record) values (?, ?)
+            "insert into runtime_timers (id, record)
+             select ?, ? where ? is null or exists (
+                 select 1 from processes where id = ? or pty_process_id = ?
+             )
              on conflict (id) do update set record = excluded.record",
         )
         .bind(&saved.timer.id)
         .bind(serde_json::to_string(saved)?)
+        .bind(owner)
+        .bind(owner)
+        .bind(owner)
         .statement()
-        .await?;
-    Ok(())
+        .await?
+        .rows_affected();
+    Ok(written > 0)
+}
+
+/// Updates an existing timer only while its owner still exists, so an edit
+/// can never recreate a deleted owner's row.
+async fn update_guarded(saved: &Saved) -> laravel::Result<bool> {
+    let owner = saved.timer.owner_process_id.as_deref();
+    let written = db::connection(APP)?
+        .query(
+            "update runtime_timers set record = ?
+             where id = ? and (? is null or exists (
+                 select 1 from processes where id = ? or pty_process_id = ?
+             ))",
+        )
+        .bind(serde_json::to_string(saved)?)
+        .bind(&saved.timer.id)
+        .bind(owner)
+        .bind(owner)
+        .bind(owner)
+        .statement()
+        .await?
+        .rows_affected();
+    Ok(written > 0)
 }
 
 async fn forget(timer_id: &str) -> laravel::Result<()> {

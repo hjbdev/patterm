@@ -8,6 +8,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
+use laravel::container::Inject;
 use laravel::db;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::projects::{CreatedProject, NewProject, Project, ProjectKind, ProjectName};
@@ -274,12 +275,51 @@ pub async fn remove(
     }
     let _closed = fence.close(project_id).await?;
     crate::processes::stop_project(terminals, project_id).await?;
-    let process_ids: Vec<String> = db::connection(APP_READ)?
-        .query("select id from processes where project_id = ?")
-        .bind(project_id)
-        .select_as()
-        .await?;
-    db::transaction(async |_| {
+    // The queue purges history and then deletes the app records in one job,
+    // so an import cannot start between the two. A failure before the app
+    // delete leaves the project in place to try again.
+    let history = laravel::resolve::<crate::history::HistoryService>().await?;
+    match history.get() {
+        Ok(running) => {
+            running
+                .queue
+                .run_now(crate::history::Action::RemoveProject {
+                    project_id: project_id.to_owned(),
+                    project_name: project.name.clone(),
+                    actor: actor.clone(),
+                })
+                .await
+                .map_err(laravel::Error::msg)?;
+        }
+        Err(_) => delete_records(project_id, &project.name, actor).await?,
+    }
+    Ok(())
+}
+
+/// Deletes the project's app records after the history queue has purged its
+/// conversations. The queue runs it in the same job as the purge.
+pub(crate) async fn delete_records(
+    project_id: &str,
+    project_name: &str,
+    actor: &Actor,
+) -> laravel::Result<()> {
+    let timers = laravel::resolve::<crate::timers::Timers>().await?;
+    let removal = timers.lock_removal().await;
+    db::transaction(async move |tx| {
+        // The process rows still exist here, so their durable timers can be
+        // deleted in the same commit as the project and processes.
+        let process_ids: Vec<String> = db::connection(APP)?
+            .query(
+                "select id from processes where project_id = ?
+                 union
+                 select pty_process_id from processes
+                 where project_id = ? and pty_process_id is not null",
+            )
+            .bind(project_id)
+            .bind(project_id)
+            .select_as()
+            .await?;
+        let timer_ids = timers.delete_owned(&process_ids).await?;
         crate::processes::record_id_high_water().await?;
         // Search rows don't cascade with the project.
         crate::search::forget_project(project_id).await?;
@@ -295,18 +335,21 @@ pub async fn remove(
             session_id: None,
             process_id: None,
             actor,
-            metadata: json!({ "project_id": project_id, "name": project.name }),
+            metadata: json!({ "project_id": project_id, "name": project_name }),
         }
         .append()
         .await?;
+        // The commit task owns both the write guard and the memory transition
+        // if the caller drops while the independent APP commit is finishing.
+        let cleanup = Inject::clone(&timers);
+        tx.after_commit(move || async move {
+            let _removal = removal;
+            cleanup.finish_removal(&timer_ids, &process_ids).await
+        })
+        .await?;
         changed().await
     })
-    .await?;
-    // Their processes are gone, so nothing would answer these.
-    laravel::resolve::<crate::timers::Timers>()
-        .await?
-        .cancel_owned_by(&process_ids)
-        .await
+    .await
 }
 
 /// The project inside a write transaction, so what's read can't change

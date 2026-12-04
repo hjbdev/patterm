@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+use crate::redact::Redactor;
 use crate::write::Documents;
 use crate::{Result, Writer, js};
 
@@ -35,7 +36,7 @@ fn display_name(harness: &str) -> Option<&'static str> {
 /// Codex and OpenCode terminals title themselves after the directory or the
 /// app, and every harness starts with its product name, so those say
 /// nothing about the conversation.
-fn candidates(session: &SessionTitle) -> Vec<String> {
+fn candidates(session: &SessionTitle) -> Vec<(String, bool)> {
     let native = session.last_title.as_deref().map(|title| {
         let spinner = title
             .chars()
@@ -49,25 +50,129 @@ fn candidates(session: &SessionTitle) -> Vec<String> {
             && !(session.interface_mode == "tui" && session.harness != "claude")
     });
     [
-        session.display_name.as_deref().map(js::trim),
-        session.auto_title.as_deref().map(js::trim),
-        useful,
+        (session.display_name.as_deref().map(js::trim), false),
+        (session.auto_title.as_deref().map(js::trim), false),
+        (useful, true),
     ]
     .into_iter()
-    .flatten()
-    .filter(|title| !title.is_empty())
-    .map(str::to_owned)
+    .filter_map(|(title, learned)| title.map(|title| (title.to_owned(), learned)))
+    .filter(|(title, _)| !title.is_empty())
     .collect()
 }
 
+/// TypeScript clips a provider-learned `last_title` at this many UTF-16 units
+/// before ConversationTitleSync copies it into history.
+pub(crate) const LEARNED_TITLE_CAP: usize = 500;
+
+/// A stored legacy learned title has no clipping provenance. The shortest
+/// terminal proper prefix of a known value we will treat as clipped; shorter
+/// matches could be ordinary words. The boot repair shares this rule.
+pub(crate) const LEARNED_TITLE_PREFIX_MIN: usize = 8;
+
+/// The cap each parser cuts a first-line title at.
+fn title_cap(provider: &str) -> Option<usize> {
+    match provider {
+        "claude" | "codex" => Some(120),
+        "agy" => Some(160),
+        _ => None,
+    }
+}
+
+/// The exact learned-title length TypeScript's 500-unit clip produces.
+pub(crate) fn learned_title_cap(title: Option<&str>) -> Option<usize> {
+    title
+        .filter(|title| js::len16(title) == LEARNED_TITLE_CAP)
+        .map(|_| LEARNED_TITLE_CAP)
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredTitle {
+    doc_id: i64,
+    id: String,
+    provider: String,
+    title: Option<String>,
+    session_title: Option<String>,
+}
+
 impl Writer {
+    /// Masks stored native and session titles with the current known values,
+    /// reindexing each conversation whose title changes. This reaches titles
+    /// copied from the TypeScript database whose native files never import
+    /// again, including values the old importer stored in full or left cut
+    /// at a parser's title cap.
+    pub(crate) async fn redact_titles(&self, redactor: &Redactor) -> Result<u64> {
+        const PAGE: i64 = 500;
+        let mut after = i64::MIN;
+        let mut changed = 0;
+        loop {
+            let rows: Vec<StoredTitle> = sqlx::query_as(
+                "select doc_id, id, provider, title, session_title
+                 from conversations where doc_id > ? order by doc_id limit ?",
+            )
+            .bind(after)
+            .bind(PAGE)
+            .fetch_all(&self.pool)
+            .await?;
+            let Some(last) = rows.last().map(|row| row.doc_id) else {
+                break;
+            };
+            after = last;
+            for StoredTitle {
+                id,
+                provider,
+                title,
+                session_title,
+                ..
+            } in rows
+            {
+                let cap = title_cap(&provider).filter(|cap| {
+                    title
+                        .as_deref()
+                        .is_some_and(|title| js::len16(title) == *cap)
+                });
+                let new_title = redactor.title(title.as_deref(), cap);
+                let new_session = redactor.legacy_learned_title(session_title.as_deref());
+                if new_title == title && new_session == session_title {
+                    continue;
+                }
+                let mut tx = self.begin().await?;
+                let documents = Documents::Conversation(&id);
+                documents.unindex(&mut tx).await?;
+                sqlx::query("update conversations set title = ?, session_title = ? where id = ?")
+                    .bind(&new_title)
+                    .bind(&new_session)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                documents.index(&mut tx).await?;
+                tx.commit().await?;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Retitles conversations from their sessions, given oldest first so a
     /// conversation takes its newest session's title. Returns the
     /// conversations whose title changed.
-    pub async fn sync_session_titles(&self, sessions: &[SessionTitle]) -> Result<Vec<String>> {
+    pub(crate) async fn sync_session_titles(
+        &self,
+        sessions: &[SessionTitle],
+        redactor: &Redactor,
+    ) -> Result<Vec<String>> {
         let mut titles: HashMap<(&str, &str), Vec<String>> = HashMap::new();
         for session in sessions {
-            let candidates = candidates(session);
+            let candidates: Vec<String> = candidates(session)
+                .into_iter()
+                .filter_map(|(title, learned)| {
+                    if learned {
+                        redactor.legacy_learned_title(Some(&title))
+                    } else {
+                        redactor.title(Some(&title), None)
+                    }
+                })
+                .filter(|title| !title.is_empty())
+                .collect();
             if !candidates.is_empty() {
                 titles.insert(
                     (session.harness.as_str(), session.resume_id.as_str()),
@@ -135,13 +240,13 @@ mod tests {
     fn skips_titles_that_say_nothing() {
         assert_eq!(
             candidates(&session("claude", "tui", "\u{2733} Fix the build")),
-            ["Fix the build"]
+            [("Fix the build".to_owned(), true)]
         );
         assert!(candidates(&session("claude", "tui", "\u{2810} Claude Code")).is_empty());
         assert!(candidates(&session("codex", "tui", "repo")).is_empty());
         assert_eq!(
             candidates(&session("codex", "integrated", "Plan")),
-            ["Plan"]
+            [("Plan".to_owned(), true)]
         );
     }
 }

@@ -14,7 +14,6 @@ pub(crate) const TOOL_OUTPUT_CAP: usize = 16_384;
 pub(crate) const MESSAGE_TEXT_CAP: usize = 128_000;
 
 const REDACTED: &str = "[REDACTED]";
-
 /// JavaScript's `\s`, which differs from Unicode White_Space at U+0085 and
 /// U+FEFF.
 const SPACE: &str =
@@ -169,6 +168,85 @@ impl Redactor {
             text: format!("{}\n[truncated]", js::slice16(&redacted.text, 0, cap)),
             count: redacted.count,
         }
+    }
+
+    /// A title with every stored value and pattern redacted. A title the
+    /// parser cut short can end with the start of a stored value, so its
+    /// remaining suffix is hidden rather than exposed.
+    pub(crate) fn title(&self, input: Option<&str>, truncated_at: Option<usize>) -> Option<String> {
+        let input = input?;
+        let mut text = if truncated_at.is_some() {
+            self.redact_title_spans(input, 1)
+        } else {
+            self.redact(Some(input)).text
+        };
+        if let Some(cap) = truncated_at {
+            text = js::slice16(&text, 0, cap).into_owned();
+        }
+        Some(text)
+    }
+
+    /// Masks complete known values and a terminal proper prefix of a known
+    /// value in one pass over the original title. Combining the spans keeps a
+    /// complete value from being split when its end is a prefix of another
+    /// value; the remainder is then pattern-redacted.
+    fn redact_title_spans(&self, input: &str, min_prefix: usize) -> String {
+        let length = js::len16(input);
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for value in self.known().iter() {
+            for (start, matched) in input.match_indices(value.as_str()) {
+                spans.push((start, start + matched.len()));
+            }
+            let max = length.min(js::len16(value).saturating_sub(1));
+            if max < min_prefix {
+                continue;
+            }
+            for suffix in (min_prefix..=max).rev() {
+                let prefix = js::slice16(value, 0, suffix);
+                if input.ends_with(prefix.as_ref()) {
+                    spans.push((input.len() - prefix.len(), input.len()));
+                    break;
+                }
+            }
+        }
+        if spans.is_empty() {
+            return self.redact(Some(input)).text;
+        }
+        spans.sort_unstable_by_key(|span| span.0);
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in spans {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        let mut text = input.to_owned();
+        for (start, end) in merged.into_iter().rev() {
+            text.replace_range(start..end, REDACTED);
+        }
+        self.redact(Some(&text)).text
+    }
+
+    /// A legacy learned title has no clipping provenance: TypeScript may have
+    /// clipped 500 units and then stripped a spinner and whitespace. Mask a
+    /// terminal proper prefix of a known value when it is long enough to be
+    /// significant. The match runs on the raw title, before ordinary
+    /// substitutions, so a full pattern cannot hide the clipped suffix.
+    pub(crate) fn legacy_learned_title(&self, input: Option<&str>) -> Option<String> {
+        let input = input?;
+        let length = js::len16(input);
+        if let Some(cap) = crate::titles::learned_title_cap(Some(input)) {
+            return self.title(Some(input), Some(cap));
+        }
+        // Longer titles cannot be TypeScript's clipped last_title. Leave them
+        // to ordinary full-value and pattern masking only.
+        if length > crate::titles::LEARNED_TITLE_CAP {
+            return Some(self.redact(Some(input)).text);
+        }
+        Some(self.redact_title_spans(input, crate::titles::LEARNED_TITLE_PREFIX_MIN))
     }
 
     /// Stored secret values anywhere in structured data. Patterns are left

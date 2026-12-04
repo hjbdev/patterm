@@ -31,6 +31,10 @@ pub(crate) struct ParsedConversation {
     pub provider: Provider,
     pub provider_conversation_id: String,
     pub title: Option<String>,
+    /// The cap the parser cut the title at, so an importer can guard a
+    /// secret value the cut left partly exposed.
+    #[serde(skip_serializing)]
+    pub title_truncated: Option<usize>,
     pub cwd: Option<String>,
     pub provider_version: Option<String>,
     pub started_at: Option<String>,
@@ -980,12 +984,15 @@ fn skill_tool_name(input: Option<&str>) -> Option<String> {
     string_value(&parsed["skill"]).or_else(|| string_value(&parsed["name"]))
 }
 
-/// The first line of trimmed text, cut to 120 UTF-16 units.
-pub(crate) fn first_line(value: &str) -> String {
+/// The first line of trimmed text, cut to 120 UTF-16 units, with the cap when
+/// it cut one.
+pub(crate) fn first_line(value: &str) -> (String, Option<usize>) {
+    const CAP: usize = 120;
     let text = js::trim(value);
     let line = text.split('\n').next().unwrap_or_default();
     let line = line.strip_suffix('\r').unwrap_or(line);
-    js::slice16(line, 0, 120).into_owned()
+    let truncated = (js::len16(line) > CAP).then_some(CAP);
+    (js::slice16(line, 0, CAP).into_owned(), truncated)
 }
 
 #[cfg(test)]

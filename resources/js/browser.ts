@@ -330,9 +330,15 @@ function createBrowserApi(): Window['patterm'] {
     transcriptImage: (sha256) => api(harnessApi.transcriptImage(sha256)),
     workspaceLayout: async () => localRead('layout') ?? await api(settingsApi.layout()),
     workspaceLayoutUpdate: (value) => localWrite('layout', value),
-    commandsList: (context) => api(commandsApi.list(context as CommandContext)),
+    // One transport per backend: the typed route on a Rust page, the
+    // TypeScript server's command RPC elsewhere.
+    commandsList: (context) => typedApi
+      ? api(commandsApi.list(context as CommandContext))
+      : rpc('patterm:commands:list', context),
     commandsRun: async (payload) => {
-      const result = await api(commandsApi.run(payload as RunCommand));
+      const result = typedApi
+        ? await api(commandsApi.run(payload as RunCommand))
+        : await rpc('patterm:commands:run', payload) as { rendererAction?: string };
       if (result.rendererAction === 'quit') finishQuit();
       return result;
     },

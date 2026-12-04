@@ -78,6 +78,7 @@ pub(super) fn parse(path: &str) -> std::io::Result<ParsedFile> {
     let mut started_at = None;
     let mut updated_at = None;
     let mut title: Option<String> = None;
+    let mut title_truncated: Option<usize> = None;
     let mut turn_id: Option<String> = None;
     let mut pending: VecDeque<(String, Option<String>)> = VecDeque::new();
     let mut seen = HashSet::new();
@@ -137,9 +138,9 @@ pub(super) fn parse(path: &str) -> std::io::Result<ParsedFile> {
             turn_id = Some(format!("{id}:{step}"));
             pending.clear();
             if title.is_none() {
-                title = Some(
-                    js::slice16(text.split('\n').next().unwrap_or_default(), 0, 160).into_owned(),
-                );
+                let line = text.split('\n').next().unwrap_or_default();
+                title_truncated = (js::len16(line) > 160).then_some(160);
+                title = Some(js::slice16(line, 0, 160).into_owned());
             }
             add(
                 &mut messages,
@@ -255,6 +256,7 @@ pub(super) fn parse(path: &str) -> std::io::Result<ParsedFile> {
             provider: Provider::Agy,
             provider_conversation_id: id,
             title,
+            title_truncated,
             cwd: None,
             provider_version: None,
             started_at,

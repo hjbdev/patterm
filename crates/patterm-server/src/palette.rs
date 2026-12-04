@@ -166,6 +166,32 @@ pub async fn run(
             ..CommandResult::default()
         });
     }
+    if let Some(conversation_id) = id.strip_prefix("history:resume:") {
+        let project_id = request
+            .context
+            .active_project_id
+            .clone()
+            .ok_or_else(|| refused("No active project"))?;
+        let resumed = crate::agents::resume::resume(crate::agents::resume::Conversation {
+            conversation_id: conversation_id.to_owned(),
+            project_id: project_id.clone(),
+            actor_id: None,
+            parent_process_id: None,
+            name: None,
+            initial_prompt: None,
+            replace_process_id: text(&request.input, "replace_process_id"),
+        })
+        .await?;
+        return Ok(CommandResult {
+            navigate: Some(Navigate {
+                project_id,
+                session_id: Some(resumed.session_id),
+                ..Navigate::default()
+            }),
+            refresh: true,
+            ..CommandResult::default()
+        });
+    }
     if let Some(rest) = id.strip_prefix("process:") {
         return run_process_command(terminals, rest, &request.input, confirmed).await;
     }

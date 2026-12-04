@@ -156,10 +156,26 @@ async fn spawn(call: Call, args: Spawn) -> laravel::Result<Value> {
                 "spawn_agent: resuming a conversation requires an active agent",
             ));
         }
-        // Imported conversations arrive with the history service (M6).
-        return Err(refused(
-            "spawn_agent: conversation history is not available",
-        ));
+        let resumed = crate::agents::resume::resume(crate::agents::resume::Conversation {
+            conversation_id: args.conversation_id.clone().unwrap_or_default(),
+            project_id,
+            actor_id: Some(caller.session_id.clone()),
+            parent_process_id: parent_process_id.clone(),
+            name: args.name.clone(),
+            initial_prompt: Some(instructions),
+            replace_process_id: None,
+        })
+        .await?;
+        let mut info = json!({
+            "process_id": resumed.process_id,
+            "name": resumed.name,
+            "kind": "agent",
+            "status": "running",
+        });
+        if let Some(parent) = parent_process_id {
+            info["parent_process_id"] = json!(parent);
+        }
+        return Ok(info);
     }
     let worktree_id = match args.worktree_id.as_deref().filter(|id| !id.is_empty()) {
         Some(worktree_id) => Some(caller.worktree_for(worktree_id).await?),

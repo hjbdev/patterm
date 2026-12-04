@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { build } from 'esbuild';
 import ts from 'typescript';
 import { computed, nextTick, ref, watch } from 'vue';
 
@@ -13,7 +16,14 @@ const executable = parsed.statements.filter((statement) => !ts.isImportDeclarati
 const { outputText } = ts.transpileModule(executable, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } });
 const flush = async () => { await new Promise((resolve) => setImmediate(resolve)); await nextTick(); };
 
-function mount({ initialQuery = '', onLaunched, currentEnded = false } = {}) {
+// The real API client, to check which transport each migrated read or write
+// picks. A TypeScript server has no typed route, so these URLs answer 404.
+const apiOutput = path.resolve('dist/tests/history-api-transport-fixture.cjs');
+await build({ entryPoints: ['resources/js/api/client.ts'], outfile: apiOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error' });
+const api = createRequire(import.meta.url)(apiOutput);
+test.after(() => fs.unlinkSync(apiOutput));
+
+function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi = true } = {}) {
   const calls = [];
   const timers = [];
   const open = ref(false);
@@ -29,10 +39,31 @@ function mount({ initialQuery = '', onLaunched, currentEnded = false } = {}) {
       call: (tool, args) => new Promise((resolve) => calls.push({ tool, args, resolve })),
       integratedCall: (tool, args) => new Promise((resolve) => calls.push({ tool, args, resolve, channel: 'integrated' }))
     } },
-    document: { getElementById: () => null }
+    document: { getElementById: () => null },
+    typedApi: () => typedApi
   };
   // Cached reads go straight to the server here.
   bindings.topicCall = (_topic, tool, args) => bindings.window.patterm.call(tool, args);
+  bindings.topicRead = (_topic, _key, read) => read();
+  // The real client picks one transport by backend marker. A TypeScript page
+  // has no typed route, so its typed URLs are a 404 and the tool call runs.
+  const history = (tool, args) => typedApi
+    ? new Promise((resolve) => calls.push({ tool, args, resolve, channel: 'typed' }))
+    : bindings.window.patterm.call(tool, args);
+  bindings.historyApi = {
+    list: (projectId, input) => history('history_list', { project_id: projectId, ...input }),
+    search: (projectId, input) => history('history_search', { project_id: projectId, ...input }),
+    resume: (input) => history('history_resume', input)
+  };
+  // The current conversation's native identity and its restart are the
+  // desktop conversation helpers; record them as the tools they call.
+  bindings.readConversation = (processId, options = {}) => bindings.window.patterm.call('integrated_get', {
+    process_id: processId,
+    ...(options.transcriptOnly ? { transcript_only: true } : {})
+  });
+  bindings.agentWrite = (operation, args) => operation === 'restart'
+    ? bindings.window.patterm.integratedCall('integrated_restart', args)
+    : Promise.reject(new Error(`unsupported agent write: ${operation}`));
   bindings.useWorkbench = () => ({ lifecycleRevision: ref(0) });
   const setup = new Function(...Object.keys(bindings), `${outputText}\nreturn { query, results, visible, hasMore, loading, reload, loadMore, onScroll, searching, resume };`);
   const dialog = setup(...Object.values(bindings));
@@ -42,12 +73,89 @@ function mount({ initialQuery = '', onLaunched, currentEnded = false } = {}) {
 
 const conversation = (id, extra = {}) => ({ id, provider: 'claude', processId: null, messageCount: 2, title: id, ...extra });
 
+test('the API client keeps one transport per backend and never replays', async () => {
+  const original = { window: globalThis.window, fetch: globalThis.fetch };
+  const calls = [];
+  const urls = [];
+  try {
+    globalThis.window = { patterm: {
+      typedApi: false,
+      call: async (tool, args) => { calls.push({ tool, args }); return { session_id: 's', accepted: true }; }
+    } };
+    globalThis.fetch = async (url) => {
+      // The TypeScript server has no typed route: every one of these is a 404.
+      urls.push(String(url));
+      return { ok: false, status: 404, json: async () => ({ message: 'Not found' }) };
+    };
+    const sha = 'a'.repeat(64);
+    await api.historyApi.list('project_a', { limit: 1 });
+    await api.historyApi.families('project_a');
+    await api.historyApi.search('project_a', { query: 'x' });
+    await api.historyApi.conversation('conversation_1');
+    await api.historyApi.media('project_a');
+    await api.historyApi.mediaData('project_a', sha);
+    await api.historyApi.resume({ conversation_id: 'conversation_1', project_id: 'project_a' });
+    await api.usageApi.summary(7);
+    await api.usageApi.plans();
+    await api.usageApi.updatePlans({ currency: 'USD' });
+    await api.telemetryApi.settings();
+    await api.telemetryApi.update({ enabled: true });
+    await api.telemetryApi.record({});
+    await api.telemetryApi.feedback({ sentiment: 'like', note: 'x' });
+    assert.deepEqual(urls, [], 'a TypeScript page must not touch typed URLs');
+    assert.deepEqual(calls.map((call) => call.tool), [
+      'history_list', 'history_families', 'history_search', 'history_get', 'media_list', 'media_get', 'history_resume',
+      'usage_summary', 'settings_usage_plans_get', 'settings_usage_plans_update',
+      'settings_telemetry_get', 'settings_telemetry_update', 'telemetry_record', 'telemetry_feedback'
+    ], 'the legacy tools keep working');
+
+    calls.length = 0;
+    urls.length = 0;
+    globalThis.window.patterm.typedApi = true;
+    globalThis.fetch = async (url) => {
+      urls.push(String(url));
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    await api.historyApi.list('project_a', { limit: 1 });
+    await api.historyApi.families('project_a');
+    await api.historyApi.search('project_a', { query: 'x' });
+    await api.historyApi.conversation('conversation_1');
+    await api.historyApi.media('project_a');
+    await api.historyApi.mediaData('project_a', sha);
+    await api.historyApi.resume({ conversation_id: 'conversation_1', project_id: 'project_a' });
+    await api.usageApi.summary(7);
+    await api.usageApi.plans();
+    await api.usageApi.updatePlans({ currency: 'USD' });
+    await api.telemetryApi.settings();
+    await api.telemetryApi.update({ enabled: true });
+    await api.telemetryApi.record({});
+    await api.telemetryApi.feedback({ sentiment: 'like', note: 'x' });
+    assert.deepEqual(calls, [], 'a Rust page must not use the RPC tool path');
+    assert.equal(urls.length, 14);
+    assert.ok(urls.some((url) => url.startsWith('/api/projects/project_a/history?')));
+    assert.ok(urls.some((url) => url.startsWith('/api/projects/project_a/history/families')));
+    assert.ok(urls.some((url) => url.startsWith('/api/projects/project_a/history/search?')));
+    assert.ok(urls.some((url) => url.startsWith('/api/history/conversations/conversation_1')));
+    assert.ok(urls.some((url) => url.startsWith('/api/projects/project_a/media')));
+    assert.ok(urls.includes('/api/history/resume'));
+    assert.ok(urls.some((url) => url.startsWith('/api/usage?')));
+    assert.ok(urls.includes('/api/settings/usage-plans'));
+    assert.ok(urls.includes('/api/settings/telemetry'));
+    assert.ok(urls.includes('/api/telemetry/record'));
+    assert.ok(urls.includes('/api/telemetry/feedback'));
+  } finally {
+    globalThis.window = original.window;
+    globalThis.fetch = original.fetch;
+  }
+});
+
 test('without a query the picker pages through recent conversations', async () => {
   const { dialog, calls, open } = mount();
   open.value = true;
   await flush();
   const first = calls.at(-1);
   assert.equal(first.tool, 'history_list');
+  assert.equal(first.channel, 'typed', 'the Rust page uses the typed route');
   assert.deepEqual(first.args, { project_id: 'project_a', provider: 'claude', resumable: true, limit: 50, offset: 0 });
   first.resolve({ conversations: [...Array.from({ length: 49 }, (_, index) => conversation(`c${index}`)), conversation('own', { processId: 'process_self' })] });
   await flush();
@@ -73,6 +181,7 @@ test('a query searches the whole history and a stale reply cannot win', async ()
   dialog.query.value = 'webgpu renderer';
   await runTimers();
   const secondSearch = calls.at(-1);
+  assert.equal(secondSearch.channel, 'typed', 'search uses the typed route');
   secondSearch.resolve({ conversations: [conversation('renderer', { match: { messageId: 'm1', preview: 'the \u0002webgpu\u0003 renderer' } })] });
   await flush();
   firstSearch.resolve({ conversations: [conversation('stale')] });
@@ -82,6 +191,31 @@ test('a query searches the whole history and a stale reply cannot win', async ()
   dialog.onScroll({ target: { scrollTop: 900, clientHeight: 350, scrollHeight: 1300 } });
   await flush();
   assert.equal(calls.filter((call) => call.tool === 'history_list').length, listCalls, 'search results do not page the recent list');
+});
+
+test('a TypeScript-backed picker uses the legacy reads and resume', async () => {
+  const { dialog, calls, open, runTimers } = mount({ typedApi: false });
+  open.value = true;
+  await flush();
+  const list = calls.at(-1);
+  assert.equal(list.tool, 'history_list');
+  assert.equal(list.channel, undefined, 'a TypeScript page has no typed route');
+  list.resolve({ conversations: [conversation('older')] });
+  await flush();
+  dialog.query.value = 'older';
+  await runTimers();
+  const search = calls.at(-1);
+  assert.equal(search.tool, 'history_search');
+  assert.equal(search.channel, undefined);
+  search.resolve({ conversations: [conversation('older')] });
+  await flush();
+  const resuming = dialog.resume(dialog.visible.value[0]);
+  const resume = calls.at(-1);
+  assert.equal(resume.tool, 'history_resume');
+  assert.equal(resume.channel, undefined);
+  resume.resolve({ session_id: 'session_ts' });
+  await resuming;
+  assert.equal(calls.some((call) => call.channel === 'typed'), false, 'no typed URL was tried');
 });
 
 test('a resume that replaces the tab still opens the new session', async () => {
@@ -96,6 +230,7 @@ test('a resume that replaces the tab still opens the new session', async () => {
   const resuming = dialog.resume(dialog.visible.value[0]);
   const request = calls.at(-1);
   assert.equal(request.tool, 'history_resume');
+  assert.equal(request.channel, 'typed', 'the Rust page uses the typed route');
   assert.equal(request.args.replace_process_id, 'process_self');
   request.resolve({ session_id: 'session_new' });
   await resuming;
@@ -131,13 +266,15 @@ for (const linkedProcess of ['process_self', 'later_closed_process', null]) {
 }
 
 test('a different saved conversation uses ordinary history resume from a dead parent', async () => {
-  const { dialog, calls } = mount({ currentEnded: true });
+  // A TypeScript-served page has no typed API marker, so resume keeps the
+  // RPC tool call.
+  const { dialog, calls } = mount({ currentEnded: true, typedApi: false });
   const resuming = dialog.resume(conversation('other', { providerConversationId: 'native_other' }));
   calls.at(-1).resolve({ provider: 'claude', resume_id: 'native_current' });
   await flush();
   const request = calls.at(-1);
   assert.equal(request.tool, 'history_resume');
-  assert.equal(request.channel, undefined);
+  assert.equal(request.channel, undefined, 'a TypeScript page keeps the RPC transport');
   request.resolve({ session_id: 'other_root' });
   await resuming;
 });

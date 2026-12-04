@@ -665,6 +665,7 @@ async fn parse_session(
     Ok(ParsedConversation {
         provider: Provider::Opencode,
         title: non_empty(session.title),
+        title_truncated: None,
         cwd: non_empty(session.directory),
         provider_version: non_empty(session.version),
         started_at: js::iso_from_millis(&session.time_created),
