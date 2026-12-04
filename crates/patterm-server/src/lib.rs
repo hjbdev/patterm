@@ -88,8 +88,8 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
                 config.host_binary.clone(),
             ));
             app.instance(Terminals::default());
-            // The Integrated session service replaces it (M4).
-            app.instance(agent_messages::AgentMessages::default());
+            // Types into agents and terminals for notices and close requests.
+            app.instance(agent_messages::AgentMessages::live());
             app.instance(harness::Harnesses::default());
             app.instance(agents::Agents::default());
             app.instance(mcp::permissions::Approvals::default());

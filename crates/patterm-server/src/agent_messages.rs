@@ -2,9 +2,9 @@
 //! `notify_user` or `request_close` reaching its parent, or the user's reason
 //! for keeping an agent open.
 //!
-//! Delivery needs the Integrated session service. Until it is registered,
-//! [`AgentMessages::default`] refuses every message, so callers report the
-//! failure rather than claim a delivery that never happened.
+//! [`AgentMessages::live`] types into Integrated agents through the prompt
+//! ledger and into terminals through their host. [`AgentMessages::default`]
+//! refuses every message, for servers without agents.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -89,11 +89,101 @@ impl Default for AgentMessages {
     }
 }
 
-/// Refuses every message until the Integrated session service replaces it.
+impl AgentMessages {
+    /// Delivers into running agents and terminals.
+    pub fn live() -> Self {
+        Self::new(Live)
+    }
+}
+
+/// Refuses every message.
 struct Unavailable;
 
 impl Deliver for Unavailable {
     fn deliver<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> Delivery<'a> {
         Box::pin(async { Err(DeliveryError::Unavailable) })
     }
+}
+
+/// Types into agents and terminals, as the TypeScript `messageProcess` did:
+/// an agent takes it as a prompt that answers nothing of the user's.
+struct Live;
+
+impl Deliver for Live {
+    fn deliver<'a>(&'a self, process_id: &'a str, text: &'a str, _: &'a str) -> Delivery<'a> {
+        Box::pin(async move {
+            match type_into(process_id, text, false).await {
+                Ok(_) => Ok(()),
+                Err(error) if error.status().is_client_error() => {
+                    Err(DeliveryError::Refused(error.to_string()))
+                }
+                Err(error) => Err(DeliveryError::Failed(error)),
+            }
+        })
+    }
+}
+
+/// What became of text typed into a process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typed {
+    /// Sent, or dropped by the agent's own prompt guard.
+    Sent,
+    /// Held behind a turn that takes no input; it is sent when that ends.
+    Queued(String),
+    /// The agent may or may not have received it. Never resend it blindly.
+    Uncertain,
+}
+
+/// Types `text` into a running process and submits it: an Integrated agent
+/// takes it as a prompt, anything else as terminal input. A stopped
+/// process is refused.
+pub async fn type_into(
+    process_id: &str,
+    text: &str,
+    preserve_attention: bool,
+) -> laravel::Result<Typed> {
+    use laravel::db;
+    use patterm_protocol::agents::DeliveryOutcome;
+
+    #[derive(db::FromRow)]
+    struct Target {
+        id: String,
+        kind: String,
+        status: String,
+        session: i64,
+    }
+    let target = db::connection(crate::database::APP_READ)?
+        .query(
+            "select processes.id, processes.kind, processes.status,
+                exists(select 1 from sessions where sessions.process_id = processes.id) as session
+             from processes where processes.id = ? or processes.pty_process_id = ?
+             order by processes.status = 'running' desc limit 1",
+        )
+        .bind(process_id)
+        .bind(process_id)
+        .select_one_as::<Target>()
+        .await?
+        .ok_or_else(|| crate::mcp::refused(format!("unknown process: {process_id}")))?;
+    if target.status != "running" {
+        return Err(crate::mcp::refused(format!(
+            "process {} is not running",
+            target.id
+        )));
+    }
+    if target.kind == "agent" || target.session != 0 {
+        let agents: Arc<crate::agents::Agents> =
+            laravel::resolve::<crate::agents::Agents>().await?.into();
+        let sent = agents.input(&target.id, text, preserve_attention).await?;
+        return Ok(match sent.delivery {
+            DeliveryOutcome::Uncertain => Typed::Uncertain,
+            DeliveryOutcome::Held => match sent.error {
+                Some(detail) => Typed::Queued(detail),
+                None => Typed::Sent,
+            },
+            DeliveryOutcome::Accepted | DeliveryOutcome::Dropped => Typed::Sent,
+        });
+    }
+    let terminals = laravel::resolve::<crate::terminals::Terminals>().await?;
+    crate::processes::send_input(&terminals, &target.id, "text", text, true).await?;
+    Ok(Typed::Sent)
 }
