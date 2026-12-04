@@ -493,6 +493,9 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
             Ok(current)
         })
         .await?;
+    for id in &ids {
+        crate::context::todos::release_process_leases(id).await?;
+    }
     changed(&[ChangeTopic::Workbench, ChangeTopic::Context]).await?;
     for (process, pty) in family.iter().zip(current) {
         if let Some(pty) = pty.filter(|pty| process.pty_process_id.as_ref() != Some(pty)) {

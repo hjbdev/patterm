@@ -208,6 +208,7 @@ async fn start_terminals(
     application
         .scope(async || {
             let ended = processes::reconcile(&inventory).await?;
+            patterm_server::context::todos::reconcile_leases().await?;
             if ended > 0 {
                 tracing::info!(
                     processes = ended,

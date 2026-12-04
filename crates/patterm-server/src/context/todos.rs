@@ -490,6 +490,35 @@ pub async fn lease(
 }
 
 /// A todo's revision moves when its assignments or blockers change.
+/// Drops the leases a process's sessions hold, once it stops or closes.
+pub async fn release_process_leases(process_id: &str) -> laravel::Result<()> {
+    db::connection(APP)?
+        .query(
+            "delete from todo_leases where holder_session_id in
+               (select s.id from sessions s left join processes p on p.id = s.process_id
+                where s.process_id = ?1 or p.pty_process_id = ?1)",
+        )
+        .bind(process_id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Drops expired leases and those whose holder's session or process has
+/// ended, as at start-up after processes are reconciled.
+pub async fn reconcile_leases() -> laravel::Result<()> {
+    db::connection(APP)?
+        .query(
+            "delete from todo_leases where expires_at <= ? or holder_session_id in
+               (select s.id from sessions s left join processes p on p.id = s.process_id
+                where s.exited_at is not null or p.id is null or p.status != 'running')",
+        )
+        .bind(super::now_ms())
+        .statement()
+        .await?;
+    Ok(())
+}
+
 async fn touch(id: &str) -> laravel::Result<()> {
     db::connection(APP)?
         .query("update todos set revision = revision + 1, updated_at = ? where id = ?")
