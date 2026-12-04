@@ -602,6 +602,13 @@ pointing at the source; the old path returned `EACCES`, while the new path
 cleared the staging and left the source modes, bytes and directories
 unchanged.
 
+### App importer integration at `f5ecbb30`
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 | An orphaned `history.db-wal`/`-shm` was skipped, so an app-only run could publish an incomplete split snapshot | **Kept.** With `history.db` absent, either sidecar is a named history seam and blocks a non-rehearsal run; with it present, the sidecars are skipped with it, so a complete directory still reports one history seam. Neither the database nor its sidecars are copied or applied. Synthetic WAL-only, SHM-only, both and no-history fixtures were checked through the CLI. |
+| 2 | The deferred pairing credential's documented AAD was the bare host ID | **Kept.** `IMPORT.md` now names `paired_hosts/<host_id>/credential`, matching PEER-V3 and the landed reader. Pairing's transform remains deferred. |
+
 ## Open questions
 
 None. Answered 3 Dec 2026 and moved to "Decisions taken": LGPL approved for

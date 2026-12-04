@@ -23,6 +23,16 @@ pub fn plan(source: &Path) -> anyhow::Result<Vec<(String, File)>> {
     let mut planned = Vec::new();
     let mut unknown = Vec::new();
     walk(source, "", &mut planned, &mut unknown)?;
+    // A sidecar beside history.db belongs to that database; without it the
+    // sidecar is an orphan and stays a named history seam. The walk already
+    // enumerated history.db, so no second metadata lookup or swallowed error.
+    if planned.iter().any(|(path, _)| path == "history.db") {
+        for (path, plan) in &mut planned {
+            if is_history_sidecar(path) {
+                *plan = File::Skip;
+            }
+        }
+    }
     if !unknown.is_empty() {
         bail!(
             "the data directory has entries the importer doesn't know: {}. \
@@ -72,6 +82,10 @@ fn walk(
         }
     }
     Ok(())
+}
+
+fn is_history_sidecar(path: &str) -> bool {
+    matches!(path, "history.db-wal" | "history.db-shm")
 }
 
 /// Seams that hold something: each fails a real run.

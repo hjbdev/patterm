@@ -229,7 +229,7 @@ written with mode 0600.
 | `mcp_server_credentials.tokens`, `.client_information`, `.discovery_state` | BLOB, AAD `mcp_server_credentials/<server_id>/<column>` |
 | `mcp_servers.env`, `.headers`, `.oauth_client_secret` | BLOB, AAD `mcp_servers/<id>/<column>` |
 | `push_subscriptions.auth` | BLOB, AAD `push_subscriptions/<id>/auth` |
-| `paired_hosts.credential` | BLOB, AAD `host_id` (PEER-V3) |
+| `paired_hosts.credential` | BLOB, AAD `paired_hosts/<host_id>/credential` (PEER-V3) |
 | `discord-tokens.json` (keyed by bot) | a vault row per bot. The file is not copied. |
 
 **This changes M7.** The Rust MCP registry and credential store currently
@@ -264,6 +264,12 @@ An entry the manifest doesn't list fails every run, rehearsal included.
 Missing optional files, such as `discord-tokens.json` or `models/`, are
 reported, not treated as errors.
 
+`history.db` is never copied or applied: it names the history seam. Its
+`history.db-wal` and `history.db-shm` sidecars are skipped with it when it is
+present, so a complete directory reports one history seam, not three. On
+their own, without `history.db`, either sidecar is an orphan and names that
+same history seam, so an app-only run cannot publish a split snapshot.
+
 ## Verification, before `verified` is written
 
 - **Coverage:** every source table and every manifest file has an outcome.
@@ -288,7 +294,9 @@ Built on `patterm/rr-m8-app-import`: the command, the phases and swap, the
 
 - **history.db** joins when the history importer merges: it calls
   `patterm_history::import` with `TARGET.partial/history.db`, then the
-  cross-database link checks run.
+  cross-database link checks run. An orphaned `history.db-wal` or
+  `history.db-shm` names the same seam; a complete directory's sidecars are
+  skipped with `history.db`.
 - **Usage** keeps `auto_summary_usage`, `conversation_import_sources` and
   the harness rate-limit tables as seams until its slice lands.
 - **The five pairing tables** are deferred rather than seams: their Rust

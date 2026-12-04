@@ -47,6 +47,7 @@ pub enum Transform {
 const PAIRING: &str = "pairing (patterm/rr-m7-pairing)";
 const USAGE: &str = "usage (patterm/rr-m7-usage)";
 const BOTS_A2: &str = "bots A2 (patterm/rr-m7-bots-a2)";
+const HISTORY: &str = "the history importer (patterm/rr-m8-history-import)";
 
 /// Every `app.db` table the TypeScript schema has, by name.
 pub const TABLES: &[(&str, Table)] = &[
@@ -197,10 +198,7 @@ pub const FILES: &[(&str, File)] = &[
     ("harness/acp/settings", File::Copy),
     ("archives", File::Copy),
     ("app.db", File::Database),
-    (
-        "history.db",
-        File::Seam("the history importer (patterm/rr-m8-history-import)"),
-    ),
+    ("history.db", File::Seam(HISTORY)),
     // Sealed into the vault by the bots' owner; the plaintext file is never
     // copied.
     (
@@ -209,8 +207,10 @@ pub const FILES: &[(&str, File)] = &[
     ),
     ("app.db-wal", File::Skip),
     ("app.db-shm", File::Skip),
-    ("history.db-wal", File::Skip),
-    ("history.db-shm", File::Skip),
+    // With history.db present these travel with it and are skipped. On their
+    // own they are orphaned history data and name the same history seam.
+    ("history.db-wal", File::Seam(HISTORY)),
+    ("history.db-shm", File::Seam(HISTORY)),
     ("runtime.lock.db", File::Skip),
     ("runtime.lock.db-journal", File::Skip),
     ("mcp.sock", File::Skip),
