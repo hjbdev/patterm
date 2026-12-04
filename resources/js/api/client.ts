@@ -46,6 +46,10 @@ export class ApiRequestError extends Error {
   }
 }
 
+// The Rust server's page advertises its typed API. A TypeScript-served page
+// or Electron has no marker, so its calls keep the MCP tool path.
+export const typedApi = (): boolean => (window.patterm as { typedApi?: boolean }).typedApi === true;
+
 // A failed request's message: the Rust server sends `message`, the
 // TypeScript server `error`.
 export function errorMessage(payload: unknown, status: number): string {

@@ -35,7 +35,7 @@ import { Dialog, DialogContent, DialogTitle } from './ui/dialog';
 import { matchSegments, relativeTime } from '../lib/format';
 import type { ConversationRecord } from '../types';
 import { topicCall, topicRead } from '../lib/serverQuery';
-import { historyApi } from '../api/client';
+import { historyApi, typedApi } from '../api/client';
 import type { HistoryProvider } from '../api/generated/historyQueries';
 import { useWorkbench } from '../Composables/useWorkbench';
 
@@ -183,8 +183,9 @@ async function resume(conversation: ConversationRecord | undefined): Promise<voi
     };
     let result: { session_id?: unknown };
     if (ownConversation) result = await agentWrite('restart', { process_id: processId, project_id: projectId });
-    // A paired host's conversation resumes on that host.
-    else if (projectId.includes(':')) result = await window.patterm.call('history_resume', args) as { session_id?: unknown };
+    // A paired host's conversation resumes on that host, and a
+    // TypeScript-served page keeps the tool call.
+    else if (projectId.includes(':') || !typedApi()) result = await window.patterm.call('history_resume', args) as { session_id?: unknown };
     else result = await historyApi.resume(args);
     open.value = false;
     if (typeof result?.session_id === 'string') props.onLaunched?.(result.session_id);

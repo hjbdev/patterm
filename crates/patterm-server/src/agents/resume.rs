@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use laravel::db;
 use laravel::http::StatusCode;
+use patterm_protocol::conversation::DeliveryStatus;
 use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::history::HistoryResumed;
 
@@ -70,9 +71,11 @@ pub async fn resume(input: Conversation) -> laravel::Result<HistoryResumed> {
     }
 
     // Decided before launching: the new session must not count as the old
-    // tab's content.
+    // tab's content. A prompt sent while the new CLI starts is caught by the
+    // final check, which refuses to close a tab that gained work.
+    let decided_at = crate::time::now_iso();
     let replace = match input.replace_process_id.as_deref() {
-        Some(process_id) if replaceable(process_id, &input.project_id).await? => {
+        Some(process_id) if replaceable(process_id, &input.project_id, &decided_at).await? => {
             Some(process_id.to_owned())
         }
         _ => None,
@@ -129,17 +132,52 @@ pub async fn resume(input: Conversation) -> laravel::Result<HistoryResumed> {
         ..Request::default()
     })
     .await?;
-    if let Some(replace) = &replace {
-        let terminals = laravel::resolve::<Terminals>().await?;
-        crate::processes::close(&terminals, replace).await?;
-    }
+    let replaced_process_id = match &replace {
+        Some(process_id) => close_if_still_empty(process_id, &decided_at).await,
+        None => None,
+    };
     Ok(HistoryResumed {
         session_id: launched.session_id,
         process_id: launched.process_id,
         harness: launched.harness,
         name: launched.name,
-        replaced_process_id: replace,
+        replaced_process_id,
     })
+}
+
+/// Closes the old tab only if it is still empty, under the same chain a
+/// prompt admission takes. A prompt that starts during the new CLI's launch
+/// either finishes admission before this check, so the tab stays, or waits
+/// until the close and is refused rather than stopped mid-turn.
+async fn close_if_still_empty(process_id: &str, since: &str) -> Option<String> {
+    let agents: Arc<Agents> = match laravel::resolve::<Agents>().await {
+        Ok(agents) => agents.into(),
+        Err(error) => {
+            tracing::warn!(%error, process = process_id, "the replaced agent could not be checked");
+            return None;
+        }
+    };
+    let chain = agents.send_chain(process_id);
+    let _admission = chain.lock().await;
+    if !still_empty(&agents, process_id, since).await {
+        return None;
+    }
+    let terminals = match laravel::resolve::<Terminals>().await {
+        Ok(terminals) => terminals,
+        Err(error) => {
+            tracing::warn!(%error, process = process_id, "the replaced agent could not be closed");
+            return None;
+        }
+    };
+    match crate::processes::close(&terminals, process_id).await {
+        Ok(_) => Some(process_id.to_owned()),
+        Err(error) => {
+            // The new conversation is open; leaving the old tab beside it is
+            // safer than reporting the whole resume failed.
+            tracing::warn!(%error, process = process_id, "the replaced agent could not be closed");
+            None
+        }
+    }
 }
 
 /// The running process already holding a native conversation, if any.
@@ -210,7 +248,7 @@ async fn resolve_cwd(
 
 /// Only a running, empty agent session in the same project is replaced.
 /// Anything else stays open beside the resumed conversation.
-async fn replaceable(process_id: &str, project_id: &str) -> laravel::Result<bool> {
+async fn replaceable(process_id: &str, project_id: &str, since: &str) -> laravel::Result<bool> {
     let row: Option<i64> = db::connection(APP_READ)?
         .query(
             "select 1 from sessions
@@ -225,16 +263,60 @@ async fn replaceable(process_id: &str, project_id: &str) -> laravel::Result<bool
         return Ok(false);
     }
     let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
-    if matches!(agents.prompt_pending(process_id).await, Ok(true)) {
-        return Ok(false);
+    // Decided with prompt admission held, so a send already in flight is
+    // visible rather than racing the launch.
+    let chain = agents.send_chain(process_id);
+    let _admission = chain.lock().await;
+    Ok(still_empty(&agents, process_id, since).await)
+}
+
+/// Whether the tab has gained work since `since`, or can't be verified as
+/// empty. Any doubt keeps both tabs.
+async fn still_empty(agents: &Agents, process_id: &str, since: &str) -> bool {
+    if !matches!(agents.prompt_pending(process_id).await, Ok(false)) {
+        return false;
+    }
+    let activity: Option<String> = match db::connection(APP_READ) {
+        Ok(connection) => connection
+            .query("select activity from processes where id = ?")
+            .bind(process_id)
+            .scalar()
+            .await
+            .unwrap_or(None),
+        Err(_) => return false,
+    };
+    if !matches!(activity.as_deref(), Some("idle" | "error")) {
+        return false;
     }
     let Ok(conversation) = agents.conversation(process_id).await else {
-        return Ok(false);
+        return false;
     };
     let snapshot = conversation.snapshot;
-    Ok(snapshot.messages.is_empty()
-        && snapshot.history_cursor.is_none()
-        && snapshot.queue.is_empty())
+    if !matches!(
+        snapshot.status,
+        DeliveryStatus::Idle | DeliveryStatus::Error | DeliveryStatus::Unknown
+    ) || !snapshot.messages.is_empty()
+        || snapshot.history_cursor.is_some()
+        || !snapshot.queue.is_empty()
+    {
+        return false;
+    }
+    // A prompt admitted while the new CLI started may not have reached the
+    // snapshot yet; its reservation is the earlier signal.
+    let submitted: Option<i64> = match db::connection(APP_READ) {
+        Ok(connection) => connection
+            .query(
+                "select 1 from integrated_submissions
+                 where process_id = ? and created_at >= ? limit 1",
+            )
+            .bind(process_id)
+            .bind(since)
+            .scalar()
+            .await
+            .unwrap_or(Some(1)),
+        Err(_) => return false,
+    };
+    submitted.is_none()
 }
 
 fn refused(message: impl Into<String>) -> laravel::Error {
