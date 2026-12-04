@@ -1,6 +1,7 @@
 //! Shells and commands: `POST /api/processes`, and per process
 //! `PUT /api/processes/{id}`, `PUT .../name`, `POST .../restart`,
-//! `POST .../stop` and `POST .../close`.
+//! `POST .../stop` and `POST .../close`; for agents,
+//! `PUT .../status-label`.
 
 use laravel::container::Inject;
 use laravel::http::Json;
@@ -9,9 +10,11 @@ use patterm_protocol::processes::{
     ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess,
     UpdatedProcess,
 };
+use patterm_protocol::status_labels::{PinnedStatusLabel, SetStatusLabel};
 
 use super::ApiJson;
 use crate::processes;
+use crate::status_labels::{self, Source};
 use crate::terminals::Terminals;
 
 pub fn routes(route: &mut Router) {
@@ -21,6 +24,17 @@ pub fn routes(route: &mut Router) {
     route.post("/processes/{process}/restart", restart);
     route.post("/processes/{process}/stop", stop);
     route.post("/processes/{process}/close", close);
+    route.put("/processes/{process}/status-label", set_status_label);
+}
+
+/// Pins a label on an agent, by ID or name, or clears it with `null`.
+async fn set_status_label(
+    Params(id): Params<String>,
+    ApiJson(input): ApiJson<SetStatusLabel>,
+) -> laravel::Result<Json<PinnedStatusLabel>> {
+    Ok(Json(
+        status_labels::set(&id, input.label.as_deref(), Source::User).await?,
+    ))
 }
 
 async fn create(

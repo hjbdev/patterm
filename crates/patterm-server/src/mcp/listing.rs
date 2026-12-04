@@ -1,11 +1,11 @@
 //! Agents and processes as MCP tools list them: agents from their
 //! sessions, everything else from `processes`.
 //!
-//! `processes` has no `asking`, `turn_started_at` or status label yet; they
-//! arrive with the harness drivers (M4) and status labels, and fill
-//! `waiting_for`, `turn_started_at` and `status_label` here.
+//! `processes` has no `asking` or `turn_started_at` yet; they arrive with
+//! the harness drivers (M4) and fill `waiting_for` and `turn_started_at`
+//! here. A running agent's status label shows by name.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use laravel::db;
 use serde::Serialize;
@@ -32,6 +32,8 @@ pub struct Listed {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
 }
 
@@ -46,10 +48,11 @@ struct SessionRow {
     process_status: Option<String>,
     activity: Option<String>,
     updated_at: Option<String>,
+    status_label_id: Option<String>,
 }
 
 impl SessionRow {
-    fn listed(self, current: Option<&str>) -> Listed {
+    fn listed(self, current: Option<&str>, labels: &HashMap<String, String>) -> Listed {
         let status = match self.process_status {
             Some(status) if status != "running" => status,
             _ if self.exited_at.is_some() => "exited".to_owned(),
@@ -68,6 +71,7 @@ impl SessionRow {
             parent_process_id: self.parent_process_id,
             activity: self.activity.filter(|_| running),
             updated_at: self.updated_at.filter(|_| running),
+            status_label: label_name(self.status_label_id.as_deref(), running, labels),
             exit_code: self.exit_code,
         }
     }
@@ -93,8 +97,29 @@ impl ProcessRow {
             parent_process_id: self.parent_process_id,
             activity: None,
             updated_at: None,
+            status_label: None,
             exit_code: None,
         }
+    }
+}
+
+/// A running agent's label, by name, while it is still configured.
+pub fn label_name(
+    label_id: Option<&str>,
+    running: bool,
+    labels: &HashMap<String, String>,
+) -> Option<String> {
+    label_id
+        .filter(|_| running)
+        .and_then(|id| labels.get(id).cloned())
+}
+
+/// Label names, read only when some running agent has a label.
+pub async fn label_names(wanted: bool) -> laravel::Result<HashMap<String, String>> {
+    if wanted {
+        crate::status_labels::names().await
+    } else {
+        Ok(HashMap::new())
     }
 }
 
@@ -104,7 +129,8 @@ macro_rules! select_sessions {
         concat!(
             "select sessions.process_id, sessions.title, sessions.harness, sessions.exited_at,
                     sessions.exit_code, processes.parent_process_id,
-                    processes.status as process_status, processes.activity, processes.updated_at
+                    processes.status as process_status, processes.activity, processes.updated_at,
+                    processes.status_label_id
              from sessions left join processes on processes.id = sessions.process_id
              where sessions.process_id is not null and (? is null or sessions.project_id = ?) ",
             $rest
@@ -184,15 +210,22 @@ pub async fn project_status(
         .map(|row| row.process_id.clone())
         .chain(running_others.iter().map(|row| row.id.clone()))
         .collect();
+    let labels = label_names(
+        running_agents
+            .iter()
+            .chain(&ended_agents)
+            .any(|row| row.status_label_id.is_some()),
+    )
+    .await?;
     let mut listed: Vec<Listed> = running_agents
         .into_iter()
-        .map(|row| row.listed(current))
+        .map(|row| row.listed(current, &labels))
         .collect();
     listed.extend(
         ended_agents
             .into_iter()
             .filter(|row| !seen.contains(&row.process_id))
-            .map(|row| row.listed(current)),
+            .map(|row| row.listed(current, &labels)),
     );
     listed.extend(running_others.into_iter().map(|row| row.listed(current)));
     listed.extend(
@@ -218,6 +251,8 @@ pub struct Active {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_process_id: Option<String>,
 }
 
@@ -230,13 +265,14 @@ pub async fn active(project_id: &str) -> laravel::Result<Vec<Active>> {
         parent_process_id: Option<String>,
         activity: Option<String>,
         updated_at: Option<String>,
+        status_label_id: Option<String>,
     }
     let connection = db::connection(APP_READ)?;
     let agents = connection
         .query(
             "select sessions.process_id, coalesce(sessions.title, sessions.harness) as name,
                     sessions.harness, processes.parent_process_id, processes.activity,
-                    processes.updated_at
+                    processes.updated_at, processes.status_label_id
              from sessions join processes on processes.id = sessions.process_id
              where sessions.project_id = ? and sessions.exited_at is null
                and processes.status = 'running' and processes.kind = 'agent'
@@ -254,9 +290,11 @@ pub async fn active(project_id: &str) -> laravel::Result<Vec<Active>> {
         .bind(project_id)
         .select_as::<ProcessRow>()
         .await?;
+    let labels = label_names(agents.iter().any(|row| row.status_label_id.is_some())).await?;
     Ok(agents
         .into_iter()
         .map(|row| Active {
+            status_label: label_name(row.status_label_id.as_deref(), true, &labels),
             process_id: row.process_id,
             name: row.name.unwrap_or_default(),
             kind: "agent".to_owned(),
@@ -272,6 +310,7 @@ pub async fn active(project_id: &str) -> laravel::Result<Vec<Active>> {
             harness: None,
             activity: None,
             updated_at: None,
+            status_label: None,
             parent_process_id: row.parent_process_id,
         }))
         .collect())

@@ -2,6 +2,7 @@
 //! Integrated agents' conversations are read and prompted from M4; paired
 //! hosts' agents are listed from M7.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use laravel::db;
@@ -12,6 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::database::{APP, APP_READ};
 use crate::hosts::HostError;
+use crate::mcp::listing::{label_name, label_names};
 use crate::mcp::{Call, Registry, refused};
 use crate::processes;
 use crate::terminals::Terminals;
@@ -289,6 +291,8 @@ pub struct CliProcess {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
 }
 
@@ -304,6 +308,7 @@ struct SessionRow {
     process_status: Option<String>,
     activity: Option<String>,
     updated_at: Option<String>,
+    status_label_id: Option<String>,
 }
 
 #[derive(db::FromRow)]
@@ -320,7 +325,8 @@ macro_rules! session_rows {
         concat!(
             "select sessions.process_id, sessions.title, sessions.harness, sessions.exited_at,
                     sessions.exit_code, processes.parent_process_id,
-                    processes.status as process_status, processes.activity, processes.updated_at
+                    processes.status as process_status, processes.activity, processes.updated_at,
+                    processes.status_label_id
              from sessions left join processes on processes.id = sessions.process_id
              where sessions.process_id is not null ",
             $where
@@ -330,7 +336,11 @@ macro_rules! session_rows {
 
 /// An agent: its process's status while it runs, else whether its session
 /// ended. Its activity shows only while it runs.
-fn agent_row(row: SessionRow, current: Option<&str>) -> CliProcess {
+fn agent_row(
+    row: SessionRow,
+    current: Option<&str>,
+    labels: &HashMap<String, String>,
+) -> CliProcess {
     let status = match row.process_status {
         Some(status) if status != "running" => status,
         _ if row.exited_at.is_some() => "exited".to_owned(),
@@ -355,6 +365,7 @@ fn agent_row(row: SessionRow, current: Option<&str>) -> CliProcess {
         activity,
         waiting_for,
         updated_at: row.updated_at.filter(|_| running),
+        status_label: label_name(row.status_label_id.as_deref(), running, labels),
         exit_code: row.exit_code,
     }
 }
@@ -370,6 +381,7 @@ fn process_row(row: ProcessRow, current: Option<&str>) -> CliProcess {
         activity: None,
         waiting_for: None,
         updated_at: None,
+        status_label: None,
         exit_code: None,
     }
 }
@@ -384,7 +396,8 @@ pub async fn find(process_id: &str) -> laravel::Result<CliProcess> {
         .select_one_as::<SessionRow>()
         .await?;
     if let Some(session) = session {
-        return Ok(agent_row(session, None));
+        let labels = label_names(session.status_label_id.is_some()).await?;
+        return Ok(agent_row(session, None, &labels));
     }
     let process = db::connection(APP_READ)?
         .query(
@@ -406,6 +419,7 @@ pub async fn find(process_id: &str) -> laravel::Result<CliProcess> {
             activity: None,
             waiting_for: None,
             updated_at: None,
+            status_label: None,
             exit_code: None,
         },
     })
@@ -441,7 +455,12 @@ async fn page(
             .bind(limit)
             .select_as::<SessionRow>()
             .await?;
-        rows.extend(sessions.into_iter().map(|row| agent_row(row, current)));
+        let labels = label_names(sessions.iter().any(|row| row.status_label_id.is_some())).await?;
+        rows.extend(
+            sessions
+                .into_iter()
+                .map(|row| agent_row(row, current, &labels)),
+        );
     }
     let remaining = limit - rows.len() as i64;
     if others && remaining > 0 {

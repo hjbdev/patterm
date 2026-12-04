@@ -25,6 +25,7 @@ pub mod runtime_lock;
 pub mod session_worktrees;
 pub mod settings;
 pub mod socket;
+pub mod status_labels;
 pub mod terminals;
 pub mod time;
 pub mod timeline;

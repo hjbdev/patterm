@@ -4,5 +4,6 @@ pub mod memory;
 pub mod meta;
 pub mod processes;
 pub mod project;
+pub mod session;
 pub mod timers;
 pub mod worktrees;
