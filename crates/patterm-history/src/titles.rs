@@ -70,7 +70,7 @@ pub(crate) const LEARNED_TITLE_CAP: usize = 500;
 pub(crate) const LEARNED_TITLE_PREFIX_MIN: usize = 8;
 
 /// The cap each parser cuts a first-line title at.
-fn title_cap(provider: &str) -> Option<usize> {
+pub(crate) fn title_cap(provider: &str) -> Option<usize> {
     match provider {
         "claude" | "codex" => Some(120),
         "agy" => Some(160),
@@ -125,13 +125,8 @@ impl Writer {
                 ..
             } in rows
             {
-                let cap = title_cap(&provider).filter(|cap| {
-                    title
-                        .as_deref()
-                        .is_some_and(|title| js::len16(title) == *cap)
-                });
-                let new_title = redactor.title(title.as_deref(), cap);
-                let new_session = redactor.legacy_learned_title(session_title.as_deref());
+                let new_title = redactor.stored_native_title(&provider, title.as_deref());
+                let new_session = redactor.stored_learned_title(session_title.as_deref());
                 if new_title == title && new_session == session_title {
                     continue;
                 }
@@ -166,9 +161,9 @@ impl Writer {
                 .into_iter()
                 .filter_map(|(title, learned)| {
                     if learned {
-                        redactor.legacy_learned_title(Some(&title))
+                        redactor.stored_learned_title(Some(&title))
                     } else {
-                        redactor.title(Some(&title), None)
+                        redactor.stored_title(Some(&title), None, 0)
                     }
                 })
                 .filter(|title| !title.is_empty())
