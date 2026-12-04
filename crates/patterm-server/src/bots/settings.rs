@@ -87,19 +87,27 @@ impl Invalid {
 
 /// Every bot, the assistant first.
 pub async fn read() -> laravel::Result<BotSettings> {
-    let loaded = load(&Stored::read().await?);
+    Ok(snapshot().await?.0)
+}
+
+/// The decoded settings and the revision of the same stored value.
+pub async fn snapshot() -> laravel::Result<(BotSettings, String)> {
+    let stored = Stored::read().await?;
+    let loaded = load(&stored);
     if !loaded.stale {
-        return Ok(loaded.settings);
+        return Ok((loaded.settings, revision_of(stored.bots.as_deref())));
     }
-    // The first read after an upgrade saves what it read. It decides in the
-    // writer's transaction, so it can't put back what a save just replaced.
+    // Decide in the writer transaction so migration can't replace a concurrent save.
     db::connection(APP)?
         .transaction(async |tx| {
-            let loaded = load(&Stored::read_in(tx).await?);
+            let mut stored = Stored::read_in(tx).await?;
+            let loaded = load(&stored);
             if loaded.stale {
-                settings::write_raw_in(tx, KEY, &serde_json::to_string(&loaded.settings)?).await?;
+                let json = serde_json::to_string(&loaded.settings)?;
+                settings::write_raw_in(tx, KEY, &json).await?;
+                stored.bots = Some(json);
             }
-            Ok(loaded.settings)
+            Ok((loaded.settings, revision_of(stored.bots.as_deref())))
         })
         .await
 }
@@ -107,12 +115,6 @@ pub async fn read() -> laravel::Result<BotSettings> {
 /// One bot's settings, if it is configured.
 pub async fn bot(bot_id: &str) -> laravel::Result<Option<Bot>> {
     Ok(read().await?.bot(bot_id).cloned())
-}
-
-/// Identifies the stored settings, so a save of a whole list can say which
-/// one it replaces.
-pub async fn revision() -> laravel::Result<String> {
-    Ok(revision_of(settings::read_raw(KEY).await?.as_deref()))
 }
 
 fn revision_of(stored: Option<&str>) -> String {

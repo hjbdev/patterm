@@ -22,12 +22,13 @@ pub fn routes(route: &mut Router) {
 }
 
 async fn show(bots: Inject<Bots>) -> laravel::Result<Json<BotsOverview>> {
+    let (settings, revision) = settings::snapshot().await?;
     Ok(Json(BotsOverview {
-        settings: settings::read().await?,
+        settings,
         states: bots.list().await?,
         voices: BotVoiceName::ALL.to_vec(),
         remote: Vec::new(),
-        revision: settings::revision().await?,
+        revision,
     }))
 }
 

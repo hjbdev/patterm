@@ -3312,6 +3312,21 @@ async fn bots_round_trip() {
     assert_eq!(overview["remote"], json!([]));
     assert_eq!(overview["states"][0]["bot_id"], json!("assistant"));
 
+    let initial_revision = overview["revision"].clone();
+    let initial_bots = overview["bots"].clone();
+    let raw = app
+        .scope(async || patterm_server::settings::read_raw("bots.v1").await)
+        .await
+        .expect("read bot settings")
+        .expect("migrated bot settings");
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(raw.as_bytes());
+    let stored_revision: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(initial_revision, json!(stored_revision));
+
     put(json!({ "bots": "everyone" })).await.assert_status(422);
 
     // Leaving the assistant out keeps it.
@@ -3324,6 +3339,7 @@ async fn bots_round_trip() {
             } },
         }],
         "userName": "Sam",
+        "revision": initial_revision,
     }))
     .await
     .json();
@@ -3346,7 +3362,7 @@ async fn bots_round_trip() {
     assert_eq!(overview["revision"], json!(revision));
 
     // A list saved over one that changed since it was read is refused.
-    put(json!({ "bots": [], "revision": "0000000000000000" }))
+    put(json!({ "bots": initial_bots, "revision": initial_revision }))
         .await
         .assert_status(409);
     // So is a bot the kept assistant's name would clash with.
