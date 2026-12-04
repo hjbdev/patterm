@@ -140,6 +140,8 @@ impl Agents {
             .select_one_as::<Row>()
             .await?
             .ok_or_else(|| not_found(session_id))?;
+        // A new conversation in the process holds none of its memory yet.
+        forget_memory(&row.process_id).await;
         lock(&self.processes).insert(row.process_id.clone(), session_id.to_owned());
         lock(&self.sessions).insert(
             session_id.to_owned(),
@@ -479,6 +481,7 @@ impl Agents {
         failure: Option<&str>,
     ) -> laravel::Result<()> {
         self.forget(session_id);
+        forget_memory(process_id).await;
         if let Ok(approvals) = laravel::resolve::<Approvals>().await {
             approvals.cancel_for(process_id);
         }
@@ -716,4 +719,12 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Forgets what memory an agent process was sent, so its next update is
+/// whole.
+async fn forget_memory(process_id: &str) {
+    if let Ok(push) = laravel::resolve::<crate::memory::push::MemoryPush>().await {
+        push.forget(process_id);
+    }
 }

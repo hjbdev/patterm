@@ -184,7 +184,9 @@ fn assemble(
                 mcp_config: helper.claude_config(files).map_err(io)?,
                 context,
                 settings: None,
-                memory_hook: false,
+                // The assistant and bots get their memory before each prompt.
+                memory_hook: matches!(plan.session_role.as_str(), "assistant" | "bot")
+                    && crate::memory::push::supported(Some("claude")),
                 model: plan.model.clone(),
                 effort: plan.reasoning.clone(),
             })

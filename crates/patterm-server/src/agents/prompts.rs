@@ -390,6 +390,7 @@ impl Agents {
                 let harnesses = laravel::resolve::<crate::harness::Harnesses>()
                     .await
                     .map_err(Failed::Rejected)?;
+                self.push_memory(&harnesses, process_id, &session_id).await;
                 harnesses
                     .command(&session_id, Command::Prompt(resolved.prompt(message_id)))
                     .await
@@ -407,6 +408,36 @@ impl Agents {
             Err(HostError::Refused(message)) => Err(Failed::Rejected(conflict(message))),
             Err(error) => Err(Failed::Uncertain(error.to_string())),
         }
+    }
+
+    /// Brings an assistant's or bot's memory up to date before its prompt.
+    /// A failed update never holds the prompt back; the next one is whole.
+    async fn push_memory(
+        &self,
+        harnesses: &crate::harness::Harnesses,
+        process_id: &str,
+        session_id: &str,
+    ) {
+        if !crate::memory::push::supported(self.harness_of(process_id).as_deref()) {
+            return;
+        }
+        let Ok(push) = laravel::resolve::<crate::memory::push::MemoryPush>().await else {
+            return;
+        };
+        push.deliver(process_id, async |update| {
+            harnesses
+                .command(
+                    session_id,
+                    Command::Memory {
+                        changes: update.changes.unwrap_or_default(),
+                        snapshot: update.snapshot,
+                        full: update.full,
+                    },
+                )
+                .await
+                .map(drop)
+        })
+        .await;
     }
 
     /// Text typed to an agent by Patterm on someone's behalf: a message,
