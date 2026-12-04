@@ -36,12 +36,7 @@ if (!fs.existsSync(sidecar)) {
   process.exit(1);
 }
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-mcp-goldens-'));
 const build = path.join(repo, 'dist/mcp-goldens');
-const data = path.join(root, 'data');
-for (const dir of [data, path.join(root, 'home'), path.join(root, 'alpha'), path.join(root, 'beta')]) {
-  fs.mkdirSync(dir, { recursive: true });
-}
 
 const bin = (name) => path.join(repo, 'node_modules/.bin', name);
 execFileSync(bin('tsc'), ['-p', 'tsconfig.server.json', '--outDir', path.join(build, 'dist/server')], { cwd: repo, stdio: 'inherit' });
@@ -49,6 +44,14 @@ execFileSync(bin('tsc'), ['-p', 'tsconfig.server.json', '--outDir', path.join(bu
 fs.mkdirSync(path.join(build, 'dist/renderer'), { recursive: true });
 fs.writeFileSync(path.join(build, 'dist/renderer/index.html'), '');
 execFileSync(bin('esbuild'), ['mcp/shim.ts', '--bundle', '--platform=node', '--format=cjs', `--outfile=${path.join(build, 'mcp/patterm-mcp.js')}`, '--log-level=warning'], { cwd: repo, stdio: 'inherit' });
+
+// The scratch directory is made only once the builds succeed, so a failed
+// build leaves nothing behind.
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-mcp-goldens-'));
+const data = path.join(root, 'data');
+for (const dir of [data, path.join(root, 'home'), path.join(root, 'alpha'), path.join(root, 'beta')]) {
+  fs.mkdirSync(dir, { recursive: true });
+}
 
 const server = spawn(process.execPath, [path.join(build, 'dist/server/server/main.js')], {
   cwd: repo,
