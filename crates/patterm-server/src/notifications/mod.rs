@@ -6,12 +6,13 @@
 //! own requests are rate-limited, and a child agent's requests go to its
 //! parent as a message instead of to the user. Each change reaches clients
 //! as a `notifications-changed` event. Delivery beyond the app (desktop,
-//! Web Push), triage and presence arrive in M5.
+//! Web Push) and presence arrive in M5; triage lives in `triage`.
 
 pub mod activity;
 pub mod close_requests;
 pub mod listeners;
 pub mod text;
+pub mod triage;
 
 use laravel::db;
 use laravel::event::Event;

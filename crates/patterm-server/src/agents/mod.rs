@@ -261,6 +261,7 @@ impl Agents {
     ) -> laravel::Result<()> {
         let mut reread = false;
         for event in events {
+            crate::notifications::triage::observe(process_id, &event.change);
             match &event.change {
                 Change::Status { status, .. } => {
                     if let Some(followed) = lock(&self.sessions).get_mut(session_id) {

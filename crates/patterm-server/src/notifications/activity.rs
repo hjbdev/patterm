@@ -13,19 +13,24 @@
 //! any notice is raised; a turn that woke it announces that instead of
 //! finishing.
 //!
+//! A turn's notice goes through `triage` when quiet routine turns are on.
+//!
 //! Not yet here, each with the service that brings it: parent request
-//! routing (`ParentRequestService`), triage (M5), and a bot's reply as the
-//! notice's text (`TurnDigests`, M7).
+//! routing (`ParentRequestService`), and a bot's reply as the notice's text
+//! (`TurnDigests`, M7).
 
 use laravel::db;
 use laravel::event::Event;
-use patterm_protocol::notifications::{NotificationKind, NotificationSource};
+use patterm_protocol::notifications::{NotificationKind, NotificationSettings, NotificationSource};
+use patterm_protocol::timers::{TimerKind, TimerStatus};
 
-use super::{Dedupe, Raise, Selection, Waiting, close_requests};
+use super::{Dedupe, Raise, Selection, Waiting, close_requests, triage};
 use crate::agent_messages::AgentMessages;
 use crate::database::{APP, APP_READ};
 use crate::events::ActivityChanged;
+use crate::settings;
 use crate::time::{iso, now_iso};
+use crate::timers::Timers;
 
 fn awaiting_user(activity: &str) -> bool {
     matches!(activity, "permission" | "question")
@@ -220,13 +225,28 @@ async fn is_bot(process_id: &str) -> laravel::Result<bool> {
 pub async fn activity_changed(
     event: Event<ActivityChanged>,
     messages: laravel::container::Inject<AgentMessages>,
+    timers: laravel::container::Inject<Timers>,
 ) {
-    if let Err(error) = follow(&messages, &event).await {
+    if let Err(error) = follow(&messages, &timers, &event).await {
         tracing::warn!(process = %event.process_id, %error, "a notification for an agent's activity failed");
     }
 }
 
-async fn follow(messages: &AgentMessages, change: &ActivityChanged) -> laravel::Result<()> {
+/// Whether the agent owns a pending timer waiting on other agents. A delay
+/// is a reminder, not work it is waiting for.
+fn waiting_on_others(timers: &Timers, process_id: &str) -> bool {
+    timers.list().iter().any(|timer| {
+        timer.owner_process_id.as_deref() == Some(process_id)
+            && timer.status == TimerStatus::Pending
+            && timer.kind != TimerKind::Delay
+    })
+}
+
+async fn follow(
+    messages: &AgentMessages,
+    timers: &Timers,
+    change: &ActivityChanged,
+) -> laravel::Result<()> {
     let process_id = change.process_id.as_str();
     let (previous, activity, snapshot) = (
         change.previous.as_str(),
@@ -328,6 +348,27 @@ async fn follow(messages: &AgentMessages, change: &ActivityChanged) -> laravel::
             if close_requests::pending(process_id).await? {
                 close_requests::announce(messages, process_id).await?;
             } else if !reported && !woke {
+                let decision = triage::decide(
+                    process_id,
+                    waiting_on_others(timers, process_id),
+                    settings::read::<NotificationSettings>()
+                        .await?
+                        .quiet_routine_turns,
+                );
+                if let triage::TriageDecision::Model {
+                    probability,
+                    waiting,
+                    quiet,
+                } = decision
+                {
+                    tracing::debug!(
+                        process = %process_id,
+                        probability,
+                        waiting,
+                        quiet,
+                        "notification triage"
+                    );
+                }
                 // A bot's earlier reply gives way to this one, raised afresh
                 // so it still notifies.
                 if is_bot(process_id).await? {
@@ -343,6 +384,7 @@ async fn follow(messages: &AgentMessages, change: &ActivityChanged) -> laravel::
                     Raise {
                         process_id: Some(process_id),
                         body: Some("Finished its turn"),
+                        quiet: decision.quiet(),
                         dedupe: Dedupe::Key("integrated:turn_finished".to_owned()),
                         ..Raise::new(
                             NotificationSource::Integrated,
