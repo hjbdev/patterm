@@ -7,6 +7,7 @@
 mod agent_files;
 mod agents;
 mod body;
+mod bots;
 pub(crate) mod browser;
 mod context;
 mod events;
@@ -72,6 +73,7 @@ pub fn api_routes(route: &mut Router) {
         route.get("/events", events::connect);
         route.post("/access/password", session::change_password);
         remote::routes(route);
+        bots::routes(route);
         hosts::routes(route);
         uploads::routes(route);
         // A request naming a paired host's record runs there

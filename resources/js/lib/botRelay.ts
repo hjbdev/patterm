@@ -1,4 +1,5 @@
 import { reactive } from 'vue';
+import { botsApi } from '../api/client';
 
 // What reaches each bot besides the user: its session, voice call and Focus
 // state, kept live by the server's bot events. Mirrors app/Services/BotRelay.
@@ -53,12 +54,12 @@ export function startBotEvents(): void {
 }
 
 export async function refreshBotStates(): Promise<void> {
-  const result = await window.patterm.call('bot_state', {}) as { bots?: unknown[] } | null;
-  for (const state of result?.bots ?? []) if (isBotState(state)) applyBotState(state);
+  const result = await botsApi.states();
+  for (const state of result.bots) if (isBotState(state)) applyBotState(state);
 }
 
 export async function refreshBotState(botId: string): Promise<BotRelayState | null> {
-  const state = await window.patterm.call('bot_state', { bot_id: botId });
+  const state = await botsApi.state(botId);
   if (!isBotState(state)) return null;
   applyBotState(state);
   return state;

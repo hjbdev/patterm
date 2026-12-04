@@ -7,7 +7,7 @@
 //! that.
 
 use laravel::db;
-use serde::Deserialize;
+use patterm_protocol::bots::BotPurview;
 
 use super::registry::refused;
 use crate::database::APP_READ;
@@ -197,60 +197,11 @@ async fn workspace_project(project_id: &str) -> laravel::Result<String> {
     }
 }
 
-/// The user projects a bot reaches beyond its own.
-#[derive(Debug, Default, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum Purview {
-    #[default]
-    None,
-    All,
-    Projects {
-        #[serde(rename = "projectIds")]
-        project_ids: Vec<String>,
-    },
-}
-
-impl Purview {
-    pub fn allows(&self, project_id: &str) -> bool {
-        match self {
-            Self::None => false,
-            Self::All => true,
-            Self::Projects { project_ids } => project_ids.iter().any(|id| id == project_id),
-        }
-    }
-}
-
-/// The part of the bot settings (`bots.v1`) that scopes a bot's calls.
-#[derive(Default, Deserialize)]
-struct BotSettings {
-    #[serde(default)]
-    bots: Vec<Bot>,
-}
-
-#[derive(Deserialize)]
-struct Bot {
-    id: String,
-    #[serde(default)]
-    purview: Purview,
-}
-
-/// A bot's purview, or none when it isn't configured or the stored settings
-/// don't read.
-pub async fn bot_purview(bot_id: &str) -> laravel::Result<Purview> {
-    let stored: Option<String> = db::connection(APP_READ)?
-        .query("select value from settings where key = 'bots.v1'")
-        .scalar()
-        .await?;
-    let settings = stored.map_or_else(BotSettings::default, |json| {
-        serde_json::from_str(&json).unwrap_or_else(|error| {
-            tracing::warn!(%error, "the stored bot settings no longer read; bots reach no projects");
-            BotSettings::default()
-        })
-    });
-    Ok(settings
-        .bots
-        .into_iter()
-        .find(|bot| bot.id == bot_id)
+/// A bot's purview, or none when it isn't configured. A bot that was
+/// deleted keeps none.
+pub async fn bot_purview(bot_id: &str) -> laravel::Result<BotPurview> {
+    Ok(crate::bots::settings::bot(bot_id)
+        .await?
         .map(|bot| bot.purview)
         .unwrap_or_default())
 }

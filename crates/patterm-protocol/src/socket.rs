@@ -66,6 +66,8 @@ pub enum ServerEvent {
     ConversationEvents(crate::agents::ConversationEvents),
     /// Notification records changed. Clients update badges and show toasts.
     NotificationsChanged(Box<crate::notifications::NotificationChange>),
+    /// A bot's session, voice call or Focus mode changed.
+    AssistantEvent(crate::bots::BotEvent),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]

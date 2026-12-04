@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In the Rust server, bots retain their instructions when waking and inherit earlier sessions’ timers when reattached after a server restart. Concurrent bot settings saves reject stale bot lists. Resumed Codex bots apply changed instructions before their next prompt. A Codex thread that was never saved starts fresh instead of blocking every restart or hibernated wake, and a failed bot restart keeps its pending output watches until a retry or an explicit stop. A Start refused during harness discovery leaves restored timers held, and explicitly stopping or closing a bot process discards its output watches, including paused ones. Turning a bot off does the same when its native process had already exited by itself.
+
 - Remote MCP servers that use OAuth Client ID Metadata Documents (CIMD) without dynamic client registration (such as tldraw/Clerk) can now sign in and refresh tokens through Patterm, including automatic loopback fallback when running on a remote browser origin.
 - Antigravity prompts with a PNG attached no longer show a false **Delivery uncertain** warning when Antigravity records the image as JPEG.
 - Text messages sent to a working Antigravity agent no longer show a false **Delivery uncertain** warning while Antigravity finishes its current step.

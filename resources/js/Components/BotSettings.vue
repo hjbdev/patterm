@@ -224,7 +224,7 @@ function queued<T>(task: () => Promise<T>): Promise<T> {
 
 // Throws on failure, so autosave shows the reason beside the setting.
 async function write(next: Bot[], name = activeSettings.value.userName): Promise<void> {
-  const saved = await saveBots({ bots: next.map(plainBot), userName: name }, host);
+  const saved = await saveBots({ bots: next.map(plainBot), userName: name, revision: activeSettings.value.revision }, host);
   if (host) remoteSettings.value = saved;
   else localSettings.value = saved;
   error.value = '';

@@ -13,20 +13,21 @@ use laravel::db::{self, AnyTransaction};
 use laravel::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harness_host::{
-    AgyLaunch, ClaudeLaunch, CodexLaunch, Launch, OpenCodeDaemon, OpenCodeLaunch, SessionInfo,
-    Start,
+    AgyLaunch, ClaudeLaunch, CodexInstructions, CodexLaunch, Launch, OpenCodeDaemon,
+    OpenCodeLaunch, REFUSED_UNMATERIALISED_CODEX_THREAD, SessionInfo, Start,
 };
 use serde::Serialize;
 use serde_json::json;
 
 use super::context;
 use super::delivery::{Helper, SessionFiles, uses_code_mode};
+use crate::bots::Bots;
 use crate::config::ServerConfig;
 use crate::database::{APP, APP_READ};
 use crate::harness::Harnesses;
 use crate::hosts::{Supervisor, child_environment};
 use crate::mcp::external::delivery::LaunchEntries;
-use crate::memory::{MemoryCaller, Role};
+use crate::memory::{ASSISTANT_BOT_ID, MemoryCaller, Role};
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
@@ -88,12 +89,21 @@ pub fn display_name(harness: &str) -> &'static str {
     }
 }
 
-/// The context an agent launches with, by role.
-pub fn context_for(role: &str, project_id: &str, harness: &str, figures: bool) -> String {
-    match role {
-        "assistant" => context::assistant(),
-        "routine" => context::routine(),
-        _ => context::project(project_id, figures, uses_code_mode(harness)),
+/// The context to send and, for a bot, the digest of its base instructions.
+async fn context_of(plan: &Plan, figures: bool) -> laravel::Result<(String, Option<String>)> {
+    match plan.session_role.as_str() {
+        "assistant" | "bot" => {
+            let bot_id = plan.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
+            laravel::resolve::<Bots>()
+                .await?
+                .context(bot_id, &plan.harness)
+                .await
+        }
+        "routine" => Ok((context::routine(), None)),
+        _ => {
+            let text = context::project(&plan.project_id, figures, uses_code_mode(&plan.harness));
+            Ok((with_memory(plan, text).await?, None))
+        }
     }
 }
 
@@ -102,12 +112,8 @@ const CONTEXT_BYTES: usize = 7900;
 
 /// A project agent's context with as much of the shared-memory snapshot as
 /// fits (TypeScript `withMemory`). JSON escaping grows notes, so the limit
-/// shrinks until the whole text fits. The assistant, bots and routines get
-/// theirs another way.
+/// shrinks until the whole text fits. Routines get theirs another way.
 async fn with_memory(plan: &Plan, text: String) -> laravel::Result<String> {
-    if matches!(plan.session_role.as_str(), "assistant" | "bot" | "routine") {
-        return Ok(text);
-    }
     let caller = MemoryCaller {
         role: Role::Agent,
         bot: None,
@@ -163,11 +169,7 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
         let saved = saved_settings(&plan, &launched.session_id).await?;
         // Agents hear about html_render only while figures are on.
         let figures = crate::figures::enabled().await?;
-        let context = with_memory(
-            &plan,
-            context_for(&plan.session_role, &plan.project_id, &plan.harness, figures),
-        )
-        .await?;
+        let (context, mut instructions) = context_of(&plan, figures).await?;
         // The user's MCP servers, in this harness's form behind Patterm's
         // shims.
         let helper = Helper::of(&config);
@@ -180,6 +182,10 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
         )
         .await?;
         let mut launch = assemble(&config, &plan, &files, &identity, &saved, context, external)?;
+        if let Launch::Codex(codex) = &mut launch {
+            codex.instructions =
+                codex_instructions(codex.resume_id.as_deref(), instructions.take()).await?;
+        }
         // A resumed OpenCode session goes on settling what it was tracking.
         if let (Launch::OpenCode(opencode), Some(resume)) = (&mut launch, &plan.resume) {
             opencode.tracked = super::opencode::tracked(&resume.resume_id).await?;
@@ -189,10 +195,22 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
             images: Some(config.transcript_images()),
             launch,
         };
+        if let Some(instructions) = instructions {
+            // A host can survive the server as soon as it accepts the launch.
+            db::connection(APP)?
+                .query(
+                    "update sessions set runtime_state = json_set(
+                       coalesce(runtime_state, '{}'), '$.botInstructions', ?) where id = ?",
+                )
+                .bind(instructions)
+                .bind(&launched.session_id)
+                .statement()
+                .await?;
+        }
         harnesses
             .start(&supervisor, start)
             .await
-            .map_err(|error| failed(error.to_string()))
+            .map_err(launch_failure)
     }
     .await;
     match started {
@@ -303,11 +321,7 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
     let files = SessionFiles::create(&config, session_id)
         .map_err(|error| unwakeable(format!("the agent's files could not be written: {error}")))?;
     let figures = crate::figures::enabled().await?;
-    let context = with_memory(
-        &plan,
-        context_for(&plan.session_role, &plan.project_id, &plan.harness, figures),
-    )
-    .await?;
+    let (context, mut instructions) = context_of(&plan, figures).await?;
     let helper = Helper::of(&config);
     let external = crate::mcp::external::delivery::launch_entries(
         &plan.harness,
@@ -317,34 +331,60 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
         Path::new(&plan.cwd),
     )
     .await?;
-    let launch = assemble(&config, &plan, &files, &identity, &saved, context, external)?;
-    let info = harnesses
-        .start(
-            &supervisor,
-            Start {
-                session_id: session_id.to_owned(),
-                images: Some(config.transcript_images()),
-                launch,
-            },
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(%error, session_id, "a hibernated agent's host would not start it");
-            unwakeable(match error {
-                crate::hosts::HostError::Refused(message) => message,
-                _ => "its host did not start it".to_owned(),
-            })
-        })?;
+    let mut launch = assemble(&config, &plan, &files, &identity, &saved, context, external)?;
+    if let Launch::Codex(codex) = &mut launch {
+        codex.instructions =
+            codex_instructions(codex.resume_id.as_deref(), instructions.take()).await?;
+    }
+    let start = Start {
+        session_id: session_id.to_owned(),
+        images: Some(config.transcript_images()),
+        launch,
+    };
+    let retry_unmaterialised =
+        plan.harness == "codex" && matches!(plan.session_role.as_str(), "assistant" | "bot");
+    let info = match harnesses.start(&supervisor, start.clone()).await {
+        Ok(info) => info,
+        Err(crate::hosts::HostError::StartRefused { reason, .. })
+            if retry_unmaterialised && reason == REFUSED_UNMATERIALISED_CODEX_THREAD =>
+        {
+            tracing::warn!(
+                session_id,
+                "a hibernated Codex bot's thread was never saved; starting without it"
+            );
+            let mut fresh = start;
+            if let Launch::Codex(codex) = &mut fresh.launch {
+                codex.resume_id = None;
+                // A fresh thread takes the current instructions as its own;
+                // there is no earlier thread to update.
+                if let Some(instructions) = &mut codex.instructions {
+                    instructions.refresh = false;
+                }
+            }
+            harnesses
+                .start(&supervisor, fresh)
+                .await
+                .map_err(|error| wake_failure(session_id, error))?
+        }
+        Err(error) => return Err(wake_failure(session_id, error)),
+    };
     // Decided by the write: a session that ended while its CLI started
     // keeps its end, and the CLI stops again.
     let woken = db::connection(APP)?
         .query(
-            "update sessions set resume_id = ?, runtime_state = json_set(
-               coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?)
+            "update sessions set resume_id = ?, runtime_state = json_patch(json_set(
+               coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?), ?)
              where id = ? and exited_at is null",
         )
         .bind(&info.native_id)
         .bind(&info.epoch)
+        .bind(
+            json!({
+                "botInstructions": instructions,
+                "codexInstructions": info.codex_instructions,
+            })
+            .to_string(),
+        )
         .bind(session_id)
         .statement()
         .await?;
@@ -356,6 +396,50 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
     }
     if let Some(saved) = &info.saved {
         save_settings(session_id, saved).await?;
+    }
+    Ok(())
+}
+
+/// Compare with a digest the harness actually applied to this native thread.
+async fn codex_instructions(
+    thread_id: Option<&str>,
+    digest: Option<String>,
+) -> laravel::Result<Option<CodexInstructions>> {
+    let Some(digest) = digest else {
+        return Ok(None);
+    };
+    let refresh = if let Some(thread_id) = thread_id {
+        let applied: Option<String> = db::connection(APP_READ)?
+            .query(
+                "select coalesce(json_extract(runtime_state, '$.codexInstructions'),
+                                 json_extract(runtime_state, '$.adapterData.instructionsHash')) as applied
+                 from sessions where harness = 'codex' and resume_id = ? and applied is not null
+                 order by started_at desc, rowid desc limit 1",
+            )
+            .bind(thread_id)
+            .scalar()
+            .await?;
+        applied.as_deref() != Some(&digest)
+    } else {
+        false
+    };
+    Ok(Some(CodexInstructions { digest, refresh }))
+}
+
+/// A host may have applied the instructions before the previous server could record them.
+pub(super) async fn record_reattached_instructions(info: &SessionInfo) -> laravel::Result<()> {
+    if let Some(digest) = &info.codex_instructions {
+        db::connection(APP)?
+            .query(
+                "update sessions set resume_id = ?, runtime_state =
+                   json_set(coalesce(runtime_state, '{}'), '$.codexInstructions', ?)
+                 where id = ? and exited_at is null",
+            )
+            .bind(&info.native_id)
+            .bind(digest)
+            .bind(&info.session_id)
+            .statement()
+            .await?;
     }
     Ok(())
 }
@@ -441,6 +525,7 @@ fn assemble(
                 identity: Some(identity.to_owned()),
                 resume_id,
                 context,
+                instructions: None,
                 // What the user picks now wins over what the conversation
                 // last saved.
                 model: plan.model.clone().or_else(|| saved_text("model")),
@@ -944,11 +1029,13 @@ async fn record_started(
     };
     db::connection(APP)?
         .query(
-            "update sessions set resume_id = ?, resume_status = ?, runtime_state = ? where id = ?",
+            "update sessions set resume_id = ?, resume_status = ?, runtime_state = json_patch(json_set(
+               coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?), ?) where id = ?",
         )
         .bind(&info.native_id)
         .bind(resume_status)
-        .bind(json!({ "hostKind": "harness", "epoch": info.epoch }).to_string())
+        .bind(&info.epoch)
+        .bind(json!({ "codexInstructions": info.codex_instructions }).to_string())
         .bind(&launched.session_id)
         .statement()
         .await?;
@@ -1069,6 +1156,35 @@ fn unwakeable(reason: String) -> laravel::Error {
             "The agent was hibernating and could not wake: {reason}. Its conversation is saved; try again, or restart the agent."
         ),
     )
+}
+
+fn wake_failure(session_id: &str, error: crate::hosts::HostError) -> laravel::Error {
+    tracing::warn!(%error, session_id, "a hibernated agent's host would not start it");
+    unwakeable(match error {
+        crate::hosts::HostError::Refused(message)
+        | crate::hosts::HostError::StartRefused { message, .. } => message,
+        _ => "its host did not start it".to_owned(),
+    })
+}
+
+/// A Codex thread the CLI was asked to resume but had never saved. The
+/// caller may launch fresh instead; every other launch failure keeps the
+/// conversation.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct UnmaterialisedThread(String);
+
+fn launch_failure(error: crate::hosts::HostError) -> laravel::Error {
+    match error {
+        crate::hosts::HostError::StartRefused { message, reason }
+            if reason == REFUSED_UNMATERIALISED_CODEX_THREAD =>
+        {
+            laravel::Error::new(StatusCode::BAD_GATEWAY, UnmaterialisedThread(message))
+        }
+        crate::hosts::HostError::StartRefused { message, .. } => failed(message),
+        crate::hosts::HostError::Refused(message) => failed(message),
+        error => failed(error.to_string()),
+    }
 }
 
 fn failed(message: String) -> laravel::Error {

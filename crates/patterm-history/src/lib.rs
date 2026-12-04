@@ -38,6 +38,7 @@ pub use ingest::{
 };
 pub use link::{LinkContext, LinkProject, LinkSession, LinkWorktree};
 pub use media::{MediaData, MediaItem, MediaList, MediaQuery, ResumedConversation};
+pub use prose::label as prose_label;
 pub use read::{
     Archive, ArchiveQuery, Conversation, ConversationList, ConversationPage, GetQuery, ImportBatch,
     ImportFile, ImportStatus, ListQuery, Media, Message, MessageText, ProseConversation,

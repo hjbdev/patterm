@@ -14,7 +14,7 @@ pub mod listeners;
 pub mod text;
 pub mod triage;
 
-use laravel::db;
+use laravel::db::{self, AnyTransaction};
 use laravel::event::Event;
 use laravel::time::{SignedDuration, Timestamp};
 use patterm_protocol::notifications::{
@@ -1104,6 +1104,44 @@ pub async fn reported(process_id: &str) -> laravel::Result<u64> {
         kinds: &[NotificationKind::TurnFinished],
         ..Selection::default()
     })
+    .await
+}
+
+/// Unread turn-finished replies of a bot's replaced sessions follow it to
+/// `to`, its new session, where it reads them. Runs in the caller's
+/// transaction; `to`'s session is resolved by the update itself. The
+/// caller sends [`counts_changed`] after the commit when any moved.
+pub async fn transfer_unread_replies_in(
+    tx: &mut AnyTransaction<'_>,
+    from: &[String],
+    to: &str,
+    session_id: &str,
+) -> laravel::Result<u64> {
+    if from.is_empty() {
+        return Ok(0);
+    }
+    let sql = format!(
+        "update notifications set process_id = ?1, session_id = ?2
+         where process_id in ({}) and kind = 'turn_finished' and read_at is null and resolved_at is null
+           and exists (select 1 from processes where processes.id = ?1)",
+        (0..from.len()).map(|index| format!("?{}", index + 3)).collect::<Vec<_>>().join(", ")
+    );
+    let mut query = tx
+        .query(db::sqlx::AssertSqlSafe(sql))
+        .bind(to)
+        .bind(session_id);
+    for process_id in from {
+        query = query.bind(process_id);
+    }
+    Ok(query.statement().await?.rows_affected())
+}
+
+/// Tells clients notification counts changed.
+pub async fn counts_changed() -> laravel::Result<()> {
+    NotificationsChanged {
+        change: NotificationChange::Counts,
+    }
+    .dispatch()
     .await
 }
 

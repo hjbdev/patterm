@@ -43,7 +43,7 @@ fn starts_with_word(text: &str, prefix: &str) -> bool {
 /// Who said a message, for prose: `None` for anything that is not the
 /// conversation's own prose, such as reasoning, subagents, notices and
 /// injected context.
-pub(crate) fn label(role: &str, kind: &str, text: &str, metadata: &str) -> Option<&'static str> {
+pub fn label(role: &str, kind: &str, text: &str, metadata: &str) -> Option<&'static str> {
     if kind != "message" || !matches!(role, "user" | "assistant") {
         return None;
     }

@@ -129,6 +129,7 @@ impl Agents {
         for row in live {
             match held.get(&row.session_id) {
                 Some(info) if !info.ended => {
+                    launch::record_reattached_instructions(info).await?;
                     // A hibernate whose stop never finished: it runs.
                     if row.hibernated != 0 {
                         hibernation::clear_hibernated(&row.session_id).await?;
@@ -829,7 +830,9 @@ async fn changed_topics(topics: &[ChangeTopic]) -> laravel::Result<()> {
 /// since a protocol error can quote what the host sent.
 pub(crate) fn host_error(error: HostError) -> laravel::Error {
     let (kind, message) = match error {
-        HostError::Refused(message) => return laravel::abort_with(StatusCode::CONFLICT, message),
+        HostError::Refused(message) | HostError::StartRefused { message, .. } => {
+            return laravel::abort_with(StatusCode::CONFLICT, message);
+        }
         HostError::Timeout(_) => (
             "timeout",
             "The agent's host didn't answer in time. Try again, or restart the agent if it keeps happening",

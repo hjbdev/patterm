@@ -53,6 +53,18 @@ struct Entry {
     /// Output watches: the last search, so the next waits its turn.
     searched_at: Option<Instant>,
     searching: bool,
+    /// Held while its owner is replaced: it waits, even when due, until
+    /// released. Kept in memory only, so a hold that's never released
+    /// ends with the server rather than leaving the timer paused.
+    held: bool,
+    /// Invalidates a check that spans a hold, pause or change of owner.
+    version: u64,
+}
+
+impl Entry {
+    fn is_pending(&self, version: u64) -> bool {
+        self.version == version && !self.held && self.saved.timer.status == TimerStatus::Pending
+    }
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +78,8 @@ struct State {
 #[derive(Debug)]
 pub struct Timers {
     state: Mutex<State>,
+    /// Serialises timer mutations through their durable write and in-memory update.
+    writes: tokio::sync::Mutex<()>,
     wake: Notify,
     active: AtomicBool,
     started_at: i64,
@@ -75,6 +89,7 @@ impl Default for Timers {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            writes: tokio::sync::Mutex::const_new(()),
             wake: Notify::new(),
             active: AtomicBool::new(false),
             started_at: now_ms(),
@@ -267,7 +282,7 @@ impl Timers {
             Some(now + delay),
             now,
         );
-        self.register(saved).await
+        self.register(saved, None).await
     }
 
     /// `idle_any` or `idle_all`.
@@ -290,7 +305,7 @@ impl Timers {
             deadline(now, max_wait_seconds),
             now,
         );
-        self.register(saved).await
+        self.register(saved, None).await
     }
 
     /// `report_any` or `report_all`. A timer the watched processes have
@@ -335,24 +350,7 @@ impl Timers {
                 return Ok((saved.timer, Some(text)));
             }
         }
-        let remote_hosts: Vec<_> = saved
-            .timer
-            .watched
-            .iter()
-            .filter_map(|process_id| process_id.split_once(':').map(|(host_id, _)| host_id))
-            .collect();
-        let timer = if remote_hosts.is_empty() {
-            self.register(saved).await?
-        } else {
-            db::transaction(async |_| {
-                for host_id in remote_hosts {
-                    crate::cross_host::remote_project_on(APP, host_id, project_id).await?;
-                }
-                persist(&saved).await
-            })
-            .await?;
-            self.publish(saved).await?
-        };
+        let timer = self.register(saved, Some(project_id)).await?;
         Ok((timer, None))
     }
 
@@ -378,7 +376,7 @@ impl Timers {
             now,
         );
         saved.timer.pattern = Some(pattern);
-        self.register(saved).await
+        self.register(saved, None).await
     }
 
     /// Records that one agent gave another work, such as a follow-up
@@ -405,31 +403,34 @@ impl Timers {
         if !self.active() {
             return Ok(taken);
         }
-        let candidates: Vec<Saved> = lock(&self.state)
+        let candidates: Vec<(Saved, u64)> = lock(&self.state)
             .timers
             .iter()
-            .map(|entry| &entry.saved)
-            .filter(|saved| {
+            .filter(|entry| {
+                let saved = &entry.saved;
                 saved.timer.owner_process_id.as_deref() == Some(owner_process_id)
-                    && saved.timer.status == TimerStatus::Pending
+                    && entry.is_pending(entry.version)
                     && matches!(
                         saved.timer.kind,
                         TimerKind::ReportAny | TimerKind::ReportAll
                     )
                     && !saved.timer.watched.is_empty()
             })
-            .cloned()
+            .map(|entry| (entry.saved.clone(), entry.version))
             .collect();
-        for saved in candidates {
+        for (saved, version) in candidates {
             let states = report_states(&saved, message).await?;
             if !satisfied(saved.timer.kind, &states) {
                 continue;
             }
-            if self.consume(&saved.timer.id).await? {
+            if let Some(consumed) = self
+                .remove_if(&saved.timer.id, |entry| entry.is_pending(version))
+                .await?
+            {
                 taken
                     .texts
                     .push(callback_text(&saved, Trigger::Condition, &states).await?);
-                taken.taken.push(saved);
+                taken.taken.push(consumed);
             }
         }
         Ok(taken)
@@ -438,7 +439,7 @@ impl Timers {
     /// Puts back timers taken for a delivery that failed.
     pub async fn restore_taken(&self, taken: TakenCallbacks) -> laravel::Result<()> {
         for saved in taken.taken {
-            self.register(saved).await?;
+            self.register(saved, None).await?;
         }
         Ok(())
     }
@@ -472,13 +473,22 @@ impl Timers {
                 .collect()
         };
         for id in owned {
-            self.remove(&id).await?;
+            self.remove_if(&id, |entry| {
+                entry
+                    .saved
+                    .timer
+                    .owner_process_id
+                    .as_ref()
+                    .is_some_and(|owner| process_ids.contains(owner))
+            })
+            .await?;
         }
         Ok(())
     }
 
     /// Quit: every timer goes.
     pub async fn cancel_all(&self) -> laravel::Result<()> {
+        let _writing = self.writes.lock().await;
         db::connection(APP)?
             .query("delete from runtime_timers")
             .statement()
@@ -488,118 +498,238 @@ impl Timers {
             state.instructions.clear();
             !std::mem::take(&mut state.timers).is_empty()
         };
+        drop(_writing);
         if had {
             changed().await?;
         }
         Ok(())
     }
 
-    /// Pauses a process's pending timers while it is replaced, so none
-    /// fires into the gap. Returns the IDs to resume once the replacement
-    /// owns them.
+    /// Holds a process's timers while it is replaced, so none
+    /// fires into the gap. Returns the IDs to release once the replacement
+    /// owns them. A hold isn't a pause: it isn't saved, and the user's own
+    /// pauses and resumes still apply.
     pub async fn hold_owner(&self, process_id: &str) -> laravel::Result<Vec<String>> {
-        let held: Vec<String> = lock(&self.state)
+        let _writing = self.writes.lock().await;
+        Ok(lock(&self.state)
             .timers
-            .iter()
+            .iter_mut()
             .filter(|entry| {
-                entry.saved.timer.owner_process_id.as_deref() == Some(process_id)
-                    && entry.saved.timer.status == TimerStatus::Pending
+                entry.saved.timer.owner_process_id.as_deref() == Some(process_id) && !entry.held
             })
-            .map(|entry| entry.saved.timer.id.clone())
-            .collect();
-        for id in &held {
-            self.pause(id).await?;
-        }
-        Ok(held)
+            .map(|entry| {
+                entry.held = true;
+                entry.version += 1;
+                entry.saved.timer.id.clone()
+            })
+            .collect())
     }
 
-    /// Resumes timers [`Timers::hold_owner`] paused.
+    /// Releases timers [`Timers::hold_owner`] held. One that came due
+    /// meanwhile fires now.
     pub async fn release(&self, timer_ids: &[String]) -> laravel::Result<()> {
-        for id in timer_ids {
-            self.resume(id).await?;
+        {
+            let _writing = self.writes.lock().await;
+            let mut state = lock(&self.state);
+            for entry in &mut state.timers {
+                if entry.held && timer_ids.contains(&entry.saved.timer.id) {
+                    entry.held = false;
+                    entry.version += 1;
+                }
+            }
         }
+        self.wake.notify_one();
         Ok(())
     }
 
-    /// Pending callbacks of replaced processes go to the process replacing
-    /// them.
-    pub async fn transfer_owner(&self, from: &[String], to: &str) -> laravel::Result<()> {
-        let moved: Vec<Saved> = {
+    /// Which of `timer_ids` are output watches. They end with their owner,
+    /// so a failed replacement keeps them held rather than letting the
+    /// next poll cancel them.
+    pub fn output_watch_ids(&self, timer_ids: &[String]) -> Vec<String> {
+        lock(&self.state)
+            .timers
+            .iter()
+            .filter(|entry| {
+                entry.saved.timer.kind == TimerKind::Output
+                    && timer_ids.contains(&entry.saved.timer.id)
+            })
+            .map(|entry| entry.saved.timer.id.clone())
+            .collect()
+    }
+
+    /// Releases holds still owned by one of `owners` without changing the
+    /// timers' own pause state. Returns the IDs released.
+    pub async fn release_owned(
+        &self,
+        timer_ids: &[String],
+        owners: &[String],
+    ) -> laravel::Result<Vec<String>> {
+        let _writing = self.writes.lock().await;
+        let mut released = Vec::new();
+        {
             let mut state = lock(&self.state);
-            state
-                .timers
-                .iter_mut()
-                .filter(|entry| {
-                    entry
+            for entry in &mut state.timers {
+                let timer = &entry.saved.timer;
+                if entry.held
+                    && timer_ids.contains(&timer.id)
+                    && timer
+                        .owner_process_id
+                        .as_ref()
+                        .is_some_and(|owner| owners.contains(owner))
+                {
+                    entry.held = false;
+                    entry.version += 1;
+                    released.push(timer.id.clone());
+                }
+            }
+        }
+        if !released.is_empty() {
+            self.wake.notify_one();
+        }
+        Ok(released)
+    }
+
+    /// Ends every output watch still owned by one of `owners`, including a
+    /// user-paused one, when its process is explicitly stopped or closed.
+    /// The mutation lock keeps a concurrent retry from adopting it; the
+    /// owner and kind are rechecked there. Returns the IDs removed.
+    pub async fn discard_output_owned(&self, owners: &[String]) -> laravel::Result<Vec<String>> {
+        let writing = self.writes.lock().await;
+        let ids: Vec<String> = lock(&self.state)
+            .timers
+            .iter()
+            .filter(|entry| {
+                entry.saved.timer.kind == TimerKind::Output
+                    && entry
                         .saved
                         .timer
                         .owner_process_id
                         .as_ref()
-                        .is_some_and(|owner| from.contains(owner))
-                })
-                .map(|entry| {
-                    entry.saved.timer.owner_process_id = Some(to.to_owned());
-                    entry.saved.clone()
-                })
-                .collect()
-        };
-        for saved in &moved {
-            persist(saved).await?;
+                        .is_some_and(|owner| owners.contains(owner))
+            })
+            .map(|entry| entry.saved.timer.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(ids);
         }
+        db::connection(APP)?
+            .query("delete from runtime_timers where id in (select value from json_each(?))")
+            .bind(serde_json::to_string(&ids)?)
+            .statement()
+            .await?;
+        lock(&self.state)
+            .timers
+            .retain(|entry| !ids.contains(&entry.saved.timer.id));
+        drop(writing);
+        changed().await?;
+        Ok(ids)
+    }
+
+    /// Reassigns existing timers only while the replacement session is live.
+    pub async fn transfer_owner(
+        &self,
+        from: &[String],
+        to: &str,
+        session_id: &str,
+    ) -> laravel::Result<()> {
+        let writing = self.writes.lock().await;
+        let candidates: Vec<(String, String)> = lock(&self.state)
+            .timers
+            .iter()
+            .filter_map(|entry| {
+                let timer = &entry.saved.timer;
+                let owner = timer.owner_process_id.as_ref()?;
+                (owner != to && from.contains(owner)).then(|| (timer.id.clone(), owner.clone()))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let moved = db::connection(APP)?
+            .transaction(async |tx| {
+                let live: Option<i64> = tx.query(
+                    "select 1 from sessions join processes on processes.id = sessions.process_id
+                     where sessions.id = ? and sessions.process_id = ?
+                       and sessions.exited_at is null and processes.status = 'running'",
+                )
+                .bind(session_id)
+                .bind(to)
+                .scalar()
+                .await?;
+                let mut moved = Vec::new();
+                if live.is_some() {
+                    for (id, owner) in &candidates {
+                        let result = tx.query(
+                            "update runtime_timers set record = json_set(record, '$.ownerProcessId', ?)
+                             where id = ? and json_extract(record, '$.ownerProcessId') = ?",
+                        )
+                        .bind(to)
+                        .bind(id)
+                        .bind(owner)
+                        .statement()
+                        .await?;
+                        if result.rows_affected() > 0 {
+                            moved.push(id);
+                        }
+                    }
+                }
+                Ok(moved)
+            })
+            .await?;
+        for entry in &mut lock(&self.state).timers {
+            if moved.contains(&&entry.saved.timer.id) {
+                entry.saved.timer.owner_process_id = Some(to.to_owned());
+                entry.version += 1;
+            }
+        }
+        drop(writing);
         if !moved.is_empty() {
+            self.wake.notify_one();
             changed().await?;
         }
         Ok(())
     }
 
     pub async fn pause(&self, timer_id: &str) -> laravel::Result<()> {
-        let saved = {
-            let mut state = lock(&self.state);
-            let Some(entry) = state
-                .timers
-                .iter_mut()
-                .find(|entry| entry.saved.timer.id == timer_id)
-            else {
-                return Ok(());
-            };
-            let timer = &mut entry.saved.timer;
-            if timer.status == TimerStatus::Paused {
-                return Ok(());
-            }
-            if let Some(fires_at) = timer.fires_at_unix_ms {
-                timer.paused_remaining_ms = Some((fires_at - now_ms()).max(0));
-            }
-            timer.status = TimerStatus::Paused;
-            entry.saved.clone()
-        };
-        persist(&saved).await?;
-        self.wake.notify_one();
-        changed().await
+        let changed_status = self
+            .edit(timer_id, |saved| {
+                let timer = &mut saved.timer;
+                if timer.status == TimerStatus::Paused {
+                    return false;
+                }
+                if let Some(fires_at) = timer.fires_at_unix_ms {
+                    timer.paused_remaining_ms = Some((fires_at - now_ms()).max(0));
+                }
+                timer.status = TimerStatus::Paused;
+                true
+            })
+            .await?;
+        if changed_status {
+            self.wake.notify_one();
+            changed().await?;
+        }
+        Ok(())
     }
 
     pub async fn resume(&self, timer_id: &str) -> laravel::Result<()> {
-        let saved = {
-            let mut state = lock(&self.state);
-            let Some(entry) = state
-                .timers
-                .iter_mut()
-                .find(|entry| entry.saved.timer.id == timer_id)
-            else {
-                return Ok(());
-            };
-            let timer = &mut entry.saved.timer;
-            if timer.status == TimerStatus::Pending {
-                return Ok(());
-            }
-            timer.status = TimerStatus::Pending;
-            if let Some(remaining) = timer.paused_remaining_ms.take() {
-                timer.fires_at_unix_ms = Some(now_ms() + remaining);
-            }
-            entry.saved.clone()
-        };
-        persist(&saved).await?;
-        self.wake.notify_one();
-        changed().await
+        let changed_status = self
+            .edit(timer_id, |saved| {
+                let timer = &mut saved.timer;
+                if timer.status == TimerStatus::Pending {
+                    return false;
+                }
+                timer.status = TimerStatus::Pending;
+                if let Some(remaining) = timer.paused_remaining_ms.take() {
+                    timer.fires_at_unix_ms = Some(now_ms() + remaining);
+                }
+                true
+            })
+            .await?;
+        if changed_status {
+            self.wake.notify_one();
+            changed().await?;
+        }
+        Ok(())
     }
 
     /// Searches what the process printed that its terminal keeps,
@@ -667,7 +797,7 @@ impl Timers {
         state
             .timers
             .iter()
-            .filter(|entry| entry.saved.timer.status == TimerStatus::Pending)
+            .filter(|entry| entry.saved.timer.status == TimerStatus::Pending && !entry.held)
             .filter_map(|entry| {
                 let timer = &entry.saved.timer;
                 let due = timer.fires_at_unix_ms.map(|at| {
@@ -685,13 +815,13 @@ impl Timers {
 
     async fn tick(&self) -> laravel::Result<()> {
         let now = now_ms();
-        let pending: Vec<(Saved, bool)> = {
+        let pending: Vec<(Saved, u64, bool)> = {
             let mut state = lock(&self.state);
             let instant = Instant::now();
             state
                 .timers
                 .iter_mut()
-                .filter(|entry| entry.saved.timer.status == TimerStatus::Pending)
+                .filter(|entry| entry.saved.timer.status == TimerStatus::Pending && !entry.held)
                 .map(|entry| {
                     // Output watches search each second, never overlapping.
                     let search = entry.saved.timer.kind == TimerKind::Output
@@ -703,13 +833,13 @@ impl Timers {
                         entry.searching = true;
                         entry.searched_at = Some(instant);
                     }
-                    (entry.saved.clone(), search)
+                    (entry.saved.clone(), entry.version, search)
                 })
                 .collect()
         };
-        for (saved, search) in pending {
+        for (saved, version, search) in pending {
             let id = saved.timer.id.clone();
-            let result = self.check(saved, search, now).await;
+            let result = self.check(saved, version, search, now).await;
             if search
                 && let Some(entry) = lock(&self.state)
                     .timers
@@ -725,10 +855,16 @@ impl Timers {
         Ok(())
     }
 
-    async fn check(&self, mut saved: Saved, search: bool, now: i64) -> laravel::Result<()> {
+    async fn check(
+        &self,
+        mut saved: Saved,
+        version: u64,
+        search: bool,
+        now: i64,
+    ) -> laravel::Result<()> {
         let kind = saved.timer.kind;
         if saved.timer.fires_at_unix_ms.is_some_and(|at| at <= now) {
-            return self.fire(saved, Trigger::Timeout, None).await;
+            return self.fire(saved, version, Trigger::Timeout, None).await;
         }
         match kind {
             TimerKind::Delay => Ok(()),
@@ -742,7 +878,8 @@ impl Timers {
                     self.update_seen(&saved).await?;
                 }
                 if satisfied(kind, &states) {
-                    self.fire(saved, Trigger::Condition, Some(states)).await?;
+                    self.fire(saved, version, Trigger::Condition, Some(states))
+                        .await?;
                 }
                 Ok(())
             }
@@ -752,7 +889,8 @@ impl Timers {
                 }
                 let states = report_states(&saved, None).await?;
                 if satisfied(kind, &states) {
-                    self.fire(saved, Trigger::Condition, Some(states)).await?;
+                    self.fire(saved, version, Trigger::Condition, Some(states))
+                        .await?;
                 }
                 Ok(())
             }
@@ -760,7 +898,7 @@ impl Timers {
                 if !search {
                     return Ok(());
                 }
-                if self.cancel_if_owner_gone(&saved).await? {
+                if self.cancel_if_owner_gone(&saved, version).await? {
                     return Ok(());
                 }
                 let (Some(target), Some(pattern)) =
@@ -775,7 +913,7 @@ impl Timers {
                     Some(row) => output_watched(row, pattern).await?,
                 };
                 if let Some(state) = state {
-                    self.fire(saved, Trigger::Condition, Some(vec![state]))
+                    self.fire(saved, version, Trigger::Condition, Some(vec![state]))
                         .await?;
                 }
                 Ok(())
@@ -785,7 +923,7 @@ impl Timers {
 
     /// An output watch can wait indefinitely, so it ends with the agent
     /// that set it rather than calling back a closed one.
-    async fn cancel_if_owner_gone(&self, saved: &Saved) -> laravel::Result<bool> {
+    async fn cancel_if_owner_gone(&self, saved: &Saved, version: u64) -> laravel::Result<bool> {
         let Some(owner) = saved.timer.owner_process_id.as_deref() else {
             return Ok(false);
         };
@@ -798,17 +936,24 @@ impl Timers {
         if running {
             return Ok(false);
         }
-        self.remove(&saved.timer.id).await?;
+        // The check took a moment: a timer moved to another owner, held for
+        // a replacement or paused meanwhile stays.
+        self.remove_if(&saved.timer.id, |entry| {
+            entry.saved.timer.owner_process_id.as_deref() == Some(owner)
+                && entry.is_pending(version)
+        })
+        .await?;
         Ok(true)
     }
 
     async fn fire(
         &self,
         saved: Saved,
+        version: u64,
         trigger: Trigger,
         states: Option<Vec<Watched>>,
     ) -> laravel::Result<()> {
-        if !self.active() || self.cancel_if_owner_gone(&saved).await? {
+        if !self.active() || self.cancel_if_owner_gone(&saved, version).await? {
             return Ok(());
         }
         let states = match states {
@@ -816,11 +961,13 @@ impl Timers {
             None => current_states(&saved).await?,
         };
         let text = callback_text(&saved, trigger, &states).await?;
-        // Consume before sending.
-        if !self.consume(&saved.timer.id).await? {
+        let Some(consumed) = self
+            .remove_if(&saved.timer.id, |entry| entry.is_pending(version))
+            .await?
+        else {
             return Ok(());
-        }
-        if let Some(owner) = &saved.timer.owner_process_id
+        };
+        if let Some(owner) = &consumed.timer.owner_process_id
             && !text.is_empty()
         {
             let terminals = laravel::resolve::<Terminals>().await?;
@@ -833,72 +980,102 @@ impl Timers {
         Ok(())
     }
 
-    async fn register(&self, saved: Saved) -> laravel::Result<Timer> {
-        persist(&saved).await?;
-        self.publish(saved).await
-    }
-
-    async fn publish(&self, saved: Saved) -> laravel::Result<Timer> {
+    async fn register(&self, saved: Saved, watch_project: Option<&str>) -> laravel::Result<Timer> {
         let timer = saved.timer.clone();
-        lock(&self.state).timers.push(entry(saved));
+        {
+            let _writing = self.writes.lock().await;
+            let remote_hosts: Vec<_> = timer
+                .watched
+                .iter()
+                .filter_map(|process_id| process_id.split_once(':').map(|(host_id, _)| host_id))
+                .collect();
+            if let Some(project_id) = watch_project.filter(|_| !remote_hosts.is_empty()) {
+                db::transaction(async |_| {
+                    for host_id in remote_hosts {
+                        crate::cross_host::remote_project_on(APP, host_id, project_id).await?;
+                    }
+                    persist(&saved).await
+                })
+                .await?;
+            } else {
+                persist(&saved).await?;
+            }
+            lock(&self.state).timers.push(entry(saved));
+        }
         self.wake.notify_one();
         changed().await?;
         Ok(timer)
     }
 
-    /// Forgets a timer; false when it was already gone.
-    async fn remove(&self, timer_id: &str) -> laravel::Result<bool> {
-        forget(timer_id).await?;
-        let removed = {
-            let mut state = lock(&self.state);
-            let before = state.timers.len();
-            state
-                .timers
-                .retain(|entry| entry.saved.timer.id != timer_id);
-            state.timers.len() != before
-        };
-        if removed {
-            changed().await?;
-        }
-        Ok(removed)
+    async fn remove(&self, timer_id: &str) -> laravel::Result<()> {
+        self.remove_if(timer_id, |_| true).await?;
+        Ok(())
     }
 
-    /// Forgets a timer that is due, unless it was paused or removed since
-    /// it was checked; false then.
-    async fn consume(&self, timer_id: &str) -> laravel::Result<bool> {
-        let consumed = {
-            let mut state = lock(&self.state);
-            let before = state.timers.len();
-            state.timers.retain(|entry| {
-                entry.saved.timer.id != timer_id || entry.saved.timer.status != TimerStatus::Pending
-            });
-            state.timers.len() != before
+    /// Rechecks the timer under the write lock before committing its removal.
+    async fn remove_if(
+        &self,
+        timer_id: &str,
+        matches: impl FnOnce(&Entry) -> bool,
+    ) -> laravel::Result<Option<Saved>> {
+        let writing = self.writes.lock().await;
+        let index = lock(&self.state)
+            .timers
+            .iter()
+            .position(|entry| entry.saved.timer.id == timer_id);
+        let Some(index) = index else {
+            return Ok(None);
         };
-        if consumed {
-            forget(timer_id).await?;
-            changed().await?;
+        if !matches(&lock(&self.state).timers[index]) {
+            return Ok(None);
         }
-        Ok(consumed)
+        forget(timer_id).await?;
+        let removed = lock(&self.state).timers.remove(index).saved;
+        drop(writing);
+        changed().await?;
+        Ok(Some(removed))
+    }
+
+    async fn edit(
+        &self,
+        timer_id: &str,
+        apply: impl FnOnce(&mut Saved) -> bool,
+    ) -> laravel::Result<bool> {
+        let _writing = self.writes.lock().await;
+        let current = lock(&self.state)
+            .timers
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.saved.timer.id == timer_id)
+            .map(|(index, entry)| (index, entry.saved.clone()));
+        let Some((index, mut saved)) = current else {
+            return Ok(false);
+        };
+        if !apply(&mut saved) {
+            return Ok(false);
+        }
+        persist(&saved).await?;
+        let entry = &mut lock(&self.state).timers[index];
+        // Idle observations do not invalidate the check that recorded them.
+        if entry.saved.timer.status != saved.timer.status {
+            entry.version += 1;
+        }
+        entry.saved = saved;
+        Ok(true)
     }
 
     async fn update_seen(&self, saved: &Saved) -> laravel::Result<()> {
-        let updated = {
-            let mut state = lock(&self.state);
-            let Some(entry) = state
-                .timers
-                .iter_mut()
-                .find(|entry| entry.saved.timer.id == saved.timer.id)
-            else {
-                return Ok(());
-            };
+        self.edit(&saved.timer.id, |current| {
+            let before = current.seen_non_idle_process_ids.len();
             for id in &saved.seen_non_idle_process_ids {
-                if !entry.saved.seen_non_idle_process_ids.contains(id) {
-                    entry.saved.seen_non_idle_process_ids.push(id.clone());
+                if !current.seen_non_idle_process_ids.contains(id) {
+                    current.seen_non_idle_process_ids.push(id.clone());
                 }
             }
-            entry.saved.clone()
-        };
-        persist(&updated).await
+            current.seen_non_idle_process_ids.len() != before
+        })
+        .await?;
+        Ok(())
     }
 
     /// Reports count from when the owner last gave the process work: its
@@ -952,6 +1129,8 @@ fn entry(saved: Saved) -> Entry {
         saved,
         searched_at: None,
         searching: false,
+        held: false,
+        version: 0,
     }
 }
 

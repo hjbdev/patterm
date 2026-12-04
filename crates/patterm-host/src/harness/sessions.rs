@@ -15,6 +15,7 @@ use patterm_protocol::harness_host::{
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use super::StartRefusal;
 use super::socket::Outbox;
 
 pub(super) type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -29,6 +30,9 @@ pub(super) trait Live: Send + Sync {
     fn older<'a>(&'a self, cursor: &'a str) -> Boxed<'a, Result<OlderPage, String>>;
     fn command(&self, command: Command) -> Boxed<'_, Result<Value, String>>;
     fn stop(&self) -> Boxed<'_, ()>;
+    fn codex_instructions(&self) -> Option<String> {
+        None
+    }
     /// See [`SessionInfo::saved`].
     fn saved(&self) -> Option<Value> {
         None
@@ -282,26 +286,30 @@ impl Registry {
             .collect()
     }
 
-    pub async fn start(self: &Arc<Self>, start: Start) -> Result<SessionInfo, String> {
+    pub async fn start(self: &Arc<Self>, start: Start) -> Result<SessionInfo, StartRefusal> {
         if self.draining.load(Ordering::SeqCst) {
-            return Err(
-                "this harness host is draining; start the session on the current one".into(),
-            );
+            return Err(StartRefusal::message(
+                "this harness host is draining; start the session on the current one",
+            ));
         }
         if !is_session_id(&start.session_id) {
-            return Err(
-                "a session ID must be 1–128 ASCII letters, digits, hyphens or underscores".into(),
-            );
+            return Err(StartRefusal::message(
+                "a session ID must be 1–128 ASCII letters, digits, hyphens or underscores",
+            ));
         }
         if lock(&self.sessions).contains_key(&start.session_id) {
-            return Err(format!("session {} is already running", start.session_id));
+            return Err(StartRefusal::message(format!(
+                "session {} is already running",
+                start.session_id
+            )));
         }
         let epoch: Epoch = Arc::new(Mutex::new(self.next_epoch()));
         let dir = self
             .root
             .join(self.directories.fetch_add(1, Ordering::SeqCst).to_string());
-        private_directory(&dir)
-            .map_err(|error| format!("could not prepare the session: {error}"))?;
+        private_directory(&dir).map_err(|error| {
+            StartRefusal::message(format!("could not prepare the session: {error}"))
+        })?;
         let harness = start.launch.harness();
         let context = Context {
             dir: dir.clone(),
@@ -318,21 +326,27 @@ impl Registry {
         let started = tokio::spawn(async move {
             match launch {
                 patterm_protocol::harness_host::Launch::Claude(launch) => {
-                    super::claude::start(launch, context).await
+                    super::claude::start(launch, context)
+                        .await
+                        .map_err(StartRefusal::message)
                 }
                 patterm_protocol::harness_host::Launch::Codex(launch) => {
                     super::codex::start(launch, context).await
                 }
                 patterm_protocol::harness_host::Launch::Agy(launch) => {
-                    super::acp::start(launch, context).await
+                    super::acp::start(launch, context)
+                        .await
+                        .map_err(StartRefusal::message)
                 }
                 patterm_protocol::harness_host::Launch::OpenCode(launch) => {
-                    super::opencode::start(launch, context).await
+                    super::opencode::start(launch, context)
+                        .await
+                        .map_err(StartRefusal::message)
                 }
             }
         })
         .await
-        .unwrap_or_else(|_| Err("the session failed to start".into()));
+        .unwrap_or_else(|_| Err(StartRefusal::message("the session failed to start")));
         let live = match started {
             Ok(live) => live,
             Err(error) => {
@@ -562,6 +576,7 @@ fn info(session_id: &str, entry: &Entry) -> SessionInfo {
         },
         failure,
         saved: entry.live.saved(),
+        codex_instructions: entry.live.codex_instructions(),
     }
 }
 

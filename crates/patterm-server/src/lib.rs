@@ -6,6 +6,7 @@ pub mod agent_messages;
 pub mod agents;
 pub mod auto_summaries;
 pub mod backup;
+pub mod bots;
 pub mod browser;
 pub mod config;
 pub mod context;
@@ -157,6 +158,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(snooze::ProjectSnoozes::default());
             app.instance(push::Push::new(&config.data_dir, &config.public_origin));
             app.instance(push::presence::Presence::default());
+            app.instance(bots::Bots::new(&config.data_dir));
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());
@@ -181,6 +183,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             secrets::socket::register(&mut operations);
             browser::socket::register(&mut operations);
             push::presence::register(&mut operations);
+            bots::socket::register(&mut operations);
             app.instance(Sockets::new(operations));
             app.instance(mcp::Tools::build(mcp::register));
         })

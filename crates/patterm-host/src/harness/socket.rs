@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use anyhow::{Context as _, Result, bail};
 use patterm_protocol::harness_host::{
     self, Command, CommandRequest, EventBatch, FRAME_CONTROL, FRAME_EVENTS, FRAME_SESSION,
-    Handshake, OlderRequest, SessionInfo, SessionRef, Sessions, Start,
+    Handshake, OlderRequest, SessionInfo, SessionRef, Sessions,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -21,6 +21,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc};
 
+use super::StartRefusal;
 use super::sessions::Registry;
 
 /// Frames queued for a controller that isn't reading. Past this it's
@@ -158,6 +159,13 @@ fn dispatch(line: &[u8], registry: &Arc<Registry>, handshake: &Handshake, outbox
             reply(outbox, Ok(json!({})));
             registry.retire_if_empty();
         }
+        "harness.start" => {
+            let (registry, outbox) = (registry.clone(), outbox.clone());
+            tokio::spawn(async move {
+                let result = start(&registry, request.params).await;
+                outbox.start(Some(id), result);
+            });
+        }
         "harness.command" => {
             let request = match params::<CommandRequest>(request.params) {
                 Ok(request) => request,
@@ -197,9 +205,14 @@ fn dispatch(line: &[u8], registry: &Arc<Registry>, handshake: &Handshake, outbox
     }
 }
 
+async fn start(registry: &Arc<Registry>, params_value: Value) -> Result<Value, StartRefusal> {
+    let start = serde_json::from_value(params_value)
+        .map_err(|error| StartRefusal::message(format!("invalid params: {error}")))?;
+    to_value(&registry.start(start).await?).map_err(StartRefusal::message)
+}
+
 async fn run(registry: &Arc<Registry>, method: &str, params_value: Value) -> Result<Value, String> {
     match method {
-        "harness.start" => to_value(&registry.start(params::<Start>(params_value)?).await?),
         "harness.subscribe" => to_value(
             &registry
                 .subscribe(&params::<SessionRef>(params_value)?.session_id)
@@ -327,6 +340,18 @@ impl Outbox {
         let response = match result {
             Ok(result) => json!({ "id": id, "result": result }),
             Err(error) => json!({ "id": id, "error": error }),
+        };
+        self.json(FRAME_CONTROL, &response);
+    }
+
+    fn start(&self, id: Option<u64>, result: Result<Value, StartRefusal>) {
+        let response = match result {
+            Ok(result) => json!({ "id": id, "result": result }),
+            Err(error) => json!({
+                "id": id,
+                "error": error.message,
+                "error_reason": error.reason,
+            }),
         };
         self.json(FRAME_CONTROL, &response);
     }

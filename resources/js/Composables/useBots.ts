@@ -24,7 +24,7 @@ async function load(): Promise<void> {
       loadPending = false;
       try {
         const result = await readBots();
-        settings.value = { bots: result.bots ?? [], userName: result.userName ?? null };
+        settings.value = { bots: result.bots ?? [], userName: result.userName ?? null, ...(result.revision ? { revision: result.revision } : {}) };
         remote.value = result.remote ?? [];
         voices.value = result.voices ?? [];
       } catch {

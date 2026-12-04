@@ -50,6 +50,10 @@ struct ControlResponse {
     #[serde(default)]
     result: Value,
     error: Option<String>,
+    /// A stable reason for a refusal the server must treat differently,
+    /// such as a start that can retry fresh.
+    #[serde(default)]
+    error_reason: Option<String>,
 }
 
 impl HostConnection {
@@ -145,7 +149,10 @@ fn settle(pending: &Pending, payload: &[u8]) {
         return;
     };
     let _ = sender.send(match response.error {
-        Some(message) => Err(HostError::Refused(message)),
+        Some(message) => Err(match response.error_reason {
+            Some(reason) => HostError::StartRefused { message, reason },
+            None => HostError::Refused(message),
+        }),
         None => Ok(response.result),
     });
 }

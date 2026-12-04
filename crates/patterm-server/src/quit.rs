@@ -4,6 +4,7 @@
 use laravel::http::StatusCode;
 use patterm_protocol::socket::ServerEvent;
 
+use crate::bots::Bots;
 use crate::harness::Harnesses;
 use crate::hosts::Supervisor;
 use crate::lifecycle::Lifecycle;
@@ -26,10 +27,11 @@ pub async fn quit(
     lifecycle: &Lifecycle,
     sockets: &Sockets,
 ) -> laravel::Result<()> {
-    // No run starts, or is used up by a launch that fails, while the
-    // hosts go; launches already under way finish first.
+    // No run or bot starts, or is used up by a launch that fails, while
+    // the hosts go; launches already under way finish first.
     let routines = laravel::resolve::<Routines>().await?;
-    routines.quit().await;
+    let bots = laravel::resolve::<Bots>().await?;
+    tokio::join!(routines.quit(), bots.quit());
     hosts.terminals.begin_stopping();
     hosts.harnesses.begin_stopping();
     if let Err(error) = hosts.supervisor.stop_all().await {
@@ -37,6 +39,7 @@ pub async fn quit(
         hosts.terminals.end_stopping();
         hosts.harnesses.end_stopping();
         routines.quit_failed();
+        bots.quit_failed();
         return Err(laravel::abort_with(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Quit could not stop every managed process; check the service journal",

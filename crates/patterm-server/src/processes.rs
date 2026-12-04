@@ -418,6 +418,12 @@ pub async fn stop(terminals: &Terminals, process_id: &str) -> laravel::Result<St
     if found.is_agent() {
         // An Integrated agent's host stops it; it has no terminal.
         agents().await?.stop(&found.id).await?;
+        // An explicit stop ends output watches a failed bot launch kept for
+        // a retry, but only those the stopped session still owns.
+        laravel::resolve::<crate::bots::Bots>()
+            .await?
+            .release_stopped(&found.id)
+            .await?;
         crate::context::todos::release_process_leases(&found.id).await?;
         return Ok(StoppedProcess {
             process_id: found.id,
@@ -523,6 +529,11 @@ pub async fn close(terminals: &Terminals, process_id: &str) -> laravel::Result<C
         {
             terminals.close(pty).await;
         }
+    }
+    // Close also releases output watches a failed bot kept for a retry.
+    let bots = laravel::resolve::<crate::bots::Bots>().await?;
+    for process in family.iter().filter(|process| process.is_agent()) {
+        bots.release_stopped(&process.id).await?;
     }
     // Closing a process dismisses everything it asked for and frees the
     // todos it held.

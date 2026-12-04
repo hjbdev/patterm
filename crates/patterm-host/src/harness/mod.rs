@@ -18,6 +18,32 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
+/// A refused `harness.start`, with the reason the server needs to tell
+/// apart a launch it can retry differently. The message is for people.
+#[derive(Debug)]
+pub(super) struct StartRefusal {
+    pub message: String,
+    /// A stable [`harness_host`](patterm_protocol::harness_host) reason,
+    /// never shown to users.
+    pub reason: Option<&'static str>,
+}
+
+impl StartRefusal {
+    pub fn message(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            reason: None,
+        }
+    }
+
+    pub fn reasoned(message: impl Into<String>, reason: &'static str) -> Self {
+        Self {
+            message: message.into(),
+            reason: Some(reason),
+        }
+    }
+}
+
 /// Serves the harness role until it's drained and empty or stopped.
 pub fn run(socket: &Path, host_id: &str) -> Result<()> {
     if host_id.is_empty()

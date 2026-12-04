@@ -327,6 +327,10 @@ pub enum CodexError {
     /// configuration or a provider's reply, so only launch errors show it.
     #[error("Codex refused the request. Check the session and try again")]
     Rejected(String),
+    /// The thread was started but never saved, so it has no rollout to
+    /// resume. Only a start failure carries this: it can start fresh.
+    #[error("Codex has not saved this conversation yet")]
+    Unmaterialised,
     /// App-server doesn't know the method or one of its values.
     #[error("This version of Codex can't do that. Update Codex and restart the agent")]
     Unsupported,
@@ -362,6 +366,7 @@ pub enum CodexError {
 #[derive(Debug, Clone)]
 struct RpcFailure {
     message: String,
+    code: Option<i64>,
     // A JSON-RPC error is app-server's answer. A timeout or a lost
     // connection may come after the request ran.
     definitive: bool,
@@ -371,8 +376,19 @@ impl RpcFailure {
     fn uncertain(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            code: None,
             definitive: false,
         }
+    }
+
+    /// Codex's answer to resuming a thread it never wrote a rollout for.
+    /// Newer app-servers return a thread ID from `thread/start` before the
+    /// first turn saves anything, so a restart must start fresh instead of
+    /// retrying that ID for ever. Any other refusal keeps the conversation.
+    fn is_unmaterialised(&self, thread_id: &str) -> bool {
+        self.definitive
+            && self.code == Some(-32600)
+            && self.message == format!("no rollout found for thread id {thread_id}")
     }
 
     fn into_error(self) -> CodexError {

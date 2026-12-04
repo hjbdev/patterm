@@ -28,8 +28,14 @@ static WRITING: Mutex<()> = Mutex::const_new(());
 /// stored value that no longer reads has none. Presets for harnesses this
 /// version doesn't know are dropped first, so one doesn't lose the rest.
 pub async fn read() -> laravel::Result<HarnessPresetSettings> {
-    let Some(json) = settings::read_raw(KEY).await? else {
-        return Ok(HarnessPresetSettings::seeded());
+    Ok(parse(settings::read_raw(KEY).await?))
+}
+
+/// The presets in `KEY`'s stored text, as [`read`] reads them, for a
+/// caller that read it in its own transaction.
+pub fn parse(json: Option<String>) -> HarnessPresetSettings {
+    let Some(json) = json else {
+        return HarnessPresetSettings::seeded();
     };
     let parsed = serde_json::from_str::<Value>(&json).and_then(|mut saved| {
         if let Some(presets) = saved.get_mut("presets").and_then(Value::as_array_mut) {
@@ -43,13 +49,13 @@ pub async fn read() -> laravel::Result<HarnessPresetSettings> {
         }
         serde_json::from_value::<HarnessPresetSettings>(saved)
     });
-    Ok(parsed.unwrap_or_else(|error| {
+    parsed.unwrap_or_else(|error| {
         tracing::warn!(key = KEY, %error, "the stored presets no longer read; using none");
         HarnessPresetSettings {
             presets: Vec::new(),
             default_preset_id_by_harness: DefaultPresetIds::default(),
         }
-    }))
+    })
 }
 
 /// Replaces every preset, as the settings page saves them.

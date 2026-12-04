@@ -42,6 +42,10 @@ pub const FRAME_CONTROL: u8 = 0x01;
 pub const FRAME_EVENTS: u8 = 0x20;
 pub const FRAME_SESSION: u8 = 0x21;
 
+/// A `harness.start` refusal whose cause the server needs to tell apart:
+/// the resumed Codex thread was never saved, so it can only start fresh.
+pub const REFUSED_UNMATERIALISED_CODEX_THREAD: &str = "codex_thread_unmaterialised";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Handshake {
     pub protocol_version: u32,
@@ -196,6 +200,9 @@ pub struct CodexLaunch {
     pub identity: Option<String>,
     pub resume_id: Option<String>,
     pub context: String,
+    /// Bot and assistant instructions, tracked across resumes of this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<CodexInstructions>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub service_tier: Option<String>,
@@ -208,6 +215,13 @@ pub struct CodexLaunch {
     /// The plan whose approval was last answered, so it isn't asked again.
     #[serde(default)]
     pub answered_plan: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodexInstructions {
+    pub digest: String,
+    /// The resumed thread needs a hidden developer update before accepting prompts.
+    pub refresh: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +322,9 @@ pub struct SessionInfo {
     /// `tracked`, the [`TrackedPrompt`]s to hand back in its next launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<Value>,
+    /// The bot instructions Codex accepted on this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_instructions: Option<String>,
 }
 
 /// A snapshot, and the epoch its revision belongs to. After
