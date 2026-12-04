@@ -593,22 +593,24 @@ impl Peers {
             }
             pending.insert(id, sender);
         }
+        // Frees the slot however the call ends, including when its caller
+        // is cancelled and this future is dropped.
+        let _slot = Slot {
+            pending: Arc::clone(&link.pending),
+            id,
+        };
         let mut frame = json!({ "type": "request", "id": id, "method": method });
         if let Some(params) = params {
             frame["params"] = params;
         }
         frame["timeout_ms"] = json!(timeout.as_millis() as u64);
         if !link.send(frame.to_string()) {
-            lock(&link.pending).remove(&id);
             return Err(PeerError::Closed);
         }
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(reply)) => reply.map(|reply| (reply, link.generation)),
             Ok(Err(_)) => Err(PeerError::Closed),
-            Err(_) => {
-                lock(&link.pending).remove(&id);
-                Err(PeerError::Timeout)
-            }
+            Err(_) => Err(PeerError::Timeout),
         }
     }
 
@@ -1315,6 +1317,18 @@ fn shown(error: laravel::Error) -> (u16, String) {
     } else {
         laravel::report(error);
         (500, "Server Error".to_owned())
+    }
+}
+
+/// A call's place in its link's pending map, removed on drop.
+struct Slot {
+    pending: transport::Pending,
+    id: u64,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        lock(&self.pending).remove(&self.id);
     }
 }
 

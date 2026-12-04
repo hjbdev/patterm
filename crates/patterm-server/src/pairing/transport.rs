@@ -139,11 +139,13 @@ impl Reader {
             }
             ("event", _) => Hold::Ingress((self.charges)(bytes)?),
             ("response", Some(id)) => {
+                // A call whose caller has gone keeps no reply.
                 let waited = self
                     .pending
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains_key(&id);
+                    .get(&id)
+                    .is_some_and(|waiting| !waiting.is_closed());
                 if !waited {
                     return None;
                 }
