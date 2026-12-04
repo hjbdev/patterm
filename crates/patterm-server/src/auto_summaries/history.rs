@@ -6,10 +6,10 @@
 use laravel::db;
 use patterm_harness::auto_summary::{
     SUMMARY_INPUT_BYTES, SUMMARY_SYSTEM_PROMPT, SummaryContext, SummaryCoverage, SummaryMemory,
+    input_envelope,
 };
 pub use patterm_history::SummaryIdentity;
 use patterm_history::{History, SummaryCursor, SummarySeed, SummarySource};
-use serde::Serialize;
 
 use crate::database::APP;
 
@@ -108,6 +108,27 @@ pub struct SummaryBatch {
     pub coverage: Coverage,
 }
 
+/// A source and its app cursor resolved together for one thread. Only a
+/// snapshot's `load` constructs it, so batch calls cannot mix identities.
+pub struct SummaryThread {
+    source: SummarySource,
+    state: SummaryState,
+}
+
+impl SummaryThread {
+    pub fn source(&self) -> &SummarySource {
+        &self.source
+    }
+
+    pub fn state(&self) -> &SummaryState {
+        &self.state
+    }
+
+    pub fn coverage(&self) -> Coverage {
+        Coverage::of(&self.source, &self.state)
+    }
+}
+
 /// The app-side history reader for one open history database.
 pub struct AutoSummaryHistory<'a> {
     history: &'a History,
@@ -147,7 +168,7 @@ impl<'a> AutoSummaryHistory<'a> {
                  where project_id = ? and provider = ? and native_id = ?",
             )
             .bind(SUMMARY_MEMORY)
-            .bind(source.message_count)
+            .bind((source.message_count > 0).then_some(source.message_count))
             .bind(identity.project_id)
             .bind(&source.provider)
             .bind(&source.native_id)
@@ -195,28 +216,25 @@ impl<'a> AutoSummaryHistory<'a> {
             > 0)
     }
 
-    pub async fn resume(
-        &self,
-        identity: &SummaryIdentity<'_>,
-        source: &SummarySource,
-    ) -> laravel::Result<()> {
-        self.set_paused(identity, source, false).await
+    pub async fn resume(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
+        self.set_paused(identity, false).await
     }
 
-    pub async fn cancel(
-        &self,
-        identity: &SummaryIdentity<'_>,
-        source: &SummarySource,
-    ) -> laravel::Result<()> {
-        self.set_paused(identity, source, true).await
+    pub async fn cancel(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
+        self.set_paused(identity, true).await
     }
 
     async fn set_paused(
         &self,
         identity: &SummaryIdentity<'_>,
-        source: &SummarySource,
         paused: bool,
     ) -> laravel::Result<()> {
+        let mut snapshot = self.snapshot().await?;
+        let source = snapshot
+            .source(identity)
+            .await?
+            .ok_or_else(history_not_ready)?;
+        drop(snapshot);
         db::connection(APP)?
             .query(
                 "update auto_summary_memory set paused = ?, revision = revision + 1
@@ -245,17 +263,32 @@ impl SummarySnapshot<'_> {
         self.history.as_mut().ok_or_else(snapshot_released)
     }
 
-    pub async fn source(
+    async fn source(
         &mut self,
         identity: &SummaryIdentity<'_>,
     ) -> laravel::Result<Option<SummarySource>> {
         Ok(self.history()?.source(identity).await?)
     }
 
+    /// Resolves the source and APP cursor once for a thread. None when the
+    /// identity is ambiguous or this snapshot was superseded; reopen it.
+    pub async fn load(
+        &mut self,
+        identity: &SummaryIdentity<'_>,
+    ) -> laravel::Result<Option<SummaryThread>> {
+        let Some(source) = self.source(identity).await? else {
+            return Ok(None);
+        };
+        let Some(state) = self.state(identity, &source).await? else {
+            return Ok(None);
+        };
+        Ok(Some(SummaryThread { source, state }))
+    }
+
     /// The stored cursor, seeded on first sight and marked stale if the
     /// history under it changed. None when this snapshot was superseded;
     /// reopen one and resolve the source again before using it.
-    pub async fn state(
+    async fn state(
         &mut self,
         identity: &SummaryIdentity<'_>,
         source: &SummarySource,
@@ -316,14 +349,6 @@ impl SummarySnapshot<'_> {
         Ok(None)
     }
 
-    pub async fn valid(
-        &mut self,
-        source: &SummarySource,
-        cursor: &SummaryCursor,
-    ) -> laravel::Result<bool> {
-        Ok(self.history()?.valid(source, cursor).await?)
-    }
-
     /// Re-resolves the thread's source and checks the consumed cursor against
     /// that same conversation. An append while the provider ran remains
     /// valid; a changed consumed prefix, a different conversation or a missing
@@ -360,16 +385,20 @@ impl SummarySnapshot<'_> {
     /// no longer matches the text it covers.
     pub async fn batch(
         &mut self,
-        source: &SummarySource,
-        state: &SummaryState,
+        thread: &SummaryThread,
         mut context: SummaryContext,
     ) -> laravel::Result<Option<SummaryBatch>> {
+        let source = &thread.source;
+        let state = &thread.state;
         if state.stale || state.paused {
             return Ok(None);
         }
-        let end = source
-            .message_count
-            .min(state.rebuild_end.unwrap_or(source.message_count));
+        let end = source.message_count.min(
+            state
+                .rebuild_end
+                .filter(|end| *end > 0)
+                .unwrap_or(source.message_count),
+        );
         let first = self
             .history()?
             .first_user_text(&source.conversation_id)
@@ -383,18 +412,8 @@ impl SummarySnapshot<'_> {
         }));
         context.coverage = Some(SummaryCoverage::CatchingUp);
 
-        #[derive(Serialize)]
-        struct Input<'a> {
-            #[serde(flatten)]
-            context: &'a SummaryContext,
-            conversation_text: &'a str,
-        }
-        let overhead = SUMMARY_SYSTEM_PROMPT.len() as i64
-            + serde_json::to_string(&Input {
-                context: &context,
-                conversation_text: "",
-            })?
-            .len() as i64;
+        let overhead =
+            SUMMARY_SYSTEM_PROMPT.len() as i64 + input_envelope(&context, "")?.len() as i64;
         let budget = PAGE_BYTES.min(SUMMARY_INPUT_BYTES as i64 - overhead - 64);
         if budget < 128 {
             return Err(laravel::Error::msg("Summary context exceeded the limit."));
@@ -415,8 +434,8 @@ impl SummarySnapshot<'_> {
         );
         context.coverage = coverage.context();
         Ok(Some(SummaryBatch {
-            source: source.clone(),
-            state: state.clone(),
+            source: thread.source.clone(),
+            state: thread.state.clone(),
             context,
             text: page.text,
             cursor: page.cursor,
@@ -500,9 +519,5 @@ fn head_utf8(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
     }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    &text[..text.floor_char_boundary(max)]
 }

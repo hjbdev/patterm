@@ -16,7 +16,7 @@ use tokio::time::{Instant, timeout};
 
 pub use contract::{
     SUMMARY_INPUT_BYTES, SUMMARY_SYSTEM_PROMPT, SUMMARY_TEST_SYSTEM_PROMPT, SummaryContext,
-    SummaryCoverage, SummaryMemory, SummaryMode, SummaryResult,
+    SummaryCoverage, SummaryMemory, SummaryMode, SummaryResult, input_envelope,
 };
 
 use crate::opencode::{OpenCodeDaemon, OpenCodeError};

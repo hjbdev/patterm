@@ -1896,19 +1896,16 @@ async fn auto_summary_history_round_trip() {
             resume_id: Some("native-summary"),
         };
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let source = snapshot
-            .source(&identity)
+        let thread = snapshot
+            .load(&identity)
             .await
-            .expect("source")
+            .expect("load")
             .expect("one conversation");
+        let source = thread.source().clone();
+        let state = thread.state().clone();
         assert_eq!(source.conversation_id, "summary-conversation");
         assert_eq!(source.native_id, "native-summary");
         assert_eq!(source.message_count, 2);
-        let state = snapshot
-            .state(&identity, &source)
-            .await
-            .expect("state")
-            .expect("current snapshot");
         assert_eq!(
             (state.position, state.byte_offset, state.revision),
             (0, 0, 0)
@@ -1918,7 +1915,7 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(Coverage::of(&source, &state), Coverage::CatchingUp);
 
         let batch = snapshot
-            .batch(&source, &state, SummaryContext::default())
+            .batch(&thread, SummaryContext::default())
             .await
             .expect("batch")
             .expect("new prose");
@@ -1956,11 +1953,12 @@ async fn auto_summary_history_round_trip() {
 
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let saved = snapshot
-            .state(&identity, &source)
+        let saved_thread = snapshot
+            .load(&identity)
             .await
-            .expect("state")
+            .expect("load")
             .expect("current snapshot");
+        let saved = saved_thread.state().clone();
         assert_eq!((saved.position, saved.revision), (2, 1));
         assert!(saved.updated_at.is_some());
         assert_eq!(Coverage::of(&source, &saved), Coverage::Complete);
@@ -1969,26 +1967,21 @@ async fn auto_summary_history_round_trip() {
         change_summary_prefix(&database, "summary-conversation", 1, "changed").await;
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        assert!(
-            snapshot
-                .state(&identity, &source)
-                .await
-                .expect("state")
-                .is_none()
-        );
+        assert!(snapshot.load(&identity).await.expect("load").is_none());
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let stale = snapshot
-            .state(&identity, &source)
+        let stale_thread = snapshot
+            .load(&identity)
             .await
-            .expect("state")
+            .expect("load")
             .expect("stale snapshot");
+        let stale = stale_thread.state().clone();
         assert!(stale.stale);
         assert_eq!((stale.position, stale.revision), (2, 2));
         assert_eq!(Coverage::of(&source, &stale), Coverage::Stale);
         assert!(
             snapshot
-                .batch(&source, &stale, SummaryContext::default())
+                .batch(&stale_thread, SummaryContext::default())
                 .await
                 .expect("batch")
                 .is_none()
@@ -1997,11 +1990,12 @@ async fn auto_summary_history_round_trip() {
         summary.rebuild(&identity).await.expect("rebuild");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let rebuilt = snapshot
-            .state(&identity, &source)
+        let rebuilt_thread = snapshot
+            .load(&identity)
             .await
-            .expect("state")
+            .expect("load")
             .expect("current snapshot");
+        let rebuilt = rebuilt_thread.state().clone();
         assert!(!rebuilt.stale);
         assert_eq!(
             (rebuilt.position, rebuilt.byte_offset, rebuilt.revision),
@@ -2010,14 +2004,15 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(rebuilt.origin, "beginning");
         assert_eq!(Coverage::of(&source, &rebuilt), Coverage::CatchingUp);
 
-        summary.cancel(&identity, &source).await.expect("pause");
+        summary.cancel(&identity).await.expect("pause");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let paused = snapshot
-            .state(&identity, &source)
+        let paused_thread = snapshot
+            .load(&identity)
             .await
-            .expect("state")
+            .expect("load")
             .expect("current snapshot");
+        let paused = paused_thread.state().clone();
         assert!(paused.paused);
         assert_eq!(Coverage::of(&source, &paused), Coverage::Paused);
         assert!(
@@ -2026,15 +2021,16 @@ async fn auto_summary_history_round_trip() {
                 .await
                 .expect("guarded")
         );
-        summary.resume(&identity, &source).await.expect("resume");
+        summary.resume(&identity).await.expect("resume");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         assert!(
             !snapshot
-                .state(&identity, &source)
+                .load(&identity)
                 .await
-                .expect("state")
+                .expect("load")
                 .expect("current snapshot")
+                .state()
                 .paused
         );
 
@@ -2048,16 +2044,13 @@ async fn auto_summary_history_round_trip() {
         };
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let large_source = snapshot
-            .source(&large_identity)
+        let large_thread = snapshot
+            .load(&large_identity)
             .await
-            .expect("source")
+            .expect("load")
             .expect("large conversation");
-        let large_state = snapshot
-            .state(&large_identity, &large_source)
-            .await
-            .expect("state")
-            .expect("current snapshot");
+        let large_source = large_thread.source().clone();
+        let large_state = large_thread.state().clone();
         assert_eq!(large_state.origin, "partial");
         assert!(large_state.byte_offset > 0);
         assert_eq!(
@@ -2065,7 +2058,7 @@ async fn auto_summary_history_round_trip() {
             Coverage::CatchingUp
         );
         let page = snapshot
-            .batch(&large_source, &large_state, SummaryContext::default())
+            .batch(&large_thread, SummaryContext::default())
             .await
             .expect("batch")
             .expect("tail prose");
@@ -2082,22 +2075,13 @@ async fn auto_summary_history_round_trip() {
             resume_id: Some("native-revalidate"),
         };
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let revalidate_source = snapshot
-            .source(&revalidate_identity)
+        let revalidate_thread = snapshot
+            .load(&revalidate_identity)
             .await
-            .expect("source")
+            .expect("load")
             .expect("revalidate conversation");
-        let revalidate_state = snapshot
-            .state(&revalidate_identity, &revalidate_source)
-            .await
-            .expect("state")
-            .expect("current snapshot");
         let revalidate_batch = snapshot
-            .batch(
-                &revalidate_source,
-                &revalidate_state,
-                SummaryContext::default(),
-            )
+            .batch(&revalidate_thread, SummaryContext::default())
             .await
             .expect("batch")
             .expect("first prose");
@@ -2334,6 +2318,118 @@ async fn change_summary_prefix(
     .expect("changed prefix");
 }
 
+/// A rebuild of an empty projection must not leave a zero cap that blocks the
+/// text imported afterwards, and a carried zero must read as no cap.
+#[tokio::test]
+async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
+    use patterm_harness::auto_summary::SummaryContext;
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary-zero', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(&database, patterm_history::Options::default())
+        .await
+        .expect("history");
+    seed_summary_history(
+        &history,
+        "empty-conversation",
+        "empty-session",
+        Some("native-empty"),
+        &[],
+    )
+    .await;
+    publish_summary_prose(&database, "empty-conversation", &[]).await;
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let identity = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "empty-session",
+            resume_id: Some("native-empty"),
+        };
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("empty conversation");
+        assert_eq!(thread.source().message_count, 0);
+        drop(snapshot);
+        summary.rebuild(&identity).await.expect("rebuild");
+
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let rebuilt = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("rebuilt conversation");
+        assert_eq!(rebuilt.state().rebuild_end, None);
+
+        append_summary_prose(
+            &history,
+            &database,
+            "empty-conversation",
+            0,
+            "User",
+            "First text after an empty rebuild",
+        )
+        .await;
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("appended conversation");
+        assert_eq!(thread.source().message_count, 1);
+        let batch = snapshot
+            .batch(&thread, SummaryContext::default())
+            .await
+            .expect("batch")
+            .expect("appended prose is buildable");
+        assert_eq!(batch.cursor.position, 1);
+        assert_eq!(
+            batch.coverage,
+            patterm_server::auto_summaries::history::Coverage::Complete
+        );
+
+        run_sql(
+            "update auto_summary_memory set rebuild_end = 0
+             where project_id = 'summary_project' and provider = 'claude'
+               and native_id = 'native-empty'",
+        )
+        .await
+        .expect("carried zero");
+        let mut snapshot = summary.snapshot().await.expect("snapshot");
+        let thread = snapshot
+            .load(&identity)
+            .await
+            .expect("load")
+            .expect("carried zero conversation");
+        assert_eq!(thread.state().rebuild_end, Some(0));
+        assert!(
+            snapshot
+                .batch(&thread, SummaryContext::default())
+                .await
+                .expect("batch")
+                .is_some()
+        );
+    })
+    .await;
+}
+
 /// A history snapshot older than an append must not invalidate the newer
 /// cursor it reads from app.db. The one-reader pool proves the fresh check
 /// releases the superseded snapshot before acquiring another.
@@ -2403,14 +2499,14 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
             session_id: "race-session",
             resume_id: Some("native-race"),
         };
-        // A reads the source at one row and keeps the pool's only reader.
+        // A resolves the thread at one row and keeps the pool's only reader.
         let mut a = summary.snapshot().await.expect("snapshot");
-        let a_source = a
-            .source(&identity)
+        let a_thread = a
+            .load(&identity)
             .await
-            .expect("source")
+            .expect("load")
             .expect("race conversation");
-        assert_eq!(a_source.message_count, 1);
+        assert_eq!(a_thread.source().message_count, 1);
 
         // B appends and saves the newer cursor without another history reader.
         append_summary_prose(&history, &database, "race-conversation", 1, "User", second).await;
@@ -2460,32 +2556,24 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
 
         // A sees app position 2 against its one-row snapshot. It must abandon the
         // superseded read and leave B's valid cursor untouched.
-        assert!(
-            a.state(&identity, &a_source)
-                .await
-                .expect("state")
-                .is_none()
-        );
+        assert!(a.load(&identity).await.expect("load").is_none());
         drop(a);
 
         let mut check = summary.snapshot().await.expect("snapshot");
-        let current = check
-            .source(&identity)
+        let current_thread = check
+            .load(&identity)
             .await
-            .expect("source")
+            .expect("load")
             .expect("race conversation");
+        let current = current_thread.source();
         assert_eq!(current.message_count, 2);
-        let state = check
-            .state(&identity, &current)
-            .await
-            .expect("state")
-            .expect("current snapshot");
+        let state = current_thread.state();
         assert_eq!(
             (state.position, state.byte_offset, state.revision),
             (2, 0, 2)
         );
         assert!(!state.stale && !state.paused);
-        assert_eq!(Coverage::of(&current, &state), Coverage::Complete);
+        assert_eq!(Coverage::of(current, state), Coverage::Complete);
     })
     .await;
 }

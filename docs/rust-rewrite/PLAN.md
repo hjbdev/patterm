@@ -344,6 +344,24 @@ Adapter build notes (M0.4, M0.7):
   auto summaries; telemetry; updates; remote access and Tailscale.
 - Pairing, peer v3.
 
+Auto-summary slice 3b before-save contract (from the slice 3a review):
+- Capture the immutable settings/job and exact project/session/provider/native
+  identity before the model call. Discard on cancellation, changed settings,
+  removed project, superseded or non-enrolled thread, non-root session, or a
+  session blocked by permission/question.
+- After the provider returns, re-resolve the exact source and consumed
+  prefix/message hashes in a fresh WAL snapshot. Append-only progress remains
+  valid, and coverage comes from that fresh read rather than the batch's old
+  source.
+- Recheck eligibility and CAS the recap/title update in one APP writer
+  transaction. Leave the visible summary and title untouched while coverage is
+  catching up, and announce only after commit.
+- Order the short publication against history rewrites and removal, for example
+  on the history queue. Keep the existing history-before-APP lock order, and
+  never hold a snapshot or writer across a model call.
+- Normalise and redact supplied context before the provider uses it, and
+  returned memory, summary and title before persistence.
+
 External MCP build notes (M0.3):
 - Built in M7: rmcp 3.12.1 supplies transports, the client handler and
   types. OAuth (discovery, DCR, CIMD, PKCE, exchange, refresh) is Patterm's,

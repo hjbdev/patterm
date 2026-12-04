@@ -160,20 +160,27 @@ impl SummarySnapshot {
                 position = at;
                 bytes += size;
             }
-            if let Some(row) = self.row(&source.conversation_id, position).await? {
+            if let Some(bytes) = self
+                .projected_bytes(&source.conversation_id, position)
+                .await?
+                && bytes > SEED_TAIL_BYTES
+            {
+                let row = self
+                    .row(&source.conversation_id, position)
+                    .await?
+                    .ok_or_else(|| {
+                        crate::Error::Verification(
+                            "summary prose does not match its stored projection".into(),
+                        )
+                    })?;
                 let normalized = self.normalized(&row).ok_or_else(|| {
                     crate::Error::Verification(
                         "summary prose does not match its stored projection".into(),
                     )
                 })?;
-                if row.text_bytes > SEED_TAIL_BYTES {
-                    let end = normalized.len();
-                    byte_offset = end - SEED_TAIL_BYTES as usize;
-                    while byte_offset < end && !normalized.is_char_boundary(byte_offset) {
-                        byte_offset += 1;
-                    }
-                    message_hash = row.message_hash;
-                }
+                let end = normalized.len();
+                byte_offset = normalized.ceil_char_boundary(end - SEED_TAIL_BYTES as usize);
+                message_hash = row.message_hash;
             }
         }
         let prefix_hash = if position > 0 {
@@ -320,6 +327,21 @@ impl SummarySnapshot {
         }))
     }
 
+    async fn projected_bytes(
+        &mut self,
+        conversation_id: &str,
+        position: i64,
+    ) -> Result<Option<i64>> {
+        Ok(sqlx::query_scalar(
+            "select text_bytes from summary_prose
+             where conversation_id = ? and position = ?",
+        )
+        .bind(conversation_id)
+        .bind(position)
+        .fetch_optional(&mut *self.tx)
+        .await?)
+    }
+
     /// The stored prose as publication would have written it, or none when
     /// the message, its hash and its byte count no longer agree.
     fn normalized(&self, row: &SummaryProseRow) -> Option<String> {
@@ -376,11 +398,7 @@ fn head_utf8(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
     }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    &text[..text.floor_char_boundary(max)]
 }
 
 /// Bytes of the JSON string encoding, as the consumer's context budget counts.
@@ -857,10 +875,7 @@ mod tests {
             .unwrap();
         assert_eq!(seeded.origin, "partial");
         assert!(seeded.byte_offset > 0 && seeded.byte_offset < large.len() as i64);
-        let mut expected = large.len() - 6 * 1024;
-        while !large.is_char_boundary(expected) {
-            expected += 1;
-        }
+        let expected = large.ceil_char_boundary(large.len() - 6 * 1024);
         assert_eq!(seeded.byte_offset, expected as i64);
         drop(snapshot);
 

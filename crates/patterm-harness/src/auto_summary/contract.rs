@@ -104,15 +104,9 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
     T::deserialize(d).map(Some)
 }
 
-pub(super) fn input(
-    context: &SummaryContext,
-    text: &str,
-    mode: SummaryMode,
-) -> Result<String, SummaryError> {
-    if text.len() + mode.prompt().len() > SUMMARY_INPUT_BYTES {
-        return Err(SummaryError::InputLimit);
-    }
-
+/// The runner's input envelope, before the system prompt. Callers budgeting a
+/// slice use the same serialisation the runner will send.
+pub fn input_envelope(context: &SummaryContext, text: &str) -> Result<String, SummaryError> {
     #[derive(Serialize)]
     struct Input<'a> {
         #[serde(flatten)]
@@ -127,7 +121,7 @@ pub(super) fn input(
         TerminalOutput(&'a str),
     }
 
-    let input = serde_json::to_string(&Input {
+    serde_json::to_string(&Input {
         context,
         text: if context.memory.is_some() {
             InputText::ConversationText(text)
@@ -135,7 +129,18 @@ pub(super) fn input(
             InputText::TerminalOutput(text)
         },
     })
-    .map_err(|_| SummaryError::InputFormat)?;
+    .map_err(|_| SummaryError::InputFormat)
+}
+
+pub(super) fn input(
+    context: &SummaryContext,
+    text: &str,
+    mode: SummaryMode,
+) -> Result<String, SummaryError> {
+    if text.len() + mode.prompt().len() > SUMMARY_INPUT_BYTES {
+        return Err(SummaryError::InputLimit);
+    }
+    let input = input_envelope(context, text)?;
     if input.len() + mode.prompt().len() > SUMMARY_INPUT_BYTES {
         return Err(SummaryError::InputLimit);
     }
