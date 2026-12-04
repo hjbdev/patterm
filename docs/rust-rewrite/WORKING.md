@@ -91,12 +91,17 @@ commit, search the staged diff for `/home/`, `harry`, `@`, `ts.net`, `sk-` and
 - Those databases hold plaintext credentials. Never print, log, store or
   commit their values; describe shapes and counts only. Never use a stored
   refresh token or call a provider's token endpoint with one.
-- Don't touch the live service, systemd units, lingering, Tailscale or the
-  shared Xvfb displays `:212`, `:213` and `:308`.
-- Throwaway servers use a scratch data directory under
+- Don't touch the live service, other agents' systemd units, lingering,
+  Tailscale or the shared Xvfb displays `:212`, `:213` and `:308`.
+- Throwaway servers use a scratch data directory you created, under `/tmp` or
   `~/.local/share/patterm-rust-dev/<task>`, bind `127.0.0.1` on your assigned
   port block, and are stopped by their recorded PID, never by a `pkill -f`
   pattern.
+- A throwaway server's `patterm-host-*` user units outlive it, as the live
+  service's do. To clean up, stop the server by its PID, then stop each unit
+  whose `WorkingDirectory` is under your own scratch directory, then delete
+  the directory. Never pick units by name, age or an earlier baseline: other
+  agents start servers at any time.
 - Harnesses: never edit their own configuration. Pass settings per launch.
   Use a scratch working directory, the cheapest suitable model and tiny
   prompts.
