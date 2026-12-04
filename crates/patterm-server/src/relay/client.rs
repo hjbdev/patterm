@@ -263,10 +263,18 @@ impl Relay<'_> {
     /// Also gives the link generation that answered, to fence what the
     /// reply grants on it.
     async fn send_on(&self, op: &str, args: Value) -> Result<(Value, u64), String> {
-        let (reply, generation) = self
+        let generation = self
             .peers
-            .request_on(
+            .generation(self.host_id)
+            .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
+        if !self.current(generation) {
+            return Err(PeerError::Closed.message(self.name));
+        }
+        let reply = self
+            .peers
+            .request_via(
                 self.host_id,
+                generation,
                 "client.socket",
                 Some(json!({ "op": op, "args": self.view.unqualify(args) })),
                 RELAY_TIMEOUT,
@@ -279,7 +287,7 @@ impl Relay<'_> {
     /// Whether the generation that answered is still the host's link: once
     /// it closes, the other host has forgotten what it granted on it.
     fn current(&self, generation: u64) -> bool {
-        super::current(self.peers, self.host_id, generation)
+        super::current_name(self.peers, self.host_id, generation, self.name)
     }
 
     /// The other host says whether this host may control its process; this
@@ -299,8 +307,15 @@ impl Relay<'_> {
                 json!({ "ok": true, "process_id": process_id, "controlling": false, "resized": false }),
             );
         }
+        let (_, raw_id) = process_id.split_once(':').ok_or("process_id is required")?;
+        let gate = terminals::subscription_gate(self.peers, self.host_id, raw_id);
+        let _turn = gate.lock().await;
+        let generation = self
+            .peers
+            .generation(self.host_id)
+            .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
         let added = sockets
-            .subscribe_remote(caller.client, &process_id)
+            .subscribe_remote(caller.client, &process_id, || self.current(generation))
             .map_err(|error| error.to_string())?;
         // The other host sizes the terminal as it subscribes, as a local
         // subscribe does, only for the browser that will control it.
@@ -313,7 +328,12 @@ impl Relay<'_> {
                 }
             }
         }
-        terminals::watch(self.peers, &process_id);
+        if !terminals::watch(self.peers, self.host_id, generation, self.name, &process_id) {
+            if added {
+                sockets.unsubscribe(caller.client, &process_id);
+            }
+            return Err(PeerError::Closed.message(self.name));
+        }
         let subscribed = self.send_on("patterm:terminal:subscribe", subscribe).await;
         let (reply, generation) = match subscribed {
             Ok(reply) => reply,

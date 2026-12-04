@@ -367,7 +367,7 @@ struct Inner {
     relay: crate::relay::State,
     /// The tail of each process's ordered lane for `client.socket`, by host,
     /// generation and process: the next request waits for it to drop.
-    lanes: Mutex<HashMap<(String, u64, String), oneshot::Receiver<()>>>,
+    lanes: Mutex<HashMap<LaneKey, watch::Receiver<()>>>,
 }
 
 /// The peer link service.
@@ -1130,7 +1130,7 @@ impl Peers {
                     // A terminal frame (Part B), charged until handled.
                     Some(Incoming::Binary(frame, _admission)) => {
                         if self.is_current(&link) {
-                            crate::relay::receive_frame(self, &link.host_id, frame);
+                            crate::relay::receive_frame(self, &link.host_id, link.generation, frame);
                         }
                     }
                     Some(Incoming::Refused(id)) => link.respond(id, Err((503, BUSY.to_owned()))),
@@ -1370,10 +1370,17 @@ impl Peers {
             .then(|| params.as_ref().and_then(crate::relay::lane_process))
             .flatten()
             .map(|process_id| {
-                let (done, next) = oneshot::channel::<()>();
-                let previous = lock(&self.inner.lanes)
-                    .insert((link.host_id.clone(), link.generation, process_id), next);
-                (previous, done)
+                let (done, next) = watch::channel(());
+                let key = (link.host_id.clone(), link.generation, process_id);
+                let previous = lock(&self.inner.lanes).insert(key.clone(), next);
+                (
+                    previous,
+                    LaneTail {
+                        inner: Arc::clone(&self.inner),
+                        key,
+                        done,
+                    },
+                )
             });
         let peers = self.clone();
         let link = Arc::clone(link);
@@ -1384,11 +1391,17 @@ impl Peers {
                 Some((previous, done)) => (previous, Some(done)),
                 None => (None, None),
             };
-            if let Some(previous) = previous {
+            if let Some(mut previous) = previous {
                 tokio::select! {
-                    _ = previous => {}
+                    _ = previous.changed() => {}
                     () = tokio::time::sleep_until(deadline) => {
                         link.respond(id, Err((503, WAITED.to_owned())));
+                        // Refusing this request does not complete its
+                        // predecessor. Keep the lane in order until it ends.
+                        tokio::select! {
+                            _ = previous.changed() => {}
+                            () = until(&mut closed) => {}
+                        }
                         return;
                     }
                     () = until(&mut closed) => return,
@@ -1505,6 +1518,28 @@ fn shown(error: laravel::Error) -> (u16, String) {
     } else {
         laravel::report(error);
         (500, "Server Error".to_owned())
+    }
+}
+
+type LaneKey = (String, u64, String);
+
+/// Closing the sender frees the next request. Only the current tail can
+/// remove the lane, since a successor may already have joined it.
+struct LaneTail {
+    inner: Arc<Inner>,
+    key: LaneKey,
+    done: watch::Sender<()>,
+}
+
+impl Drop for LaneTail {
+    fn drop(&mut self) {
+        let mut lanes = lock(&self.inner.lanes);
+        if lanes
+            .get(&self.key)
+            .is_some_and(|tail| tail.same_channel(&self.done.subscribe()))
+        {
+            lanes.remove(&self.key);
+        }
     }
 }
 

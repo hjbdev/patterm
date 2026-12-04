@@ -9,15 +9,16 @@
 //! damage until it arrives. `resize_seq` can jump, so it is a watermark:
 //! frames older than the latest snapshot's are dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use patterm_protocol::socket::{MouseReporting, ServerEvent, TerminalClipboard, TerminalMouseMode};
 use serde_json::{Value, json};
 
+use super::RELAY_TIMEOUT;
 use super::serve::{FRAME_MAGIC, MAX_FRAME_ID};
-use super::{RELAY_TIMEOUT, names};
 use crate::pairing::Peers;
 use crate::socket::RemoteGrant;
 
@@ -32,6 +33,29 @@ const ID_LENGTH: usize = 15;
 const SNAPSHOT: u8 = 0;
 /// A refresh that hasn't brought a snapshot by now may be asked again.
 const REFRESH_PATIENCE: Duration = Duration::from_secs(5);
+
+type Gate = tokio::sync::Mutex<()>;
+pub(super) type SubscriptionGates = HashMap<(String, String), Weak<Gate>>;
+
+/// Serialises subscribe, reconnect and deferred last-viewer checks for the
+/// same terminal even when the host changes its name.
+pub(super) fn subscription_gate(peers: &Peers, host_id: &str, process_id: &str) -> Arc<Gate> {
+    let mut gates = peers
+        .relay()
+        .subscription_gates
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    let slot = gates
+        .entry((host_id.to_owned(), process_id.to_owned()))
+        .or_default();
+    if let Some(gate) = slot.upgrade() {
+        return gate;
+    }
+    let gate = Arc::new(Gate::default());
+    *slot = Arc::downgrade(&gate);
+    gate
+}
 
 /// Each paired host's terminal this host shows, by qualified ID.
 #[derive(Default)]
@@ -79,7 +103,7 @@ impl Stream {
 }
 
 /// One frame from `host_id`, called `name`, in arrival order.
-pub fn receive(peers: &Peers, host_id: &str, name: &str, frame: Bytes) {
+pub fn receive(peers: &Peers, host_id: &str, generation: u64, name: &str, frame: Bytes) {
     let Some(sockets) = peers.relay().sockets().cloned() else {
         return;
     };
@@ -93,22 +117,25 @@ pub fn receive(peers: &Peers, host_id: &str, name: &str, frame: Bytes) {
     }
     let Some((rewritten, kind, frame_seq, epoch, resize_seq)) = rename(damage, &qualified) else {
         // The header named a terminal, but its damage doesn't read.
-        mark_unsynced(peers, &qualified);
-        resync(peers, host_id, id, &qualified);
+        resync(peers, host_id, generation, name, id, &qualified);
         return;
     };
-    let verdict = peers
-        .relay()
-        .lock()
-        .terminals
-        .0
-        .entry(qualified.clone())
-        .or_default()
-        .judge(kind, frame_seq, epoch, resize_seq);
+    let verdict = {
+        let mut inner = peers.relay().lock();
+        if inner.name_on(host_id, generation) != Some(name) {
+            return;
+        }
+        inner
+            .terminals
+            .0
+            .entry(qualified.clone())
+            .or_default()
+            .judge(kind, frame_seq, epoch, resize_seq)
+    };
     match verdict {
         Verdict::Pass => sockets.send_frame(&qualified, rewritten),
         Verdict::Drop => {}
-        Verdict::Resync => resync(peers, host_id, id, &qualified),
+        Verdict::Resync => resync(peers, host_id, generation, name, id, &qualified),
     }
 }
 
@@ -160,18 +187,15 @@ fn rename(damage: &[u8], qualified: &str) -> Option<(Bytes, u8, u32, u32, u32)> 
     ))
 }
 
-fn mark_unsynced(peers: &Peers, qualified: &str) {
-    if let Some(stream) = peers.relay().lock().terminals.0.get_mut(qualified) {
-        stream.synced = false;
-    }
-}
-
 /// Asks for a full snapshot, unless one is already on its way, and drops
 /// damage until it arrives.
-pub fn resync(peers: &Peers, host_id: &str, id: &str, qualified: &str) {
+fn resync(peers: &Peers, host_id: &str, generation: u64, name: &str, id: &str, qualified: &str) {
     {
         let state = peers.relay();
         let mut inner = state.lock();
+        if inner.name_on(host_id, generation) != Some(name) {
+            return;
+        }
         let stream = inner.terminals.0.entry(qualified.to_owned()).or_default();
         stream.synced = false;
         if stream
@@ -183,13 +207,15 @@ pub fn resync(peers: &Peers, host_id: &str, id: &str, qualified: &str) {
         stream.refreshing = Some(Instant::now());
     }
     let peers = peers.clone();
+    let name = name.to_owned();
     let host_id = host_id.to_owned();
     let id = id.to_owned();
     let qualified = qualified.to_owned();
     tokio::spawn(async move {
         let asked = peers
-            .request(
+            .request_via(
                 &host_id,
+                generation,
                 "client.socket",
                 Some(json!({ "op": "patterm:terminal:refresh", "args": { "process_id": id } })),
                 RELAY_TIMEOUT,
@@ -201,7 +227,10 @@ pub fn resync(peers: &Peers, host_id: &str, id: &str, qualified: &str) {
                 ?error,
                 "a paired host's terminal could not be refreshed"
             );
-            if let Some(stream) = peers.relay().lock().terminals.0.get_mut(&qualified) {
+            let mut inner = peers.relay().lock();
+            if inner.name_on(&host_id, generation) == Some(&name)
+                && let Some(stream) = inner.terminals.0.get_mut(&qualified)
+            {
                 stream.refreshing = None;
             }
         }
@@ -213,9 +242,12 @@ pub fn resync(peers: &Peers, host_id: &str, id: &str, qualified: &str) {
 /// outstanding: asking for another would send every browser the screen
 /// twice, and a large screen twice overflows their outboxes. If it doesn't
 /// come, the next damage asks again once the wait runs out.
-pub fn watch(peers: &Peers, qualified: &str) {
+pub fn watch(peers: &Peers, host_id: &str, generation: u64, name: &str, qualified: &str) -> bool {
     let state = peers.relay();
     let mut inner = state.lock();
+    if inner.name_on(host_id, generation) != Some(name) {
+        return false;
+    }
     let stream = inner.terminals.0.entry(qualified.to_owned()).or_default();
     if stream
         .refreshing
@@ -223,10 +255,11 @@ pub fn watch(peers: &Peers, qualified: &str) {
     {
         stream.refreshing = Some(Instant::now());
     }
+    true
 }
 
 /// The paired host gave control of one of its processes to someone else.
-pub fn control_lost(peers: &Peers, host_id: &str, payload: Option<&Value>) {
+pub fn control_lost(peers: &Peers, host_id: &str, generation: u64, payload: Option<&Value>) {
     let Some(sockets) = peers.relay().sockets().cloned() else {
         return;
     };
@@ -236,18 +269,28 @@ pub fn control_lost(peers: &Peers, host_id: &str, payload: Option<&Value>) {
     if payload.is_some_and(|payload| payload["controlling"] == Value::Bool(true)) {
         return;
     }
-    let Some(name) = super::name_of(peers, host_id) else {
+    let name = peers
+        .relay()
+        .lock()
+        .name_on(host_id, generation)
+        .map(str::to_owned);
+    let Some(name) = name else {
         return;
     };
     sockets.revoke(&format!("{name}:{process_id}"));
 }
 
 /// A paired host's terminal changed its mouse reporting.
-pub fn lifecycle(peers: &Peers, host_id: &str, payload: Option<Value>) {
+pub fn lifecycle(peers: &Peers, host_id: &str, generation: u64, payload: Option<Value>) {
     let (Some(sockets), Some(payload)) = (peers.relay().sockets().cloned(), payload) else {
         return;
     };
-    let Some(name) = super::name_of(peers, host_id) else {
+    let name = peers
+        .relay()
+        .lock()
+        .name_on(host_id, generation)
+        .map(str::to_owned);
+    let Some(name) = name else {
         return;
     };
     let Some(process_id) = payload["processId"].as_str() else {
@@ -271,11 +314,16 @@ pub fn lifecycle(peers: &Peers, host_id: &str, payload: Option<Value>) {
 
 /// A program in a paired host's terminal copied text: it goes to the
 /// browser here that controls the terminal, where the person is.
-pub fn client_request(peers: &Peers, host_id: &str, payload: Option<Value>) {
+pub fn client_request(peers: &Peers, host_id: &str, generation: u64, payload: Option<Value>) {
     let (Some(sockets), Some(payload)) = (peers.relay().sockets().cloned(), payload) else {
         return;
     };
-    let Some(name) = super::name_of(peers, host_id) else {
+    let name = peers
+        .relay()
+        .lock()
+        .name_on(host_id, generation)
+        .map(str::to_owned);
+    let Some(name) = name else {
         return;
     };
     let (Some(process_id), Some(text)) = (payload["processId"].as_str(), payload["text"].as_str())
@@ -332,13 +380,15 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
     };
     let prefix = format!("{name}:");
     for (qualified, client) in sockets.subscribed_with_prefix(&prefix) {
-        if peers.generation(host_id) != Some(generation) {
+        let id = &qualified[prefix.len()..];
+        let gate = subscription_gate(peers, host_id, id);
+        let _turn = gate.lock().await;
+        if !sockets.subscribed(&qualified) {
+            continue;
+        }
+        if !watch(peers, host_id, generation, &name, &qualified) {
             return;
         }
-        let id = &qualified[prefix.len()..];
-        // Its subscribe sends the snapshot that brings the terminal back
-        // in step.
-        watch(peers, &qualified);
         let reply = peers
             .request_via(
                 host_id,
@@ -355,9 +405,15 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
             Ok(reply) => {
                 // Control goes back to the browser that had it, or, if it
                 // has left, to one still watching.
-                let previous = peers.relay().lock().regrant.remove(&qualified);
+                let previous = {
+                    let mut inner = peers.relay().lock();
+                    if inner.name_on(host_id, generation) != Some(&name) {
+                        return;
+                    }
+                    inner.regrant.remove(&qualified)
+                };
                 if reply["controlling"] == Value::Bool(true) {
-                    let current = || super::current(peers, host_id, generation);
+                    let current = || super::current_name(peers, host_id, generation, &name);
                     let regranted = previous.is_some_and(|previous| {
                         sockets.grant_remote(previous, &qualified, true, current)
                             == RemoteGrant::Granted
@@ -378,37 +434,121 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
     }
 }
 
+/// Retires this generation's previous browser namespace. Cleanup keeps
+/// the stable host ID so it cannot affect another host reusing the name.
+pub(super) fn renamed(
+    peers: &Peers,
+    host_id: &str,
+    generation: u64,
+    old_name: &str,
+    mut ids: HashSet<String>,
+) {
+    let prefix = format!("{old_name}:");
+    let Some(sockets) = peers.relay().sockets() else {
+        return;
+    };
+    ids.extend(
+        sockets
+            .remove_remote_aliases(&prefix)
+            .into_iter()
+            .map(|alias| alias[prefix.len()..].to_owned()),
+    );
+    release_on(
+        peers,
+        ids.into_iter()
+            .map(|id| (host_id.to_owned(), generation, id))
+            .collect(),
+    );
+}
+
+pub(super) fn take_aliases(inner: &mut super::Inner, old_name: &str) -> HashSet<String> {
+    let prefix = format!("{old_name}:");
+    let mut ids = HashSet::new();
+    inner.terminals.0.retain(|qualified, _| {
+        if let Some(id) = qualified.strip_prefix(&prefix) {
+            ids.insert(id.to_owned());
+            return false;
+        }
+        true
+    });
+    inner.regrant.retain(|id, _| !id.starts_with(&prefix));
+    ids
+}
+
 /// This host's last browser stopped watching these paired hosts'
-/// terminals: stop their streams there.
+/// terminals: stop their streams there if another viewer has not opened them.
 pub fn released(peers: &Peers, released: Vec<String>) {
     if released.is_empty() {
         return;
     }
-    {
-        let state = peers.relay();
-        let mut inner = state.lock();
-        for process_id in &released {
-            inner.terminals.0.remove(process_id);
-            inner.regrant.remove(process_id);
-        }
-    }
-    let peers = peers.clone();
-    laravel::task::spawn(async move {
-        let names = match names(&peers).await {
-            Ok(names) => names,
-            Err(error) => {
-                laravel::report(error);
-                return;
-            }
-        };
+    let targets = {
+        let mut inner = peers.relay().lock();
+        let mut targets = Vec::new();
         for qualified in released {
             let Some((name, id)) = qualified.split_once(':') else {
                 continue;
             };
-            let Some((_, host_id)) = names.host_named(name) else {
-                continue;
+            if let Some((host, (_, generation))) = inner
+                .connected
+                .iter()
+                .find(|(_, (current, _))| current == name)
+            {
+                targets.push((host.clone(), *generation, id.to_owned()));
+            } else {
+                inner.terminals.0.remove(&qualified);
+                inner.regrant.remove(&qualified);
+            }
+        }
+        targets
+    };
+    release_on(peers, targets);
+}
+
+fn release_on(peers: &Peers, targets: Vec<(String, u64, String)>) {
+    if targets.is_empty() {
+        return;
+    }
+    let Some(sockets) = peers.relay().sockets().cloned() else {
+        return;
+    };
+    let peers = peers.clone();
+    laravel::task::spawn(async move {
+        'target: for (host_id, generation, id) in targets {
+            let gate = subscription_gate(&peers, &host_id, &id);
+            let _turn = gate.lock().await;
+            let qualified = loop {
+                let name = peers
+                    .relay()
+                    .lock()
+                    .name_on(&host_id, generation)
+                    .map(str::to_owned);
+                let Some(name) = name else {
+                    continue 'target;
+                };
+                let qualified = format!("{name}:{id}");
+                if sockets.subscribed(&qualified) {
+                    continue 'target;
+                }
+                let mut inner = peers.relay().lock();
+                if inner.name_on(&host_id, generation) == Some(&name) {
+                    inner.terminals.0.remove(&qualified);
+                    inner.regrant.remove(&qualified);
+                    break qualified;
+                }
             };
-            if let Err(error) = unsubscribe(&peers, host_id, id).await {
+            if let Err(error) = peers
+                .request_via(
+                    &host_id,
+                    generation,
+                    "client.socket",
+                    Some(json!({
+                        "op": "patterm:terminal:subscribe",
+                        "args": { "process_id": id, "subscribed": false },
+                    })),
+                    RELAY_TIMEOUT,
+                )
+                .await
+            {
                 tracing::debug!(
                     process_id = qualified,
                     ?error,
@@ -417,22 +557,4 @@ pub fn released(peers: &Peers, released: Vec<String>) {
             }
         }
     });
-}
-
-pub async fn unsubscribe(
-    peers: &Peers,
-    host_id: &str,
-    id: &str,
-) -> Result<Value, crate::pairing::PeerError> {
-    peers
-        .request(
-            host_id,
-            "client.socket",
-            Some(json!({
-                "op": "patterm:terminal:subscribe",
-                "args": { "process_id": id, "subscribed": false },
-            })),
-            RELAY_TIMEOUT,
-        )
-        .await
 }

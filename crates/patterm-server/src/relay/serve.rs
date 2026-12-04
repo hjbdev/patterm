@@ -244,23 +244,37 @@ async fn run_socket(
 /// and subscriptions it held.
 fn peer_client(peers: &Peers, sockets: &Sockets, caller: &PeerCaller) -> laravel::Result<ClientId> {
     let state = peers.relay();
-    let mut inner = state.lock();
-    if let Some((generation, client)) = inner.peer_clients.get(&caller.host_id)
-        && *generation == caller.generation
-    {
-        return Ok(*client);
+    let existing = |inner: &super::Inner| {
+        inner
+            .peer_clients
+            .get(&caller.host_id)
+            .filter(|(generation, _)| *generation == caller.generation)
+            .map(|(_, client)| *client)
+    };
+    if let Some(client) = existing(&state.lock()) {
+        return Ok(client);
     }
-    if peers.generation(&caller.host_id) != Some(caller.generation) {
-        return Err(laravel::abort_with(
-            StatusCode::CONFLICT,
-            "The link closed.",
-        ));
-    }
+    // Granting control reads the relay while holding the socket control
+    // lock. Create the candidate socket before taking the relay lock.
     let (client, inbox) = sockets.connect_peer();
-    inner
-        .peer_clients
-        .insert(caller.host_id.clone(), (caller.generation, client));
-    drop(inner);
+    let selected = {
+        let mut inner = state.lock();
+        if let Some(existing) = existing(&inner) {
+            Some(existing)
+        } else if inner.current(&caller.host_id, caller.generation) {
+            inner
+                .peer_clients
+                .insert(caller.host_id.clone(), (caller.generation, client));
+            Some(client)
+        } else {
+            None
+        }
+    };
+    if selected != Some(client) {
+        sockets.disconnect_peer(client);
+        return selected
+            .ok_or_else(|| laravel::abort_with(StatusCode::CONFLICT, "The link closed."));
+    }
     let peers = peers.clone();
     let sockets = sockets.clone();
     let host_id = caller.host_id.clone();

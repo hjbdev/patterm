@@ -59,7 +59,6 @@ pub async fn event(
 ) -> laravel::Result<()> {
     match event {
         "peer.unpaired" | "peer.renamed" => {
-            crate::relay::names_changed(peers);
             actions::event(peers, host_id, generation, event, payload).await
         }
         _ => crate::relay::event(peers, host_id, generation, event, payload).await,

@@ -52,6 +52,7 @@ pub struct State {
     sockets: OnceLock<Sockets>,
     router: OnceLock<axum::Router>,
     inner: Mutex<Inner>,
+    subscription_gates: Mutex<terminals::SubscriptionGates>,
 }
 
 #[derive(Default)]
@@ -64,6 +65,7 @@ struct Inner {
     /// Paired hosts by name, and this host's name, read at most every
     /// [`NAMES_TTL`].
     names: Option<(Instant, Names)>,
+    names_revision: u64,
     terminals: terminals::Streams,
     /// Who controlled each paired host's terminal when its link closed, to
     /// have it back when the link returns.
@@ -98,6 +100,18 @@ pub fn start(peers: &Peers, sockets: Sockets, router: axum::Router) {
 }
 
 impl Inner {
+    fn invalidate_names(&mut self) {
+        self.names = None;
+        self.names_revision += 1;
+    }
+
+    fn name_on(&self, host_id: &str, generation: u64) -> Option<&str> {
+        self.connected
+            .get(host_id)
+            .filter(|(_, current)| *current == generation)
+            .map(|(name, _)| name.as_str())
+    }
+
     /// Whether `generation` is still the link this host last connected to
     /// `host_id`.
     fn current(&self, host_id: &str, generation: u64) -> bool {
@@ -124,7 +138,7 @@ pub fn connected(peers: &Peers, host_id: &str, name: &str, generation: u64) {
         inner
             .connected
             .insert(host_id.to_owned(), (name.to_owned(), generation));
-        inner.names = None;
+        inner.invalidate_names();
     }
     let peers = peers.clone();
     let host_id = host_id.to_owned();
@@ -143,7 +157,7 @@ pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
     let (name, client) = {
         let mut inner = peers.relay().lock();
         let name = if inner.current(host_id, generation) {
-            inner.names = None;
+            inner.invalidate_names();
             inner.connected.remove(host_id).map(|(name, _)| name)
         } else {
             None
@@ -172,8 +186,8 @@ pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
 /// Whether `generation` is still the link this host last connected to
 /// `host_id`. It changes, under the relay lock, before a closing link's
 /// control and records are dropped.
-pub(crate) fn current(peers: &Peers, host_id: &str, generation: u64) -> bool {
-    peers.relay().lock().current(host_id, generation)
+pub(crate) fn current_name(peers: &Peers, host_id: &str, generation: u64, name: &str) -> bool {
+    peers.relay().lock().name_on(host_id, generation) == Some(name)
 }
 
 /// A connected host's name.
@@ -186,11 +200,33 @@ pub(crate) fn name_of(peers: &Peers, host_id: &str) -> Option<String> {
         .map(|(name, _)| name.clone())
 }
 
-/// A binary frame from a connected host, in arrival order.
-pub fn receive_frame(peers: &Peers, host_id: &str, frame: Bytes) {
-    let name = name_of(peers, host_id);
+/// A live rename switches the wire prefix before releasing the old aliases.
+pub fn renamed(peers: &Peers, host_id: &str, generation: u64, name: String) {
+    let (old_name, ids) = {
+        let mut inner = peers.relay().lock();
+        let Some((old_name, current)) = inner.connected.get_mut(host_id) else {
+            return;
+        };
+        if *current != generation || *old_name == name {
+            return;
+        }
+        let old_name = std::mem::replace(old_name, name);
+        inner.invalidate_names();
+        let ids = terminals::take_aliases(&mut inner, &old_name);
+        (old_name, ids)
+    };
+    terminals::renamed(peers, host_id, generation, &old_name, ids);
+}
+
+/// A binary frame from a connected generation, in arrival order.
+pub fn receive_frame(peers: &Peers, host_id: &str, generation: u64, frame: Bytes) {
+    let name = peers
+        .relay()
+        .lock()
+        .name_on(host_id, generation)
+        .map(str::to_owned);
     if let Some(name) = name {
-        terminals::receive(peers, host_id, &name, frame);
+        terminals::receive(peers, host_id, generation, &name, frame);
     }
 }
 
@@ -201,27 +237,35 @@ pub fn lane_process(params: &Value) -> Option<String> {
 
 /// Paired hosts' names, and this host's.
 pub async fn names(peers: &Peers) -> laravel::Result<Names> {
-    if let Some((at, names)) = &peers.relay().lock().names
-        && at.elapsed() < NAMES_TTL
-    {
-        return Ok(names.clone());
+    loop {
+        let revision = {
+            let inner = peers.relay().lock();
+            if let Some((at, names)) = &inner.names
+                && at.elapsed() < NAMES_TTL
+            {
+                return Ok(names.clone());
+            }
+            inner.names_revision
+        };
+        let names = Names {
+            me: hosts::identity().await?.name,
+            peers: hosts::peers()
+                .await?
+                .into_iter()
+                .map(|peer| (peer.name, peer.host_id, peer.show_agents))
+                .collect(),
+        };
+        let mut inner = peers.relay().lock();
+        if inner.names_revision == revision {
+            inner.names = Some((Instant::now(), names.clone()));
+            return Ok(names);
+        }
     }
-    let me = hosts::identity().await?.name;
-    let names = Names {
-        me,
-        peers: hosts::peers()
-            .await?
-            .into_iter()
-            .map(|peer| (peer.name, peer.host_id, peer.show_agents))
-            .collect(),
-    };
-    peers.relay().lock().names = Some((Instant::now(), names.clone()));
-    Ok(names)
 }
 
-/// Forgets the cached names, after a rename or a change of pairing.
+/// Forgets routing names and visibility after a pairing setting changes.
 pub fn names_changed(peers: &Peers) {
-    peers.relay().lock().names = None;
+    peers.relay().lock().invalidate_names();
 }
 
 /// How requests and replies are rewritten for one paired host.
@@ -256,15 +300,15 @@ pub async fn event(
             Ok(())
         }
         "terminal.control" => {
-            terminals::control_lost(peers, host_id, payload.as_ref());
+            terminals::control_lost(peers, host_id, generation, payload.as_ref());
             Ok(())
         }
         "terminal.lifecycle" => {
-            terminals::lifecycle(peers, host_id, payload);
+            terminals::lifecycle(peers, host_id, generation, payload);
             Ok(())
         }
         "terminal.client_request" => {
-            terminals::client_request(peers, host_id, payload);
+            terminals::client_request(peers, host_id, generation, payload);
             Ok(())
         }
         "data.changed" => {

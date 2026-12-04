@@ -64,6 +64,7 @@ pub async fn rename(peers: &Peers, name: &str) -> laravel::Result<HostOverview> 
     let fence = peers.fence().await;
     let renamed = hosts::rename(name).await?;
     if let Some(name) = &renamed {
+        crate::relay::names_changed(peers);
         for peer in hosts::peers().await? {
             peers.emit(&peer.host_id, "peer.renamed", Some(json!({ "name": name })));
         }
@@ -197,6 +198,7 @@ pub async fn pair(peers: &Peers, input: PairHost) -> laravel::Result<HostOvervie
             credential: &remote.credential,
         })
         .await?;
+        crate::relay::names_changed(peers);
         // A re-pair replaces the credential the current link was made with.
         peers.retire(&remote.host_id, super::CLOSE_REPLACED, "Re-paired");
     }
@@ -271,6 +273,7 @@ pub async fn accept_pairing(peers: &Peers, body: Value) -> laravel::Result<PairA
         hosts::issue_grant(&request.host_id, &name).await
     })
     .await?;
+    crate::relay::names_changed(peers);
     // Pairing again replaces the host's earlier credential and its link.
     peers.retire(&request.host_id, super::CLOSE_REPLACED, "Re-paired");
     drop(_fence);
@@ -319,6 +322,7 @@ async fn forget(
             crate::cross_host::settle_unpaired(host_id, &name).await
         })
         .await?;
+        crate::relay::names_changed(peers);
         if generation.is_some() {
             peers.retire(host_id, CLOSE_UNPAIRED, reason);
         } else {
@@ -340,6 +344,7 @@ pub async fn set_show_agents(
     if !hosts::set_show_agents(host_id, show).await? {
         return Err(not_paired());
     }
+    crate::relay::names_changed(peers);
     workbench_changed().await;
     overview(peers).await
 }
@@ -613,10 +618,19 @@ pub async fn event(
                 let Some(_fence) = peers.commit(host_id, generation).await else {
                     return Ok(());
                 };
-                hosts::update_peer_name(host_id, name).await?
+                let renamed = hosts::update_peer_name(host_id, name).await?;
+                if renamed {
+                    crate::relay::renamed(
+                        peers,
+                        host_id,
+                        generation,
+                        hosts::normalise_host_name(name)?,
+                    );
+                }
+                renamed
             };
             if renamed {
-                super::changed().await;
+                workbench_changed().await;
             }
             Ok(())
         }

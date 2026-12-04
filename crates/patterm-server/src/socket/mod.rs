@@ -257,8 +257,22 @@ impl Sockets {
 
     /// Subscribes a client to a paired host's process without giving it
     /// control: that host decides (`relay`). Returns whether it was new.
-    pub fn subscribe_remote(&self, client: ClientId, process_id: &str) -> laravel::Result<bool> {
-        let added = lock(&self.0.control).add_subscription(client, process_id)?;
+    pub fn subscribe_remote(
+        &self,
+        client: ClientId,
+        process_id: &str,
+        current: impl FnOnce() -> bool,
+    ) -> laravel::Result<bool> {
+        let added = {
+            let mut control = lock(&self.0.control);
+            if !current() {
+                return Err(laravel::abort_with(
+                    StatusCode::CONFLICT,
+                    "The link closed.",
+                ));
+            }
+            control.add_subscription(client, process_id)?
+        };
         self.fenced(client, process_id)?;
         Ok(added)
     }
@@ -322,13 +336,13 @@ impl Sockets {
             {
                 return RemoteGrant::NotSubscribed;
             }
+            if !current() {
+                return RemoteGrant::Closed;
+            }
             match control.owners.get(process_id) {
                 Some(owner) if *owner == client => return RemoteGrant::Granted,
                 Some(_) if free => return RemoteGrant::Taken,
                 _ => {}
-            }
-            if !current() {
-                return RemoteGrant::Closed;
             }
             control.owners.insert(process_id.to_owned(), client);
             control.changes(process_id)
@@ -384,6 +398,34 @@ impl Sockets {
             }
         }
         found.into_iter().collect()
+    }
+
+    /// Drops subscriptions under a retired name and tells their viewers
+    /// that control ended. The relay reconciles each remote subscription
+    /// against subscribers under its new name.
+    pub fn remove_remote_aliases(&self, prefix: &str) -> Vec<String> {
+        let (aliases, changes) = {
+            let mut control = lock(&self.0.control);
+            let aliases: HashSet<_> = control
+                .subscriptions
+                .values()
+                .flatten()
+                .filter(|id| id.starts_with(prefix))
+                .cloned()
+                .collect();
+            let mut changes = Vec::new();
+            for id in &aliases {
+                if control.owners.remove(id).is_some() {
+                    changes.extend(control.changes(id));
+                }
+            }
+            for subscriptions in control.subscriptions.values_mut() {
+                subscriptions.retain(|id| !aliases.contains(id));
+            }
+            (aliases, changes)
+        };
+        self.deliver(changes);
+        aliases.into_iter().collect()
     }
 
     /// Connects a paired host's client, for one link generation.
