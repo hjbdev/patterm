@@ -17,6 +17,7 @@ import type { CommandContext, CommandList, CommandResult, RunCommand } from './g
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
 import type { AppearanceSettings, IdleCompaction, IdleCompactionSettings, WorkspaceLayout } from './generated/settings';
+import type { AutoSummarySettings, AutoSummaryStatus } from './generated/autoSummaries';
 import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs';
 import type { HostOverview, HostProjects, LinkProject, PairHost, PairingCode, ProjectLink } from './generated/hosts';
 import type { SearchQuery, SearchResponse } from './generated/search';
@@ -61,13 +62,21 @@ export async function apiRequest<T>(method: 'GET' | 'PUT' | 'POST' | 'DELETE', p
   return payload as T;
 }
 
+// Any of the setting's fields; within models and reasoning, any provider's.
+export type AutoSummarySettingsPatch = {
+  [Key in keyof AutoSummarySettings]?: AutoSummarySettings[Key] extends object ? Partial<AutoSummarySettings[Key]> : AutoSummarySettings[Key];
+};
+
 export const settingsApi = {
   appearance: () => apiRequest<AppearanceSettings>('GET', '/api/settings/appearance'),
   updateAppearance: (value: AppearanceSettings) => apiRequest<AppearanceSettings>('PUT', '/api/settings/appearance', value),
   // Each browser keeps its own layout and sidebar; the server's are fallbacks.
   layout: () => apiRequest<WorkspaceLayout>('GET', '/api/settings/layout'),
   idleCompaction: (host?: Host) => apiRequest<IdleCompaction>('GET', on('/api/settings/idle-compaction', host)),
-  updateIdleCompaction: (value: IdleCompactionSettings, host?: Host) => apiRequest<IdleCompactionSettings>('PUT', on('/api/settings/idle-compaction', host), value)
+  updateIdleCompaction: (value: IdleCompactionSettings, host?: Host) => apiRequest<IdleCompactionSettings>('PUT', on('/api/settings/idle-compaction', host), value),
+  autoSummaries: () => apiRequest<AutoSummaryStatus>('GET', '/api/settings/auto-summaries'),
+  // Changes only the fields it names, keeping the rest as stored.
+  updateAutoSummaries: (changed: AutoSummarySettingsPatch) => apiRequest<AutoSummarySettings>('PUT', '/api/settings/auto-summaries', changed)
 };
 
 const project = (id: string) => `/api/projects/${encodeURIComponent(id)}`;

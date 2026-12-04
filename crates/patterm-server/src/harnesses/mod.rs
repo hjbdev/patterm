@@ -126,7 +126,16 @@ pub async fn list() -> laravel::Result<Vec<HarnessInstallation>> {
 
 /// The executable the last discovery found for `harness`, if it ran.
 pub async fn executable(harness: HarnessId) -> laravel::Result<Option<PathBuf>> {
-    let path: Option<String> = db::connection(APP_READ)?
+    executable_on(APP_READ, harness).await
+}
+
+/// [`executable`] read on `connection`: the writer, for a save that decides
+/// on it inside its transaction.
+pub async fn executable_on(
+    connection: &str,
+    harness: HarnessId,
+) -> laravel::Result<Option<PathBuf>> {
+    let path: Option<String> = db::connection(connection)?
         .query(
             "select executable_path from harness_installations
              where harness = ? and status = 'available'

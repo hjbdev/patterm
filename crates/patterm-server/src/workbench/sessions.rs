@@ -28,7 +28,11 @@ macro_rules! select_sessions {
                 processes.goal_status, processes.updated_at as activity_at, processes.asking,
                 processes.close_requested_at, processes.close_request_summary,
                 processes.status_label_id, processes.status_label_set_at,
-                processes.status_label_set_by, processes.snoozed_at, processes.snooze_reminder
+                processes.status_label_set_by, processes.snoozed_at, processes.snooze_reminder,
+                processes.auto_summary,
+                processes.auto_summary_at, processes.auto_summary_provider,
+                processes.auto_summary_model, processes.auto_summary_coverage,
+                processes.auto_status
              from sessions
              left join processes on processes.id = sessions.process_id
                and processes.project_id = sessions.project_id
@@ -70,6 +74,12 @@ struct Row {
     status_label_set_by: Option<String>,
     snoozed_at: Option<String>,
     snooze_reminder: Option<String>,
+    auto_summary: Option<String>,
+    auto_summary_at: Option<String>,
+    auto_summary_provider: Option<String>,
+    auto_summary_model: Option<String>,
+    auto_summary_coverage: Option<String>,
+    auto_status: Option<String>,
 }
 
 /// A project's sessions: running, ended since `since`, or the agent behind
@@ -163,7 +173,14 @@ fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>) -> Vec<SessionDto>
                 _ => None,
             };
             SessionDto {
-                summary: None,
+                summary: crate::auto_summaries::recap(
+                    row.auto_summary,
+                    row.auto_summary_at,
+                    row.auto_summary_provider,
+                    row.auto_summary_model,
+                    row.auto_summary_coverage,
+                    row.auto_status,
+                ),
                 close_request,
                 snooze,
                 parent_id: parent_process_id

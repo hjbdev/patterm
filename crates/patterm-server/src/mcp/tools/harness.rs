@@ -5,6 +5,7 @@
 //! `harness_launch` and `opencode_service_restart` join with the session
 //! service.
 
+use patterm_protocol::auto_summaries::AutoSummarySettingsPatch;
 use patterm_protocol::harnesses::{
     Discovery, HarnessList, HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted,
     TranscriptImage,
@@ -142,6 +143,35 @@ pub fn register(registry: &mut Registry) {
                 opencode: args.opencode,
             })
             .await
+        });
+
+    registry
+        .tool(
+            "settings_summaries_get",
+            "settings",
+            "Read automatic summary settings and provider status for this host.",
+        )
+        .hidden()
+        .reads()
+        .handle(async |_call: Call, _args: NoArgs| crate::auto_summaries::status().await);
+
+    // Saving says what it made stale itself.
+    registry
+        .tool(
+            "settings_summaries_update",
+            "settings",
+            "Update automatic summary settings for this host.",
+        )
+        .hidden()
+        .changes(&[])
+        .handle(async |_call: Call, args: Document| {
+            let patch: AutoSummarySettingsPatch = serde_json::from_value(Value::Object(args.0))
+                .map_err(|error| {
+                    refused(format!(
+                        "invalid arguments for settings_summaries_update: {error}"
+                    ))
+                })?;
+            crate::auto_summaries::update(patch).await
         });
 
     registry

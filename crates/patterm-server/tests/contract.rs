@@ -394,6 +394,124 @@ async fn settings_round_trip() {
     .await;
 }
 
+#[tokio::test]
+async fn auto_summary_settings_round_trip() {
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        let get = |path: &'static str| app.get(path).header("host", HOST);
+        let put = |body: serde_json::Value| {
+            app.put("/api/settings/auto-summaries")
+                .header("host", HOST)
+                .header("origin", ORIGIN)
+                .json(body)
+        };
+        run_sql(
+            "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at) values
+               ('harness_codex', 'codex', '/usr/bin/codex', '1', 'available', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+             insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+             insert into processes (id, project_id, kind, name, status, created_at, updated_at,
+                 auto_summary, auto_summary_at, auto_summary_provider, auto_summary_model, auto_summary_coverage, auto_status) values
+               ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z',
+                 'Split the parser.', '2026-12-01T00:01:00.000Z', 'codex', 'gpt-5.6-luna', 'complete', 'Writing tests');
+             insert into sessions (id, project_id, process_id, harness, session_role, started_at, auto_title) values
+               ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z', 'Parser split')",
+        )
+        .await
+        .expect("fixture");
+
+        let defaults = json!({
+            "enabled": false,
+            "provider": "claude",
+            "models": { "claude": "haiku", "codex": "gpt-5.6-luna", "opencode": "gpt-5.6-luna" },
+            "reasoning": { "claude": null, "codex": "low" },
+            "intervalSeconds": 30,
+            "titles": true
+        });
+        let status: serde_json::Value = get("/api/settings/auto-summaries").await.assert_ok().json();
+        assert_eq!(status["settings"], defaults);
+        assert_eq!(status["inFlight"], json!(0));
+        assert_eq!(
+            status["providers"],
+            json!([
+                { "provider": "claude", "available": false, "reason": "Claude Code was not discovered. Install it and sign in with its native CLI." },
+                { "provider": "codex", "available": true, "reason": null },
+                { "provider": "opencode", "available": false, "reason": "OpenCode was not discovered. Install it and sign in with its native CLI." }
+            ])
+        );
+
+        // Turning summaries on needs the provider's CLI.
+        put(json!({ "enabled": true }))
+            .await
+            .assert_status(422)
+            .assert_exact_json(json!({ "message": "Claude Code was not discovered. Install it and sign in with its native CLI." }));
+
+        // A save changes only the fields it names, trimming model IDs.
+        let mut saved = defaults.clone();
+        saved["enabled"] = json!(true);
+        saved["provider"] = json!("codex");
+        saved["models"]["codex"] = json!("gpt-5.6-mini");
+        put(json!({ "enabled": true, "provider": "codex", "models": { "codex": " gpt-5.6-mini " } }))
+            .await
+            .assert_ok()
+            .assert_exact_json(&saved);
+        // Null puts a level back to the model's own; one left out stays.
+        saved["reasoning"]["codex"] = json!(null);
+        put(json!({ "reasoning": { "codex": null } })).await.assert_exact_json(&saved);
+        // The whole setting, as the client sends it, reads as a patch too.
+        saved["intervalSeconds"] = json!(60);
+        put(saved.clone()).await.assert_exact_json(&saved);
+
+        for refused in [
+            json!({ "intervalSeconds": 45 }),
+            json!({ "models": { "claude": "  " } }),
+            json!({ "reasoning": { "claude": "-high" } }),
+            json!({ "provider": "opencode" }),
+        ] {
+            put(refused).await.assert_status(422);
+        }
+        let status: serde_json::Value = get("/api/settings/auto-summaries").await.json();
+        assert_eq!(status["settings"], saved);
+
+        // The workbench shows the recap, and turning titles off clears the
+        // titles summaries gave.
+        let session = async || {
+            let workbench: serde_json::Value = get("/api/workbench").await.assert_ok().json();
+            workbench["projects"]
+                .as_array()
+                .expect("projects")
+                .iter()
+                .find(|project| project["project"]["id"] == "project_alpha")
+                .expect("Alpha")["projectSessions"][0]
+                .clone()
+        };
+        let before = session().await;
+        assert_eq!(
+            before["summary"],
+            json!({
+                "coverage": "complete",
+                "text": "Split the parser.",
+                "status": "Writing tests",
+                "generatedAt": "2026-12-01T00:01:00.000Z",
+                "provider": "codex",
+                "model": "gpt-5.6-luna"
+            })
+        );
+        assert_eq!(before["title"], json!("Parser split"));
+        // A refused save writes nothing, titles included.
+        put(json!({ "titles": false, "provider": "claude" })).await.assert_status(422);
+        assert_eq!(session().await["title"], json!("Parser split"));
+        put(json!({ "titles": false })).await.assert_ok();
+        assert_eq!(session().await["title"], json!(null));
+        // Another panel's edit to a different field keeps titles off.
+        saved["titles"] = json!(false);
+        saved["intervalSeconds"] = json!(15);
+        put(json!({ "intervalSeconds": 15 })).await.assert_exact_json(&saved);
+    })
+    .await;
+}
+
 #[derive(serde::Deserialize)]
 struct Args {
     process_id: String,

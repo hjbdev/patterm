@@ -81,7 +81,60 @@ const error = ref('');
 const lastError = ref<string | null>(null);
 const testPassed = ref(false);
 let saved = '';
-let revision = 0;
+let uncertain = false;
+let unconfirmed: Settings | null = null;
+type Settings = ReturnType<typeof autoSummarySettingsInput.parse>;
+
+// The fields this panel changed since its last load or save, with model and
+// reasoning keyed per provider, so another panel's saves to other fields
+// survive this one.
+function changedFields(before: Settings, after: Settings): Record<string, unknown> {
+  const changed: Record<string, unknown> = {};
+  for (const key of Object.keys(after) as Array<keyof Settings>) {
+    const value: unknown = after[key];
+    const previous: unknown = before[key];
+    if (value && typeof value === 'object' && previous && typeof previous === 'object') {
+      const old = previous as Record<string, unknown>;
+      const fields = Object.entries(value).filter(([field, item]) => old[field] !== item);
+      if (fields.length) changed[key] = Object.fromEntries(fields);
+    } else if (value !== previous) changed[key] = value;
+  }
+  return changed;
+}
+// A server reply is authoritative for what it accepted; raw local edits made
+// while the request ran are layered back on top, per provider for model and
+// reasoning. The draft may hold a half-typed field, so the next send validates
+// only the payload it actually sends.
+function applyChanges(settings: Settings, changes: Record<string, unknown>): Settings {
+  const next: Record<string, unknown> = { ...settings };
+  for (const [key, value] of Object.entries(changes)) {
+    const current = next[key];
+    next[key] = value && typeof value === 'object' && current && typeof current === 'object'
+      ? { ...(current as Record<string, unknown>), ...(value as Record<string, unknown>) }
+      : value;
+  }
+  return next as Settings;
+}
+// Fields this panel edited since the last confirmed settings: the live draft's
+// changes plus any fields a failed request carried, read at their live values.
+// Another panel's fields stay out, so reconciliation cannot send them back.
+function touchedFields(before: Settings, attempt: Settings | null): Record<string, unknown> {
+  const touched = changedFields(before, draft.value);
+  if (!attempt) return touched;
+  for (const [key, value] of Object.entries(changedFields(before, attempt))) {
+    const live: unknown = draft.value[key as keyof Settings];
+    if (value && typeof value === 'object' && live && typeof live === 'object') {
+      const fields = new Set([
+        ...Object.keys(value as Record<string, unknown>),
+        ...Object.keys((touched[key] ?? {}) as Record<string, unknown>)
+      ]);
+      touched[key] = Object.fromEntries([...fields].map((field) => [field, (live as Record<string, unknown>)[field]]));
+    } else {
+      touched[key] = live;
+    }
+  }
+  return touched;
+}
 const selectedProvider = computed(() => providers.value.find((item) => item.provider === draft.value.provider));
 const selectedAvailable = computed(() => selectedProvider.value?.available === true);
 const enableDisabled = computed(() => loading.value || busy.value || (!selectedAvailable.value && !draft.value.enabled));
@@ -158,18 +211,107 @@ function onModelChange(): void {
   const level = draft.value.reasoning[provider];
   if (level && selectedModel.value && !reasoningOptions.value.includes(level)) draft.value.reasoning[provider] = null;
 }
-async function save() {
-  if (!saved || loading.value) return;
-  if (JSON.stringify(draft.value) === saved) return;
-  const payload = autoSummarySettingsInput.parse(draft.value);
-  const current = ++revision;
-  const response = autoSummarySettingsInput.parse(await (host
-    ? window.patterm.call('settings_summaries_update', payload, host)
-    : window.patterm.autoSummarySettingsUpdate(payload)));
-  // A newer change is already on its way; keep it rather than the older response.
-  if (current !== revision) return;
-  draft.value = response;
-  saved = JSON.stringify(draft.value);
+interface SaveBatch {
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+  payload: Settings | null;
+}
+let active: SaveBatch | null = null;
+let queued: SaveBatch | null = null;
+
+function createBatch(): SaveBatch {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject, payload: null };
+}
+// A failed reply does not say whether its write committed. Read the server's
+// settings before showing success or computing the next field patch, keeping
+// this panel's raw edits over the fields it actually touched.
+async function reconcile(attempt: Settings | null): Promise<void> {
+  const result = await (host
+    ? window.patterm.call('settings_summaries_get', {}, host)
+    : window.patterm.autoSummarySettings()) as { settings: unknown };
+  const actual = autoSummarySettingsInput.parse(result.settings);
+  const before = autoSummarySettingsInput.parse(JSON.parse(saved));
+  saved = JSON.stringify(actual);
+  draft.value = applyChanges(actual, touchedFields(before, attempt));
+  unconfirmed = null;
+  uncertain = false;
+}
+// Every edit made while a request is in flight joins one queued batch. The
+// batch that carries it settles on its own, so a rejected provider change does
+// not fail edits the user made after it.
+function save(): Promise<void> {
+  if (!saved || loading.value) return Promise.resolve();
+  if (active) {
+    if (active.payload && JSON.stringify(draft.value) === JSON.stringify(active.payload)) return active.promise;
+    queued ??= createBatch();
+    return queued.promise;
+  }
+  if (!uncertain && JSON.stringify(draft.value) === saved) return Promise.resolve();
+  const first = createBatch();
+  active = first;
+  void run(first);
+  return first.promise;
+}
+async function run(first: SaveBatch): Promise<void> {
+  let current = first;
+  for (;;) {
+    let payload: Settings | null = null;
+    let failed: unknown = null;
+    try {
+      if (uncertain) await reconcile(unconfirmed);
+      payload = autoSummarySettingsInput.parse(draft.value);
+      current.payload = payload;
+      if (JSON.stringify(payload) !== saved) {
+        const changed = changedFields(autoSummarySettingsInput.parse(JSON.parse(saved)), payload);
+        // A paired host may replace the whole value, so it gets all of it.
+        const response = autoSummarySettingsInput.parse(await (host
+          ? window.patterm.call('settings_summaries_update', payload, host)
+          : window.patterm.autoSummarySettingsUpdate(payload, changed)));
+        saved = JSON.stringify(response);
+        // Keep raw edits made while this request was in flight on top of the reply.
+        draft.value = applyChanges(response, changedFields(payload, draft.value));
+      }
+      current.resolve();
+    } catch (error) {
+      failed = error;
+      current.reject(error);
+      if (payload) {
+        unconfirmed = payload;
+        try { await reconcile(payload); }
+        catch { uncertain = true; }
+      }
+    }
+    const next = queued;
+    queued = null;
+    if (!next) { active = null; return; }
+    if (uncertain) {
+      // The failed write may have committed. Keep the newer draft edit and its
+      // failure rather than resolving or patching against an unknown state.
+      next.reject(failed);
+      active = null;
+      return;
+    }
+    const state = JSON.stringify(draft.value);
+    if (state === saved) {
+      // Reconciliation confirmed the server already matches the queued edits.
+      next.resolve();
+      active = null;
+      return;
+    }
+    // Retry only when newer edits differ from the request that failed; repeating
+    // an unchanged invalid request would fail the same way for ever.
+    if (failed !== null && payload && state === JSON.stringify(payload)) {
+      next.reject(failed);
+      active = null;
+      return;
+    }
+    active = next;
+    current = next;
+  }
 }
 function persist(key: string): void {
   void autosave(key, save);

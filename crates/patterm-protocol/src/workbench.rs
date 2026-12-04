@@ -237,9 +237,8 @@ pub struct WorkbenchRecord {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "workbench.ts")]
 pub struct SessionDto {
-    /// The process's automatic summary. Always null until summaries arrive.
-    #[ts(type = "null")]
-    pub summary: Option<Value>,
+    /// The process's latest automatic recap.
+    pub summary: Option<crate::auto_summaries::AutoSummaryDto>,
     /// The agent asked to be closed and is waiting for the user's answer.
     pub close_request: Option<CloseRequestDto>,
     /// Snoozed until its next message, or woken with a reminder still to

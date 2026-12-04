@@ -4,6 +4,7 @@
 pub mod access;
 pub mod agent_messages;
 pub mod agents;
+pub mod auto_summaries;
 pub mod backup;
 pub mod browser;
 pub mod config;
