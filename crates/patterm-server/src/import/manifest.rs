@@ -202,7 +202,7 @@ pub const FILES: &[(&str, File)] = &[
     ("harness/acp/settings", File::Copy),
     ("archives", File::Copy),
     ("app.db", File::Database),
-    ("history.db", File::Seam(HISTORY)),
+    ("history.db", File::Database),
     // Sealed into the vault by the bots' owner; the plaintext file is never
     // copied.
     (

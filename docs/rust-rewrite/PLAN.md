@@ -606,20 +606,87 @@ unchanged.
 
 | # | Finding | Disposition |
 |---|---|---|
-| 1 | An orphaned `history.db-wal`/`-shm` was skipped, so an app-only run could publish an incomplete split snapshot | **Kept.** With `history.db` absent, either sidecar is a named history seam and blocks a non-rehearsal run; with it present, the sidecars are skipped with it, so a complete directory still reports one history seam. Neither the database nor its sidecars are copied or applied. Synthetic WAL-only, SHM-only, both and no-history fixtures were checked through the CLI. |
+| 1 | An orphaned `history.db-wal`/`-shm` was skipped, so an app-only run could publish an incomplete split snapshot | **Kept.** With `history.db` absent, either sidecar is a named history seam and blocks a non-rehearsal run; with it present, the file copier skips them, the read-only history importer replays a complete WAL through SQLite, and a complete directory reports no history seam. The pre-wiring importer reported one. The combined wiring now stages a present `history.db`; sidecars are never copied or applied as files. Synthetic WAL-only, SHM-only, both and no-history fixtures were checked through the CLI, and a conversation committed only to `history.db-wal` was carried. |
 | 2 | The deferred pairing credential's documented AAD was the bare host ID | **Kept.** `IMPORT.md` now names `paired_hosts/<host_id>/credential`, matching PEER-V3 and the landed reader. Implemented by the M8 peer slice (`patterm/rr-m8-peer-import`). |
 
 ### App importer peer tables at `66fb99fb`
 
 | # | Finding | Disposition |
 |---|---|---|
-| 1 | The five paired-host tables stayed deferred after their Rust schema landed | **Kept.** `host_identity`, `peer_grants` and `project_links` carry unchanged; `paired_hosts.credential` is sealed under `paired_hosts/<host_id>/credential`; only queued `peer_messages` settle, by PEER-V3's direction and attempt rules, with each `(id, direction)` outcome in the report and no queued row allowed to verify. Usage and history seams remain strict. |
+| 1 | The five paired-host tables stayed deferred after their Rust schema landed | **Kept.** `host_identity`, `peer_grants` and `project_links` carry unchanged; `paired_hosts.credential` is sealed under `paired_hosts/<host_id>/credential`; only queued `peer_messages` settle, by PEER-V3's direction and attempt rules, with each `(id, direction)` outcome in the report and no queued row allowed to verify. The usage tables and `history.db` are carried by the combined wiring; bots A2 and bots B remain seams. |
 
 ### App importer peer reuse at `4e6ab86d`
 
 | # | Finding | Disposition |
 |---|---|---|
 | 1 | A strict retry could reuse a pre-peer rehearsal report that omitted paired-host data | **Kept.** Strict Verified/Published reuse now loads the authenticated report and refuses non-empty recorded seams before publication or swap, telling the operator to use a fresh target. Clean strict reuse and rehearsal reuse remain; activation gates are unchanged. Synthetic Verified, Published, clean-control, rehearsal and swap fixtures were checked. |
+
+### Combined app+history staging (integration composition)
+
+Composed privately on integration `7404218a` from the reviewed importer
+`e9129ce3`; the vault-aware history API from `81d02113` is ported onto the
+integration's current shared `Redactor`/title planner, with no duplicate
+planner code and the pins unchanged.
+
+- **Delivered:** `patterm_history::import_with_known_values`, a complete
+  `Selection::All` entry point whose caller holds the source runtime lock and
+  supplies a fresh target inside its owned stage. It applies the shared
+  `Redactor` and provider title caps before writing or indexing, reports
+  `titles_redacted`, verifies stored titles through the transformed digest and
+  index integrity check, and compares message search body-only with count/ID
+  diagnostics. Native caps are 120/160 UTF-16; exact 500 learned titles use
+  `titles::learned_title_cap`, while legacy learned titles shorter than 500
+  without provenance hide a terminal proper known-value prefix of at least 8
+  UTF-16 units on the raw title, covering 498/499 post-normalisation cases
+  without globally clipping ordinary titles. Exact caps admit suffixes of any
+  length. One shared stored-title planner unions complete known-value spans
+  (self-overlaps included), the clipped suffix and pattern confidential
+  interiors before replacement, preserving capture prefixes/suffixes and
+  failing the whole field on pattern errors. The union is replaced once, then
+  the shared pattern pass runs on the rendered union before the cap, so a
+  token newly bounded by a mask is caught. Limitation: a short legitimate
+  title ending in at least 8 units of a known value is indistinguishable from
+  a clip and is masked, while an unproven clipped suffix below 8 units is not
+  recovered. Titles longer than 500 use the same planner with suffix discovery
+  disabled. Empty strings stay distinct from NULL. The current boot repair
+  already uses `stored_native_title`/`stored_learned_title` and the shared
+  cap/floor rules; the legacy `import`/`import:history` path keeps bucket
+  selection, staging/retry and raw parity/JSON output.
+- **Parent wiring:** implemented. The four usage/source tables and the
+  TypeScript migration ledger are the integration's current carries
+  (`d379622a`/`ca8c2fb5` lineage); the composition adds no duplicate carry.
+  The combined stage imports `history.db` with `import_with_known_values` after
+  reading the readable values from the staged app vault in process, audits six
+  cross-database joins by identity, and fails only references that joined
+  before staging and not after. The source runtime lock, identity/report
+  phases, rehearsal refusal and activation gates are unchanged. A strict
+  Published rerun reuses the stored report with the output bytes and inode
+  unchanged; a rehearsal rerun reuses a saved report carrying usage/history
+  omissions, while a non-rehearsal reuse of it is refused in Published and
+  again in Verified before the partial is renamed. The source pin covers the
+  main files and non-empty WAL bytes. Beside its main database, SHM and any
+  zero-length WAL are coordination files and are excluded from the pin. A
+  sidecar without its main database is an orphan, a named history seam, and
+  is pinned as one. A read-only open that materialises an empty WAL beside
+  its database therefore cannot refuse an unchanged source. A saved marker
+  that included an already-present empty WAL keeps working: the saved-pin
+  check retries the exact legacy digest only for the same directory with a
+  regular zero-length non-orphan WAL. Non-empty, malformed, removed and
+  orphan sidecars still refuse. A published output pin ignores only a
+  deliberate empty WAL/WAL-index coordination pair created by read-only
+  inspection; before either normal or legacy acceptance, every present
+  SQLite main and WAL/SHM leaf must be a regular, singly linked file owned by
+  this process and not a symlink (`runtime.lock.db` is separate). A changed
+  main database, non-empty WAL, orphan, symlink, hard link or fabricated
+  artifact still fails, and an older output pin is accepted only by its exact
+  legacy digest before any changed pair.
+- **Dangling links:** nullable `conversations.session_id` and batch/file
+  `source_id` columns keep their nulls, as TypeScript's
+  `ResumeIdCaptureService` already models a missing resume ID. A stored,
+  non-null ID that points nowhere is kept with the history row and reported
+  as `source_missing`; it is not turned into a refusal or nulled, and dropping
+  the row is out of the question. The owner's rehearsal decides whether to act
+  on those historical counts; only a newly detached reference fails a run.
 
 ## Open questions
 

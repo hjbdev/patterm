@@ -3,6 +3,7 @@
 //!
 pub mod app;
 pub mod files;
+mod joins;
 mod legacy;
 pub mod manifest;
 pub mod report;
@@ -14,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context as _, bail, ensure};
-use laravel::db::sqlx::Connection as _;
 use laravel::db::sqlx::sqlite::SqliteConnection;
+use laravel::db::sqlx::{self, Connection as _};
 use patterm_staging::{phase_path, read_phase, rename_no_replace, sidecar, write_phase};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -190,7 +191,7 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
                     let seams = files::seams(&files::plan(&source)?);
                     refuse_seams(&options, &seams)?;
                 }
-                verified.source.verify(&source, true)?;
+                verified.source.verify_saved_source(&source)?;
                 let report = load_report(&target, verified)?;
                 if !options.rehearsal && !report.seams.is_empty() {
                     bail!(
@@ -218,7 +219,7 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
                 "the verified output already has a runtime lock"
             );
             if reusing {
-                verified.output.verify(output, false)?;
+                verified.output.verify_saved_output(output)?;
             }
             if !published {
                 if output == &partial {
@@ -550,11 +551,68 @@ async fn stage(
         );
     }
     drop(import);
+    let history_source = source.join("history.db");
+    let mut history_joins = Vec::new();
+    report.history = if metadata(&history_source)?.is_some() {
+        let known_values = staged_known_values(partial, &vault).await?;
+        let imported = patterm_history::import_with_known_values(
+            &history_source,
+            &partial.join("history.db"),
+            options.reserve_bytes,
+            &known_values,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("importing history.db: {error}"))?;
+        let _ = fs::remove_file(partial.join("history.db.import-lock"));
+        let rows = &imported.rows;
+        let summary = report::HistoryImport {
+            conversations: rows.get("conversations").copied().unwrap_or(0),
+            messages: rows.get("conversation_messages").copied().unwrap_or(0),
+            titles_redacted: imported.titles_redacted,
+            search_queries: imported.search.queries as u64,
+            search_matches: imported.search.matches,
+            search_ranked: imported.search.ranked,
+            search_mismatches: imported.search.mismatches.len() as u64,
+            title_documents_excluded: imported.search.title_documents_excluded,
+            discarded_staging: imported.discarded_staging,
+            peak_wal_bytes: Some(imported.peak_wal_bytes),
+            peak_disk_bytes: Some(imported.peak_disk_bytes),
+            database_bytes: Some(imported.database_bytes),
+        };
+        history_joins = joins::audit(&mut source_app, &history_source, partial).await?;
+        if let Some(lost) = history_joins.iter().find(|audit| audit.lost != 0) {
+            bail!(
+                "the combined import detached {} source references for {}",
+                lost.lost,
+                lost.reference
+            );
+        }
+        Some(summary)
+    } else {
+        None
+    };
+    report.history_joins = history_joins;
     source_app.close().await?;
     report.seams = seams;
     // Everything written to the staging is durable before it is verified.
     patterm_staging::sync_filesystem(partial)?;
     Ok(())
+}
+
+/// Readable known values from the already-staged app vault, in process only.
+async fn staged_known_values(partial: &Path, vault: &Vault) -> anyhow::Result<Vec<String>> {
+    let options = app::read_only_staged(&partial.join("app.db"))?;
+    let mut connection = SqliteConnection::connect_with(&options)
+        .await
+        .context("opening the staged app.db for known values")?;
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "select id, ciphertext from session_secrets
+         where status = 'ready' and ciphertext is not null",
+    )
+    .fetch_all(&mut connection)
+    .await?;
+    connection.close().await?;
+    Ok(crate::secrets::known_values_from(vault, rows))
 }
 
 /// A Laravel application on the staging directory: its migrations and its
