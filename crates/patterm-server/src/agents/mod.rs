@@ -129,6 +129,7 @@ impl Agents {
         for row in live {
             match held.get(&row.session_id) {
                 Some(info) if !info.ended => {
+                    launch::record_reattached_instructions(info).await?;
                     // A hibernate whose stop never finished: it runs.
                     if row.hibernated != 0 {
                         hibernation::clear_hibernated(&row.session_id).await?;

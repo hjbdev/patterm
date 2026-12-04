@@ -13,8 +13,8 @@ use laravel::db::{self, AnyTransaction};
 use laravel::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harness_host::{
-    AgyLaunch, ClaudeLaunch, CodexLaunch, Launch, OpenCodeDaemon, OpenCodeLaunch, SessionInfo,
-    Start,
+    AgyLaunch, ClaudeLaunch, CodexInstructions, CodexLaunch, Launch, OpenCodeDaemon,
+    OpenCodeLaunch, SessionInfo, Start,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -169,7 +169,7 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
         let saved = saved_settings(&plan, &launched.session_id).await?;
         // Agents hear about html_render only while figures are on.
         let figures = crate::figures::enabled().await?;
-        let (context, instructions) = context_of(&plan, figures).await?;
+        let (context, mut instructions) = context_of(&plan, figures).await?;
         // The user's MCP servers, in this harness's form behind Patterm's
         // shims.
         let helper = Helper::of(&config);
@@ -182,6 +182,10 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
         )
         .await?;
         let mut launch = assemble(&config, &plan, &files, &identity, &saved, context, external)?;
+        if let Launch::Codex(codex) = &mut launch {
+            codex.instructions =
+                codex_instructions(codex.resume_id.as_deref(), instructions.take()).await?;
+        }
         // A resumed OpenCode session goes on settling what it was tracking.
         if let (Launch::OpenCode(opencode), Some(resume)) = (&mut launch, &plan.resume) {
             opencode.tracked = super::opencode::tracked(&resume.resume_id).await?;
@@ -317,7 +321,7 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
     let files = SessionFiles::create(&config, session_id)
         .map_err(|error| unwakeable(format!("the agent's files could not be written: {error}")))?;
     let figures = crate::figures::enabled().await?;
-    let (context, instructions) = context_of(&plan, figures).await?;
+    let (context, mut instructions) = context_of(&plan, figures).await?;
     let helper = Helper::of(&config);
     let external = crate::mcp::external::delivery::launch_entries(
         &plan.harness,
@@ -327,7 +331,11 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
         Path::new(&plan.cwd),
     )
     .await?;
-    let launch = assemble(&config, &plan, &files, &identity, &saved, context, external)?;
+    let mut launch = assemble(&config, &plan, &files, &identity, &saved, context, external)?;
+    if let Launch::Codex(codex) = &mut launch {
+        codex.instructions =
+            codex_instructions(codex.resume_id.as_deref(), instructions.take()).await?;
+    }
     let info = harnesses
         .start(
             &supervisor,
@@ -355,7 +363,13 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
         )
         .bind(&info.native_id)
         .bind(&info.epoch)
-        .bind(json!({ "botInstructions": instructions }).to_string())
+        .bind(
+            json!({
+                "botInstructions": instructions,
+                "codexInstructions": info.codex_instructions,
+            })
+            .to_string(),
+        )
         .bind(session_id)
         .statement()
         .await?;
@@ -367,6 +381,50 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
     }
     if let Some(saved) = &info.saved {
         save_settings(session_id, saved).await?;
+    }
+    Ok(())
+}
+
+/// Compare with a digest the harness actually applied to this native thread.
+async fn codex_instructions(
+    thread_id: Option<&str>,
+    digest: Option<String>,
+) -> laravel::Result<Option<CodexInstructions>> {
+    let Some(digest) = digest else {
+        return Ok(None);
+    };
+    let refresh = if let Some(thread_id) = thread_id {
+        let applied: Option<String> = db::connection(APP_READ)?
+            .query(
+                "select coalesce(json_extract(runtime_state, '$.codexInstructions'),
+                                 json_extract(runtime_state, '$.adapterData.instructionsHash')) as applied
+                 from sessions where harness = 'codex' and resume_id = ? and applied is not null
+                 order by started_at desc, rowid desc limit 1",
+            )
+            .bind(thread_id)
+            .scalar()
+            .await?;
+        applied.as_deref() != Some(&digest)
+    } else {
+        false
+    };
+    Ok(Some(CodexInstructions { digest, refresh }))
+}
+
+/// A host may have applied the instructions before the previous server could record them.
+pub(super) async fn record_reattached_instructions(info: &SessionInfo) -> laravel::Result<()> {
+    if let Some(digest) = &info.codex_instructions {
+        db::connection(APP)?
+            .query(
+                "update sessions set resume_id = ?, runtime_state =
+                   json_set(coalesce(runtime_state, '{}'), '$.codexInstructions', ?)
+                 where id = ? and exited_at is null",
+            )
+            .bind(&info.native_id)
+            .bind(digest)
+            .bind(&info.session_id)
+            .statement()
+            .await?;
     }
     Ok(())
 }
@@ -452,6 +510,7 @@ fn assemble(
                 identity: Some(identity.to_owned()),
                 resume_id,
                 context,
+                instructions: None,
                 // What the user picks now wins over what the conversation
                 // last saved.
                 model: plan.model.clone().or_else(|| saved_text("model")),
@@ -955,12 +1014,13 @@ async fn record_started(
     };
     db::connection(APP)?
         .query(
-            "update sessions set resume_id = ?, resume_status = ?, runtime_state = json_set(
-               coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?) where id = ?",
+            "update sessions set resume_id = ?, resume_status = ?, runtime_state = json_patch(json_set(
+               coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?), ?) where id = ?",
         )
         .bind(&info.native_id)
         .bind(resume_status)
         .bind(&info.epoch)
+        .bind(json!({ "codexInstructions": info.codex_instructions }).to_string())
         .bind(&launched.session_id)
         .statement()
         .await?;

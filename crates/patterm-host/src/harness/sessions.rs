@@ -29,6 +29,9 @@ pub(super) trait Live: Send + Sync {
     fn older<'a>(&'a self, cursor: &'a str) -> Boxed<'a, Result<OlderPage, String>>;
     fn command(&self, command: Command) -> Boxed<'_, Result<Value, String>>;
     fn stop(&self) -> Boxed<'_, ()>;
+    fn codex_instructions(&self) -> Option<String> {
+        None
+    }
     /// See [`SessionInfo::saved`].
     fn saved(&self) -> Option<Value> {
         None
@@ -562,6 +565,7 @@ fn info(session_id: &str, entry: &Entry) -> SessionInfo {
         },
         failure,
         saved: entry.live.saved(),
+        codex_instructions: entry.live.codex_instructions(),
     }
 }
 

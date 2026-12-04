@@ -54,6 +54,7 @@ struct Codex {
     projection: tokio::sync::Mutex<CodexProjection>,
     images: Option<PathBuf>,
     thread_id: String,
+    instructions: Option<String>,
     /// The plan whose approval was answered, so it isn't asked again.
     answered_plan: Mutex<Option<String>>,
     sink: Sink,
@@ -76,6 +77,14 @@ pub(super) async fn start(
             .iter()
             .map(|helper| headers_helper(helper, &identity_file)),
     );
+    let update = launch
+        .instructions
+        .as_ref()
+        .filter(|instructions| instructions.refresh && launch.resume_id.is_some())
+        .map(|_| format!(
+            "[Patterm updated your instructions. Where they differ from your earlier Patterm instructions, these replace them.]\n\n{}",
+            launch.context.trim(),
+        ));
     let (driver, events) = CodexDriver::start(codex::CodexLaunch {
         executable: launch.executable,
         cwd: launch.cwd,
@@ -100,6 +109,14 @@ pub(super) async fn start(
     })
     .await
     .map_err(|error| error.to_string())?;
+    if let Some(update) = update
+        && let Err(error) = driver.inject(&update, false).await
+    {
+        driver.stop().await;
+        return Err(format!(
+            "Codex could not update the bot's instructions: {error}"
+        ));
+    }
     let thread_id = driver.thread_id();
     let mut projection = CodexProjection::new(thread_id.clone(), context.images.clone());
     projection.set_answered_plan(launch.answered_plan.clone());
@@ -115,6 +132,7 @@ pub(super) async fn start(
         projection: tokio::sync::Mutex::new(projection),
         images: context.images,
         thread_id,
+        instructions: launch.instructions.map(|instructions| instructions.digest),
         answered_plan: Mutex::new(launch.answered_plan),
         sink: context.sink.clone(),
     });
@@ -589,6 +607,10 @@ impl Live for Codex {
                 driver.stop().await;
             }
         })
+    }
+
+    fn codex_instructions(&self) -> Option<String> {
+        self.instructions.clone()
     }
 
     fn saved(&self) -> Option<Value> {

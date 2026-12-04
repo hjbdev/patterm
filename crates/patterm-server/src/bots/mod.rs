@@ -385,6 +385,12 @@ impl Bots {
         let wanted = digest(&base_context(&bot).await?);
         let launched_with = match running.instructions {
             Some(instructions) => instructions,
+            None if running.harness.as_deref() == Some("codex") => {
+                return self
+                    .restart_now(bot_id, false, Some(&running.process_id))
+                    .await
+                    .map(Some);
+            }
             None => match launch_record(bot_id).await? {
                 Some(launch) if launch.process_id == running.process_id => launch.instructions,
                 _ => {
@@ -580,6 +586,9 @@ impl Bots {
             .await;
             match resumed {
                 Ok(launched) => return self.launched(&bot.id, launched).await,
+                // A failed instruction refresh is a failed Codex resume. Keep
+                // the native conversation so the next attempt can retry it.
+                Err(error) if bot.harness == HarnessId::Codex => return Err(error),
                 // A conversation the CLI can no longer resume starts over
                 // rather than leaving the bot down.
                 Err(error) => {
@@ -824,12 +833,16 @@ fn conversation_saved(harness: HarnessId, cwd: &str, resume_id: &str) -> bool {
 #[derive(db::FromRow)]
 struct CurrentSession {
     process_id: String,
+    harness: Option<String>,
     session_id: String,
     instructions: Option<String>,
 }
 
-const CURRENT_SESSION: &str = "select sessions.process_id, sessions.id as session_id,
-       json_extract(sessions.runtime_state, '$.botInstructions') as instructions
+const CURRENT_SESSION: &str =
+    "select sessions.process_id, sessions.id as session_id, sessions.harness,
+       json_extract(sessions.runtime_state,
+         case sessions.harness when 'codex' then '$.codexInstructions' else '$.botInstructions' end
+       ) as instructions
      from sessions join processes on processes.id = sessions.process_id
      where sessions.session_role = ? and sessions.bot_id = ?
        and sessions.exited_at is null and processes.status = 'running'
