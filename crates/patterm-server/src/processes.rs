@@ -229,11 +229,14 @@ async fn create_command(input: CreateProcess) -> laravel::Result<CreatedProcess>
 
 /// Changes a process's name, command, directory and restart policy. A
 /// running process whose command or directory changed restarts.
-pub async fn update(
-    terminals: &Terminals,
-    process_id: &str,
-    input: UpdateProcess,
-) -> laravel::Result<UpdatedProcess> {
+pub async fn update(process_id: &str, input: UpdateProcess) -> laravel::Result<UpdatedProcess> {
+    let process_id = process_id.to_owned();
+    // An edit can start a replacement terminal after the request goes away.
+    laravel::task::spawn(async move { update_command(&process_id, input).await }).await?
+}
+
+async fn update_command(process_id: &str, input: UpdateProcess) -> laravel::Result<UpdatedProcess> {
+    let terminals = laravel::resolve::<Terminals>().await?;
     let name = valid_name(&input.name)?;
     let row = command_row(process_id).await?;
     let argv = match input.command.as_deref() {
@@ -256,7 +259,7 @@ pub async fn update(
         if let Some(old) = &row.pty_process_id {
             terminals.stop(old).await.map_err(HostError::into_http)?;
         }
-        pty = Some(spawn(terminals, name, &argv, cwd.as_deref()).await?);
+        pty = Some(spawn(&terminals, name, &argv, cwd.as_deref()).await?);
     }
     let updated = db::transaction(async |_| {
         let updated = db::connection(APP)?
@@ -330,8 +333,12 @@ pub async fn update(
 
 /// Starts a process's command again in a fresh terminal, replacing any it
 /// has, running or not.
-pub async fn restart(terminals: &Terminals, process_id: &str) -> laravel::Result<CreatedProcess> {
-    relaunch(terminals, command_row(process_id).await?, false).await
+pub async fn restart(process_id: &str) -> laravel::Result<CreatedProcess> {
+    let row = command_row(process_id).await?;
+    let terminals = laravel::resolve::<Terminals>().await?;
+    // The host can return a replacement after closing the parent drops
+    // the MCP call. Keep the guarded swap and cleanup in the same task.
+    laravel::task::spawn(async move { relaunch(&terminals, row, false).await }).await?
 }
 
 /// Swaps in a fresh terminal only if the row still holds the terminal it

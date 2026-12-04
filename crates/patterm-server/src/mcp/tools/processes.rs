@@ -95,7 +95,7 @@ pub fn register(registry: &mut Registry) {
         .destructive()
         .handle(async |call: Call, args: ProcessId| {
             let process_id = call.caller.process_for(&args.process_id).await?;
-            processes::restart(&*terminals().await?, &process_id).await
+            processes::restart(&process_id).await
         });
     registry
         .tool("stop_process", "cli.process", "Stop a process.")

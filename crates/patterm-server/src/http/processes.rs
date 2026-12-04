@@ -68,11 +68,10 @@ async fn create(ApiJson(input): ApiJson<CreateProcess>) -> laravel::Result<Json<
 }
 
 async fn update(
-    terminals: Inject<Terminals>,
     Params(id): Params<String>,
     ApiJson(input): ApiJson<UpdateProcess>,
 ) -> laravel::Result<Json<UpdatedProcess>> {
-    Ok(Json(processes::update(&terminals, &id, input).await?))
+    Ok(Json(processes::update(&id, input).await?))
 }
 
 async fn rename(
@@ -83,11 +82,8 @@ async fn rename(
     Ok(Json(input))
 }
 
-async fn restart(
-    terminals: Inject<Terminals>,
-    Params(id): Params<String>,
-) -> laravel::Result<Json<CreatedProcess>> {
-    Ok(Json(processes::restart(&terminals, &id).await?))
+async fn restart(Params(id): Params<String>) -> laravel::Result<Json<CreatedProcess>> {
+    Ok(Json(processes::restart(&id).await?))
 }
 
 async fn stop(

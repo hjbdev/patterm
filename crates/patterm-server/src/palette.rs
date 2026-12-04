@@ -341,7 +341,7 @@ async fn run_process_command(
             processes::stop(terminals, process_id).await?;
         }
         "restart" => {
-            processes::restart(terminals, process_id).await?;
+            processes::restart(process_id).await?;
         }
         _ => {
             return Err(refused(&format!(

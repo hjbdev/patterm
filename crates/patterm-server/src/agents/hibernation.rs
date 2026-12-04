@@ -212,24 +212,22 @@ impl Agents {
     /// now. A failed wake leaves it hibernated, and the caller gets why.
     pub async fn ensure_awake(&self, process_id: &str) -> laravel::Result<()> {
         self.touch(process_id);
-        let transition = self.transition(process_id);
-        let _transition = transition.lock().await;
+        let transition = self.transition(process_id).lock_owned().await;
         let Some(asleep) = lock(&self.hibernation.asleep).get(process_id).cloned() else {
             return Ok(());
         };
-        self.wake(process_id, &asleep).await?;
-        lock(&self.hibernation.asleep).remove(process_id);
-        // It's awake either way; a mark left behind only makes a restart
-        // wake it on first use.
-        if let Err(error) = clear_hibernated(&asleep.session_id).await {
-            tracing::warn!(%error, process = process_id, "a woken agent's hibernated mark stayed");
-        }
-        self.touch(process_id);
-        tracing::info!(process = process_id, "a hibernated agent woke");
-        Ok(())
+        let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
+        let process_id = process_id.to_owned();
+        // Closing the caller can drop its MCP request during the wake.
+        // Keep the lock until the CLI is tracked or stopped.
+        laravel::task::spawn(async move {
+            let _transition = transition;
+            agents.wake(&process_id, &asleep).await
+        })
+        .await?
     }
 
-    async fn wake(&self, process_id: &str, asleep: &Asleep) -> laravel::Result<()> {
+    async fn wake(self: &Arc<Self>, process_id: &str, asleep: &Asleep) -> laravel::Result<()> {
         let project_id: Option<String> = db::connection(APP_READ)?
             .query("select project_id from sessions where id = ?")
             .bind(&asleep.session_id)
@@ -240,8 +238,7 @@ impl Agents {
         // project waits for the wake or finds it hibernated.
         let _entry = crate::processes::enter(&project_id).await?;
         super::launch::wake(&asleep.session_id).await?;
-        let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
-        if let Err(error) = agents.track(&asleep.session_id).await {
+        if let Err(error) = self.track(&asleep.session_id).await {
             // The CLI runs but can't be followed: stop it, and stay asleep.
             if let Ok(harnesses) = laravel::resolve::<Harnesses>().await
                 && let Err(stop) = harnesses.stop(&asleep.session_id).await
@@ -250,6 +247,14 @@ impl Agents {
             }
             return Err(error);
         }
+        lock(&self.hibernation.asleep).remove(process_id);
+        // It's awake either way; a mark left behind only makes a restart
+        // wake it on first use.
+        if let Err(error) = clear_hibernated(&asleep.session_id).await {
+            tracing::warn!(%error, process = process_id, "a woken agent's hibernated mark stayed");
+        }
+        self.touch(process_id);
+        tracing::info!(process = process_id, "a hibernated agent woke");
         Ok(())
     }
 
