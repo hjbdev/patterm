@@ -749,8 +749,31 @@ fn limit(
     fields
 }
 
+const CONVERSATION_OUTPUT_HINT: &str = "Use get_conversation_output for the latest answer, turn state, last report, and older messages.";
+
+/// What a process shows: an Integrated agent's conversation as
+/// `[user]`, `[assistant]`, `[tool]` and `[notice]` lines in mode
+/// `conversation`, or its terminal's output in `mode`.
 async fn read_output(process_id: &str, mode: &str) -> laravel::Result<Map<String, Value>> {
-    refuse_integrated(process_id).await?;
+    if processes::is_integrated(process_id).await? {
+        let (status, activity) = db::connection(APP_READ)?
+            .query("select status, activity from processes where id = ?")
+            .bind(process_id)
+            .select_one_as::<(String, Option<String>)>()
+            .await?
+            .unwrap_or_else(|| ("unknown".to_owned(), None));
+        let content = crate::conversations::conversation_text(process_id).await?;
+        let mut fields = normalize(
+            &json!({ "content": content, "status": status }),
+            "conversation",
+        );
+        fields.insert(
+            "activity".to_owned(),
+            json!(activity.unwrap_or_else(|| "unknown".to_owned())),
+        );
+        fields.insert("hint".to_owned(), json!(CONVERSATION_OUTPUT_HINT));
+        return Ok(fields);
+    }
     let output = request(
         "terminal.process.output",
         process_id,
@@ -768,7 +791,20 @@ async fn output(call: Call, args: Output) -> laravel::Result<Map<String, Value>>
 
 async fn search(call: Call, args: Search) -> laravel::Result<Value> {
     let process_id = call.caller.process_for(&args.process_id).await?;
-    refuse_integrated(&process_id).await?;
+    let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
+    if processes::is_integrated(&process_id).await? {
+        let content = crate::conversations::conversation_text(&process_id).await?;
+        let pattern = args.pattern.to_lowercase();
+        let all: Vec<&str> = content
+            .split('\n')
+            .filter(|line| line.to_lowercase().contains(&pattern))
+            .collect();
+        return Ok(json!({
+            "matches": all.iter().take(limit).collect::<Vec<_>>(),
+            "truncated": all.len() > limit,
+            "format": "conversation",
+        }));
+    }
     let result = request(
         "terminal.process.search",
         &process_id,
@@ -776,7 +812,6 @@ async fn search(call: Call, args: Search) -> laravel::Result<Value> {
     )
     .await?;
     let matches = result["matches"].as_array().cloned().unwrap_or_default();
-    let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
     Ok(json!({
         "truncated": matches.len() > limit,
         "matches": matches.into_iter().take(limit).collect::<Vec<_>>(),

@@ -1096,11 +1096,19 @@ async fn output_watched(row: WatchedRow, pattern: &str) -> laravel::Result<Optio
     Ok(None)
 }
 
-/// The last line holding `pattern` that the process's terminal keeps.
-/// Integrated agents' conversations are searched from M4.
+/// The last line holding `pattern` that the process's terminal keeps, or
+/// that an Integrated agent's conversation text holds.
 async fn find_output_line(process_id: &str, pattern: &str) -> laravel::Result<Option<String>> {
     if crate::processes::is_integrated(process_id).await? {
-        return Ok(None);
+        // A conversation its host no longer serves has nothing left to match.
+        let Ok(text) = crate::conversations::conversation_text(process_id).await else {
+            return Ok(None);
+        };
+        return Ok(text
+            .split('\n')
+            .rev()
+            .find(|line| line.contains(pattern))
+            .map(str::to_owned));
     }
     let pty = crate::processes::pty_for(process_id).await?;
     let terminals = laravel::resolve::<Terminals>().await?;
