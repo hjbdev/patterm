@@ -2610,5 +2610,188 @@
    }
   },
   "setup": "delete from settings where key = 'agents.figures.v1'"
+ },
+ {
+  "name": "secret_request new",
+  "request": {
+   "tool": "secret_request",
+   "identity": "identity-orch",
+   "args": {
+    "name": "demo_key",
+    "purpose": "  Call the demo API  "
+   }
+  }
+ },
+ {
+  "name": "secret_request remind",
+  "request": {
+   "tool": "secret_request",
+   "identity": "identity-orch",
+   "args": {
+    "name": "demo_key",
+    "kind": "api_key",
+    "purpose": "Call the demo API again",
+    "hosts": [
+     "API.Example.test."
+    ]
+   }
+  }
+ },
+ {
+  "name": "secret_request bad name",
+  "request": {
+   "tool": "secret_request",
+   "identity": "identity-orch",
+   "args": {
+    "name": "Bad-Name",
+    "purpose": "Call the demo API"
+   }
+  }
+ },
+ {
+  "name": "secret_request without a live session",
+  "request": {
+   "tool": "secret_request",
+   "identity": "identity-gone",
+   "args": {
+    "name": "demo_key",
+    "purpose": "Call the demo API"
+   }
+  },
+  "setup": "insert into session_secrets (id, project_id, session_id, name, kind, purpose, status, allowed_hosts, uses, injection, ciphertext, expires_at, created_at, updated_at) values\n  ('secret_00000000-0000-4000-8000-000000000001', 'project_alpha', 'session_orch', 'demo_token', 'api_key', 'Call the demo API', 'ready', '[]', '[\"env\"]', null, X'd0e390658994f972bc9e7264e986d3edaeeba6bfc5292324ede5bb7851819e0acfbed86db5d3197cdcc906cb956d437c221393598cde713615f6c044', '2099-01-01T00:00:00.000Z', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z'),\n  ('secret_00000000-0000-4000-8000-000000000002', 'project_alpha', 'session_orch', 'demo_proxy', 'api_key', 'Call the demo API', 'ready', '[\"api.example.test\"]', '[\"proxy\"]', '{\"in\":\"header\",\"name\":\"Authorization\",\"prefix\":\"Bearer \"}', X'e000229811b8227fb8903886d8723b7ea296bbd8938517ed97b2ea55b76db8da333b4293d4aa746a1c0ea3f72ec4846e1dbd7a8fae0125125cb86c9339', '2099-01-01T00:00:00.000Z', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z');\ninsert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity, exited_at) values\n  ('session_gone', 'project_alpha', 'process_10', 'codex', 'orchestrator', '2026-12-01T00:30:00.000Z', null, 'identity-gone', '2026-12-01T00:59:00.000Z')"
+ },
+ {
+  "name": "secret_request already ready",
+  "request": {
+   "tool": "secret_request",
+   "identity": "identity-orch",
+   "args": {
+    "name": "demo_token",
+    "purpose": "Call the demo API"
+   }
+  }
+ },
+ {
+  "name": "secret_list",
+  "request": {
+   "tool": "secret_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "secret_run with env and masking",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "printf '%s|' \"$DEMO\"; printf '%s' \"$DEMO\" | base64; printf 'patterm=%s\\n' \"${PATTERM_DATA_DIR:-none}\"; echo oops >&2; exit 3",
+    "env": {
+     "DEMO": "demo_token"
+    },
+    "cwd": "/"
+   }
+  }
+ },
+ {
+  "name": "secret_run without secrets",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true"
+   }
+  }
+ },
+ {
+  "name": "secret_run bad variable name",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "env": {
+     "1BAD": "demo_token"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_run env not allowed",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "env": {
+     "DEMO": "demo_proxy"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_run unknown secret",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "urls": {
+     "API_URL": "nope"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_run proxy URL for another host",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "urls": {
+     "API_URL": "demo_proxy@other.example.test"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_run proxy URL for a bad host",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "urls": {
+     "API_URL": "demo_proxy@not a host"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_run field it lacks",
+  "request": {
+   "tool": "secret_run",
+   "identity": "identity-orch",
+   "args": {
+    "command": "true",
+    "env": {
+     "DEMO": "demo_token.password"
+    }
+   }
+  }
+ },
+ {
+  "name": "secret_write",
+  "request": {
+   "tool": "secret_write",
+   "identity": "identity-orch",
+   "args": {
+    "path": "secrets/.env.demo",
+    "env": {
+     "DEMO_TOKEN": "demo_token"
+    }
+   }
+  }
  }
 ]

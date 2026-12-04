@@ -1067,6 +1067,13 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
     let root = root.to_str().expect("UTF-8 path").to_owned();
     let socket = server._data.path().join("mcp.sock");
     let tools = server.app.resolve::<patterm_server::mcp::Tools>().await;
+    // The capture script's synthetic vault key, bytes 1 to 32: the secret
+    // cases insert values the TypeScript vault sealed with it.
+    std::fs::write(
+        server._data.path().join("secrets.key"),
+        r#"{"version":1,"wrapped":false,"key":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="}"#,
+    )
+    .expect("secrets.key");
     let mcp = server
         .app
         .scope(async || {

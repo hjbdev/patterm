@@ -6,6 +6,7 @@ pub mod meta;
 pub mod processes;
 pub mod project;
 pub mod search;
+pub mod secrets;
 pub mod session;
 pub mod timers;
 pub mod worktrees;

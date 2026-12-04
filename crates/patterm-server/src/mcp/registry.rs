@@ -52,6 +52,7 @@ pub struct Tool {
     pub effect: Effect,
     /// Owner tools: neither listed to agents nor callable by them.
     pub hidden: bool,
+    hints: Hints,
     changes: Option<&'static [ChangeTopic]>,
     unavailable: Option<Unavailable>,
     describe: Option<Describe>,
@@ -91,6 +92,8 @@ impl Tool {
             annotations: Annotations {
                 destructive_hint: self.effect == Effect::Destructive,
                 read_only_hint: self.effect == Effect::Read,
+                idempotent_hint: self.hints.idempotent,
+                open_world_hint: self.hints.open_world,
             },
         }
     }
@@ -120,6 +123,17 @@ pub struct Descriptor {
 pub struct Annotations {
     pub destructive_hint: bool,
     pub read_only_hint: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+/// MCP's other annotations, which a few tools state.
+#[derive(Clone, Copy, Debug, Default)]
+struct Hints {
+    idempotent: Option<bool>,
+    open_world: Option<bool>,
 }
 
 /// Every tool, by name. Built once in `configure`, where each area adds its
@@ -217,6 +231,7 @@ impl Registry {
             usage_notes: &[],
             effect: Effect::Write,
             hidden: false,
+            hints: Hints::default(),
             changes: None,
             unavailable: None,
             describe: None,
@@ -233,12 +248,25 @@ pub struct ToolBuilder<'a> {
     usage_notes: &'static [&'static str],
     effect: Effect,
     hidden: bool,
+    hints: Hints,
     changes: Option<&'static [ChangeTopic]>,
     unavailable: Option<Unavailable>,
     describe: Option<Describe>,
 }
 
 impl ToolBuilder<'_> {
+    /// Says whether the tool reaches outside Patterm (`openWorldHint`).
+    pub fn open_world(mut self, open: bool) -> Self {
+        self.hints.open_world = Some(open);
+        self
+    }
+
+    /// Marks a call that does nothing more when repeated (`idempotentHint`).
+    pub fn idempotent(mut self) -> Self {
+        self.hints.idempotent = Some(true);
+        self
+    }
+
     pub fn usage(mut self, notes: &'static [&'static str]) -> Self {
         self.usage_notes = notes;
         self
@@ -304,6 +332,7 @@ impl ToolBuilder<'_> {
             usage_notes: self.usage_notes,
             effect: self.effect,
             hidden: self.hidden,
+            hints: self.hints,
             changes: self.changes,
             unavailable: self.unavailable,
             describe: self.describe,

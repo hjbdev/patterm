@@ -52,6 +52,9 @@ const data = path.join(root, 'data');
 for (const dir of [data, path.join(root, 'home'), path.join(root, 'alpha'), path.join(root, 'beta')]) {
   fs.mkdirSync(dir, { recursive: true });
 }
+// A synthetic vault key, bytes 1 to 32, so cases can insert secrets sealed
+// with it. tests/contract.rs writes the same one.
+fs.writeFileSync(path.join(data, 'secrets.key'), JSON.stringify({ version: 1, wrapped: false, key: Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1)).toString('base64') }), { mode: 0o600 });
 
 const server = spawn(process.execPath, [path.join(build, 'dist/server/server/main.js')], {
   cwd: repo,
