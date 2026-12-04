@@ -62,6 +62,8 @@ pub struct ServerConfig {
     /// and test servers on another directory never touch the machine's
     /// routes.
     pub service_data_dir: bool,
+    /// Whose agent CLI history imports.
+    pub history_home: crate::history::HistoryHome,
 }
 
 impl ServerConfig {
@@ -114,6 +116,7 @@ impl ServerConfig {
                 .and_then(|ms| ms.parse::<u64>().ok())
                 .map(std::time::Duration::from_millis),
             service_data_dir,
+            history_home: crate::history::HistoryHome::Owner,
         })
     }
 

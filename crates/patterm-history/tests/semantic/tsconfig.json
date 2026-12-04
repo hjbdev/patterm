@@ -1,0 +1,9 @@
+{
+  "extends": "../../../../tsconfig.tests.json",
+  "compilerOptions": {
+    "rootDir": "../../../..",
+    "outDir": "../../../../dist/history-semantic",
+    "incremental": false
+  },
+  "include": ["capture.ts"]
+}

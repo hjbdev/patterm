@@ -3,9 +3,8 @@
 //! rebuilt when its version setting is missing, as after a fresh install
 //! or an import.
 //!
-//! The TypeScript server also merged conversation-history results from
-//! `history.db` into each search. That joins with history (M6) through
-//! [`history_results`].
+//! Conversation-history results from `history.db` join each search, as the
+//! TypeScript server's did ([`history_results`]).
 //!
 //! Sessions are indexed on their harness, role, working directory and last
 //! title. `last_summary`, `resume_id` and `resume_status` join the index
@@ -18,6 +17,8 @@ use patterm_protocol::search::{SearchResponse, SearchResult, SearchTarget};
 use serde_json::Value;
 
 use crate::database::{APP, APP_READ};
+use crate::history::HistoryService;
+use patterm_history::ArtifactSearch;
 
 const VERSION_KEY: &str = "search.app_artifacts_fts.version";
 const VERSION: &str = "1";
@@ -119,10 +120,47 @@ pub async fn search(search: Search) -> laravel::Result<SearchResponse> {
 }
 
 /// Conversation and message matches from `history.db`, with their
-/// conversation IDs. The seam for M6: until history search joins, there
-/// are none. Search still answers from app records when history fails.
-async fn history_results(_search: &Search) -> Vec<(Row, Option<String>)> {
-    Vec::new()
+/// conversation IDs. Search still answers from app records when history is
+/// closed or its search fails.
+async fn history_results(search: &Search) -> Vec<(Row, Option<String>)> {
+    let Ok(history) = laravel::resolve::<HistoryService>()
+        .await
+        .and_then(|service| service.get())
+    else {
+        return Vec::new();
+    };
+    let found = history
+        .history
+        .reader()
+        .search_artifacts(&ArtifactSearch {
+            query: search.query.clone(),
+            project_id: search.project_id.clone(),
+            kinds: (!search.kinds.is_empty()).then(|| search.kinds.clone()),
+            limit: search.limit,
+        })
+        .await;
+    match found {
+        Ok(hits) => hits
+            .into_iter()
+            .map(|hit| {
+                (
+                    Row {
+                        kind: hit.kind,
+                        owner_id: hit.owner_id,
+                        project_id: hit.project_id,
+                        title: hit.title,
+                        preview: Some(hit.preview),
+                        score: hit.score,
+                    },
+                    hit.conversation_id,
+                )
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "history search failed");
+            Vec::new()
+        }
+    }
 }
 
 async fn target(row: &Row, conversation_id: Option<String>) -> laravel::Result<SearchTarget> {

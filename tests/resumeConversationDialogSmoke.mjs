@@ -33,6 +33,12 @@ function mount({ initialQuery = '', onLaunched, currentEnded = false } = {}) {
   };
   // Cached reads go straight to the server here.
   bindings.topicCall = (_topic, tool, args) => bindings.window.patterm.call(tool, args);
+  bindings.topicRead = (_topic, _key, read) => read();
+  // This host's history arrives over the typed API, recorded as the tool it replaces.
+  bindings.historyApi = {
+    list: (projectId, input) => bindings.window.patterm.call('history_list', { project_id: projectId, ...input }),
+    search: (projectId, input) => bindings.window.patterm.call('history_search', { project_id: projectId, ...input })
+  };
   bindings.useWorkbench = () => ({ lifecycleRevision: ref(0) });
   const setup = new Function(...Object.keys(bindings), `${outputText}\nreturn { query, results, visible, hasMore, loading, reload, loadMore, onScroll, searching, resume };`);
   const dialog = setup(...Object.values(bindings));

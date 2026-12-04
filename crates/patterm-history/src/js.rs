@@ -263,7 +263,12 @@ pub(crate) fn slice16(text: &str, start: usize, end: usize) -> Cow<'_, str> {
 
 /// `Math.round`.
 pub(crate) fn round(value: f64) -> f64 {
-    (value + 0.5).floor()
+    let floor = value.floor();
+    if value - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    }
 }
 
 /// `new Date(ms).toISOString()`, or `None` for an invalid date.

@@ -13,6 +13,7 @@ mod events;
 mod figures;
 pub(crate) mod frontend;
 mod harnesses;
+mod history;
 mod hosts;
 mod mcp_servers;
 mod notifications;
@@ -26,9 +27,11 @@ mod search;
 mod secrets;
 mod session;
 mod settings;
+mod telemetry;
 mod timers;
 mod updates;
 mod uploads;
+mod usage;
 mod workbench;
 mod worktrees;
 
@@ -68,32 +71,38 @@ pub fn api_routes(route: &mut Router) {
     route.post("/login", session::login);
     route.post("/logout", session::logout);
     peer::routes(route);
-    route.middleware(require_sign_in).group(|route| {
-        route.get("/events", events::connect);
-        route.post("/access/password", session::change_password);
-        remote::routes(route);
-        browser::routes(route);
-        updates::routes(route);
-        settings::routes(route);
-        agents::routes(route);
-        agent_files::routes(route);
-        projects::routes(route);
-        processes::routes(route);
-        workbench::routes(route);
-        palette::routes(route);
-        notifications::routes(route);
-        worktrees::routes(route);
-        context::routes(route);
-        timers::routes(route);
-        routines::routes(route);
-        uploads::routes(route);
-        harnesses::routes(route);
-        search::routes(route);
-        figures::routes(route);
-        secrets::routes(route);
-        mcp_servers::routes(route);
-        hosts::routes(route);
-    });
+    route
+        .middleware(require_sign_in)
+        .middleware(telemetry::count_route)
+        .group(|route| {
+            route.get("/events", events::connect);
+            route.post("/access/password", session::change_password);
+            remote::routes(route);
+            browser::routes(route);
+            updates::routes(route);
+            settings::routes(route);
+            agents::routes(route);
+            agent_files::routes(route);
+            projects::routes(route);
+            history::routes(route);
+            processes::routes(route);
+            workbench::routes(route);
+            palette::routes(route);
+            notifications::routes(route);
+            worktrees::routes(route);
+            context::routes(route);
+            timers::routes(route);
+            routines::routes(route);
+            uploads::routes(route);
+            harnesses::routes(route);
+            search::routes(route);
+            figures::routes(route);
+            secrets::routes(route);
+            mcp_servers::routes(route);
+            hosts::routes(route);
+            usage::routes(route);
+            telemetry::routes(route);
+        });
 }
 
 /// Requests in flight, against [`MAX_API_REQUESTS`] and [`MAX_FILE_REQUESTS`].

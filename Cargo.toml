@@ -9,6 +9,7 @@ default-members = [
     "crates/patterm-history",
     "crates/patterm-host",
     "crates/patterm-mcp-client",
+    "crates/patterm-llama",
     "crates/patterm-mcp-shim",
     "crates/patterm-protocol",
     "crates/patterm-server",
@@ -35,8 +36,11 @@ laravel_database = { package = "laravel-rust-database", version = "=0.1.5", defa
 # SQLite 3.54.1) that Laravel's layer also links.
 sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite"] }
 tokio = { version = "1.54", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
 axum = { version = "0.8.9", features = ["ws"] }
 
+patterm-history = { path = "crates/patterm-history" }
+patterm-llama = { path = "crates/patterm-llama" }
 patterm-protocol = { path = "crates/patterm-protocol" }
 
 anyhow = "1.0.105"

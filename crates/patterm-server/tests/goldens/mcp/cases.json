@@ -2165,6 +2165,174 @@
   }
  },
  {
+  "name": "history_list in the caller's project",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "history_list by provider",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "provider": "codex"
+   }
+  }
+ },
+ {
+  "name": "history_list resumable",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "resumable": true,
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "history_list another project",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_beta"
+   }
+  }
+ },
+ {
+  "name": "history_list bad limit",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 0
+   }
+  }
+ },
+ {
+  "name": "history_get a conversation",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>"
+   }
+  }
+ },
+ {
+  "name": "history_get a window around a message",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+    "anchor_message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:2>",
+    "limit": 2
+   }
+  }
+ },
+ {
+  "name": "history_get another project's conversation",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "<conversation:bbbbbbbb-0000-4000-8000-000000000002>"
+   }
+  }
+ },
+ {
+  "name": "history_get an unknown conversation",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "conversation_missing"
+   }
+  }
+ },
+ {
+  "name": "search_conversation_history in the caller's project",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-orch",
+   "args": {
+    "query": "invoice"
+   }
+  }
+ },
+ {
+  "name": "search_conversation_history by provider",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-orch",
+   "args": {
+    "query": "invoices",
+    "provider": "codex",
+    "limit": 5
+   }
+  }
+ },
+ {
+  "name": "search_conversation_history from another project",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-beta",
+   "args": {
+    "query": "billing report"
+   }
+  }
+ },
+ {
+  "name": "search_conversation_history without a query",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "usage_summary for the assistant",
+  "request": {
+   "tool": "usage_summary",
+   "identity": "identity-assistant",
+   "args": {
+    "days": 7
+   }
+  },
+  "setup": "insert into auto_summary_usage (project_id, provider, model, occurred_at, input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens, cost_usd) values ('project_alpha', 'claude', 'claude-haiku-5-5', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 1200, 300, 40, 0, 90, 0, null), ('project_beta', 'codex', 'gpt-6.2-sol-mini', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 800, 0, 0, 0, 60, 20, 0.25)"
+ },
+ {
+  "name": "usage_summary default range",
+  "request": {
+   "tool": "usage_summary",
+   "identity": "identity-assistant",
+   "args": {}
+  }
+ },
+ {
+  "name": "usage_summary for a project agent",
+  "request": {
+   "tool": "usage_summary",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "usage_summary bad days",
+  "request": {
+   "tool": "usage_summary",
+   "identity": "identity-assistant",
+   "args": {
+    "days": 5
+   }
+  }
+ },
+ {
   "name": "session_rename",
   "request": {
    "tool": "session_rename",
@@ -2203,6 +2371,16 @@
    }
   },
   "setup": "delete from app_artifacts_fts; delete from app_artifacts_fts_rows; insert into app_artifacts_fts (kind, owner_id, project_id, title, body) values ('session', 'session_child', 'project_alpha', 'claude child', 'claude\nchild\nreview the parser'), ('timeline', 'event_fixture_1', 'project_alpha', 'agent.status_set', 'agent\nlabel_id\nblocked\nname\nBlocked on the parser'), ('timeline', 'event_fixture_2', 'project_beta', 'project.created', 'user\nparser in beta'), ('timeline', 'event_fixture_3', 'project_alpha', 'worktree.created', 'agent\nparser.rs parser parser')"
+ },
+ {
+  "name": "search history in the caller's project",
+  "request": {
+   "tool": "search",
+   "identity": "identity-child",
+   "args": {
+    "query": "invoice"
+   }
+  }
  },
  {
   "name": "search by kind",

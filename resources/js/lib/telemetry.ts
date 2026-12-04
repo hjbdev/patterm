@@ -2,6 +2,8 @@ import type { App, ComponentInternalInstance, ComponentPublicInstance, VNode } f
 import type { Router } from 'vue-router';
 import components from 'virtual:patterm-components';
 import { commandKind } from './commandKind';
+import { telemetryApi } from '../api/client';
+import type { TelemetrySettingsUpdate } from '../api/generated/telemetry';
 
 // Opt-in usage telemetry from this window: which pages are opened and for
 // how long, and which components' controls are clicked. It reports only
@@ -131,18 +133,24 @@ function appOwner(instance: ComponentInternalInstance): string | null {
   return null;
 }
 
+// This host's telemetry goes through the API; a paired host's through its tools.
 export async function loadTelemetrySettings(host?: string | null): Promise<TelemetrySettings> {
-  return await window.patterm.call('settings_telemetry_get', {}, host ?? undefined) as TelemetrySettings;
+  if (!host) return await telemetryApi.settings();
+  return await window.patterm.call('settings_telemetry_get', {}, host) as TelemetrySettings;
 }
 
-export async function saveTelemetrySettings(settings: TelemetrySettings, host?: string | null): Promise<TelemetrySettings> {
-  const saved = await window.patterm.call('settings_telemetry_update', settings, host ?? undefined) as TelemetrySettings;
+export async function saveTelemetrySettings(settings: TelemetrySettingsUpdate, host?: string | null): Promise<TelemetrySettings> {
+  const saved = host
+    ? await window.patterm.call('settings_telemetry_update', settings, host) as TelemetrySettings
+    : await telemetryApi.update(settings);
   if (!host) window.dispatchEvent(new CustomEvent('patterm:telemetry-changed', { detail: saved }));
   return saved;
 }
 
 export async function sendTelemetryFeedback(feedback: { sentiment: 'like' | 'dislike'; feature?: string; note: string }, host?: string | null): Promise<boolean> {
-  const result = await window.patterm.call('telemetry_feedback', feedback, host ?? undefined) as { accepted: boolean };
+  const result = host
+    ? await window.patterm.call('telemetry_feedback', feedback, host) as { accepted: boolean }
+    : await telemetryApi.feedback(feedback);
   return result.accepted;
 }
 
@@ -216,7 +224,7 @@ async function report(): Promise<void> {
   clicks = {}; commands = {}; views = {}; seconds = {};
   if (!Object.keys(payload.clicks).length && !Object.keys(payload.commands).length && !Object.keys(payload.views).length && !Object.keys(payload.seconds).length && inventorySent) return;
   try {
-    const result = await window.patterm.call('telemetry_record', payload) as { accepted: boolean };
+    const result = await telemetryApi.record(payload);
     // A report from an earlier epoch says nothing about this one.
     if (payload.epoch !== epoch) return;
     // Refused: telemetry was turned off or on again elsewhere.
