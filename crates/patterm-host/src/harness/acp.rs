@@ -374,9 +374,11 @@ impl Live for Agy {
                 } => {
                     let driver = self.driver.get()?;
                     let query = lock(&self.projection).task_query(&driver, &self.brain, &task_id);
-                    read_task_output(query, &task_id, since.as_deref(), cursor.as_deref())
-                        .await
-                        .map_err(|error| error.to_string())
+                    let output =
+                        read_task_output(query, &task_id, since.as_deref(), cursor.as_deref())
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    serde_json::to_value(output).map_err(|error| error.to_string())
                 }
                 Command::Title { .. } => {
                     Ok(json!({ "title": self.snapshot_of_driver()?.controls.title }))

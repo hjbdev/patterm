@@ -240,9 +240,10 @@ impl Claude {
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
             });
         let live = lock(&self.projection).workflow(task_id, run_id).cloned();
-        read_task_output(&self.tasks, task_id, since, cursor, live)
+        let output = read_task_output(&self.tasks, task_id, since, cursor, live)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        serde_json::to_value(output).map_err(|error| error.to_string())
     }
 
     fn answer_form(
