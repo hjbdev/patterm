@@ -3,7 +3,7 @@ import { useRouter } from 'vue-router';
 import { toast } from 'vue-sonner';
 import { buildFamilies, type HistoryFamiliesPage, type HistoryNode, type HistorySearchHit, type HistoryThread } from '../lib/historyFamilies';
 import { topicCall, topicRead, useTopicRefresh } from '../lib/serverQuery';
-import { historyApi } from '../api/client';
+import { historyApi, typedApi } from '../api/client';
 import { isOpenCodeVersionMismatch } from '../../../app/Services/OpenCodeServiceErrors';
 import { toastLaunchError } from '../lib/launchErrors';
 import { useWorkbenchNavigation } from './useWorkbenchNavigation';
@@ -17,6 +17,8 @@ const SEARCH_DELAY_MS = 180;
 // read the same families, so scrolling one keeps its place in the others.
 const state = reactive({
   projectId: null as string | null,
+  // The linked remote project reads use, when an explicit host names one.
+  readProjectId: null as string | null,
   provider: null as HistoryProvider | null,
   total: 0,
   hasMore: true,
@@ -37,9 +39,10 @@ let generation = 0;
 let searchGeneration = 0;
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
-function reset(projectId: string | null, provider: HistoryProvider | null): void {
+function reset(projectId: string | null, readProjectId: string | null, provider: HistoryProvider | null): void {
   generation++;
   state.projectId = projectId;
+  state.readProjectId = readProjectId;
   state.provider = provider;
   state.total = 0;
   state.hasMore = true;
@@ -52,16 +55,17 @@ function reset(projectId: string | null, provider: HistoryProvider | null): void
 // A paired host's families come from its tools; this host's from the API.
 function readFamilies(projectId: string, provider: HistoryProvider | null, limit: number, offset: number): Promise<HistoryFamiliesPage> {
   const args = { project_id: projectId, ...(provider ? { provider } : {}), limit, offset };
-  if (projectId.includes(':')) return topicCall<HistoryFamiliesPage>('history', 'history_families', args);
+  if (projectId.includes(':') && !typedApi()) return topicCall<HistoryFamiliesPage>('history', 'history_families', args);
   return topicRead('history', ['history_families', args], () => historyApi.families(projectId, { ...(provider ? { provider } : {}), limit, offset }));
 }
 
 async function loadMore(): Promise<void> {
-  if (!state.projectId || state.loading || !state.hasMore) return;
+  const projectId = state.readProjectId;
+  if (!projectId || state.loading || !state.hasMore) return;
   const read = generation;
   state.loading = true;
   try {
-    const page = await readFamilies(state.projectId, state.provider, PAGE_SIZE, roots.value.length);
+    const page = await readFamilies(projectId, state.provider, PAGE_SIZE, roots.value.length);
     if (read !== generation) return;
     const known = new Set(roots.value.map((thread) => thread.id));
     roots.value = [...roots.value, ...page.conversations.filter((thread) => !known.has(thread.id))];
@@ -100,13 +104,13 @@ function runSearch(): void {
   if (searchTimer) clearTimeout(searchTimer);
   const text = query.value.trim();
   const read = ++searchGeneration;
-  if (!text || !state.projectId) {
+  const projectId = state.readProjectId;
+  if (!text || !projectId) {
     hits.value = [];
     searching.value = false;
     return;
   }
   searching.value = true;
-  const projectId = state.projectId;
   searchTimer = setTimeout(async () => {
     try {
       const input = {
@@ -116,7 +120,7 @@ function runSearch(): void {
         include_approval_reviews: searchReviews.value,
         limit: 40
       };
-      const result: { conversations?: HistorySearchHit[] } = projectId.includes(':')
+      const result: { conversations?: HistorySearchHit[] } = projectId.includes(':') && !typedApi()
         ? await window.patterm.call('history_search', { ...input, project_id: projectId }) as { conversations?: HistorySearchHit[] }
         : await historyApi.search(projectId, input);
       if (read === searchGeneration) hits.value = result.conversations ?? [];
@@ -129,12 +133,12 @@ function runSearch(): void {
 }
 watch([query, searchReviews, () => state.provider], runSearch);
 
-export function useHistoryFamilies(projectId: () => string | null) {
+export function useHistoryFamilies(projectId: () => string | null, readProjectId: () => string | null = projectId) {
   const router = useRouter();
   const { selectLaunchedAgent } = useWorkbenchNavigation();
-  watch(projectId, (id) => {
-    if (id === state.projectId && (roots.value.length || state.loading)) return;
-    reset(id, state.provider);
+  watch([projectId, readProjectId], ([id, readId]) => {
+    if (id === state.projectId && readId === state.readProjectId && (roots.value.length || state.loading)) return;
+    reset(id, readId, state.provider);
     query.value = '';
     void loadMore();
   }, { immediate: true });
@@ -145,7 +149,7 @@ export function useHistoryFamilies(projectId: () => string | null) {
 
   function setProvider(provider: HistoryProvider | null): void {
     if (provider === state.provider) return;
-    reset(state.projectId, provider);
+    reset(state.projectId, state.readProjectId, provider);
     void loadMore();
   }
 
@@ -167,19 +171,20 @@ export function useHistoryFamilies(projectId: () => string | null) {
 
   const resuming = ref<string | null>(null);
   async function resume(thread: Pick<HistoryThread, 'id' | 'projectId'>): Promise<void> {
-    if (!state.projectId || resuming.value) return;
+    const projectId = state.readProjectId;
+    if (!projectId || resuming.value) return;
     resuming.value = thread.id;
     try {
-      const args = { conversation_id: thread.id, project_id: state.projectId };
+      const args = { conversation_id: thread.id, project_id: projectId };
       // A paired host's conversation resumes on that host; this host's
       // resumes over whichever transport its page advertises.
-      const result = state.projectId.includes(':')
+      const result = projectId.includes(':') && !typedApi()
         ? await window.patterm.call('history_resume', args) as { session_id?: unknown }
         : await historyApi.resume(args);
       if (typeof result?.session_id === 'string') await selectLaunchedAgent(result.session_id);
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
-      const remote = thread.id.includes(':') || Boolean(state.projectId.includes(':'));
+      const remote = thread.id.includes(':') || Boolean(projectId.includes(':'));
       if (isOpenCodeVersionMismatch(message) && !remote) toastLaunchError(cause, message, () => void resume(thread));
       else toast.error('Could not resume the conversation', { description: message });
     } finally {
@@ -215,8 +220,8 @@ export type HistoryFamilies = ReturnType<typeof useHistoryFamilies>;
 export const historyFamiliesKey: InjectionKey<HistoryFamilies> = Symbol('historyFamilies');
 
 // For a list and the rows inside it.
-export function provideHistoryFamilies(projectId: () => string | null): HistoryFamilies {
-  const families = useHistoryFamilies(projectId);
+export function provideHistoryFamilies(projectId: () => string | null, readProjectId?: () => string | null): HistoryFamilies {
+  const families = readProjectId ? useHistoryFamilies(projectId, readProjectId) : useHistoryFamilies(projectId);
   provide(historyFamiliesKey, families);
   return families;
 }

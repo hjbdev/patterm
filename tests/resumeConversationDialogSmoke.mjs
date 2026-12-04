@@ -155,6 +155,43 @@ test('the API client keeps one transport per backend and never replays', async (
   }
 });
 
+test('history page reads choose typed or host tools by backend', async () => {
+  const original = { window: globalThis.window, fetch: globalThis.fetch };
+  const calls = [];
+  const urls = [];
+  const sha = 'a'.repeat(64);
+  try {
+    globalThis.window = { patterm: {
+      typedApi: false,
+      call: async (tool, args) => { calls.push({ tool, args }); return { conversations: [], conversation: null, messages: [], items: [] }; }
+    } };
+    globalThis.fetch = async (url) => { urls.push(String(url)); return { ok: false, status: 404, json: async () => ({ message: 'Not found' }) }; };
+    await api.historyApi.families('workstation:project_a', { limit: 1 });
+    await api.historyApi.conversation('workstation:conversation_1', { anchor_message_id: 'message_1' });
+    await api.historyApi.media('workstation:project_a', { limit: 1 });
+    await api.historyApi.mediaData('workstation:project_a', sha);
+    assert.deepEqual(calls.map((call) => call.tool), ['history_families', 'history_get', 'media_list', 'media_get']);
+    assert.deepEqual(urls, [], 'a TypeScript page must not touch typed page reads');
+    calls.length = 0;
+    urls.length = 0;
+    globalThis.window.patterm.typedApi = true;
+    globalThis.fetch = async (url) => { urls.push(String(url)); return { ok: true, status: 200, json: async () => ({}) }; };
+    await api.historyApi.families('workstation:project_a', { limit: 1 });
+    await api.historyApi.conversation('workstation:conversation_1', { anchor_message_id: 'message_1' });
+    await api.historyApi.media('workstation:project_a', { limit: 1 });
+    await api.historyApi.mediaData('workstation:project_a', sha);
+    assert.deepEqual(calls, [], 'a Rust page must not use the host tools');
+    assert.equal(urls.length, 4);
+    assert.ok(urls.some((url) => url.includes('/api/projects/workstation%3Aproject_a/history/families')));
+    assert.ok(urls.some((url) => url.includes('/api/history/conversations/workstation%3Aconversation_1')));
+    assert.ok(urls.some((url) => url.includes('/api/projects/workstation%3Aproject_a/media?')));
+    assert.ok(urls.some((url) => url.includes(`/api/projects/workstation%3Aproject_a/media/${sha}`)));
+  } finally {
+    globalThis.window = original.window;
+    globalThis.fetch = original.fetch;
+  }
+});
+
 test('without a query the picker pages through recent conversations', async () => {
   const { dialog, calls, open } = mount();
   open.value = true;

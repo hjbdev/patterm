@@ -1,4 +1,4 @@
-import { historyApi } from '../api/client';
+import { historyApi, typedApi } from '../api/client';
 
 // Stored transcript images are fetched by hash when a row shows them and
 // displayed through blob URLs. Recently shown images stay cached; an evicted
@@ -33,7 +33,7 @@ export async function transcriptImageData(sha256: string, projectId?: string): P
   const read = async (tool: 'media_get' | 'integrated_image'): Promise<{ mime: string; data: string } | null> => {
     const result = await (tool === 'integrated_image'
       ? window.patterm.transcriptImage?.(sha256) ?? window.patterm.call('integrated_image', { sha256 })
-      : projectId?.includes(':')
+      : projectId?.includes(':') && !typedApi()
         ? window.patterm.call('media_get', { project_id: projectId, sha256 })
         : historyApi.mediaData(projectId ?? '', sha256)) as { mime?: unknown; data?: unknown } | null;
     return typeof result?.data === 'string' && typeof result.mime === 'string' && result.mime.startsWith('image/')

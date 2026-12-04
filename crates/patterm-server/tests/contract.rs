@@ -3236,6 +3236,66 @@ async fn a_relayed_history_request_terminates_at_the_receiving_router() {
         .await
         .expect("the receiving local search runs");
     assert!(search["conversations"].is_array(), "{search}");
+    let families = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": "/api/projects/project_alpha/history/families",
+                    "query": { "provider": "codex", "limit": "40", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local families run");
+    assert!(
+        families["conversations"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{families}"
+    );
+    let conversation_id = list["conversations"][0]["id"]
+        .as_str()
+        .expect("a conversation id");
+    let conversation = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": format!("/api/history/conversations/{conversation_id}"),
+                    "query": { "limit": "20", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local conversation runs");
+    assert_eq!(conversation["conversation"]["id"], conversation_id);
+    assert!(conversation["messages"].is_array(), "{conversation}");
+    let media = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({
+                    "method": "GET",
+                    "path": "/api/projects/project_alpha/media",
+                    "query": { "limit": "48", "offset": "0" }
+                }),
+            )
+            .await
+        })
+        .await
+        .expect("the receiving local media list runs");
+    assert!(media["items"].is_array(), "{media}");
     // An ordinary owner request has no Relayed marker and still reaches the
     // same local handler.
     let owner: serde_json::Value = server

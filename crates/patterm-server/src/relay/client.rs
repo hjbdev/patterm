@@ -170,7 +170,10 @@ pub async fn routes(
 
 /// Path segments that hold a record's ID.
 fn is_record_segment(name: &str) -> bool {
-    matches!(name, "process" | "project" | "worktree" | "sha256")
+    matches!(
+        name,
+        "process" | "project" | "worktree" | "conversation" | "sha256"
+    )
 }
 
 fn strip_host(http: &mut axum::http::Request<Body>) {
