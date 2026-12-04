@@ -31,7 +31,7 @@ use crate::{
 };
 
 pub use crate::{Admission, AdmitGuard};
-pub use projection::CodexProjection;
+pub use projection::{CodexProjection, PLAN_REQUEST};
 pub use start::identity_file;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);

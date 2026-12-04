@@ -6,6 +6,7 @@ mod items;
 mod notices;
 mod notifications;
 mod requests;
+pub use requests::PLAN_REQUEST;
 mod views;
 
 use std::collections::HashSet;
@@ -94,6 +95,38 @@ impl CodexProjection {
 
     pub fn transcript(&mut self) -> &mut Transcript {
         &mut self.transcript
+    }
+
+    /// What the agent is doing, as clients show it: a request waiting on
+    /// the user outranks work.
+    pub fn status(driver: &CodexSnapshot) -> DeliveryStatus {
+        views::snapshot_status(&driver.pending, 0, views::delivery(driver.status))
+    }
+
+    /// A pending MCP elicitation, to shape its answer to the schema.
+    pub fn form(
+        driver: &CodexSnapshot,
+        request_id: &str,
+    ) -> Option<crate::elicitation::ElicitationForm> {
+        let request = driver
+            .pending
+            .iter()
+            .find(|request| request.id == request_id && request.kind == RequestKind::Form)?;
+        let text = |key: &str| request.params.get(key).and_then(Value::as_str);
+        Some(crate::elicitation::form(&crate::elicitation::Elicitation {
+            id: &request.id,
+            message: text("message").unwrap_or_default(),
+            source: text("serverName").map(|server| format!("the {server} MCP server")),
+            mode: text("mode"),
+            schema: request.params.get("requestedSchema"),
+            url: text("url"),
+            ..Default::default()
+        }))
+    }
+
+    /// The composer's selectors and commands, as last read.
+    pub fn controls(&self) -> &Controls {
+        &self.controls
     }
 
     /// The plan whose approval card was answered, so it does not return.

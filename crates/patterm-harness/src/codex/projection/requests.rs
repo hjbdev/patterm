@@ -12,7 +12,8 @@ use crate::projection::{
 };
 
 /// A plan's approval card answers to this id prefix.
-pub(super) const PLAN_REQUEST: &str = "plan:";
+/// The prefix of a plan approval's request ID.
+pub const PLAN_REQUEST: &str = "plan:";
 
 pub(super) fn permission(request: &CodexRequest, thread_id: &str, rows: &[Message]) -> Permission {
     let params = &request.params;

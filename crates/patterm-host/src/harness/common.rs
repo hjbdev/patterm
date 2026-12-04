@@ -28,40 +28,95 @@ impl<D> Held<D> {
 /// keep it, as `@"notes!"`.
 const PUNCTUATION: &[char] = &['.', ',', ';', ':', '!', '?', ')'];
 
-/// A file reference as Claude Code and agy read it: `@path`, quoted when
-/// the path holds whitespace or ends in punctuation.
-pub(super) fn reference_token(path: &str) -> String {
+/// A path as the agents' TUIs write it: quoted when it holds whitespace
+/// or ends in punctuation, unless it holds a quote itself.
+pub(super) fn quoted_path(path: &str) -> String {
     let quoted = (path.chars().any(char::is_whitespace) || path.ends_with(PUNCTUATION))
         && !path.contains('"');
     if quoted {
-        format!("@\"{path}\"")
+        format!("\"{path}\"")
     } else {
-        format!("@{path}")
+        path.to_owned()
     }
 }
 
-/// Whether `text` already names `path` as a whole token, quoted or not, so
-/// `@src/a.ts` is not found inside `@src/a.ts.bak`.
-pub(super) fn contains_reference_token(text: &str, path: &str) -> bool {
-    let quoted = format!("@\"{path}\"");
-    let plain = format!("@{path}");
-    text.char_indices().any(|(start, _)| {
+/// A file reference as Claude Code and agy read it: `@path`.
+pub(super) fn reference_token(path: &str) -> String {
+    format!("@{}", quoted_path(path))
+}
+
+/// Where `text` holds one of `forms` as a whole token: at the start or
+/// after whitespace, and followed by optional sentence punctuation and then
+/// whitespace or the end. So `@src/a.ts` is not found in `@src/a.ts.bak`.
+fn tokens(text: &str, forms: &[String]) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some((start, _)) = text[from..]
+        .char_indices()
+        .next()
+        .map(|(i, c)| (from + i, c))
+    {
         let preceded = text[..start]
             .chars()
             .next_back()
             .is_none_or(char::is_whitespace);
-        preceded
-            && [&quoted, &plain].into_iter().any(|token| {
-                text[start..]
-                    .strip_prefix(token.as_str())
-                    .is_some_and(|rest| {
-                        rest.trim_start_matches(PUNCTUATION)
-                            .chars()
-                            .next()
-                            .is_none_or(char::is_whitespace)
-                    })
+        let end = preceded
+            .then(|| {
+                forms.iter().find_map(|form| {
+                    let rest = text[start..].strip_prefix(form.as_str())?;
+                    rest.trim_start_matches(PUNCTUATION)
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_whitespace)
+                        .then_some(start + form.len())
+                })
             })
-    })
+            .flatten();
+        match end {
+            Some(end) => {
+                found.push((start, end));
+                from = end;
+            }
+            None => from = start + text[start..].chars().next().map_or(1, char::len_utf8),
+        }
+        if from >= text.len() {
+            break;
+        }
+    }
+    found
+}
+
+fn reference_forms(path: &str) -> Vec<String> {
+    vec![format!("@\"{path}\""), format!("@{path}")]
+}
+
+/// Whether `text` already names `path` as an `@` reference, quoted or not.
+pub(super) fn contains_reference_token(text: &str, path: &str) -> bool {
+    !tokens(text, &reference_forms(path)).is_empty()
+}
+
+/// Replaces every `@` reference to `path` with `replacement`.
+pub(super) fn replace_reference_token(text: &str, path: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (start, end) in tokens(text, &reference_forms(path)) {
+        out.push_str(&text[last..start]);
+        out.push_str(replacement);
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Whether `text` holds `path` as a plain path, optionally quoted.
+pub(super) fn contains_plain_path(text: &str, path: &str) -> bool {
+    let forms = [
+        format!("\"{path}\""),
+        format!("\"{path}"),
+        format!("{path}\""),
+        path.to_owned(),
+    ];
+    !tokens(text, &forms).is_empty()
 }
 
 /// The prompt text with every reference it doesn't already name appended

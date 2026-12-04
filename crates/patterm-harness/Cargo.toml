@@ -11,7 +11,7 @@ publish.workspace = true
 agent-client-protocol-schema = { version = "=1.22.0", default-features = false }
 base64 = { workspace = true }
 # The history parsers read a subagent's transcript for the task drawer.
-patterm-history = { path = "../patterm-history" }
+patterm-history = { path = "../patterm-history", default-features = false }
 patterm-protocol = { workspace = true }
 # OpenCode's daemon speaks plain HTTP on loopback or the tailnet, one
 # connection per request, so no pool or TLS is wanted.

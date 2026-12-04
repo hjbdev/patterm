@@ -29,6 +29,10 @@ pub(super) trait Live: Send + Sync {
     fn older<'a>(&'a self, cursor: &'a str) -> Boxed<'a, Result<OlderPage, String>>;
     fn command(&self, command: Command) -> Boxed<'_, Result<Value, String>>;
     fn stop(&self) -> Boxed<'_, ()>;
+    /// See [`SessionInfo::saved`].
+    fn saved(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// What a harness's start function gets.
@@ -45,8 +49,12 @@ pub(super) struct Context {
 pub(super) struct Sink {
     registry: Weak<Registry>,
     session_id: Arc<str>,
-    epoch: Arc<str>,
+    epoch: Epoch,
 }
+
+/// A session's epoch, shared by its entry and its sink: a new one tells the
+/// controller to drop what it holds and read a snapshot.
+type Epoch = Arc<Mutex<Arc<str>>>;
 
 impl Sink {
     pub fn send(&self, events: Vec<Event>) {
@@ -54,7 +62,27 @@ impl Sink {
             return;
         }
         if let Some(registry) = self.registry.upgrade() {
-            registry.forward(&self.session_id, &self.epoch, events);
+            let epoch = lock(&self.epoch).clone();
+            registry.forward(&self.session_id, &epoch, events);
+        }
+    }
+
+    /// Sends the session's info again, such as after its saved launch
+    /// fields change.
+    pub fn announce(&self) {
+        if let Some(registry) = self.registry.upgrade()
+            && let Ok(entry) = registry.entry(&self.session_id)
+        {
+            registry.announce(&self.session_id, &entry);
+        }
+    }
+
+    /// Starts a new epoch, for a session whose transcript was replaced
+    /// wholesale: revisions start again, and the controller resynchronises.
+    /// Call while holding the projection, before sending any of its events.
+    pub fn renew(&self) {
+        if let Some(registry) = self.registry.upgrade() {
+            *lock(&self.epoch) = registry.next_epoch();
         }
     }
 
@@ -135,7 +163,7 @@ pub(super) async fn pump<P: Pumped>(
 
 struct Entry {
     harness: Harness,
-    epoch: Arc<str>,
+    epoch: Epoch,
     live: Arc<dyn Live>,
     dir: PathBuf,
     subscribed: AtomicBool,
@@ -174,6 +202,15 @@ impl Registry {
             emptied: Notify::new(),
             opencode: opencode_shared::Slot::default(),
         })
+    }
+
+    fn next_epoch(&self) -> Arc<str> {
+        format!(
+            "{}-{}",
+            self.incarnation,
+            self.epochs.fetch_add(1, Ordering::SeqCst)
+        )
+        .into()
     }
 
     pub fn attach(&self, outbox: Outbox) {
@@ -220,12 +257,7 @@ impl Registry {
         if lock(&self.sessions).contains_key(&start.session_id) {
             return Err(format!("session {} is already running", start.session_id));
         }
-        let epoch: Arc<str> = format!(
-            "{}-{}",
-            self.incarnation,
-            self.epochs.fetch_add(1, Ordering::SeqCst)
-        )
-        .into();
+        let epoch: Epoch = Arc::new(Mutex::new(self.next_epoch()));
         let dir = self.root.join(&start.session_id);
         private_directory(&dir)
             .map_err(|error| format!("could not prepare the session: {error}"))?;
@@ -304,14 +336,21 @@ impl Registry {
 
     pub async fn snapshot(self: &Arc<Self>, session_id: &str) -> Result<Subscribed, String> {
         let entry = self.entry(session_id)?;
-        let live = entry.live.clone();
-        let snapshot = self
-            .guarded(session_id, async move { live.snapshot().await })
-            .await?;
-        Ok(Subscribed {
-            epoch: entry.epoch.to_string(),
-            snapshot,
-        })
+        // A renewal while the snapshot was read leaves it in either epoch,
+        // so it's read again in the new one.
+        loop {
+            let epoch = lock(&entry.epoch).clone();
+            let live = entry.live.clone();
+            let snapshot = self
+                .guarded(session_id, async move { live.snapshot().await })
+                .await?;
+            if *lock(&entry.epoch) == epoch {
+                return Ok(Subscribed {
+                    epoch: epoch.to_string(),
+                    snapshot,
+                });
+            }
+        }
     }
 
     pub async fn older(
@@ -476,7 +515,7 @@ fn info(session_id: &str, entry: &Entry) -> SessionInfo {
         session_id: session_id.to_owned(),
         harness: entry.harness,
         native_id: entry.live.native_id(),
-        epoch: entry.epoch.to_string(),
+        epoch: lock(&entry.epoch).to_string(),
         ended: entry.ended.load(Ordering::SeqCst),
         status: if failure.is_some() {
             DeliveryStatus::Error
@@ -484,6 +523,7 @@ fn info(session_id: &str, entry: &Entry) -> SessionInfo {
             entry.live.status()
         },
         failure,
+        saved: entry.live.saved(),
     }
 }
 

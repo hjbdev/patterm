@@ -141,6 +141,15 @@ pub struct CodexLaunch {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub service_tier: Option<String>,
+    /// The tier was picked in Patterm, so every turn sends it.
+    #[serde(default)]
+    pub service_tier_explicit: bool,
+    /// Plan mode, as last configured.
+    #[serde(default)]
+    pub plan_mode: bool,
+    /// The plan whose approval was last answered, so it isn't asked again.
+    #[serde(default)]
+    pub answered_plan: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +243,12 @@ pub struct SessionInfo {
     pub ended: bool,
     /// Why the session stopped working, when it did.
     pub failure: Option<String>,
+    /// Launch fields the session changed since it started, to save for its
+    /// next launch, named as in its launch spec. A session that changes
+    /// them sends its info again. Codex: `model`, `effort`, `service_tier`,
+    /// `service_tier_explicit`, `plan_mode` and `answered_plan`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Value>,
 }
 
 /// A snapshot, and the epoch its revision belongs to. After
