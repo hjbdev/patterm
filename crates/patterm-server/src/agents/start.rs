@@ -74,6 +74,9 @@ pub async fn start(request: Request) -> laravel::Result<Launched> {
         None => directory(&request.project_id, request.worktree_id.as_deref()).await?,
     };
 
+    // Held until the agent is tracked, so removing the project either
+    // waits for it or finds it live and stops it.
+    let entry = crate::processes::enter(&request.project_id).await?;
     let (launched, _info) = launch::launch(Plan {
         harness: harness.as_str().to_owned(),
         executable,
@@ -96,7 +99,9 @@ pub async fn start(request: Request) -> laravel::Result<Launched> {
     let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
     // Followed before the first prompt, so its turn is tracked even when
     // nobody opens the conversation.
-    if let Err(error) = agents.track(&launched.session_id).await {
+    let tracked = agents.track(&launched.session_id).await;
+    drop(entry);
+    if let Err(error) = tracked {
         abandon(&agents, &launched, &error.to_string()).await;
         return Err(error);
     }

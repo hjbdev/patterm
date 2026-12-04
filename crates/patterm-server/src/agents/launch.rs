@@ -139,7 +139,6 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
     let config = laravel::resolve::<ServerConfig>().await?;
     let harnesses = laravel::resolve::<Harnesses>().await?;
     let supervisor = laravel::resolve::<Supervisor>().await?;
-    let _entry = crate::processes::enter(&plan.project_id).await?;
     let identity = format!("mcp_{}", uuid::Uuid::new_v4());
     let name = plan
         .name
