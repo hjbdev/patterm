@@ -1670,8 +1670,15 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
     // The installer runs in its own systemd unit, only under the service,
     // and only for an install the release installer made.
     let env = |name: &str| (name == "PATTERM_PORT").then(|| "8787".to_owned());
+    let staged = updates::StagedRelease {
+        version: "1.3.0".into(),
+        sha256: "a".repeat(64),
+        package: packages.path().join("patterm-1.3.0-linux-x64.tar.gz"),
+        manifest: packages.path().join("manifest.json"),
+        signature: packages.path().join("manifest.json.minisig"),
+    };
     let plan =
-        updates::installer_plan(&install, "1.3.0", true, &env, "patterm-update-1").expect("a plan");
+        updates::installer_plan(&install, &staged, true, &env, "patterm-update-1").expect("a plan");
     assert_eq!(plan.command, "systemd-run");
     assert_eq!(
         plan.args,
@@ -1687,16 +1694,24 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
             "--version".into(),
             "1.3.0".into(),
             "--update".into(),
+            "--sha256".into(),
+            "a".repeat(64),
+            "--package".into(),
+            staged.package.display().to_string(),
+            "--manifest".into(),
+            staged.manifest.display().to_string(),
+            "--signature".into(),
+            staged.signature.display().to_string(),
         ]
     );
     assert_eq!(plan.log, "journalctl --user -u patterm-update-1");
-    assert_eq!(updates::installer_plan(&install, "1.3.0", false, &env, "u").map(|_| ()), Err("This server is not running as the patterm service. Update it with install.sh --update.".into()));
+    assert_eq!(updates::installer_plan(&install, &staged, false, &env, "u").map(|_| ()), Err("This server is not running as the patterm service. Update it with install.sh --update.".into()));
     let loose = updates::ReleaseInstall {
         root: packages.path().join("1.2.0"),
         ..install.clone()
     };
     assert_eq!(
-        updates::installer_plan(&loose, "1.3.0", true, &env, "u").map(|_| ()),
+        updates::installer_plan(&loose, &staged, true, &env, "u").map(|_| ()),
         Err("This server was not installed by the release installer.".into())
     );
     let mac = updates::ReleaseInstall {
@@ -1704,7 +1719,7 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         ..install.clone()
     };
     assert_eq!(
-        updates::installer_plan(&mac, "1.3.0", true, &env, "u").map(|_| ()),
+        updates::installer_plan(&mac, &staged, true, &env, "u").map(|_| ()),
         Err("Update this server with its installer.".into())
     );
 
@@ -1752,6 +1767,7 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
     let service = Updates::with_urls(
         Some(install),
         false,
+        data.path(),
         "https://releases.test/",
         "https://api.test/releases",
     );
@@ -1804,20 +1820,20 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         publish("1.3.0", true, None, false);
         let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
         assert_eq!(state["status"], json!("available"), "{state}");
-        assert_eq!(state["latest"], json!({ "version": "1.3.0", "prerelease": false, "publishedAt": "2026-10-14T00:00:00Z", "notesUrl": "https://releases.test/tag/v1.3.0" }));
+        assert_eq!(state["latest"], json!({ "version": "1.3.0", "prerelease": false, "publishedAt": "2026-10-14T00:00:00Z", "notesUrl": "https://releases.test/tag/v1.3.0", "sha256": "a".repeat(64) }));
         assert_eq!((&state["canApply"], &state["applyUnavailable"], &state["error"]), (&json!(false), &json!("This server is not running as the patterm service. Update it with install.sh --update."), &json!(null)));
         let record = patterm_server::settings::read::<updates::UpdateRecord>().await.expect("record");
         assert_eq!(record.notified_versions, ["1.3.0"]);
         // Applying checks again, and refuses what this install can't run.
-        send("POST", "/api/updates/apply", Some(json!({ "confirmed": true, "version": "1.3.0" })))
+        send("POST", "/api/updates/apply", Some(json!({ "confirmed": true, "version": "1.3.0", "sha256": "a".repeat(64) })))
             .await
             .assert_status(422)
             .assert_exact_json(json!({ "message": "This server is not running as the patterm service. Update it with install.sh --update." }));
-        send("POST", "/api/updates/apply", Some(json!({ "confirmed": true, "version": "1.2.9" })))
+        send("POST", "/api/updates/apply", Some(json!({ "confirmed": true, "version": "1.2.9", "sha256": "a".repeat(64) })))
             .await
             .assert_status(422)
             .assert_exact_json(json!({ "message": "Patterm 1.3.0 is now the latest release. Review it, then update again." }));
-        for refused in [json!({ "confirmed": false, "version": "1.3.0" }), json!({ "confirmed": true, "version": "" }), json!({ "confirmed": true })] {
+        for refused in [json!({ "confirmed": false, "version": "1.3.0", "sha256": "a".repeat(64) }), json!({ "confirmed": true, "version": "", "sha256": "a".repeat(64) }), json!({ "confirmed": true, "sha256": "a".repeat(64) }), json!({ "confirmed": true, "version": "1.3.0" }), json!({ "confirmed": true, "version": "1.3.0", "sha256": "A".repeat(64) })] {
             send("POST", "/api/updates/apply", Some(refused)).await.assert_status(422);
         }
 
@@ -1858,28 +1874,31 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
 
         // A source build never reaches the network.
         let before = requests.lock().expect("requests").len();
-        let source = Updates::with_urls(None, false, "https://releases.test", "https://api.test/releases");
+        let source = Updates::with_urls(None, false, data.path(), "https://releases.test", "https://api.test/releases");
         let state = source.check().await.expect("state");
         assert_eq!((state.supported, state.apply_unavailable.as_deref()), (false, Some("This copy of Patterm was built from source, so it updates with git.")));
         assert_eq!(requests.lock().expect("requests").len(), before);
 
-        // Under the service, with its installer, Apply still waits for an
-        // installer that checks the signed release itself (M8).
+        // A Rust release with the installer and verifier may update itself,
+        // but only for the exact package digest the owner confirmed.
         std::fs::write(root.join("scripts/install-release.sh"), "#!/bin/sh\nexit 1\n").expect("installer");
+        std::fs::create_dir_all(root.join("target/release")).expect("target");
+        std::fs::write(root.join("target/release/patterm-server"), "").expect("server");
         let service = Updates::with_urls(
             updates::detect_for(&root, "linux", "x64"),
             true,
+            data.path(),
             "https://releases.test",
             "https://api.test/releases",
         );
         let state = service.state().await.expect("state");
         assert_eq!(
             (state.supported, state.can_apply, state.apply_unavailable.as_deref()),
-            (true, false, Some("Patterm can't update itself yet. Update it with install.sh --update."))
+            (true, false, None)
         );
         assert_eq!(
-            service.apply("1.4.0-rc.1").await.map(drop).map_err(|error| error.to_string()),
-            Err("Patterm can't update itself yet. Update it with install.sh --update.".to_owned())
+            service.apply("1.4.0-rc.1", &"b".repeat(64)).await.map(drop).map_err(|error| error.to_string()),
+            Err("The Patterm 1.4.0-rc.1 package has changed. Review it, then update again.".to_owned())
         );
         drop(http);
     })

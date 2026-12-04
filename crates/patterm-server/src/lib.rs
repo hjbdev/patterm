@@ -158,6 +158,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(updates::Updates::new(
                 updates::detect(&config.app_root),
                 config.supervised,
+                &config.data_dir,
             ));
             app.instance(routines::Routines::new(&config.data_dir));
             app.instance(snooze::ProjectSnoozes::default());

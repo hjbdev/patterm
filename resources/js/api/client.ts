@@ -392,7 +392,7 @@ export const updatesApi = {
   state: (host?: Host) => apiRequest<UpdateState>('GET', on('/api/settings/updates', host)),
   updateSettings: (change: UpdateSettingsChange, host?: Host) => apiRequest<UpdateState>('PUT', on('/api/settings/updates', host), change),
   check: (host?: Host) => apiRequest<UpdateState>('POST', on('/api/updates/check', host)),
-  apply: (version: string, host?: Host) => apiRequest<UpdateApplied>('POST', on('/api/updates/apply', host), { confirmed: true, version })
+  apply: (version: string, sha256: string, host?: Host) => apiRequest<UpdateApplied>('POST', on('/api/updates/apply', host), { confirmed: true, version, sha256 })
 };
 
 // An agent's browser. Acting in it goes over the socket (lib/browser.ts).

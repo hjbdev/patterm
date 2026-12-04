@@ -109,6 +109,9 @@ pub struct LatestRelease {
     pub prerelease: bool,
     pub published_at: String,
     pub notes_url: String,
+    /// The signed package digest for this platform. The owner confirms this
+    /// exact digest with the version, so a reissued package needs a new look.
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -139,6 +142,7 @@ pub struct UpdateApply {
     #[ts(type = "true")]
     pub confirmed: bool,
     pub version: String,
+    pub sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +150,7 @@ pub struct UpdateApply {
 struct UncheckedApply {
     confirmed: bool,
     version: String,
+    sha256: String,
 }
 
 impl<'de> Deserialize<'de> for UpdateApply {
@@ -157,9 +162,20 @@ impl<'de> Deserialize<'de> for UpdateApply {
         if raw.version.is_empty() {
             return Err(D::Error::custom("version must not be empty"));
         }
+        if raw.sha256.len() != 64
+            || !raw
+                .sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(D::Error::custom(
+                "sha256 must be a lowercase SHA-256 digest",
+            ));
+        }
         Ok(Self {
             confirmed: true,
             version: raw.version,
+            sha256: raw.sha256,
         })
     }
 }

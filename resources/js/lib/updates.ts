@@ -94,11 +94,11 @@ export async function checkForUpdates(host?: string | null): Promise<UpdateState
   return next;
 }
 
-// Starts the installer for the version the owner confirmed. On the desktop
-// the caller then quits Patterm; a server restarts itself.
-export async function applyUpdate(version: string, host?: string | null): Promise<UpdateApplied> {
-  if (host) return await updatesApi.apply(version, host);
-  const result = await updatesApi.apply(version);
+// Starts the installer for the version and package digest the owner confirmed.
+// On the desktop the caller then quits Patterm; a server restarts itself.
+export async function applyUpdate(version: string, sha256: string, host?: string | null): Promise<UpdateApplied> {
+  if (host) return await updatesApi.apply(version, sha256, host);
+  const result = await updatesApi.apply(version, sha256);
   remember(result.state);
   return result;
 }

@@ -35,5 +35,5 @@ async fn apply(
     updates: Inject<Updates>,
     ApiJson(input): ApiJson<UpdateApply>,
 ) -> laravel::Result<Json<UpdateApplied>> {
-    Ok(Json(updates.apply(&input.version).await?))
+    Ok(Json(updates.apply(&input.version, &input.sha256).await?))
 }

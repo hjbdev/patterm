@@ -5,6 +5,8 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering as Atomic};
@@ -31,6 +33,9 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
 const ANNOUNCED_VERSIONS: usize = 20;
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+/// A release package is far smaller than this; the bound also keeps a hostile
+/// response from filling memory before it is verified.
+const MAX_PACKAGE_BYTES: usize = 1 << 30;
 /// Server variables the Linux installer reads, passed to its transient unit.
 const SERVER_INSTALLER_ENV: [&str; 5] = [
     "PATTERM_HOME",
@@ -211,6 +216,28 @@ pub struct ReleaseManifest {
 pub struct Package {
     pub file: String,
     pub sha256: String,
+}
+
+/// A verified manifest kept with the bytes and signature that were checked,
+/// so applying it can verify the package against the same signed text.
+#[derive(Clone, Debug)]
+pub struct SignedRelease {
+    pub manifest: ReleaseManifest,
+    body: Vec<u8>,
+    signature: String,
+    /// The release asset directory the manifest came from.
+    base: String,
+}
+
+/// Server-staged copies of a verified package and the signed manifest that
+/// approved it. The installer consumes these exact bytes, never a re-fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedRelease {
+    pub version: String,
+    pub sha256: String,
+    pub package: PathBuf,
+    pub manifest: PathBuf,
+    pub signature: PathBuf,
 }
 
 /// Checks the manifest's minisign signature, and that the release workflow
@@ -468,7 +495,7 @@ pub struct InstallerPlan {
 /// restarts; `env` reads the variables passed on to the installer.
 pub fn installer_plan(
     install: &ReleaseInstall,
-    version: &str,
+    staged: &StagedRelease,
     supervised: bool,
     env: &dyn Fn(&str) -> Option<String>,
     unit: &str,
@@ -504,8 +531,16 @@ pub fn installer_plan(
     args.extend([
         installer.to_string_lossy().into_owned(),
         "--version".to_owned(),
-        version.to_owned(),
+        staged.version.clone(),
         "--update".to_owned(),
+        "--sha256".to_owned(),
+        staged.sha256.clone(),
+        "--package".to_owned(),
+        staged.package.to_string_lossy().into_owned(),
+        "--manifest".to_owned(),
+        staged.manifest.to_string_lossy().into_owned(),
+        "--signature".to_owned(),
+        staged.signature.to_string_lossy().into_owned(),
     ]);
     Ok(InstallerPlan {
         command: "systemd-run".to_owned(),
@@ -527,7 +562,7 @@ struct Inner {
     status: UpdateStatus,
     checked_at: Option<String>,
     error: Option<String>,
-    manifest: Option<ReleaseManifest>,
+    manifest: Option<SignedRelease>,
     /// Bumped when the channel changes, so a check begun on the old channel
     /// cannot publish its result.
     generation: u64,
@@ -537,21 +572,25 @@ struct Inner {
 pub struct Updates {
     install: Option<ReleaseInstall>,
     supervised: bool,
+    data_dir: PathBuf,
     releases_url: String,
     api_url: String,
     inner: Mutex<Inner>,
     /// One check at a time.
     checking: tokio::sync::Mutex<()>,
+    /// One install at a time, from the check through verification.
+    applying: tokio::sync::Mutex<()>,
     /// Checks finished, so a caller that waited on one uses its result.
     checks: AtomicU64,
     stop: watch::Sender<bool>,
 }
 
 impl Updates {
-    pub fn new(install: Option<ReleaseInstall>, supervised: bool) -> Self {
+    pub fn new(install: Option<ReleaseInstall>, supervised: bool, data_dir: &Path) -> Self {
         Self::with_urls(
             install,
             supervised,
+            data_dir,
             &format!("https://github.com/{RELEASE_REPO}/releases"),
             &format!("https://api.github.com/repos/{RELEASE_REPO}/releases"),
         )
@@ -560,16 +599,19 @@ impl Updates {
     pub fn with_urls(
         install: Option<ReleaseInstall>,
         supervised: bool,
+        data_dir: &Path,
         releases_url: &str,
         api_url: &str,
     ) -> Self {
         Self {
             install,
             supervised,
+            data_dir: data_dir.to_path_buf(),
             releases_url: releases_url.trim_end_matches('/').to_owned(),
             api_url: api_url.to_owned(),
             inner: Mutex::default(),
             checking: tokio::sync::Mutex::new(()),
+            applying: tokio::sync::Mutex::new(()),
             checks: AtomicU64::new(0),
             stop: watch::channel(false).0,
         }
@@ -649,12 +691,17 @@ impl Updates {
             UpdateStatus::Available | UpdateStatus::Installing
         )
         .then_some(inner.manifest.as_ref())
-        .flatten();
-        let latest = manifest.map(|manifest| LatestRelease {
-            version: manifest.version.clone(),
-            prerelease: manifest.prerelease,
-            published_at: manifest.published_at.clone(),
-            notes_url: format!("{}/tag/v{}", self.releases_url, manifest.version),
+        .flatten()
+        .map(|signed| &signed.manifest);
+        let latest = manifest.map(|manifest| {
+            let package = self.package_for(manifest);
+            LatestRelease {
+                version: manifest.version.clone(),
+                prerelease: manifest.prerelease,
+                published_at: manifest.published_at.clone(),
+                notes_url: format!("{}/tag/v{}", self.releases_url, manifest.version),
+                sha256: package.map(|package| package.sha256.clone()),
+            }
         });
         let apply_unavailable = match &self.install {
             None => Some(
@@ -771,18 +818,19 @@ impl Updates {
                     match found {
                         Ok(manifest) => {
                             inner.error = None;
-                            let newer = manifest.filter(|manifest| {
-                                compare_versions(&manifest.version, &install.version)
+                            let newer = manifest.filter(|signed| {
+                                compare_versions(&signed.manifest.version, &install.version)
                                     == Ordering::Greater
                                     && (channel == UpdateChannel::Prerelease
-                                        || !manifest.prerelease)
+                                        || !signed.manifest.prerelease)
                             });
                             inner.status = if newer.is_some() {
                                 UpdateStatus::Available
                             } else {
                                 UpdateStatus::UpToDate
                             };
-                            let version = newer.as_ref().map(|manifest| manifest.version.clone());
+                            let version =
+                                newer.as_ref().map(|signed| signed.manifest.version.clone());
                             inner.manifest = newer;
                             version
                         }
@@ -809,7 +857,7 @@ impl Updates {
     async fn newest_manifest(
         &self,
         install: &ReleaseInstall,
-    ) -> Result<Option<ReleaseManifest>, String> {
+    ) -> Result<Option<SignedRelease>, String> {
         #[derive(Deserialize)]
         struct Release {
             tag_name: String,
@@ -843,26 +891,30 @@ impl Updates {
         install: &ReleaseInstall,
         base: &str,
         expected: Option<&str>,
-    ) -> Result<ReleaseManifest, String> {
+    ) -> Result<SignedRelease, String> {
         let (manifest, signature) = (
             format!("{base}/manifest.json"),
             format!("{base}/manifest.json.minisig"),
         );
         let (body, signature) =
             tokio::try_join!(request(&manifest, None), request(&signature, None))?;
-        parse_manifest(
-            &install.public_key,
-            &body,
-            &String::from_utf8_lossy(&signature),
-            expected,
-        )
+        let signature = String::from_utf8_lossy(&signature).into_owned();
+        let manifest = parse_manifest(&install.public_key, &body, &signature, expected)?;
+        Ok(SignedRelease {
+            manifest,
+            body,
+            signature,
+            base: base.to_owned(),
+        })
     }
 
     fn package_for<'m>(&self, manifest: &'m ReleaseManifest) -> Option<&'m Package> {
         let install = self.install.as_ref()?;
+        let file = canonical_package(&manifest.version, install.platform, &install.arch).ok()?;
         manifest
             .packages
             .get(&format!("{}-{}", install.platform, install.arch))
+            .filter(|package| package.file == file)
     }
 
     /// Each release is announced once, even across restarts and channel
@@ -886,14 +938,19 @@ impl Updates {
             .await
     }
 
-    /// Installs `version`, the release the owner confirmed. A different one,
-    /// found by the fresh check, needs its own confirmation.
-    pub async fn apply(&self, version: &str) -> laravel::Result<UpdateApplied> {
+    /// Installs `version` with the exact package digest the owner confirmed.
+    /// A different release, or a reissued package with another digest, needs
+    /// its own confirmation. The package is downloaded, verified against the
+    /// signed manifest and that digest, and staged before the installer runs.
+    pub async fn apply(&self, version: &str, sha256: &str) -> laravel::Result<UpdateApplied> {
         let refused = |message: String| crate::mcp::refused(message);
         let Some(install) = &self.install else {
             let state = self.state().await?;
             return Err(refused(state.apply_unavailable.unwrap_or_default()));
         };
+        // One apply at a time, from the fresh check through verification, so
+        // two confirmations cannot both download or install.
+        let _applying = self.applying.lock().await;
         if self.lock()?.status == UpdateStatus::Installing {
             return Err(refused("An update is already being installed".to_owned()));
         }
@@ -901,17 +958,17 @@ impl Updates {
         // owner hasn't seen, or one that has since been replaced.
         let state = self.check().await?;
         let latest = self.lock()?.manifest.clone();
-        let (UpdateStatus::Available, Some(manifest)) = (state.status, latest) else {
+        let (UpdateStatus::Available, Some(signed)) = (state.status, latest) else {
             return Err(refused(
                 state
                     .error
                     .unwrap_or_else(|| "No update is available".to_owned()),
             ));
         };
-        if manifest.version != version {
+        if signed.manifest.version != version {
             return Err(refused(format!(
                 "Patterm {} is now the latest release. Review it, then update again.",
-                manifest.version
+                signed.manifest.version
             )));
         }
         if !state.can_apply {
@@ -921,11 +978,60 @@ impl Updates {
                     .unwrap_or_else(|| "This install cannot update itself".to_owned()),
             ));
         }
+        let key = format!("{}-{}", install.platform, install.arch);
+        let package = signed
+            .manifest
+            .packages
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| refused(format!("This release has no {key} package.")))?;
+        if package.sha256 != sha256 {
+            return Err(refused(format!(
+                "The Patterm {version} package has changed. Review it, then update again."
+            )));
+        }
+        let prepared = async {
+            let archive = request_bounded(
+                &format!("{}/{}", signed.base, package.file),
+                None,
+                MAX_PACKAGE_BYTES,
+            )
+            .await?;
+            let verified = verify_local_release(
+                &install.public_key,
+                LocalRelease {
+                    manifest: &signed.body,
+                    signature: &signed.signature,
+                    approved_sha256: sha256,
+                    archive_name: &package.file,
+                    archive,
+                    expected_version: version,
+                    platform: install.platform,
+                    arch: &install.arch,
+                },
+            )?;
+            stage_verified(&self.data_dir, &verified, &signed)
+        }
+        .await;
+        let staged = match prepared {
+            Ok(staged) => staged,
+            Err(error) => {
+                {
+                    let mut inner = self.lock()?;
+                    inner.status = UpdateStatus::Error;
+                    inner.error = Some(format!("Could not install Patterm {version}: {error}"));
+                }
+                changed().await?;
+                return Err(refused(format!(
+                    "Could not install Patterm {version}: {error}"
+                )));
+            }
+        };
         let unit = format!(
             "patterm-update-{}",
             laravel::time::Timestamp::now().as_millisecond()
         );
-        let plan = installer_plan(install, version, self.supervised, &forwarded, &unit)
+        let plan = installer_plan(install, &staged, self.supervised, &forwarded, &unit)
             .map_err(refused)?;
         // Admitted in one step, so of two confirmations only one installs,
         // and only if the release it confirmed is still the one available.
@@ -937,7 +1043,7 @@ impl Updates {
             let current = inner
                 .manifest
                 .as_ref()
-                .map(|manifest| manifest.version.as_str());
+                .map(|signed| signed.manifest.version.as_str());
             if inner.status != UpdateStatus::Available || current != Some(version) {
                 return Err(refused(
                     "The available release changed. Review it, then update again.".to_owned(),
@@ -1026,25 +1132,88 @@ impl Updates {
     }
 }
 
-/// Why this install can't run its installer, if it can't.
+/// Why this install can't run its installer, if it can't. Only a Rust release
+/// that carries both the installer and the server verifier may update itself.
 fn installer_unavailable(install: &ReleaseInstall, supervised: bool) -> Option<String> {
-    match installer_plan(install, "0.0.0", supervised, &forwarded, "patterm-update") {
-        Err(reason) => Some(reason),
-        Ok(plan) if !plan.installer.exists() => Some(format!(
-            "This release package has no {}; update it with its installer.",
-            plan.installer
+    if install.platform != "linux" {
+        return Some("Update this server with its installer.".to_owned());
+    }
+    if !supervised {
+        return Some(
+            "This server is not running as the patterm service. Update it with install.sh --update."
+                .to_owned(),
+        );
+    }
+    if versions_home(&install.root).is_none() {
+        return Some("This server was not installed by the release installer.".to_owned());
+    }
+    let installer = install.root.join("scripts/install-release.sh");
+    if !installer.is_file() {
+        return Some(format!(
+            "This release package has no {}; update it with install.sh --update.",
+            installer
                 .file_name()
                 .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
-        )),
-        // install-release.sh fetches the manifest again, and without the
-        // legacy Node verifier or minisign it trusts that unsigned copy. It
-        // gets only a version, not the package digest checked here. Until
-        // the M8 installer verifies fail-closed against the approved
-        // version and digest, the owner updates from the command line.
-        Ok(_) => {
-            Some("Patterm can't update itself yet. Update it with install.sh --update.".to_owned())
-        }
+        ));
     }
+    if !install.root.join("target/release/patterm-server").is_file() {
+        return Some(
+            "This release package cannot verify an update. Update it with install.sh --update."
+                .to_owned(),
+        );
+    }
+    None
+}
+
+/// Writes the exact verified package and the signed manifest that approved it
+/// into a private directory. The installer consumes these paths, so a source
+/// path cannot be swapped between the check and the install.
+fn stage_verified(
+    data_dir: &Path,
+    verified: &VerifiedRelease,
+    signed: &SignedRelease,
+) -> Result<StagedRelease, String> {
+    let directory = data_dir.join("updates");
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| error.to_string())?;
+    let package = directory.join(&verified.file);
+    write_private(&package, &verified.archive)?;
+    let manifest = directory.join("manifest.json");
+    write_private(&manifest, &signed.body)?;
+    let signature = directory.join("manifest.json.minisig");
+    write_private(&signature, signed.signature.as_bytes())?;
+    Ok(StagedRelease {
+        version: verified.version.clone(),
+        sha256: verified.sha256.clone(),
+        package,
+        manifest,
+        signature,
+    })
+}
+
+fn write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Atomic::SeqCst)
+    ));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.map_err(|error| error.to_string())
 }
 
 /// This server's own variables, passed on to the installer.
@@ -1061,9 +1230,13 @@ async fn changed() -> laravel::Result<()> {
 }
 
 async fn request(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
+    request_bounded(url, accept, 1024 * 1024).await
+}
+
+async fn request_bounded(url: &str, accept: Option<&str>, limit: usize) -> Result<Vec<u8>, String> {
     let mut pending = client::get(url)
         .header("user-agent", "Patterm updater")
-        .total_timeout(30.seconds());
+        .timeout(30.seconds());
     if let Some(accept) = accept {
         pending = pending.accept(accept);
     }
@@ -1073,7 +1246,11 @@ async fn request(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
             url::Url::parse(url).map_or_else(|_| url.to_owned(), |url| url.path().to_owned());
         return Err(format!("{path} returned {}", response.status().as_u16()));
     }
-    Ok(response.bytes().to_vec())
+    let bytes = response.bytes().to_vec();
+    if bytes.len() > limit {
+        return Err(format!("{url} is larger than {limit} bytes"));
+    }
+    Ok(bytes)
 }
 
 async fn start_installer(plan: &InstallerPlan) -> Result<(), String> {
@@ -1420,6 +1597,60 @@ mod tests {
             )
             .expect_err("a different archive is refused"),
             "The archive's SHA-256 does not match the approved release digest"
+        );
+    }
+
+    #[test]
+    fn staging_keeps_the_exact_verified_bytes_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = tempfile::tempdir().expect("data");
+        let signed = SignedRelease {
+            manifest: ReleaseManifest {
+                version: "1.2.3".into(),
+                prerelease: false,
+                published_at: "2026-10-14T00:00:00Z".into(),
+                packages: BTreeMap::new(),
+            },
+            body: b"the signed manifest".to_vec(),
+            signature: "the signature".into(),
+            base: "https://releases.test/download/v1.2.3".into(),
+        };
+        let verified = VerifiedRelease {
+            version: "1.2.3".into(),
+            platform: "linux".into(),
+            arch: "x64".into(),
+            file: "patterm-1.2.3-linux-x64.tar.gz".into(),
+            sha256: "a".repeat(64),
+            archive: b"the archive bytes".to_vec(),
+        };
+        let staged = stage_verified(data.path(), &verified, &signed).expect("staged");
+        assert_eq!(
+            std::fs::read(&staged.package).expect("package"),
+            b"the archive bytes"
+        );
+        assert_eq!(
+            std::fs::read(&staged.manifest).expect("manifest"),
+            b"the signed manifest"
+        );
+        assert_eq!(
+            std::fs::read(&staged.signature).expect("signature"),
+            b"the signature"
+        );
+        assert_eq!(
+            std::fs::metadata(&staged.package)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(data.path().join("updates"))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
         );
     }
 }

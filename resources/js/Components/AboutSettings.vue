@@ -140,7 +140,7 @@ async function apply(): Promise<void> {
   applying.value = true;
   applyError.value = '';
   try {
-    const { quit, state } = await applyUpdate(confirmVersion.value, host);
+    const { quit, state } = await applyUpdate(confirmVersion.value, updates.value?.latest?.sha256 ?? '', host);
     if (host) updates.value = state;
     // The desktop quits like Quit Patterm; a helper installs and reopens it.
     // A paired host or server restarts itself while this window stays open.
