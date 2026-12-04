@@ -204,26 +204,28 @@ impl Redactor {
         false
     }
 
-    /// Whether cleanup adds or lengthens a confidential capture. Escapes or
-    /// whitespace outside a credential leave the slices equal; a delimiter
-    /// inside a token changes the capture and is withheld.
+    /// Whether every cleaned confidential capture maps back to one contiguous
+    /// raw run and exactly matches a raw pattern secret there. A capture joined
+    /// by removed ANSI/CONTROL bytes, or backed only by a same-valued match
+    /// elsewhere, is not proven.
     fn clean_preserves_captures(&self, raw: &str, clean: &str) -> bool {
+        let (mapped, runs) = crate::prose::clean_runs(raw);
+        if mapped != clean {
+            return false;
+        }
         let Ok(raw_spans) = pattern_spans(raw) else {
             return false;
         };
         let Ok(clean_spans) = pattern_spans(clean) else {
             return false;
         };
-        let mut raw_slices: Vec<&str> = raw_spans
-            .into_iter()
-            .map(|(start, end)| &raw[start..end])
-            .collect();
         for (start, end) in clean_spans {
-            let slice = &clean[start..end];
-            let Some(index) = raw_slices.iter().position(|existing| *existing == slice) else {
+            let Some((raw_start, raw_end)) = map_clean_span(&runs, start, end) else {
                 return false;
             };
-            raw_slices.swap_remove(index);
+            if !raw_spans.contains(&(raw_start, raw_end)) {
+                return false;
+            }
         }
         true
     }
@@ -476,6 +478,25 @@ fn pattern_match_spans(input: &str) -> Result<Vec<(usize, usize, usize, usize)>,
     }
     Ok(spans)
 }
+
+/// One cleaned range's exact raw coordinates, or none when it crosses a run
+/// boundary created by removed text.
+fn map_clean_span(
+    runs: &[(usize, usize, usize)],
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    let index = runs.partition_point(|(clean_start, _, len)| clean_start + len <= start);
+    let &(clean_start, raw_start, len) = runs.get(index)?;
+    if end > clean_start + len {
+        return None;
+    }
+    let offset = start - clean_start;
+    Some((raw_start + offset, raw_start + offset + end - start))
+}
+
+/// The longest eligible terminal proper prefix of a known value, as raw byte
+/// offsets into `input`.
 fn terminal_prefix(input: &str, known: &[String], minimum: usize) -> Option<(usize, usize)> {
     let length = js::len16(input);
     let mut longest = 0;
@@ -629,6 +650,19 @@ mod tests {
                 .redact_native(Some(adjacent), MESSAGE_TEXT_CAP)
                 .text,
             "\u{1b}[31m Authorization: Bearer [REDACTED]\u{1b}[0m"
+        );
+
+        // An OSC title or hyperlink can carry the same whole token while the
+        // visible text splits it; the removed occurrence must not stand in.
+        let osc_title = "\u{1b}]0;Authorization: Bearer QaRSyntheticFixtureRemainder\u{7} Authorization: Bearer QaR\u{1b}[31mSyntheticFixtureRemainder\u{1b}[0m";
+        assert_eq!(
+            known.redact_native(Some(osc_title), MESSAGE_TEXT_CAP).text,
+            REDACTED
+        );
+        let osc_link = "\u{1b}]8;;https://example.invalid/Authorization: Bearer QaRSyntheticFixtureRemainder\u{7} Authorization: Bearer QaR\u{1b}[31mSyntheticFixtureRemainder\u{1b}[0m";
+        assert_eq!(
+            known.redact_native(Some(osc_link), MESSAGE_TEXT_CAP).text,
+            REDACTED
         );
     }
 

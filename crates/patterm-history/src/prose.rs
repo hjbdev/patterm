@@ -136,6 +136,64 @@ pub(crate) fn clean(text: &str) -> String {
     js::trim(&CONTROL.replace_all(&stripped, "")).to_owned()
 }
 
+/// `clean` plus the ordered raw runs every kept byte came from. Each tuple is
+/// `(clean_start, raw_start, len)`; a cleaned range inside one run has exact
+/// raw coordinates, and a range crossing runs was joined by removed text.
+pub(crate) fn clean_runs(text: &str) -> (String, Vec<(usize, usize, usize)>) {
+    let mut removed: Vec<(usize, usize)> = Vec::new();
+    if text.contains(['\u{1b}', '\u{9b}']) {
+        removed.extend(
+            ANSI.find_iter(text)
+                .map(|found| (found.start(), found.end())),
+        );
+    }
+    removed.extend(
+        CONTROL
+            .find_iter(text)
+            .map(|found| (found.start(), found.end())),
+    );
+    removed.sort_unstable();
+    let mut raw_runs: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    for (start, end) in removed {
+        if start > at {
+            raw_runs.push((at, start));
+        }
+        at = at.max(end);
+    }
+    if at < text.len() {
+        raw_runs.push((at, text.len()));
+    }
+    let kept_len: usize = raw_runs.iter().map(|(start, end)| end - start).sum();
+    let mut kept = String::with_capacity(kept_len);
+    for &(start, end) in &raw_runs {
+        kept.push_str(&text[start..end]);
+    }
+    let trimmed = js::trim(&kept);
+    let (lead, end) = if kept.is_empty() {
+        (0, 0)
+    } else {
+        let lead = trimmed.as_ptr() as usize - kept.as_ptr() as usize;
+        (lead, lead + trimmed.len())
+    };
+    let mut runs = Vec::with_capacity(raw_runs.len());
+    let mut clean_at = 0;
+    for (raw_start, raw_end) in raw_runs {
+        let run_end = clean_at + raw_end - raw_start;
+        let from = clean_at.max(lead);
+        let to = run_end.min(end);
+        if from < to {
+            runs.push((from - lead, raw_start + from - clean_at, to - from));
+        }
+        clean_at = run_end;
+    }
+    debug_assert_eq!(
+        trimmed.len(),
+        runs.iter().map(|(_, _, len)| len).sum::<usize>()
+    );
+    (trimmed.to_owned(), runs)
+}
+
 /// A final boundary shape: mask the raw field first (vault values can contain
 /// controls), clean it, mask again so values joined by cleanup are caught,
 /// clip, then mask and cap the shaped value again.
@@ -261,5 +319,24 @@ mod tests {
     fn strips_escapes_and_controls() {
         let redactor = Redactor::default();
         assert_eq!(text(&redactor, " \u{1b}[31mred\u{1b}[0m\u{7} "), "red");
+    }
+
+    #[test]
+    fn clean_runs_track_raw_positions() {
+        let cases = [
+            "plain text",
+            " \u{1b}[31mred\u{1b}[0m\u{7} ",
+            "\u{1b}]0;title\u{7}visible",
+            "\u{1b}]8;;https://example.invalid/x\u{7} Bearer\u{1b}[31mTail\u{1b}[0m",
+        ];
+        for input in cases {
+            let (cleaned, runs) = clean_runs(input);
+            assert_eq!(cleaned, clean(input), "{input:?}");
+            assert_eq!(
+                runs.iter().map(|(_, _, len)| len).sum::<usize>(),
+                cleaned.len(),
+                "{input:?}"
+            );
+        }
     }
 }

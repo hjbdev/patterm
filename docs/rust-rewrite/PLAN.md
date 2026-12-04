@@ -390,10 +390,12 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   literal replacement. Any pattern whose full match, including a preserved
   structural prefix, overlaps a known value withholds that stored field; a
   known value that is exactly the whole secret portion keeps the ordinary mask
-  and prefix. Cleanup must not add or lengthen a confidential capture: when a
-  control changes text, every confidential slice from `clean(raw)` must match
-  one from the untouched raw, so a colour delimiter inside a token withholds
-  the field while escapes or whitespace outside it leave storage unchanged.
+  and prefix. Cleanup must not create a confidential capture: when a control
+  changes text, every cleaned capture must map back through the actual
+  ANSI/CONTROL/trim removals to one contiguous untouched raw range and exactly
+  match a raw capture there. A delimiter inside a token, or a removed OSC
+  occurrence elsewhere, withholds the field, while escapes or whitespace
+  outside the capture leave storage unchanged.
   The final check scans both rendered and cleaned-rendered text for an
   unmasked capture, treating only the fixed `[REDACTED]` placeholder as
   already masked. Ordinary pattern-only redaction is unchanged. Legacy

@@ -3153,6 +3153,18 @@ async fn auto_summary_native_import_redaction_order() {
                 "plain {prefix}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 and {prefix}\u{7}{cached}{suffix}"
             ),
         ),
+        (
+            "osc_title",
+            format!(
+                "\u{1b}]0;Authorization: Bearer QaR{suffix}\u{7} Authorization: Bearer QaR\u{1b}[31m{suffix}\u{1b}[0m"
+            ),
+        ),
+        (
+            "osc_link",
+            format!(
+                "\u{1b}]8;;https://example.invalid/Authorization: Bearer QaR{suffix}\u{7} Authorization: Bearer QaR\u{1b}[31m{suffix}\u{1b}[0m"
+            ),
+        ),
         ("plain", plain.to_owned()),
         ("plain_control", plain_control.clone()),
     ];
@@ -3209,7 +3221,7 @@ async fn auto_summary_native_import_redaction_order() {
         .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
         .await
         .expect("native import");
-    assert_eq!(outcome.totals.conversations_imported, 12);
+    assert_eq!(outcome.totals.conversations_imported, 14);
     let again = history
         .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
         .await
@@ -3239,6 +3251,8 @@ async fn auto_summary_native_import_redaction_order() {
             "historical_escape",
             "colour",
             "adjacent",
+            "osc_title",
+            "osc_link",
             "plain",
             "plain_control",
         ] {
