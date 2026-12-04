@@ -4,6 +4,7 @@
 import type { AgentCommand, AgentConfigure, AgentRestart, AgentRestarted, AgentConversation, AgentDelivery, AgentFormReply, AgentGoal, AgentPermissionReply, AgentQuestionReply, AgentQueueUpdate, AgentRequest, AgentSend, AgentSent, AgentTask, FilesQuery, TaskOutputQuery, WorktreeFile } from './generated/agents';
 import type { OlderPage } from './generated/conversation';
 import type { ApiError } from './generated/error';
+import type { LaunchAgent, LaunchedAgent } from './generated/agents';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
 import type { HarnessModelCatalog, HarnessPresetSettings, TranscriptImage } from './generated/harnesses';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
@@ -104,6 +105,8 @@ export const notificationsApi = {
 };
 
 export const harnessApi = {
+  // Launches an agent for the user; its first message goes once it's ready.
+  launch: (input: LaunchAgent) => apiRequest<LaunchedAgent>('POST', '/api/agents', input),
   presets: () => apiRequest<HarnessPresetSettings>('GET', '/api/settings/harness-presets'),
   updatePresets: (value: HarnessPresetSettings) => apiRequest<HarnessPresetSettings>('PUT', '/api/settings/harness-presets', value),
   models: () => apiRequest<HarnessModelCatalog>('GET', '/api/harnesses/models'),

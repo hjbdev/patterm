@@ -32,6 +32,8 @@ pub struct Request {
     pub bot_id: Option<String>,
     pub name: Option<String>,
     pub initial_prompt: Option<String>,
+    /// Uploads sent with the first prompt.
+    pub initial_attachments: Vec<patterm_protocol::agents::AgentAttachment>,
     pub resume: Option<Resume>,
 }
 
@@ -60,6 +62,13 @@ pub async fn start(request: Request) -> laravel::Result<Launched> {
     let executable = crate::harnesses::executable(harness)
         .await?
         .ok_or_else(|| unprocessable(format!("harness not available: {}", harness.as_str())))?;
+    // Checked before the launch, so a missing upload never leaves an agent
+    // behind. References need the agent's directory; attachments don't.
+    let (_, attachments) = if request.initial_attachments.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        super::files::resolve("", &[], &request.initial_attachments).await?
+    };
     let cwd = match request.cwd.clone() {
         Some(cwd) => cwd,
         None => directory(&request.project_id, request.worktree_id.as_deref()).await?,
@@ -96,12 +105,13 @@ pub async fn start(request: Request) -> laravel::Result<Launched> {
         .as_deref()
         .map(str::trim)
         .unwrap_or_default();
-    if !prompt.is_empty() {
+    if !prompt.is_empty() || !attachments.is_empty() {
         let sent = agents
             .send(
                 &launched.process_id,
                 Resolved {
                     text: prompt.to_owned(),
+                    attachments,
                     ..Resolved::default()
                 },
             )

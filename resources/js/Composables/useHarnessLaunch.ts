@@ -1,5 +1,6 @@
 import { computed, watchEffect } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { harnessApi } from '../api/client';
 import { harnessLaunches, type HarnessLaunchInput } from '../lib/harnessLaunches';
 import { useWorkbench } from './useWorkbench';
 
@@ -7,7 +8,7 @@ export function useHarnessLaunch() {
   const router = useRouter();
   const { refresh } = useWorkbench();
   function launchHarness(input: HarnessLaunchInput): void {
-    const launch = harnessLaunches.start(input, (args) => window.patterm.call('harness_launch', args));
+    const launch = harnessLaunches.start(input, harnessApi.launch);
     const from = router.currentRoute.value.fullPath;
     const opened = router.push({ name: 'launch', params: { projectId: input.projectId, launchId: launch.id } })
       .then((failure) => !failure, () => false);

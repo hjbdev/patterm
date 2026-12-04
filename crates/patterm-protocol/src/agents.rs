@@ -352,3 +352,72 @@ pub struct TaskOutputQuery {
 pub struct OlderQuery {
     pub cursor: String,
 }
+
+/// `POST /api/agents`: launch an Integrated agent for the user. A preset
+/// (by name or id), or a model and effort, chooses the model; without them
+/// the harness's default preset applies.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct LaunchAgent {
+    #[serde(default)]
+    #[ts(optional)]
+    pub harness: Option<crate::harnesses::HarnessId>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub model: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub service_tier: Option<String>,
+    pub project_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub worktree_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub name: Option<String>,
+    /// Sent as the agent's first message once it is ready.
+    #[serde(default)]
+    #[ts(optional)]
+    pub initial_prompt: Option<String>,
+    /// Uploaded files sent with the first message, at most 20.
+    #[serde(default)]
+    #[ts(as = "Option<Vec<AgentAttachment>>", optional)]
+    pub initial_attachments: Vec<AgentAttachment>,
+}
+
+/// The agent a launch started.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct LaunchedAgent {
+    pub session_id: String,
+    pub process_id: String,
+    pub harness: String,
+    pub name: String,
+}
+
+/// `patterm:agent:new`: a fresh conversation with an agent's harness,
+/// model and directory.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentNew {
+    pub process_id: String,
+    pub project_id: String,
+}
+
+/// The new agent, and the one it replaced when that one was idle and had
+/// no running children.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct AgentNewStarted {
+    pub session_id: String,
+    pub process_id: String,
+    pub harness: String,
+    pub name: String,
+    pub replaced_process_id: Option<String>,
+}
