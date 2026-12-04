@@ -16,6 +16,7 @@ pub mod launch;
 pub mod prompts;
 pub mod requests;
 pub mod socket;
+pub mod start;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

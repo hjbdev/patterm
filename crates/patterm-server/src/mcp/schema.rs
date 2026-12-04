@@ -111,6 +111,10 @@ fn optional(property: &mut Value) {
     if object.remove(NULLABLE).is_some_and(|marked| marked == true) {
         return;
     }
+    // `null` among an enum's values comes from the `Option` too.
+    if let Some(Value::Array(values)) = object.get_mut("enum") {
+        values.retain(|value| !value.is_null());
+    }
     if let Some(Value::Array(types)) = object.get_mut("type") {
         types.retain(|kind| kind != "null");
         if let [single] = types.as_slice() {
@@ -146,10 +150,6 @@ fn optional(property: &mut Value) {
                 object.insert(key.to_owned(), Value::Array(rest));
             }
         }
-    }
-    // `null` among an enum's values comes from the `Option` too.
-    if let Some(Value::Array(values)) = object.get_mut("enum") {
-        values.retain(|value| !value.is_null());
     }
 }
 
