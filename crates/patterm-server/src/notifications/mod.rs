@@ -295,22 +295,14 @@ pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Resul
         .map(|process| process.project_id.clone())
         .or_else(|| input.project_id.map(str::to_owned));
     // A snoozed project's notifications wait for its summary. System
-    // notices, such as that summary, are never held.
-    let held = input.source != NotificationSource::System
-        && match project_id.as_deref() {
-            Some(project_id) => project_snoozed(project_id).await?,
-            None => false,
-        };
-    let delivery = if level == DeliveryLevel::All
+    // notices, such as that summary, are never held. Whether it sleeps is
+    // read in the writer transaction below, so a wake can't release the
+    // project's holds between the decision and the write.
+    let may_hold = input.source != NotificationSource::System;
+    let delivers = level == DeliveryLevel::All
         && !child
         && !input.quiet
-        && !held
-        && urgency >= settings.minimum_urgency
-    {
-        NotificationDelivery::All
-    } else {
-        NotificationDelivery::InApp
-    };
+        && urgency >= settings.minimum_urgency;
     let dedupe_key = match input.dedupe {
         Dedupe::ByText => Some(default_dedupe_key(kind, &title, &text)),
         Dedupe::Off => None,
@@ -330,6 +322,16 @@ pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Resul
 
     let outcome = db::transaction(async |_| {
         let connection = db::connection(APP)?;
+        let held = may_hold
+            && match project_id.as_deref() {
+                Some(project_id) => project_snoozed(project_id).await?,
+                None => false,
+            };
+        let delivery = if delivers && !held {
+            NotificationDelivery::All
+        } else {
+            NotificationDelivery::InApp
+        };
         if let (Some(process), Some(key)) = (&process, &dedupe_key) {
             let existing = connection
                 .query(
@@ -833,8 +835,9 @@ struct UnreadRow {
 
 /// Whether `project_id` is snoozed now. A deadline that has passed but not
 /// yet woken counts as awake.
+/// On the writer, inside `raise`'s transaction.
 async fn project_snoozed(project_id: &str) -> laravel::Result<bool> {
-    let until: Option<Option<String>> = db::connection(APP_READ)?
+    let until: Option<Option<String>> = db::connection(APP)?
         .query("select snoozed_until from projects where id = ?")
         .bind(project_id)
         .scalar()
@@ -846,26 +849,26 @@ async fn project_snoozed(project_id: &str) -> laravel::Result<bool> {
 
 /// Ends a project's hold: its held notifications become ordinary unread
 /// ones. Returns how many were meant for the user; a child agent's records
-/// are for its parent.
+/// are for its parent. Call it in the writer transaction that clears the
+/// project's deadline, so a notice raised meanwhile is either released
+/// here or sees the project awake.
 pub async fn release_held(project_id: &str) -> laravel::Result<u64> {
-    db::connection(APP)?
-        .transaction(async |tx| {
-            let count: i64 = tx
-                .query(
-                    "select count(*) from notifications
-                     where project_id = ? and held = 1 and audience = 'user'",
-                )
-                .bind(project_id)
-                .scalar()
-                .await?
-                .unwrap_or_default();
-            tx.query("update notifications set held = 0 where project_id = ? and held = 1")
-                .bind(project_id)
-                .statement()
-                .await?;
-            Ok(u64::try_from(count).unwrap_or_default())
-        })
-        .await
+    let connection = db::connection(APP)?;
+    let count: i64 = connection
+        .query(
+            "select count(*) from notifications
+             where project_id = ? and held = 1 and audience = 'user'",
+        )
+        .bind(project_id)
+        .scalar()
+        .await?
+        .unwrap_or_default();
+    connection
+        .query("update notifications set held = 0 where project_id = ? and held = 1")
+        .bind(project_id)
+        .statement()
+        .await?;
+    Ok(u64::try_from(count).unwrap_or_default())
 }
 
 /// Unread, unresolved counts per process for tab and project indicators.
