@@ -85,6 +85,10 @@ const QUEUE_ROWS: i64 = 1000;
 const QUEUE_BYTES: i64 = 16 * 1024 * 1024;
 /// The worker's backoff after a failed head: 5 s, 15 s, then every 60 s.
 const RETRY_MS: [u64; 3] = [5_000, 15_000, 60_000];
+/// A head the other host keeps failing with a 5xx other than 503 settles
+/// `uncertain` after this many failures or this long, so the queue moves.
+const GIVE_UP_FAILURES: u32 = 10;
+const GIVE_UP_AFTER: Duration = Duration::from_secs(30 * 60);
 
 const NOT_AVAILABLE: &str = "Not available yet";
 
@@ -339,7 +343,11 @@ pub struct State {
 }
 
 struct Worker {
+    /// A new message or a connection; waits for a head to try.
     wake: Notify,
+    /// A new link generation, which may cut a retry's backoff short, but
+    /// not its floor. New messages never do.
+    reconnected: Notify,
     /// Bumped after each attempt, so a sender can wait for its outcome.
     progress: watch::Sender<u64>,
     /// The head failed and waits to be sent again, holding up the rest.
@@ -608,7 +616,9 @@ pub async fn start(peers: &Peers) -> laravel::Result<()> {
 
 /// Wakes the host's worker, on connect or a new message.
 pub fn wake(peers: &Peers, host_id: &str) {
-    worker(peers, host_id).wake.notify_one();
+    let worker = worker(peers, host_id);
+    worker.reconnected.notify_waiters();
+    worker.wake.notify_one();
 }
 
 /// The host's worker, started on first use.
@@ -619,6 +629,7 @@ fn worker(peers: &Peers, host_id: &str) -> Arc<Worker> {
     }
     let worker = Arc::new(Worker {
         wake: Notify::new(),
+        reconnected: Notify::new(),
         progress: watch::channel(0).0,
         stalled: AtomicBool::new(false),
     });
@@ -645,6 +656,8 @@ struct OutRow {
 /// fails on the link stays queued and is retried with the same ID.
 async fn work(peers: Peers, host_id: String, worker: Arc<Worker>) {
     let mut failures = 0usize;
+    // The head the other host keeps failing: its ID, how often and since.
+    let mut failing: Option<(String, u32, tokio::time::Instant)> = None;
     loop {
         if peers.is_stopping() {
             return;
@@ -671,11 +684,33 @@ async fn work(peers: Peers, host_id: String, worker: Arc<Worker>) {
             worker.wake.notified().await;
             continue;
         }
-        let settled = match attempt(&peers, &row).await {
-            Ok(settled) => settled,
+        let outcome = match attempt(&peers, &row).await {
+            Ok(outcome) => outcome,
             Err(error) => {
                 laravel::report(error);
-                false
+                Try::Again
+            }
+        };
+        let settled = match outcome {
+            Try::Settled => true,
+            Try::Again => false,
+            Try::Failed { status, message } => {
+                let (count, since) = match &mut failing {
+                    Some((id, count, since)) if *id == row.id => {
+                        *count += 1;
+                        (*count, *since)
+                    }
+                    _ => {
+                        let now = tokio::time::Instant::now();
+                        failing = Some((row.id.clone(), 1, now));
+                        (1, now)
+                    }
+                };
+                if count >= GIVE_UP_FAILURES || since.elapsed() >= GIVE_UP_AFTER {
+                    give_up(&peers, &row, status, &message).await
+                } else {
+                    false
+                }
             }
         };
         worker.stalled.store(!settled, Ordering::Relaxed);
@@ -684,11 +719,52 @@ async fn work(peers: Peers, host_id: String, worker: Arc<Worker>) {
             failures = 0;
             continue;
         }
-        let delay = RETRY_MS[failures.min(RETRY_MS.len() - 1)];
+        // Nothing cuts the floor short; a new link may cut the rest.
+        let delay = Duration::from_millis(RETRY_MS[failures.min(RETRY_MS.len() - 1)]);
+        let floor = Duration::from_millis(RETRY_MS[0]);
         failures += 1;
+        tokio::time::sleep(floor).await;
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(delay)) => {}
-            () = worker.wake.notified() => {}
+            () = tokio::time::sleep(delay.saturating_sub(floor)) => {}
+            () = worker.reconnected.notified() => {}
+        }
+    }
+}
+
+/// What one try of the head came to.
+enum Try {
+    /// It settled, or changed under the try.
+    Settled,
+    /// The link failed, or the other host was busy or unavailable: send it
+    /// again with the same ID.
+    Again,
+    /// The other host failed with a 5xx other than 503.
+    Failed { status: u16, message: String },
+}
+
+/// Settles a head the other host kept failing as `uncertain`, so the
+/// queue moves on. True if it settled.
+async fn give_up(peers: &Peers, row: &OutRow, status: u16, message: &str) -> bool {
+    let settled = async {
+        let name = peer_name(&row.host_id).await?;
+        let message: String = message.chars().take(500).collect();
+        let reason = format!(
+            "{name} kept failing to take the message (HTTP {status}: {message}). It may or may not have arrived."
+        );
+        settle(
+            peers,
+            row,
+            MessageStatus::Uncertain,
+            Some(&reason),
+            Some(&name),
+        )
+        .await
+    };
+    match settled.await {
+        Ok(()) => true,
+        Err(error) => {
+            laravel::report(error);
+            false
         }
     }
 }
@@ -712,14 +788,13 @@ struct MessageReply {
     error: Option<String>,
 }
 
-/// One try of the head. True when it settled or changed under it, false
-/// to retry it.
-async fn attempt(peers: &Peers, row: &OutRow) -> laravel::Result<bool> {
+/// One try of the head.
+async fn attempt(peers: &Peers, row: &OutRow) -> laravel::Result<Try> {
     let earlier = row.attempts;
     // The try goes out on this generation or not at all, so a message an
     // unpair settled never reaches the pairing that replaced it.
     let Some(generation) = peers.generation(&row.host_id) else {
-        return Ok(false);
+        return Ok(Try::Again);
     };
     let remote = match row.project_id.as_deref() {
         Some(project_id) => projects::remote_project(&row.host_id, project_id).await?,
@@ -733,7 +808,7 @@ async fn attempt(peers: &Peers, row: &OutRow) -> laravel::Result<bool> {
             MessageStatus::Uncertain
         };
         settle(peers, row, status, Some(reason), None).await?;
-        return Ok(true);
+        return Ok(Try::Settled);
     };
     // Counted only while it is still queued and linked: an unpair settles
     // queued messages and deletes the links in one transaction.
@@ -752,7 +827,7 @@ async fn attempt(peers: &Peers, row: &OutRow) -> laravel::Result<bool> {
         .rows_affected();
     if counted != 1 {
         // Settled or unlinked meanwhile; the next look at the head sees it.
-        return Ok(true);
+        return Ok(Try::Settled);
     }
     let reply = peers
         .request_via(
@@ -791,11 +866,20 @@ async fn attempt(peers: &Peers, row: &OutRow) -> laravel::Result<bool> {
         // The link failed, or the other host was busy or never started the
         // request: the message may be sent again, with the same ID.
         Err(PeerError::Closed | PeerError::Timeout | PeerError::NotConnected | PeerError::Busy) => {
-            return Ok(false);
+            return Ok(Try::Again);
         }
-        Err(PeerError::Remote { status, .. }) if status >= 500 => return Ok(false),
-        // A refusal is final. Only a first try is known not to have
-        // arrived.
+        // Unavailable, timed out or rate-limited there: it may be sent
+        // again, with the same ID, for as long as that lasts.
+        Err(PeerError::Remote {
+            status: 503 | 408 | 429,
+            ..
+        }) => return Ok(Try::Again),
+        Err(PeerError::Remote { status, message }) if status >= 500 => {
+            return Ok(Try::Failed { status, message });
+        }
+        // Any other refusal (validation, permission, a missing target or
+        // an ID conflict) is final: bounced when no earlier try could have
+        // delivered it, uncertain when one might have.
         Err(PeerError::Remote { message, .. }) => {
             let status = if earlier == 0 {
                 MessageStatus::Bounced
@@ -805,7 +889,7 @@ async fn attempt(peers: &Peers, row: &OutRow) -> laravel::Result<bool> {
             settle(peers, row, status, Some(&message), None).await?;
         }
     }
-    Ok(true)
+    Ok(Try::Settled)
 }
 
 /// Records an outcome, guarded on the message still being queued so a
@@ -850,17 +934,20 @@ async fn settle(
     Ok(())
 }
 
-/// The timeline row for a message that settled without being delivered.
-/// Run in the transaction that settled it.
+/// The timeline row for a message that settled without being delivered:
+/// `message.bounced`, or `message.uncertain` saying why it may not have
+/// arrived. Run in the transaction that settled it.
 async fn record_outcome(row: &OutRow, status: MessageStatus, reason: &str) -> laravel::Result<()> {
-    if status != MessageStatus::Bounced {
-        return Ok(());
-    }
+    let event_type = match status {
+        MessageStatus::Bounced => "message.bounced",
+        MessageStatus::Uncertain => "message.uncertain",
+        MessageStatus::Queued | MessageStatus::Delivered => return Ok(()),
+    };
     let Some(project_id) = row.project_id.as_deref() else {
         return Ok(());
     };
     TimelineEvent {
-        event_type: "message.bounced",
+        event_type,
         project_id: Some(project_id),
         session_id: None,
         process_id: Some(&row.from_process_id),
