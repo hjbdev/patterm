@@ -6,7 +6,7 @@ import type { NotificationListQuery, NotificationRead, NotificationResolve, Noti
 import type { CommandContext, RunCommand } from './api/generated/palette';
 import type { PushSubscribe, PushUnsubscribe } from './api/generated/push';
 import type { AppearanceSettings } from './api/generated/settings';
-import type { AutoSummarySettings } from './api/generated/autoSummaries';
+import type { AutoSummarySettingsPatch } from './api/client';
 import type { SetTimer } from './api/generated/timers';
 
 type ConnectionState = 'connecting' | 'connected' | 'disconnected';
@@ -312,7 +312,7 @@ function createBrowserApi(): Window['patterm'] {
     timerSet: (args) => api(timersApi.set(args as SetTimer)),
     appearanceSettings: () => api(settingsApi.appearance()),
     autoSummarySettings: () => api(settingsApi.autoSummaries()),
-    autoSummarySettingsUpdate: (value) => api(settingsApi.updateAutoSummaries(value as AutoSummarySettings)),
+    autoSummarySettingsUpdate: (value, changed) => api(settingsApi.updateAutoSummaries((changed ?? value) as AutoSummarySettingsPatch)),
     autoSummaryTest: (value) => rpc('patterm:settings:summaries:test', value),
     appearanceSettingsUpdate: (value) => api(settingsApi.updateAppearance(value as AppearanceSettings)),
     idleCompactionSettings: () => api(settingsApi.idleCompaction()),

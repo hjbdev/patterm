@@ -15,6 +15,7 @@ use patterm_protocol::auto_summaries::{
     SummaryProvider, SummaryProviderStatus,
 };
 use patterm_protocol::changes::ChangeTopic;
+use patterm_protocol::harnesses::HarnessId;
 
 use crate::database::{APP, APP_READ};
 use crate::events::DataChanged;
@@ -45,15 +46,9 @@ fn decode(stored: Option<String>) -> AutoSummarySettings {
 /// doing. Nothing summarises yet, so nothing is in flight.
 pub async fn status() -> laravel::Result<AutoSummaryStatus> {
     let settings = settings().await?;
-    let reader = db::connection(APP_READ)?;
     let mut providers = Vec::new();
     for provider in SummaryProvider::ALL {
-        let path: Option<String> = reader
-            .query(DISCOVERED)
-            .bind(provider.as_str())
-            .scalar()
-            .await?;
-        providers.push(availability(provider, path));
+        providers.push(availability(APP_READ, provider).await?);
     }
     Ok(AutoSummaryStatus {
         settings,
@@ -64,14 +59,15 @@ pub async fn status() -> laravel::Result<AutoSummaryStatus> {
     })
 }
 
-/// The executable the last discovery found for a provider.
-const DISCOVERED: &str = "select executable_path from harness_installations
-     where harness = ? and status = 'available' and trim(executable_path) != ''
-     order by last_checked_at desc limit 1";
-
-fn availability(provider: SummaryProvider, path: Option<String>) -> SummaryProviderStatus {
-    let available = path.is_some();
-    SummaryProviderStatus {
+/// Whether discovery found a provider's CLI, read on `connection`.
+async fn availability(
+    connection: &str,
+    provider: SummaryProvider,
+) -> laravel::Result<SummaryProviderStatus> {
+    let available = crate::harnesses::executable_on(connection, harness(provider))
+        .await?
+        .is_some();
+    Ok(SummaryProviderStatus {
         provider,
         available,
         reason: (!available).then(|| {
@@ -80,56 +76,58 @@ fn availability(provider: SummaryProvider, path: Option<String>) -> SummaryProvi
                 provider.label()
             )
         }),
+    })
+}
+
+fn harness(provider: SummaryProvider) -> HarnessId {
+    match provider {
+        SummaryProvider::Claude => HarnessId::Claude,
+        SummaryProvider::Codex => HarnessId::Codex,
+        SummaryProvider::Opencode => HarnessId::OpenCode,
     }
 }
 
-/// Changes the fields `patch` names and keeps the rest as stored now,
-/// through [`settings::modify`](crate::settings::modify), so two saves can't
-/// undo each other's fields. Turning summaries on needs the provider's CLI;
-/// turning titles off clears the titles summaries gave.
-///
-/// Availability is read before the merge, from the reader: it is discovery's
-/// state, not this setting's, and a CLI can vanish just after any check, so
-/// the runner checks again when it starts one.
+/// Changes the fields `patch` names and keeps the rest as stored now, so
+/// two saves can't undo each other's fields. Turning summaries on needs the
+/// provider's CLI; turning titles off clears the titles summaries gave. The
+/// setting, the availability check and the title clear share one writer
+/// transaction, and clients hear of each only once it commits.
 pub async fn update(patch: AutoSummarySettingsPatch) -> laravel::Result<AutoSummarySettings> {
-    let reader = db::connection(APP_READ)?;
-    let mut discovered = Vec::new();
-    for provider in SummaryProvider::ALL {
-        let path: Option<String> = reader
-            .query(DISCOVERED)
-            .bind(provider.as_str())
-            .scalar()
-            .await?;
-        discovered.push(availability(provider, path));
-    }
-    let mut refusal = None;
-    let (_, saved) = crate::settings::modify(|before: &AutoSummarySettings| {
-        match merged(before, patch, &discovered) {
-            Ok(after) => after,
-            Err(message) => {
+    let (before, saved, titles_cleared) = db::transaction(async |_| {
+        let mut refusal = None;
+        let (before, after) = crate::settings::modify_within(|before: &AutoSummarySettings| {
+            merged(before, patch).unwrap_or_else(|message| {
                 refusal = Some(message);
                 before.clone()
-            }
+            })
+        })
+        .await?;
+        if let Some(message) = refusal {
+            return Err(refused(message));
         }
+        if after.enabled
+            && let Some(reason) = availability(APP, after.provider).await?.reason
+        {
+            return Err(refused(reason));
+        }
+        let titles_cleared = !after.titles
+            && db::connection(APP)?
+                .query("update sessions set auto_title = null where auto_title is not null")
+                .statement()
+                .await?
+                .rows_affected()
+                > 0;
+        Ok((before, after, titles_cleared))
     })
     .await?;
-    if let Some(message) = refusal {
-        return Err(refused(message));
-    }
-    if !saved.titles {
-        let cleared = db::connection(APP)?
-            .query("update sessions set auto_title = null where auto_title is not null")
-            .statement()
-            .await?
-            .rows_affected();
-        if cleared > 0 {
-            titles_changed();
-            DataChanged {
-                topics: vec![ChangeTopic::Workbench],
-            }
-            .dispatch()
-            .await?;
+    crate::settings::announce_change(&before, &saved).await?;
+    if titles_cleared {
+        titles_changed();
+        DataChanged {
+            topics: vec![ChangeTopic::Workbench],
         }
+        .dispatch()
+        .await?;
     }
     Ok(saved)
 }
@@ -139,19 +137,9 @@ pub async fn update(patch: AutoSummarySettingsPatch) -> laravel::Result<AutoSumm
 fn merged(
     before: &AutoSummarySettings,
     patch: AutoSummarySettingsPatch,
-    discovered: &[SummaryProviderStatus],
 ) -> Result<AutoSummarySettings, String> {
     let base = before.clone().validated().unwrap_or_default();
-    let after = base.merge(patch).validated()?;
-    if after.enabled
-        && let Some(reason) = discovered
-            .iter()
-            .find(|status| status.provider == after.provider)
-            .and_then(|status| status.reason.clone())
-    {
-        return Err(reason);
-    }
-    Ok(after)
+    base.merge(patch).validated()
 }
 
 fn refused(message: String) -> laravel::Error {

@@ -82,6 +82,24 @@ const lastError = ref<string | null>(null);
 const testPassed = ref(false);
 let saved = '';
 let revision = 0;
+type Settings = ReturnType<typeof autoSummarySettingsInput.parse>;
+
+// The fields this panel changed since its last load or save, with model and
+// reasoning keyed per provider, so another panel's saves to other fields
+// survive this one.
+function changedFields(before: Settings, after: Settings): Record<string, unknown> {
+  const changed: Record<string, unknown> = {};
+  for (const key of Object.keys(after) as Array<keyof Settings>) {
+    const value: unknown = after[key];
+    const previous: unknown = before[key];
+    if (value && typeof value === 'object' && previous && typeof previous === 'object') {
+      const old = previous as Record<string, unknown>;
+      const fields = Object.entries(value).filter(([field, item]) => old[field] !== item);
+      if (fields.length) changed[key] = Object.fromEntries(fields);
+    } else if (value !== previous) changed[key] = value;
+  }
+  return changed;
+}
 const selectedProvider = computed(() => providers.value.find((item) => item.provider === draft.value.provider));
 const selectedAvailable = computed(() => selectedProvider.value?.available === true);
 const enableDisabled = computed(() => loading.value || busy.value || (!selectedAvailable.value && !draft.value.enabled));
@@ -162,10 +180,12 @@ async function save() {
   if (!saved || loading.value) return;
   if (JSON.stringify(draft.value) === saved) return;
   const payload = autoSummarySettingsInput.parse(draft.value);
+  const changed = changedFields(autoSummarySettingsInput.parse(JSON.parse(saved)), payload);
   const current = ++revision;
+  // A paired host may replace the whole value, so it gets all of it.
   const response = autoSummarySettingsInput.parse(await (host
     ? window.patterm.call('settings_summaries_update', payload, host)
-    : window.patterm.autoSummarySettingsUpdate(payload)));
+    : window.patterm.autoSummarySettingsUpdate(payload, changed)));
   // A newer change is already on its way; keep it rather than the older response.
   if (current !== revision) return;
   draft.value = response;

@@ -499,8 +499,15 @@ async fn auto_summary_settings_round_trip() {
             })
         );
         assert_eq!(before["title"], json!("Parser split"));
+        // A refused save writes nothing, titles included.
+        put(json!({ "titles": false, "provider": "claude" })).await.assert_status(422);
+        assert_eq!(session().await["title"], json!("Parser split"));
         put(json!({ "titles": false })).await.assert_ok();
         assert_eq!(session().await["title"], json!(null));
+        // Another panel's edit to a different field keeps titles off.
+        saved["titles"] = json!(false);
+        saved["intervalSeconds"] = json!(15);
+        put(json!({ "intervalSeconds": 15 })).await.assert_exact_json(&saved);
     })
     .await;
 }

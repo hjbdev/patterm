@@ -66,7 +66,9 @@ declare global {
       timerSet(args: unknown): Promise<unknown>;
       appearanceSettings(): Promise<unknown>;
       autoSummarySettings(): Promise<unknown>;
-      autoSummarySettingsUpdate(value: unknown): Promise<unknown>;
+      // `changed` holds only the edited fields; a server that merges them
+      // sends just those, one that replaces the whole value sends `value`.
+      autoSummarySettingsUpdate(value: unknown, changed?: unknown): Promise<unknown>;
       autoSummaryTest(value: unknown): Promise<unknown>;
       appearanceSettingsUpdate(settings: unknown): Promise<unknown>;
       // The browser runtime's typed route; the desktop app uses `call`.

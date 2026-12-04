@@ -62,6 +62,11 @@ export async function apiRequest<T>(method: 'GET' | 'PUT' | 'POST' | 'DELETE', p
   return payload as T;
 }
 
+// Any of the setting's fields; within models and reasoning, any provider's.
+export type AutoSummarySettingsPatch = {
+  [Key in keyof AutoSummarySettings]?: AutoSummarySettings[Key] extends object ? Partial<AutoSummarySettings[Key]> : AutoSummarySettings[Key];
+};
+
 export const settingsApi = {
   appearance: () => apiRequest<AppearanceSettings>('GET', '/api/settings/appearance'),
   updateAppearance: (value: AppearanceSettings) => apiRequest<AppearanceSettings>('PUT', '/api/settings/appearance', value),
@@ -69,9 +74,9 @@ export const settingsApi = {
   layout: () => apiRequest<WorkspaceLayout>('GET', '/api/settings/layout'),
   idleCompaction: () => apiRequest<IdleCompaction>('GET', '/api/settings/idle-compaction'),
   updateIdleCompaction: (value: IdleCompactionSettings) => apiRequest<IdleCompactionSettings>('PUT', '/api/settings/idle-compaction', value),
-  // A save changes only the fields it names; the panel sends them all.
   autoSummaries: () => apiRequest<AutoSummaryStatus>('GET', '/api/settings/auto-summaries'),
-  updateAutoSummaries: (value: AutoSummarySettings) => apiRequest<AutoSummarySettings>('PUT', '/api/settings/auto-summaries', value)
+  // Changes only the fields it names, keeping the rest as stored.
+  updateAutoSummaries: (changed: AutoSummarySettingsPatch) => apiRequest<AutoSummarySettings>('PUT', '/api/settings/auto-summaries', changed)
 };
 
 const project = (id: string) => `/api/projects/${encodeURIComponent(id)}`;

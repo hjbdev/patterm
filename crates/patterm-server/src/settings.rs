@@ -63,22 +63,35 @@ async fn read_on<S: Setting>(connection: &str) -> laravel::Result<S> {
 /// overwritten. Returns the value before and after; clients hear of it only
 /// when it changed. Call it outside any open `APP` transaction: nested, it
 /// commits only a savepoint, and clients would hear before the outer commit.
+/// Inside one, use [`modify_within`].
 pub async fn modify<S: Setting + PartialEq>(
     change: impl FnOnce(&S) -> S + Send,
 ) -> laravel::Result<(S, S)> {
-    let (before, after) = db::transaction(async |_| {
-        let before = read_on::<S>(APP).await?;
-        let after = change(&before);
-        if after != before {
-            store(S::KEY, &serde_json::to_string(&after)?).await?;
-        }
-        Ok((before, after))
-    })
-    .await?;
+    let (before, after) = db::transaction(async |_| modify_within(change).await).await?;
+    announce_change(&before, &after).await?;
+    Ok((before, after))
+}
+
+/// [`modify`] inside the caller's open `APP` transaction, for an action whose
+/// other writes must commit with the setting. Announces nothing: once the
+/// transaction commits, the caller calls [`announce_change`].
+pub async fn modify_within<S: Setting + PartialEq>(
+    change: impl FnOnce(&S) -> S + Send,
+) -> laravel::Result<(S, S)> {
+    let before = read_on::<S>(APP).await?;
+    let after = change(&before);
+    if after != before {
+        store(S::KEY, &serde_json::to_string(&after)?).await?;
+    }
+    Ok((before, after))
+}
+
+/// Tells clients a setting changed, when it did.
+pub async fn announce_change<S: Setting + PartialEq>(before: &S, after: &S) -> laravel::Result<()> {
     if after != before {
         announce(S::CHANGES).await?;
     }
-    Ok((before, after))
+    Ok(())
 }
 
 pub async fn update<S: Setting>(setting: S) -> laravel::Result<S> {
