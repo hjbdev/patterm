@@ -2,7 +2,8 @@ import { computed, onBeforeUnmount, reactive, ref, watch, type Ref } from 'vue';
 import { useWorkbench } from './useWorkbench';
 import { searchApi } from '../api/client';
 import { launchableHarnesses } from '../lib/harnesses';
-import { harnessPresets, latestQueryData, topicCall } from '../lib/serverQuery';
+import { harnessPresets, latestQueryData, topicCall, topicRead } from '../lib/serverQuery';
+import { historyApi } from '../api/client';
 import {
   conversationRows,
   paletteTimers,
@@ -154,7 +155,10 @@ export function usePaletteSources(options: { open: Ref<boolean>; projectId: Ref<
     const cached = latestQueryData<{ conversations?: ConversationRecord[] }>(['history_list', { project_id: projectId, limit: RECENT_CONVERSATIONS }]);
     if (cached?.conversations) conversations.value = cached.conversations;
     try {
-      const result = await topicCall<{ conversations?: ConversationRecord[] }>('history', 'history_list', { project_id: projectId, limit: RECENT_CONVERSATIONS });
+      const args = { project_id: projectId, limit: RECENT_CONVERSATIONS };
+      const result: { conversations?: ConversationRecord[] } = projectId.includes(':')
+        ? await topicCall('history', 'history_list', args)
+        : await topicRead('history', ['history_list', args], () => historyApi.list(projectId, { limit: RECENT_CONVERSATIONS }));
       if (token === conversationToken) conversations.value = result.conversations ?? [];
     } catch {
       // The palette still works without recent conversations.

@@ -6,6 +6,8 @@
 //! with a trained zstd dictionary, and the FTS5 index reads them back through
 //! the `history_text` function that every connection registers.
 
+#[cfg(test)]
+mod bindings;
 mod codec;
 mod families;
 mod import;
@@ -33,7 +35,9 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 use codec::Dictionaries;
 
-pub use families::{Families, FamiliesQuery, FamilyConversation, FamilyRoot, ParentLink};
+pub use families::{
+    Families, FamiliesQuery, FamilyConversation, FamilyHit, FamilyRoot, FamilySearch, ParentLink,
+};
 pub use import::{ImportReport, Selection, import};
 pub use ingest::{
     ImportInputs, ImportOutcome, ImportRequest, Progress, ResumeMark, Totals, Trigger,

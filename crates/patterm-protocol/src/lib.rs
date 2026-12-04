@@ -10,6 +10,7 @@ pub mod context;
 pub mod diffs;
 pub mod directories;
 pub mod error;
+pub mod history;
 pub mod mcp;
 pub mod palette;
 pub mod processes;

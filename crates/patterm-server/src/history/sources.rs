@@ -196,3 +196,17 @@ pub async fn session_states(project_id: &str) -> laravel::Result<Vec<SessionStat
         })
         .collect())
 }
+
+/// The CLI a project's session runs, for its images.
+pub async fn session_harness(
+    project_id: &str,
+    session_id: &str,
+) -> laravel::Result<Option<String>> {
+    let harness: Option<Option<String>> = db::connection(APP_READ)?
+        .query("select harness from sessions where id = ? and project_id = ?")
+        .bind(session_id)
+        .bind(project_id)
+        .scalar()
+        .await?;
+    Ok(harness.flatten())
+}

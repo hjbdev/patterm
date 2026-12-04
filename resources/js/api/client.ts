@@ -1,8 +1,11 @@
 // The typed client API. Request and response types come from Rust
-// (crates/patterm-protocol) through ./generated, which `mbx test -p
-// patterm-protocol` rewrites.
+// (crates/patterm-protocol, and crates/patterm-history for history records)
+// through ./generated, which `mbx test -p patterm-protocol -p
+// patterm-history --lib` rewrites.
 import type { ApiError } from './generated/error';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
+import type { ConversationList, ConversationPage, Families, FamilySearch, MediaData, MediaList } from './generated/history';
+import type { HistoryFamiliesQuery, HistoryListQuery, HistoryPageQuery, HistorySearchQuery, MediaQuery } from './generated/historyQueries';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
@@ -128,4 +131,15 @@ export const workbenchApi = {
 export const commandsApi = {
   list: (context: CommandContext) => apiRequest<CommandList>('GET', `/api/commands${query(context)}`),
   run: (input: RunCommand) => apiRequest<CommandResult>('POST', '/api/commands/run', input)
+};
+
+// This host's imported conversation history. A paired host's records keep
+// using its tools until pairing moves to the typed API.
+export const historyApi = {
+  list: (projectId: string, input: HistoryListQuery = {}) => apiRequest<ConversationList>('GET', `${project(projectId)}/history${query(input)}`),
+  families: (projectId: string, input: HistoryFamiliesQuery = {}) => apiRequest<Families>('GET', `${project(projectId)}/history/families${query(input)}`),
+  search: (projectId: string, input: HistorySearchQuery) => apiRequest<FamilySearch>('GET', `${project(projectId)}/history/search${query(input)}`),
+  conversation: (conversationId: string, input: HistoryPageQuery = {}) => apiRequest<ConversationPage>('GET', `/api/history/conversations/${id(conversationId)}${query(input)}`),
+  media: (projectId: string, input: MediaQuery = {}) => apiRequest<MediaList>('GET', `${project(projectId)}/media${query(input)}`),
+  mediaData: (projectId: string, sha256: string) => apiRequest<MediaData>('GET', `${project(projectId)}/media/${id(sha256)}`)
 };

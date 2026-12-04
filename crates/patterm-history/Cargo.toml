@@ -20,6 +20,7 @@ notify = { version = "8", default-features = false }
 patterm-llama = { workspace = true, optional = true }
 regex = { workspace = true }
 serde = { workspace = true }
+ts-rs = { workspace = true }
 # preserve_order: metadata is flattened for search in JSON.parse key order.
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = { workspace = true }
@@ -38,6 +39,9 @@ semantic = ["dep:patterm-llama"]
 [[test]]
 name = "semantic"
 required-features = ["semantic"]
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

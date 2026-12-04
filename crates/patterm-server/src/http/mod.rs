@@ -8,6 +8,7 @@ mod body;
 mod context;
 mod events;
 mod frontend;
+mod history;
 mod palette;
 mod processes;
 mod projects;
@@ -58,6 +59,7 @@ pub fn api_routes(route: &mut Router) {
         route.post("/access/password", session::change_password);
         settings::routes(route);
         projects::routes(route);
+        history::routes(route);
         processes::routes(route);
         workbench::routes(route);
         palette::routes(route);
