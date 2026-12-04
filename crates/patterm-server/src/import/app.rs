@@ -158,6 +158,27 @@ async fn count(connection: &mut SqliteConnection, text: &str) -> anyhow::Result<
     Ok(u64::try_from(count).unwrap_or(0))
 }
 
+/// The report expectation that proves the staged assistant_inbox
+/// AUTOINCREMENT high-water reached at least the source's.
+pub const ASSISTANT_INBOX_SEQUENCE_EXPECTATION: &str =
+    "assistant_inbox sequence at or above the source high-water";
+
+/// The source's assistant_inbox AUTOINCREMENT high-water. The table may be
+/// empty; sqlite_sequence still carries a deleted high row. A source without
+/// sqlite_sequence reports zero.
+pub async fn assistant_inbox_sequence(source: &mut SqliteConnection) -> anyhow::Result<i64> {
+    let sequence = sqlx::query_scalar::<_, i64>(
+        "select seq from sqlite_sequence where name = 'assistant_inbox'",
+    )
+    .fetch_optional(&mut *source)
+    .await;
+    match sequence {
+        Ok(seq) => Ok(seq.unwrap_or(0)),
+        Err(error) if error.to_string().contains("no such table") => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Hard Focus-source checks shared by fresh staging and authenticated reuse.
 /// They run before any copy or publication and return sanitised, count-only
 /// diagnostics.
@@ -695,16 +716,7 @@ impl<'a> Import<'a> {
     /// explicitly: an empty table or deleted high rows still reserves their
     /// old AUTOINCREMENT identities.
     async fn restore_assistant_inbox_sequence(&mut self) -> anyhow::Result<()> {
-        let source = sqlx::query_scalar::<_, i64>(
-            "select seq from sqlite_sequence where name = 'assistant_inbox'",
-        )
-        .fetch_optional(&mut *self.source)
-        .await;
-        let source = match source {
-            Ok(seq) => seq.unwrap_or(0),
-            Err(error) if error.to_string().contains("no such table") => 0,
-            Err(error) => return Err(error.into()),
-        };
+        let source = assistant_inbox_sequence(&mut *self.source).await?;
         patterm_staging::check_free(&self.database(), self.reserve, WRITE_HEADROOM)?;
         let target = self.target().await?;
         let mut tx = target.begin().await?;
@@ -739,7 +751,7 @@ impl<'a> Import<'a> {
         let expected = u64::try_from(source.max(0)).unwrap_or(0);
         let actual = u64::try_from(actual.max(0)).unwrap_or(0);
         self.report.expected_vs_actual.push(Expectation {
-            what: "assistant_inbox sequence at or above the source high-water".into(),
+            what: ASSISTANT_INBOX_SEQUENCE_EXPECTATION.into(),
             expected,
             actual: actual.min(expected),
         });

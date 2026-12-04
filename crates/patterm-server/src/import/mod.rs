@@ -215,6 +215,7 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
                         .with_context(|| {
                             format!("opening {} read-only", source.join("app.db").display())
                         })?;
+                let source_sequence = app::assistant_inbox_sequence(&mut source_db).await?;
                 let focus = app::focus_problems(&mut source_db).await?;
                 source_db.close().await?;
                 if !focus.is_empty() {
@@ -223,6 +224,36 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
                          Refusing to reuse this output; keep the source and report for inspection.",
                         focus.join("\n- ")
                     );
+                }
+                if source_sequence > 0 {
+                    // A prior Verified/Published output may predate the
+                    // assistant_inbox high-water carry. The stored report
+                    // must prove the Carry digest and its equal counts, and
+                    // its sequence expectation must cover the source.
+                    let outcome = report
+                        .tables
+                        .iter()
+                        .find(|outcome| outcome.table == "assistant_inbox")
+                        .filter(|outcome| {
+                            outcome.disposition == "Carry"
+                                && outcome.verified == "digest"
+                                && outcome.source_rows == outcome.target_rows
+                        });
+                    let expectation = report.expected_vs_actual.iter().find(|expectation| {
+                        expectation.what == app::ASSISTANT_INBOX_SEQUENCE_EXPECTATION
+                    });
+                    let source_sequence_u64 = u64::try_from(source_sequence).unwrap_or(u64::MAX);
+                    let covers = expectation.is_some_and(|expectation| {
+                        expectation.expected >= source_sequence_u64
+                            && expectation.actual >= source_sequence_u64
+                    });
+                    if outcome.is_none() || !covers {
+                        bail!(
+                            "the stored report doesn't prove the source's assistant_inbox \
+                             high-water ({source_sequence}); refusing to reuse it. \
+                             Use a fresh TARGET instead."
+                        );
+                    }
                 }
                 (verified.clone(), report)
             } else {

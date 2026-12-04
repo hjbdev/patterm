@@ -154,8 +154,12 @@ transform entry. Each seam is filled in as its owner lands. It takes the PLAN
 treatment from DISPOSITION and is verified the same way as every other table.
 The hard Focus source checks (ambiguous `assistant_inbox` claims and legacy
 `focusDigestId` held markers) run on fresh staging and again, under the source
-lock, when reusing an authenticated Verified or Published output. A report
-written before those checks cannot be reused to publish unsafe source data.
+lock, when reusing an authenticated Verified or Published output. Reuse also
+checks a nonzero source `assistant_inbox` sequence against the report's Carry
+digest, equal counts and its high-water expectation (`expected` and `actual`).
+A zero sequence keeps historical zero-water reports reusable. A report written
+before these checks cannot be reused to publish unsafe or under-seeded source
+data.
 The processes `auto_summary*` and `auto_status` columns and the auto-summary
 tables are carried now that their schema has merged.
 
