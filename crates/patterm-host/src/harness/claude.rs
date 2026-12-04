@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
-use patterm_harness::claude::projection::{ClaudeProjection, ClaudeSession};
+use patterm_harness::claude::projection::{
+    ClaudeProjection, ClaudeSession, ClaudeTaskLocation, read_task_output, task_root,
+};
 use patterm_harness::claude::{self, ClaudeDriver, ClaudeSetting, ClaudeSnapshot, UserContent};
 use patterm_harness::projection::{DeliveryStatus, ImageStore, OlderPage, Snapshot};
 use patterm_harness::{Delivery, FormAction, PermissionReply};
@@ -23,6 +25,7 @@ struct Claude {
     /// Stores prompt images so the user's row shows them by hash.
     images: Option<Mutex<ImageStore>>,
     native_id: String,
+    tasks: ClaudeTaskLocation,
     sink: Sink,
 }
 
@@ -36,6 +39,10 @@ pub(super) async fn start(
         config_dir: config_dir(&launch.env),
         cwd: launch.cwd.clone(),
         session_id: session_id.to_string(),
+    };
+    let tasks = ClaudeTaskLocation {
+        session: session.clone(),
+        task_root: task_root(env_var(&launch.env, "CLAUDE_CODE_TMPDIR").as_deref()),
     };
     let (driver, events) = ClaudeDriver::start(claude::ClaudeLaunch {
         executable: launch.executable,
@@ -58,6 +65,7 @@ pub(super) async fn start(
         projection: Mutex::new(ClaudeProjection::new(context.images.clone(), Some(session))),
         images: context.images.map(|dir| Mutex::new(ImageStore::new(dir))),
         native_id: session_id.to_string(),
+        tasks,
         sink: context.sink.clone(),
     });
     let pumped = Arc::downgrade(&live);
@@ -91,14 +99,15 @@ pub(super) async fn start(
 
 /// Where Claude keeps its own files: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
 fn config_dir(env: &[(String, String)]) -> PathBuf {
-    let var = |name: &str| {
-        env.iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| PathBuf::from(value))
-    };
-    var("CLAUDE_CONFIG_DIR")
-        .or_else(|| var("HOME").map(|home| home.join(".claude")))
+    env_var(env, "CLAUDE_CONFIG_DIR")
+        .or_else(|| env_var(env, "HOME").map(|home| home.join(".claude")))
         .unwrap_or_else(|| PathBuf::from(".claude"))
+}
+
+fn env_var(env: &[(String, String)], name: &str) -> Option<PathBuf> {
+    env.iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| PathBuf::from(value))
 }
 
 impl Claude {
@@ -238,6 +247,29 @@ impl Claude {
         driver.configure(setting).map_err(|error| error.to_string())
     }
 
+    async fn task_output(
+        &self,
+        task_id: &str,
+        since: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Value, String> {
+        // A workflow agent's ID names its run: `wf-agent:<run>:<agent>`.
+        let run_id = task_id
+            .strip_prefix("wf-agent:")
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(run, _)| run)
+            .filter(|run| {
+                (1..=128).contains(&run.len())
+                    && run
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            });
+        let live = lock(&self.projection).workflow(task_id, run_id).cloned();
+        read_task_output(&self.tasks, task_id, since, cursor, live)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     fn answer_form(
         &self,
         request_id: &str,
@@ -332,7 +364,14 @@ impl Live for Claude {
                     self.configure(&selector, &value).map(|()| json!({}))
                 }
                 Command::StopTask { task_id } => done(self.driver.get()?.stop_task(&task_id)),
-                Command::TaskOutput { .. } => Err("task output isn't available yet".into()),
+                Command::TaskOutput {
+                    task_id,
+                    since,
+                    cursor,
+                } => {
+                    self.task_output(&task_id, since.as_deref(), cursor.as_deref())
+                        .await
+                }
                 Command::Title { prompt } => {
                     let title = self.driver.get()?.title(&prompt).await;
                     Ok(json!({ "title": title }))

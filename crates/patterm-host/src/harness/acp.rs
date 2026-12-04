@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
-use patterm_harness::acp::projection::AcpProjection;
+use patterm_harness::acp::projection::{AcpProjection, read_task_output};
 use patterm_harness::acp::{
     self, AcpDriver, AcpError, AcpSetting, AcpSnapshot, AcpStatus, ContentBlock, McpPolicy,
 };
@@ -21,6 +21,8 @@ struct Agy {
     driver: Held,
     projection: Mutex<AcpProjection>,
     images: Option<Mutex<ImageStore>>,
+    /// agy's own session store, where task transcripts live.
+    brain: std::path::PathBuf,
     sink: Sink,
 }
 
@@ -40,6 +42,7 @@ pub(super) async fn start(
                 .map(str::to_owned)
         })
         .collect();
+    let brain = launch.brain.clone();
     let (driver, events) = AcpDriver::start(acp::AcpLaunch {
         executable: launch.executable,
         cwd: launch.cwd,
@@ -59,6 +62,7 @@ pub(super) async fn start(
         driver: Held::new(driver),
         projection: Mutex::new(AcpProjection::new(context.images.clone(), servers)),
         images: context.images.map(|dir| Mutex::new(ImageStore::new(dir))),
+        brain,
         sink: context.sink.clone(),
     });
     let (pumped, flushed) = (Arc::downgrade(&live), Arc::downgrade(&live));
@@ -365,7 +369,17 @@ impl Live for Agy {
                     let task_id = task_id.strip_prefix("tool:").unwrap_or(&task_id);
                     done(self.driver.get()?.stop_task(task_id))
                 }
-                Command::TaskOutput { .. } => Err("task output isn't available yet".into()),
+                Command::TaskOutput {
+                    task_id,
+                    since,
+                    cursor,
+                } => {
+                    let driver = self.driver.get()?;
+                    let query = lock(&self.projection).task_query(&driver, &self.brain, &task_id);
+                    read_task_output(query, &task_id, since.as_deref(), cursor.as_deref())
+                        .await
+                        .map_err(|error| error.to_string())
+                }
                 Command::Title { .. } => {
                     Ok(json!({ "title": self.snapshot_of_driver()?.controls.title }))
                 }
