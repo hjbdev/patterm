@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use laravel::db;
+use laravel::db::{self, AnyTransaction};
 use laravel::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harness_host::{
@@ -392,6 +392,10 @@ async fn register(plan: &Plan, identity: &str, name: &str) -> laravel::Result<Re
             )
             .statement()
             .await?;
+            if let Some(resume) = &plan.resume {
+                inherit(tx, &session_id, plan, &resume.resume_id, resume.source_session_id.as_deref())
+                    .await?;
+            }
             if plan.replacing.is_none() {
                 TimelineEvent {
                     event_type: "process.started",
@@ -437,6 +441,156 @@ async fn register(plan: &Plan, identity: &str, name: &str) -> laravel::Result<Re
         process_id,
         session_id,
     })
+}
+
+/// Links a session can hold, as `session_worktrees` allows.
+const SESSION_WORKTREE_LIMIT: &str = "10";
+
+/// A resumed conversation's new session takes over its predecessor's
+/// context (TypeScript `SessionContextService.inherit`): links, scratchpads,
+/// worktree links and open todo assignments. Runs inside registration's
+/// transaction, after the new row exists.
+async fn inherit(
+    tx: &mut AnyTransaction<'_>,
+    session_id: &str,
+    plan: &Plan,
+    resume_id: &str,
+    source: Option<&str>,
+) -> laravel::Result<()> {
+    let project_id = plan.project_id.as_str();
+    let predecessor: Option<String> = tx
+        .query(
+            "select id from sessions
+             where project_id = ? and harness = ? and resume_id = ? and id != ?
+               and (? is null or id = ?)
+             order by started_at desc, rowid desc limit 1",
+        )
+        .bind(project_id)
+        .bind(&plan.harness)
+        .bind(resume_id)
+        .bind(session_id)
+        .bind(source)
+        .bind(source)
+        .scalar()
+        .await?;
+    let Some(predecessor) = predecessor else {
+        if source.is_some() {
+            return Err(laravel::abort_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Resume source does not match this project and native conversation",
+            ));
+        }
+        return Ok(());
+    };
+    let statements: [(&str, Vec<&str>); 6] = [
+        (
+            "update sessions set resumed_from_session_id = ? where id = ?",
+            vec![&predecessor, session_id],
+        ),
+        // A resumed conversation keeps its generated title until the next
+        // one replaces it.
+        (
+            "update sessions set auto_title = (select auto_title from sessions where id = ?)
+             where id = ? and auto_title is null",
+            vec![&predecessor, session_id],
+        ),
+        (
+            "insert or ignore into session_references (session_id, reference_id)
+             select ?, a.reference_id from session_references a
+             join external_references r on r.id = a.reference_id
+             where a.session_id = ? and r.project_id = ?",
+            vec![session_id, &predecessor, project_id],
+        ),
+        (
+            "insert or ignore into session_scratchpads (session_id, scratchpad_id)
+             select ?, a.scratchpad_id from session_scratchpads a
+             join scratchpads s on s.id = a.scratchpad_id
+             where a.session_id = ? and s.project_id = ?",
+            vec![session_id, &predecessor, project_id],
+        ),
+        // Keep link order. The new session's own worktree is never a link.
+        // A conversation that moved worktrees keeps the one it worked in
+        // before, within the link limit.
+        (
+            "insert or ignore into session_worktrees (session_id, worktree_id, created_at)
+             select ?, p.worktree_id, p.started_at from sessions p
+             join worktrees w on w.id = p.worktree_id
+             where p.id = ? and w.project_id = ?
+               and p.worktree_id is not (select worktree_id from sessions where id = ?)
+               and (select count(*) from session_worktrees a where a.session_id = p.id
+                 and a.worktree_id is not (select worktree_id from sessions where id = ?))
+                 < cast(? as integer)",
+            vec![
+                session_id,
+                &predecessor,
+                project_id,
+                session_id,
+                session_id,
+                SESSION_WORKTREE_LIMIT,
+            ],
+        ),
+        (
+            "insert or ignore into session_worktrees (session_id, worktree_id, created_at)
+             select ?, a.worktree_id, a.created_at from session_worktrees a
+             join worktrees w on w.id = a.worktree_id
+             where a.session_id = ? and w.project_id = ?
+               and a.worktree_id is not (select worktree_id from sessions where id = ?)
+             order by a.created_at, a.rowid",
+            vec![session_id, &predecessor, project_id, session_id],
+        ),
+    ];
+    for (sql, binds) in statements {
+        let mut query = tx.query(sql);
+        for bind in binds {
+            query = query.bind(bind);
+        }
+        query.statement().await?;
+    }
+    #[derive(db::FromRow)]
+    struct Assignment {
+        todo_id: String,
+    }
+    let assignments = tx
+        .query(
+            "select a.todo_id from todo_assignments a join todos t on t.id = a.todo_id
+             where a.session_id = ? and t.project_id = ? and t.status != 'completed'",
+        )
+        .bind(&predecessor)
+        .bind(project_id)
+        .select_as::<Assignment>()
+        .await?;
+    for assignment in assignments {
+        tx.query(
+            "update todo_assignments set assignee_id = ?, session_id = ?
+             where todo_id = ? and session_id = ?",
+        )
+        .bind(session_id)
+        .bind(session_id)
+        .bind(&assignment.todo_id)
+        .bind(&predecessor)
+        .statement()
+        .await?;
+        tx.query("update todos set revision = revision + 1, updated_at = ? where id = ?")
+            .bind(now_iso())
+            .bind(&assignment.todo_id)
+            .statement()
+            .await?;
+        TimelineEvent {
+            event_type: "todo.assignment_transferred",
+            project_id: Some(project_id),
+            session_id: Some(session_id),
+            process_id: None,
+            actor: &system(),
+            metadata: json!({
+                "todo_id": assignment.todo_id,
+                "from_session_id": predecessor,
+                "to_session_id": session_id,
+            }),
+        }
+        .append()
+        .await?;
+    }
+    Ok(())
 }
 
 /// The harness took the session: its native ID is the one to resume.
