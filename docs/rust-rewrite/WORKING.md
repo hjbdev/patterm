@@ -71,10 +71,12 @@ commit, search the staged diff for `/home/`, `harry`, `@`, `ts.net`, `sk-` and
   shares compiled work across worktrees.
 - Several agents share 12 cores and one disk. Build with `CARGO_BUILD_JOBS=4`
   and `CARGO_INCREMENTAL=0`.
-- Run `df -h /` before any large build, download or write. Below 15 GB free,
-  stop and report `blocked`: the live server writes to the same disk.
-- When your task ends, delete build output and scratch data you created
-  outside mbx's store.
+- Run `df -h /` before any large build, download or write. Below 20 GB free,
+  run `mbx gc`, which keeps active builds' state. If that leaves less than
+  15 GB, stop and report `blocked`: the live server writes to the same disk.
+- When your task ends, or a probe finishes, delete build output and scratch
+  data you created outside mbx's store, including anything under `/tmp`.
+  Delete anything derived from live data at once.
 
 ## Live data and services
 
