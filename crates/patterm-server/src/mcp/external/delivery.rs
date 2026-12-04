@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use patterm_mcp_client::{ServerConfig, Transport};
+use patterm_protocol::harness_host::CodexHeadersHelper;
 use serde_json::{Map, Value, json};
 
 /// A public marker, never a credential. Supplying a bearer turns off Codex's
@@ -225,8 +226,11 @@ impl CodexNative {
 
 /// Codex's `-c` overrides. They reach `ps` and Patterm's process records,
 /// so nothing here is secret: a local server with environment runs through
-/// `--mcp-exec`, which fetches it from Patterm, and the helper reads the
-/// socket and identity file's path from app-server's environment by name.
+/// `--mcp-exec`, which fetches it from Patterm, and reads the socket and
+/// identity file's path from app-server's environment, which `env_vars`
+/// names. An HTTP server's header helper gets neither: Codex runs it with
+/// only `HOME` and `PATH`, so its command names the socket here and the
+/// host adds the identity file, which it picks, as [`CodexHeadersHelper`].
 /// `enabled = true` wins over a same-named native entry that is turned
 /// off. A native entry with the other transport would merge `command` and
 /// `url` field by field, so Patterm's server goes under `patterm_<name>`.
@@ -234,15 +238,13 @@ pub fn codex_overrides(
     servers: &[ServerConfig],
     shim: &Shim,
     proxy: Option<&str>,
+    socket: &str,
     native: &CodexNative,
-) -> Result<Vec<String>, String> {
-    // The helpers inherit app-server's environment, which holds the socket
-    // and the identity file the host wrote; only names reach the arguments.
+) -> Result<(Vec<String>, Vec<CodexHeadersHelper>), String> {
+    // `--mcp-exec` inherits app-server's environment, which holds the socket
+    // and the identity file the host wrote; only their names are passed.
     let inherited: Vec<String> = shim.env.keys().cloned().collect();
-    let shim = &Shim {
-        command: shim.command.clone(),
-        env: BTreeMap::new(),
-    };
+    let mut helpers = Vec::new();
     let mut used: BTreeSet<String> = std::iter::once("patterm".to_owned())
         .chain(servers.iter().map(|server| server.name.clone()))
         .chain(native.names.iter().cloned())
@@ -273,11 +275,15 @@ pub fn codex_overrides(
                         "{key}.bearer_token_env_var={}",
                         toml_string(CODEX_PROXY_ENV.0)
                     ),
-                    format!(
-                        "{key}.http_headers_helper={}",
-                        toml_string(&shim.headers_helper(&server.id))
-                    ),
                 ]);
+                helpers.push(CodexHeadersHelper {
+                    command: [shim.command.clone()]
+                        .into_iter()
+                        .chain(shim.args(Mode::ProxyHeaders, &server.id))
+                        .chain(["--socket".to_owned(), socket.to_owned()])
+                        .collect(),
+                    key,
+                });
             }
             Transport::Stdio { command, args, env } if env.is_empty() => overrides.extend([
                 format!("{key}.command={}", toml_string(command)),
@@ -295,7 +301,7 @@ pub fn codex_overrides(
             ]),
         }
     }
-    Ok(overrides)
+    Ok((overrides, helpers))
 }
 
 fn unique_name(name: &str, used: &mut BTreeSet<String>) -> String {
@@ -435,6 +441,7 @@ pub enum LaunchEntries {
     Codex {
         overrides: Vec<String>,
         env: Vec<(String, String)>,
+        headers_helpers: Vec<CodexHeadersHelper>,
     },
     /// `OpenCodeLaunch.mcp_servers`. The host adds the bridge token to
     /// entries that run the helper.
@@ -494,10 +501,12 @@ pub async fn launch_entries(
                     (IDENTITY_FILE.to_owned(), String::new()),
                 ]),
             };
-            let overrides = codex_overrides(&servers, &shim, proxy.as_deref(), &native)
-                .map_err(crate::mcp::refused)?;
+            let (overrides, headers_helpers) =
+                codex_overrides(&servers, &shim, proxy.as_deref(), &socket, &native)
+                    .map_err(crate::mcp::refused)?;
             LaunchEntries::Codex {
                 overrides,
+                headers_helpers,
                 env: vec![(CODEX_PROXY_ENV.0.to_owned(), CODEX_PROXY_ENV.1.to_owned())],
             }
         }

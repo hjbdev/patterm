@@ -793,10 +793,31 @@ fn attach_auth(
 
 // --- One-shot modes ---
 
+/// `SERVER_ID [--socket PATH] [--identity-file PATH]`. The flags win over
+/// the environment, for harnesses that run the helper without it, such as
+/// Codex, which passes only `HOME` and `PATH`.
 fn run_print_headers(cfg: &EnvConfig, op: &str, args: &[String]) -> Result<()> {
-    let server_id = args
-        .first()
+    let (server_id, flags) = args
+        .split_first()
         .ok_or_else(|| anyhow!("missing MCP server ID"))?;
+    let mut cfg = cfg.clone();
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        let value = flags
+            .next()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--socket" => cfg.socket_path = value.clone(),
+            "--identity-file" => {
+                let identity = read_identity_file(Path::new(value))
+                    .with_context(|| format!("could not read the identity file {value}"))?;
+                cfg.identity = Some(identity).filter(|identity| !identity.is_empty());
+            }
+            other => bail!("unknown option {other}"),
+        }
+    }
+    let cfg = &cfg;
     let sock = PersistentSocket::new(cfg.socket_path.clone(), None);
     let mut req = Map::new();
     req.insert("op".to_string(), json!(op));

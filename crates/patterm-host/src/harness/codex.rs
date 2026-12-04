@@ -16,6 +16,38 @@ use serde_json::{Map, Value, json};
 use super::common::{Held, contains_plain_path, quoted_path, replace_reference_token};
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
+/// An HTTP MCP server's `http_headers_helper` override. Codex runs it
+/// through `sh -c` with only `HOME` and `PATH`, so the identity file's path
+/// goes in the command; it is a path, not the identity.
+fn headers_helper(helper: &harness_host::CodexHeadersHelper, identity_file: &str) -> String {
+    let command = helper
+        .command
+        .iter()
+        .map(String::as_str)
+        .chain(["--identity-file", identity_file])
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join(" ");
+    // TOML basic strings take JSON's escapes.
+    format!(
+        "{}.http_headers_helper={}",
+        helper.key,
+        Value::String(command)
+    )
+}
+
+fn shell_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+    if plain {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+}
+
 struct Codex {
     driver: Held<CodexDriver>,
     /// Async, since seeding and refreshing read app-server while holding it.
@@ -31,20 +63,25 @@ pub(super) async fn start(
     launch: harness_host::CodexLaunch,
     context: Context,
 ) -> Result<Arc<dyn Live>, String> {
+    let identity_file = codex::identity_file(&context.dir)
+        .to_string_lossy()
+        .into_owned();
     let mut env = launch.env;
     env.retain(|(key, _)| key != "PATTERM_MCP_IDENTITY_FILE");
-    env.push((
-        "PATTERM_MCP_IDENTITY_FILE".into(),
-        codex::identity_file(&context.dir)
-            .to_string_lossy()
-            .into_owned(),
-    ));
+    env.push(("PATTERM_MCP_IDENTITY_FILE".into(), identity_file.clone()));
+    let mut config = launch.config;
+    config.extend(
+        launch
+            .headers_helpers
+            .iter()
+            .map(|helper| headers_helper(helper, &identity_file)),
+    );
     let (driver, events) = CodexDriver::start(codex::CodexLaunch {
         executable: launch.executable,
         cwd: launch.cwd,
         env,
         runtime_dir: context.dir.clone(),
-        config: launch.config,
+        config,
         identity: launch.identity,
         resume_id: launch.resume_id,
         context: launch.context,

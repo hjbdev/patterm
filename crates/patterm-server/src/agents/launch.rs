@@ -279,19 +279,23 @@ fn assemble(
             let mut env = env;
             env.extend(helper.codex_env());
             let mut config = helper.codex_config();
+            let mut headers_helpers = Vec::new();
             if let LaunchEntries::Codex {
                 overrides,
                 env: server_env,
+                headers_helpers: helpers,
             } = external
             {
                 config.extend(overrides);
                 env.extend(server_env);
+                headers_helpers = helpers;
             }
             Launch::Codex(CodexLaunch {
                 executable: plan.executable.clone(),
                 cwd,
                 env,
                 config,
+                headers_helpers,
                 identity: Some(identity.to_owned()),
                 resume_id,
                 context,

@@ -168,6 +168,17 @@ pub struct ClaudeLaunch {
     pub effort: Option<String>,
 }
 
+/// One HTTP MCP server's header helper, before the host names the identity
+/// file in it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodexHeadersHelper {
+    /// The server's `-c` key, such as `mcp_servers.docs`.
+    pub key: String,
+    /// The helper's argv: Patterm's shim, its mode, the server's ID and the
+    /// socket. Paths and IDs only, since it reaches `ps`.
+    pub command: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodexLaunch {
     pub executable: PathBuf,
@@ -175,6 +186,13 @@ pub struct CodexLaunch {
     /// Patterm's launch metadata only; see `codex::CodexLaunch::config`.
     pub env: Vec<(String, String)>,
     pub config: Vec<String>,
+    /// Header helpers for HTTP MCP servers. Codex runs a helper with only
+    /// `HOME` and `PATH`, so it can't read the identity file's path from
+    /// app-server's environment; the host, which picks that path, appends
+    /// `--identity-file <path>` to each command and sets it as
+    /// `<key>.http_headers_helper`.
+    #[serde(default)]
+    pub headers_helpers: Vec<CodexHeadersHelper>,
     pub identity: Option<String>,
     pub resume_id: Option<String>,
     pub context: String,
