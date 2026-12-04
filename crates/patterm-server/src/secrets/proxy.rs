@@ -449,6 +449,27 @@ impl Forwarder {
         };
         let guard = AbortOnDrop(watch.abort_handle());
         let upload = if let Some(upload) = upload {
+            // hyper stops reading a body once it has the bytes its
+            // Content-Length declared, so the upload is finished when they
+            // have all gone, or at the end of a chunked one.
+            let declared = parts
+                .headers
+                .get("content-length")
+                .and_then(|length| length.to_str().ok())
+                .and_then(|length| length.trim().parse::<u64>().ok());
+            if declared == Some(0) {
+                finished.store(true, Ordering::Release);
+            }
+            let counted = Arc::clone(&finished);
+            let mut sent: u64 = 0;
+            let upload = upload.inspect(move |chunk| {
+                if let Ok(bytes) = chunk {
+                    sent += bytes.len() as u64;
+                    if declared.is_some_and(|declared| sent >= declared) {
+                        counted.store(true, Ordering::Release);
+                    }
+                }
+            });
             let done = Arc::clone(&finished);
             let tail = futures_util::stream::once(async move {
                 done.store(true, Ordering::Release);
