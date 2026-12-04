@@ -305,29 +305,20 @@ impl Relay<'_> {
             serde_json::from_value(args.clone()).map_err(|error| error.to_string())?;
         let process_id = request.process_id;
         let sockets = &caller.sockets;
-        let generation = self
-            .peers
-            .generation(self.host_id)
-            .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
-        if !self.current(generation) {
-            return Err(PeerError::Closed.message(self.name));
-        }
         if !request.subscribed {
-            sockets.unsubscribe(caller.client, &process_id);
-            if !sockets.subscribed(&process_id) {
-                conversations::forget(self.peers, &process_id);
+            // Local membership goes first: an offline or replaced link must
+            // not leave a subscriber that reconnects later. The owning host
+            // decides control; this branch never hands it to another viewer.
+            let released = conversations::leave(self.peers, caller.client, &process_id);
+            if released && let Some(generation) = self.peers.generation(self.host_id) {
                 let _ = self
-                    .send_conversation(self.view.unqualify_id(&process_id), false, None)
+                    .send_conversation_on(
+                        generation,
+                        self.view.unqualify_id(&process_id),
+                        false,
+                        None,
+                    )
                     .await;
-            } else if sockets.controller(&process_id).is_none() {
-                let current = || self.current(generation);
-                if let Some((_, next)) = sockets
-                    .subscribed_with_prefix(&process_id)
-                    .into_iter()
-                    .next()
-                {
-                    sockets.grant_remote(next, &process_id, true, current);
-                }
             }
             return serde_json::to_value(AgentSubscribed {
                 controlling: false,
@@ -335,6 +326,13 @@ impl Relay<'_> {
                 snapshot_error: None,
             })
             .map_err(|error| error.to_string());
+        }
+        let generation = self
+            .peers
+            .generation(self.host_id)
+            .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
+        if !self.current(generation) {
+            return Err(PeerError::Closed.message(self.name));
         }
         let added = sockets
             .subscribe_remote(caller.client, &process_id, || self.current(generation))
@@ -376,6 +374,17 @@ impl Relay<'_> {
             .peers
             .generation(self.host_id)
             .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
+        self.send_conversation_on(generation, process_id, subscribed, snapshot)
+            .await
+    }
+
+    async fn send_conversation_on(
+        &self,
+        generation: u64,
+        process_id: String,
+        subscribed: bool,
+        snapshot: Option<bool>,
+    ) -> Result<Value, String> {
         let mut params = json!({ "process_id": process_id, "subscribed": subscribed });
         if let Some(snapshot) = snapshot {
             params["snapshot"] = Value::Bool(snapshot);

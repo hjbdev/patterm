@@ -1357,13 +1357,14 @@ impl Peers {
         let deadline = at + timeout;
         // Socket operations for one process run in arrival order: each
         // waits for the one before it, before taking a running place, so a
-        // lane can't hold every place while its head waits for one.
+        // lane can't hold every place while its head waits for one. An
+        // interrupt has its own lane, as the local socket gives it.
         let turn = (method == "client.socket")
-            .then(|| params.as_ref().and_then(crate::relay::lane_process))
+            .then(|| params.as_ref().and_then(crate::relay::lane_key))
             .flatten()
-            .map(|process_id| {
+            .map(|lane| {
                 let (done, next) = watch::channel(());
-                let key = (link.host_id.clone(), link.generation, process_id);
+                let key = (link.host_id.clone(), link.generation, lane);
                 let previous = lock(&self.inner.lanes).insert(key.clone(), next);
                 (
                     previous,

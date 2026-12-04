@@ -326,7 +326,10 @@ Common to every request, so they come in Part A.
 
 Part B also needs these:
 - **Order.** Socket operations for one process run on one ordered lane, in
-  arrival order.
+  arrival order. Interrupt is the exception: it runs beside that lane, as
+  the local `Lane::Interrupt` does, so Stop reaches an agent whose prompt is
+  still waiting for its native acknowledgement. Interrupts for one process
+  still wait for each other.
 - **Terminals.** The originating host resyncs with a full snapshot after a
   reconnect, a `frame_seq` gap, a dropped frame or an epoch change, with at
   most one refresh outstanding per terminal.

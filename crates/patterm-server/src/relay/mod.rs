@@ -242,9 +242,18 @@ pub fn receive_frame(peers: &Peers, host_id: &str, generation: u64, frame: Bytes
     }
 }
 
-/// The process a `client.socket` request's ordered lane is for.
-pub fn lane_process(params: &Value) -> Option<String> {
-    params["args"]["process_id"].as_str().map(str::to_owned)
+/// The lane a `client.socket` request waits in. Interrupt runs beside the
+/// process's ordered lane, as `Lane::Interrupt` does locally, so Stop can
+/// reach a prompt still waiting for its native acknowledgement. Interrupts
+/// for one process still wait for each other.
+pub fn lane_key(params: &Value) -> Option<String> {
+    let args = &params["args"];
+    let process_id = args["process_id"].as_str()?;
+    if args["op"].as_str() == Some("patterm:agent:interrupt") {
+        Some(format!("{process_id}\u{1f}interrupt"))
+    } else {
+        Some(process_id.to_owned())
+    }
 }
 
 /// Paired hosts' names, and this host's.
@@ -340,4 +349,23 @@ pub async fn event(
 pub fn released(peers: &Peers, released: Vec<String>) {
     let terminals = conversations::released(peers, released);
     terminals::released(peers, terminals);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn interrupt_takes_its_own_lane() {
+        let send = json!({ "args": { "process_id": "process_7", "op": "patterm:agent:send" } });
+        let interrupt =
+            json!({ "args": { "process_id": "process_7", "op": "patterm:agent:interrupt" } });
+        assert_eq!(lane_key(&send).as_deref(), Some("process_7"));
+        assert_eq!(
+            lane_key(&interrupt).as_deref(),
+            Some("process_7\u{1f}interrupt")
+        );
+        assert_ne!(lane_key(&send), lane_key(&interrupt));
+    }
 }

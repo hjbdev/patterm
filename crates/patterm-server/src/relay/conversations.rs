@@ -33,6 +33,21 @@ pub fn forget(peers: &Peers, process_id: &str) -> bool {
     peers.relay().lock().conversations.remove(process_id)
 }
 
+/// One browser here leaves a paired host's conversation. Local membership
+/// goes first, even while the link is down, so a reconnect cannot restore
+/// the subscription or its control. Returns whether this was the last local
+/// viewer, which is when the owning host is told too.
+pub fn leave(peers: &Peers, client: crate::socket::ClientId, process_id: &str) -> bool {
+    let Some(sockets) = peers.relay().sockets().cloned() else {
+        return forget(peers, process_id);
+    };
+    sockets.unsubscribe(client, process_id);
+    if sockets.subscribed(process_id) {
+        return false;
+    }
+    forget(peers, process_id)
+}
+
 /// A link generation to `host_id` closed: nobody here controls its agents
 /// until it returns. Subscriptions stay, so a reconnect can restore them.
 pub fn disconnected(peers: &Peers, name: &str) {
@@ -270,4 +285,45 @@ fn resync(sockets: &crate::socket::Sockets, process_id: &str) {
             events: Vec::new(),
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::socket::{Operations, Sockets};
+
+    // With no link, leaving still clears local membership. Two read-only
+    // observers are what the owning host granted; leaving must not invent
+    // control for the one that stays.
+    #[test]
+    fn leaving_offline_clears_membership_without_granting_control() {
+        let peers = Peers::default();
+        let sockets = Sockets::new(Operations::default());
+        crate::relay::start(&peers, sockets.clone(), axum::Router::new());
+        let process_id = "workstation:process_7";
+        let (first, _first_inbox) = sockets.connect_peer();
+        let (second, _second_inbox) = sockets.connect_peer();
+        assert!(
+            sockets
+                .subscribe_remote(first, process_id, || true)
+                .expect("subscribed")
+        );
+        remember(&peers, process_id);
+        sockets
+            .subscribe_remote(second, process_id, || true)
+            .expect("subscribed");
+
+        assert!(
+            !leave(&peers, first, process_id),
+            "the second viewer remains"
+        );
+        assert!(is(&peers, process_id));
+        assert!(
+            sockets.controller(process_id).is_none(),
+            "leaving never grants control locally"
+        );
+        assert!(leave(&peers, second, process_id), "the last viewer left");
+        assert!(!is(&peers, process_id));
+        assert!(!sockets.subscribed(process_id));
+    }
 }
