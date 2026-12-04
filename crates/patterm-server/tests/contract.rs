@@ -2071,8 +2071,8 @@ async fn auto_summary_history_round_trip() {
         assert!(!state.stale && !state.paused);
         assert_eq!(Coverage::of(&source, &state), Coverage::CatchingUp);
 
-        let batch = snapshot
-            .batch(&thread, SummaryContext::default())
+        let batch = summary
+            .prepare(&identity, SummaryContext::default())
             .await
             .expect("batch")
             .expect("new prose");
@@ -2137,8 +2137,8 @@ async fn auto_summary_history_round_trip() {
         assert_eq!((stale.position, stale.revision), (2, 2));
         assert_eq!(Coverage::of(&source, &stale), Coverage::Stale);
         assert!(
-            snapshot
-                .batch(&stale_thread, SummaryContext::default())
+            summary
+                .prepare(&identity, SummaryContext::default())
                 .await
                 .expect("batch")
                 .is_none()
@@ -2214,8 +2214,8 @@ async fn auto_summary_history_round_trip() {
             Coverage::of(&large_source, &large_state),
             Coverage::CatchingUp
         );
-        let page = snapshot
-            .batch(&large_thread, SummaryContext::default())
+        let page = summary
+            .prepare(&large_identity, SummaryContext::default())
             .await
             .expect("batch")
             .expect("tail prose");
@@ -2231,19 +2231,12 @@ async fn auto_summary_history_round_trip() {
             session_id: "revalidate-session",
             resume_id: Some("native-revalidate"),
         };
-        let mut snapshot = summary.snapshot().await.expect("snapshot");
-        let revalidate_thread = snapshot
-            .load(&revalidate_identity)
-            .await
-            .expect("load")
-            .expect("revalidate conversation");
-        let revalidate_batch = snapshot
-            .batch(&revalidate_thread, SummaryContext::default())
+        let revalidate_batch = summary
+            .prepare(&revalidate_identity, SummaryContext::default())
             .await
             .expect("batch")
             .expect("first prose");
         assert_eq!(revalidate_batch.coverage(), Coverage::Complete);
-        drop(snapshot);
         append_summary_prose(
             &history,
             &database,
@@ -2551,8 +2544,8 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
             .expect("load")
             .expect("appended conversation");
         assert_eq!(thread.source().message_count, 1);
-        let batch = snapshot
-            .batch(&thread, SummaryContext::default())
+        let batch = summary
+            .prepare(&identity, SummaryContext::default())
             .await
             .expect("batch")
             .expect("appended prose is buildable");
@@ -2577,11 +2570,95 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
             .expect("carried zero conversation");
         assert_eq!(thread.state().rebuild_end, Some(0));
         assert!(
-            snapshot
-                .batch(&thread, SummaryContext::default())
+            summary
+                .prepare(&identity, SummaryContext::default())
                 .await
                 .expect("batch")
                 .is_some()
+        );
+    })
+    .await;
+}
+
+/// Prepare always resolves and reads on one fresh WAL snapshot. A snapshot
+/// held across a cross-project relink cannot feed its old thread to a later
+/// build, and the old project no longer resolves prose before submission.
+#[tokio::test]
+async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
+    use patterm_harness::auto_summary::SummaryContext;
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Old', '/tmp/summary-old', 'now', 'now', 'workspace'),
+               ('summary_project_b', 'New', '/tmp/summary-new', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("projects");
+
+    let history_dir = tempfile::tempdir().expect("history directory");
+    let database = history_dir.path().join("history.db");
+    let history = patterm_history::History::open(&database, patterm_history::Options::default())
+        .await
+        .expect("history");
+    seed_summary_history(
+        &history,
+        "relink-conversation",
+        "relink-session",
+        Some("native-relink"),
+        &[("user", "Old project prose")],
+    )
+    .await;
+    publish_summary_prose(
+        &database,
+        "relink-conversation",
+        &[("User", "Old project prose")],
+    )
+    .await;
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let old = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "relink-session",
+            resume_id: Some("native-relink"),
+        };
+        let new = SummaryIdentity {
+            project_id: "summary_project_b",
+            ..old
+        };
+
+        // A holds old-project prose in one WAL snapshot.
+        let mut a = summary.snapshot().await.expect("snapshot");
+        assert!(a.load(&old).await.expect("load").is_some());
+
+        relink_summary_conversation(&database, "relink-conversation", "summary_project_b").await;
+
+        // A still sees the old snapshot, but prepare must not use its thread.
+        assert!(a.load(&old).await.expect("load").is_some());
+        drop(a);
+        assert!(
+            summary
+                .prepare(&old, SummaryContext::default())
+                .await
+                .expect("prepare")
+                .is_none()
+        );
+        let batch = summary
+            .prepare(&new, SummaryContext::default())
+            .await
+            .expect("prepare")
+            .expect("relinked prose");
+        assert_eq!(batch.text(), "User: Old project prose");
+        assert_eq!(
+            batch.coverage(),
+            patterm_server::auto_summaries::history::Coverage::Complete
         );
     })
     .await;
@@ -2698,6 +2775,27 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
         assert_eq!(Coverage::of(current, state), Coverage::Complete);
     })
     .await;
+}
+
+async fn relink_summary_conversation(
+    database: &std::path::Path,
+    conversation_id: &str,
+    project_id: &str,
+) {
+    use laravel::db::sqlx::Connection as _;
+    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
+            .await
+            .expect("history connection");
+    laravel::db::sqlx::query("update conversations set project_id = ? where id = ?")
+        .bind(project_id)
+        .bind(conversation_id)
+        .execute(&mut connection)
+        .await
+        .expect("relinked conversation");
+}
 
 /// Copies the synthetic transcripts into `home`, filling in `<root>`.
 fn copy_home(from: &std::path::Path, to: &std::path::Path, root: &str) {

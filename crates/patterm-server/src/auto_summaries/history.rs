@@ -171,6 +171,21 @@ impl<'a> AutoSummaryHistory<'a> {
         })
     }
 
+    /// Resolves the thread and builds its next bounded slice on one read
+    /// transaction. This is the only input-building entry point, so prose
+    /// cannot be read from a later snapshot using an earlier thread.
+    pub async fn prepare(
+        &self,
+        identity: &SummaryIdentity<'_>,
+        context: SummaryContext,
+    ) -> laravel::Result<Option<SummaryBatch>> {
+        let mut snapshot = self.snapshot().await?;
+        let Some(thread) = snapshot.load(identity).await? else {
+            return Ok(None);
+        };
+        snapshot.batch(&thread, context).await
+    }
+
     /// Resets coverage to the beginning, or resumes a previous rebuild from
     /// its bounded tail, then exposes the rebuild up to the current end.
     pub async fn rebuild(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
@@ -295,8 +310,10 @@ impl SummarySnapshot<'_> {
         Ok(self.history()?.source(identity).await?)
     }
 
-    /// Resolves the source and APP cursor once for a thread. None when the
+    /// Resolves the source and APP cursor once for inspection. None when the
     /// identity is ambiguous or this snapshot was superseded; reopen it.
+    /// Building prose stays inside `AutoSummaryHistory::prepare` so a thread
+    /// cannot be reused against a different snapshot.
     pub async fn load(
         &mut self,
         identity: &SummaryIdentity<'_>,
@@ -412,7 +429,7 @@ impl SummarySnapshot<'_> {
     /// The next bounded slice with the runner's context filled in. None when
     /// there is no new prose, the thread is stale or paused, or a stored hash
     /// no longer matches the text it covers.
-    pub async fn batch(
+    async fn batch(
         &mut self,
         thread: &SummaryThread,
         mut context: SummaryContext,
