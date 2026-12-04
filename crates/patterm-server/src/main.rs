@@ -105,11 +105,14 @@ fn main() -> ExitCode {
     }
 }
 
-const VERIFY_RELEASE_USAGE: &str = "usage: patterm-server verify-release --manifest FILE --signature FILE --archive FILE --version VERSION --platform PLATFORM --arch ARCH --public-key FILE";
+const VERIFY_RELEASE_USAGE: &str = "usage: patterm-server verify-release --manifest FILE --signature FILE --sha256 APPROVED_SHA256 --archive FILE --version VERSION --platform PLATFORM --arch ARCH --public-key FILE";
+const VERIFY_SMALL_FILE_LIMIT: u64 = 1024 * 1024;
+const VERIFY_ARCHIVE_LIMIT: u64 = 1 << 30;
 
 fn verify_release(args: Vec<String>) -> anyhow::Result<()> {
     let mut manifest = None;
     let mut signature = None;
+    let mut approved_sha256 = None;
     let mut archive = None;
     let mut version = None;
     let mut platform = None;
@@ -120,6 +123,7 @@ fn verify_release(args: Vec<String>) -> anyhow::Result<()> {
         let slot = match args[index].as_str() {
             "--manifest" => &mut manifest,
             "--signature" => &mut signature,
+            "--sha256" => &mut approved_sha256,
             "--archive" => &mut archive,
             "--version" => &mut version,
             "--platform" => &mut platform,
@@ -144,48 +148,123 @@ fn verify_release(args: Vec<String>) -> anyhow::Result<()> {
     };
     let manifest = required(manifest, "--manifest")?;
     let signature = required(signature, "--signature")?;
+    let approved_sha256 = required(approved_sha256, "--sha256")?;
     let archive = required(archive, "--archive")?;
     let version = required(version, "--version")?;
     let platform = required(platform, "--platform")?;
     let arch = required(arch, "--arch")?;
     let public_key = required(public_key, "--public-key")?;
 
-    // Read each input once. verify_local_release never reopens these paths,
-    // so a replacement at the source cannot change the verified bytes.
-    let key = std::fs::read_to_string(&public_key)
-        .with_context(|| format!("reading {public_key}"))?
+    // Validate the small signed inputs and the independently approved digest
+    // before opening or reading the archive.
+    let key = String::from_utf8(read_small(&public_key, "public key")?)
+        .with_context(|| format!("{public_key} is not UTF-8"))?
         .trim()
         .lines()
         .last()
         .map(str::to_owned)
         .with_context(|| format!("{public_key} has no public key"))?;
-    let manifest = std::fs::read(&manifest).with_context(|| format!("reading {manifest}"))?;
-    let signature =
-        std::fs::read_to_string(&signature).with_context(|| format!("reading {signature}"))?;
+    let manifest = read_small(&manifest, "manifest")?;
+    let signature = String::from_utf8(read_small(&signature, "signature")?)
+        .with_context(|| format!("{signature} is not UTF-8"))?;
+    let verified = patterm_server::updates::verify_signed_manifest(
+        &key,
+        &manifest,
+        &signature,
+        &version,
+        &approved_sha256,
+        &platform,
+        &arch,
+    )
+    .map_err(anyhow::Error::msg)?;
+
     let path = std::path::PathBuf::from(&archive);
     let name = path
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
         .with_context(|| format!("{archive} has no file name"))?;
-    let bytes = std::fs::read(&path).with_context(|| format!("reading {archive}"))?;
-    let verified = patterm_server::updates::verify_local_release(
-        &key,
-        patterm_server::updates::LocalRelease {
-            manifest: &manifest,
-            signature: &signature,
-            archive_name: name,
-            archive: bytes,
-            expected_version: &version,
-            platform: &platform,
-            arch: &arch,
-        },
-    )
-    .map_err(anyhow::Error::msg)?;
+    if name != verified.file {
+        anyhow::bail!(
+            "The archive {name} is not the signed {}-{} package {}",
+            verified.platform,
+            verified.arch,
+            verified.file
+        );
+    }
+    let digest = hash_regular_file(&path)?;
+    if digest != verified.sha256 {
+        anyhow::bail!("The archive's SHA-256 does not match the approved release digest");
+    }
     println!(
         "verified Patterm {} {}-{} {} sha256={}",
         verified.version, verified.platform, verified.arch, verified.file, verified.sha256
     );
     Ok(())
+}
+
+fn read_small(path: &str, label: &str) -> anyhow::Result<Vec<u8>> {
+    let metadata = std::fs::metadata(path).with_context(|| format!("reading {path}"))?;
+    if !metadata.is_file() {
+        anyhow::bail!("{label} {path} is not a regular file");
+    }
+    if metadata.len() > VERIFY_SMALL_FILE_LIMIT {
+        anyhow::bail!("{label} {path} is larger than {VERIFY_SMALL_FILE_LIMIT} bytes");
+    }
+    let bytes = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+    if bytes.len() as u64 > VERIFY_SMALL_FILE_LIMIT {
+        anyhow::bail!("{label} {path} is larger than {VERIFY_SMALL_FILE_LIMIT} bytes");
+    }
+    Ok(bytes)
+}
+
+/// Hashes one already-opened regular file without holding the archive in
+/// memory. The future installer should copy the same descriptor into a
+/// private 0600 stage while hashing, then hand that stage to the installer.
+fn hash_regular_file(path: &std::path::Path) -> anyhow::Result<String> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("reading {}", path.display()))?;
+    if !metadata.is_file() {
+        anyhow::bail!("the archive {} is not a regular file", path.display());
+    }
+    if metadata.len() > VERIFY_ARCHIVE_LIMIT {
+        anyhow::bail!(
+            "the archive {} is larger than {VERIFY_ARCHIVE_LIMIT} bytes",
+            path.display()
+        );
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 1024 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        if total > VERIFY_ARCHIVE_LIMIT {
+            anyhow::bail!(
+                "the archive {} is larger than {VERIFY_ARCHIVE_LIMIT} bytes",
+                path.display()
+            );
+        }
+        hash.update(&buffer[..read]);
+    }
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 /// Everything before serving: the lock, then the files it guards, then the
