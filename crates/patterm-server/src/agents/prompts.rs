@@ -374,6 +374,15 @@ impl Agents {
         message_id: &str,
         resolved: &Resolved,
     ) -> Result<(), Failed> {
+        // Before the harness can stream a status for this turn.
+        {
+            let mut preserved = lock(&self.preserved_attention);
+            if resolved.preserve_attention {
+                preserved.insert(process_id.to_owned());
+            } else {
+                preserved.remove(process_id);
+            }
+        }
         let result = match self.session_of(process_id) {
             Some(session_id) => {
                 let harnesses = laravel::resolve::<crate::harness::Harnesses>()

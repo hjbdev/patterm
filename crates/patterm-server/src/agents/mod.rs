@@ -23,7 +23,7 @@ pub mod restart;
 pub mod socket;
 pub mod start;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use laravel::db;
@@ -64,6 +64,11 @@ pub struct Agents {
     /// Session IDs by process ID.
     processes: Mutex<HashMap<String, String>>,
     ledger: prompts::Ledger,
+    /// Processes whose current turn came from a prompt that leaves the
+    /// owner's other requests open, such as a browser handback. Set before
+    /// the prompt reaches the harness, so a status it streams first keeps
+    /// them too; dropped when the turn ends, as TS's `preservedAttention`.
+    preserved_attention: Mutex<HashSet<String>>,
 }
 
 impl Agents {
@@ -385,6 +390,14 @@ impl Agents {
             .await?;
         let Some(previous) = previous else {
             return Ok(());
+        };
+        let preserve_attention = {
+            let mut preserved = lock(&self.preserved_attention);
+            let preserve = preserve_attention || preserved.contains(process_id);
+            if matches!(activity, "idle" | "error") {
+                preserved.remove(process_id);
+            }
+            preserve
         };
         let changed = db::connection(APP)?
             .query(
