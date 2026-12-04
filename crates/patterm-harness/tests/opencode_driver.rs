@@ -793,7 +793,7 @@ async fn summaries_use_the_stateless_daemon_route() {
         json!({"data":{"text":"{\"summary\":\"patterm okay\"}"}}),
     );
     let result = runner.run(request(), pending()).await.unwrap();
-    assert_eq!(result.summary, "patterm okay");
+    assert_eq!(result.result.expect("summary").summary, "patterm okay");
     assert_eq!(fake.log(), ["GET /api/info", "POST /api/generate"]);
     assert_eq!(
         fake.sent("POST /api/generate"),

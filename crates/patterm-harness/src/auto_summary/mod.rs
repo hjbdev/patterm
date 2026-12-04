@@ -3,6 +3,7 @@
 mod codex;
 mod contract;
 mod process;
+mod usage;
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -18,6 +19,7 @@ pub use contract::{
     SUMMARY_INPUT_BYTES, SUMMARY_SYSTEM_PROMPT, SUMMARY_TEST_SYSTEM_PROMPT, SummaryContext,
     SummaryCoverage, SummaryMemory, SummaryMode, SummaryResult, input_envelope,
 };
+pub use usage::SummaryUsage;
 
 use crate::opencode::{OpenCodeDaemon, OpenCodeError};
 use process::Cli;
@@ -92,6 +94,13 @@ pub enum SummaryError {
     ResultFormat,
 }
 
+/// A provider reply's validation result and the usage reported alongside it.
+/// Usage is kept even when the reply does not match the required shape.
+pub struct SummaryOutput {
+    pub result: Result<SummaryResult, SummaryError>,
+    pub usage: Vec<SummaryUsage>,
+}
+
 pub struct SummaryRequest<'a> {
     /// The available executable from discovery for `settings.provider`.
     pub executable: Option<&'a Path>,
@@ -125,21 +134,26 @@ impl SummaryRunner {
         &self,
         request: SummaryRequest<'_>,
         cancelled: impl Future<Output = ()>,
-    ) -> Result<SummaryResult, SummaryError> {
+    ) -> Result<SummaryOutput, SummaryError> {
         let input = contract::input(request.context, request.text, request.mode)?;
-        tokio::select! {
+        let needs_memory = request.context.memory.is_some();
+        let (text, usage) = tokio::select! {
             biased;
-            () = cancelled => Err(SummaryError::Cancelled),
+            () = cancelled => return Err(SummaryError::Cancelled),
             result = timeout(RUN_TIMEOUT, self.run_isolated(request, &input)) =>
-                result.map_err(|_| SummaryError::TimedOut)?,
-        }
+                result.map_err(|_| SummaryError::TimedOut)??,
+        };
+        Ok(SummaryOutput {
+            result: contract::result(&text, needs_memory),
+            usage,
+        })
     }
 
     async fn run_isolated(
         &self,
         request: SummaryRequest<'_>,
         input: &str,
-    ) -> Result<SummaryResult, SummaryError> {
+    ) -> Result<(String, Vec<SummaryUsage>), SummaryError> {
         let provider = request.settings.provider;
         let executable = request
             .executable
@@ -147,7 +161,7 @@ impl SummaryRunner {
         let model = request.settings.models.of(provider);
         let prompt = request.mode.prompt();
         let cli = || Cli::new(executable, &self.environment);
-        let text = match provider {
+        match provider {
             SummaryProvider::Claude => {
                 self.claude(
                     &cli()?,
@@ -156,7 +170,7 @@ impl SummaryRunner {
                     prompt,
                     input,
                 )
-                .await?
+                .await
             }
             SummaryProvider::Codex => {
                 self.codex(
@@ -166,7 +180,7 @@ impl SummaryRunner {
                     prompt,
                     input,
                 )
-                .await?
+                .await
             }
             SummaryProvider::Opencode => {
                 let model = model.strip_prefix("openai/").unwrap_or(model);
@@ -175,13 +189,13 @@ impl SummaryRunner {
                 }
                 let daemon = request.opencode.ok_or(SummaryError::OpenCodeUnavailable)?;
                 let prompt = format!("{prompt}\n\n{input}");
-                daemon
+                let text = daemon
                     .generate("openai", model, &prompt)
                     .await?
-                    .ok_or(SummaryError::OpenCodeUnavailable)?
+                    .ok_or(SummaryError::OpenCodeUnavailable)?;
+                Ok((text, Vec::new()))
             }
-        };
-        contract::result(&text, request.context.memory.is_some())
+        }
     }
 
     async fn claude(
@@ -191,7 +205,7 @@ impl SummaryRunner {
         reasoning: Option<&str>,
         prompt: &str,
         input: &str,
-    ) -> Result<String, SummaryError> {
+    ) -> Result<(String, Vec<SummaryUsage>), SummaryError> {
         let stamp = ExecutableStamp::of(&cli.executable);
         let help = self.probe(cli, stamp.as_ref(), Probe::ClaudeHelp).await?;
         if !CLAUDE_FLAGS.iter().all(|flag| help.contains(flag)) {
@@ -203,7 +217,10 @@ impl SummaryRunner {
         let output = cli
             .run(&claude_args(model, reasoning, prompt), input, OUTPUT_LIMIT)
             .await?;
-        claude_output(&output)
+        Ok((
+            claude_output(&output)?,
+            usage::usage(SummaryProvider::Claude, model, &output),
+        ))
     }
 
     async fn probe(
@@ -443,7 +460,7 @@ printf '%s\n' "$@" > "$HOME/argv"
 printf '%s' "$PWD" > "$HOME/cwd"
 cat > "$HOME/input"
 printf 'unretained diagnostics' >&2
-echo '{"type":"result","subtype":"success","result":"{\"summary\":\" patterm okay \"}"}'
+echo '{"type":"result","subtype":"success","result":"{\"summary\":\" patterm okay \"}","usage":{"input_tokens":10,"cache_read_input_tokens":2,"cache_creation_input_tokens":1,"output_tokens":5,"cache_creation":{"ephemeral_1h_input_tokens":3},"output_tokens_details":{"thinking_tokens":4}},"total_cost_usd":0.1}'
 "#,
         );
         let runner = SummaryRunner::new(&environment(scratch.path()));
@@ -460,7 +477,21 @@ echo '{"type":"result","subtype":"success","result":"{\"summary\":\" patterm oka
                 .run(request(&executable, &settings, &context), pending())
                 .await
                 .unwrap();
-            assert_eq!(result.summary, "patterm okay");
+            assert_eq!(result.result.expect("summary").summary, "patterm okay");
+            let usage = &result.usage[0];
+            assert_eq!(
+                (
+                    usage.model.as_str(),
+                    usage.input_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                    usage.cache_write_1h_tokens,
+                    usage.output_tokens,
+                    usage.reasoning_tokens,
+                    usage.reported_cost,
+                ),
+                ("haiku", 10, 2, 1, 3, 5, 4, Some(0.1))
+            );
         }
         let read = |file| fs::read_to_string(scratch.path().join(file)).unwrap();
         assert_eq!(read("probes"), "probe");
@@ -531,7 +562,7 @@ echo '{"type":"result","subtype":"success","result":"{\"summary\":\"patterm okay
             )
             .await
             .unwrap();
-        assert_eq!(result.summary, "patterm okay");
+        assert_eq!(result.result.expect("summary").summary, "patterm okay");
     }
 
     #[tokio::test]
@@ -590,7 +621,16 @@ esac
                 .run(request(&executable, &settings, &context), pending())
                 .await
                 .unwrap();
-            assert_eq!(result.summary, "patterm okay");
+            assert_eq!(result.result.expect("summary").summary, "patterm okay");
+            let usage = &result.usage[0];
+            assert_eq!(
+                (
+                    usage.model.as_str(),
+                    usage.input_tokens,
+                    usage.output_tokens,
+                ),
+                ("newer-model", 10, 5)
+            );
         }
         let read = |file| fs::read_to_string(scratch.path().join(file)).unwrap();
         assert_eq!(read("probes"), "bundledrefreshed");

@@ -3,10 +3,14 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, symlink};
 use std::path::{Path, PathBuf};
 
+use patterm_protocol::auto_summaries::SummaryProvider;
 use serde_json::{Value, json};
 
 use super::process::Cli;
-use super::{ExecutableStamp, OUTPUT_LIMIT, Probe, SummaryError, SummaryRunner, contract};
+use super::{
+    ExecutableStamp, OUTPUT_LIMIT, Probe, SummaryError, SummaryRunner, SummaryUsage, contract,
+    usage,
+};
 
 const FLAGS: &[&str] = &[
     "--ignore-user-config",
@@ -23,7 +27,7 @@ impl SummaryRunner {
         reasoning: Option<&str>,
         prompt: &str,
         input: &str,
-    ) -> Result<String, SummaryError> {
+    ) -> Result<(String, Vec<SummaryUsage>), SummaryError> {
         let environment = codex_environment(cli.directory.path(), cli.environment)?;
         let cli = Cli {
             environment: &environment,
@@ -54,7 +58,10 @@ impl SummaryRunner {
         .map_err(|_| SummaryError::Directory)?;
         let args = codex_args(model, directory, reasoning)?;
         let output = cli.run(&args, input, OUTPUT_LIMIT).await?;
-        codex_output(&output).ok_or(SummaryError::CodexResult)
+        Ok((
+            codex_output(&output).ok_or(SummaryError::CodexResult)?,
+            usage::usage(SummaryProvider::Codex, model, &output),
+        ))
     }
 }
 
