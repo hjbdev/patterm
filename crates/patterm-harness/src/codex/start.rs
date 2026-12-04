@@ -60,14 +60,16 @@ impl CodexDriver {
         };
         if let Err(error) = started {
             let detail = lock(&driver.state).stderr.trim().to_owned();
+            // A launch failure shows app-server's own words and stderr:
+            // nothing else says why it wouldn't start.
             return Err(match error {
                 CodexError::Start(message)
                 | CodexError::Rejected(message)
-                | CodexError::Uncertain(message)
-                    if !detail.is_empty() =>
-                {
-                    CodexError::Start(format!("{message}: {detail}"))
-                }
+                | CodexError::Uncertain(message) => CodexError::Start(if detail.is_empty() {
+                    message
+                } else {
+                    format!("{message}: {detail}")
+                }),
                 error => error,
             });
         }
@@ -212,7 +214,8 @@ impl CodexDriver {
             }
             if let Some(state) = weak.upgrade() {
                 let mut state = lock(&state);
-                state.exit("Codex app-server disconnected");
+                let reason = "Codex app-server disconnected";
+                state.exit(reason, reason);
                 state.terminate();
             }
         });

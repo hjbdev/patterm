@@ -323,8 +323,15 @@ pub enum CodexError {
     /// Codex takes no input while a compaction or review turn runs.
     #[error("{message}")]
     Busy { kind: String, message: String },
-    #[error("{0}")]
+    /// App-server's JSON-RPC error. Its text can quote paths,
+    /// configuration or a provider's reply, so only launch errors show it.
+    #[error("Codex refused the request. Check the session and try again")]
     Rejected(String),
+    /// App-server doesn't know the method or one of its values.
+    #[error("This version of Codex can't do that. Update Codex and restart the agent")]
+    Unsupported,
+    #[error("Codex app-server did not start the turn")]
+    NoTurnStarted,
     #[error("Codex request is no longer pending")]
     NotPending,
     /// The guard withdrew the message before it was sent.
@@ -369,12 +376,23 @@ impl RpcFailure {
     }
 
     fn into_error(self) -> CodexError {
-        if self.definitive {
-            CodexError::Rejected(self.message)
-        } else {
+        if !self.definitive {
             CodexError::Uncertain(self.message)
+        } else if unsupported(&self.message) {
+            CodexError::Unsupported
+        } else {
+            CodexError::Rejected(self.message)
         }
     }
+}
+
+/// App-server's answer to a method or value it doesn't know, as
+/// TypeScript recognised it.
+fn unsupported(message: &str) -> bool {
+    let message = message.to_lowercase();
+    ["not supported", "unknown variant", "method not found"]
+        .iter()
+        .any(|known| message.contains(known))
 }
 
 type Reply = oneshot::Receiver<Result<Value, RpcFailure>>;

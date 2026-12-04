@@ -71,9 +71,7 @@ impl CodexDriver {
             failure.into_error()
         })?;
         let Some(turn) = reply["turn"]["id"].as_str() else {
-            return Err(CodexError::Rejected(
-                "Codex app-server did not start the turn".into(),
-            ));
+            return Err(CodexError::NoTurnStarted);
         };
         lock(&self.state).turn_accepted(turn);
         Ok(turn.to_owned())

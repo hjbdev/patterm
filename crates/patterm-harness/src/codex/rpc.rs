@@ -140,18 +140,20 @@ impl State {
                 }
             }
             Output::Oversized => {
-                self.exit("Codex app-server sent a frame over the size limit");
+                let reason = "Codex app-server sent a frame over the size limit";
+                self.exit(reason, reason);
                 self.terminate();
             }
             Output::Exited(code) => {
                 let code = code.map_or_else(|| "signal".to_owned(), |code| code.to_string());
+                let reason = format!("Codex app-server exited ({code}). Restart the agent");
                 let detail = self.stderr.trim();
-                let message = if detail.is_empty() {
-                    format!("Codex app-server exited ({code})")
+                let notice = if detail.is_empty() {
+                    reason.clone()
                 } else {
                     format!("Codex app-server exited ({code}): {detail}")
                 };
-                self.exit(&message);
+                self.exit(&reason, &notice);
                 for waiter in self.exit_waiters.drain(..) {
                     let _ = waiter.send(());
                 }
@@ -160,24 +162,25 @@ impl State {
     }
 
     /// The app-server or the connection to it is gone; nothing pending can
-    /// be answered any more.
-    pub(super) fn exit(&mut self, message: &str) {
+    /// be answered any more. Pending requests fail with `reason`; the
+    /// session's own exit notice may also quote app-server's stderr.
+    pub(super) fn exit(&mut self, reason: &str, notice: &str) {
         if self.exited {
             return;
         }
         self.exited = true;
         self.socket = None;
         for (_, waiter) in self.requests.drain() {
-            let _ = waiter.send(Err(RpcFailure::uncertain(message)));
+            let _ = waiter.send(Err(RpcFailure::uncertain(reason)));
         }
         for request in std::mem::take(&mut self.pending) {
             self.emit(CodexEvent::Closed {
                 request_id: request.id,
             });
         }
-        self.own = (CodexStatus::Exited, Some(message.to_owned()));
+        self.own = (CodexStatus::Exited, Some(notice.to_owned()));
         self.emit(CodexEvent::Exited {
-            message: message.to_owned(),
+            message: notice.to_owned(),
         });
         self.update_status(false);
     }

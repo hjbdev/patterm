@@ -726,14 +726,31 @@ async fn changed_topics(topics: &[ChangeTopic]) -> laravel::Result<()> {
     .await
 }
 
-/// A host's refusal is the caller's to see; a lost connection is the
-/// server's.
+/// A host's refusal is the caller's to see, in the harness's own words,
+/// which are written for people. A transport failure is the server's: the
+/// caller gets what to do next, and only the kind of failure is logged,
+/// since a protocol error can quote what the host sent.
 pub(crate) fn host_error(error: HostError) -> laravel::Error {
-    match error {
-        HostError::Refused(message) => laravel::abort_with(StatusCode::CONFLICT, message),
-        other => laravel::abort_with(StatusCode::BAD_GATEWAY, other.to_string()),
-    }
+    let (kind, message) = match error {
+        HostError::Refused(message) => return laravel::abort_with(StatusCode::CONFLICT, message),
+        HostError::Timeout(_) => (
+            "timeout",
+            "The agent's host didn't answer in time. Try again, or restart the agent if it keeps happening",
+        ),
+        HostError::ConnectionLost => (
+            "connection lost",
+            "The connection to the agent's host was lost and the request wasn't retried. Check the agent before trying again",
+        ),
+        HostError::Io(_) => ("I/O", HOST_UNAVAILABLE),
+        HostError::Encode(_) => ("encode", HOST_UNAVAILABLE),
+        HostError::Protocol(_) => ("protocol", HOST_UNAVAILABLE),
+        HostError::Setup(_) => ("setup", HOST_UNAVAILABLE),
+    };
+    tracing::warn!(kind, "an agent host request failed");
+    laravel::abort_with(StatusCode::BAD_GATEWAY, message)
 }
+
+const HOST_UNAVAILABLE: &str = "The agent's host is unavailable. Try again shortly";
 
 fn not_found(session_id: &str) -> laravel::Error {
     laravel::abort_with(
