@@ -519,12 +519,13 @@ impl Tokens {
             .map_err(|_| RefreshFailure::Transient)
     }
 
-    /// Forgets a server's credentials, after any refresh already saving,
-    /// so none survives: for sign-out, and when its endpoint changes.
-    pub async fn forget(&self, server_id: &str) -> Result<(), Error> {
-        self.core.clear(server_id).await?;
-        self.core.changed(server_id);
-        Ok(())
+    /// Runs `edit`, such as a change to the server's endpoint that drops
+    /// its credentials, while no token write for the server is under way,
+    /// so a refresh for the old endpoint lands before it or not at all.
+    pub async fn exclusive<T>(&self, server_id: &str, edit: impl Future<Output = T>) -> T {
+        let lock = lock_for(&self.core.write_locks, server_id);
+        let _guard = lock.lock().await;
+        edit.await
     }
 }
 

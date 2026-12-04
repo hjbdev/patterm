@@ -86,16 +86,16 @@ pub async fn list() -> laravel::Result<McpServerList> {
 
 pub async fn save(input: SaveMcpServer) -> laravel::Result<McpServerView> {
     let external = External::resolve().await?;
-    let (row, reset) = servers::save(input).await?;
+    // An edit can drop the server's credentials; doing it between token
+    // writes keeps an old endpoint's refresh from landing afterwards.
+    let (row, reset) = match input.id.clone() {
+        Some(id) => external.tokens.exclusive(&id, servers::save(input)).await?,
+        None => servers::save(input).await?,
+    };
     // A changed endpoint drops its credentials; drop a sign-in in progress
     // too.
     if reset || !row.signs_in() {
         external.oauth.cancel(&row.id);
-    }
-    // Again through the token coordinator, so a refresh that was already
-    // saving for the old endpoint can't put its token back.
-    if reset {
-        external.tokens.forget(&row.id).await.map_err(shown)?;
     }
     external.hub.invalidate(&row.id);
     changed().await?;
