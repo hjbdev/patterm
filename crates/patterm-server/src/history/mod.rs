@@ -5,6 +5,7 @@
 //! runs its long work on tasks of its own.
 
 pub mod checkpoints;
+pub mod model_installer;
 pub mod queue;
 pub mod semantic;
 pub mod sources;

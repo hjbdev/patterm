@@ -4,8 +4,13 @@ use std::path::{Path, PathBuf};
 
 /// llama.cpp's conversion of google/embeddinggemma-2, as the TypeScript
 /// installer downloads it.
+pub const MODEL_ID: &str = "embeddinggemma-2-q8_0";
 pub const MODEL_FILE: &str = "embeddinggemma-2-Q8_0.gguf";
+pub const MODEL_URL: &str = "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/bfcd298762cc34d0357ece5ebdd31791a3a374d8/embeddinggemma-2-Q8_0.gguf";
+pub const MODEL_BYTES: u64 = 309_855_456;
 pub const MODEL_SHA256: &str = "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135";
+pub const MODEL_SOURCE_REVISION: &str =
+    "google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b";
 
 /// Prompts from the model's sentence-transformers configuration. Passages use
 /// the untitled document prompt so a renamed conversation keeps its vectors.
