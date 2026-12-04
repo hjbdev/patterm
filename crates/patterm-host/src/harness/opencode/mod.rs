@@ -117,13 +117,10 @@ pub(super) async fn start(
         sink: context.sink.clone(),
     });
     let events = pump(Arc::downgrade(&live), events);
-    context.sink.spawn(async move {
-        if let Some(reason) = until_failed(failed, events).await {
-            // Fails this session through the registry, as a panicking pump
-            // does, without the panic hook's report.
-            std::panic::resume_unwind(Box::new(reason));
-        }
-    });
+    // The shared client's failure fails this session with its reason.
+    context
+        .sink
+        .spawn_failing(async move { until_failed(failed, events).await });
     Ok(live)
 }
 

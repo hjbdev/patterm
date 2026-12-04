@@ -89,6 +89,15 @@ impl Sink {
 
     /// Runs a session's event pump. A panic in it fails this session alone.
     pub fn spawn(&self, pump: impl Future<Output = ()> + Send + 'static) {
+        self.spawn_failing(async move {
+            pump.await;
+            None
+        });
+    }
+
+    /// Runs a session's event pump that can end by failing the session,
+    /// with the reason it returns. A panic fails it too.
+    pub fn spawn_failing(&self, pump: impl Future<Output = Option<String>> + Send + 'static) {
         let (registry, session_id) = (self.registry.clone(), self.session_id.clone());
         let task = tokio::spawn(pump);
         tokio::spawn(async move {
@@ -97,6 +106,7 @@ impl Sink {
                 return;
             };
             match ended {
+                Ok(Some(reason)) => registry.fail(&session_id, &reason).await,
                 Err(error) if error.is_panic() => {
                     registry
                         .fail(&session_id, "the session's event pump failed")

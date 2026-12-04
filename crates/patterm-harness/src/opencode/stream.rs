@@ -140,8 +140,25 @@ impl State {
         if let Some(task) = self.stream.task.take() {
             task.abort();
         }
-        let supervisor = supervise(shared, self.stream.generation, phase);
-        self.stream.task = Some(tokio::spawn(supervisor).abort_handle());
+        let generation = self.stream.generation;
+        let supervisor = tokio::spawn(supervise(shared.clone(), generation, phase));
+        self.stream.task = Some(supervisor.abort_handle());
+        // A panic would leave the stream marked connected with nothing
+        // reading it: every watched session hears it disconnected, so its
+        // next read joins a new stream. Aborts are deliberate.
+        tokio::spawn(async move {
+            if let Err(error) = supervisor.await
+                && error.is_panic()
+            {
+                tracing::warn!("OpenCode's event stream supervisor panicked");
+                shared.current(generation, |state| {
+                    state.stream.connected = false;
+                    state.stream.opening = None;
+                    state.stream.task = None;
+                    state.broadcast(&OpenCodeEvent::Disconnected);
+                });
+            }
+        });
     }
 
     fn broadcast(&mut self, event: &OpenCodeEvent) {
