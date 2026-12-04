@@ -15,7 +15,7 @@ import type { PushPublicKey, PushSubscribe, PushSubscriptionSummary, PushUnsubsc
 import type { HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted, TranscriptImage } from './generated/harnesses';
 import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
 import type { ConversationList, ConversationPage, Families, FamilySearch, MediaData, MediaList } from './generated/history';
-import type { HistoryFamiliesQuery, HistoryListQuery, HistoryPageQuery, HistorySearchQuery, MediaQuery } from './generated/historyQueries';
+import type { HistoryFamiliesQuery, HistoryListQuery, HistoryPageQuery, HistoryResume, HistoryResumed, HistorySearchQuery, MediaQuery } from './generated/historyQueries';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
@@ -344,6 +344,8 @@ export const historyApi = {
   families: (projectId: string, input: HistoryFamiliesQuery = {}) => apiRequest<Families>('GET', `${project(projectId)}/history/families${query(input)}`),
   search: (projectId: string, input: HistorySearchQuery) => apiRequest<FamilySearch>('GET', `${project(projectId)}/history/search${query(input)}`),
   conversation: (conversationId: string, input: HistoryPageQuery = {}) => apiRequest<ConversationPage>('GET', `/api/history/conversations/${id(conversationId)}${query(input)}`),
+  // Continues a conversation as a live agent, replacing an empty tab.
+  resume: (input: HistoryResume) => apiRequest<HistoryResumed>('POST', '/api/history/resume', input),
   media: (projectId: string, input: MediaQuery = {}) => apiRequest<MediaList>('GET', `${project(projectId)}/media${query(input)}`),
   mediaData: (projectId: string, sha256: string) => apiRequest<MediaData>('GET', `${project(projectId)}/media/${id(sha256)}`)
 };

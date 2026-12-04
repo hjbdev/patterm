@@ -40,6 +40,17 @@ limit?: number, offset?: number, };
 export type HistoryProvider = "claude" | "codex" | "opencode" | "agy";
 
 /**
+ * `POST /api/history/resume`: continue an imported conversation as a live
+ * agent, replacing an empty one when the client names it.
+ */
+export type HistoryResume = { conversation_id: string, project_id: string, replace_process_id?: string, };
+
+/**
+ * The resumed conversation's new agent, and the empty one it replaced.
+ */
+export type HistoryResumed = { session_id: string, process_id: string, harness: string, name: string, replaced_process_id: string | null, };
+
+/**
  * `GET /api/projects/{project}/history/search`: one hit per
  * conversation, keyword and semantic.
  */

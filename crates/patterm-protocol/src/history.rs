@@ -2,7 +2,7 @@
 //! sends. The records it reads back come from `patterm-history`, whose
 //! bindings are in `history.ts`.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 /// An agent CLI whose history Patterm imports.
@@ -86,6 +86,29 @@ pub struct HistoryPageQuery {
     pub limit: Option<u32>,
     #[ts(optional)]
     pub offset: Option<u32>,
+}
+
+/// `POST /api/history/resume`: continue an imported conversation as a live
+/// agent, replacing an empty one when the client names it.
+#[derive(Clone, Debug, Deserialize, TS)]
+#[ts(export_to = "historyQueries.ts")]
+pub struct HistoryResume {
+    pub conversation_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub replace_process_id: Option<String>,
+}
+
+/// The resumed conversation's new agent, and the empty one it replaced.
+#[derive(Clone, Debug, Serialize, TS)]
+#[ts(export_to = "historyQueries.ts")]
+pub struct HistoryResumed {
+    pub session_id: String,
+    pub process_id: String,
+    pub harness: String,
+    pub name: String,
+    pub replaced_process_id: Option<String>,
 }
 
 /// `GET /api/projects/{project}/media`: images from the project's

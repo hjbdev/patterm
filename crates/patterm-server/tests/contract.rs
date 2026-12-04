@@ -2793,6 +2793,200 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
     running.stop().await;
 }
 
+/// Imported conversations resume only inside the project they were linked
+/// to, through the action and the typed route, and an invalid context is
+/// refused before an agent starts.
+#[tokio::test]
+async fn imported_conversations_resume_in_their_project_only() {
+    let server = server(None).await;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-history-resume-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    for project in ["alpha", "beta"] {
+        std::fs::create_dir_all(std::path::Path::new(&root).join(project))
+            .expect("project directory");
+    }
+    server
+        .app
+        .scope(async || run_sql(&mcp_fixture(&root)).await)
+        .await
+        .expect("fixture");
+    let home = std::path::Path::new(&root).join("home");
+    copy_home(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
+        &home,
+        &root,
+    );
+    let data_dir = server._data.path().to_path_buf();
+    let history = server
+        .app
+        .resolve::<patterm_server::history::HistoryService>()
+        .await;
+    let running = server
+        .app
+        .scope(async || {
+            history
+                .start(
+                    &data_dir,
+                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
+                    false,
+                )
+                .await
+        })
+        .await
+        .expect("history");
+    server
+        .app
+        .scope(async || {
+            running
+                .queue
+                .run_now(patterm_server::history::Action::Import(Default::default()))
+                .await
+                .map_err(laravel::Error::msg)
+        })
+        .await
+        .expect("import");
+    let alpha = running
+        .history
+        .reader()
+        .list(
+            &patterm_history::ListQuery {
+                project_id: Some("project_alpha".to_owned()),
+                ..patterm_history::ListQuery::default()
+            },
+            &[],
+        )
+        .await
+        .expect("alpha conversations");
+    let alpha = alpha
+        .conversations
+        .iter()
+        .find(|conversation| conversation.provider == "claude")
+        .expect("the alpha transcript");
+    let beta = running
+        .history
+        .reader()
+        .list(
+            &patterm_history::ListQuery {
+                project_id: Some("project_beta".to_owned()),
+                ..patterm_history::ListQuery::default()
+            },
+            &[],
+        )
+        .await
+        .expect("beta conversations");
+    let beta = beta
+        .conversations
+        .iter()
+        .find(|conversation| conversation.provider == "claude")
+        .expect("the beta transcript");
+
+    let outside = server
+        .app
+        .scope(async || {
+            patterm_server::agents::resume::resume(patterm_server::agents::resume::Conversation {
+                conversation_id: alpha.id.clone(),
+                project_id: "project_beta".to_owned(),
+                actor_id: None,
+                parent_process_id: None,
+                name: None,
+                initial_prompt: None,
+                replace_process_id: None,
+            })
+            .await
+        })
+        .await
+        .expect_err("a conversation outside the project is refused");
+    assert!(
+        outside
+            .to_string()
+            .contains("conversation is outside the current caller project"),
+        "{outside}"
+    );
+
+    let unknown = server
+        .app
+        .scope(async || {
+            patterm_server::agents::resume::resume(patterm_server::agents::resume::Conversation {
+                conversation_id: "conversation_missing".to_owned(),
+                project_id: "project_alpha".to_owned(),
+                actor_id: None,
+                parent_process_id: None,
+                name: None,
+                initial_prompt: None,
+                replace_process_id: None,
+            })
+            .await
+        })
+        .await
+        .expect_err("an unknown conversation is refused");
+    assert!(
+        unknown
+            .to_string()
+            .contains("unknown conversation: conversation_missing"),
+        "{unknown}"
+    );
+
+    let reply = server
+        .app
+        .post("/api/history/resume")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({
+            "conversation_id": "conversation_missing",
+            "project_id": "project_alpha"
+        }))
+        .await;
+    reply
+        .assert_status(409)
+        .assert_exact_json(json!({ "message": "unknown conversation: conversation_missing" }));
+
+    // The linked conversation reaches the launch, which this test server
+    // cannot start; the invalid replacement stays open.
+    let reply = server
+        .app
+        .post("/api/history/resume")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({
+            "conversation_id": beta.id,
+            "project_id": "project_beta",
+            "replace_process_id": "process_10"
+        }))
+        .await;
+    let body: serde_json::Value = reply.assert_status(422).json();
+    assert_eq!(body["message"], json!("harness not available: claude"));
+
+    // An agent resumes only a conversation linked to its own project.
+    let resolved = server.app.resolve::<patterm_server::mcp::Tools>().await;
+    let tools = (*resolved).clone();
+    let tool = tools.get("spawn_agent").expect("spawn_agent");
+    let caller = server
+        .app
+        .scope(async || patterm_server::mcp::Caller::resolve("identity-orch").await)
+        .await
+        .expect("caller");
+    let call = patterm_server::mcp::Call {
+        caller: std::sync::Arc::new(caller),
+        tools: tools.clone(),
+    };
+    let error = server
+        .app
+        .scope(async || tool.run(call, json!({ "conversation_id": beta.id })).await)
+        .await
+        .expect_err("a conversation outside the caller project is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("conversation is outside the current caller project"),
+        "{error}"
+    );
+    running.stop().await;
+}
+
 #[tokio::test]
 async fn presence_tracks_the_socket_while_ordered_work_drains() {
     let started = std::sync::Arc::new(tokio::sync::Notify::new());

@@ -64,6 +64,8 @@ fn export_bindings() {
             agents::LaunchedAgent,
             agents::AgentNew,
             agents::AgentNewStarted,
+            history::HistoryResume,
+            history::HistoryResumed,
             agents::TaskOutputQuery,
             agents::OlderQuery,
             browser::BrowserState,
