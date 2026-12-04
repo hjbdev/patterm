@@ -26,6 +26,11 @@ use super::{OpenCodeError, Shared, text};
 // A native message listing echoes admitted base64 attachment content, so the
 // bound must cover realistic uploads (10 MiB raw is about 13.4 MiB base64).
 pub(super) const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+// Generated summary text is capped at the documented 16 KiB after decoding.
+// A JSON escape can expand one byte to six (`\u0001`), so the envelope keeps
+// room for any text at that cap plus the object around it.
+const SUMMARY_TEXT_BYTES: usize = 16 * 1024;
+const SUMMARY_ENVELOPE_BYTES: usize = 6 * SUMMARY_TEXT_BYTES + 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -228,7 +233,10 @@ impl Shared {
         let check = async {
             let response = open(&daemon, &Method::GET, "/api/info", None, false).await?;
             let status = response.status();
-            Ok::<_, Failure>((status, read(response.into_body()).await?))
+            Ok::<_, Failure>((
+                status,
+                read(response.into_body(), MAX_RESPONSE_BYTES).await?,
+            ))
         };
         let (status, bytes) = tokio::time::timeout(DISCOVERY_TIMEOUT, check)
             .await
@@ -258,20 +266,21 @@ impl Shared {
     ) -> Result<Value, Attempt> {
         let payload = body.map(|body| body.to_string());
         let uncertain = |message| Attempt::Failed(OpenCodeError::uncertain(message));
-        let (status, bytes) = match request(daemon, method, route, payload).await {
-            Ok(answer) => answer,
-            Err(Failure::Refused | Failure::Unauthorized) => return Err(Attempt::Stale),
-            // A restarted daemon closes its connections. A read is safe to
-            // repeat; a write may have run, so it stays uncertain after
-            // rediscovery.
-            Err(Failure::Closed) if method == Method::GET => return Err(Attempt::Stale),
-            Err(Failure::Closed) => {
-                self.forget(Some(daemon)).await;
-                return Err(uncertain(UNREACHED));
-            }
-            Err(Failure::TooLarge) => return Err(uncertain(TOO_LARGE)),
-            Err(Failure::Other) => return Err(uncertain(UNREACHED)),
-        };
+        let (status, bytes) =
+            match request(daemon, method, route, payload, MAX_RESPONSE_BYTES).await {
+                Ok(answer) => answer,
+                Err(Failure::Refused | Failure::Unauthorized) => return Err(Attempt::Stale),
+                // A restarted daemon closes its connections. A read is safe to
+                // repeat; a write may have run, so it stays uncertain after
+                // rediscovery.
+                Err(Failure::Closed) if method == Method::GET => return Err(Attempt::Stale),
+                Err(Failure::Closed) => {
+                    self.forget(Some(daemon)).await;
+                    return Err(uncertain(UNREACHED));
+                }
+                Err(Failure::TooLarge) => return Err(uncertain(TOO_LARGE)),
+                Err(Failure::Other) => return Err(uncertain(UNREACHED)),
+            };
         let text = String::from_utf8_lossy(&bytes);
         if !status.is_success() {
             return Err(Attempt::Failed(OpenCodeError::Command {
@@ -291,25 +300,31 @@ impl Shared {
                 "Summary failed. Update OpenCode and check its OpenAI login and model access.",
             )
         };
+        let too_large = || OpenCodeError::refused("Summary output exceeded the limit.");
         for _ in 0..2 {
             let Ok(daemon) = self.daemon().await else {
                 return Ok(None);
             };
             let payload = Some(payload.to_string());
-            let (status, bytes) =
-                match request(&daemon, &Method::POST, "/api/generate", payload).await {
-                    Ok(answer) => answer,
-                    Err(Failure::TooLarge) => {
-                        return Err(OpenCodeError::refused("Summary output exceeded the limit."));
+            let (status, bytes) = match request(
+                &daemon,
+                &Method::POST,
+                "/api/generate",
+                payload,
+                SUMMARY_ENVELOPE_BYTES,
+            )
+            .await
+            {
+                Ok(answer) => answer,
+                Err(Failure::TooLarge) => return Err(too_large()),
+                Err(failure) => {
+                    self.forget(Some(&daemon)).await;
+                    if matches!(failure, Failure::Refused | Failure::Unauthorized) {
+                        continue;
                     }
-                    Err(failure) => {
-                        self.forget(Some(&daemon)).await;
-                        if matches!(failure, Failure::Refused | Failure::Unauthorized) {
-                            continue;
-                        }
-                        return Ok(None);
-                    }
-                };
+                    return Ok(None);
+                }
+            };
             if matches!(
                 status,
                 StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
@@ -319,11 +334,16 @@ impl Shared {
             let envelope = serde_json::from_slice::<Value>(&bytes)
                 .ok()
                 .filter(|_| status.is_success());
-            return envelope
+            let Some(text) = envelope
                 .as_ref()
                 .and_then(|envelope| envelope["data"]["text"].as_str())
-                .map(|text| Some(text.to_owned()))
-                .ok_or_else(failed);
+            else {
+                return Err(failed());
+            };
+            if text.len() > SUMMARY_TEXT_BYTES {
+                return Err(too_large());
+            }
+            return Ok(Some(text.to_owned()));
         }
         Ok(None)
     }
@@ -467,6 +487,7 @@ async fn request(
     method: &Method,
     route: &str,
     payload: Option<String>,
+    limit: usize,
 ) -> Result<(StatusCode, Vec<u8>), Failure> {
     let exchange = async {
         let response = open(daemon, method, route, payload, false).await?;
@@ -474,19 +495,19 @@ async fn request(
         if status == StatusCode::UNAUTHORIZED {
             return Err(Failure::Unauthorized);
         }
-        Ok((status, read(response.into_body()).await?))
+        Ok((status, read(response.into_body(), limit).await?))
     };
     tokio::time::timeout(REQUEST_TIMEOUT, exchange)
         .await
         .unwrap_or(Err(Failure::Other))
 }
 
-async fn read(mut body: Incoming) -> Result<Vec<u8>, Failure> {
+async fn read(mut body: Incoming, limit: usize) -> Result<Vec<u8>, Failure> {
     let mut bytes = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| failure(&error))?;
         if let Some(data) = frame.data_ref() {
-            if bytes.len() + data.len() > MAX_RESPONSE_BYTES {
+            if bytes.len() + data.len() > limit {
                 return Err(Failure::TooLarge);
             }
             bytes.extend_from_slice(data);

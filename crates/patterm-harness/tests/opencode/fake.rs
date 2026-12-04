@@ -63,6 +63,9 @@ pub enum Reply {
     /// Close the connection without answering, as a daemon that dies after
     /// taking the request does.
     HangUp,
+    /// Take the request and hold it open, as a daemon stalled mid-generation
+    /// does.
+    Stall,
 }
 
 #[derive(Default)]
@@ -189,13 +192,21 @@ async fn connection(socket: TcpStream, daemon: Arc<Mutex<Daemon>>) {
             };
             let _ = socket.write_all(frame.as_bytes()).await;
         }
-    } else if let Reply::Json(status, value) = reply {
-        let value = value.to_string();
-        let response = format!(
-            "HTTP/1.1 {status} Fake\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{value}",
-            value.len()
-        );
-        let _ = socket.write_all(response.as_bytes()).await;
+    } else {
+        match reply {
+            Reply::Json(status, value) => {
+                let value = value.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} Fake\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{value}",
+                    value.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+            Reply::HangUp => {}
+            Reply::Stall => {
+                let _ = socket.read_u8().await;
+            }
+        }
     }
 }
 

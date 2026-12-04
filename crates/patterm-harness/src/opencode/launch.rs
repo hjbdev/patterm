@@ -153,9 +153,9 @@ impl OpenCodeDaemon {
     }
 
     /// Stateless text generation over the running daemon. None when no
-    /// daemon is registered or reachable, or it has no such route, so the
-    /// caller can fall back without starting a daemon just for a summary.
-    /// Dropping the future cancels it.
+    /// daemon is registered or reachable, or it has no such route. The
+    /// caller can report unavailability without exposing the prompt in CLI
+    /// arguments. Dropping the future cancels the request.
     pub async fn generate(
         &self,
         provider_id: &str,

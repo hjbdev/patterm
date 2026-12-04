@@ -10,6 +10,8 @@
 //! Drivers know nothing of Patterm's transcript model, database or server.
 
 pub mod acp;
+#[cfg(unix)]
+pub mod auto_summary;
 pub mod claude;
 pub mod codex;
 pub mod elicitation;

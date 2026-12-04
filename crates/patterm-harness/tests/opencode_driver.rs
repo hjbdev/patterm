@@ -57,6 +57,10 @@ fn main() -> ExitCode {
             ("stale_registration_is_rediscovered", || {
                 Box::pin(stale_registration_is_rediscovered())
             }),
+            #[cfg(unix)]
+            ("summaries_use_the_stateless_daemon_route", || {
+                Box::pin(summaries_use_the_stateless_daemon_route())
+            }),
             ("cli_stands_in_without_a_daemon", || {
                 Box::pin(cli_stands_in_without_a_daemon())
             }),
@@ -674,6 +678,145 @@ async fn stale_registration_is_rediscovered() {
         fake.cli_calls(),
         [json!(["api", "GET", "/api/session/ses_root"])]
     );
+}
+
+#[cfg(unix)]
+async fn summaries_use_the_stateless_daemon_route() {
+    use patterm_harness::auto_summary::{
+        SUMMARY_SYSTEM_PROMPT, SummaryContext, SummaryError, SummaryMode, SummaryRequest,
+        SummaryRunner,
+    };
+    use patterm_protocol::auto_summaries::{AutoSummarySettings, SummaryModels, SummaryProvider};
+    use std::future::pending;
+
+    let fake = Fake::start("opencode-summary").await;
+    let client = fake.client();
+    let runner = SummaryRunner::new(&Default::default());
+    let settings = AutoSummarySettings {
+        provider: SummaryProvider::Opencode,
+        models: SummaryModels {
+            opencode: "openai/synthetic-model".into(),
+            ..SummaryModels::default()
+        },
+        ..AutoSummarySettings::default()
+    };
+    let context = SummaryContext::default();
+    let executable = fake.scratch.0.join("discovered-cli");
+    let request = || SummaryRequest {
+        executable: Some(&executable),
+        settings: &settings,
+        context: &context,
+        text: "synthetic input",
+        mode: SummaryMode::Summary,
+        opencode: Some(&client),
+    };
+    fake.stub(
+        "POST /api/generate",
+        json!({"data":{"text":"{\"summary\":\"patterm okay\"}"}}),
+    );
+    let result = runner.run(request(), pending()).await.unwrap();
+    assert_eq!(result.summary, "patterm okay");
+    assert_eq!(fake.log(), ["GET /api/info", "POST /api/generate"]);
+    assert_eq!(
+        fake.sent("POST /api/generate"),
+        [json!({
+            "model": {"providerID":"openai","id":"synthetic-model"},
+            "prompt": format!("{SUMMARY_SYSTEM_PROMPT}\n\n{{\"terminal_output\":\"synthetic input\"}}")
+        })]
+    );
+    fake.reply(
+        "POST /api/generate",
+        Reply::Json(500, json!({"error":"synthetic diagnostic"})),
+    );
+    let Err(error) = runner.run(request(), pending()).await else {
+        panic!("the daemon error must fail the summary");
+    };
+    assert_eq!(
+        error.to_string(),
+        "Summary failed. Update OpenCode and check its OpenAI login and model access."
+    );
+    fake.reply("POST /api/generate", Reply::Json(404, Value::Null));
+    assert!(matches!(
+        runner.run(request(), pending()).await,
+        Err(SummaryError::OpenCodeUnavailable)
+    ));
+    assert!(fake.cli_calls().is_empty());
+
+    // The decoded text is capped at 16 KiB even when the envelope itself is
+    // small enough for the generic response bound.
+    let route = "POST /api/generate";
+    let at_limit = "x".repeat(16 * 1024);
+    fake.stub(route, json!({"data": {"text": at_limit}}));
+    assert_eq!(
+        client
+            .generate("openai", "synthetic-model", "synthetic prompt")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(at_limit.as_str())
+    );
+    let over = "x".repeat(16 * 1024 + 1);
+    fake.stub(route, json!({"data": {"text": over}}));
+    assert_eq!(
+        client
+            .generate("openai", "synthetic-model", "synthetic prompt")
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Summary output exceeded the limit."
+    );
+
+    // Escaping makes the envelope larger than the text; a payload within the
+    // decoded cap still arrives intact.
+    let escaped = "\n\"\\".repeat(16 * 1024 / 3);
+    assert!(escaped.len() < 16 * 1024);
+    fake.stub(route, json!({"data": {"text": escaped}}));
+    assert_eq!(
+        client
+            .generate("openai", "synthetic-model", "synthetic prompt")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(escaped.as_str())
+    );
+
+    // A small text inside a runaway envelope fails at the envelope bound.
+    let padding = "p".repeat(7 * 16 * 1024);
+    fake.stub(route, json!({"data": {"text": "ok"}, "padding": padding}));
+    assert_eq!(
+        client
+            .generate("openai", "synthetic-model", "synthetic prompt")
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Summary output exceeded the limit."
+    );
+
+    // Cancellation after the daemon admits the request still ends the run;
+    // dropping the future drops the connection.
+    fake.reply(route, Reply::Stall);
+    let admitted = fake
+        .log()
+        .iter()
+        .filter(|called| called.as_str() == route)
+        .count();
+    let cancelled = async {
+        loop {
+            let calls = fake
+                .log()
+                .iter()
+                .filter(|called| called.as_str() == route)
+                .count();
+            if calls > admitted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    assert!(matches!(
+        runner.run(request(), cancelled).await,
+        Err(SummaryError::Cancelled)
+    ));
 }
 
 async fn cli_stands_in_without_a_daemon() {
