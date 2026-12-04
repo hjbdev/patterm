@@ -58,7 +58,7 @@ tables instead of failing.
 | **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, todo_leases (all below) |
 | **Rebuild** | app_artifacts_fts and its row map (from content, in bounded commits), migrations (the source ledger is recorded in the report), sqlite_sequence, sqlite_stat1 |
 | **Drop if empty, otherwise refuse** | the legacy history tables (conversation_deletions, conversation_import_batches, conversation_import_files, conversation_import_watermarks, conversation_messages, conversations), diff_snapshots, revisions |
-| **Seam: rows exist, owner unmerged** | M4 part 2: harness_installations (rebuild), notifications, integrated_submissions, integrated_held_prompts, opencode_pending_prompts, sessions and processes runtime columns (900001/900002). Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages. Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. **No branch yet:** assistant_inbox, auto_summary_enrollments, auto_summary_memory, push_subscriptions, routines, routine_runs, projects.snoozed_until, and the processes auto-summary, snooze and auto_status columns |
+| **Seam: rows exist, owner unmerged** | M4 part 2: harness_installations (rebuild), notifications, integrated_submissions, integrated_held_prompts, opencode_pending_prompts, sessions and processes runtime columns (900001/900002). Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages. Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. Routines (000400–449): routines, routine_runs. **No branch yet:** assistant_inbox, auto_summary_enrollments, auto_summary_memory, push_subscriptions, projects.snoozed_until, and the processes auto-summary, snooze and auto_status columns |
 
 Each seam is filled in as its migrations land. It takes the PLAN treatment
 from DISPOSITION and is verified the same way as every other table.
@@ -140,9 +140,14 @@ today.
 
 These are copied per PLAN's manifest:
 - each file is hashed and checked after the copy;
-- symlinks are refused;
-- permission modes are kept;
-- anything in the "not copied" list is skipped by name.
+- symlinks are copied as symlinks and never followed (Chrome profiles keep
+  `Singleton*` links);
+- sockets and pipes inside copied directories are skipped and counted;
+- permission modes and modification times are kept;
+- anything in the "not copied" list is skipped by name. Under `harness/`,
+  everything but the two copied directories is per-session state.
+
+An entry the manifest doesn't list fails every run, rehearsal included.
 
 Missing optional files, such as `discord-tokens.json` or `models/`, are
 reported, not treated as errors.
@@ -162,3 +167,32 @@ reported, not treated as errors.
   validated against the staged `history.db`.
 - **Report:** JSON with times, peak disk and WAL, the outcome of every table
   and file, and the source schema ledger. It contains no values.
+
+## Status
+
+Built on `patterm/rr-m8-app-import`: the command, the phases and swap, the
+`app.db` half, the files, and the MCP sealing (migration
+`2026_12_08_000001`; `vault::field` in CONVENTIONS). Waiting on seams:
+
+- **history.db** joins when the history importer merges: it calls
+  `patterm_history::import` with `TARGET.partial/history.db`, then the
+  cross-database link checks run.
+- **`argv` recovery** lands with M4 part 2's `sessions.runtime_state`. Until
+  then argv is carried as it is and the column is a seam.
+- **`peer_messages` settling and `paired_hosts` sealing** land with pairing.
+- **`discord-tokens.json`** waits for the Discord bots. The file is never
+  copied.
+
+**Rehearsal boots.** A server started on a rehearsal's output reads the
+copied `server-access.json`, including remote access, and tries to set up
+Tailscale Serve for the live origin. Before booting one, remove `remote`
+from that copy and set `password` to `null`. Its `mcp-proxy.json` port also
+collides with the running TS server's.
+
+**Rehearsal on devbox** (4 Dec, a `VACUUM INTO` copy of `app.db` plus the
+manifest files except Chrome and `models/`): 35 s, 2.08 GB in 4,996 files,
+peak staging 68 MB, peak WAL 5.4 MB. Every carried table matched its digest.
+Expected versus actual: 104/104 processes marked exited, 77/77 sessions
+closed. Sealed values: 31 MCP credential columns, 1 header map. All 7
+`session_secrets` ciphertexts opened, and the 55 plaintext secret values
+checked appeared nowhere in the staged files. 42 seams were reported.
