@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use patterm_mcp_client::{
-    DEFAULT_CLIENT_METADATA_URL, OAuth, OAuthOptions, Tokens, TokensOptions, Via,
+    DEFAULT_CLIENT_METADATA_URL, OAuth, OAuthOptions, ServerConfig, Tokens, TokensOptions, Via,
     client_metadata_url_from_env,
 };
 use serde_json::Value;
@@ -19,6 +19,8 @@ struct Harness {
     mock: Mock,
     store: Arc<MemoryStore>,
     tokens: Tokens,
+    /// The settings the store holds, as a connection would have read them.
+    server: ServerConfig,
     oauth: OAuth,
     changes: Arc<AtomicUsize>,
 }
@@ -29,12 +31,13 @@ async fn harness(
     client: Option<(&str, Option<&str>)>,
 ) -> Harness {
     let mock = Mock::start(config).await;
+    let server = oauth_server(&mock, client);
     let store = Arc::new(MemoryStore::default());
     let changes = Arc::new(AtomicUsize::new(0));
     let counter = changes.clone();
     let tokens = Tokens::with_options(
         store.clone(),
-        servers(oauth_server(&mock, client)),
+        servers(server.clone()),
         TokensOptions {
             on_changed: Some(Arc::new(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
@@ -54,6 +57,7 @@ async fn harness(
         mock,
         store,
         tokens,
+        server,
         oauth,
         changes,
     }
@@ -113,7 +117,7 @@ async fn loopback_sign_in_registers_and_completes_through_the_listener() {
 
     let status = h.oauth.status(SERVER_ID).await.unwrap();
     assert!(status.signed_in && status.pending.is_none());
-    let headers = h.tokens.headers(SERVER_ID, None).await.unwrap();
+    let headers = h.tokens.headers(&h.server, None).await.unwrap();
     assert_eq!(headers["Authorization"], "Bearer at-1");
     assert!(h.changes.load(Ordering::SeqCst) >= 2);
 }

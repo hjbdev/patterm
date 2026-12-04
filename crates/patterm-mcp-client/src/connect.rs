@@ -58,15 +58,17 @@ type HttpError = StreamableHttpError<reqwest::Error>;
 /// rmcp's reqwest client with Patterm's headers on every request. On any
 /// 401, bare or with a challenge, it asks [`Tokens`] again with the refused
 /// bearer and retries once, only if that produced a different one.
+/// Credentials come from the settings it connected with, so a server whose
+/// settings change never gets the new ones; the next connection does.
 #[derive(Clone)]
 pub(crate) struct AuthorisedHttp {
     http: reqwest::Client,
     tokens: Tokens,
-    server_id: Arc<str>,
+    server: Arc<ServerConfig>,
 }
 
 impl AuthorisedHttp {
-    pub fn new(tokens: Tokens, server_id: &str) -> Self {
+    pub fn new(tokens: Tokens, server: &ServerConfig) -> Self {
         crate::ensure_crypto();
         let http = reqwest::Client::builder()
             // A redirect could carry the bearer to another host.
@@ -80,13 +82,13 @@ impl AuthorisedHttp {
         Self {
             http,
             tokens,
-            server_id: server_id.into(),
+            server: Arc::new(server.clone()),
         }
     }
 
     async fn headers(&self, rejected: Option<&str>) -> Result<BTreeMap<String, String>, HttpError> {
         self.tokens
-            .headers(&self.server_id, rejected)
+            .headers(&self.server, rejected)
             .await
             .map_err(|error| HttpError::Auth(AuthError::InternalError(error.to_string())))
     }
@@ -267,28 +269,53 @@ fn describe(error: &rmcp::service::ClientInitializeError) -> String {
             "the server closed the connection before it finished starting".to_owned()
         }
         Init::JsonRpcError(data) => format!("the server refused to start: {}", data.message),
-        Init::TransportError { error, .. } => {
-            match error
-                .error
-                .downcast_ref::<StreamableHttpError<reqwest::Error>>()
-            {
-                Some(StreamableHttpError::Client(error)) => unreachable_http(error),
-                Some(StreamableHttpError::UnexpectedServerResponse(text)) => {
-                    format!("the server answered {text}")
-                }
-                Some(StreamableHttpError::HttpStatus(status)) => {
-                    format!("the server answered HTTP {}", status.status)
-                }
-                Some(StreamableHttpError::AuthRequired(_)) => {
-                    "the server needs a sign-in".to_owned()
-                }
-                Some(other) => other.to_string(),
-                None => error.error.to_string(),
-            }
-        }
+        Init::TransportError { error, .. } => transport(error),
         other => other.to_string(),
     }
 }
+
+/// Says why `tools/list` failed, in the same words as [`describe`].
+fn describe_listing(error: &rmcp::ServiceError) -> String {
+    use rmcp::ServiceError as Service;
+    match error {
+        Service::McpError(data) => {
+            format!("the server refused to list its tools: {}", data.message)
+        }
+        Service::TransportSend(error) => transport(error),
+        Service::TransportClosed => "the server closed the connection".to_owned(),
+        Service::Timeout { .. } => "the server did not answer".to_owned(),
+        _ => UNREADABLE.to_owned(),
+    }
+}
+
+/// A transport failure in words. rmcp's own messages for an unexpected
+/// reply quote its body, which stays out: it can be anything the server
+/// or a proxy in front of it sent.
+fn transport(error: &rmcp::transport::DynamicTransportError) -> String {
+    match error.error.downcast_ref::<HttpError>() {
+        Some(StreamableHttpError::Client(error)) => unreachable_http(error),
+        Some(StreamableHttpError::UnexpectedServerResponse(text)) => text
+            .strip_prefix("HTTP ")
+            .and_then(|rest| rest.split_once(':'))
+            .map_or_else(
+                || UNREADABLE.to_owned(),
+                |(status, _)| format!("the server answered HTTP {status}"),
+            ),
+        Some(StreamableHttpError::HttpStatus(status)) => {
+            format!("the server answered HTTP {}", status.status)
+        }
+        Some(StreamableHttpError::AuthRequired(_) | StreamableHttpError::InsufficientScope(_)) => {
+            "the server needs a sign-in".to_owned()
+        }
+        Some(StreamableHttpError::Deserialize(_) | StreamableHttpError::Sse(_)) => {
+            UNREADABLE.to_owned()
+        }
+        Some(other) => other.to_string(),
+        None => error.error.to_string(),
+    }
+}
+
+const UNREADABLE: &str = "the server sent a reply Patterm couldn't read";
 
 /// A request that never reached the server, with its innermost cause,
 /// such as a refused connection or an unknown host.
@@ -335,12 +362,23 @@ pub async fn connect<H: ClientHandler>(
     if !server.enabled {
         return Err(Error::Disabled(server.name.clone()));
     }
+    open(server, tokens, handler, options).await
+}
+
+/// [`connect`] without the enabled check. `server` stays the stored
+/// settings, which [`Tokens`] compares credentials against.
+async fn open<H: ClientHandler>(
+    server: &ServerConfig,
+    tokens: &Tokens,
+    handler: H,
+    options: &ConnectOptions,
+) -> Result<RunningService<RoleClient, H>, Error> {
     let stderr = Arc::new(Mutex::new(String::new()));
     let mut reader = None;
     let served = match &server.transport {
         Transport::Http { url, .. } => {
             let transport = StreamableHttpClientTransport::with_client(
-                AuthorisedHttp::new(tokens.clone(), &server.id),
+                AuthorisedHttp::new(tokens.clone(), server),
                 http_config(url),
             );
             tokio::time::timeout(options.timeout, handler.serve(transport))
@@ -427,12 +465,8 @@ pub async fn probe(
     tokens: &Tokens,
     options: &ConnectOptions,
 ) -> Result<Vec<String>, Error> {
-    let server = ServerConfig {
-        enabled: true,
-        ..server.clone()
-    };
     let listed = async {
-        let service = connect(&server, tokens, (), options).await?;
+        let service = open(server, tokens, (), options).await?;
         let mut names = Vec::new();
         let mut cursor = None;
         loop {
@@ -441,7 +475,9 @@ pub async fn probe(
                     rmcp::model::PaginatedRequestParams::default().with_cursor(cursor),
                 ))
                 .await
-                .map_err(|error| Error::Request(error.to_string()))?;
+                .map_err(|error| {
+                    Error::Request(format!("{}: {}", server.name, describe_listing(&error)))
+                })?;
             names.extend(page.tools.into_iter().map(|tool| tool.name.into_owned()));
             cursor = page.next_cursor;
             if cursor.is_none() || names.len() >= crate::hub::MAX_TOOLS_PER_SERVER {

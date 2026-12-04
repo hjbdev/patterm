@@ -346,20 +346,20 @@ impl Tokens {
         }
     }
 
-    /// Headers for one request to a remote server: its static headers plus
-    /// `Authorization: Bearer` with a current token. Pass `rejected` with a
-    /// bearer token the server just refused (401) to get a refreshed one;
-    /// if another request already replaced it, the new token comes back
-    /// without another exchange. Without a token the headers carry no
-    /// `Authorization`, so the server's own 401 tells the harness to sign
-    /// in.
+    /// Headers for one request to `server`, the settings the caller
+    /// connected with: its static headers plus `Authorization: Bearer`
+    /// with a current token, failing as [`Tokens::endpoint`] does if the
+    /// settings have changed since. Pass `rejected` with a bearer token the
+    /// server just refused (401) to get a refreshed one; if another request
+    /// already replaced it, the new token comes back without another
+    /// exchange. Without a token the headers carry no `Authorization`, so
+    /// the server's own 401 tells the harness to sign in.
     pub async fn headers(
         &self,
-        server_id: &str,
+        server: &ServerConfig,
         rejected: Option<&str>,
     ) -> Result<BTreeMap<String, String>, Error> {
-        let server = self.core.server(server_id).await?;
-        self.endpoint(&server, rejected)
+        self.endpoint(server, rejected)
             .await
             .map(|(_, headers)| headers)
     }

@@ -33,3 +33,43 @@ pub const CORE_TOOLS: &[&str] = &[
     "assistant_memory_read",
     "assistant_memory_write",
 ];
+
+/// One request's bearer, for the 401 retry the MCP proxy and the OpenCode
+/// bridge share. Each sends its own requests; this decides only whether a
+/// 401 earns one retry and where that retry may go.
+pub struct BearerAttempt<'a> {
+    /// Where the request went. A retry goes there too, never to an address
+    /// looked up after the 401, which a settings change may have moved.
+    pub url: &'a str,
+    /// The request's `Authorization` value.
+    pub authorization: Option<&'a str>,
+}
+
+impl<'a> BearerAttempt<'a> {
+    /// The token to hand Patterm as refused, so it refreshes: only after a
+    /// 401 to a request that carried one.
+    pub fn refused(&self, status: u16) -> Option<&'a str> {
+        self.authorization
+            .filter(|_| status == 401)
+            .map(strip_bearer)
+    }
+
+    /// Whether to resend with an endpoint looked up after the 401: only to
+    /// the same address, and only with a different bearer.
+    pub fn retries_with(&self, url: &str, authorization: Option<&str>) -> bool {
+        url == self.url && authorization.is_some_and(|next| Some(next) != self.authorization)
+    }
+}
+
+/// The token in an `Authorization` value, as TypeScript's
+/// `replace(/^Bearer\s+/i, '')` took it.
+fn strip_bearer(authorization: &str) -> &str {
+    match (authorization.get(..6), authorization.get(6..)) {
+        (Some(scheme), Some(rest))
+            if scheme.eq_ignore_ascii_case("bearer") && rest.starts_with(char::is_whitespace) =>
+        {
+            rest.trim_start()
+        }
+        _ => authorization,
+    }
+}

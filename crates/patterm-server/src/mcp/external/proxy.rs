@@ -27,6 +27,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::StreamExt as _;
 use hmac::{Hmac, Mac};
 use laravel::context::Context;
+use patterm_protocol::mcp::BearerAttempt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -454,7 +455,7 @@ async fn forward(shared: Arc<Shared>, request: Request) -> Response {
     {
         return fail(StatusCode::FORBIDDEN, "Forbidden");
     }
-    let mut endpoint = match shared.upstream.endpoint(&server, &identity, None).await {
+    let endpoint = match shared.upstream.endpoint(&server, &identity, None).await {
         Ok(endpoint) => endpoint,
         Err(error) => {
             tracing::debug!(%error, "the MCP proxy's server lookup failed");
@@ -480,10 +481,11 @@ async fn forward(shared: Arc<Shared>, request: Request) -> Response {
         Ok(response) => response,
         Err(response) => return response,
     };
-    if upstream.status() == StatusCode::UNAUTHORIZED
-        && let Some(sent) = endpoint.authorization().map(str::to_owned)
-    {
-        let rejected = strip_bearer(&sent);
+    let attempt = BearerAttempt {
+        url: &endpoint.url,
+        authorization: endpoint.authorization(),
+    };
+    if let Some(rejected) = attempt.refused(upstream.status().as_u16()) {
         let refreshed = match shared
             .upstream
             .endpoint(&server, &identity, Some(rejected))
@@ -495,11 +497,9 @@ async fn forward(shared: Arc<Shared>, request: Request) -> Response {
                 return fail(StatusCode::BAD_GATEWAY, UNREACHABLE);
             }
         };
-        // Only a different bearer is worth another try.
-        if refreshed.authorization() != Some(sent.as_str()) {
+        if attempt.retries_with(&refreshed.url, refreshed.authorization()) {
             drop(upstream);
-            endpoint = refreshed;
-            upstream = match send(&shared.client, &method, &parts.headers, body, &endpoint).await {
+            upstream = match send(&shared.client, &method, &parts.headers, body, &refreshed).await {
                 Ok(response) => response,
                 Err(response) => return response,
             };
@@ -590,17 +590,4 @@ fn relay(upstream: reqwest::Response, mut stopped: watch::Receiver<bool>) -> Res
     response
         .body(body)
         .unwrap_or_else(|_| fail(StatusCode::BAD_GATEWAY, UNREACHABLE))
-}
-
-/// The token in an `Authorization` value, as TypeScript's
-/// `replace(/^Bearer\s+/i, '')` took it.
-fn strip_bearer(authorization: &str) -> &str {
-    match (authorization.get(..6), authorization.get(6..)) {
-        (Some(scheme), Some(rest))
-            if scheme.eq_ignore_ascii_case("bearer") && rest.starts_with(char::is_whitespace) =>
-        {
-            rest.trim_start()
-        }
-        _ => authorization,
-    }
 }

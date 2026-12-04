@@ -18,6 +18,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
+use patterm_protocol::mcp::BearerAttempt;
 use serde_json::{Map, Value, json};
 use ureq::http::{self, Response};
 use ureq::{Agent, Body};
@@ -507,8 +508,8 @@ impl Bridge {
     }
 
     /// Sends one HTTP request with Patterm's current headers. On a 401 to a
-    /// bearer, asks for fresh headers and retries once, only if the bearer
-    /// changed.
+    /// bearer, asks for fresh headers and retries once, as
+    /// [`BearerAttempt`] allows.
     fn fetch(
         &self,
         method: http::Method,
@@ -519,20 +520,19 @@ impl Bridge {
     ) -> Result<Response<Body>, String> {
         let endpoint = self.current(None)?;
         let response = self.exchange(&method, body, extra, with_session, timeout, &endpoint)?;
-        if response.status() != http::StatusCode::UNAUTHORIZED {
-            return Ok(response);
-        }
-        let Some(sent) = endpoint.authorization() else {
+        let attempt = BearerAttempt {
+            url: &self.url,
+            authorization: endpoint.authorization(),
+        };
+        let Some(rejected) = attempt.refused(response.status().as_u16()) else {
             return Ok(response);
         };
-        let refreshed = self.current(Some(strip_bearer(sent)))?;
-        match refreshed.authorization() {
-            Some(next) if next != sent => {
-                drop(response);
-                self.exchange(&method, body, extra, with_session, timeout, &refreshed)
-            }
-            _ => Ok(response),
+        let refreshed = self.current(Some(rejected))?;
+        if !attempt.retries_with(&refreshed.url, refreshed.authorization()) {
+            return Ok(response);
         }
+        drop(response);
+        self.exchange(&method, body, extra, with_session, timeout, &refreshed)
     }
 
     fn exchange(
@@ -617,19 +617,6 @@ impl Bridge {
                 headers: lock(&self.headers).clone(),
             }),
         }
-    }
-}
-
-/// The token in an `Authorization` value, as TypeScript's
-/// `replace(/^Bearer\s+/i, '')` took it.
-fn strip_bearer(authorization: &str) -> &str {
-    match (authorization.get(..6), authorization.get(6..)) {
-        (Some(scheme), Some(rest))
-            if scheme.eq_ignore_ascii_case("bearer") && rest.starts_with(char::is_whitespace) =>
-        {
-            rest.trim_start()
-        }
-        _ => authorization,
     }
 }
 
