@@ -24,6 +24,16 @@ const connections = [], announcements = [], calls = [];
 let state = 'connecting';
 let serve = () => { throw new Error('unexpected call'); };
 const values = new Map();
+// Local projects' context operations go to the typed route; paired hosts'
+// through the bridge. Both reach the same stubbed server.
+globalThis.fetch = async (url, init) => {
+  const match = /^\/api\/projects\/([^/]+)\/context\/([^/]+)$/.exec(url);
+  if (!match) throw new Error(`unexpected request ${url}`);
+  const args = { project_id: decodeURIComponent(match[1]), ...JSON.parse(init.body) };
+  calls.push({ name: decodeURIComponent(match[2]), args });
+  const body = JSON.stringify(await serve(decodeURIComponent(match[2]), args));
+  return new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } });
+};
 globalThis.sessionStorage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };
 globalThis.window = {
   patterm: {
