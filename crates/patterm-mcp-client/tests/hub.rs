@@ -268,8 +268,8 @@ impl std::io::Write for Logs {
 
 /// A stand-in MCP server for the secret check. `/ok` completes a stateful
 /// session and refuses its DELETE with 403; `/refuse` answers `initialize`
-/// with a JSON-RPC error quoting its request target and credentials, raw
-/// and decoded; anything else answers 500 quoting the API key header.
+/// with a JSON-RPC error quoting its request target and credentials, raw,
+/// percent-decoded and form-decoded; anything else answers 500 quoting the API key header.
 async fn leaky(method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     use base64::Engine as _;
     let json = |value: serde_json::Value| {
@@ -293,6 +293,11 @@ async fn leaky(method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res
                     let decoded = percent_encoding::percent_decode_str(&target)
                         .decode_utf8_lossy()
                         .into_owned();
+                    // How a form decoder reads the query: `+` a space, `%2B` a plus.
+                    let form: Vec<String> =
+                        url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                            .map(|(_, value)| value.into_owned())
+                            .collect();
                     let login = headers
                         .get("authorization")
                         .and_then(|value| value.to_str().ok()?.strip_prefix("Basic "))
@@ -305,7 +310,7 @@ async fn leaky(method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res
                         .unwrap_or_default();
                     json(json!({ "jsonrpc": "2.0", "id": id, "error": {
                         "code": -32002,
-                        "message": format!("denied {target} ({decoded}) for {login}"),
+                        "message": format!("denied {target} ({decoded}; {form:?}) for {login}"),
                     }}))
                 }
                 "initialize" => json(json!({ "jsonrpc": "2.0", "id": id, "result": {
@@ -404,7 +409,7 @@ sleep 1"#;
     for server in [
         http(format!("http://{address}/ok?key=query%20sentinel-7e1")),
         http(format!(
-            "http://login:pass%2Dsentinel-2c8@{address}/refuse?key=query%20sentinel-7e1&plus=a+sentinel-5d0"
+            "http://login:pass%2Dsentinel-2c8@{address}/refuse?key=query%20sentinel-7e1&plus=a+sentinel-5d0&both=example+sentinel%2B9f2"
         )),
         http(format!("http://{address}/fail")),
         http(format!("http://{closed}/mcp?key=query%20sentinel-7e1")),

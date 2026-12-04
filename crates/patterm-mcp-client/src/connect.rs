@@ -392,12 +392,14 @@ impl Redactor {
                         .chain(url.password());
                     for value in raw {
                         secrets.push(value.to_owned());
-                        let decoded = percent_encoding::percent_decode_str(value)
-                            .decode_utf8_lossy()
-                            .into_owned();
-                        secrets.push(decoded.replace('+', " "));
-                        secrets.push(decoded);
+                        secrets.push(
+                            percent_encoding::percent_decode_str(value)
+                                .decode_utf8_lossy()
+                                .into_owned(),
+                        );
                     }
+                    // As a form decoder reads them: `+` a space, `%2B` a plus.
+                    secrets.extend(url.query_pairs().map(|(_, value)| value.into_owned()));
                 }
                 if let Auth::Oauth {
                     client_secret: Some(secret),
