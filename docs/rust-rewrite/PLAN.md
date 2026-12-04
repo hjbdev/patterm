@@ -389,11 +389,13 @@ Secrets and voice notes (M0.6, M0.7):
    host. Each host's CPU supports x86-64-v3 (AVX2), the baseline the
    embedding engine is built for. Any desktop data directory with an
    Electron-wrapped `secrets.key` is exported while Electron still exists.
-2. **Drain, then stop.** With both hosts online, wait until neither has
-   pending or claimed `peer_messages`; anything left after a bounded wait is
-   settled with an explicit stored outcome and listed in the cutover log. Then
-   stop the TS server's service, then its agent and terminal host units; all
-   agents stop. Don't use the app's Quit: it deletes runtime timers, which
+2. **Drain, then stop.** With both hosts online, wait a bounded time for
+   neither to have pending or claimed `peer_messages`. Then stop the TS
+   server's service, then its agent and terminal host units, on both hosts;
+   all agents stop. Rows still queued are settled by the importer on the frozen
+   staging copy, never on the live TS database, under PEER-V3.md's rules; the
+   cutover log lists each outcome, and activation asserts that no row is
+   queued in either direction. Don't use the app's Quit: it deletes runtime timers, which
    steps 4 and 7 carry over. The importer marks agents that were still running
    as exited, so they can be resumed natively. From here on, the cutover
    behaves like a reboot of both hosts: resumed agents are new processes, and
