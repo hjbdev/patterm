@@ -78,7 +78,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `App.ts` |  | History DB, keyword search, import queue, watcher, checkpoints, semantic search | M6 | patterm-server | partial | `HistoryService` (`src/history/`) opens history.db at startup after the terminal hosts; the queue, watcher and embedding loop run on server tasks. Shutdown stops the watcher, refuses new jobs, cuts the running job short (its writes roll back), joins the queue, embedding loop and startup import, and closes history.db after requests drain, before the runtime lock is released. Turn-end checkpoints wait for M4 (`IntegratedHistoryCheckpoints`). `HistoryService::start` hands the opened history to `MemoryReview::set_history`. Tighten after M4 (ResumeIdCapture plus title sync): until sessions record resume IDs, TypeScript's goldens show imported conversations under the titles of the sessions that resumed them, so `tests/contract.rs` compares `history_list`/`history_get` by native title, `search_conversation_history` as a set without titles or scores, and app `search` by its app rows plus its history rows as a set without titles (the "search history" case matches transcript text, not session titles) |
 | `App.ts` |  | MCP hub, OAuth, permission gate, HTTP proxy, routines, bots, Discord, Focus inbox | M7 | patterm-server | todo |  |
 | `App.ts` |  | Secrets vault/runner/proxy and session reaping, browser service | M7 | patterm-server | todo |  |
-| `App.ts` |  | Usage, prices, alerts, Antigravity quotas, auto summaries, telemetry, updates | M7 | patterm-server | todo |  |
+| `App.ts` |  | Usage, prices, alerts, Antigravity quotas, auto summaries, telemetry, updates | M7 | patterm-server | partial | Usage, model prices and telemetry are done (`usage/`, `telemetry.rs`, both started in `main.rs`). Waits on M4: alerts raise notifications, the Antigravity quota needs harness discovery and its sessions, and auto summaries need harness discovery, the OpenCode server and Integrated titles. Updates are not ported. |
 | `App.ts` |  | Paired hosts, peer links, remote client, project links, remote timer watches | M7 | patterm-server | todo |  |
 | `App.ts` |  | Background startup and ordered dispose/shutdown | M1 | patterm-server | partial | Ordered start and reverse stop in `main.rs` (lock, `app.db`, listeners, exit 75). Later services join that list as they are ported. |
 | `README.md` | 28 | Developer notes on the TS app/ layout | dropped | — | todo | TS layout doc; PLAN: app/ deleted at cutover. |
@@ -88,7 +88,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
 | `AbandonWorktreeAction.ts` | 12 | Thin action: unregister a worktree (worktree_abandon) | M3 | patterm-core | done | `worktrees::abandon`; also nulls `sessions.worktree_id`. HTTP `DELETE /api/worktrees/{id}` and `worktree_abandon`. |
-| `AutoSummaryActions.ts` | 34 | Auto-summary settings and control actions; hidden settings tools | M7 | patterm-core | todo | Registers hidden (UI-only) MCP tools. |
+| `AutoSummaryActions.ts` | 34 | Auto-summary settings and control actions; hidden settings tools | M7 | patterm-core | todo | Waits on M4: auto summaries run the harness CLIs that harness discovery finds, OpenCode's through its server, and title Integrated sessions. `auto_summary_usage` exists and usage reads it. |
 | `BrowserActions.ts` | 153 | Agent browser open/help, UI view and control of agent Chrome | M7 | patterm-core | todo | Registers agent-facing MCP tools (browser_open, browser_request_help) plus hidden UI tools; browser_open contract changes per PLAN (CDP URL, no patchright). |
 | `CloseProcessAction.ts` | 108 | Close a process/agent and cascade to descendants | M2 | patterm-core | partial | `processes::close` for shells and commands, with descendants; a running agent refuses. Agents and Integrated sessions (M4) and the close_process tool (M3) remain. |
 | `CloseRequestActions.ts` | 118 | request_close: record, announce and answer close requests | M4 | patterm-core | todo |  |
@@ -133,7 +133,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `StopProcessAction.ts` | 59 | Stop a process or agent | M2 | patterm-core | partial | `processes::stop`, `POST /api/processes/{id}/stop`, `patterm:terminal:stop`. Agents are M4. |
 | `TabLayoutActions.ts` | 49 | Tab layout get/save | M5 | patterm-core | todo | Registers hidden (UI-only) MCP tools. |
 | `UpdateSessionTitleAction.ts` | 16 | Update a session's title from its harness | M4 | patterm-core | todo |  |
-| `UsageActions.ts` | 20 | Usage summary with Antigravity quotas | M7 | patterm-core | todo |  |
+| `UsageActions.ts` | 20 | Usage summary with Antigravity quotas | M7 | patterm-core | partial | `usage_summary` (MCP, workspace scope only) and `GET /api/usage`. The Antigravity quota refresh on each read waits on M4, with `AntigravityQuotaService`. |
 
 ## `app/Agents/`
 
@@ -214,7 +214,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `McpHelperAccess.ts` | 61 | Checks MCP header/exec helper callers against their harness identity | M7 | patterm-mcp | todo | PLAN redesign: helper ops checked against servers delivered to that caller. The pre-cutover identity shim (MCP_HELPER_CUTOVER_KEY) is not needed: every agent stops at cutover. LaunchingMcpIdentities is also needed by M3/M4 launches. |
 | `McpSocketServer.ts` | 204 | Local socket JSON-RPC serving tool calls and catalogue to the shim | M3 | patterm-mcp | partial | Socket server, caller identity, OpenCode bridge identity. `mcp::socket`: version 2 lines, catalogue (with and without identity), catalogue-subscribe and `catalog_changed`, calls as the identity's agent, cancel, 0600 socket, 4 MiB line and 64-call bounds. Left: OpenCode bridge identity (`opencodeBridge`/`opencodeSessionId` reply "OpenCode bridge is unavailable") with the harness drivers (M4). |
 | `McpSocketServer.ts` |  | MCP server helper ops: mcp-headers, proxy-headers, endpoint, exec | M7 | patterm-mcp | todo | External MCP hub/proxy/bridge helper modes. |
-| `ToolRegistry.ts` | 247 | Tool registry: descriptors, annotations, call routing, observers | M3 | patterm-mcp | done | `mcp::registry`: typed `tool(..).handle(..)` builder, schemars input schemas checked on every call (`mcp::schema`), snake_case and duplicate checks, hidden, unavailable, describe, per-tool `Effect` for annotations and change topics (replacing the name sets). Call observers (usage telemetry) arrive with usage (M7). |
+| `ToolRegistry.ts` | 247 | Tool registry: descriptors, annotations, call routing, observers | M3 | patterm-mcp | done | `mcp::registry`: typed `tool(..).handle(..)` builder, schemars input schemas checked on every call (`mcp::schema`), snake_case and duplicate checks, hidden, unavailable, describe, per-tool `Effect` for annotations and change topics (replacing the name sets). `call_public` reports each call to telemetry (`tool_called`). |
 | `createMcpRegistry.ts` | 3508 | Registry wiring, caller resolution, project/process scoping helpers | M3 | patterm-mcp | partial | Caller identity, project scope, bot purview and assistant workspace-scope helpers (bot/assistant branches exercised from M7). `mcp::callers`: `Caller::resolve` ("Unknown or inactive agent identity"), `project_for`, workspace scope, bot purview from `bots.v1` (user projects only). `Caller::process_for` and `worktree_for` scope processes and worktrees. Left: remote (paired-host) callers (M7). |
 | `createMcpRegistry.ts` |  | Core tools: whoami, help, execute, process status/output/input/stop/restart/rename/ports, list_processes, spawn_process, send_message, report_to_parent, close_process, get_project_status, wait_for_pattern, search_output | M3 | patterm-mcp | partial | Registers agent-facing MCP tools. report_to_parent also routes to routines and Focus-mode bots (M7 branches). whoami, help, execute and get_project_status are done (goldens in `tests/goldens/mcp`). get_project_status lists processes from M2's table; `status_label` is filled (M5); `waiting_for` and `turn_started_at` join when their columns arrive (M4), and the assistant overview's `open_notifications` with notifications. The process tools (`mcp::tools::processes`) are done, matching the TS catalogue and goldens; Integrated agents' output, search and prompts are M4, and send_input's clearing of user notices joins notifications (M5). |
 | `createMcpRegistry.ts` |  | Timer tools: timer_set, idle/reported any/all, cancel, pause, resume, list | M3 | patterm-mcp | done | `mcp::tools::timers`, matching the TS catalogue and goldens. Unlike TS, timer_list, timer_cancel, timer_pause and timer_resume reach only timers that call back the caller's projects' processes (all for the assistant). Watching a paired host's agent arrives in M7. |
@@ -245,9 +245,9 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `registerProjectContextTools.ts` |  | session_context, worktree_attach, worktree_detach | M3 | patterm-mcp | done | `worktree_attach`, `worktree_detach` and `session_context` with todos assigned to the session, its scratchpads and references, paged as TS did). Shared notes in `context::operations::NOTES`. |
 | `registerProjectTools.ts` | 31 | Owner project_rename and project_remove | M1 | patterm-server | todo | Hidden owner tools. |
 | `registerRoutineTools.ts` | 253 | Routine tools with forwarding to a paired host | M7 | patterm-mcp | todo | Registers agent-facing MCP tools. |
-| `registerTelemetryTools.ts` | 25 | Owner telemetry settings, record and feedback | M7 | patterm-server | todo | Hidden owner tools. |
+| `registerTelemetryTools.ts` | 25 | Owner telemetry settings, record and feedback | M7 | patterm-server | done | Browser routes, not hidden tools: `GET`/`PUT /api/settings/telemetry`, `POST /api/telemetry/{record,feedback}`. |
 | `registerUpdateTools.ts` | 30 | Owner update settings, check and apply | M7 | patterm-server | todo | Hidden owner tools. |
-| `registerUsageTools.ts` | 37 | usage_summary and owner usage plan settings | M7 | patterm-mcp | todo | Registers agent-facing MCP tool (usage_summary). |
+| `registerUsageTools.ts` | 37 | usage_summary and owner usage plan settings | M7 | patterm-mcp | done | `mcp::tools::usage`, matching the catalogue goldens and four call cases (dates read `<since>`/`<day>`; captures run with a dead proxy so neither side fetches prices). The owner plan settings are `GET`/`PUT /api/settings/usage-plans`. |
 
 ## `app/Platform/`
 
@@ -256,7 +256,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `Environment.ts` | 52 | Case-insensitive env helpers (Windows) | M1 | patterm-core | todo | Mostly Windows; trivial in Rust std::env. |
 | `Executable.ts` | 104 | Find executables; Windows .cmd shim resolution and escaping | M2 | patterm-host | partial | Linux needs no shim resolution: hosts start through `systemd-run` with `std::process::Command`. PATH lookup comes with harness discovery (M4); Windows parts after cutover. |
 | `Ipc.ts` | 70 | Socket path to Windows named pipe; stale socket cleanup, 0600 | M3 | patterm-mcp | partial | Windows pipe naming waits for post-cutover Windows. Unix: stale-socket removal (only a socket), 0600, in `mcp::socket`. |
-| `LinkedEntries.ts` | 20 | Hard-link or copy a file (auth files for auto summaries) | M7 | patterm-core | todo | Only caller: AutoSummaryRunner. |
+| `LinkedEntries.ts` | 20 | Hard-link or copy a file (auth files for auto summaries) | M7 | patterm-core | todo | Waits on M4: auto summaries run the harness CLIs that harness discovery finds, OpenCode's through its server, and title Integrated sessions. `auto_summary_usage` exists and usage reads it. |
 | `PathIdentity.ts` | 64 | Stored/native path normalisation and SQL path keys | M1 | patterm-core | todo |  |
 | `Paths.ts` | 25 | Path normalise/compare/containment | M1 | patterm-core | todo |  |
 | `ProcessTree.ts` | 18 | Kill a process tree | M2 | patterm-host | done | The terminal host ends a PTY's descendants (`process_cleanup.rs`); Windows after cutover. |
@@ -294,17 +294,17 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `AgentContextService.ts` | 151 | Launch instructions for project agents (tool, figure, browser lines) | M4 | patterm-core | todo |  |
 | `AgentContextService.ts` |  | Assistant and bot context: focus, Discord, digests, memory snapshot | M7 | patterm-core | todo | Memory snapshot appended via M5 shared memory |
 | `AgentInputService.ts` | 35 | Route input to an Integrated agent prompt or a PTY | M3 | patterm-core | partial | `processes::send_input`, the PTY branch. Integrated prompts are M4. |
-| `AntigravityQuotaService.ts` | 133 | Polls agy /usage quota report into usage limits | M7 | patterm-harness | todo | PLAN M7: Antigravity quota |
+| `AntigravityQuotaService.ts` | 133 | Polls agy /usage quota report into usage limits | M7 | patterm-harness | todo | Waits on M4: it reads the Antigravity executable from harness discovery and polls while an `agy` session runs. `Usage::record_limits` is ready. |
 | `AntigravityTaskOutput.ts` | 513 | Reads Antigravity task, workflow log and swarm output | M4 | patterm-harness | partial | Subagent id extraction, workflow log parse and swarm summary are in `acp::subagents`. Left: task output reads for the task drawer. |
 | `AssistantMemoryService.ts` | 315 | Shared memory notes: snapshot, read, search, write, supersede | M5 | patterm-core | done | `memory/mod.rs` (`snapshot`, `read`, `pushed`, `search`, `write`), in patterm-server. The memory switch and budget come from `bots.v1`, else the legacy `assistant.settings.v1`; Rust reads that without migrating it into `bots.v1` as TS's `bots()` does. A fresh Rust database starts at memory revision 0; TS's migration 000061 seeds 1. Imported databases carry theirs. |
 | `AssistantProject.ts` | 3 | Assistant project ID constant | M7 | patterm-core | todo | Also imported by M5 memory and notifications |
 | `AssistantVoiceBrief.ts` | 70 | Builds voice-call brief from conversation and agents | M7 | patterm-core | todo | PLAN M7: Codex realtime voice |
 | `AssistantVoiceProfile.ts` | 99 | Bot voice profile settings to realtime options | M7 | patterm-core | todo | PLAN M7: Codex realtime voice |
-| `AutoSummaryHistory.ts` | 185 | Auto-summary state and batches read from history prose index | M7 | patterm-history | todo | Reads history.db summary_prose_sources (M6 data); state in app.db |
-| `AutoSummaryRunner.ts` | 316 | Runs stateless summary calls via Claude, Codex or OpenCode CLIs | M7 | patterm-harness | todo | PLAN M7: auto summaries |
-| `AutoSummaryService.ts` | 351 | Schedules titles and recaps from terminal activity | M7 | patterm-server | todo | PLAN M7: auto summaries |
-| `AutoSummarySettings.ts` | 66 | Auto-summary settings, models, prompts and result schema | M7 | patterm-core | todo |  |
-| `AutoSummaryUsageService.ts` | 57 | Records token usage of summary calls | M7 | patterm-db | todo | Feeds M7 usage |
+| `AutoSummaryHistory.ts` | 185 | Auto-summary state and batches read from history prose index | M7 | patterm-history | todo | Waits on M4: auto summaries run the harness CLIs that harness discovery finds, OpenCode's through its server, and title Integrated sessions. `auto_summary_usage` exists and usage reads it. |
+| `AutoSummaryRunner.ts` | 316 | Runs stateless summary calls via Claude, Codex or OpenCode CLIs | M7 | patterm-harness | todo | Waits on M4: auto summaries run the harness CLIs that harness discovery finds, OpenCode's through its server, and title Integrated sessions. `auto_summary_usage` exists and usage reads it. |
+| `AutoSummaryService.ts` | 351 | Schedules titles and recaps from terminal activity | M7 | patterm-server | todo | Waits on M4: auto summaries run the harness CLIs that harness discovery finds, OpenCode's through its server, and title Integrated sessions. `auto_summary_usage` exists and usage reads it. |
+| `AutoSummarySettings.ts` | 66 | Auto-summary settings, models, prompts and result schema | M7 | patterm-core | todo | Waits on M4: auto summaries run the harness CLIs that harness discovery finds, OpenCode's through its server, and title Integrated sessions. `auto_summary_usage` exists and usage reads it. |
+| `AutoSummaryUsageService.ts` | 57 | Records token usage of summary calls | M7 | patterm-db | todo | Waits on M4: auto summaries run the harness CLIs that harness discovery finds, OpenCode's through its server, and title Integrated sessions. `auto_summary_usage` exists and usage reads it. |
 | `BotInbox.ts` | 284 | Focus-mode inbox holding bot deliveries across restarts | M7 | patterm-core | todo | PLAN M7: focus mode |
 | `BotRelay.ts` | 696 | Bot notification digests, agent messages and focus flush | M7 | patterm-server | todo |  |
 | `BotRelay.ts` |  | Bot voice calls over Codex realtime | M7 | patterm-server | todo | PLAN M7: Codex realtime voice; shell carries mic audio over the WebSocket (Decisions) |
@@ -362,7 +362,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `MemoryReviewService.ts` | 138 | Tracks agent activity and checkpoints for memory review prompts | M5 | patterm-core | done | `memory::review::MemoryReview` over `patterm_history::Reader::new_prose`. Reports history as unavailable until `HistoryService::start` opens `history.db` and calls `set_history`. Earlier runs of the same routine are excluded once `routine_runs` exists (M7). |
 | `Minisign.ts` | 35 | Verifies minisign signatures of update downloads | M7 | patterm-server | todo | Used by UpdateService; PLAN: Node minisign check replaced by minisign-verify crate |
 | `ModelPriceService.ts` | 96 | Fetches and caches LiteLLM model price catalogue | M7 | patterm-server | todo |  |
-| `ModelPrices.ts` | 117 | Model price table lookup and API cost calculation | M7 | patterm-core | todo |  |
+| `ModelPrices.ts` | 117 | Model price table lookup and API cost calculation | M7 | patterm-core | done | `usage/prices.rs`: the LiteLLM table, kept current by the task `main.rs` starts, never in tests. |
 | `NotificationDelivery.ts` | 52 | Presence-aware delayed desktop and Web Push delivery | M5 | patterm-server | todo |  |
 | `NotificationService.ts` | 557 | Notification records: raise, dedupe, list, read, resolve, unread | M4 | patterm-core + patterm-db | todo | Basic notifications for dogfooding per PLAN M4 |
 | `NotificationService.ts` |  | Snooze holds, turn-activity quieting, pruning | M5 | patterm-core | todo | Snooze/project snooze and triage hooks per PLAN M5 |
@@ -384,7 +384,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `ProjectLinkService.ts` | 85 | Links local projects to paired hosts' projects by git remote | M7 | patterm-core + patterm-db | todo |  |
 | `PromptReferences.ts` | 41 | Matches and replaces @path file reference tokens in prompts | M4 | patterm-harness + resources/js | todo | Used by Claude and Codex adapters and the Vue composer |
 | `PushService.ts` | 170 | Web Push subscriptions and VAPID delivery | M5 | patterm-server | todo | Keeps push-vapid.json keys (PLAN keeps) |
-| `QuotaAttribution.ts` | 455 | Attributes quota-window usage to conversations from history | M7 | patterm-history | todo |  |
+| `QuotaAttribution.ts` | 455 | Attributes quota-window usage to conversations from history | M7 | patterm-history | done | `usage/attribution.rs`, reading history through `patterm-history::usage`. The routine name is used only once a `routine_runs` table exists (M7 routines). |
 | `RemoteClientService.ts` | 1464 | Paired-host client: relays workbench, terminals, conversations, notifications across peers | M7 | patterm-server | todo | Peer protocol; redesigned as peer v3 per PLAN |
 | `RenderedFigureStore.ts` | 43 | Content-addressed store of rendered html_render figure data | M5 | patterm-server | todo |  |
 | `RoutineSchedule.ts` | 121 | Routine schedule maths: next run, time zones, prompt templating | M7 | patterm-core | todo | Uses chrono-tz per PLAN stack |
@@ -397,7 +397,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `SettingsService.ts` |  | Harness presets, model catalogue, idle compaction settings | M4 | patterm-core | todo |  |
 | `SettingsService.ts` |  | Notification, onboarding, figures-enabled, status label, tab layout settings | M5 | patterm-core | partial | Status labels done (`status_labels.rs`, `status_labels.v1`). |
 | `SettingsService.ts` |  | Semantic search settings | M6 | patterm-core | todo |  |
-| `SettingsService.ts` |  | Auto summary, usage plan, model prices, update, telemetry, bots settings | M7 | patterm-core | todo |  |
+| `SettingsService.ts` |  | Auto summary, usage plan, model prices, update, telemetry, bots settings | M7 | patterm-core | partial | Usage plans, model prices and telemetry are `Setting`s. Auto summary settings wait on M4 with auto summaries; update and bot settings are not ported. |
 | `ShellEnvironmentService.ts` | 74 | Resolves user's login-shell environment (PATH) at startup | M1 | patterm-server | todo | Also re-run by harness discovery (M4) |
 | `StatusLabelCommon.ts` | 16 | Status label colours and id generation, shared with client | M5 | patterm-core | done | Imported by resources/js; expose via patterm-protocol types. `StatusLabelColor` is generated into `statusLabels.ts`; the client's colour list is checked against it at compile time. ID generation is `status_labels::label_id`, server-only. |
 | `StatusLabels.ts` | 75 | Status label schemas, defaults, lookup | M5 | patterm-core | done | Types in `patterm_protocol::status_labels`; rules, defaults and lookup in `status_labels.rs`. A stored list that breaks the rules reads as none, as in TS. |
@@ -416,10 +416,10 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | `TranscriptProjection.ts` | 1986 | Conversation projection types and normalisers (messages, tools, permissions, forms) | M4 | patterm-protocol + patterm-harness | todo | Imported by resources/js; types become generated client API |
 | `UpdateInstaller.ts` | 199 | Plans and runs release installer scripts to apply updates | M7 | patterm-server | todo | Spawns Node installer scripts; PLAN: installers become patterm-server subcommands |
 | `UpdateService.ts` | 366 | Release checks, minisign manifest verify, update status | M7 | patterm-server | todo | PLAN: minisign-verify crate |
-| `UsageAlertService.ts` | 101 | Alerts on runaway quota usage by threads | M7 | patterm-server | todo |  |
-| `UsagePlanSettings.ts` | 20 | Usage plan price settings schema | M7 | patterm-core | todo |  |
+| `UsageAlertService.ts` | 101 | Alerts on runaway quota usage by threads | M7 | patterm-server | todo | Waits on M4: it raises notifications, which M4 adds. `Usage::current_limits` and the `runawayAlerts` setting it reads are ready. |
+| `UsagePlanSettings.ts` | 20 | Usage plan price settings schema | M7 | patterm-core | done | `patterm_protocol::usage::UsagePlanSettings`, validated as it deserialises (`usage_plans.v1`). |
 | `UsagePlanValue.ts` | 54 | Computes plan value from quota windows and prices | M7 | patterm-core | todo |  |
-| `UsageService.ts` | 484 | Token usage and quota window summaries from history and live sessions | M7 | patterm-server | todo | Reads history.db |
+| `UsageService.ts` | 484 | Token usage and quota window summaries from history and live sessions | M7 | patterm-server | done | `usage/mod.rs` and `usage/plans.rs`, with tables `2026_12_06_000301` (schemas as in TS, so the importer carries them). `record_limits` is ready for Integrated sessions (M4); summaries warm 30 s after start. |
 | `WorkbenchPatch.ts` | 157 | Diffs workbench snapshots into keyed patches | M2 | patterm-core | done | `workbench/patch.rs`: the same keyed patch shape, compared as JSON. |
 | `WorkbenchSyncService.ts` | 127 | Versioned workbench snapshots and patches since a version | M2 | patterm-server | done | `workbench/mod.rs`: 16 ms debounce, 100 ms ceiling, 64 patches kept, `GET /api/workbench?epoch=&version=`. |
 | `WorktreeFileService.ts` | 345 | Worktree file listing with ignore rules; resolves @ references | M4 | patterm-server | todo | Moved from M3 (part 2 of M4): its callers, `integrated_files_search` and Integrated prompt delivery, are M4, and it is keyed on an Integrated session's working directory. |
@@ -508,8 +508,8 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
-| `TelemetryService.ts` | 212 | PostHog telemetry queue, tallies and feedback sending | M7 | patterm-server | todo |  |
-| `TelemetrySettings.ts` | 47 | Telemetry settings and record/feedback input schemas | M7 | patterm-core | todo |  |
+| `TelemetryService.ts` | 212 | PostHog telemetry queue, tallies and feedback sending | M7 | patterm-server | done | `telemetry.rs`: same events, batching, caps and opt-in epoch; sent each minute by the task `main.rs` starts and flushed at shutdown. The inventory lists the settings sections Rust has so far. |
+| `TelemetrySettings.ts` | 47 | Telemetry settings and record/feedback input schemas | M7 | patterm-core | done | `patterm_protocol::telemetry`, validated as it deserialises (`telemetry.v1`). |
 
 ## `server/`
 
@@ -548,7 +548,7 @@ The Vue client reaches the server three ways: `rpc()` channels and UI tool calls
 | Path | Lines | What it does | Milestone | Rust home | Status | Notes |
 |---|---:|---|---|---|---|---|
 | `application.ts` | 351 | Route registrar, BROWSER_TOOLS gate, bootstrap, mcp call/help, debug log | M1 | patterm-server | partial | PLAN: typed client API replaces channel names and UI mcp:call; control gate in one place. Done: the gate (`socket::Access::Controller`). `bootstrap` is never called and is dropped. mcp call/help and the debug log move with the callers in "Client calls still on `/api/rpc`". |
-| `application.ts` |  | observedRoutes: per-channel telemetry counts | M7 | patterm-server | todo | telemetry |
+| `application.ts` |  | observedRoutes: per-channel telemetry counts | M7 | patterm-server | done | `http::telemetry::count_route` counts API routes as `channel_called` with `METHOD /api/pattern`, the Rust counterpart of IPC channel names; telemetry's own routes and the event socket are left out. |
 | `application.ts` |  | Workbench snapshot/record and terminal input/resize/subscribe/select/search/mouse routes | M2 | patterm-server | done | Includes the PTY id cache. `GET /api/workbench`, `GET /api/workbench/record` and `patterm:terminal:*` socket operations. The PTY ID cache is unnecessary: requests name the PTY. |
 | `application.ts` |  | Appearance, workspace layout, sidebar state settings | M1 | patterm-server | done | `GET`/`PUT /api/settings/{appearance,layout,sidebar}`; contract-tested. |
 | `application.ts` |  | timers:set route | M3 | patterm-server | done | `POST /api/timers`. |
