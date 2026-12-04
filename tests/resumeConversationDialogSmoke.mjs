@@ -21,7 +21,13 @@ const flush = async () => { await new Promise((resolve) => setImmediate(resolve)
 const apiOutput = path.resolve('dist/tests/history-api-transport-fixture.cjs');
 await build({ entryPoints: ['resources/js/api/client.ts'], outfile: apiOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error' });
 const api = createRequire(import.meta.url)(apiOutput);
-test.after(() => fs.unlinkSync(apiOutput));
+const projectOutput = path.resolve('dist/tests/history-project-fixture.cjs');
+await build({
+  stdin: { contents: "export { historyReadProjectId } from './resources/js/lib/historyProject';", resolveDir: process.cwd() },
+  outfile: projectOutput, bundle: true, platform: 'node', format: 'cjs', logLevel: 'error'
+});
+const { historyReadProjectId } = createRequire(import.meta.url)(projectOutput);
+test.after(() => { fs.unlinkSync(apiOutput); fs.unlinkSync(projectOutput); });
 
 function mount({ initialQuery = '', onLaunched, currentEnded = false, typedApi = true, projectId = 'project_a', processId = 'process_self' } = {}) {
   const calls = [];
@@ -153,6 +159,18 @@ test('the API client keeps one transport per backend and never replays', async (
     globalThis.window = original.window;
     globalThis.fetch = original.fetch;
   }
+});
+
+test('a history page names a linked peer only from an explicit host', () => {
+  const projects = [{ project: { id: 'project_local', remotes: [
+    { host: 'workstation', projectId: 'workstation:project_remote' },
+    { host: 'server', projectId: 'server:project_other' }
+  ] } }];
+  assert.equal(historyReadProjectId(projects, 'workstation:project_direct', 'server'), 'workstation:project_direct');
+  assert.equal(historyReadProjectId(projects, 'project_local', null), 'project_local');
+  assert.equal(historyReadProjectId(projects, 'project_local', 'workstation'), 'workstation:project_remote');
+  assert.equal(historyReadProjectId(projects, 'project_local', 'server'), 'server:project_other');
+  assert.equal(historyReadProjectId(projects, 'project_local', 'other'), null);
 });
 
 test('history page reads choose typed or host tools by backend', async () => {

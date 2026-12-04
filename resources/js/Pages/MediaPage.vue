@@ -39,6 +39,7 @@ import { X } from 'lucide-vue-next';
 import { Button } from '../Components/ui/button';
 import TranscriptImage from '../Components/TranscriptImage.vue';
 import { useMedia } from '../Composables/useMedia';
+import { historyReadProjectId } from '../lib/historyProject';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { agentLabel } from '../lib/agentTabs';
 import { relativeTime } from '../lib/format';
@@ -54,19 +55,12 @@ const projectId = computed(() => String(route.params.projectId));
 const queryHost = () => (typeof route.query.host === 'string' && route.query.host.trim() ? route.query.host.trim() : null);
 // An explicit host maps the local project to its linked project; a local tab
 // without one stays local.
-const historyProjectId = computed<string | null>(() => {
-  const target = projectId.value;
-  if (target.includes(':')) return target;
-  const host = queryHost();
-  if (!host) return target;
-  const project = projects.value.find(({ project }) => project.id === target)?.project;
-  return project?.remotes?.find((remote) => remote.host === host)?.projectId ?? null;
-});
+const historyProjectId = computed(() => historyReadProjectId(projects.value, projectId.value, queryHost()));
 const dataProjectId = computed(() => historyProjectId.value ?? '');
 const sessionId = computed(() => typeof route.query.session === 'string' ? route.query.session : undefined);
 const kind = ref<MediaItem['kind'] | null>(null);
 const views = [{ value: null, label: 'All' }, { value: 'pasted', label: 'Pasted' }, { value: 'viewed', label: 'Viewed' }] as const;
-const { items, gallery, total, loaded, loading, error, loadMore } = useMedia(reactive({ projectId: dataProjectId, sessionId }), { kind, pageSize: 48, enabled: () => historyProjectId.value !== null });
+const { items, gallery, total, loaded, loading, error, loadMore } = useMedia(reactive({ projectId: dataProjectId, sessionId }), { kind, pageSize: 48, navigationProjectId: () => projectId.value, enabled: () => historyProjectId.value !== null });
 // Images arrive newest first; each run from one conversation sits under its title.
 const groups = computed(() => {
   const out: Array<{ key: string; title: string; occurredAt: string | null; start: number; indexes: number[] }> = [];
@@ -83,6 +77,7 @@ const sessionLabel = computed(() => {
 });
 
 function clearSession() {
-  void router.replace({ name: 'media', params: { projectId: projectId.value } });
+  const host = queryHost();
+  void router.replace({ name: 'media', params: { projectId: projectId.value }, ...(host ? { query: { host } } : {}) });
 }
 </script>

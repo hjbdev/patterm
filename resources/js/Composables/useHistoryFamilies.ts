@@ -19,6 +19,7 @@ const state = reactive({
   projectId: null as string | null,
   // The linked remote project reads use, when an explicit host names one.
   readProjectId: null as string | null,
+  host: null as string | null,
   provider: null as HistoryProvider | null,
   total: 0,
   hasMore: true,
@@ -39,10 +40,11 @@ let generation = 0;
 let searchGeneration = 0;
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
-function reset(projectId: string | null, readProjectId: string | null, provider: HistoryProvider | null): void {
+function reset(projectId: string | null, readProjectId: string | null, host: string | null, provider: HistoryProvider | null): void {
   generation++;
   state.projectId = projectId;
   state.readProjectId = readProjectId;
+  state.host = host;
   state.provider = provider;
   state.total = 0;
   state.hasMore = true;
@@ -81,13 +83,14 @@ async function loadMore(): Promise<void> {
 
 // New imports land at the top: read again as many families as are shown.
 async function refresh(): Promise<void> {
-  if (!state.projectId) return;
+  const projectId = state.readProjectId;
+  if (!projectId) return;
   const read = ++generation;
   // The refresh supersedes a page still being read and stands in for it
   // until its own page lands, so no page is read alongside it.
   state.loading = true;
   try {
-    const page = await readFamilies(state.projectId, state.provider, Math.min(100, Math.max(PAGE_SIZE, roots.value.length)), 0);
+    const page = await readFamilies(projectId, state.provider, Math.min(100, Math.max(PAGE_SIZE, roots.value.length)), 0);
     if (read !== generation) return;
     roots.value = page.conversations;
     descendants.value = page.descendants;
@@ -133,12 +136,12 @@ function runSearch(): void {
 }
 watch([query, searchReviews, () => state.provider], runSearch);
 
-export function useHistoryFamilies(projectId: () => string | null, readProjectId: () => string | null = projectId) {
+export function useHistoryFamilies(projectId: () => string | null, readProjectId: () => string | null = projectId, host: () => string | null = () => null) {
   const router = useRouter();
   const { selectLaunchedAgent } = useWorkbenchNavigation();
-  watch([projectId, readProjectId], ([id, readId]) => {
-    if (id === state.projectId && readId === state.readProjectId && (roots.value.length || state.loading)) return;
-    reset(id, readId, state.provider);
+  watch([projectId, readProjectId, host], ([id, readId, selectedHost]) => {
+    if (id === state.projectId && readId === state.readProjectId && selectedHost === state.host && (roots.value.length || state.loading)) return;
+    reset(id, readId, selectedHost, state.provider);
     query.value = '';
     void loadMore();
   }, { immediate: true });
@@ -149,7 +152,7 @@ export function useHistoryFamilies(projectId: () => string | null, readProjectId
 
   function setProvider(provider: HistoryProvider | null): void {
     if (provider === state.provider) return;
-    reset(state.projectId, state.readProjectId, provider);
+    reset(state.projectId, state.readProjectId, state.host, provider);
     void loadMore();
   }
 
@@ -166,7 +169,11 @@ export function useHistoryFamilies(projectId: () => string | null, readProjectId
   function select(id: string, messageId?: string | null): void {
     if (!state.projectId) return;
     reveal(id);
-    void router.push({ name: 'history', params: { projectId: state.projectId }, query: { conversation: id, ...(messageId ? { message: messageId } : {}) } });
+    void router.push({
+      name: 'history',
+      params: { projectId: state.projectId },
+      query: { conversation: id, ...(messageId ? { message: messageId } : {}), ...(state.host ? { host: state.host } : {}) }
+    });
   }
 
   const resuming = ref<string | null>(null);
@@ -220,8 +227,8 @@ export type HistoryFamilies = ReturnType<typeof useHistoryFamilies>;
 export const historyFamiliesKey: InjectionKey<HistoryFamilies> = Symbol('historyFamilies');
 
 // For a list and the rows inside it.
-export function provideHistoryFamilies(projectId: () => string | null, readProjectId?: () => string | null): HistoryFamilies {
-  const families = readProjectId ? useHistoryFamilies(projectId, readProjectId) : useHistoryFamilies(projectId);
+export function provideHistoryFamilies(projectId: () => string | null, readProjectId?: () => string | null, host?: () => string | null): HistoryFamilies {
+  const families = readProjectId ? useHistoryFamilies(projectId, readProjectId, host) : useHistoryFamilies(projectId);
   provide(historyFamiliesKey, families);
   return families;
 }

@@ -20,6 +20,7 @@ import HistoryFilterMenu from '../Components/history/HistoryFilterMenu.vue';
 import HistoryTree from '../Components/history/HistoryTree.vue';
 import HistoryTranscriptPane from '../Components/history/HistoryTranscriptPane.vue';
 import { provideHistoryFamilies } from '../Composables/useHistoryFamilies';
+import { historyReadProjectId } from '../lib/historyProject';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { useWorkbenchNavigation } from '../Composables/useWorkbenchNavigation';
 import { phoneLayout } from '../lib/phoneLayout';
@@ -29,23 +30,16 @@ const { projects } = useWorkbench();
 const queryHost = () => (typeof route.query.host === 'string' && route.query.host.trim() ? route.query.host.trim() : null);
 // An explicit host maps the local project to its linked project; a local tab
 // without one stays local.
-const historyProjectId = computed<string | null>(() => {
-  const projectId = activeProjectId.value;
-  if (!projectId) return null;
-  if (projectId.includes(':')) return projectId;
-  const host = queryHost();
-  if (!host) return projectId;
-  const project = projects.value.find(({ project }) => project.id === projectId)?.project;
-  return project?.remotes?.find((remote) => remote.host === host)?.projectId ?? null;
-});
-const history = provideHistoryFamilies(() => activeProjectId.value, () => historyProjectId.value);
+const historyProjectId = computed(() => historyReadProjectId(projects.value, activeProjectId.value, queryHost()));
+const history = provideHistoryFamilies(() => activeProjectId.value, () => historyProjectId.value, queryHost);
 const conversationId = computed(() => typeof route.query.conversation === 'string' ? route.query.conversation : null);
 const messageId = computed(() => typeof route.query.message === 'string' ? route.query.message : null);
 
 // Opening the page shows the newest conversation beside the list.
 watch(() => [conversationId.value, history.families.value[0]?.thread.id] as const, ([id, newest]) => {
   if (id || !newest || phoneLayout.value || route.name !== 'history') return;
-  void router.replace({ name: 'history', params: { projectId: activeProjectId.value! }, query: { conversation: newest } });
+  const host = queryHost();
+  void router.replace({ name: 'history', params: { projectId: activeProjectId.value! }, query: { conversation: newest, ...(host ? { host } : {}) } });
 }, { immediate: true });
 // A thread opened from elsewhere, such as search, shows where it sits.
 watch(() => [conversationId.value, history.threads.value.size] as const, ([id]) => { if (id) history.reveal(id); }, { immediate: true });

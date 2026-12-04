@@ -6,9 +6,9 @@ import { useTopicRefresh } from '../lib/serverQuery';
 // list reloads when an import lands, keeping the pages already shown.
 // `enabled` false reads nothing, as for a paired host's agent, whose images
 // stay on that host.
-export function useMedia(props: { projectId: string; sessionId?: string | undefined }, options: { kind?: Ref<MediaItem['kind'] | null>; pageSize: number; enabled?: () => boolean }) {
+export function useMedia(props: { projectId: string; sessionId?: string | undefined }, options: { kind?: Ref<MediaItem['kind'] | null>; pageSize: number; enabled?: () => boolean; navigationProjectId?: () => string }) {
   const items = ref<MediaItem[]>([]), total = ref(0), loaded = ref(false), loading = ref(false), error = ref('');
-  const gallery = computed(() => mediaGallery(items.value, props.projectId));
+  const gallery = computed(() => mediaGallery(items.value, options.navigationProjectId?.() ?? props.projectId));
   let generation = 0;
 
   // Reads `count` items from `offset` in requests the service accepts.

@@ -35,12 +35,11 @@ const ID_KEYS: &[&str] = &[
     "blocker_id",
     "timer_id",
     "conversation_id",
+    "conversationId",
     "parentConversationId",
     // A history resume's empty tab to replace, and the tab it did replace.
     "replace_process_id",
     "replaced_process_id",
-    // A message anchor inside a relayed conversation.
-    "anchor_message_id",
     // A paired host's bot, and write-only session secrets.
     "bot_id",
     "secret_id",
@@ -350,7 +349,7 @@ mod tests {
             "conversation_id": "workstation:conversation_1",
             "project_id": "project_local",
             "replace_process_id": "workstation:process_9",
-            "anchor_message_id": "workstation:message_1"
+            "anchor_message_id": "message_1"
         });
         assert_eq!(
             view.unqualify(request.clone()),
@@ -360,6 +359,14 @@ mod tests {
                 "replace_process_id": "process_9",
                 "anchor_message_id": "message_1"
             })
+        );
+        let raw_anchor = json!({ "anchor_message_id": "message_1" });
+        assert_eq!(view.unqualify(raw_anchor.clone()), raw_anchor);
+        let mut names = Vec::new();
+        prefixes(&raw_anchor, &mut names);
+        assert!(
+            names.is_empty(),
+            "a conversation-local anchor names no host"
         );
         assert!(!routes_onward(&view.unqualify(request)));
         assert_eq!(

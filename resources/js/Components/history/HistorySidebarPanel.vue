@@ -30,15 +30,22 @@
 
 <script setup lang="ts">
 import { ArrowLeft } from 'lucide-vue-next';
-import { useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
+import { computed } from 'vue';
 import HistorySearchField from './HistorySearchField.vue';
 import HistoryFilterMenu from './HistoryFilterMenu.vue';
 import HistoryTree from './HistoryTree.vue';
 import { provideHistoryFamilies } from '../../Composables/useHistoryFamilies';
+import { useWorkbench } from '../../Composables/useWorkbench';
+import { historyReadProjectId } from '../../lib/historyProject';
 
 const props = defineProps<{ projectId: string }>();
+const route = useRoute();
 const router = useRouter();
-const history = provideHistoryFamilies(() => props.projectId);
+const { projects } = useWorkbench();
+const queryHost = () => (typeof route.query.host === 'string' && route.query.host.trim() ? route.query.host.trim() : null);
+const readProjectId = computed(() => historyReadProjectId(projects.value, props.projectId, queryHost()));
+const history = provideHistoryFamilies(() => props.projectId, () => readProjectId.value, queryHost);
 
 function back(): void {
   void router.push({ name: 'project', params: { projectId: props.projectId } });
