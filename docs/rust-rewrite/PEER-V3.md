@@ -346,14 +346,15 @@ live `app.db`, read-only, schema only:
 | Table | At import |
 |---|---|
 | `host_identity` (singleton, `host_id`, `name`, timestamps) | As is. |
-| `paired_hosts` (`host_id` PK, `name`, `url`, `credential`, `show_agents`, timestamps, `last_connected_at`, `last_error`) | As is, except `credential`. It becomes a vault-sealed BLOB (AAD = `host_id`) that unseals to the exact bearer bytes. |
+| `paired_hosts` (`host_id` PK, `name`, `url`, `credential`, `show_agents`, timestamps, `last_connected_at`, `last_error`) | As is, except `credential`. It becomes a vault-sealed BLOB (AAD = `paired_hosts/<host_id>/credential`) that unseals to the exact bearer bytes. |
 | `peer_grants` (`id` PK, `host_id`, `name`, unique `token_hash`, `show_agents`, `created_at`, `last_used_at`, `revoked_at`; partial index on active grants) | As is. |
 | `project_links` (PK `host_id`+`project_id` → projects cascade, unique `host_id`+`remote_project_id`, `remote_project_name`, `created_at`) | As is. |
 | `peer_messages` (PK `id`+`direction`, `host_id`, `project_id` → projects set null, process IDs, `body`, `status`, `error`, `attempts`, timestamps; partial queue index) | As is. After the drain, every row is settled. |
 
 - **Migrations.** `2026_12_06_000070`–`099` create these tables with the same
   columns, keys and indexes, made STRICT. Only `paired_hosts.credential`
-  changes type. The importer seals it with the carried-over `secrets.key`.
+  changes type. The importer seals it with the carried-over `secrets.key`,
+  with AAD `paired_hosts/<host_id>/credential`.
 - **Access that must carry over:** the effective Serve origin (the `url`
   peers stored), the owner login, `server-access.json`, `runtime_timers` and
   `timeline_events`.
