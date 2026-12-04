@@ -28,6 +28,7 @@ pub mod session_worktrees;
 pub mod settings;
 pub mod socket;
 pub mod status_labels;
+pub mod telemetry;
 pub mod terminals;
 pub mod time;
 pub mod timeline;
@@ -95,6 +96,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(memory::push::MemoryPush::default());
             app.instance(history::HistoryService::default());
             app.instance(usage::Usage::default());
+            app.instance(telemetry::Telemetry::default());
             // Each milestone's socket operations are added here.
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);

@@ -20,6 +20,7 @@ pub mod session;
 pub mod settings;
 pub mod socket;
 pub mod status_labels;
+pub mod telemetry;
 pub mod terminals;
 pub mod timers;
 pub mod uploads;

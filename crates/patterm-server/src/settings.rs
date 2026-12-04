@@ -52,6 +52,14 @@ pub async fn read<S: Setting>() -> laravel::Result<S> {
 }
 
 pub async fn update<S: Setting>(setting: S) -> laravel::Result<S> {
+    let setting = store(setting).await?;
+    changed::<S>().await?;
+    Ok(setting)
+}
+
+/// Saves a setting without telling clients, for a service that updates its
+/// own copy first; it then calls [`changed`].
+pub async fn store<S: Setting>(setting: S) -> laravel::Result<S> {
     let json = serde_json::to_string(&setting)?;
     db::connection(APP)?
         .query(
@@ -63,6 +71,11 @@ pub async fn update<S: Setting>(setting: S) -> laravel::Result<S> {
         .bind(crate::time::now_iso())
         .statement()
         .await?;
+    Ok(setting)
+}
+
+/// Tells clients that a setting changed.
+pub async fn changed<S: Setting>() -> laravel::Result<()> {
     if !S::CHANGES.is_empty() {
         DataChanged {
             topics: S::CHANGES.to_vec(),
@@ -70,5 +83,5 @@ pub async fn update<S: Setting>(setting: S) -> laravel::Result<S> {
         .dispatch()
         .await?;
     }
-    Ok(setting)
+    Ok(())
 }

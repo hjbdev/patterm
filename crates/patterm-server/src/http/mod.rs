@@ -15,6 +15,7 @@ mod projects;
 mod search;
 mod session;
 mod settings;
+mod telemetry;
 mod timers;
 mod uploads;
 mod usage;
@@ -55,22 +56,26 @@ pub fn api_routes(route: &mut Router) {
     route.get("/session", session::show);
     route.post("/login", session::login);
     route.post("/logout", session::logout);
-    route.middleware(require_sign_in).group(|route| {
-        route.get("/events", events::connect);
-        route.post("/access/password", session::change_password);
-        settings::routes(route);
-        projects::routes(route);
-        history::routes(route);
-        processes::routes(route);
-        workbench::routes(route);
-        palette::routes(route);
-        worktrees::routes(route);
-        context::routes(route);
-        timers::routes(route);
-        uploads::routes(route);
-        search::routes(route);
-        usage::routes(route);
-    });
+    route
+        .middleware(require_sign_in)
+        .middleware(telemetry::count_route)
+        .group(|route| {
+            route.get("/events", events::connect);
+            route.post("/access/password", session::change_password);
+            settings::routes(route);
+            projects::routes(route);
+            history::routes(route);
+            processes::routes(route);
+            workbench::routes(route);
+            palette::routes(route);
+            worktrees::routes(route);
+            context::routes(route);
+            timers::routes(route);
+            uploads::routes(route);
+            search::routes(route);
+            usage::routes(route);
+            telemetry::routes(route);
+        });
 }
 
 /// Requests in flight, against [`MAX_API_REQUESTS`] and [`MAX_FILE_REQUESTS`].

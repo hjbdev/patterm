@@ -167,11 +167,33 @@ async fn serve() -> anyhow::Result<u8> {
         .await
         .map_err(failed("conversation history could not open"))?;
     let usage = application
-        .scope(async || {
-            Ok::<_, laravel::Error>(laravel::task::spawn(patterm_server::usage::run()))
-        })
+        .scope(async || Ok::<_, laravel::Error>(laravel::task::spawn(patterm_server::usage::run())))
         .await
         .map_err(failed("usage could not start"))?;
+    let telemetry = application
+        .resolve::<patterm_server::telemetry::Telemetry>()
+        .await;
+    telemetry.set_channels(
+        application
+            .routes()
+            .iter()
+            .filter(|route| route.uri.starts_with("/api/"))
+            .flat_map(|route| {
+                route
+                    .methods
+                    .iter()
+                    .filter(|method| *method != "HEAD")
+                    .map(|method| format!("{method} {}", route.uri))
+            })
+            .collect(),
+    );
+    let telemetry_loop = application
+        .scope(async || {
+            let telemetry = laravel::resolve::<patterm_server::telemetry::Telemetry>().await?;
+            Ok::<_, laravel::Error>(laravel::task::spawn(async move { telemetry.run().await }))
+        })
+        .await
+        .map_err(failed("telemetry could not start"))?;
     let tools = application.resolve::<mcp::Tools>().await;
     let mcp_path = config.data_dir.join("mcp.sock");
     let mcp_socket = application
@@ -248,6 +270,19 @@ async fn serve() -> anyhow::Result<u8> {
     .await;
     if drained.is_err() {
         tracing::warn!("requests were still running after {DRAIN:?}; stopping anyway");
+    }
+    // What was counted before the stop is sent, within the send's timeout.
+    let sent = application
+        .scope(async || {
+            telemetry.stop().await;
+            Ok::<_, laravel::Error>(())
+        })
+        .await;
+    if let Err(error) = sent {
+        tracing::debug!(%error, "telemetry did not stop cleanly");
+    }
+    if let Err(error) = telemetry_loop.await {
+        tracing::debug!(%error, "the telemetry task failed");
     }
     history.close().await;
     application

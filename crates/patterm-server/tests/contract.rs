@@ -12,6 +12,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use hmac::{Hmac, Mac as _};
+use std::sync::{Arc, Mutex};
+
 use laravel::Application;
 use laravel::testing::prelude::*;
 use patterm_server::access::ServerAccess;
@@ -268,6 +270,158 @@ async fn settings_round_trip() {
             .await
             .expect("overwrite");
         get("/api/settings/appearance").await.assert_exact_json(&defaults);
+
+        // Usage: the plans, and the summary for each range the page offers.
+        let plans = json!({
+            "currency": "GBP",
+            "usdRate": 0.764,
+            "plans": { "claude": null, "codex": null, "agy": null },
+            "runawayAlerts": true
+        });
+        get("/api/settings/usage-plans").await.assert_ok().assert_exact_json(&plans);
+        let mut chosen = plans.clone();
+        chosen["currency"] = json!("EUR");
+        chosen["plans"]["claude"] = json!(90.0);
+        put("/api/settings/usage-plans", json!({ "currency": " eur ", "plans": { "claude": 90 } }))
+            .await
+            .assert_ok()
+            .assert_exact_json(&chosen);
+        put("/api/settings/usage-plans", json!({ "usdRate": 0 })).await.assert_status(422);
+        get("/api/settings/usage-plans").await.assert_exact_json(&chosen);
+        let summary = get("/api/usage?days=7").await.assert_ok().json();
+        assert_eq!(summary["days"], json!(7));
+        assert_eq!(summary["dayKeys"].as_array().map(Vec::len), Some(7));
+        get("/api/usage?days=5").await.assert_status(422);
+
+        // Telemetry is off until turned on with a project key; each opt-in
+        // gets a new epoch, and reports under any other are refused.
+        let off = json!({ "enabled": false, "apiKey": "", "host": "us", "epoch": null });
+        get("/api/settings/telemetry").await.assert_ok().assert_exact_json(&off);
+        let report = |epoch: &str| json!({ "epoch": epoch, "clicks": { "Usage:button": 2 }, "views": { "usage": 1 } });
+        let post = |path: &'static str, body: serde_json::Value| {
+            app.post(path).header("host", HOST).header("origin", ORIGIN).json(body)
+        };
+        let stray = "00000000-0000-4000-8000-000000000000";
+        post("/api/telemetry/record", report(stray))
+            .await
+            .assert_exact_json(json!({ "accepted": false }));
+        put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "not-a-key", "host": "eu" }))
+            .await
+            .assert_status(422);
+        // Without a key, turning it on leaves it off.
+        put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "", "host": "eu" }))
+            .await
+            .assert_exact_json(json!({ "enabled": false, "apiKey": "", "host": "eu", "epoch": null }));
+        let on = put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": " phc_test-key ", "host": "eu" }))
+            .await
+            .assert_ok()
+            .json();
+        let epoch = on["epoch"].as_str().expect("an epoch").to_owned();
+        assert_eq!(on["apiKey"], json!("phc_test-key"));
+        let again = put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "phc_test-key", "host": "us" }))
+            .await
+            .json();
+        assert_eq!(again["epoch"], json!(epoch), "a saved change keeps the opt-in");
+        post("/api/telemetry/record", report(stray))
+            .await
+            .assert_exact_json(json!({ "accepted": false }));
+        post("/api/telemetry/record", report(&epoch))
+            .await
+            .assert_exact_json(json!({ "accepted": true }));
+        post("/api/telemetry/record", json!({ "epoch": epoch, "clicks": { "has spaces": 1 } }))
+            .await
+            .assert_status(422);
+        // As Zod read them: optional fields may be left out but not null, and
+        // the note's limit is in UTF-16 units.
+        for refused in [
+            ("/api/telemetry/record", json!({ "epoch": epoch, "app_version": null })),
+            ("/api/telemetry/record", json!({ "epoch": epoch, "components": null })),
+            ("/api/telemetry/feedback", json!({ "sentiment": "like", "feature": null })),
+            ("/api/telemetry/feedback", json!({ "sentiment": "like", "note": "😀".repeat(1001) })),
+        ] {
+            post(refused.0, refused.1).await.assert_status(422);
+        }
+        post("/api/telemetry/feedback", json!({ "sentiment": "like", "note": " handy " }))
+            .await
+            .assert_exact_json(json!({ "accepted": true }));
+        // A send holds the opt-in's ID and identifiers, and turned off,
+        // nothing is sent.
+        let telemetry = laravel::resolve::<patterm_server::telemetry::Telemetry>().await.expect("telemetry");
+        // Whether consent was still in force, and no opt-out acknowledged,
+        // as each request reached the transport.
+        let opted_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let submitted = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let http = {
+            let (telemetry, opted_out, submitted) = (telemetry.clone(), Arc::clone(&opted_out), Arc::clone(&submitted));
+            laravel::http::client::fake().with("*", move |_: &laravel::http::client::Request| {
+                let consented = telemetry.enabled() && !opted_out.load(std::sync::atomic::Ordering::SeqCst);
+                submitted.lock().expect("submissions").push(consented);
+                laravel::http::client::response()
+            })
+        };
+        telemetry.flush().await;
+        let sent = http.sent();
+        assert_eq!(sent.len(), 1, "one batch");
+        assert_eq!(sent[0].url(), "https://us.i.posthog.com/batch/");
+        let body: serde_json::Value = sent[0].json().expect("a JSON batch");
+        assert_eq!(body["api_key"], json!("phc_test-key"));
+        let batch = body["batch"].as_array().expect("events").clone();
+        assert!(batch.iter().all(|event| event["distinct_id"] == json!(epoch)
+            && event["properties"]["$process_person_profile"] == json!(false)
+            && event["properties"]["$geoip_disable"] == json!(true)));
+        let named = |name: &str| {
+            batch.iter().filter(|event| event["event"] == json!(name)).map(|event| event["properties"].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(named("ui_clicked")[0]["feature"], json!("Usage:button"));
+        assert_eq!(named("ui_clicked")[0]["count"], json!(2));
+        assert_eq!(named("feedback")[0]["note"], json!("handy"));
+        assert_eq!(named("telemetry_enabled").len(), 1);
+        let channels = named("channel_called");
+        assert!(channels.iter().any(|properties| properties["channel"] == json!("PUT /api/settings/telemetry")));
+        assert!(channels.iter().all(|properties| !properties["channel"].as_str().unwrap_or("").contains("/telemetry/")));
+        assert!(named("feature_inventory")[0]["tools"].as_array().is_some_and(|tools| tools.contains(&json!("usage_summary"))));
+        telemetry.flush().await;
+        assert_eq!(http.sent().len(), 1, "nothing new, nothing sent");
+        put("/api/settings/telemetry", json!({ "enabled": false, "apiKey": "phc_test-key", "host": "us" }))
+            .await
+            .assert_exact_json(json!({ "enabled": false, "apiKey": "phc_test-key", "host": "us", "epoch": null }));
+        post("/api/telemetry/feedback", json!({ "sentiment": "dislike" }))
+            .await
+            .assert_exact_json(json!({ "accepted": false }));
+        telemetry.flush().await;
+        assert_eq!(http.sent().len(), 1, "off sends nothing");
+        let reopened = put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "phc_test-key", "host": "us" }))
+            .await
+            .json();
+        assert_ne!(reopened["epoch"], json!(epoch), "turning it on again starts a new opt-in");
+        // Opting out while a send gathers and submits: the opt-out waits for
+        // the send, so nothing reaches the transport after it is acknowledged,
+        // and what goes out carries the opt-in it was gathered under.
+        let reopened = reopened["epoch"].as_str().expect("a new epoch").to_owned();
+        let before = http.sent().len();
+        let opt_out = patterm_protocol::telemetry::TelemetrySettingsUpdate {
+            enabled: false,
+            api_key: "phc_test-key".into(),
+            host: patterm_protocol::telemetry::TelemetryHost::Us,
+        };
+        let ((), off) = tokio::join!(telemetry.flush(), async {
+            let off = telemetry.update(opt_out).await;
+            opted_out.store(true, std::sync::atomic::Ordering::SeqCst);
+            off
+        });
+        assert_eq!(off.expect("opted out").epoch, None);
+        assert!(submitted.lock().expect("submissions").iter().all(|consented| *consented), "a request reached the transport after opting out");
+        let sent = http.sent();
+        for request in &sent[before..] {
+            let body: serde_json::Value = request.json().expect("a JSON batch");
+            assert!(
+                body["batch"].as_array().expect("events").iter().all(|event| event["distinct_id"] == json!(reopened)),
+                "each event carries the opt-in it was gathered under"
+            );
+        }
+        let after = sent.len();
+        telemetry.flush().await;
+        assert_eq!(http.sent().len(), after, "nothing is sent after opting out");
 
         // Writes need this server's origin.
         app.put("/api/settings/layout")
@@ -1066,7 +1220,10 @@ fn as_read(value: &serde_json::Value) -> serde_json::Value {
                 value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0
             }) && number.is_f64() =>
         {
-            #[allow(clippy::cast_possible_truncation, reason = "a whole number within 2^53")]
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "a whole number within 2^53"
+            )]
             let whole = number.as_f64().map_or(0, |value| value as i64);
             json!(whole)
         }

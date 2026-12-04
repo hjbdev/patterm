@@ -14,6 +14,7 @@ import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs
 import type { SearchQuery, SearchResponse } from './generated/search';
 import type { PinnedStatusLabel, SaveStatusLabel, StatusLabelSettings } from './generated/statusLabels';
 import type { SetTimer, Timer } from './generated/timers';
+import type { TelemetryAccepted, TelemetryFeedback, TelemetryRecord, TelemetrySettings, TelemetrySettingsUpdate } from './generated/telemetry';
 import type { UsagePlanSettings, UsageSummary } from './generated/usage';
 import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
 import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
@@ -149,4 +150,11 @@ export const usageApi = {
   summary: (days: number) => apiRequest<UsageSummary>('GET', `/api/usage${query({ days })}`),
   plans: () => apiRequest<UsagePlanSettings>('GET', '/api/settings/usage-plans'),
   updatePlans: (settings: UsagePlanSettings) => apiRequest<UsagePlanSettings>('PUT', '/api/settings/usage-plans', settings)
+};
+
+export const telemetryApi = {
+  settings: () => apiRequest<TelemetrySettings>('GET', '/api/settings/telemetry'),
+  update: (settings: TelemetrySettingsUpdate) => apiRequest<TelemetrySettings>('PUT', '/api/settings/telemetry', settings),
+  record: (report: TelemetryRecord) => apiRequest<TelemetryAccepted>('POST', '/api/telemetry/record', report),
+  feedback: (feedback: TelemetryFeedback) => apiRequest<TelemetryAccepted>('POST', '/api/telemetry/feedback', feedback)
 };
