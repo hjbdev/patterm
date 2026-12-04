@@ -122,6 +122,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(workbench::invalidate_on_change);
             events.listen(notifications::notifications_changed);
             events.listen(notifications::activity::activity_changed);
+            events.listen(agents::opencode::turn_ended);
             events.listen(agents::requests::pending_changed);
         })
         .with_middleware(|middleware, _| {

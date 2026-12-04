@@ -124,7 +124,11 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
     let started = async {
         let files = SessionFiles::create(&config, &launched.session_id)
             .map_err(|error| failed(format!("the agent's files could not be written: {error}")))?;
-        let launch = assemble(&config, &plan, &files, &identity)?;
+        let mut launch = assemble(&config, &plan, &files, &identity)?;
+        // A resumed OpenCode session goes on settling what it was tracking.
+        if let (Launch::OpenCode(opencode), Some(resume)) = (&mut launch, &plan.resume) {
+            opencode.tracked = super::opencode::tracked(&resume.resume_id).await?;
+        }
         let start = Start {
             session_id: launched.session_id.clone(),
             images: Some(config.transcript_images()),
