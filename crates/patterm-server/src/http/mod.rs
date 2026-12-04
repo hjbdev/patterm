@@ -13,6 +13,7 @@ mod palette;
 mod processes;
 mod projects;
 mod search;
+mod secrets;
 mod session;
 mod settings;
 mod timers;
@@ -68,6 +69,7 @@ pub fn api_routes(route: &mut Router) {
         uploads::routes(route);
         search::routes(route);
         figures::routes(route);
+        secrets::routes(route);
     });
 }
 

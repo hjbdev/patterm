@@ -4600,9 +4600,11 @@ dependencies = [
 name = "patterm-server"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "futures-util",
  "hmac 0.12.1",
  "jsonschema",

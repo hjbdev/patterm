@@ -25,6 +25,7 @@ pub mod projects;
 pub mod quit;
 pub mod runtime_lock;
 pub mod search;
+pub mod secrets;
 pub mod session_worktrees;
 pub mod settings;
 pub mod socket;
@@ -86,6 +87,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(uploads::Uploads::new(&config.data_dir));
             app.instance(harness::Harnesses::default());
             app.instance(figures::Figures::new(&config.data_dir));
+            app.instance(secrets::Secrets::new(&config.data_dir));
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());
@@ -99,12 +101,14 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             // Each milestone's socket operations are added here.
             let mut operations = Operations::default();
             terminals::socket::register(&mut operations);
+            secrets::socket::register(&mut operations);
             app.instance(Sockets::new(operations));
             app.instance(mcp::Tools::build(mcp::register));
         })
         .with_events(|events, _| {
             events.listen(http::send_data_changes);
             events.listen(workbench::invalidate_on_change);
+            events.listen(secrets::reap_on_change);
         })
         .with_middleware(|middleware, _| {
             // The API takes JSON as sent: no trimming, no "" -> null.

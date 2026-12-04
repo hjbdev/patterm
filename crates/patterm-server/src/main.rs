@@ -20,6 +20,7 @@ use patterm_server::lifecycle::Lifecycle;
 use patterm_server::mcp::{self, McpSocket, Tools};
 use patterm_server::peer::CheckedListener;
 use patterm_server::runtime_lock::RuntimeLock;
+use patterm_server::secrets::{self, Secrets, proxy::Proxy};
 use patterm_server::socket::Sockets;
 
 use patterm_server::terminals::{self, Terminals, frames};
@@ -128,6 +129,16 @@ async fn serve() -> anyhow::Result<u8> {
         .reconnect(&supervisor)
         .await
         .context("reconnecting to the harness hosts failed")?;
+    let secrets = application.resolve::<Secrets>().await;
+    let secret_proxy = application
+        .scope(async || {
+            let proxy = Proxy::start(&config.data_dir, secrets.clone()).await;
+            laravel::task::spawn(secrets::sweep(secrets.clone()));
+            Ok::<_, laravel::Error>(proxy)
+        })
+        .await
+        .map_err(failed("the secrets proxy could not start"))?
+        .context("the secrets proxy could not start")?;
 
     let router = application
         .clone()
@@ -185,6 +196,9 @@ async fn serve() -> anyhow::Result<u8> {
     // they're dropped first.
     lifecycle.begin_stopping();
     mcp_socket.stop();
+    // Commands holding secrets end with the server.
+    secrets.runner.stop(|_| false);
+    secret_proxy.stop().await;
     stop.send_replace(true);
     let drained = tokio::time::timeout(DRAIN, async {
         sockets.stop().await;
