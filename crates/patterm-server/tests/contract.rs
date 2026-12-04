@@ -59,6 +59,7 @@ async fn server_with(
         renderer_dir: data.path().join("renderer"),
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
+        history_home: patterm_server::history::HistoryHome::Isolated(data.path().join("home")),
     };
     let access = ServerAccess::load(data.path()).expect("access");
     let mut builder = configure(config, access);
@@ -885,6 +886,88 @@ fn mcp_fixture(root: &str) -> String {
     )
 }
 
+/// Copies the synthetic transcripts into `home`, filling in `<root>`.
+fn copy_home(from: &std::path::Path, to: &std::path::Path, root: &str) {
+    for entry in std::fs::read_dir(from).expect("fixture home") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            std::fs::create_dir_all(&target).expect("directory");
+            copy_home(&entry.path(), &target, root);
+        } else {
+            let text = std::fs::read_to_string(entry.path()).expect("transcript");
+            std::fs::write(target, text.replace("<root>", root)).expect("copy");
+        }
+    }
+}
+
+/// Each imported conversation, message and file by the names the goldens
+/// use, as the capture script names them.
+async fn imported_ids(history: &std::path::Path) -> Vec<(String, String)> {
+    use laravel::db::sqlx::{self, Connection as _};
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(history)
+        .read_only(true);
+    let mut db = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .expect("history.db");
+    let mut names = Vec::new();
+    let conversations: Vec<(String, String)> =
+        sqlx::query_as("select id, provider_conversation_id from conversations")
+            .fetch_all(&mut db)
+            .await
+            .expect("conversations");
+    for (id, native) in conversations {
+        names.push((id, format!("<conversation:{native}>")));
+    }
+    let messages: Vec<(String, String, i64)> = sqlx::query_as(
+        "select m.id, c.provider_conversation_id, m.seq
+         from conversation_messages m join conversations c on c.id = m.conversation_id",
+    )
+    .fetch_all(&mut db)
+    .await
+    .expect("messages");
+    for (id, native, seq) in messages {
+        names.push((id, format!("<message:{native}:{seq}>")));
+    }
+    let files: Vec<(String, String)> =
+        sqlx::query_as("select id, path from conversation_import_files")
+            .fetch_all(&mut db)
+            .await
+            .expect("files");
+    for (id, path) in files {
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("file name")
+            .to_owned();
+        names.push((id, format!("<file:{name}>")));
+    }
+    names
+}
+
+/// Names imported records by their CLIs' IDs. Replies that show imported
+/// conversations also have their import times, which differ every run, read
+/// `<now>`; the transcripts' own times are in 2099.
+fn name_ids(text: &str, ids: &[(String, String)], imported: bool) -> String {
+    let named = ids
+        .iter()
+        .fold(text.to_owned(), |text, (id, name)| text.replace(id, name));
+    if !imported {
+        return named;
+    }
+    regex::Regex::new(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")
+        .expect("pattern")
+        .replace_all(&named, |found: &regex::Captures<'_>| {
+            if found[0].starts_with("2099") {
+                found[0].to_owned()
+            } else {
+                "<now>".to_owned()
+            }
+        })
+        .into_owned()
+}
+
 /// Runs `;`-separated statements against app.db.
 async fn run_sql(sql: &str) -> laravel::Result<()> {
     for statement in sql
@@ -1046,6 +1129,21 @@ fn registered_only(
     reply
 }
 
+/// Search results in their order, without bm25 scores: history.db's index
+/// holds the same documents in a different layout, so its corpus
+/// statistics, and with them the scores, differ slightly from TypeScript's.
+fn unscored(reply: &serde_json::Value) -> serde_json::Value {
+    let mut reply = as_read(reply);
+    if let Some(results) = reply["result"]["results"].as_array_mut() {
+        for result in results {
+            if let Some(result) = result.as_object_mut() {
+                result.remove("score");
+            }
+        }
+    }
+    reply
+}
+
 /// Catalogue entries by name: the order isn't part of the contract.
 fn by_name(list: &serde_json::Value) -> std::collections::BTreeMap<String, serde_json::Value> {
     list.as_array()
@@ -1063,8 +1161,14 @@ fn by_name(list: &serde_json::Value) -> std::collections::BTreeMap<String, serde
 #[tokio::test]
 async fn mcp_tools_answer_as_the_typescript_server_did() {
     let server = server_with(48018, None, None).await;
-    let root = server._data.path().join("fixture");
-    let root = root.to_str().expect("UTF-8 path").to_owned();
+    // Shaped like the capture script's, since header snippets that include
+    // the path are cut after a number of tokens.
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-mcp-goldens-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
     let socket = server._data.path().join("mcp.sock");
     let tools = server.app.resolve::<patterm_server::mcp::Tools>().await;
     let mcp = server
@@ -1079,18 +1183,48 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         .await
         .expect("fixture")
         .expect("MCP socket");
-    // The memory review reads history; the TypeScript server had an empty one.
-    let history = patterm_history::History::open(
-        &server._data.path().join("history.db"),
-        patterm_history::Options::default(),
-    )
-    .await
-    .expect("history.db");
+    let home = std::path::Path::new(&root).join("home");
+    copy_home(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
+        &home,
+        &root,
+    );
+    let history = server
+        .app
+        .resolve::<patterm_server::history::HistoryService>()
+        .await;
+    let data_dir = server._data.path().to_path_buf();
+    let running = server
+        .app
+        .scope(async || {
+            history
+                .start(
+                    &data_dir,
+                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
+                    false,
+                )
+                .await
+        })
+        .await
+        .expect("history");
+    server
+        .app
+        .scope(async || {
+            running
+                .queue
+                .run_now(patterm_server::history::Action::Import(Default::default()))
+                .await
+                .map_err(laravel::Error::msg)
+        })
+        .await
+        .expect("import");
+    let ids = imported_ids(&data_dir.join("history.db")).await;
+    // The memory review reads the same history.
     server
         .app
         .resolve::<patterm_server::memory::review::MemoryReview>()
         .await
-        .set_history(Some(std::sync::Arc::new(history)));
+        .set_history(Some(running.history.clone()));
     let registered: Vec<String> = tools.offered().map(str::to_owned).collect();
 
     let cases: Vec<serde_json::Value> = serde_json::from_str(MCP_GOLDENS).expect("goldens");
@@ -1103,9 +1237,26 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
                 .await
                 .expect("setup");
         }
-        let reply = mcp_request(&socket, &case["request"]).await;
+        let request = ids
+            .iter()
+            .fold(case["request"].to_string(), |text, (id, name)| {
+                text.replace(name, id)
+            });
+        let request: serde_json::Value = serde_json::from_str(&request).expect("request");
+        let reply = mcp_request(&socket, &request).await;
         let reply: serde_json::Value =
-            serde_json::from_str(&reply.to_string().replace(&root, "<root>")).expect("reply");
+            serde_json::from_str(
+                &name_ids(
+                    &reply.to_string(),
+                    &ids,
+                    matches!(
+                        case["request"]["tool"].as_str(),
+                        Some("history_list" | "history_get" | "search_conversation_history")
+                    ),
+                )
+                .replace(&root, "<root>"),
+            )
+                .expect("reply");
         let golden = registered_only(name, &case["reply"], &registered);
         if let Some(error) = golden["error"]
             .as_str()
@@ -1126,11 +1277,14 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
                 by_name(&as_read(&golden["result"])),
                 "{name}"
             );
+        } else if case["request"]["tool"] == json!("search_conversation_history") {
+            assert_eq!(unscored(&reply), unscored(&golden), "{name}");
         } else {
             assert_eq!(as_read(&reply), as_read(&golden), "{name}");
         }
     }
     mcp.stop();
+    running.stop().await;
 }
 
 fn git(dir: &str, args: &[&str]) {

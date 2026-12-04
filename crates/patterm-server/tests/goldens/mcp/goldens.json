@@ -18195,8 +18195,8 @@
     "priority": "high",
     "revision": 2,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:07:25.194Z",
-    "completed_at": "2026-12-04T00:07:25.194Z",
+    "updated_at": "2026-12-04T00:36:35.751Z",
+    "completed_at": "2026-12-04T00:36:35.751Z",
     "created_by_actor": "user",
     "assignments": [
      "session_orch",
@@ -18233,10 +18233,10 @@
   },
   "reply": {
    "result": {
-    "token": "88f6b34e-65fb-4e80-8f51-56b4c561a18b",
+    "token": "7151881d-fc6f-4d3f-957c-77e2341b2c4f",
     "holder_actor": "session_orch",
     "holder_session_id": "session_orch",
-    "expires_at": 1796342905197
+    "expires_at": 1796344655752
    }
   }
  },
@@ -18250,7 +18250,7 @@
    }
   },
   "reply": {
-   "error": "Lease conflict: held by session_orch until 2026-12-04T00:08:25.197Z"
+   "error": "Lease conflict: held by session_orch until 2026-12-04T00:37:35.752Z"
   }
  },
  {
@@ -18335,15 +18335,15 @@
   },
   "reply": {
    "result": {
-    "id": "todo_a5837ac9-1df4-4529-8758-901418c8061b",
+    "id": "todo_d273dca6-f649-4405-a09b-2aaca1d39fc8",
     "project_id": "project_alpha",
     "title": "New",
     "notes": "n",
     "status": "open",
     "priority": "high",
     "revision": 2,
-    "created_at": "2026-12-04T00:07:25.208Z",
-    "updated_at": "2026-12-04T00:07:25.208Z",
+    "created_at": "2026-12-04T00:36:35.754Z",
+    "updated_at": "2026-12-04T00:36:35.754Z",
     "completed_at": null,
     "created_by_actor": "session_orch",
     "assignments": [
@@ -18374,7 +18374,7 @@
     "priority": "medium",
     "revision": 4,
     "created_at": "2026-12-01T02:00:01.000Z",
-    "updated_at": "2026-12-04T00:07:25.211Z",
+    "updated_at": "2026-12-04T00:36:35.755Z",
     "completed_at": null,
     "created_by_actor": "session_orch",
     "assignments": [
@@ -18390,7 +18390,7 @@
     "lease": {
      "holder_actor": "session_orch",
      "holder_session_id": "session_orch",
-     "expires_at": 1796342905197
+     "expires_at": 1796344655752
     },
     "blocked": false
    }
@@ -18416,7 +18416,7 @@
     "priority": "medium",
     "revision": 4,
     "created_at": "2026-12-01T02:00:01.000Z",
-    "updated_at": "2026-12-04T00:07:25.211Z",
+    "updated_at": "2026-12-04T00:36:35.755Z",
     "completed_at": null,
     "created_by_actor": "session_orch",
     "assignments": [
@@ -18432,7 +18432,7 @@
     "lease": {
      "holder_actor": "session_orch",
      "holder_session_id": "session_orch",
-     "expires_at": 1796342905197
+     "expires_at": 1796344655752
     },
     "blocked": false
    }
@@ -18451,14 +18451,14 @@
    "result": {
     "items": [
      {
-      "id": "todo_a5837ac9-1df4-4529-8758-901418c8061b",
+      "id": "todo_d273dca6-f649-4405-a09b-2aaca1d39fc8",
       "project_id": "project_alpha",
       "title": "New",
       "status": "open",
       "priority": "high",
       "revision": 2,
-      "created_at": "2026-12-04T00:07:25.208Z",
-      "updated_at": "2026-12-04T00:07:25.208Z",
+      "created_at": "2026-12-04T00:36:35.754Z",
+      "updated_at": "2026-12-04T00:36:35.754Z",
       "completed_at": null,
       "assignments": [
        "user"
@@ -18475,8 +18475,8 @@
       "priority": "high",
       "revision": 2,
       "created_at": "2026-12-01T02:00:00.000Z",
-      "updated_at": "2026-12-04T00:07:25.194Z",
-      "completed_at": "2026-12-04T00:07:25.194Z",
+      "updated_at": "2026-12-04T00:36:35.751Z",
+      "completed_at": "2026-12-04T00:36:35.751Z",
       "assignments": [
        "session_orch",
        "user"
@@ -18493,7 +18493,7 @@
       "priority": "medium",
       "revision": 4,
       "created_at": "2026-12-01T02:00:01.000Z",
-      "updated_at": "2026-12-04T00:07:25.211Z",
+      "updated_at": "2026-12-04T00:36:35.755Z",
       "completed_at": null,
       "assignments": [
        "session_orch"
@@ -18508,7 +18508,7 @@
       "lease": {
        "holder_actor": "session_orch",
        "holder_session_id": "session_orch",
-       "expires_at": 1796342905197
+       "expires_at": 1796344655752
       },
       "blocked": false
      },
@@ -18695,7 +18695,7 @@
     "status": "active",
     "revision": 3,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:07:25.238Z",
+    "updated_at": "2026-12-04T00:36:35.757Z",
     "created_by_actor": "user"
    }
   }
@@ -18736,7 +18736,7 @@
     "status": "archived",
     "revision": 4,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:07:25.241Z",
+    "updated_at": "2026-12-04T00:36:35.758Z",
     "created_by_actor": "user"
    }
   }
@@ -18829,7 +18829,7 @@
   },
   "reply": {
    "result": {
-    "id": "reference_9fb58c0f-2c59-40d8-994b-5d794aa2d4aa",
+    "id": "reference_7f6d5d50-7046-4d9d-b2fd-3f66777df207",
     "project_id": "project_alpha",
     "url": "https://example.com/b?q=1#frag",
     "provider": "generic",
@@ -18838,8 +18838,8 @@
     "identifier": null,
     "title": "Preview",
     "revision": 1,
-    "created_at": "2026-12-04T00:07:25.255Z",
-    "updated_at": "2026-12-04T00:07:25.255Z"
+    "created_at": "2026-12-04T00:36:35.761Z",
+    "updated_at": "2026-12-04T00:36:35.761Z"
    }
   }
  },
@@ -18857,7 +18857,7 @@
   },
   "reply": {
    "result": {
-    "id": "reference_9fb58c0f-2c59-40d8-994b-5d794aa2d4aa",
+    "id": "reference_7f6d5d50-7046-4d9d-b2fd-3f66777df207",
     "project_id": "project_alpha",
     "url": "https://example.com/b?q=1#frag",
     "provider": "generic",
@@ -18866,8 +18866,8 @@
     "identifier": null,
     "title": "Preview",
     "revision": 1,
-    "created_at": "2026-12-04T00:07:25.255Z",
-    "updated_at": "2026-12-04T00:07:25.255Z"
+    "created_at": "2026-12-04T00:36:35.761Z",
+    "updated_at": "2026-12-04T00:36:35.761Z"
    }
   }
  },
@@ -18953,7 +18953,7 @@
       "updated_at": "2026-12-01T02:00:00.000Z"
      },
      {
-      "id": "reference_9fb58c0f-2c59-40d8-994b-5d794aa2d4aa",
+      "id": "reference_7f6d5d50-7046-4d9d-b2fd-3f66777df207",
       "project_id": "project_alpha",
       "url": "https://example.com/b?q=1#frag",
       "provider": "generic",
@@ -18962,8 +18962,8 @@
       "identifier": null,
       "title": "Preview",
       "revision": 1,
-      "created_at": "2026-12-04T00:07:25.255Z",
-      "updated_at": "2026-12-04T00:07:25.255Z"
+      "created_at": "2026-12-04T00:36:35.761Z",
+      "updated_at": "2026-12-04T00:36:35.761Z"
      }
     ],
     "total": 2
@@ -19009,7 +19009,7 @@
     "title": "Renamed",
     "revision": 2,
     "created_at": "2026-12-01T02:00:00.000Z",
-    "updated_at": "2026-12-04T00:07:25.268Z"
+    "updated_at": "2026-12-04T00:36:35.764Z"
    }
   }
  },
@@ -19051,8 +19051,8 @@
        "priority": "high",
        "revision": 2,
        "created_at": "2026-12-01T02:00:00.000Z",
-       "updated_at": "2026-12-04T00:07:25.194Z",
-       "completed_at": "2026-12-04T00:07:25.194Z",
+       "updated_at": "2026-12-04T00:36:35.751Z",
+       "completed_at": "2026-12-04T00:36:35.751Z",
        "assignments": [
         "session_orch",
         "user"
@@ -19071,7 +19071,7 @@
     "references": {
      "items": [
       {
-       "id": "reference_9fb58c0f-2c59-40d8-994b-5d794aa2d4aa",
+       "id": "reference_7f6d5d50-7046-4d9d-b2fd-3f66777df207",
        "project_id": "project_alpha",
        "url": "https://example.com/b?q=1#frag",
        "provider": "generic",
@@ -19080,8 +19080,8 @@
        "identifier": null,
        "title": "Preview",
        "revision": 1,
-       "created_at": "2026-12-04T00:07:25.255Z",
-       "updated_at": "2026-12-04T00:07:25.255Z"
+       "created_at": "2026-12-04T00:36:35.761Z",
+       "updated_at": "2026-12-04T00:36:35.761Z"
       }
      ],
      "total": 1
@@ -19148,8 +19148,8 @@
   },
   "reply": {
    "result": {
-    "id": "decision_0bd97492-b644-4936-89f2-7a5419331992",
-    "created_at": "2026-12-04T00:07:25.413Z"
+    "id": "decision_a0c5f10d-425a-42ee-8873-b552a3db1d92",
+    "created_at": "2026-12-04T00:36:35.767Z"
    }
   }
  },
@@ -19195,7 +19195,7 @@
       "created_at": "2026-12-01T02:00:00.000Z"
      },
      {
-      "id": "decision_0bd97492-b644-4936-89f2-7a5419331992",
+      "id": "decision_a0c5f10d-425a-42ee-8873-b552a3db1d92",
       "project_id": "project_alpha",
       "session_id": "session_orch",
       "created_by_actor": "session_orch",
@@ -19205,7 +19205,7 @@
       "evidence": "commit abc1234",
       "result": "kept",
       "supersedes_id": "decision_a",
-      "created_at": "2026-12-04T00:07:25.413Z"
+      "created_at": "2026-12-04T00:36:35.767Z"
      }
     ],
     "total": 2
@@ -24961,7 +24961,95 @@
   "reply": {
    "result": {
     "coverage": "complete",
-    "conversations": [],
+    "conversations": [
+     {
+      "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "title": "Refactor the billing service so invoice retries back off",
+      "project_id": "project_alpha",
+      "project_name": "Alpha",
+      "provider": "claude",
+      "session_role": "child",
+      "from_seq": 0,
+      "through_seq": 3,
+      "more": false,
+      "messages": [
+       {
+        "seq": 0,
+        "speaker": "User",
+        "at": "2099-01-03T09:00:00.000Z",
+        "text": "Refactor the billing service so invoice retries back off"
+       },
+       {
+        "seq": 1,
+        "speaker": "Assistant",
+        "at": "2099-01-03T09:01:00.000Z",
+        "text": "I'll move the retry loop into the billing queue and add exponential backoff for failed invoices."
+       },
+       {
+        "seq": 2,
+        "speaker": "User",
+        "at": "2099-01-03T09:02:00.000Z",
+        "text": "Also log each retry with the invoice number"
+       },
+       {
+        "seq": 3,
+        "speaker": "Assistant",
+        "at": "2099-01-03T09:03:00.000Z",
+        "text": "Done: every retry now logs the invoice number and the attempt."
+       }
+      ]
+     },
+     {
+      "conversation_id": "<conversation:bbbbbbbb-0000-4000-8000-000000000002>",
+      "title": "Write the monthly billing report for beta",
+      "project_id": "project_beta",
+      "project_name": "Beta",
+      "provider": "claude",
+      "session_role": null,
+      "from_seq": 0,
+      "through_seq": 1,
+      "more": false,
+      "messages": [
+       {
+        "seq": 0,
+        "speaker": "User",
+        "at": "2099-01-03T10:00:00.000Z",
+        "text": "Write the monthly billing report for beta"
+       },
+       {
+        "seq": 1,
+        "speaker": "Assistant",
+        "at": "2099-01-03T10:01:00.000Z",
+        "text": "The billing report covers revenue, refunds and churn."
+       }
+      ]
+     },
+     {
+      "conversation_id": "<conversation:019a0000-0000-7000-8000-000000000003>",
+      "title": "Add pagination to the invoices endpoint",
+      "project_id": "project_alpha",
+      "project_name": "Alpha",
+      "provider": "codex",
+      "session_role": "orchestrator",
+      "from_seq": 0,
+      "through_seq": 1,
+      "more": false,
+      "messages": [
+       {
+        "seq": 0,
+        "speaker": "User",
+        "at": "2099-01-03T11:01:00.000Z",
+        "text": "Add pagination to the invoices endpoint"
+       },
+       {
+        "seq": 1,
+        "speaker": "Assistant",
+        "at": "2099-01-03T11:02:00.000Z",
+        "text": "The invoices endpoint now takes limit and cursor parameters."
+       }
+      ]
+     }
+    ],
     "remaining_conversations": 0,
     "next": "This is all new activity. Record what is worth keeping, then call memory_review_checkpoint."
    }
@@ -24977,7 +25065,7 @@
   "reply": {
    "result": {
     "ok": true,
-    "conversations": 0,
+    "conversations": 3,
     "coverage": "complete"
    }
   }
@@ -25563,6 +25651,81 @@
     "query": "parser",
     "results": [
      {
+      "kind": "conversation_message",
+      "owner_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:2>",
+      "project_id": "project_alpha",
+      "title": "claude user: Reviewing the parser",
+      "preview": "user\nmessage\nAlso log each retry with the invoice number",
+      "score": -0.18864402594410706,
+      "target": {
+       "project_id": "project_alpha",
+       "tab": "history",
+       "terminal_process_id": null,
+       "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+       "conversation_message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:2>"
+      }
+     },
+     {
+      "kind": "conversation_message",
+      "owner_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:0>",
+      "project_id": "project_alpha",
+      "title": "claude user: Reviewing the parser",
+      "preview": "user\nmessage\nRefactor the billing service so invoice retries back off",
+      "score": -0.18583352804065087,
+      "target": {
+       "project_id": "project_alpha",
+       "tab": "history",
+       "terminal_process_id": null,
+       "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+       "conversation_message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:0>"
+      }
+     },
+     {
+      "kind": "conversation_message",
+      "owner_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:3>",
+      "project_id": "project_alpha",
+      "title": "claude assistant: Reviewing the parser",
+      "preview": "assistant\nmessage\nDone: every retry now logs the invoice number and the attempt.",
+      "score": -0.1804564947873922,
+      "target": {
+       "project_id": "project_alpha",
+       "tab": "history",
+       "terminal_process_id": null,
+       "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+       "conversation_message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:3>"
+      }
+     },
+     {
+      "kind": "conversation_message",
+      "owner_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:1>",
+      "project_id": "project_alpha",
+      "title": "claude assistant: Reviewing the parser",
+      "preview": "assistant\nmessage\nI'll move the retry loop into the billing queue and add exponential backoff for failed invoices.",
+      "score": -0.16604326930618865,
+      "target": {
+       "project_id": "project_alpha",
+       "tab": "history",
+       "terminal_process_id": null,
+       "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+       "conversation_message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:1>"
+      }
+     },
+     {
+      "kind": "conversation",
+      "owner_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "project_id": "project_alpha",
+      "title": "Reviewing the parser\nRefactor the billing service so invoice retries back off",
+      "preview": "claude\naaaaaaaa-0000-4000-8000-000000000001\n<root>/alpha\n2.1.0\nimported\nmatched session cwd\nsource\nclaude-jsonl\nrelativePath\n/tmp...",
+      "score": -0.12335069362003045,
+      "target": {
+       "project_id": "project_alpha",
+       "tab": "history",
+       "terminal_process_id": null,
+       "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+       "conversation_message_id": null
+      }
+     },
+     {
       "kind": "timeline",
       "owner_id": "event_fixture_3",
       "project_id": "project_alpha",
@@ -25603,6 +25766,85 @@
      }
     ],
     "groups": {
+     "conversation_message": [
+      {
+       "kind": "conversation_message",
+       "owner_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:2>",
+       "project_id": "project_alpha",
+       "title": "claude user: Reviewing the parser",
+       "preview": "user\nmessage\nAlso log each retry with the invoice number",
+       "score": -0.18864402594410706,
+       "target": {
+        "project_id": "project_alpha",
+        "tab": "history",
+        "terminal_process_id": null,
+        "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+        "conversation_message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:2>"
+       }
+      },
+      {
+       "kind": "conversation_message",
+       "owner_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:0>",
+       "project_id": "project_alpha",
+       "title": "claude user: Reviewing the parser",
+       "preview": "user\nmessage\nRefactor the billing service so invoice retries back off",
+       "score": -0.18583352804065087,
+       "target": {
+        "project_id": "project_alpha",
+        "tab": "history",
+        "terminal_process_id": null,
+        "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+        "conversation_message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:0>"
+       }
+      },
+      {
+       "kind": "conversation_message",
+       "owner_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:3>",
+       "project_id": "project_alpha",
+       "title": "claude assistant: Reviewing the parser",
+       "preview": "assistant\nmessage\nDone: every retry now logs the invoice number and the attempt.",
+       "score": -0.1804564947873922,
+       "target": {
+        "project_id": "project_alpha",
+        "tab": "history",
+        "terminal_process_id": null,
+        "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+        "conversation_message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:3>"
+       }
+      },
+      {
+       "kind": "conversation_message",
+       "owner_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:1>",
+       "project_id": "project_alpha",
+       "title": "claude assistant: Reviewing the parser",
+       "preview": "assistant\nmessage\nI'll move the retry loop into the billing queue and add exponential backoff for failed invoices.",
+       "score": -0.16604326930618865,
+       "target": {
+        "project_id": "project_alpha",
+        "tab": "history",
+        "terminal_process_id": null,
+        "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+        "conversation_message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:1>"
+       }
+      }
+     ],
+     "conversation": [
+      {
+       "kind": "conversation",
+       "owner_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+       "project_id": "project_alpha",
+       "title": "Reviewing the parser\nRefactor the billing service so invoice retries back off",
+       "preview": "claude\naaaaaaaa-0000-4000-8000-000000000001\n<root>/alpha\n2.1.0\nimported\nmatched session cwd\nsource\nclaude-jsonl\nrelativePath\n/tmp...",
+       "score": -0.12335069362003045,
+       "target": {
+        "project_id": "project_alpha",
+        "tab": "history",
+        "terminal_process_id": null,
+        "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+        "conversation_message_id": null
+       }
+      }
+     ],
      "timeline": [
       {
        "kind": "timeline",
@@ -25804,6 +26046,720 @@
   },
   "reply": {
    "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"type\": \"string\",\n    \"inclusive\": true,\n    \"exact\": false,\n    \"message\": \"String must contain at least 1 character(s)\",\n    \"path\": [\n      \"query\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "history_list in the caller's project",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "result": {
+    "conversations": [
+     {
+      "id": "<conversation:019a0000-0000-7000-8000-000000000003>",
+      "provider": "codex",
+      "providerConversationId": "019a0000-0000-7000-8000-000000000003",
+      "projectId": "project_alpha",
+      "sessionId": "session_orch",
+      "processId": "process_10",
+      "worktreeId": null,
+      "sourceFileId": "<file:rollout-2099-01-03T11-00-00-019a0000-0000-7000-8000-000000000003.jsonl>",
+      "title": "Orchestrator",
+      "nativeTitle": "Add pagination to the invoices endpoint",
+      "cwd": "<root>/alpha",
+      "providerVersion": "0.169.0",
+      "startedAt": "2099-01-03T11:00:00.000Z",
+      "updatedAt": "2099-01-03T11:02:00.000Z",
+      "endedAt": "2099-01-03T11:02:00.000Z",
+      "status": "imported",
+      "linkConfidence": 0.9,
+      "linkReason": "matched session cwd",
+      "metadata": {
+       "source": "codex-jsonl"
+      },
+      "createdAt": "<now>",
+      "importedAt": "<now>",
+      "messageCount": 2
+     },
+     {
+      "id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "provider": "claude",
+      "providerConversationId": "aaaaaaaa-0000-4000-8000-000000000001",
+      "projectId": "project_alpha",
+      "sessionId": "session_child",
+      "processId": "process_11",
+      "worktreeId": null,
+      "sourceFileId": "<file:aaaaaaaa-0000-4000-8000-000000000001.jsonl>",
+      "title": "Reviewing the parser",
+      "nativeTitle": "Refactor the billing service so invoice retries back off",
+      "cwd": "<root>/alpha",
+      "providerVersion": "2.1.0",
+      "startedAt": "2099-01-03T09:00:00.000Z",
+      "updatedAt": "2099-01-03T09:03:00.000Z",
+      "endedAt": "2099-01-03T09:03:00.000Z",
+      "status": "imported",
+      "linkConfidence": 0.9,
+      "linkReason": "matched session cwd",
+      "metadata": {
+       "source": "claude-jsonl",
+       "relativePath": "<root>/home/.claude/projects/-fixture-alpha/aaaaaaaa-0000-4000-8000-000000000001.jsonl"
+      },
+      "createdAt": "<now>",
+      "importedAt": "<now>",
+      "messageCount": 4
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "history_list by provider",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "provider": "codex"
+   }
+  },
+  "reply": {
+   "result": {
+    "conversations": [
+     {
+      "id": "<conversation:019a0000-0000-7000-8000-000000000003>",
+      "provider": "codex",
+      "providerConversationId": "019a0000-0000-7000-8000-000000000003",
+      "projectId": "project_alpha",
+      "sessionId": "session_orch",
+      "processId": "process_10",
+      "worktreeId": null,
+      "sourceFileId": "<file:rollout-2099-01-03T11-00-00-019a0000-0000-7000-8000-000000000003.jsonl>",
+      "title": "Orchestrator",
+      "nativeTitle": "Add pagination to the invoices endpoint",
+      "cwd": "<root>/alpha",
+      "providerVersion": "0.169.0",
+      "startedAt": "2099-01-03T11:00:00.000Z",
+      "updatedAt": "2099-01-03T11:02:00.000Z",
+      "endedAt": "2099-01-03T11:02:00.000Z",
+      "status": "imported",
+      "linkConfidence": 0.9,
+      "linkReason": "matched session cwd",
+      "metadata": {
+       "source": "codex-jsonl"
+      },
+      "createdAt": "<now>",
+      "importedAt": "<now>",
+      "messageCount": 2
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "history_list resumable",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "resumable": true,
+    "limit": 1
+   }
+  },
+  "reply": {
+   "result": {
+    "conversations": [
+     {
+      "id": "<conversation:019a0000-0000-7000-8000-000000000003>",
+      "provider": "codex",
+      "providerConversationId": "019a0000-0000-7000-8000-000000000003",
+      "projectId": "project_alpha",
+      "sessionId": "session_orch",
+      "processId": "process_10",
+      "worktreeId": null,
+      "sourceFileId": "<file:rollout-2099-01-03T11-00-00-019a0000-0000-7000-8000-000000000003.jsonl>",
+      "title": "Orchestrator",
+      "nativeTitle": "Add pagination to the invoices endpoint",
+      "cwd": "<root>/alpha",
+      "providerVersion": "0.169.0",
+      "startedAt": "2099-01-03T11:00:00.000Z",
+      "updatedAt": "2099-01-03T11:02:00.000Z",
+      "endedAt": "2099-01-03T11:02:00.000Z",
+      "status": "imported",
+      "linkConfidence": 0.9,
+      "linkReason": "matched session cwd",
+      "metadata": {
+       "source": "codex-jsonl"
+      },
+      "createdAt": "<now>",
+      "importedAt": "<now>",
+      "messageCount": 2,
+      "sessionClosedAt": null
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "history_list another project",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_beta"
+   }
+  },
+  "reply": {
+   "error": "project is outside the current caller scope"
+  }
+ },
+ {
+  "name": "history_list bad limit",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 0
+   }
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"too_small\",\n    \"minimum\": 0,\n    \"type\": \"number\",\n    \"inclusive\": false,\n    \"exact\": false,\n    \"message\": \"Number must be greater than 0\",\n    \"path\": [\n      \"limit\"\n    ]\n  }\n]"
+  }
+ },
+ {
+  "name": "history_get a conversation",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>"
+   }
+  },
+  "reply": {
+   "result": {
+    "conversation": {
+     "id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+     "provider": "claude",
+     "providerConversationId": "aaaaaaaa-0000-4000-8000-000000000001",
+     "projectId": "project_alpha",
+     "sessionId": "session_child",
+     "processId": "process_11",
+     "worktreeId": null,
+     "sourceFileId": "<file:aaaaaaaa-0000-4000-8000-000000000001.jsonl>",
+     "title": "Reviewing the parser",
+     "nativeTitle": "Refactor the billing service so invoice retries back off",
+     "cwd": "<root>/alpha",
+     "providerVersion": "2.1.0",
+     "startedAt": "2099-01-03T09:00:00.000Z",
+     "updatedAt": "2099-01-03T09:03:00.000Z",
+     "endedAt": "2099-01-03T09:03:00.000Z",
+     "status": "imported",
+     "linkConfidence": 0.9,
+     "linkReason": "matched session cwd",
+     "metadata": {
+      "source": "claude-jsonl",
+      "relativePath": "<root>/home/.claude/projects/-fixture-alpha/aaaaaaaa-0000-4000-8000-000000000001.jsonl"
+     },
+     "createdAt": "<now>",
+     "importedAt": "<now>",
+     "messageCount": 4
+    },
+    "messages": [
+     {
+      "id": "<message:aaaaaaaa-0000-4000-8000-000000000001:0>",
+      "conversationId": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "providerMessageId": "a1",
+      "parentProviderMessageId": null,
+      "turnId": null,
+      "seq": 0,
+      "role": "user",
+      "kind": "message",
+      "text": "Refactor the billing service so invoice retries back off",
+      "toolName": null,
+      "toolStatus": null,
+      "toolInputSummary": null,
+      "toolOutputSummary": null,
+      "redactionCount": 0,
+      "tokenCount": null,
+      "providerCreatedAt": "2099-01-03T09:00:00.000Z",
+      "metadata": {
+       "type": "user",
+       "contentType": null,
+       "isSidechain": null,
+       "toolUseId": null,
+       "source": "claude-jsonl"
+      },
+      "createdAt": "<now>"
+     },
+     {
+      "id": "<message:aaaaaaaa-0000-4000-8000-000000000001:1>",
+      "conversationId": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "providerMessageId": "a2",
+      "parentProviderMessageId": "a1",
+      "turnId": null,
+      "seq": 1,
+      "role": "assistant",
+      "kind": "message",
+      "text": "I'll move the retry loop into the billing queue and add exponential backoff for failed invoices.",
+      "toolName": null,
+      "toolStatus": null,
+      "toolInputSummary": null,
+      "toolOutputSummary": null,
+      "redactionCount": 0,
+      "tokenCount": null,
+      "providerCreatedAt": "2099-01-03T09:01:00.000Z",
+      "metadata": {
+       "type": "assistant",
+       "contentType": "text",
+       "isSidechain": null,
+       "toolUseId": null,
+       "source": "claude-jsonl"
+      },
+      "createdAt": "<now>"
+     },
+     {
+      "id": "<message:aaaaaaaa-0000-4000-8000-000000000001:2>",
+      "conversationId": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "providerMessageId": "a3",
+      "parentProviderMessageId": "a2",
+      "turnId": null,
+      "seq": 2,
+      "role": "user",
+      "kind": "message",
+      "text": "Also log each retry with the invoice number",
+      "toolName": null,
+      "toolStatus": null,
+      "toolInputSummary": null,
+      "toolOutputSummary": null,
+      "redactionCount": 0,
+      "tokenCount": null,
+      "providerCreatedAt": "2099-01-03T09:02:00.000Z",
+      "metadata": {
+       "type": "user",
+       "contentType": null,
+       "isSidechain": null,
+       "toolUseId": null,
+       "source": "claude-jsonl"
+      },
+      "createdAt": "<now>"
+     },
+     {
+      "id": "<message:aaaaaaaa-0000-4000-8000-000000000001:3>",
+      "conversationId": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "providerMessageId": "a4",
+      "parentProviderMessageId": "a3",
+      "turnId": null,
+      "seq": 3,
+      "role": "assistant",
+      "kind": "message",
+      "text": "Done: every retry now logs the invoice number and the attempt.",
+      "toolName": null,
+      "toolStatus": null,
+      "toolInputSummary": null,
+      "toolOutputSummary": null,
+      "redactionCount": 0,
+      "tokenCount": null,
+      "providerCreatedAt": "2099-01-03T09:03:00.000Z",
+      "metadata": {
+       "type": "assistant",
+       "contentType": "text",
+       "isSidechain": null,
+       "toolUseId": null,
+       "source": "claude-jsonl"
+      },
+      "createdAt": "<now>"
+     }
+    ],
+    "offset": 0
+   }
+  }
+ },
+ {
+  "name": "history_get a window around a message",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+    "anchor_message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:2>",
+    "limit": 2
+   }
+  },
+  "reply": {
+   "result": {
+    "conversation": {
+     "id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+     "provider": "claude",
+     "providerConversationId": "aaaaaaaa-0000-4000-8000-000000000001",
+     "projectId": "project_alpha",
+     "sessionId": "session_child",
+     "processId": "process_11",
+     "worktreeId": null,
+     "sourceFileId": "<file:aaaaaaaa-0000-4000-8000-000000000001.jsonl>",
+     "title": "Reviewing the parser",
+     "nativeTitle": "Refactor the billing service so invoice retries back off",
+     "cwd": "<root>/alpha",
+     "providerVersion": "2.1.0",
+     "startedAt": "2099-01-03T09:00:00.000Z",
+     "updatedAt": "2099-01-03T09:03:00.000Z",
+     "endedAt": "2099-01-03T09:03:00.000Z",
+     "status": "imported",
+     "linkConfidence": 0.9,
+     "linkReason": "matched session cwd",
+     "metadata": {
+      "source": "claude-jsonl",
+      "relativePath": "<root>/home/.claude/projects/-fixture-alpha/aaaaaaaa-0000-4000-8000-000000000001.jsonl"
+     },
+     "createdAt": "<now>",
+     "importedAt": "<now>",
+     "messageCount": 4
+    },
+    "messages": [
+     {
+      "id": "<message:aaaaaaaa-0000-4000-8000-000000000001:1>",
+      "conversationId": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "providerMessageId": "a2",
+      "parentProviderMessageId": "a1",
+      "turnId": null,
+      "seq": 1,
+      "role": "assistant",
+      "kind": "message",
+      "text": "I'll move the retry loop into the billing queue and add exponential backoff for failed invoices.",
+      "toolName": null,
+      "toolStatus": null,
+      "toolInputSummary": null,
+      "toolOutputSummary": null,
+      "redactionCount": 0,
+      "tokenCount": null,
+      "providerCreatedAt": "2099-01-03T09:01:00.000Z",
+      "metadata": {
+       "type": "assistant",
+       "contentType": "text",
+       "isSidechain": null,
+       "toolUseId": null,
+       "source": "claude-jsonl"
+      },
+      "createdAt": "<now>"
+     },
+     {
+      "id": "<message:aaaaaaaa-0000-4000-8000-000000000001:2>",
+      "conversationId": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "providerMessageId": "a3",
+      "parentProviderMessageId": "a2",
+      "turnId": null,
+      "seq": 2,
+      "role": "user",
+      "kind": "message",
+      "text": "Also log each retry with the invoice number",
+      "toolName": null,
+      "toolStatus": null,
+      "toolInputSummary": null,
+      "toolOutputSummary": null,
+      "redactionCount": 0,
+      "tokenCount": null,
+      "providerCreatedAt": "2099-01-03T09:02:00.000Z",
+      "metadata": {
+       "type": "user",
+       "contentType": null,
+       "isSidechain": null,
+       "toolUseId": null,
+       "source": "claude-jsonl"
+      },
+      "createdAt": "<now>"
+     }
+    ],
+    "offset": 1
+   }
+  }
+ },
+ {
+  "name": "history_get another project's conversation",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "<conversation:bbbbbbbb-0000-4000-8000-000000000002>"
+   }
+  },
+  "reply": {
+   "error": "conversation is outside the caller project scope"
+  }
+ },
+ {
+  "name": "history_get an unknown conversation",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "conversation_missing"
+   }
+  },
+  "reply": {
+   "error": "unknown conversation: conversation_missing"
+  }
+ },
+ {
+  "name": "search_conversation_history in the caller's project",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-orch",
+   "args": {
+    "query": "invoice"
+   }
+  },
+  "reply": {
+   "result": {
+    "query": "invoice",
+    "semantic": false,
+    "results": [
+     {
+      "kind": "conversation_message",
+      "conversationId": "<conversation:019a0000-0000-7000-8000-000000000003>",
+      "messageId": "<message:019a0000-0000-7000-8000-000000000003:0>",
+      "provider": "codex",
+      "title": "Orchestrator",
+      "sessionId": "session_orch",
+      "processId": "process_10",
+      "startedAt": "2099-01-03T11:00:00.000Z",
+      "updatedAt": "2099-01-03T11:02:00.000Z",
+      "preview": "user\nmessage\nAdd pagination to the [invoices] endpoint",
+      "score": -0.0000012019512195121952,
+      "match": "keyword"
+     },
+     {
+      "kind": "conversation_message",
+      "conversationId": "<conversation:019a0000-0000-7000-8000-000000000003>",
+      "messageId": "<message:019a0000-0000-7000-8000-000000000003:1>",
+      "provider": "codex",
+      "title": "Orchestrator",
+      "sessionId": "session_orch",
+      "processId": "process_10",
+      "startedAt": "2099-01-03T11:00:00.000Z",
+      "updatedAt": "2099-01-03T11:02:00.000Z",
+      "preview": "assistant\nmessage\nThe [invoices] endpoint now takes limit and cursor parameters.",
+      "score": -0.0000011465798045602606,
+      "match": "keyword"
+     },
+     {
+      "kind": "conversation_message",
+      "conversationId": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "messageId": "<message:aaaaaaaa-0000-4000-8000-000000000001:2>",
+      "provider": "claude",
+      "title": "Reviewing the parser",
+      "sessionId": "session_child",
+      "processId": "process_11",
+      "startedAt": "2099-01-03T09:00:00.000Z",
+      "updatedAt": "2099-01-03T09:03:00.000Z",
+      "preview": "user\nmessage\nAlso log each retry with the [invoice] number",
+      "score": -0.0000011292392300641614,
+      "match": "keyword"
+     },
+     {
+      "kind": "conversation_message",
+      "conversationId": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "messageId": "<message:aaaaaaaa-0000-4000-8000-000000000001:0>",
+      "provider": "claude",
+      "title": "Reviewing the parser",
+      "sessionId": "session_child",
+      "processId": "process_11",
+      "startedAt": "2099-01-03T09:00:00.000Z",
+      "updatedAt": "2099-01-03T09:03:00.000Z",
+      "preview": "user\nmessage\nRefactor the billing service so [invoice] retries back off",
+      "score": -0.0000011124153498871334,
+      "match": "keyword"
+     },
+     {
+      "kind": "conversation_message",
+      "conversationId": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "messageId": "<message:aaaaaaaa-0000-4000-8000-000000000001:3>",
+      "provider": "claude",
+      "title": "Reviewing the parser",
+      "sessionId": "session_child",
+      "processId": "process_11",
+      "startedAt": "2099-01-03T09:00:00.000Z",
+      "updatedAt": "2099-01-03T09:03:00.000Z",
+      "preview": "assistant\nmessage\nDone: every retry now logs the [invoice] number and the attempt.",
+      "score": -0.0000010802279701885138,
+      "match": "keyword"
+     },
+     {
+      "kind": "conversation_message",
+      "conversationId": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "messageId": "<message:aaaaaaaa-0000-4000-8000-000000000001:1>",
+      "provider": "claude",
+      "title": "Reviewing the parser",
+      "sessionId": "session_child",
+      "processId": "process_11",
+      "startedAt": "2099-01-03T09:00:00.000Z",
+      "updatedAt": "2099-01-03T09:03:00.000Z",
+      "preview": "assistant\nmessage\nI'll move the retry loop into the billing queue and add exponential backoff for failed [invoices].",
+      "score": -9.939491730536507e-7,
+      "match": "keyword"
+     },
+     {
+      "kind": "conversation",
+      "conversationId": "<conversation:019a0000-0000-7000-8000-000000000003>",
+      "messageId": null,
+      "provider": "codex",
+      "title": "Orchestrator",
+      "sessionId": "session_orch",
+      "processId": "process_10",
+      "startedAt": "2099-01-03T11:00:00.000Z",
+      "updatedAt": "2099-01-03T11:02:00.000Z",
+      "preview": "codex\n019a0000-0000-7000-8000-000000000003\n<root>/alpha\n0.169.0\nimported\nmatched session cwd\nsource\ncodex-jsonl",
+      "score": -9.436997319034854e-7,
+      "match": "keyword"
+     },
+     {
+      "kind": "conversation",
+      "conversationId": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+      "messageId": null,
+      "provider": "claude",
+      "title": "Reviewing the parser",
+      "sessionId": "session_child",
+      "processId": "process_11",
+      "startedAt": "2099-01-03T09:00:00.000Z",
+      "updatedAt": "2099-01-03T09:03:00.000Z",
+      "preview": "claude\naaaaaaaa-0000-4000-8000-000000000001\n<root>/alpha\n2.1.0\nimported\nmatched session cwd\nsource\nclaude-jsonl\nrelativePath\n/tmp...",
+      "score": -7.383877734492059e-7,
+      "match": "keyword"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "search_conversation_history by provider",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-orch",
+   "args": {
+    "query": "invoices",
+    "provider": "codex",
+    "limit": 5
+   }
+  },
+  "reply": {
+   "result": {
+    "query": "invoices",
+    "semantic": false,
+    "results": [
+     {
+      "kind": "conversation_message",
+      "conversationId": "<conversation:019a0000-0000-7000-8000-000000000003>",
+      "messageId": "<message:019a0000-0000-7000-8000-000000000003:0>",
+      "provider": "codex",
+      "title": "Orchestrator",
+      "sessionId": "session_orch",
+      "processId": "process_10",
+      "startedAt": "2099-01-03T11:00:00.000Z",
+      "updatedAt": "2099-01-03T11:02:00.000Z",
+      "preview": "user\nmessage\nAdd pagination to the [invoices] endpoint",
+      "score": -0.0000012019512195121952,
+      "match": "keyword"
+     },
+     {
+      "kind": "conversation_message",
+      "conversationId": "<conversation:019a0000-0000-7000-8000-000000000003>",
+      "messageId": "<message:019a0000-0000-7000-8000-000000000003:1>",
+      "provider": "codex",
+      "title": "Orchestrator",
+      "sessionId": "session_orch",
+      "processId": "process_10",
+      "startedAt": "2099-01-03T11:00:00.000Z",
+      "updatedAt": "2099-01-03T11:02:00.000Z",
+      "preview": "assistant\nmessage\nThe [invoices] endpoint now takes limit and cursor parameters.",
+      "score": -0.0000011465798045602606,
+      "match": "keyword"
+     },
+     {
+      "kind": "conversation",
+      "conversationId": "<conversation:019a0000-0000-7000-8000-000000000003>",
+      "messageId": null,
+      "provider": "codex",
+      "title": "Orchestrator",
+      "sessionId": "session_orch",
+      "processId": "process_10",
+      "startedAt": "2099-01-03T11:00:00.000Z",
+      "updatedAt": "2099-01-03T11:02:00.000Z",
+      "preview": "codex\n019a0000-0000-7000-8000-000000000003\n<root>/alpha\n0.169.0\nimported\nmatched session cwd\nsource\ncodex-jsonl",
+      "score": -9.436997319034854e-7,
+      "match": "keyword"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "search_conversation_history from another project",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-beta",
+   "args": {
+    "query": "billing report"
+   }
+  },
+  "reply": {
+   "result": {
+    "query": "billing report",
+    "semantic": false,
+    "results": [
+     {
+      "kind": "conversation_message",
+      "conversationId": "<conversation:bbbbbbbb-0000-4000-8000-000000000002>",
+      "messageId": "<message:bbbbbbbb-0000-4000-8000-000000000002:0>",
+      "provider": "claude",
+      "title": "Write the monthly billing report for beta",
+      "sessionId": null,
+      "processId": null,
+      "startedAt": "2099-01-03T10:00:00.000Z",
+      "updatedAt": "2099-01-03T10:01:00.000Z",
+      "preview": "user\nmessage\nWrite the monthly [billing] [report] for beta",
+      "score": -1.2856909946969857,
+      "match": "keyword"
+     },
+     {
+      "kind": "conversation_message",
+      "conversationId": "<conversation:bbbbbbbb-0000-4000-8000-000000000002>",
+      "messageId": "<message:bbbbbbbb-0000-4000-8000-000000000002:1>",
+      "provider": "claude",
+      "title": "Write the monthly billing report for beta",
+      "sessionId": null,
+      "processId": null,
+      "startedAt": "2099-01-03T10:00:00.000Z",
+      "updatedAt": "2099-01-03T10:01:00.000Z",
+      "preview": "assistant\nmessage\nThe [billing] [report] covers revenue, refunds and churn.",
+      "score": -1.2733357812942485,
+      "match": "keyword"
+     },
+     {
+      "kind": "conversation",
+      "conversationId": "<conversation:bbbbbbbb-0000-4000-8000-000000000002>",
+      "messageId": null,
+      "provider": "claude",
+      "title": "Write the monthly billing report for beta",
+      "sessionId": null,
+      "processId": null,
+      "startedAt": "2099-01-03T10:00:00.000Z",
+      "updatedAt": "2099-01-03T10:01:00.000Z",
+      "preview": "claude\nbbbbbbbb-0000-4000-8000-000000000002\n<root>/beta\n2.1.0\nimported\nmatched project path prefix\nsource\nclaude-jsonl\nrelativePath...",
+      "score": -0.6821583577167628,
+      "match": "keyword"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "search_conversation_history without a query",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-orch",
+   "args": {}
+  },
+  "reply": {
+   "error": "[\n  {\n    \"code\": \"invalid_type\",\n    \"expected\": \"string\",\n    \"received\": \"undefined\",\n    \"path\": [\n      \"query\"\n    ],\n    \"message\": \"Required\"\n  }\n]"
   }
  }
 ]

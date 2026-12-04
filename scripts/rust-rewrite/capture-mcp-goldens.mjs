@@ -9,6 +9,13 @@
 // writes the cases with their replies to goldens.json beside it. Paths
 // under the scratch directory read `<root>`; call timings read 0.
 //
+// The scratch home holds the synthetic transcripts under goldens/mcp/home,
+// with `<root>` filled in, and the server imports them at startup. A
+// request names an imported conversation as `<conversation:ID>` and a
+// message as `<message:ID:SEQ>`, by the CLI's own conversation ID; replies
+// read the same way, with imported files as `<file:NAME>`, and import times
+// read `<now>`.
+//
 //   node scripts/rust-rewrite/capture-mcp-goldens.mjs [--port 48012]
 //
 // The terminal sidecar must be built first (`mbx build -p patterm-terminal`)
@@ -40,6 +47,7 @@ const data = path.join(root, 'data');
 for (const dir of [data, path.join(root, 'home'), path.join(root, 'alpha'), path.join(root, 'beta')]) {
   fs.mkdirSync(dir, { recursive: true });
 }
+copyHome(path.join(goldens, 'home'), path.join(root, 'home'));
 
 const bin = (name) => path.join(repo, 'node_modules/.bin', name);
 execFileSync(bin('tsc'), ['-p', 'tsconfig.server.json', '--outDir', path.join(build, 'dist/server')], { cwd: repo, stdio: 'inherit' });
@@ -64,17 +72,22 @@ let log = '';
 server.stdout.on('data', (chunk) => { log += chunk; });
 server.stderr.on('data', (chunk) => { log += chunk; });
 
+// Replies that show imported conversations, whose import times differ
+// every run. The transcripts' own times are in 2099.
+const HISTORY_TOOLS = new Set(['history_list', 'history_get', 'search_conversation_history']);
+
 const socketPath = path.join(data, 'mcp.sock');
 try {
   await waitFor(() => fs.existsSync(socketPath) && log.includes('Patterm listening'), 30_000);
   seed(path.join(data, 'app.db'));
+  const ids = await importedIds(path.join(data, 'history.db'));
   const cases = JSON.parse(fs.readFileSync(path.join(goldens, 'cases.json'), 'utf8'));
   const captured = [];
   for (const entry of cases) {
     if (entry.setup) run(path.join(data, 'app.db'), entry.setup);
-    const reply = await request(socketPath, entry.request);
+    const reply = await request(socketPath, JSON.parse(resolveIds(JSON.stringify(entry.request), ids)));
     delete reply.id;
-    captured.push({ ...entry, reply });
+    captured.push({ ...entry, reply: JSON.parse(nameIds(JSON.stringify(reply), ids, HISTORY_TOOLS.has(entry.request?.tool))) });
   }
   const text = JSON.stringify(captured, null, 1).replaceAll(root, '<root>').replace(/"ms": \d+(\.\d+)?/g, '"ms": 0');
   fs.writeFileSync(path.join(goldens, 'goldens.json'), `${text}\n`);
@@ -137,6 +150,59 @@ function request(socket, payload) {
     });
     client.on('error', reject);
   });
+}
+
+function copyHome(from, to) {
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const source = path.join(from, entry.name);
+    const target = path.join(to, entry.name);
+    if (entry.isDirectory()) {
+      fs.mkdirSync(target, { recursive: true });
+      copyHome(source, target);
+    } else {
+      fs.writeFileSync(target, fs.readFileSync(source, 'utf8').replaceAll('<root>', root));
+    }
+  }
+}
+
+// Waits for the startup import of the synthetic transcripts, then names
+// each imported conversation and message by its CLI's IDs.
+async function importedIds(file) {
+  const expected = 3;
+  const settled = () => {
+    if (!fs.existsSync(file)) return false;
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const done = db.prepare(`select count(*) as n from conversation_import_batches where status like 'completed%'`).get().n > 0;
+      const running = db.prepare(`select count(*) as n from conversation_import_batches where status = 'running'`).get().n;
+      return done && running === 0 && db.prepare('select count(*) as n from conversations').get().n >= expected;
+    } catch {
+      return false;
+    } finally {
+      db.close();
+    }
+  };
+  await waitFor(settled, 60_000);
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const names = new Map();
+    for (const row of db.prepare('select id, provider_conversation_id as native from conversations').all()) names.set(row.id, `<conversation:${row.native}>`);
+    for (const row of db.prepare('select m.id, c.provider_conversation_id as native, m.seq from conversation_messages m join conversations c on c.id = m.conversation_id').all()) names.set(row.id, `<message:${row.native}:${row.seq}>`);
+    for (const row of db.prepare('select id, path from conversation_import_files').all()) names.set(row.id, `<file:${path.basename(row.path)}>`);
+    return names;
+  } finally {
+    db.close();
+  }
+}
+
+function resolveIds(text, ids) {
+  for (const [id, name] of ids) text = text.replaceAll(name, id);
+  return text;
+}
+
+function nameIds(text, ids, imported) {
+  for (const [id, name] of ids) text = text.replaceAll(id, name);
+  return imported ? text.replace(/(?!2099)\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, '<now>') : text;
 }
 
 async function waitFor(ready, timeout) {

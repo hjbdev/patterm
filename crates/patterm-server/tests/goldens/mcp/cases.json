@@ -1927,5 +1927,136 @@
     "query": ""
    }
   }
+ },
+ {
+  "name": "history_list in the caller's project",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {}
+  }
+ },
+ {
+  "name": "history_list by provider",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "provider": "codex"
+   }
+  }
+ },
+ {
+  "name": "history_list resumable",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "resumable": true,
+    "limit": 1
+   }
+  }
+ },
+ {
+  "name": "history_list another project",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "project_id": "project_beta"
+   }
+  }
+ },
+ {
+  "name": "history_list bad limit",
+  "request": {
+   "tool": "history_list",
+   "identity": "identity-orch",
+   "args": {
+    "limit": 0
+   }
+  }
+ },
+ {
+  "name": "history_get a conversation",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>"
+   }
+  }
+ },
+ {
+  "name": "history_get a window around a message",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
+    "anchor_message_id": "<message:aaaaaaaa-0000-4000-8000-000000000001:2>",
+    "limit": 2
+   }
+  }
+ },
+ {
+  "name": "history_get another project's conversation",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "<conversation:bbbbbbbb-0000-4000-8000-000000000002>"
+   }
+  }
+ },
+ {
+  "name": "history_get an unknown conversation",
+  "request": {
+   "tool": "history_get",
+   "identity": "identity-orch",
+   "args": {
+    "conversation_id": "conversation_missing"
+   }
+  }
+ },
+ {
+  "name": "search_conversation_history in the caller's project",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-orch",
+   "args": {
+    "query": "invoice"
+   }
+  }
+ },
+ {
+  "name": "search_conversation_history by provider",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-orch",
+   "args": {
+    "query": "invoices",
+    "provider": "codex",
+    "limit": 5
+   }
+  }
+ },
+ {
+  "name": "search_conversation_history from another project",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-beta",
+   "args": {
+    "query": "billing report"
+   }
+  }
+ },
+ {
+  "name": "search_conversation_history without a query",
+  "request": {
+   "tool": "search_conversation_history",
+   "identity": "identity-orch",
+   "args": {}
+  }
  }
 ]
