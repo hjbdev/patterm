@@ -33,9 +33,11 @@ pub enum Transform {
     /// The secret columns are sealed by the vault.
     SealMcpServers,
     SealMcpCredentials,
+    /// A `held_<uuid>` prompt that was never sent gets a stable native
+    /// UUID; an ambiguous one stays unconfirmed.
+    SettleHeldPrompts,
 }
 
-const M4_PART_2: &str = "M4 part 2 (patterm/rr-m4-sessions)";
 const PAIRING: &str = "pairing (patterm/rr-m7-pairing)";
 const USAGE: &str = "usage (patterm/rr-m7-usage)";
 const ROUTINES: &str = "routines (patterm/rr-m7-routines)";
@@ -71,8 +73,12 @@ pub const TABLES: &[(&str, Table)] = &[
     ("harness_rate_limit_readings", Table::Seam(USAGE)),
     ("harness_rate_limits", Table::Seam(USAGE)),
     ("host_identity", Table::Seam(PAIRING)),
-    ("integrated_held_prompts", Table::Seam(M4_PART_2)),
-    ("integrated_submissions", Table::Seam(M4_PART_2)),
+    (
+        "integrated_held_prompts",
+        Table::Transform(Transform::SettleHeldPrompts),
+    ),
+    // Uncertain submissions stay uncertain: never sent again.
+    ("integrated_submissions", Table::Carry),
     (
         "mcp_server_credentials",
         Table::Transform(Transform::SealMcpCredentials),
@@ -82,8 +88,10 @@ pub const TABLES: &[(&str, Table)] = &[
     ("memory_review_marks", Table::Carry),
     // The source ledger goes into the report.
     ("migrations", Table::Rebuild),
-    ("notifications", Table::Seam(M4_PART_2)),
-    ("opencode_pending_prompts", Table::Seam(M4_PART_2)),
+    ("notifications", Table::Carry),
+    // Handed back to OpenCode's host on resume, which settles them against
+    // the transcript; nothing is resent.
+    ("opencode_pending_prompts", Table::Carry),
     ("paired_hosts", Table::Seam(PAIRING)),
     ("peer_grants", Table::Seam(PAIRING)),
     ("peer_messages", Table::Seam(PAIRING)),
@@ -128,21 +136,6 @@ pub const SEAM_COLUMNS: &[(&str, &[&str], &str)] = &[
     (
         "processes",
         &[
-            "asking",
-            "background_tasks",
-            "cache_compaction",
-            "cache_compaction_notice",
-            "cache_idle_since",
-            "close_request_summary",
-            "close_requested_at",
-            "goal_status",
-            "turn_started_at",
-        ],
-        M4_PART_2,
-    ),
-    (
-        "processes",
-        &[
             "auto_status",
             "auto_summary",
             "auto_summary_at",
@@ -153,25 +146,6 @@ pub const SEAM_COLUMNS: &[(&str, &[&str], &str)] = &[
             "snoozed_at",
         ],
         UNASSIGNED,
-    ),
-    (
-        "sessions",
-        &[
-            "created_by_actor",
-            "interface_mode",
-            "last_summary",
-            "model",
-            "reasoning",
-            "resume_id",
-            "resume_status",
-            "resumed_from_session_id",
-            // Typed launch state recovered from `processes.argv` lands here
-            // (IMPORT.md, "Transforms").
-            "runtime_state",
-            "service_tier",
-            "title_set_by_user",
-        ],
-        M4_PART_2,
     ),
 ];
 

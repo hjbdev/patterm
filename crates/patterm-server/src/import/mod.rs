@@ -19,6 +19,7 @@
 
 pub mod app;
 pub mod files;
+mod legacy;
 pub mod manifest;
 pub mod report;
 

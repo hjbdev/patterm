@@ -4,7 +4,7 @@
 //! (so plaintext secrets are sealed in memory and never reach the staging
 //! database or its WAL), and every copied table is digested on both sides.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow, bail};
@@ -14,6 +14,7 @@ use laravel::db::sqlx::sqlite::{
 use laravel::db::sqlx::{self, Connection as _, Row as _};
 use patterm_staging::{Cell, TableDigest, cells};
 
+use super::legacy;
 use super::manifest::{self, Table, Transform};
 use super::report::{Expectation, Report, Sealed, Seam, TableOutcome};
 use crate::mcp::external::{credentials, servers};
@@ -203,6 +204,12 @@ pub async fn preflight(
                         continue;
                     }
                     if writable.contains(&column.name.as_str()) {
+                        if let Some(owner) = manifest::seam_column(table, &column.name) {
+                            problems.push(format!(
+                                "{table}.{} is a seam for {owner}, but the Rust schema now has it; give it a disposition",
+                                column.name
+                            ));
+                        }
                         carried.push(column.name);
                         continue;
                     }
@@ -285,6 +292,11 @@ pub struct Import<'a> {
     sealed: Vec<SealedValue>,
     /// Plaintext the staged files must not contain.
     secrets: Vec<Vec<u8>>,
+    /// Argv a supervised TypeScript host packed, by process ID, for the
+    /// sessions' runtime state. Never logged.
+    packed_argv: HashMap<String, Vec<String>>,
+    /// `held_` prompts with a submission: a send may have started.
+    held_submitted: HashSet<(String, String)>,
 }
 
 impl<'a> Import<'a> {
@@ -307,6 +319,8 @@ impl<'a> Import<'a> {
             digests: BTreeMap::new(),
             sealed: Vec::new(),
             secrets: Vec::new(),
+            packed_argv: HashMap::new(),
+            held_submitted: HashSet::new(),
         }
     }
 
@@ -346,6 +360,7 @@ impl<'a> Import<'a> {
                 .with_context(|| format!("copying {}", copy.table))?;
         }
         self.restore_context_revisions().await?;
+        self.count_kept().await?;
         self.checkpoint(true).await?;
         if let Some(target) = self.target.take() {
             target.close().await?;
@@ -353,25 +368,114 @@ impl<'a> Import<'a> {
         Ok(())
     }
 
-    /// Counts in the source what each transform will change, before it runs.
+    /// Counts in the source what each transform will change, before it
+    /// runs, and loads what the transform needs from other tables.
     async fn expect(&mut self, copy: &Copy) -> anyhow::Result<()> {
-        let (what, sql) = match copy.transform {
-            Some(Transform::ExitProcesses) => (
-                "running processes marked exited",
-                "select count(*) from processes where status = 'running'",
-            ),
-            Some(Transform::CloseSessions) => (
-                "open sessions closed",
-                "select count(*) from sessions where exited_at is null",
-            ),
-            _ => return Ok(()),
+        let held = "message_id like 'held\\_%' escape '\\'";
+        let submitted = "exists (select 1 from integrated_submissions s
+             where s.process_id = integrated_held_prompts.process_id
+               and s.message_id = integrated_held_prompts.message_id)";
+        let checks: Vec<(&str, String)> = match copy.transform {
+            Some(Transform::ExitProcesses) => vec![
+                (
+                    "running processes marked exited",
+                    "select count(*) from processes where status = 'running'".into(),
+                ),
+                (
+                    "agent argv bookkeeping removed",
+                    format!(
+                        "select count(*) from processes where {}",
+                        legacy::PACKED_ARGV
+                    ),
+                ),
+            ],
+            Some(Transform::CloseSessions) => {
+                let rows: Vec<(String, String)> = sqlx::query_as(sql(format!(
+                    "select id, argv from processes where {}",
+                    legacy::PACKED_ARGV
+                )))
+                .fetch_all(&mut *self.source)
+                .await?;
+                self.packed_argv = rows
+                    .into_iter()
+                    .map(|(id, argv)| (id, legacy::argv(&argv)))
+                    .collect();
+                vec![
+                    (
+                        "open sessions closed",
+                        "select count(*) from sessions where exited_at is null".into(),
+                    ),
+                    (
+                        "session runtime states recovered from argv",
+                        format!(
+                            "select count(*) from sessions where runtime_state is null
+                               and process_id in (select id from processes where {})",
+                            legacy::PACKED_ARGV
+                        ),
+                    ),
+                ]
+            }
+            Some(Transform::SettleHeldPrompts) => {
+                self.held_submitted = sqlx::query_as::<_, (String, String)>(sql(format!(
+                    "select process_id, message_id from integrated_held_prompts
+                      where {held} and {submitted}"
+                )))
+                .fetch_all(&mut *self.source)
+                .await?
+                .into_iter()
+                .collect();
+                vec![
+                    (
+                        "unsent held prompts given a native UUID",
+                        format!(
+                            "select count(*) from integrated_held_prompts
+                              where {held} and state = 'held' and not {submitted}"
+                        ),
+                    ),
+                    (
+                        "ambiguous held prompts kept unconfirmed",
+                        format!(
+                            "select count(*) from integrated_held_prompts
+                              where {held} and (state != 'held' or {submitted})"
+                        ),
+                    ),
+                ]
+            }
+            _ => Vec::new(),
         };
-        let expected = count(self.source, sql).await?;
-        self.report.expected_vs_actual.push(Expectation {
-            what: what.into(),
-            expected,
-            actual: 0,
-        });
+        for (what, query) in checks {
+            let expected = count(self.source, &query).await?;
+            self.report.expected_vs_actual.push(Expectation {
+                what: what.into(),
+                expected,
+                actual: 0,
+            });
+        }
+        Ok(())
+    }
+
+    /// Rows carried as they are whose state matters at cutover, counted
+    /// in the source and again in the staging.
+    async fn count_kept(&mut self) -> anyhow::Result<()> {
+        const KEPT: [(&str, &str); 2] = [
+            (
+                "uncertain submissions kept uncertain",
+                "select count(*) from integrated_submissions where state = 'uncertain'",
+            ),
+            (
+                "OpenCode prompts kept pending or uncertain",
+                "select count(*) from opencode_pending_prompts where state in ('pending', 'uncertain')",
+            ),
+        ];
+        for (what, query) in KEPT {
+            let expected = count(self.source, query).await?;
+            let actual = count(self.target().await?, query).await?;
+            self.report.expected_vs_actual.push(Expectation {
+                what: what.into(),
+                expected,
+                actual,
+            });
+        }
         Ok(())
     }
 
@@ -539,11 +643,68 @@ impl<'a> Import<'a> {
                     set(values, index("updated_at"), now);
                     self.actual("running processes marked exited");
                 }
+                if let Some(raw) = text(values, "argv") {
+                    let argv = legacy::argv(&raw);
+                    if legacy::packed(&argv) {
+                        set(values, index("argv"), Cell::Text(legacy::strip(&argv)));
+                        self.actual("agent argv bookkeeping removed");
+                    }
+                }
             }
             Some(Transform::CloseSessions) => {
                 if matches!(index("exited_at").map(|i| &values[i]), Some(Cell::Null)) {
                     set(values, index("exited_at"), Cell::Text(self.now.clone()));
                     self.actual("open sessions closed");
+                }
+                let stored = text(values, "runtime_state");
+                let argv = text(values, "process_id")
+                    .and_then(|id| self.packed_argv.get(&id).cloned())
+                    .unwrap_or_default();
+                if stored.is_some() || !argv.is_empty() {
+                    let (model, reasoning, tier) = (
+                        text(values, "model"),
+                        text(values, "reasoning"),
+                        text(values, "service_tier"),
+                    );
+                    let state = legacy::runtime_state(
+                        stored.as_deref(),
+                        &argv,
+                        &legacy::CodexColumns {
+                            model: model.as_deref(),
+                            reasoning: reasoning.as_deref(),
+                            service_tier: tier.as_deref(),
+                        },
+                    );
+                    if stored.is_none() && state.is_some() {
+                        self.actual("session runtime states recovered from argv");
+                    }
+                    set(
+                        values,
+                        index("runtime_state"),
+                        state.map_or(Cell::Null, Cell::Text),
+                    );
+                }
+            }
+            Some(Transform::SettleHeldPrompts) => {
+                let process = text(values, "process_id").unwrap_or_default();
+                let message = text(values, "message_id").unwrap_or_default();
+                if legacy::held_fallback(&message) {
+                    let submitted = self
+                        .held_submitted
+                        .contains(&(process.clone(), message.clone()));
+                    if text(values, "state").as_deref() == Some("held") && !submitted {
+                        let native = legacy::native_message_id(&process, &message);
+                        if let Some(payload) = text(values, "payload").and_then(|payload| {
+                            legacy::rename_in_payload(&payload, &message, &native)
+                        }) {
+                            set(values, index("payload"), Cell::Text(payload));
+                        }
+                        set(values, index("message_id"), Cell::Text(native));
+                        self.actual("unsent held prompts given a native UUID");
+                    } else {
+                        set(values, index("state"), Cell::Text("unconfirmed".into()));
+                        self.actual("ambiguous held prompts kept unconfirmed");
+                    }
                 }
             }
             Some(Transform::SealMcpServers) => {
@@ -731,6 +892,14 @@ impl<'a> Import<'a> {
             count(&mut writer, "select count(*) from app_artifacts_fts_rows").await?;
         writer.close().await?;
         self.scan_for_plaintext(&mut failures)?;
+        for entry in &self.report.expected_vs_actual {
+            if entry.expected != entry.actual {
+                failures.push(format!(
+                    "{}: expected {}, got {}",
+                    entry.what, entry.expected, entry.actual
+                ));
+            }
+        }
         self.report.tables = std::mem::take(&mut plan.outcomes);
         if !failures.is_empty() {
             bail!(

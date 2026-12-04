@@ -54,11 +54,11 @@ tables instead of failing.
 
 | Disposition | Tables |
 |---|---|
-| **Carry, as is** (both schemas match column for column today) | assistant_memory, decisions, external_references, figure_templates, mcp_tool_permissions, memory_review_marks, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees |
-| **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, todo_leases (all below) |
-| **Rebuild** | app_artifacts_fts and its row map (from content, in bounded commits), migrations (the source ledger is recorded in the report), sqlite_sequence, sqlite_stat1 |
+| **Carry, as is** (both schemas match column for column today) | assistant_memory, decisions, external_references, figure_templates, mcp_tool_permissions, memory_review_marks, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees, notifications, integrated_submissions (uncertain stays uncertain), opencode_pending_prompts (handed back to OpenCode's host on resume, which settles them against the transcript) |
+| **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, integrated_held_prompts, todo_leases (all below) |
+| **Rebuild** | app_artifacts_fts and its row map (from content, in bounded commits), migrations (the source ledger is recorded in the report), sqlite_sequence, sqlite_stat1, harness_installations (rediscovered on the host) |
 | **Drop if empty, otherwise refuse** | the legacy history tables (conversation_deletions, conversation_import_batches, conversation_import_files, conversation_import_watermarks, conversation_messages, conversations), diff_snapshots, revisions |
-| **Seam: rows exist, owner unmerged** | M4 part 2: harness_installations (rebuild), notifications, integrated_submissions, integrated_held_prompts, opencode_pending_prompts, sessions and processes runtime columns (900001/900002). Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages. Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. Routines (000400–449): routines, routine_runs. **No branch yet:** assistant_inbox, auto_summary_enrollments, auto_summary_memory, push_subscriptions, projects.snoozed_until, and the processes auto-summary, snooze and auto_status columns |
+| **Seam: rows exist, owner unmerged** | Pairing (000070–99): host_identity, paired_hosts, peer_grants, project_links, peer_messages. Usage (000300+): conversation_import_sources, harness_rate_limits, harness_rate_limit_readings, auto_summary_usage. Routines (000400–449): routines, routine_runs. **No branch yet:** assistant_inbox, auto_summary_enrollments, auto_summary_memory, push_subscriptions, projects.snoozed_until, and the processes auto-summary, snooze and auto_status columns |
 
 Each seam is filled in as its migrations land. It takes the PLAN treatment
 from DISPOSITION and is verified the same way as every other table.
@@ -86,6 +86,21 @@ from DISPOSITION and is verified the same way as every other table.
     left alone.
   - Argv positions may carry identities, so they're treated as secrets and
     never logged.
+  - Rust reads only `saved` back. For Codex (`app-server`) the import fills
+    it from the session's `model`, `reasoning` and `service_tier` and from
+    TypeScript's `adapterData` (`serviceTierExplicit`, plan mode,
+    `answeredPlanId`), as `patterm-host`'s Codex `saved` holds them.
+    `adapterData`'s `needsMemoryRefresh` and `instructionsHash` have no Rust
+    reader and are dropped. Antigravity's controls stay in
+    `harness/acp/settings/`, which is copied.
+- **Held prompts without a client ID.** TypeScript gave them `held_<uuid>`;
+  the Claude and ACP hosts take only UUIDs, and Rust never mints `held_`.
+  A `held_` row still `held` with no submission was never sent (a send
+  writes its uncertain submission in the same transaction as it claims the
+  row), so it gets a stable UUID derived from the process and message IDs,
+  and its payload's `messageId` with it. Any other `held_` row may have
+  reached the agent and stays, or becomes, `unconfirmed`. Every other stored
+  prompt key is carried unchanged.
 - **`runtime_timers`** are carried with their absolute deadlines, statuses
   and host-qualified watches (`host_<uuid>:process_id`). Watches on agents
   that were stopped follow TS's after-reboot rules when the server starts.
@@ -177,8 +192,6 @@ Built on `patterm/rr-m8-app-import`: the command, the phases and swap, the
 - **history.db** joins when the history importer merges: it calls
   `patterm_history::import` with `TARGET.partial/history.db`, then the
   cross-database link checks run.
-- **`argv` recovery** lands with M4 part 2's `sessions.runtime_state`. Until
-  then argv is carried as it is and the column is a seam.
 - **`peer_messages` settling and `paired_hosts` sealing** land with pairing.
 - **`discord-tokens.json`** waits for the Discord bots. The file is never
   copied.
@@ -189,10 +202,28 @@ Tailscale Serve for the live origin. Before booting one, remove `remote`
 from that copy and set `password` to `null`. Its `mcp-proxy.json` port also
 collides with the running TS server's.
 
-**Rehearsal on devbox** (4 Dec, a `VACUUM INTO` copy of `app.db` plus the
-manifest files except Chrome and `models/`): 35 s, 2.08 GB in 4,996 files,
-peak staging 68 MB, peak WAL 5.4 MB. Every carried table matched its digest.
-Expected versus actual: 104/104 processes marked exited, 77/77 sessions
-closed. Sealed values: 31 MCP credential columns, 1 header map. All 7
-`session_secrets` ciphertexts opened, and the 55 plaintext secret values
-checked appeared nowhere in the staged files. 42 seams were reported.
+**Rehearsal on devbox** (4 Dec, on integration 147eba25, a `VACUUM INTO`
+copy of `app.db` plus the manifest files except Chrome and `models/`): 48 s,
+2.08 GB in 4,993 files, peak staging 81 MB, peak WAL 5.4 MB. Every carried
+table matched its digest. Expected versus actual, all equal:
+
+| | Count |
+|---|---|
+| Running processes marked exited | 107 |
+| Open sessions closed | 80 |
+| Agent argv bookkeeping removed | 2,402 |
+| Session runtime states recovered from argv | 2,401 |
+| Uncertain submissions kept uncertain | 61 |
+| OpenCode prompts kept pending or uncertain | 0 |
+| Held prompts given a native UUID / kept unconfirmed | 0 / 0 |
+
+No dead host fields (socket, PID, config path, `adapterData`) remain; 1,790
+Codex sessions got `saved` and 34 keep a hibernation mark. A seeded copy with
+four held prompts (an unsent `held_`, one with a submission, an
+`unconfirmed` one and a plain UUID) gave 1 re-minted, 2 unconfirmed and 1
+unchanged, and the minted UUID matched an independent derivation. Sealed
+values: 31 MCP credential columns, 1 header map; all 7 `session_secrets`
+ciphertexts opened, and the 55 plaintext secret values checked appeared
+nowhere in the staged files. 21 seams hold data.
+
+A mismatch between an expected and actual count fails verification.
