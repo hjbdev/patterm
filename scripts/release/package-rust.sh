@@ -48,31 +48,11 @@ for file in dist/renderer/index.html LICENSE THIRD_PARTY_NOTICES.md scripts/rele
   [[ -f "$ROOT/$file" ]] || fail "missing $file; build the renderer and keep the release files first"
 done
 
-# The renderer must be self-contained: never archive a linked tree or member
-# that could point at another checkout.
+# The renderer must be self-contained: never archive a linked tree that
+# could point at another checkout. Members are checked after staging.
 [[ ! -L "$ROOT/dist/renderer" ]] || fail 'dist/renderer is a symlink; package a real renderer build'
-linked="$(find "$ROOT/dist/renderer" -type l -print -quit)"
-[[ -z "$linked" ]] || fail "dist/renderer contains a symlink: $linked"
-
-# Shiki's GPL-3.0 grammars and theme must stay out of releases, including
-# formatted JSON and not just the minified form.
-GPL_SHIKI=(ada gnuplot nginx racket aurora-x)
-GPL_SHIKI_PATTERN='\\?"name\\?"[[:space:]]*:[[:space:]]*\\?"('"$(IFS='|'; printf '%s' "${GPL_SHIKI[*]}")"')\\?"'
-if matches="$(grep -rlE "$GPL_SHIKI_PATTERN" "$ROOT/dist/renderer")"; then
-  fail "the renderer build includes a GPL-3.0 Shiki grammar or theme: $matches"
-fi
 
 command -v readelf >/dev/null 2>&1 || fail 'readelf is required to verify the release architecture'
-case "$ARCH" in x64) machine='X86-64' ;; arm64) machine='AArch64' ;; esac
-for name in "${BINARIES[@]}"; do
-  header="$(LC_ALL=C readelf -h "$ROOT/target/release/$name" 2>/dev/null || true)"
-  actual="$(printf '%s\n' "$header" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p' | head -n 1)"
-  case "$ARCH:$actual" in
-    x64:*X86-64*) ;;
-    arm64:*AArch64*) ;;
-    *) fail "target/release/$name is ${actual:-not an ELF executable}, not the requested $ARCH Linux binary" ;;
-  esac
-done
 
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
@@ -87,14 +67,29 @@ for existing in "$FINAL_DIR" "$FINAL_TAR" "$FINAL_SHA"; do
 done
 
 TEMP_STAGE=""
-cleanup() { [[ -z "$TEMP_STAGE" ]] || rm -rf "$TEMP_STAGE"; }
+TEMP_TAR=""
+TEMP_SHA=""
+# Remove a partially published pair only while each final name is still a
+# hard link to our own private source. Never touch an existing or concurrent
+# winner's file.
+cleanup() {
+  if [[ -n "$TEMP_TAR" && -e "$TEMP_TAR" && -e "$FINAL_TAR" && "$TEMP_TAR" -ef "$FINAL_TAR" ]]; then
+    rm -f -- "$FINAL_TAR"
+  fi
+  if [[ -n "$TEMP_SHA" && -e "$TEMP_SHA" && -e "$FINAL_SHA" && "$TEMP_SHA" -ef "$FINAL_SHA" ]]; then
+    rm -f -- "$FINAL_SHA"
+  fi
+  [[ -z "$TEMP_STAGE" ]] || rm -rf -- "$TEMP_STAGE"
+}
 trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 TEMP_STAGE="$(mktemp -d "$OUT/.patterm-package.XXXXXX")"
 STAGE="$TEMP_STAGE/$NAME"
 mkdir -p "$STAGE/dist" "$STAGE/target/release" "$STAGE/scripts"
 cp -a "$ROOT/dist/renderer" "$STAGE/dist/"
-linked="$(find "$STAGE/dist/renderer" -type l -print -quit)"
-[[ -z "$linked" ]] || fail "the copy contains a symlink: $linked"
+special="$(find "$STAGE/dist/renderer" ! -type f ! -type d -print -quit)"
+[[ -z "$special" ]] || fail "the staged renderer contains an unsupported member: $special"
 for name in "${BINARIES[@]}"; do
   install -m 0755 "$ROOT/target/release/$name" "$STAGE/target/release/$name"
 done
@@ -108,18 +103,41 @@ install -m 0644 "$ROOT/scripts/release/minisign.pub" "$STAGE/scripts/minisign.pu
   printf 'built_at=%s\n' "$BUILT_AT"
 } > "$STAGE/BUILD"
 
+# Validate the bytes actually going into the archive, not just the mutable
+# source paths.
+case "$ARCH" in x64) machine='X86-64' ;; arm64) machine='AArch64' ;; esac
+for name in "${BINARIES[@]}"; do
+  header="$(LC_ALL=C readelf -h "$STAGE/target/release/$name" 2>/dev/null || true)"
+  actual="$(printf '%s\n' "$header" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p' | head -n 1)"
+  case "$ARCH:$actual" in
+    x64:*X86-64*) ;;
+    arm64:*AArch64*) ;;
+    *) fail "staged target/release/$name is ${actual:-not an ELF executable}, not the requested $ARCH Linux binary" ;;
+  esac
+done
+
+# Shiki's GPL-3.0 grammars and theme must stay out of releases, including
+# formatted JSON and not just the minified form.
+GPL_SHIKI=(ada gnuplot nginx racket aurora-x)
+GPL_SHIKI_PATTERN='\\?"name\\?"[[:space:]]*:[[:space:]]*\\?"('"$(IFS='|'; printf '%s' "${GPL_SHIKI[*]}")"')\\?"'
+if matches="$(grep -rlE "$GPL_SHIKI_PATTERN" "$STAGE/dist/renderer")"; then
+  fail "the staged renderer includes a GPL-3.0 Shiki grammar or theme: $matches"
+fi
+
 # Stable ordering, ownership, and times, so the tarball depends only on its
 # contents.
 (cd "$TEMP_STAGE" && tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" -cf - "$NAME" | gzip -n -9 > "$NAME.tar.gz")
 (cd "$TEMP_STAGE" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
-publish() {
-  local source="$1" destination="$2"
-  mv -n -- "$source" "$destination"
-  [[ ! -e "$source" && -e "$destination" ]]
-}
-publish "$TEMP_STAGE/$NAME.tar.gz" "$FINAL_TAR" || fail "refusing to overwrite $FINAL_TAR"
-if ! publish "$TEMP_STAGE/$NAME.tar.gz.sha256" "$FINAL_SHA"; then
-  rm -f "$FINAL_TAR"
-  fail "refusing to overwrite $FINAL_SHA"
-fi
+TEMP_TAR="$TEMP_STAGE/$NAME.tar.gz"
+TEMP_SHA="$TEMP_STAGE/$NAME.tar.gz.sha256"
+
+# Exact names, no container semantics: a late file, directory or directory
+# symlink at either final name makes the hard link fail. The private source
+# inode remains for cleanup ownership checks.
+ln -T -- "$TEMP_TAR" "$FINAL_TAR" || fail "refusing to overwrite $FINAL_TAR"
+ln -T -- "$TEMP_SHA" "$FINAL_SHA" || fail "refusing to overwrite $FINAL_SHA"
+TEMP_TAR=""
+TEMP_SHA=""
+rm -rf -- "$TEMP_STAGE"
+TEMP_STAGE=""
 printf '%s\n' "$FINAL_TAR"
