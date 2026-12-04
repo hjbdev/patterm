@@ -90,7 +90,7 @@ export type McpTestResult = { ok: boolean, tools: Array<string>, error: string |
 
 export type McpToolAnnotations = { readOnlyHint?: boolean, destructiveHint?: boolean, idempotentHint?: boolean, openWorldHint?: boolean, };
 
-export type McpToolPermission = { name: string, description: string, annotations?: McpToolAnnotations,
+export type McpToolPermission = { name: string, description: string, annotations?: McpToolAnnotations | null,
 /**
  * `allow` or `ask`.
  */
@@ -108,7 +108,7 @@ export type McpToolPolicy = "allow" | "ask" | "deny";
  * Adds a server, or edits the one `id` names. (`deny_unknown_fields`
  * doesn't combine with `flatten`; the transport's fields are checked.)
  */
-export type SaveMcpServer = { id?: string, name: string, enabled: boolean, delivery: McpDelivery, } & ({ "transport": "stdio", command: string, args: Array<string>, env: { [key in string]: string }, } | { "transport": "http", url: string, headers: { [key in string]: string }, auth: McpAuth, oauth_client_id?: string, oauth_client_secret?: string, oauth_scopes?: string, });
+export type SaveMcpServer = { id?: string | null, name: string, enabled: boolean, delivery: McpDelivery, } & ({ "transport": "stdio", command: string, args: Array<string>, env: { [key in string]: string }, } | { "transport": "http", url: string, headers: { [key in string]: string }, auth: McpAuth, oauth_client_id?: string | null, oauth_client_secret?: string | null, oauth_scopes?: string | null, });
 
 export type SetMcpToolPermission = { tool_name: string,
 /**
