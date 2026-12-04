@@ -117,6 +117,16 @@ pub async fn bot(bot_id: &str) -> laravel::Result<Option<Bot>> {
     Ok(read().await?.bot(bot_id).cloned())
 }
 
+/// The bot as stored now, read on the writer transaction that decides
+/// whether a Focus item may be admitted.
+pub(crate) async fn bot_in(
+    tx: &mut AnyTransaction<'_>,
+    bot_id: &str,
+) -> laravel::Result<Option<Bot>> {
+    let stored = Stored::read_in(tx).await?;
+    Ok(load(&stored).settings.bot(bot_id).cloned())
+}
+
 fn revision_of(stored: Option<&str>) -> String {
     let digest = Sha256::digest(stored.unwrap_or_default().as_bytes());
     digest[..8]

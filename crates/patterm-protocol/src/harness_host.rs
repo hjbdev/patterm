@@ -361,6 +361,11 @@ pub enum Command {
     /// Returns a [`PromptOutcome`] once the harness took the prompt, or an
     /// error if it was refused before reaching the agent.
     Prompt(Prompt),
+    /// A Patterm-authored prompt whose text must not be mirrored into
+    /// Patterm's own durable prompt tables. OpenCode treats it as relayed:
+    /// neither tracked nor reconciled. It is a distinct op so an older host
+    /// fails to decode the command instead of ignoring a new field.
+    FocusPrompt(Prompt),
     /// Whether a prompt reached the transcript: `accepted` or `unknown`.
     Delivery {
         client_message_id: String,
@@ -510,4 +515,47 @@ pub enum GoalAction {
     Pause,
     Resume,
     Clear,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+    use serde_json::json;
+
+    /// The Focus op is a distinct tag, not an optional field. A host decoder
+    /// from before the op fails the whole request, so it never falls back to
+    /// a generic Prompt or mirrors the body.
+    #[test]
+    fn focus_prompt_fails_closed_on_an_old_decoder() {
+        let request = json!({
+            "session_id": "session",
+            "command": {
+                "op": "focus_prompt",
+                "client_message_id": "00000000-0000-4000-8000-000000000000",
+                "text": "scoped body",
+            },
+        });
+        let decoded: CommandRequest =
+            serde_json::from_value(request.clone()).expect("current command");
+        assert!(matches!(decoded.command, Command::FocusPrompt(_)));
+
+        #[derive(Deserialize)]
+        struct OldRequest {
+            #[allow(dead_code)]
+            session_id: String,
+            #[allow(dead_code)]
+            command: OldCommand,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum OldCommand {
+            #[allow(dead_code)]
+            Prompt(Prompt),
+        }
+        assert!(
+            serde_json::from_value::<OldRequest>(request).is_err(),
+            "an old host must refuse the whole Focus command"
+        );
+    }
 }

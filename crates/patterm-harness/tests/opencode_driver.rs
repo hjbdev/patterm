@@ -42,6 +42,9 @@ fn main() -> ExitCode {
             ("lost_prompt_reply_is_reconciled", || {
                 Box::pin(lost_prompt_reply_is_reconciled())
             }),
+            ("relayed_focus_prompts_are_never_tracked", || {
+                Box::pin(relayed_focus_prompts_are_never_tracked())
+            }),
             ("prompt_that_left_the_inbox_is_flagged", || {
                 Box::pin(prompt_that_left_the_inbox_is_flagged())
             }),
@@ -339,6 +342,81 @@ async fn prompt_restores_dropped_tools_before_sending() {
     );
     assert!(message.contains("docs did not reconnect"), "{message}");
     assert_eq!(fake.sent(route).len(), 3);
+}
+
+async fn relayed_focus_prompts_are_never_tracked() {
+    let fake = Fake::start("opencode-relayed").await;
+    let client = fake.client();
+    let (session, _events) = client.session(fake.spec(SESSION));
+    fake.tools_connected();
+    let route = "POST /api/session/ses_root/prompt";
+    let inbox = "GET /api/session/ses_root/inbox";
+
+    // Focus is relayed: accepted natively, but no mirror is tracked with its
+    // scoped text.
+    fake.stub(route, json!({ "data": { "id": "msg_focus" } }));
+    let focus = Prompt {
+        text: "scoped focus body".into(),
+        files: Vec::new(),
+        message_id: Some("focus".into()),
+        relayed: true,
+        guard: None,
+    };
+    assert_eq!(
+        session.prompt(focus).await.unwrap(),
+        PromptOutcome::Admitted("msg_focus".into())
+    );
+    assert!(session.tracked().is_empty());
+
+    // The ordinary path still mirrors an acknowledged prompt.
+    fake.stub(route, json!({ "data": { "id": "msg_ordinary" } }));
+    assert_eq!(
+        session
+            .prompt(text("ordinary body", "ordinary"))
+            .await
+            .unwrap(),
+        PromptOutcome::Admitted("msg_ordinary".into())
+    );
+    assert_eq!(
+        states(&session),
+        [("msg_ordinary".to_owned(), TrackedState::Pending)]
+    );
+    assert!(
+        session
+            .tracked()
+            .iter()
+            .all(|tracked| tracked.text != "scoped focus body")
+    );
+
+    // An ambiguous relayed send is still not tracked or reconciled.
+    fake.reply(route, Reply::HangUp);
+    fake.stub(inbox, json!({ "data": [] }));
+    fake.reply(
+        "GET /api/session/ses_root/message/msg_focus_uncertain",
+        not_found("msg_focus_uncertain"),
+    );
+    let uncertain = Prompt {
+        text: "uncertain focus body".into(),
+        files: Vec::new(),
+        message_id: Some("focus_uncertain".into()),
+        relayed: true,
+        guard: None,
+    };
+    let error = session.prompt(uncertain).await.unwrap_err();
+    assert!(
+        matches!(error, OpenCodeError::UncertainDelivery(_)),
+        "{error:?}"
+    );
+    assert_eq!(
+        states(&session),
+        [("msg_ordinary".to_owned(), TrackedState::Pending)]
+    );
+    assert!(
+        session
+            .tracked()
+            .iter()
+            .all(|tracked| tracked.text != "uncertain focus body")
+    );
 }
 
 async fn lost_prompt_reply_is_reconciled() {

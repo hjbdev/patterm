@@ -44,7 +44,6 @@ pub enum Transform {
     SettleHeldPrompts,
 }
 
-const BOTS_A2: &str = "bots A2 (patterm/rr-m7-bots-a2)";
 const HISTORY: &str = "the history importer (patterm/rr-m8-history-import)";
 
 /// Every `app.db` table the TypeScript schema has, by name.
@@ -56,7 +55,7 @@ pub const TABLES: &[(&str, Table)] = &[
     ("app_artifacts_fts_docsize", Table::Rebuild),
     ("app_artifacts_fts_idx", Table::Rebuild),
     ("app_artifacts_fts_rows", Table::Rebuild),
-    ("assistant_inbox", Table::Seam(BOTS_A2)),
+    ("assistant_inbox", Table::Carry),
     ("assistant_memory", Table::Carry),
     ("auto_summary_enrollments", Table::Carry),
     ("auto_summary_memory", Table::Carry),

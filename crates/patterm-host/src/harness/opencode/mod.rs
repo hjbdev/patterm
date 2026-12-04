@@ -161,7 +161,7 @@ impl OpenCode {
         self.sink.send(events);
     }
 
-    async fn prompt(&self, prompt: harness_host::Prompt) -> Result<Value, String> {
+    async fn prompt(&self, prompt: harness_host::Prompt, relayed: bool) -> Result<Value, String> {
         // Project files stay file URLs that OpenCode reads or lists itself;
         // uploads travel inline, so OpenCode never asks for access to
         // Patterm's store.
@@ -188,7 +188,7 @@ impl OpenCode {
                 text: prompt.text,
                 files,
                 message_id: Some(prompt.client_message_id),
-                relayed: false,
+                relayed,
                 guard: None,
             })
             .await;
@@ -247,7 +247,8 @@ impl OpenCode {
                 .map_err(|error| error.to_string())
         };
         match command {
-            Command::Prompt(prompt) => self.prompt(prompt).await,
+            Command::Prompt(prompt) => self.prompt(prompt, false).await,
+            Command::FocusPrompt(prompt) => self.prompt(prompt, true).await,
             Command::Delivery { client_message_id } => {
                 let state = match session.reconcile(&client_message_id).await {
                     Delivery::Accepted => "accepted",

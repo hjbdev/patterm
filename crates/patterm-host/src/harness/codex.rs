@@ -521,6 +521,9 @@ impl Live for Codex {
             };
             match command {
                 Command::Prompt(prompt) => self.prompt(prompt).await,
+                Command::FocusPrompt(_) => {
+                    Err("Focus prompts are only supported on OpenCode".to_owned())
+                }
                 Command::Delivery { client_message_id } => {
                     let state = match self.driver.get()?.delivery(&client_message_id).await {
                         Ok(Delivery::Accepted) => "accepted",

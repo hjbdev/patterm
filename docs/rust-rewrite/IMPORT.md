@@ -143,15 +143,23 @@ tables instead of failing.
 
 | Disposition | Tables |
 |---|---|
-| **Carry, as is** (both schemas match column for column today) | assistant_memory, auto_summary_enrollments, auto_summary_memory, auto_summary_usage, conversation_import_sources, decisions, external_references, figure_templates, host_identity, harness_rate_limit_readings, harness_rate_limits, mcp_tool_permissions, memory_review_marks, peer_grants, project_links, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees, notifications, integrated_submissions (uncertain stays uncertain), opencode_pending_prompts (handed back to OpenCode's host on resume, which settles them against the transcript), routines, routine_runs (the routines sweep fails an interrupted run once the server starts) |
+| **Carry, as is** (both schemas match column for column today) | assistant_inbox (ordinary pending and terminal rows; an in-flight digest claim is refused because its delivery is ambiguous; `dispatch_started_at` stays null; the AUTOINCREMENT high-water is seeded explicitly), assistant_memory, auto_summary_enrollments, auto_summary_memory, auto_summary_usage, conversation_import_sources, decisions, external_references, figure_templates, host_identity, harness_rate_limit_readings, harness_rate_limits, mcp_tool_permissions, memory_review_marks, peer_grants, project_links, rendered_figures, scratchpad_references, scratchpads, session_references, session_scratchpads, session_secrets (sealed values carried byte for byte, with `secrets.key`), session_worktrees, settings, timeline_events, todo_assignments, todo_dependencies, todo_references, todos, worktrees, notifications, integrated_submissions (uncertain stays uncertain), opencode_pending_prompts (handed back to OpenCode's host on resume, which settles them against the transcript), routines, routine_runs (the routines sweep fails an interrupted run once the server starts) |
 | **Transform** | projects, processes, sessions, runtime_timers, mcp_servers, mcp_server_credentials, push_subscriptions, paired_hosts, peer_messages, integrated_held_prompts, todo_leases (all below) |
 | **Rebuild** | app_artifacts_fts and its row map (from content, in bounded commits), migrations (the source ledger is recorded in the report), sqlite_sequence, sqlite_stat1, harness_installations (rediscovered on the host) |
 | **Drop if empty, otherwise refuse** | the legacy history tables (conversation_deletions, conversation_import_batches, conversation_import_files, conversation_import_watermarks, conversation_messages, conversations), diff_snapshots, revisions |
-| **Seam: rows exist, owner unmerged** | Bots A2 (000600): assistant_inbox. Bots B (000610): `discord-tokens.json`, sealed into bot_discord_tokens. |
+| **Seam: rows exist, owner unmerged** | Bots B (000610): `discord-tokens.json`, sealed into bot_discord_tokens. |
 
 A seam whose schema has since merged is refused, so it must become a carry or
 transform entry. Each seam is filled in as its owner lands. It takes the PLAN
 treatment from DISPOSITION and is verified the same way as every other table.
+The hard Focus source checks (ambiguous `assistant_inbox` claims and legacy
+`focusDigestId` held markers) run on fresh staging and again, under the source
+lock, when reusing an authenticated Verified or Published output. Reuse also
+checks a nonzero source `assistant_inbox` sequence against the report's Carry
+digest, equal counts and its high-water expectation (`expected` and `actual`).
+A zero sequence keeps historical zero-water reports reusable. A report written
+before these checks cannot be reused to publish unsafe or under-seeded source
+data.
 The processes `auto_summary*` and `auto_status` columns and the auto-summary
 tables are carried now that their schema has merged.
 

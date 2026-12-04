@@ -14,6 +14,7 @@
 //! and its state says Focus isn't allowed and voice isn't available.
 
 mod handoff;
+pub mod inbox;
 pub mod relay;
 pub mod settings;
 pub mod socket;
@@ -833,17 +834,7 @@ async fn state(bot_id: &str) -> laravel::Result<BotState> {
 /// Focus mode as stored (`bot.focus.v1:<bot>`), shown but not yet allowed:
 /// the relay brings it.
 async fn relay_state(bot_id: &str, bot: Option<&Bot>) -> laravel::Result<BotRelayState> {
-    #[derive(Default, Deserialize)]
-    struct StoredFocus {
-        #[serde(default)]
-        enabled: bool,
-        #[serde(default)]
-        since: Option<String>,
-    }
-    let focus: StoredFocus = crate::settings::read_raw(&format!("bot.focus.v1:{bot_id}"))
-        .await?
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
+    let focus = inbox::focus(bot_id).await?;
     Ok(BotRelayState {
         bot_id: bot_id.to_owned(),
         enabled: bot.is_some_and(|bot| bot.enabled),
@@ -855,7 +846,8 @@ async fn relay_state(bot_id: &str, bot: Option<&Bot>) -> laravel::Result<BotRela
         focus: BotFocusState {
             enabled: focus.enabled,
             since: focus.since,
-            pending: 0,
+            pending: inbox::list(bot_id, None, 0, 0).await?.total as i64,
+            // The controls and native digest delivery arrive together.
             allowed: false,
         },
     })

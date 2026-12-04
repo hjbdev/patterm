@@ -299,7 +299,7 @@ impl Harnesses {
     /// One driver call. Never retried: a lost connection may or may not
     /// have delivered it.
     pub async fn command(&self, session_id: &str, command: Command) -> Result<Value, HostError> {
-        if self.stopping() && matches!(command, Command::Prompt(_)) {
+        if self.stopping() && matches!(command, Command::Prompt(_) | Command::FocusPrompt(_)) {
             return Err(HostError::Refused("Patterm is shutting down".to_owned()));
         }
         let request = CommandRequest {
@@ -516,6 +516,30 @@ async fn forward(
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> {
     serde_json::from_value(value).map_err(|error| HostError::Protocol(error.to_string()))
+}
+
+/// A test-only in-process route, never registered in production: it makes
+/// an already-connected fake host the current generation for one session,
+/// so a unit test can exercise the real `Harnesses::start`,
+/// `subscribe` and `command` paths without systemd.
+#[cfg(test)]
+impl Harnesses {
+    pub(crate) async fn attach_test_host(
+        &self,
+        generation: &str,
+        session_id: &str,
+        connection: HostConnection,
+    ) {
+        let mut state = self.state.lock().await;
+        state.current = Some(generation.to_owned());
+        state.hosts.insert(
+            generation.to_owned(),
+            Host {
+                connection: Arc::new(connection),
+            },
+        );
+        lock(&self.routes).insert(session_id.to_owned(), generation.to_owned());
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

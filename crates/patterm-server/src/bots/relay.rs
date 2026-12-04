@@ -25,6 +25,9 @@ use crate::timers::{Message, Timers};
 /// Messages to the assistant are bounded per sender.
 const BOT_MESSAGE_WINDOW: Duration = Duration::from_secs(60);
 const BOT_MESSAGES_PER_WINDOW: usize = 6;
+/// Messages to the assistant are bounded; the direct-hold action checks the
+/// same limit, and the ordinary path keeps its existing rate window.
+pub const BOT_MESSAGE_MAX_BYTES: usize = 8 * 1024;
 
 /// A recorded message delivery and what happened to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,9 +178,9 @@ pub async fn deliver_agent_message(sender: &Caller, message: &str) -> laravel::R
     .await
 }
 
-/// Whether the assistant's stored Focus setting is on. Its inbox cannot hold
-/// deliveries safely until the Focus cohort, so a direct message refuses
-/// instead of interrupting Focus or bypassing its queue.
+/// Whether the assistant's stored Focus setting is on. The direct-hold
+/// action is internal and unwired, so public send_message still refuses
+/// rather than holding a message no flush can reach.
 async fn focus_active() -> laravel::Result<bool> {
     #[derive(Default, serde::Deserialize)]
     struct Stored {

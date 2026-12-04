@@ -4687,6 +4687,251 @@ async fn bots_round_trip() {
         }));
 }
 
+/// Direct assistant holds are internal: the caller/process/project tuple is
+/// re-read in the writer, the row and its non-counted mark commit together,
+/// no body enters the event, and active report timers are untouched.
+#[tokio::test]
+async fn focus_direct_hold_records_provenance_without_counting_or_timers() {
+    use patterm_protocol::timers::{TimerKind, TimerStatus};
+    use patterm_server::bots::inbox;
+    use patterm_server::mcp::Caller;
+    use patterm_server::timers::{ReportWatch, Timers};
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_sender', 'Sender', '/tmp/sender', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+                   ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+                 insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                   ('process_sender', 'project_sender', 'agent', 'Sender', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+                   ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, mcp_identity) values
+                   ('session_sender', 'project_sender', 'process_sender', 'codex', 'child', null, '2026-12-01T00:00:00.000Z', 'identity_sender'),
+                   ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', 'identity_assistant')",
+            )
+            .await?;
+            let sender = Caller::resolve("identity_sender").await?;
+            assert_eq!(sender.project_id, "project_sender");
+
+            // Focus off and no backlog: the direct lane does not hold, so
+            // public send_message's ordinary path is unchanged.
+            assert!(inbox::hold_direct(&sender, "ordinary").await?.is_none());
+            let rows: i64 = laravel::db::connection(database::APP_READ)?
+                .query("select count(*) from assistant_inbox")
+                .scalar()
+                .await?
+                .unwrap_or(0);
+            assert_eq!(rows, 0);
+
+            // A capability change with no backlog also does not hold.
+            set_assistant_focus_capability(false).await?;
+            inbox::set_focus("assistant", true).await?;
+            assert!(inbox::hold_direct(&sender, "no capability").await?.is_none());
+            set_assistant_focus_capability(true).await?;
+            inbox::set_focus("assistant", true).await?;
+
+            let timers = server.app.resolve::<Timers>().await;
+            timers.activate();
+            let (any, _) = timers
+                .set_report(
+                    TimerKind::ReportAny,
+                    ReportWatch {
+                        project_id: "project_sender",
+                        processes: vec!["process_sender".to_owned()],
+                    },
+                    Some("process_assistant".to_owned()),
+                    "callback any".to_owned(),
+                    None,
+                    None,
+                )
+                .await?;
+            let (all, _) = timers
+                .set_report(
+                    TimerKind::ReportAll,
+                    ReportWatch {
+                        project_id: "project_sender",
+                        processes: vec!["process_sender".to_owned()],
+                    },
+                    Some("process_assistant".to_owned()),
+                    "callback all".to_owned(),
+                    None,
+                    None,
+                )
+                .await?;
+
+            let held = inbox::hold_direct(&sender, "held body").await?.expect("held");
+            let row: (String, String, Option<String>, String) =
+                laravel::db::connection(database::APP_READ)?
+                    .query(
+                        "select source_scope, title, source_process_id, body from assistant_inbox
+                         where id = ?",
+                    )
+                    .bind(&held.item_id)
+                    .select_one_as()
+                    .await?
+                    .expect("held row");
+            assert_eq!(row.0, "project:project_sender");
+            assert_eq!(row.1, "Message from Sender / Sender");
+            assert_eq!(row.2.as_deref(), Some("process_sender"));
+            assert_eq!(row.3, "held body");
+
+            let event: (Option<String>, Option<String>, Option<String>, String) =
+                laravel::db::connection(database::APP_READ)?
+                    .query(
+                        "select project_id, session_id, process_id, metadata from timeline_events
+                         where id = ?",
+                    )
+                    .bind(&held.event_id)
+                    .select_one_as()
+                    .await?
+                    .expect("held event");
+            assert_eq!(event.0.as_deref(), Some("project_sender"));
+            assert_eq!(event.1.as_deref(), Some("session_sender"));
+            assert_eq!(event.2.as_deref(), Some("process_sender"));
+            let metadata: serde_json::Value = serde_json::from_str(&event.3)?;
+            assert_eq!(metadata["hold_id"], json!(held.item_id));
+            assert_eq!(metadata["to_process_id"], json!("process_assistant"));
+            assert_eq!(metadata["to_session_id"], json!("session_assistant"));
+            assert!(metadata.get("body").is_none(), "{metadata}");
+            assert!(!event.3.contains("held body"));
+
+            let sent: Option<String> = laravel::db::connection(database::APP_READ)?
+                .query(
+                    "select id from timeline_events
+                     where event_type = 'message.sent' and process_id = 'process_sender'
+                     limit 1",
+                )
+                .scalar()
+                .await?;
+            assert!(sent.is_none(), "a held message is not counted as sent");
+
+            // The active evaluator sees neither timer satisfied by the held
+            // mark, and both keep their pending ownership.
+            let taken = timers
+                .take_report_callbacks("process_assistant", None)
+                .await?;
+            assert!(taken.texts.is_empty(), "{:?}", taken.texts);
+            for timer in [&any, &all] {
+                let found = timers
+                    .list()
+                    .into_iter()
+                    .find(|held| held.id == timer.id)
+                    .expect("timer still pending");
+                assert_eq!(found.status, TimerStatus::Pending);
+                assert_eq!(found.owner_process_id.as_deref(), Some("process_assistant"));
+            }
+
+            // A backlog keeps holding after Focus ends, and binds the
+            // assistant route current at insert time.
+            inbox::set_focus("assistant", false).await?;
+            run_sql(
+                "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                   ('process_assistant_two', 'project_assistant', 'agent', 'Assistant Two', 'running', 'idle', '2026-12-01T00:01:00.000Z', '2026-12-01T00:01:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at) values
+                   ('session_assistant_two', 'project_assistant', 'process_assistant_two', 'codex', 'assistant', 'assistant', '2026-12-01T00:01:00.000Z')",
+            )
+            .await?;
+            let second = inbox::hold_direct(&sender, "backlog body")
+                .await?
+                .expect("backlog hold");
+            let second_event: (String, String) = laravel::db::connection(database::APP_READ)?
+                .query(
+                    "select json_extract(metadata, '$.to_process_id'),
+                       json_extract(metadata, '$.to_session_id')
+                     from timeline_events where id = ?",
+                )
+                .bind(&second.event_id)
+                .select_one_as()
+                .await?
+                .expect("backlog event");
+            assert_eq!(second_event.0, "process_assistant_two");
+            assert_eq!(second_event.1, "session_assistant_two");
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("direct hold");
+}
+
+/// A failed mark insert rolls the held row back; invalid, moved and revoked
+/// callers/projects fail closed with no row.
+#[tokio::test]
+async fn focus_direct_hold_rolls_back_and_rejects_stale_provenance() {
+    use patterm_server::bots::inbox;
+    use patterm_server::mcp::Caller;
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_sender', 'Sender', '/tmp/sender', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+                   ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+                 insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                   ('process_sender', 'project_sender', 'agent', 'Sender', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+                   ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, mcp_identity) values
+                   ('session_sender', 'project_sender', 'process_sender', 'codex', 'child', null, '2026-12-01T00:00:00.000Z', 'identity_sender'),
+                   ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', 'identity_assistant')",
+            )
+            .await?;
+            inbox::set_focus("assistant", true).await?;
+            let sender = Caller::resolve("identity_sender").await?;
+            laravel::db::connection(database::APP)?
+                .query(
+                    "create trigger fail_message_held before insert on timeline_events
+                     when new.event_type = 'message.held'
+                     begin select raise(abort, 'held mark refused'); end",
+                )
+                .statement()
+                .await?;
+            assert!(inbox::hold_direct(&sender, "rolled back").await.is_err());
+            let rows: i64 = laravel::db::connection(database::APP_READ)?
+                .query("select count(*) from assistant_inbox")
+                .scalar()
+                .await?
+                .unwrap_or(0);
+            assert_eq!(rows, 0, "the row and mark roll back together");
+            laravel::db::connection(database::APP)?
+                .query("drop trigger fail_message_held")
+                .statement()
+                .await?;
+
+            let mut wrong_project = sender.clone();
+            wrong_project.project_id = "project_missing".to_owned();
+            assert!(inbox::hold_direct(&wrong_project, "wrong project").await.is_err());
+            let mut moved = sender.clone();
+            moved.process_id = Some("process_old".to_owned());
+            assert!(inbox::hold_direct(&moved, "moved process").await.is_err());
+            let mut processless = sender.clone();
+            processless.process_id = None;
+            assert!(inbox::hold_direct(&processless, "no process").await.is_err());
+            let mut remote = sender.clone();
+            remote.process_id = Some("workstation:process_9".to_owned());
+            assert!(inbox::hold_direct(&remote, "remote").await.is_err());
+            let mut self_message = sender.clone();
+            self_message.session_id = "session_assistant".to_owned();
+            self_message.process_id = Some("process_assistant".to_owned());
+            self_message.project_id = "project_assistant".to_owned();
+            assert!(inbox::hold_direct(&self_message, "self").await.is_err());
+
+            run_sql("delete from projects where id = 'project_sender'").await?;
+            assert!(inbox::hold_direct(&sender, "revoked").await.is_err());
+            let rows: i64 = laravel::db::connection(database::APP_READ)?
+                .query("select count(*) from assistant_inbox")
+                .scalar()
+                .await?
+                .unwrap_or(0);
+            assert_eq!(rows, 0);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("rollback and provenance");
+}
+
 /// The assistant's message path refuses before any native work while Focus
 /// is active or the message is outside its limits; stay_quiet records its
 /// mark and resolves only its own finished notice.
@@ -4928,6 +5173,629 @@ async fn held_prompts_follow_only_the_acknowledged_same_thread() {
         .await
         .expect("submission owner");
     assert_eq!(submission_owner.as_deref(), Some("p_new"));
+}
+
+async fn save_helper_purview(project_ids: &[&str]) -> laravel::Result<()> {
+    use patterm_protocol::bots::BotPurview;
+    use patterm_server::bots::settings;
+
+    let current = settings::read().await?;
+    let assistant = current
+        .bots
+        .iter()
+        .find(|bot| bot.id == "assistant")
+        .cloned()
+        .expect("the assistant is configured");
+    let mut helper = current
+        .bots
+        .iter()
+        .find(|bot| bot.id == "helper")
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut helper = assistant.clone();
+            helper.id = "helper".to_owned();
+            helper.name = "Helper".to_owned();
+            helper
+        });
+    helper.enabled = true;
+    helper.focus = true;
+    helper.purview = BotPurview::Projects {
+        project_ids: project_ids.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    let mut bots = current.bots.clone();
+    if let Some(index) = bots.iter().position(|bot| bot.id == "helper") {
+        bots[index] = helper;
+    } else {
+        bots.push(helper);
+    }
+    settings::update(&json!({ "bots": bots })).await?;
+    Ok(())
+}
+
+async fn set_assistant_focus_capability(enabled: bool) -> laravel::Result<()> {
+    use patterm_server::bots::settings;
+    let current = settings::read().await?;
+    let mut value = serde_json::to_value(&current)?;
+    if let Some(bots) = value["bots"].as_array_mut() {
+        for bot in bots {
+            if bot["id"] == json!("assistant") {
+                bot["focus"] = json!(enabled);
+            }
+        }
+    }
+    settings::update(&value).await?;
+    Ok(())
+}
+
+/// A configured bot narrowed from projects A+B to A loses B from the scoped
+/// count, page and guarded dispatch payload after its rows are claimed.
+#[tokio::test]
+async fn focus_dispatch_rechecks_bot_purview_after_claim() {
+    use patterm_server::bots::inbox::{self, Input, Kind};
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+                   ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+                   ('process_helper', 'project_a', 'agent', 'Helper', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
+                   ('session_helper', 'project_a', 'process_helper', 'codex', 'bot', 'helper', '2026-12-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
+            )
+            .await?;
+            save_helper_purview(&["project_a", "project_b"]).await?;
+            inbox::set_focus("helper", true).await?;
+            let item = |scope: &str, body: &str| Input {
+                kind: Kind::AgentMessage,
+                source_process_id: None,
+                source_scope: scope.to_owned(),
+                title: String::new(),
+                body: body.to_owned(),
+                dedupe_key: Some(body.to_owned()),
+            };
+            assert!(
+                inbox::hold_for("helper", item("project:project_a", "project A body")).await?
+            );
+            assert!(
+                inbox::hold_for("helper", item("project:project_b", "project B body")).await?
+            );
+            let claim = inbox::claim("helper").await?.expect("claim");
+            let target = inbox::Target {
+                process_id: "process_helper".to_owned(),
+                session_id: "session_helper".to_owned(),
+            };
+            save_helper_purview(&["project_a"]).await?;
+            inbox::set_focus("helper", false).await?;
+
+            let listed = inbox::list("helper", None, 20, 0).await?;
+            assert_eq!(listed.total, 1);
+            assert_eq!(listed.items[0].source_scope.as_deref(), Some("project:project_a"));
+            let paged = inbox::list("helper", None, 1, 1).await?;
+            assert_eq!(paged.total, 1);
+            assert!(paged.items.is_empty());
+            let count_only = inbox::list("helper", None, 0, 0).await?;
+            assert_eq!(count_only.total, 1);
+            assert!(count_only.items.is_empty());
+
+            let payload = inbox::begin_dispatch("helper", &target, &claim.digest_id)
+                .await?
+                .expect("dispatch payload");
+            assert_eq!(payload.session_id, "session_helper");
+            assert_eq!(payload.items.len(), 1);
+            assert_eq!(payload.items[0].source_scope.as_deref(), Some("project:project_a"));
+            assert_eq!(payload.items[0].body, "project A body");
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("purview narrowing");
+}
+
+/// A capability revocation after the consent read cannot admit an empty
+/// backlog, while an existing backlog still holds as the intentional
+/// exception.
+#[tokio::test]
+async fn focus_hold_rechecks_capability_in_the_writer() {
+    use patterm_server::bots::inbox::{self, Input, Kind};
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+            )
+            .await?;
+            let item = |body: &str, key: &str| Input {
+                kind: Kind::AgentMessage,
+                source_process_id: None,
+                source_scope: "project:project_a".to_owned(),
+                title: String::new(),
+                body: body.to_owned(),
+                dedupe_key: Some(key.to_owned()),
+            };
+            inbox::set_focus("assistant", true).await?;
+            assert!(inbox::hold_for("assistant", item("first", "first")).await?);
+            set_assistant_focus_capability(false).await?;
+            assert!(
+                inbox::hold_for("assistant", item("backlog", "backlog")).await?,
+                "an existing backlog is the intentional exception"
+            );
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            inbox::confirm("assistant", &claim.digest_id, inbox::Delivery::Delivered).await?;
+            assert!(
+                !inbox::hold_for("assistant", item("empty", "empty")).await?,
+                "an empty backlog with capability revoked does not admit"
+            );
+            set_assistant_focus_capability(true).await?;
+            assert!(inbox::hold_for("assistant", item("allowed", "allowed")).await?);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("capability guard");
+}
+
+/// Focus controls are limited to the owner and the bot itself, require the
+/// bot's capability when enabling, still allow turning off after a
+/// capability change, and stay unexposed in this gated pin.
+#[tokio::test]
+async fn focus_control_requires_owner_or_self_and_capability() {
+    use patterm_server::bots::inbox::{self, FocusAuthority};
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            set_assistant_focus_capability(false).await?;
+            assert!(
+                inbox::set_focus_as("assistant", true, FocusAuthority::Owner)
+                    .await
+                    .is_err(),
+                "enabling needs the bot's Focus capability"
+            );
+            assert!(!inbox::focus("assistant").await?.enabled);
+
+            set_assistant_focus_capability(true).await?;
+            assert!(
+                inbox::set_focus_as("assistant", true, FocusAuthority::Owner)
+                    .await?
+                    .enabled
+            );
+            assert!(
+                !inbox::set_focus_as("assistant", false, FocusAuthority::Assistant("assistant"))
+                    .await?
+                    .enabled
+            );
+            assert!(
+                inbox::set_focus_as("assistant", true, FocusAuthority::Bot("helper"))
+                    .await
+                    .is_err(),
+                "a different bot cannot change the assistant"
+            );
+
+            save_helper_purview(&["project_a"]).await?;
+            assert!(
+                inbox::set_focus_as("helper", true, FocusAuthority::Assistant("assistant"))
+                    .await
+                    .is_err(),
+                "the assistant is not the owner of another bot"
+            );
+            assert!(
+                inbox::set_focus_as("helper", true, FocusAuthority::Bot("helper"))
+                    .await?
+                    .enabled
+            );
+            assert!(
+                !inbox::set_focus_as("helper", false, FocusAuthority::Owner)
+                    .await?
+                    .enabled
+            );
+
+            inbox::set_focus_as("assistant", true, FocusAuthority::Owner).await?;
+            set_assistant_focus_capability(false).await?;
+            assert!(
+                !inbox::set_focus_as("assistant", false, FocusAuthority::Owner)
+                    .await?
+                    .enabled,
+                "turning off is allowed after capability is revoked"
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("Focus controls");
+}
+
+/// An empty string is a valid pending dedupe key, so recovery must fold a
+/// newer repeat under it rather than trip the pending unique index.
+#[tokio::test]
+async fn focus_inbox_empty_dedupe_key_recovers() {
+    use patterm_server::bots::inbox::{self, Input, Kind};
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+            )
+            .await?;
+            inbox::set_focus("assistant", true).await?;
+            let item = |body: &str| Input {
+                kind: Kind::AgentMessage,
+                source_process_id: None,
+                source_scope: "project:project_a".to_owned(),
+                title: String::new(),
+                body: body.to_owned(),
+                dedupe_key: Some(String::new()),
+            };
+            assert!(inbox::hold_for("assistant", item("old")).await?);
+            inbox::claim("assistant").await?.expect("claim");
+            assert!(inbox::hold_for("assistant", item("newer")).await?);
+            let recovered = inbox::recover().await?;
+            assert_eq!(recovered.released, 1);
+            let waiting = inbox::list("assistant", None, 20, 0).await?;
+            assert_eq!(waiting.total, 1);
+            assert_eq!(waiting.items[0].occurrences, 2);
+            assert_eq!(waiting.items[0].body, "newer");
+            assert!(waiting.items[0].digest_id.is_none());
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("empty dedupe recovery");
+}
+
+/// The Focus inbox keeps scope with each item, dedupes only within one
+/// scope, releases a pre-dispatch claim, and settles an interrupted dispatch
+/// as uncertain rather than sending it again.
+#[tokio::test]
+async fn focus_inbox_state_claims_and_recovery() {
+    use patterm_server::bots::inbox::{self, Delivery, Input, Kind};
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+                   ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+                   ('project_c', 'C', '/tmp/c', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+                   ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+                   ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
+                   ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
+            )
+            .await?;
+            let target = inbox::Target {
+                process_id: "process_assistant".to_owned(),
+                session_id: "session_assistant".to_owned(),
+            };
+            let raw = || async {
+                let count: Option<i64> = laravel::db::connection(database::APP_READ)?
+                    .query(
+                        "select count(*) from assistant_inbox
+                         where bot_id = 'assistant' and delivered_at is null",
+                    )
+                    .scalar()
+                    .await?;
+                Ok::<_, laravel::Error>(count.unwrap_or(0))
+            };
+            assert!(!inbox::focus("assistant").await?.enabled);
+            inbox::set_focus("assistant", true).await?;
+            assert!(inbox::focus("assistant").await?.enabled);
+
+            let item = |scope: &str, body: &str, key: &str| Input {
+                kind: Kind::AgentMessage,
+                source_process_id: Some("process_sender".to_owned()),
+                source_scope: scope.to_owned(),
+                title: "Message".to_owned(),
+                body: body.to_owned(),
+                dedupe_key: Some(key.to_owned()),
+            };
+            assert!(
+                inbox::hold_for("assistant", item("project:project_a", "first", "shared")).await?
+            );
+            assert!(
+                inbox::hold_for("assistant", item("project:project_a", "second", "shared")).await?
+            );
+            assert!(
+                inbox::hold_for("assistant", item("project:project_b", "other", "shared")).await?
+            );
+            assert!(
+                inbox::hold_for("assistant", item("project:project_c", "third", "third")).await?
+            );
+            assert!(
+                inbox::hold_for("assistant", item("project:missing", "gone", "missing"))
+                    .await
+                    .is_err(),
+                "a missing project scope fails closed"
+            );
+            assert_eq!(raw().await?, 3);
+
+            // Revocation before claim drops C from the scoped count/page.
+            run_sql("delete from projects where id = 'project_c'").await?;
+            let listed = inbox::list("assistant", None, 20, 0).await?;
+            assert_eq!(listed.total, 2);
+            assert_eq!(
+                listed.items[0].source_scope.as_deref(),
+                Some("project:project_a")
+            );
+            assert_eq!(listed.items[0].occurrences, 2, "same-scope repeats coalesce");
+            assert_eq!(
+                listed.items[1].source_scope.as_deref(),
+                Some("project:project_b")
+            );
+            assert_ne!(listed.items[0].id, listed.items[1].id, "scopes dedupe apart");
+
+            let paged = inbox::list("assistant", None, 1, 1).await?;
+            assert_eq!(paged.total, 2);
+            assert_eq!(paged.items.len(), 1, "the page is bounded after filtering");
+            assert_eq!(raw().await?, 3, "raw rows remain");
+
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            assert!(!claim.digest_id.is_empty());
+            // Revocation after claim: the digest page hides B, and dispatch
+            // later deletes it from the same claim.
+            run_sql("delete from projects where id = 'project_b'").await?;
+            let revoked = inbox::list("assistant", None, 20, 0).await?;
+            assert_eq!(revoked.total, 1, "only A remains in purview");
+            let digest_page = inbox::list("assistant", Some(&claim.digest_id), 20, 0).await?;
+            assert_eq!(digest_page.total, 1);
+            assert!(
+                inbox::claim("assistant").await?.is_none(),
+                "one in-flight digest at a time"
+            );
+            // The fence is bound to this exact live session. An arbitrary
+            // process, an older session, a session without the host's
+            // acknowledgement, and a newer session that is not running are
+            // all refused without starting the digest.
+            let wrong_process = inbox::Target {
+                process_id: "process_other".to_owned(),
+                session_id: "session_assistant".to_owned(),
+            };
+            assert!(
+                inbox::begin_dispatch("assistant", &wrong_process, &claim.digest_id)
+                    .await?
+                    .is_none()
+            );
+            let wrong_session = inbox::Target {
+                process_id: "process_assistant".to_owned(),
+                session_id: "session_other".to_owned(),
+            };
+            assert!(
+                inbox::begin_dispatch("assistant", &wrong_session, &claim.digest_id)
+                    .await?
+                    .is_none()
+            );
+            run_sql(
+                "insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+                   ('process_older', 'project_assistant', 'agent', 'Older', 'running', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z'),
+                   ('process_newer', 'project_assistant', 'agent', 'Newer', 'exited', '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
+                   ('session_older', 'project_assistant', 'process_older', 'codex', 'assistant', 'assistant', '2026-11-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}'),
+                   ('session_newer', 'project_assistant', 'process_newer', 'codex', 'assistant', 'assistant', '2026-12-02T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
+            )
+            .await?;
+            let older = inbox::Target {
+                process_id: "process_older".to_owned(),
+                session_id: "session_older".to_owned(),
+            };
+            assert!(
+                inbox::begin_dispatch("assistant", &older, &claim.digest_id)
+                    .await?
+                    .is_none(),
+                "an older live session is not the current route"
+            );
+            run_sql(
+                "update sessions set runtime_state = '{}' where id = 'session_assistant'",
+            )
+            .await?;
+            assert!(
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                    .await?
+                    .is_none(),
+                "a session without the host acknowledgement is not admitted"
+            );
+            run_sql(
+                "update sessions set runtime_state = '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-02T00:00:00.000Z\"}' where id = 'session_assistant'",
+            )
+            .await?;
+            assert!(
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                    .await?
+                    .is_none(),
+                "a still-hibernated session is not admitted"
+            );
+            run_sql(
+                "update sessions set runtime_state = '{\"hostKind\":\"harness\"}' where id = 'session_assistant'",
+            )
+            .await?;
+            // Focus turning on between claim and dispatch blocks admission
+            // without starting the digest.
+            assert!(
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                    .await?
+                    .is_none()
+            );
+            inbox::set_focus("assistant", false).await?;
+            let digest = inbox::list("assistant", Some(&claim.digest_id), 20, 0).await?;
+            assert_eq!(digest.total, 1, "the revoked row is absent from the digest page");
+            assert_eq!(
+                digest.items[0].source_scope.as_deref(),
+                Some("project:project_a")
+            );
+
+            // A scoped repeat arrives while the old item is claimed. Recovery
+            // folds it through release, and the backlog exception still
+            // admits it with Focus off.
+            assert!(
+                inbox::hold_for("assistant", item("project:project_a", "newer", "shared")).await?
+            );
+            let recovered = inbox::recover().await?;
+            assert_eq!(recovered.released, 3);
+            assert_eq!(raw().await?, 3);
+            let waiting = inbox::list("assistant", None, 20, 0).await?;
+            assert_eq!(waiting.total, 1);
+            assert_eq!(waiting.items[0].occurrences, 3);
+            assert_eq!(waiting.items[0].body, "newer");
+            assert!(waiting.items[0].digest_id.is_none());
+            assert!(waiting.items[0].dispatch_started_at.is_none());
+            assert!(waiting.items[0].delivery.is_none());
+
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            let payload = inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                .await?
+                .expect("dispatch payload");
+            assert_eq!(payload.session_id, "session_assistant");
+            assert_eq!(payload.items.len(), 1);
+            assert_eq!(
+                payload.items[0].source_scope.as_deref(),
+                Some("project:project_a")
+            );
+            assert!(payload.items[0].dispatch_started_at.is_some());
+            assert!(payload.items[0].delivery.is_none());
+            assert!(
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                    .await?
+                    .is_none(),
+                "a second start marker is refused"
+            );
+            let recovered = inbox::recover().await?;
+            assert_eq!(recovered.uncertain, 1);
+            assert!(
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                    .await?
+                    .is_none(),
+                "a settled uncertain digest is not dispatchable"
+            );
+
+            // An explicit uncertain is settled too.
+            inbox::set_focus("assistant", true).await?;
+            assert!(
+                inbox::hold_for("assistant", item("project:project_a", "explicit", "explicit"))
+                    .await?
+            );
+            inbox::set_focus("assistant", false).await?;
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            assert!(
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                    .await?
+                    .is_some()
+            );
+            inbox::confirm("assistant", &claim.digest_id, Delivery::Uncertain).await?;
+            let recovered = inbox::recover().await?;
+            assert_eq!(recovered.uncertain, 0);
+            assert!(
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                    .await?
+                    .is_none()
+            );
+
+            // A definitive refusal releases the claim and clears its marker.
+            inbox::set_focus("assistant", true).await?;
+            assert!(
+                inbox::hold_for("assistant", item("project:project_a", "retry", "retry")).await?
+            );
+            inbox::set_focus("assistant", false).await?;
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            assert!(
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                    .await?
+                    .is_some()
+            );
+            assert_eq!(inbox::release("assistant", &claim.digest_id).await?, 1);
+            let claim = inbox::claim("assistant").await?.expect("reclaim");
+            assert!(
+                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
+                    .await?
+                    .is_some(),
+                "release cleared the dispatch marker"
+            );
+            inbox::release("assistant", &claim.digest_id).await?;
+
+            inbox::set_focus("assistant", false).await?;
+            assert!(!inbox::focus("assistant").await?.enabled);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("Focus inbox");
+}
+
+/// The server's OpenCode pending-prompt table keeps ordinary tracked text
+/// but never a Focus body: the host sends no tracked entry for a relayed
+/// Focus prompt, and an empty list clears an older mirror.
+#[tokio::test]
+async fn opencode_pending_prompts_keep_only_ordinary_mirrors() {
+    use patterm_server::agents::opencode;
+
+    let server = server(None).await;
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "insert into projects (id, name, path, created_at, updated_at, kind) values
+                   ('project_opencode', 'OpenCode', '/tmp/opencode', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+                   ('process_opencode', 'project_opencode', 'agent', 'OpenCode', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, started_at, resume_id) values
+                   ('session_opencode', 'project_opencode', 'process_opencode', 'opencode', 'child', '2026-12-01T00:00:00.000Z', 'native_opencode')",
+            )
+            .await?;
+            let ordinary = json!([
+                {
+                    "message_id": "msg_pending",
+                    "text": "ordinary pending body",
+                    "files": 0,
+                    "state": "pending",
+                    "created_at": "2026-12-01T00:00:00.000Z",
+                },
+                {
+                    "message_id": "msg_uncertain",
+                    "text": "ordinary uncertain body",
+                    "files": 1,
+                    "state": "uncertain",
+                    "created_at": "2026-12-01T00:00:01.000Z",
+                },
+            ]);
+            opencode::save("session_opencode", ordinary.clone()).await?;
+            let restored = opencode::tracked("native_opencode").await?;
+            assert_eq!(restored.len(), 2);
+            assert_eq!(restored[0].message_id, "msg_pending");
+            assert_eq!(restored[0].text, "ordinary pending body");
+            assert_eq!(restored[1].message_id, "msg_uncertain");
+            assert_eq!(restored[1].text, "ordinary uncertain body");
+
+            // A Focus prompt reports no tracked entry of its own, so the
+            // host's saved list is the same ordinary set, not an empty
+            // replacement. Saving it must keep both ordinary mirrors and
+            // drop a historical leaked Focus body.
+            run_sql(
+                "insert into opencode_pending_prompts
+                   (session_id, message_id, process_id, text, files, state, created_at)
+                 values ('native_opencode', 'msg_leaked', 'process_opencode',
+                   'scoped focus body', 0, 'pending', '2026-12-01T00:00:02.000Z')",
+            )
+            .await?;
+            opencode::save("session_opencode", ordinary).await?;
+            let restored = opencode::tracked("native_opencode").await?;
+            assert_eq!(restored.len(), 2);
+            assert_eq!(restored[0].message_id, "msg_pending");
+            assert_eq!(restored[1].message_id, "msg_uncertain");
+            let leaked: Option<String> = laravel::db::connection(database::APP_READ)?
+                .query("select text from opencode_pending_prompts where text like '%focus%'")
+                .scalar()
+                .await?;
+            assert!(leaked.is_none());
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("OpenCode mirrors");
 }
 
 /// Status labels as Settings and an agent's menu use them, and keyword

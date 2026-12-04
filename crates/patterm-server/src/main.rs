@@ -711,6 +711,14 @@ async fn start_terminals(
                 );
             }
             laravel::task::spawn(frames::consume(terminals, sockets, host_frames));
+            let recovered = patterm_server::bots::inbox::recover().await?;
+            if recovered.released > 0 || recovered.uncertain > 0 {
+                tracing::info!(
+                    released = recovered.released,
+                    uncertain = recovered.uncertain,
+                    "recovered interrupted Focus claims"
+                );
+            }
             // Timers start once processes are reconciled, so restored
             // watchers see them as they are, and overdue ones fire now.
             let timers = laravel::resolve::<Timers>().await?;

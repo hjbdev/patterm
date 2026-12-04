@@ -158,6 +158,67 @@ async fn count(connection: &mut SqliteConnection, text: &str) -> anyhow::Result<
     Ok(u64::try_from(count).unwrap_or(0))
 }
 
+/// The report expectation that proves the staged assistant_inbox
+/// AUTOINCREMENT high-water reached at least the source's.
+pub const ASSISTANT_INBOX_SEQUENCE_EXPECTATION: &str =
+    "assistant_inbox sequence at or above the source high-water";
+
+/// The source's assistant_inbox AUTOINCREMENT high-water. The table may be
+/// empty; sqlite_sequence still carries a deleted high row. A source without
+/// sqlite_sequence reports zero.
+pub async fn assistant_inbox_sequence(source: &mut SqliteConnection) -> anyhow::Result<i64> {
+    let sequence = sqlx::query_scalar::<_, i64>(
+        "select seq from sqlite_sequence where name = 'assistant_inbox'",
+    )
+    .fetch_optional(&mut *source)
+    .await;
+    match sequence {
+        Ok(seq) => Ok(seq.unwrap_or(0)),
+        Err(error) if error.to_string().contains("no such table") => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Hard Focus-source checks shared by fresh staging and authenticated reuse.
+/// They run before any copy or publication and return sanitised, count-only
+/// diagnostics.
+pub async fn focus_problems(source: &mut SqliteConnection) -> anyhow::Result<Vec<String>> {
+    let present = tables(source).await?;
+    let mut problems = Vec::new();
+    if present.contains_key("assistant_inbox") {
+        let ambiguous = count(
+            source,
+            "select count(*) from assistant_inbox
+             where digest_id is not null and delivered_at is null",
+        )
+        .await?;
+        if ambiguous > 0 {
+            problems.push(format!(
+                "assistant_inbox has {ambiguous} in-flight claim(s) with a digest_id but no delivered_at; \
+                 their delivery is ambiguous. Refusing to drop, requeue or map them: resolve the delivery \
+                 while preserving the original source"
+            ));
+        }
+    }
+    if present.contains_key("integrated_held_prompts") {
+        let focused = count(
+            source,
+            "select count(*) from integrated_held_prompts
+             where json_valid(payload)
+               and json_extract(payload, '$.focusDigestId') is not null",
+        )
+        .await?;
+        if focused > 0 {
+            problems.push(format!(
+                "integrated_held_prompts has {focused} legacy Focus marker(s) carrying focusDigestId; \
+                 their placeholder text cannot be drained as an ordinary prompt without losing its scope. \
+                 Refusing to import them while preserving the original source"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
 /// Checks every source table and column against the manifest and the Rust
 /// schema, before anything is copied.
 pub async fn preflight(
@@ -166,13 +227,13 @@ pub async fn preflight(
 ) -> anyhow::Result<Plan> {
     let source_tables = tables(source).await?;
     let target_tables = tables(target).await?;
+    let mut problems = focus_problems(source).await?;
     let mut plan = Plan {
         copies: Vec::new(),
         seams: Vec::new(),
         outcomes: Vec::new(),
     };
     let mut unknown = Vec::new();
-    let mut problems = Vec::new();
     for (table, &without_rowid) in &source_tables {
         let Some(disposition) = manifest::table(table) else {
             unknown.push(table.clone());
@@ -385,6 +446,7 @@ impl<'a> Import<'a> {
                 .await
                 .with_context(|| format!("copying {}", copy.table))?;
         }
+        self.restore_assistant_inbox_sequence().await?;
         self.restore_context_revisions().await?;
         self.count_kept().await?;
         self.checkpoint(true).await?;
@@ -646,6 +708,53 @@ impl<'a> Import<'a> {
                 .execute(target)
                 .await?;
         }
+        Ok(())
+    }
+
+    /// The staging schema is rebuilt, so `sqlite_sequence` starts from the
+    /// migration's inserts. Carry the source's assistant_inbox high-water
+    /// explicitly: an empty table or deleted high rows still reserves their
+    /// old AUTOINCREMENT identities.
+    async fn restore_assistant_inbox_sequence(&mut self) -> anyhow::Result<()> {
+        let source = assistant_inbox_sequence(&mut *self.source).await?;
+        patterm_staging::check_free(&self.database(), self.reserve, WRITE_HEADROOM)?;
+        let target = self.target().await?;
+        let mut tx = target.begin().await?;
+        let existing: Option<i64> =
+            sqlx::query_scalar("select seq from sqlite_sequence where name = 'assistant_inbox'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let desired = source.max(existing.unwrap_or(0));
+        if desired > 0 {
+            let updated =
+                sqlx::query("update sqlite_sequence set seq = ? where name = 'assistant_inbox'")
+                    .bind(desired)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            if updated == 0 {
+                sqlx::query(
+                    "insert into sqlite_sequence (name, seq) values ('assistant_inbox', ?)",
+                )
+                .bind(desired)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        let target = self.target().await?;
+        let actual: Option<i64> =
+            sqlx::query_scalar("select seq from sqlite_sequence where name = 'assistant_inbox'")
+                .fetch_optional(&mut *target)
+                .await?;
+        let actual = actual.unwrap_or(0);
+        let expected = u64::try_from(source.max(0)).unwrap_or(0);
+        let actual = u64::try_from(actual.max(0)).unwrap_or(0);
+        self.report.expected_vs_actual.push(Expectation {
+            what: ASSISTANT_INBOX_SEQUENCE_EXPECTATION.into(),
+            expected,
+            actual: actual.min(expected),
+        });
         Ok(())
     }
 
