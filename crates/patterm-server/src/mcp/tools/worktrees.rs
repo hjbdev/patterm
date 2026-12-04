@@ -1,15 +1,14 @@
 //! Worktrees and their diffs.
 
-use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::diffs::DiffScope;
 use patterm_protocol::worktrees::{CreateWorktree, LinkWorktree, WorktreeList};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::diffs::Diffs;
 use crate::mcp::{Call, Registry};
-use crate::session_worktrees::{self, ContextActor};
+use crate::session_worktrees;
 use crate::timeline::{Actor, ActorKind};
 use crate::worktrees;
 
@@ -48,25 +47,6 @@ pub fn register(registry: &mut Registry) {
         )
         .destructive()
         .handle(abandon);
-    registry
-        .tool(
-            "worktree_attach",
-            "worktree",
-            "Link a project worktree to a session so it is listed with that session and its diff can be reviewed. Agents may omit session_id for their own session. Repeated attachment is idempotent; a session links at most 10 worktrees. worktree_create and worktree_link already link the worktree to the calling agent.",
-        )
-        .usage(crate::context::operations::NOTES)
-        .changes(&[ChangeTopic::Context])
-        .handle(async |call: Call, args: Attach| attach(call, args, false).await);
-    registry
-        .tool(
-            "worktree_detach",
-            "worktree",
-            "Unlink a worktree from a session without changing its files, branch, or project registration. Agents may omit session_id for their own session. A session's own working directory cannot be detached.",
-        )
-        .usage(crate::context::operations::NOTES)
-        .destructive()
-        .changes(&[ChangeTopic::Context])
-        .handle(async |call: Call, args: Attach| attach(call, args, true).await);
     registry
         .tool(
             "diff_current",
@@ -183,17 +163,6 @@ struct Abandon {
     #[schemars(extend("x-nullable" = true, "default" = null))]
     #[allow(dead_code)]
     actor_id: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Attach {
-    #[schemars(length(min = 1, max = 200))]
-    project_id: Option<String>,
-    #[schemars(length(min = 1, max = 200))]
-    worktree_id: String,
-    #[schemars(length(min = 1, max = 200))]
-    session_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
@@ -317,21 +286,6 @@ async fn abandon(call: Call, args: Abandon) -> laravel::Result<Value> {
     Ok(serde_json::to_value(
         worktrees::abandon(&worktree_id, &agent(&call)).await?,
     )?)
-}
-
-async fn attach(call: Call, args: Attach, detach: bool) -> laravel::Result<Value> {
-    let actor = ContextActor::of(&call.caller, args.project_id.as_deref()).await?;
-    let Some(session_id) = args.session_id.or_else(|| actor.session_id.clone()) else {
-        return Err(crate::mcp::refused(
-            "session_id is required for owner requests",
-        ));
-    };
-    let attachment = if detach {
-        session_worktrees::detach(&actor, &args.worktree_id, &session_id).await?
-    } else {
-        session_worktrees::attach(&actor, &args.worktree_id, &session_id).await?
-    };
-    Ok(json!(attachment))
 }
 
 async fn worktree(call: &Call, worktree_id: Option<&str>) -> laravel::Result<String> {

@@ -276,6 +276,8 @@ pub async fn remove(
         .await?;
     db::transaction(async |_| {
         crate::processes::record_id_high_water().await?;
+        // Search rows don't cascade with the project.
+        crate::search::forget_project(project_id).await?;
         db::connection(APP)?
             .query("delete from projects where id = ?")
             .bind(project_id)

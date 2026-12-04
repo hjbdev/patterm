@@ -30,9 +30,9 @@ pub struct MemoryUpdate {
     pub changes: Option<String>,
     pub full: bool,
     /// The whole current memory, for an agent whose context lost earlier
-    /// updates in compaction (Claude's hook leaves it again then). Present
-    /// whenever `changes` is; the same text when `full`.
-    pub snapshot: Option<String>,
+    /// updates, such as in compaction or a reconnect, even when nothing
+    /// changed. The same text as `changes` when `full`.
+    pub snapshot: String,
 }
 
 #[derive(Clone, Copy)]
@@ -119,9 +119,8 @@ impl MemoryPush {
         };
         let full = changes.is_some() && current.full;
         let snapshot = match &changes {
-            None => None,
-            Some(changes) if full => Some(changes.clone()),
-            Some(_) => Some(pushed(&caller, None).await.map_err(|e| e.to_string())?.text),
+            Some(changes) if full => changes.clone(),
+            _ => pushed(&caller, None).await.map_err(|e| e.to_string())?.text,
         };
         send(MemoryUpdate {
             changes,

@@ -150,6 +150,12 @@ operations! {
     ReferenceUpdate, reference_update, |tool| tool;
     "reference_detach", "reference", "reference detach within the caller's project.",
     ReferenceDetach, reference_detach, |tool| tool.destructive();
+    "worktree_attach", "worktree",
+    "Link a project worktree to a session so it is listed with that session and its diff can be reviewed. Agents may omit session_id for their own session. Repeated attachment is idempotent; a session links at most 10 worktrees. worktree_create and worktree_link already link the worktree to the calling agent.",
+    WorktreeAttach, worktree_attach, |tool| tool;
+    "worktree_detach", "worktree",
+    "Unlink a worktree from a session without changing its files, branch, or project registration. Agents may omit session_id for their own session. A session's own working directory cannot be detached.",
+    WorktreeAttach, worktree_detach, |tool| tool.destructive();
     "session_context", "session",
     "Read an agent session's worktrees (its own working directory first, then up to 10 linked worktrees, unpaginated), plus paginated assigned todos, attached scratchpads, and external references.",
     SessionContextArgs, session_context, |tool| tool.reads();
@@ -606,6 +612,17 @@ struct ReferenceDetach {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct WorktreeAttach {
+    #[schemars(length(min = 1, max = 200))]
+    project_id: Option<String>,
+    #[schemars(length(min = 1, max = 200))]
+    worktree_id: String,
+    #[schemars(length(min = 1, max = 200))]
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SessionContextArgs {
     #[schemars(length(min = 1, max = 200))]
     project_id: Option<String>,
@@ -965,6 +982,20 @@ async fn reference_detach(actor: &ContextActor, args: ReferenceDetach) -> larave
     let target_id = target(actor, args.target_type, args.target_id)?;
     Ok(serde_json::to_value(
         references::detach(actor, args.target_type, &target_id, &args.reference_id).await?,
+    )?)
+}
+
+async fn worktree_attach(actor: &ContextActor, args: WorktreeAttach) -> laravel::Result<Value> {
+    let session_id = session(actor, args.session_id)?;
+    Ok(serde_json::to_value(
+        session_worktrees::attach(actor, &args.worktree_id, &session_id).await?,
+    )?)
+}
+
+async fn worktree_detach(actor: &ContextActor, args: WorktreeAttach) -> laravel::Result<Value> {
+    let session_id = session(actor, args.session_id)?;
+    Ok(serde_json::to_value(
+        session_worktrees::detach(actor, &args.worktree_id, &session_id).await?,
     )?)
 }
 

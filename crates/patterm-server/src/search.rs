@@ -198,6 +198,25 @@ pub async fn ensure_index() -> laravel::Result<bool> {
     Ok(true)
 }
 
+/// Drops a removed project's rows, which don't cascade with it.
+pub async fn forget_project(project_id: &str) -> laravel::Result<()> {
+    let connection = db::connection(APP)?;
+    connection
+        .query(
+            "delete from app_artifacts_fts_rows where fts_rowid in
+               (select rowid from app_artifacts_fts where project_id = ?)",
+        )
+        .bind(project_id)
+        .statement()
+        .await?;
+    connection
+        .query("delete from app_artifacts_fts where project_id = ?")
+        .bind(project_id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// Indexes every session and timeline event afresh, in one transaction.
 pub async fn rebuild_index() -> laravel::Result<()> {
     db::transaction(async |_| {
@@ -320,15 +339,24 @@ struct SessionRow {
 }
 
 async fn session_artifacts(session_id: Option<&str>) -> laravel::Result<Vec<Artifact>> {
-    let rows = db::connection(APP)?
-        .query(
-            "select id, project_id, harness, session_role, cwd, last_title from sessions
-             where ? is null or id = ?",
-        )
-        .bind(session_id)
-        .bind(session_id)
-        .select_as::<SessionRow>()
-        .await?;
+    let connection = db::connection(APP)?;
+    let rows =
+        match session_id {
+            Some(id) => connection
+                .query(
+                    "select id, project_id, harness, session_role, cwd, last_title from sessions
+                     where id = ?",
+                )
+                .bind(id)
+                .select_as::<SessionRow>()
+                .await?,
+            None => connection
+                .query(
+                    "select id, project_id, harness, session_role, cwd, last_title from sessions",
+                )
+                .select_as::<SessionRow>()
+                .await?,
+        };
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -372,15 +400,26 @@ struct TimelineRow {
 }
 
 async fn timeline_artifacts(event_id: Option<&str>) -> laravel::Result<Vec<Artifact>> {
-    let rows = db::connection(APP)?
-        .query(
-            "select id, event_type, project_id, actor_type, metadata from timeline_events
-             where ? is null or id = ?",
-        )
-        .bind(event_id)
-        .bind(event_id)
-        .select_as::<TimelineRow>()
-        .await?;
+    // One event is looked up by its key; a static either-or query would
+    // scan the whole timeline.
+    let connection = db::connection(APP)?;
+    let rows =
+        match event_id {
+            Some(id) => connection
+                .query(
+                    "select id, event_type, project_id, actor_type, metadata from timeline_events
+                     where id = ?",
+                )
+                .bind(id)
+                .select_as::<TimelineRow>()
+                .await?,
+            None => connection
+                .query(
+                    "select id, event_type, project_id, actor_type, metadata from timeline_events",
+                )
+                .select_as::<TimelineRow>()
+                .await?,
+        };
     Ok(rows
         .into_iter()
         .map(|row| {

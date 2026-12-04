@@ -14,7 +14,7 @@ const CONTEXT_OPERATIONS = new Set([
   'scratchpad_create', 'scratchpad_list', 'scratchpad_get', 'scratchpad_update', 'scratchpad_append', 'scratchpad_delete',
   'scratchpad_attach', 'scratchpad_detach',
   'reference_attach', 'reference_list', 'reference_update', 'reference_detach',
-  'session_context', 'store_decision', 'list_decisions'
+  'worktree_attach', 'worktree_detach', 'session_context', 'store_decision', 'list_decisions'
 ]);
 
 // A context operation in a project. A paired host's project, whose ID
