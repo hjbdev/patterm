@@ -13,7 +13,7 @@ pub(crate) const TOOL_INPUT_CAP: usize = 8_192;
 pub(crate) const TOOL_OUTPUT_CAP: usize = 16_384;
 pub(crate) const MESSAGE_TEXT_CAP: usize = 128_000;
 
-const REDACTED: &str = "[REDACTED]";
+pub(crate) const REDACTED: &str = "[REDACTED]";
 /// TypeScript clips a provider's learned session title at this many UTF-16
 /// units, then normalises it before storing the result.
 pub(crate) const LEARNED_TITLE_CAP: usize = 500;
@@ -128,10 +128,87 @@ impl Redactor {
             .any(|(pattern, _)| pattern.is_match(text).unwrap_or(true))
     }
 
+    fn patterns_match_unkept(&self, text: &str) -> bool {
+        PATTERNS
+            .iter()
+            .filter(|(_, keeps)| !keeps)
+            .any(|(pattern, _)| pattern.is_match(text).unwrap_or(true))
+    }
+
     fn known(&self) -> std::sync::RwLockReadGuard<'_, Vec<String>> {
         self.known
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether any pattern match overlaps a known value occurrence. Used on
+    /// untouched source before known replacement can break the pattern.
+    pub(crate) fn patterns_overlap_known(&self, text: &str) -> bool {
+        let known = self.known();
+        if known.is_empty() {
+            return false;
+        }
+        let mut spans = Vec::new();
+        for value in known.iter() {
+            let mut at = 0;
+            while at < text.len() {
+                let Some(found) = text[at..].find(value) else {
+                    break;
+                };
+                let start = at + found;
+                spans.push((start, start + value.len()));
+                if spans.len() > 4_096 {
+                    // Too much overlap to reason about cheaply: withhold.
+                    return true;
+                }
+                at = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        for (pattern, _) in PATTERNS.iter().filter(|(_, keeps)| !keeps) {
+            for found in pattern.find_iter(text) {
+                let Ok(found) = found else {
+                    return true;
+                };
+                if spans
+                    .iter()
+                    .any(|(start, end)| *start < found.end() && found.start() < *end)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Native import redaction. Before known values can break a credential
+    /// pattern, scan the untouched raw and control-cleaned text. A pattern
+    /// only present after cleaning, or one overlapping a known value, is
+    /// withheld whole. Normal pattern-only redaction is unchanged.
+    pub(crate) fn redact_native(&self, input: Option<&str>, cap: usize) -> Redacted {
+        let Some(raw) = input else {
+            return self.redact_and_cap(None, cap);
+        };
+        let clean = crate::prose::clean(raw);
+        let raw_hit = self.patterns_match(raw);
+        let clean_hit = self.patterns_match(&clean);
+        if (!raw_hit && clean_hit)
+            || self.patterns_overlap_known(raw)
+            || self.patterns_overlap_known(&clean)
+        {
+            return Redacted {
+                text: REDACTED.to_owned(),
+                count: 1,
+            };
+        }
+        let redacted = self.redact_and_cap(Some(raw), cap);
+        if self.patterns_match_unkept(&redacted.text) {
+            Redacted {
+                text: REDACTED.to_owned(),
+                count: redacted.count + 1,
+            }
+        } else {
+            redacted
+        }
     }
 
     pub(crate) fn redact(&self, input: Option<&str>) -> Redacted {
@@ -251,6 +328,41 @@ mod tests {
     #[test]
     fn every_pattern_compiles() {
         assert_eq!(PATTERNS.len(), 7);
+    }
+
+    #[test]
+    fn native_redaction_scans_before_known_substitution() {
+        let prefix = format!("{}-", "sk");
+        let known = Redactor::default();
+        known.use_known_values(&["FixtureVaultSegment".into()]);
+        let contiguous = format!("{prefix}FixtureVaultSegmentSyntheticRemainderXYZ");
+        assert_eq!(
+            known
+                .redact_native(Some(&contiguous), MESSAGE_TEXT_CAP)
+                .text,
+            REDACTED
+        );
+        let split = format!("{prefix}\u{7}FixtureVaultSegmentSyntheticRemainderXYZ");
+        assert_eq!(
+            known.redact_native(Some(&split), MESSAGE_TEXT_CAP).text,
+            REDACTED
+        );
+
+        let normal = format!("prefix {prefix}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 suffix");
+        let normal = Redactor::default()
+            .redact_native(Some(&normal), MESSAGE_TEXT_CAP)
+            .text;
+        assert!(normal.starts_with("prefix "), "{normal}");
+        assert!(normal.ends_with(" suffix"), "{normal}");
+        assert!(!normal.contains("ABCDEFGHI"), "{normal}");
+
+        let clean_only = format!("{prefix}\u{7}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+        assert_eq!(
+            Redactor::default()
+                .redact_native(Some(&clean_only), MESSAGE_TEXT_CAP)
+                .text,
+            REDACTED
+        );
     }
 
     #[test]

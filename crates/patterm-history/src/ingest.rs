@@ -923,10 +923,10 @@ impl Run<'_, '_> {
 
     fn message_row(&self, message: &ParsedMessage, now: &str) -> NewMessage {
         let redactor = &self.history.redactor;
-        let text = redactor.redact_and_cap(Some(&message.text), MESSAGE_TEXT_CAP);
-        let input = redactor.redact_and_cap(message.tool_input_summary.as_deref(), TOOL_INPUT_CAP);
+        let text = redactor.redact_native(Some(&message.text), MESSAGE_TEXT_CAP);
+        let input = redactor.redact_native(message.tool_input_summary.as_deref(), TOOL_INPUT_CAP);
         let output =
-            redactor.redact_and_cap(message.tool_output_summary.as_deref(), TOOL_OUTPUT_CAP);
+            redactor.redact_native(message.tool_output_summary.as_deref(), TOOL_OUTPUT_CAP);
         NewMessage {
             id: uuid::Uuid::new_v4().to_string(),
             provider_message_id: message.provider_message_id.clone(),

@@ -386,6 +386,13 @@ Auto-summary slice 3b before-save contract (from the slice 3a review):
   Apply the same precheck in the scoped owner-goal reader. Any hit withholds
   the field/row conservatively, so a known replacement cannot hide a separate
   credential pattern or leave its suffix.
+- Native ingest applies the same raw/clean pattern scan before cached known
+  literal replacement. A pattern joined only by cleaning, or one overlapping a
+  known value, withholds that stored field; ordinary pattern-only redaction is
+  unchanged. Legacy standalone importer bytes stay untouched. Already-redacted
+  History rows whose original cannot be proved safe withhold stored
+  `[REDACTED]` marker rows from page and owner goal, without a new schema or
+  storing raw text.
 - Drop shaped-empty optional title and status fields; the required summary keeps
   the fixed empty-result error, and memory fields may be empty. The exact UTF-8
   and escaped envelope/page limits still fail closed after masking; bounded

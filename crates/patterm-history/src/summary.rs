@@ -100,7 +100,7 @@ impl SummaryMask {
     /// A same-byte-length row with every known span replaced, so slicing can
     /// never split a known value and logical source offsets do not move.
     pub(crate) fn mask_row(&self, raw: &str, source: &str) -> String {
-        if self.pattern_hit(raw, source) {
+        if self.pattern_hit(raw, source) || source.contains(crate::redact::REDACTED) {
             return self.withheld(source.len());
         }
         let text = source;
@@ -376,7 +376,8 @@ impl SummarySnapshot {
         let Some(normalized) = self.normalized(&row) else {
             return Ok(None);
         };
-        if mask.pattern_hit(&row.text, &normalized) {
+        if mask.pattern_hit(&row.text, &normalized) || normalized.contains(crate::redact::REDACTED)
+        {
             return Ok(None);
         }
         Ok(Some(normalized))

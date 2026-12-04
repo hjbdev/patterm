@@ -3100,6 +3100,173 @@ async fn auto_summary_prepare_rejects_post_mask_label_overflow() {
     .await;
 }
 
+/// Native ingest must scan the original text before a cached literal can
+/// split a credential pattern. Import synthetic Claude transcripts, publish
+/// through the normal importer, then prepare and read the owner goal.
+#[tokio::test]
+async fn auto_summary_native_import_redaction_order() {
+    use patterm_harness::auto_summary::SummaryContext;
+    use patterm_history::{
+        History, ImportInputs, ImportRequest, LinkContext, LinkProject, LinkSession, Provider,
+        Source,
+    };
+    use patterm_server::auto_summaries::history::{AutoSummaryHistory, SummaryIdentity};
+
+    let server = server(None).await;
+    let app = &server.app;
+    app.scope(async || {
+        run_sql(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('summary_project', 'Summary', '/tmp/summary-native', 'now', 'now', 'workspace')",
+        )
+        .await
+    })
+    .await
+    .expect("project");
+
+    let prefix = format!("{}-", "sk");
+    let cached = "FixtureVaultSegment";
+    let suffix = "SyntheticRemainderXYZ";
+    let cases = [
+        ("contiguous", format!("{prefix}{cached}{suffix}")),
+        ("split", format!("{prefix}\u{7}{cached}{suffix}")),
+        (
+            "normal",
+            format!("prefix {prefix}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 suffix"),
+        ),
+        ("historical", format!("{prefix}[REDACTED]{suffix}")),
+    ];
+
+    let root = tempfile::tempdir().expect("source root");
+    let projects = root.path().join("claude/projects/-work");
+    std::fs::create_dir_all(&projects).expect("project directory");
+    for (name, text) in &cases {
+        let row = json!({
+            "type": "user",
+            "uuid": format!("{name}-u1"),
+            "timestamp": "2099-01-01T00:00:00.000Z",
+            "sessionId": name,
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        });
+        std::fs::write(projects.join(format!("{name}.jsonl")), format!("{row}\n"))
+            .expect("source transcript");
+    }
+
+    let history_db = root.path().join("history.db");
+    let history = History::open(&history_db, patterm_history::Options::default())
+        .await
+        .expect("history");
+    let inputs = ImportInputs {
+        sources: vec![Source::for_path(
+            Provider::Claude,
+            root.path().join("claude").to_str().expect("root"),
+            Some("source_native".into()),
+        )],
+        link: LinkContext {
+            sessions: cases
+                .iter()
+                .map(|(name, _)| LinkSession {
+                    id: format!("{name}-session"),
+                    project_id: "summary_project".into(),
+                    process_id: None,
+                    worktree_id: None,
+                    harness: Some("claude".into()),
+                    resume_id: Some((*name).into()),
+                    cwd: None,
+                    started_at: "2099-01-01T00:00:00.000Z".into(),
+                    exited_at: None,
+                })
+                .collect(),
+            worktrees: Vec::new(),
+            projects: vec![LinkProject {
+                id: "summary_project".into(),
+                path: root.path().to_string_lossy().into_owned(),
+            }],
+        },
+        secrets: vec![cached.into()],
+    };
+    let outcome = history
+        .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
+        .await
+        .expect("native import");
+    assert_eq!(outcome.totals.conversations_imported, 4);
+    let again = history
+        .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
+        .await
+        .expect("repeat import");
+    assert_eq!(again.totals.conversations_imported, 0);
+    assert_eq!(again.totals.messages_imported, 0);
+
+    // The normal row keeps ordinary surrounding prose and only its credential
+    // token is replaced. Overlap rows are withheld whole.
+    {
+        use laravel::db::sqlx::Connection as _;
+        use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+        let mut connection =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&history_db))
+                .await
+                .expect("history connection");
+        let query = "select text from conversation_messages m join conversations c on c.id = m.conversation_id
+                     where c.provider_conversation_id = ? limit 1";
+        for name in ["normal", "contiguous", "split"] {
+            let text: String = laravel::db::sqlx::query_scalar(query)
+                .bind(name)
+                .fetch_one(&mut connection)
+                .await
+                .expect("stored text");
+            if name == "normal" {
+                assert!(text.starts_with("prefix "), "{text}");
+                assert!(text.ends_with(" suffix"), "{text}");
+                assert!(!text.contains("ABCDEFGHI"), "{text}");
+            } else {
+                assert_eq!(text, "[REDACTED]");
+            }
+        }
+    }
+
+    app.scope(async || {
+        let summary = AutoSummaryHistory::new(&history);
+        let mask = SummaryMask::new(&[]);
+        for (name, _) in &cases {
+            let session_id = format!("{name}-session");
+            let identity = SummaryIdentity {
+                project_id: "summary_project",
+                provider: "claude",
+                session_id: &session_id,
+                resume_id: Some(name),
+            };
+            let batch = summary
+                .prepare(&identity, SummaryContext::default(), &mask)
+                .await
+                .expect("prepare")
+                .expect("prepared batch");
+            assert!(!batch.text().contains(cached), "{}", batch.text());
+            assert!(!batch.text().contains(suffix), "{}", batch.text());
+            let mut snapshot = summary.snapshot().await.expect("snapshot");
+            let thread = snapshot
+                .load(&identity)
+                .await
+                .expect("load")
+                .expect("thread");
+            let conversation = thread.source().conversation_id.clone();
+            drop(snapshot);
+            let mut history_snapshot = history
+                .reader()
+                .summary_snapshot()
+                .await
+                .expect("history snapshot");
+            assert!(
+                history_snapshot
+                    .first_user_text(&conversation, &mask)
+                    .await
+                    .expect("owner goal")
+                    .is_none()
+            );
+        }
+    })
+    .await;
+}
+
 /// A history snapshot older than an append must not invalidate the newer
 /// cursor it reads from app.db. The one-reader pool proves the fresh check
 /// releases the superseded snapshot before acquiring another.
