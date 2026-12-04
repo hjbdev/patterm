@@ -1708,8 +1708,9 @@ mod tests {
         let installer = installer(directory.path(), manifest(url, &body));
         // Hold the instance as a resolved service would, then close it.
         installer.close();
-        assert!(!installer.start(|| {}));
+        // A caller delayed past the close still holds this instance.
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!installer.start(|| {}));
         assert_eq!(hits.load(Ordering::SeqCst), 0, "no request may start");
         assert_eq!(installer.state(), InstallState::Absent);
         assert!(

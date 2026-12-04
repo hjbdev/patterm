@@ -5388,24 +5388,21 @@ async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
     .await
     .expect("cached state");
 
-    // Stop history, then a late authenticated install must be refused even
-    // through the already resolved service.
-    app.scope(async || running.stop().await).await;
-    app.scope(async || -> laravel::Result<()> {
-        let running = laravel::resolve::<HistoryService>().await?.get()?;
-        assert!(
-            !running.semantic.installer().start(|| {}),
-            "the closed installer refuses before the route"
-        );
-        assert_eq!(
-            running.semantic.installer().state(),
-            InstallState::Installed,
-            "refusal does not start progress"
-        );
-        Ok(())
-    })
-    .await
-    .expect("closed before route");
+    // The global shutdown transition closes admission synchronously, before
+    // any drain awaits. A delayed caller already holding this Running is
+    // refused, and an authenticated POST that resolves it afterwards cannot
+    // spawn a worker either.
+    running.close_install();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !running.semantic.installer().start(|| {}),
+        "the transition-closed installer refuses a delayed start"
+    );
+    assert_eq!(
+        running.semantic.installer().state(),
+        InstallState::Installed,
+        "refusal does not start progress"
+    );
     app.post("/api/settings/semantic-search/install")
         .header("host", HOST)
         .header("origin", ORIGIN)
@@ -5414,16 +5411,12 @@ async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
         .await
         .assert_ok()
         .assert_json_path("model.install.status", "absent");
-    app.scope(async || -> laravel::Result<()> {
-        let running = laravel::resolve::<HistoryService>().await?.get()?;
-        assert!(
-            !running.semantic.installer().start(|| {}),
-            "the closed installer refuses a start"
-        );
-        Ok(())
-    })
-    .await
-    .expect("closed start");
+    // The eventual stop still closes, cancels and settles.
+    app.scope(async || running.stop().await).await;
+    assert!(
+        !running.semantic.installer().start(|| {}),
+        "the stopped installer refuses a start"
+    );
 
     // No worker created a model or a temporary file.
     assert!(!model.exists());
