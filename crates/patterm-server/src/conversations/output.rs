@@ -3,16 +3,16 @@
 //!
 //! A live Integrated agent is read from its host's snapshot, then from the
 //! older native pages the transcript view loads. Other agents are read from
-//! imported history, which arrives with M6; until then they read as an
-//! empty, stale history, as the TypeScript server read them without a
-//! history service. Archived pages (`archived_messages`) and
-//! `history_unavailable` come with the host fields that carry them.
+//! their linked imported history, scoped to the process's project and
+//! session/native identity. Archived pages (`archived_messages`) and
+//! `history_unavailable` still come with the host fields that carry them.
 
 use std::collections::HashMap;
 
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use laravel::db;
+use patterm_history::History;
 use patterm_protocol::conversation::{DeliveryStatus, Snapshot};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -25,6 +25,7 @@ use crate::mcp::refused;
 /// One call reads a bounded amount however sparse the included rows are.
 const MAX_BATCHES: usize = 4;
 const MAX_SCANNED: usize = 1_000;
+const HISTORY_BATCH: i64 = 200;
 /// Reports have no size limit of their own; readers get the start of one.
 const REPORT_BYTES: usize = 4_000;
 const TITLE_BYTES: usize = 200;
@@ -57,6 +58,7 @@ pub struct Read<'a> {
     pub before: Option<&'a str>,
     pub include: Include,
     pub max_bytes: usize,
+    pub history: Option<&'a History>,
 }
 
 struct Batch {
@@ -79,17 +81,31 @@ struct Cursor {
 struct Process {
     id: String,
     name: String,
+    project_id: String,
     status: String,
     activity: Option<String>,
+    updated_at: String,
+    exited_at: Option<String>,
+    session_id: Option<String>,
+    harness: Option<String>,
+    resume_id: Option<String>,
     session_exited_at: Option<String>,
 }
 
 /// Loads each batch once per call; the page and the latest-answer search
-/// share them. Only a live agent has batches to load.
+/// share them. Live agents load snapshots and native pages; other agents
+/// load imported history.
 struct Loader<'a> {
     process_id: &'a str,
     live: Option<&'a Agents>,
+    history: Option<&'a History>,
+    project_id: &'a str,
+    session_id: Option<&'a str>,
+    provider: Option<&'a str>,
+    resume_id: Option<&'a str>,
     snapshot: Option<Snapshot>,
+    conversation_id: Option<String>,
+    imported_at: Option<String>,
     batches: HashMap<Option<String>, Batch>,
 }
 
@@ -118,12 +134,58 @@ impl Loader<'_> {
                         source: "native",
                     }
                 }
-                // Imported history arrives with M6.
-                (None, _) => Batch {
-                    rows: Vec::new(),
-                    older: None,
-                    source: "history",
-                },
+                (None, key) => {
+                    let mut batch = Batch {
+                        rows: Vec::new(),
+                        older: None,
+                        source: "history",
+                    };
+                    if let Some(history) = self.history {
+                        let before = match key {
+                            Some(key) => Some(key.parse::<i64>().map_err(|_| refused(EXPIRED))?),
+                            None => None,
+                        };
+                        if let Some(session_id) = self.session_id {
+                            let tail = history
+                                .reader()
+                                .tail_for_session(
+                                    self.project_id,
+                                    session_id,
+                                    self.provider,
+                                    self.resume_id,
+                                    HISTORY_BATCH,
+                                    before,
+                                )
+                                .await?;
+                            let keep = match (&self.conversation_id, &tail.conversation) {
+                                (Some(pinned), Some(conversation))
+                                    if conversation.id == *pinned =>
+                                {
+                                    Some(conversation)
+                                }
+                                (None, Some(conversation)) => {
+                                    self.conversation_id = Some(conversation.id.clone());
+                                    Some(conversation)
+                                }
+                                (Some(_), _) => return Err(refused(EXPIRED)),
+                                (None, None) => None,
+                            };
+                            if let Some(conversation) = keep {
+                                self.imported_at = Some(conversation.imported_at.clone());
+                                batch.older = tail
+                                    .has_more
+                                    .then(|| {
+                                        tail.messages.first().map(|message| message.seq.to_string())
+                                    })
+                                    .flatten();
+                                batch.rows = text::history_rows(&tail.messages);
+                            }
+                        } else if self.conversation_id.is_some() {
+                            return Err(refused(EXPIRED));
+                        }
+                    }
+                    batch
+                }
             };
             self.batches.insert(owned.clone(), batch);
         }
@@ -137,7 +199,9 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
     let process = db::connection(APP_READ)?
         .query(
             "select processes.id, coalesce(sessions.title, processes.name) as name,
-               processes.status, processes.activity, sessions.exited_at as session_exited_at
+               processes.project_id, processes.status, processes.activity, processes.updated_at,
+               processes.exited_at, sessions.id as session_id, sessions.harness, sessions.resume_id,
+               sessions.exited_at as session_exited_at
              from processes left join sessions on sessions.process_id = processes.id
              where processes.id = ?
              order by sessions.started_at desc limit 1",
@@ -158,7 +222,14 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
     let mut loader = Loader {
         process_id: &process.id,
         live: live.then_some(agents),
+        history: input.history,
+        project_id: &process.project_id,
+        session_id: process.session_id.as_deref(),
+        provider: process.harness.as_deref(),
+        resume_id: process.resume_id.as_deref(),
         snapshot: None,
+        conversation_id: None,
+        imported_at: None,
         batches: HashMap::new(),
     };
     // A live agent's snapshot is always read, for its turn state.
@@ -278,6 +349,8 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
         None
     };
 
+    let conversation_id = loader.conversation_id.clone();
+    let imported_at = loader.imported_at.clone();
     let snapshot = loader.snapshot.as_ref();
     let pending_permission = snapshot.is_some_and(|snapshot| !snapshot.permissions.is_empty());
     let pending_question = snapshot
@@ -336,10 +409,16 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
     result.insert("has_more".into(), json!(next.is_some()));
     result.insert("sources".into(), json!(sources));
     if !live {
-        result.insert("conversation_id".into(), Value::Null);
-        result.insert("source_updated_at".into(), Value::Null);
-        // Nothing is imported yet, so the history is behind the agent.
-        result.insert("stale".into(), json!(true));
+        let stale = match imported_at.as_deref() {
+            None => true,
+            Some(imported) => {
+                process.status == "running"
+                    || imported < process.exited_at.as_deref().unwrap_or(&process.updated_at)
+            }
+        };
+        result.insert("conversation_id".into(), json!(conversation_id));
+        result.insert("source_updated_at".into(), json!(imported_at));
+        result.insert("stale".into(), json!(stale));
     }
     Ok(Value::Object(result))
 }

@@ -92,6 +92,45 @@ async fn server_with(
     Server { app, _data: data }
 }
 
+async fn call_conversation_output_result(
+    server: &Server,
+    tools: &patterm_server::mcp::Tools,
+    caller: &Arc<patterm_server::mcp::Caller>,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let caller = caller.clone();
+    let tool_tools = tools.clone();
+    let raw = server
+        .app
+        .scope(async move || {
+            tool_tools
+                .get("get_conversation_output")
+                .expect("get_conversation_output")
+                .run(
+                    patterm_server::mcp::Call {
+                        caller,
+                        tools: tool_tools.clone(),
+                    },
+                    args,
+                )
+                .await
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    serde_json::from_str(raw.get()).map_err(|error| error.to_string())
+}
+
+async fn call_conversation_output(
+    server: &Server,
+    tools: &patterm_server::mcp::Tools,
+    caller: &Arc<patterm_server::mcp::Caller>,
+    args: serde_json::Value,
+) -> serde_json::Value {
+    call_conversation_output_result(server, tools, caller, args)
+        .await
+        .expect("conversation output")
+}
+
 fn node_access() -> serde_json::Value {
     json!({ "version": 1, "password": NODE_HASH, "secret": NODE_SECRET })
 }
@@ -2908,6 +2947,473 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         json!("OpenCode session is not attached to one active Patterm agent")
     );
     mcp.stop();
+    running.stop().await;
+}
+
+/// An ended agent reads its linked imported history through the real MCP
+/// tool, staying inside the process's project and session identity.
+#[tokio::test]
+async fn ended_agent_output_reads_scoped_history() {
+    let server = server(None).await;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-output-history-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    for project in ["alpha", "beta"] {
+        std::fs::create_dir_all(std::path::Path::new(&root).join(project))
+            .expect("project directory");
+    }
+    server
+        .app
+        .scope(async || run_sql(&mcp_fixture(&root)).await)
+        .await
+        .expect("fixture");
+    // The session exists before the import with its exact native identity, so
+    // the alpha transcript links canonically rather than by cwd.
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "update sessions set resume_id = 'aaaaaaaa-0000-4000-8000-000000000001'
+                 where id = 'session_child'",
+            )
+            .await
+        })
+        .await
+        .expect("session resume id");
+    let home = std::path::Path::new(&root).join("home");
+    copy_home(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
+        &home,
+        &root,
+    );
+    let data_dir = server._data.path().to_path_buf();
+    let history = server
+        .app
+        .resolve::<patterm_server::history::HistoryService>()
+        .await;
+    let running = server
+        .app
+        .scope(async || {
+            history
+                .start(
+                    &data_dir,
+                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
+                    false,
+                )
+                .await
+        })
+        .await
+        .expect("history");
+    running
+        .queue
+        .run_now(patterm_server::history::Action::Import(Default::default()))
+        .await
+        .expect("import");
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z',
+                   updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
+                 update sessions set exited_at = '2026-12-01T05:00:00.000Z' where id = 'session_child'",
+            )
+            .await
+        })
+        .await
+        .expect("exit child");
+
+    let tools = (*server.app.resolve::<patterm_server::mcp::Tools>().await).clone();
+    let caller = server
+        .app
+        .scope(async || patterm_server::mcp::Caller::resolve("identity-orch").await)
+        .await
+        .expect("caller");
+    let caller = Arc::new(caller);
+
+    let first = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_11", "limit": 2 }),
+    )
+    .await;
+    let first_result = &first;
+    assert!(first_result["conversation_id"].as_str().is_some());
+    assert_eq!(first_result["sources"], json!(["history"]));
+    assert_eq!(first_result["stale"], json!(false));
+    let first_messages = first_result["messages"].as_array().expect("messages");
+    assert_eq!(first_messages.len(), 2);
+    assert_eq!(first_result["has_more"], json!(true));
+    let cursor = first_result["next_before"]
+        .as_str()
+        .expect("next_before")
+        .to_owned();
+    assert_eq!(
+        first_messages[0]["text"],
+        json!("Also log each retry with the invoice number")
+    );
+    assert_eq!(
+        first_messages[1]["text"],
+        json!("Done: every retry now logs the invoice number and the attempt.")
+    );
+
+    let second = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_11", "limit": 2, "before": cursor }),
+    )
+    .await;
+    let second_result = &second;
+    let second_messages = second_result["messages"].as_array().expect("messages");
+    assert_eq!(second_messages.len(), 2);
+    assert_eq!(second_result["has_more"], json!(false));
+    assert_eq!(
+        second_messages[0]["text"],
+        json!("Refactor the billing service so invoice retries back off")
+    );
+    assert_eq!(
+        second_messages[1]["text"],
+        json!(
+            "I'll move the retry loop into the billing queue and add exponential backoff for failed invoices."
+        )
+    );
+
+    let small = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_11", "limit": 10, "max_bytes": 40 }),
+    )
+    .await;
+    let small_messages = small["messages"].as_array().expect("messages");
+    assert_eq!(small_messages.len(), 1);
+    assert_eq!(small_messages[0]["truncated"], json!(true));
+    let bytes: usize = small_messages
+        .iter()
+        .map(|message| {
+            message["text"].as_str().unwrap_or_default().len()
+                + message["title"].as_str().unwrap_or_default().len()
+        })
+        .sum();
+    assert!(bytes <= 40, "{bytes} bytes in a 40-byte page");
+
+    // A matching cwd is not a session identity, so this ended agent has no
+    // history even though its cwd is the alpha project's.
+    server
+        .app
+        .scope(async || {
+            run_sql(&format!(
+                "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
+                   values ('process_14', 'project_alpha', null, 'agent', 'No history', 'exited', '{root}/alpha',
+                     '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, exited_at, display_name)
+                   values ('session_14', 'project_alpha', 'process_14', 'claude', 'orchestrator',
+                     '2026-12-01T01:00:00.000Z', '{root}/alpha', '2026-12-01T05:00:00.000Z', 'No history')"
+            ))
+            .await
+        })
+        .await
+        .expect("absent history process");
+    let absent = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_14", "limit": 5 }),
+    )
+    .await;
+    assert_eq!(absent["conversation_id"], json!(null));
+    assert_eq!(absent["messages"], json!([]));
+    assert_eq!(absent["sources"], json!([]));
+    assert_eq!(absent["stale"], json!(true));
+
+    // A conversation with the same provider and native ID in another project
+    // is not a candidate for a process in this project.
+    let beta = running
+        .history
+        .reader()
+        .list(
+            &patterm_history::ListQuery {
+                project_id: Some("project_beta".to_owned()),
+                provider: Some(patterm_history::Provider::Claude),
+                ..patterm_history::ListQuery::default()
+            },
+            &[],
+        )
+        .await
+        .expect("beta conversations")
+        .conversations
+        .into_iter()
+        .next()
+        .expect("beta conversation");
+    let beta_native = beta.provider_conversation_id.expect("beta native id");
+    server
+        .app
+        .scope(async || {
+            run_sql(&format!(
+                "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
+                   values ('process_15', 'project_alpha', null, 'agent', 'Wrong project', 'exited', '{root}/alpha',
+                     '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at, cwd, exited_at, display_name)
+                   values ('session_15', 'project_alpha', 'process_15', 'claude', 'orchestrator', '{beta_native}',
+                     '2026-12-01T01:00:00.000Z', '{root}/alpha', '2026-12-01T05:00:00.000Z', 'Wrong project')"
+            ))
+            .await
+        })
+        .await
+        .expect("wrong-project process");
+    let wrong = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_15", "limit": 5 }),
+    )
+    .await;
+    assert_eq!(wrong["conversation_id"], json!(null));
+    assert_eq!(wrong["messages"], json!([]));
+    assert_eq!(wrong["sources"], json!([]));
+    assert_eq!(wrong["stale"], json!(true));
+
+    // A relink between the first page and an older page must fail closed, not
+    // read the other project's prose through the pinned conversation ID. Fill
+    // the first history batch with 200 tool rows so the page and the
+    // latest-answer scan cross into the older batch before the relink.
+    let page = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_11", "limit": 2 }),
+    )
+    .await;
+    let conversation_id = page["conversation_id"]
+        .as_str()
+        .expect("conversation id")
+        .to_owned();
+    let tools_fill: Vec<patterm_history::NewMessage> = (4..204)
+        .map(|seq| patterm_history::NewMessage {
+            id: format!("tool-message-{seq}"),
+            seq,
+            role: "assistant".to_owned(),
+            kind: "tool_call".to_owned(),
+            text: "tool output".to_owned(),
+            tool_name: Some("Bash".to_owned()),
+            tool_input_summary: Some("echo".to_owned()),
+            tool_status: Some("completed".to_owned()),
+            metadata: "{}".to_owned(),
+            created_at: "2099-01-02T10:00:00.000Z".to_owned(),
+            ..patterm_history::NewMessage::default()
+        })
+        .collect();
+    running
+        .history
+        .writer()
+        .append_messages(&conversation_id, &tools_fill)
+        .await
+        .expect("tool rows");
+    let page = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_11", "limit": 2 }),
+    )
+    .await;
+    assert_eq!(page["latest_answer"]["in_page"], json!(true));
+    assert_eq!(page["has_more"], json!(true));
+    assert_eq!(
+        page["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|message| message["text"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        vec![
+            "Also log each retry with the invoice number",
+            "Done: every retry now logs the invoice number and the attempt."
+        ]
+    );
+    let cursor = page["next_before"]
+        .as_str()
+        .expect("next_before")
+        .to_owned();
+    {
+        use laravel::db::sqlx::Connection as _;
+        let mut history_db = laravel::db::sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            data_dir.join("history.db").display()
+        ))
+        .await
+        .expect("history.db");
+        laravel::db::sqlx::query(
+            "update conversations set project_id = 'project_beta' where id = ?",
+        )
+        .bind(&conversation_id)
+        .execute(&mut history_db)
+        .await
+        .expect("relink conversation");
+        history_db.close().await.expect("close history.db");
+    }
+    let relinked = call_conversation_output_result(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_11", "before": cursor }),
+    )
+    .await;
+    assert!(
+        relinked
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.contains("cursor expired")),
+        "{relinked:?}"
+    );
+
+    running.stop().await;
+}
+
+/// A cwd-derived session mapping is not an exact native identity, so output
+/// does not read the wrong thread through it.
+#[tokio::test]
+async fn output_requires_exact_native_not_cwd_session_link() {
+    let server = server(None).await;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-output-cwd-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    for project in ["alpha", "beta"] {
+        std::fs::create_dir_all(std::path::Path::new(&root).join(project))
+            .expect("project directory");
+    }
+    server
+        .app
+        .scope(async || run_sql(&mcp_fixture(&root)).await)
+        .await
+        .expect("fixture");
+    // The session exists before the import but names a different native
+    // thread, so the alpha transcript is linked to it only by cwd.
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "update sessions set resume_id = 'dddddddd-0000-4000-8000-000000000099'
+                 where id = 'session_child'",
+            )
+            .await
+        })
+        .await
+        .expect("wrong native id");
+    let home = std::path::Path::new(&root).join("home");
+    copy_home(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
+        &home,
+        &root,
+    );
+    let data_dir = server._data.path().to_path_buf();
+    let history = server
+        .app
+        .resolve::<patterm_server::history::HistoryService>()
+        .await;
+    let running = server
+        .app
+        .scope(async || {
+            history
+                .start(
+                    &data_dir,
+                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
+                    false,
+                )
+                .await
+        })
+        .await
+        .expect("history");
+    running
+        .queue
+        .run_now(patterm_server::history::Action::Import(Default::default()))
+        .await
+        .expect("import");
+    let alpha = running
+        .history
+        .reader()
+        .list(
+            &patterm_history::ListQuery {
+                project_id: Some("project_alpha".to_owned()),
+                provider: Some(patterm_history::Provider::Claude),
+                limit: 100,
+                ..patterm_history::ListQuery::default()
+            },
+            &[],
+        )
+        .await
+        .expect("alpha conversations")
+        .conversations
+        .into_iter()
+        .find(|conversation| {
+            conversation.provider_conversation_id.as_deref()
+                == Some("aaaaaaaa-0000-4000-8000-000000000001")
+        })
+        .expect("the alpha conversation");
+    assert_eq!(alpha.session_id.as_deref(), Some("session_child"));
+    assert_eq!(alpha.link_confidence, Some(0.9));
+    assert_eq!(
+        alpha.link_reason.as_deref(),
+        Some("matched session cwd"),
+        "the persisted mapping is cwd-derived, not native"
+    );
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                &"update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z',
+                   updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
+                 update sessions set exited_at = '2026-12-01T05:00:00.000Z' where id = 'session_child';
+                 insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
+                   values ('process_16', 'project_alpha', null, 'agent', 'Exact native', 'exited', '<root>/alpha',
+                     '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at, cwd, exited_at, display_name)
+                   values ('session_16', 'project_alpha', 'process_16', 'claude', 'orchestrator',
+                     'aaaaaaaa-0000-4000-8000-000000000001', '2026-12-01T01:00:00.000Z',
+                     '<root>/alpha', '2026-12-01T05:00:00.000Z', 'Exact native')"
+                    .replace("<root>", &root),
+            )
+            .await
+        })
+        .await
+        .expect("exit and add exact process");
+
+    let tools = (*server.app.resolve::<patterm_server::mcp::Tools>().await).clone();
+    let caller = server
+        .app
+        .scope(async || patterm_server::mcp::Caller::resolve("identity-orch").await)
+        .await
+        .expect("caller");
+    let caller = Arc::new(caller);
+
+    let cwd_mapped = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_11", "limit": 5 }),
+    )
+    .await;
+    assert_eq!(cwd_mapped["conversation_id"], json!(null));
+    assert_eq!(cwd_mapped["messages"], json!([]));
+    assert_eq!(cwd_mapped["stale"], json!(true));
+
+    let exact = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_16", "limit": 5 }),
+    )
+    .await;
+    assert!(exact["conversation_id"].as_str().is_some());
+    assert_eq!(exact["sources"], json!(["history"]));
+    assert!(!exact["messages"].as_array().expect("messages").is_empty());
+
     running.stop().await;
 }
 
