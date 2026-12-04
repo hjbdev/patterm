@@ -13,6 +13,7 @@ pub mod compaction;
 pub mod context;
 pub mod delivery;
 pub mod files;
+pub mod finished;
 pub mod launch;
 pub mod new_session;
 pub mod opencode;

@@ -1,5 +1,6 @@
 //! The command palette's core: the commands it lists where the client is,
-//! and running them. Agents, worktrees and timers add theirs in M3 and M4.
+//! and running them. The client builds most agent commands; the server adds
+//! Close finished subagents, which needs the timeline.
 
 use laravel::http::StatusCode;
 use patterm_protocol::palette::{
@@ -8,11 +9,12 @@ use patterm_protocol::palette::{
 };
 use patterm_protocol::processes::{CreateProcess, Process, ProcessStatus};
 use patterm_protocol::projects::NewProject;
-use patterm_protocol::workbench::{ProjectWorkbench, WorkbenchSnapshot};
+use patterm_protocol::workbench::{ProjectWorkbench, SessionDto, WorkbenchSnapshot};
 use patterm_protocol::worktrees::{CreateWorktree, LinkWorktree};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
 
+use crate::agents::finished::finished_subagents;
 use crate::database::APP_READ;
 use crate::lifecycle::Lifecycle;
 use crate::socket::Sockets;
@@ -25,10 +27,21 @@ use crate::{processes, quit, worktrees};
 pub async fn list(workbench: &Workbench, context: &CommandContext) -> laravel::Result<CommandList> {
     let snapshot = workbench.current().await?;
     let active = active_project(&snapshot, context);
-    let current = active.and_then(|project| current_process(project, context));
+    let agent = active.and_then(|project| current_agent(project, context));
+    // An open agent is the current target before any process.
+    let current = active
+        .filter(|_| agent.is_none())
+        .and_then(|project| current_process(project, context));
     let mut commands = Vec::new();
     if let (Some(project), Some(process)) = (active, current) {
         commands.extend(process_actions(&project.project.project.id, process, true));
+    }
+    // The client builds the rest of an agent's commands.
+    if let Some(agent) = agent
+        && agent.exited_at.is_none()
+        && let Some(process_id) = agent.process_id.as_deref()
+    {
+        commands.extend(close_finished_command(process_id).await?);
     }
     // Rows from the open project come first.
     let projects = active.into_iter().chain(
@@ -315,6 +328,20 @@ async fn run_process_command(
                 .ok_or_else(|| refused("Name is required"))?;
             processes::rename(process_id, &name).await?;
         }
+        "close-finished" if !confirmed => {
+            return Err(refused("Confirm closing the finished subagents first"));
+        }
+        // A paired host's process IDs hold a colon.
+        "close-finished" if process_id.contains(':') => {
+            return Err(refused(
+                "Close finished subagents on the host that runs them.",
+            ));
+        }
+        "close-finished" => {
+            for child in finished_subagents(process_id).await? {
+                processes::close(terminals, &child.process_id).await?;
+            }
+        }
         "close" if !confirmed => return Err(refused("Confirm closing it first")),
         "close" => {
             processes::close(terminals, process_id).await?;
@@ -425,6 +452,43 @@ fn process_actions(project_id: &str, process: &Process, current: bool) -> Vec<Co
         ..action("process:close", "Close process")
     });
     actions
+}
+
+/// Close finished subagents, when the agent has any.
+async fn close_finished_command(process_id: &str) -> laravel::Result<Option<Command>> {
+    let finished = finished_subagents(process_id).await?;
+    if finished.is_empty() {
+        return Ok(None);
+    }
+    let one = finished.len() == 1;
+    let names: Vec<&str> = finished.iter().map(|child| child.name.as_str()).collect();
+    let n = i64::try_from(finished.len()).unwrap_or(i64::MAX);
+    Ok(Some(Command {
+        hint: Some(format!("{} reported and idle", count(n, "subagent"))),
+        confirmation: Some(format!(
+            "This closes {}, which {} reported and {} idle.",
+            list_names(&names),
+            if one { "has" } else { "have" },
+            if one { "is" } else { "are" },
+        )),
+        confirm_verb: Some(if one { "close it" } else { "close them" }.to_owned()),
+        ..command(
+            &format!("process:close-finished:{process_id}"),
+            "Close finished subagents",
+            CommandGroup::Current,
+            CommandKind::Backend,
+        )
+    }))
+}
+
+/// The first three names, then how many more.
+fn list_names(names: &[&str]) -> String {
+    let shown = names.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+    if names.len() > 3 {
+        format!("{shown}, and {} more", names.len() - 3)
+    } else {
+        shown
+    }
 }
 
 /// Running processes switch to their terminal. Ended ones restart, since
@@ -673,6 +737,18 @@ fn active_project<'a>(
         .projects
         .iter()
         .find(|project| project.project.project.id == active)
+}
+
+/// The open agent, when it has a process.
+fn current_agent<'a>(
+    project: &'a ProjectWorkbench,
+    context: &CommandContext,
+) -> Option<&'a SessionDto> {
+    let id = context.active_session_id.as_deref()?;
+    project
+        .project_sessions
+        .iter()
+        .find(|session| session.id == id && session.process_id.is_some())
 }
 
 /// The routed process, or the one behind the active terminal.
