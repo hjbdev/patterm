@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In the Rust server, bots retain their instructions when waking and inherit earlier sessions’ timers when reattached after a server restart. Concurrent bot settings saves reject stale bot lists.
+
 - Remote MCP servers that use OAuth Client ID Metadata Documents (CIMD) without dynamic client registration (such as tldraw/Clerk) can now sign in and refresh tokens through Patterm, including automatic loopback fallback when running on a remote browser origin.
 - Antigravity prompts with a PNG attached no longer show a false **Delivery uncertain** warning when Antigravity records the image as JPEG.
 - Text messages sent to a working Antigravity agent no longer show a false **Delivery uncertain** warning while Antigravity finishes its current step.

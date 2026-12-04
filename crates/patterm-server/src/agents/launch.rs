@@ -89,27 +89,22 @@ pub fn display_name(harness: &str) -> &'static str {
     }
 }
 
-/// The context a routine run or project agent launches with. The
-/// assistant's and bots' come with their settings, from `Bots::context`.
-pub fn context_for(role: &str, project_id: &str, harness: &str, figures: bool) -> String {
-    match role {
-        "routine" => context::routine(),
-        _ => context::project(project_id, figures, uses_code_mode(harness)),
+/// The context to send and, for a bot, the digest of its base instructions.
+async fn context_of(plan: &Plan, figures: bool) -> laravel::Result<(String, Option<String>)> {
+    match plan.session_role.as_str() {
+        "assistant" | "bot" => {
+            let bot_id = plan.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
+            laravel::resolve::<Bots>()
+                .await?
+                .context(bot_id, &plan.harness)
+                .await
+        }
+        "routine" => Ok((context::routine(), None)),
+        _ => {
+            let text = context::project(&plan.project_id, figures, uses_code_mode(&plan.harness));
+            Ok((with_memory(plan, text).await?, None))
+        }
     }
-}
-
-/// The context `plan` launches with.
-async fn context_of(plan: &Plan, figures: bool) -> laravel::Result<String> {
-    if matches!(plan.session_role.as_str(), "assistant" | "bot") {
-        let bot_id = plan.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
-        let context = laravel::resolve::<Bots>().await?.context(bot_id).await?;
-        return Ok(context.trim().to_owned());
-    }
-    with_memory(
-        plan,
-        context_for(&plan.session_role, &plan.project_id, &plan.harness, figures),
-    )
-    .await
 }
 
 /// The most a launch context holds with its memory, as JSON.
@@ -119,9 +114,6 @@ const CONTEXT_BYTES: usize = 7900;
 /// fits (TypeScript `withMemory`). JSON escaping grows notes, so the limit
 /// shrinks until the whole text fits. Routines get theirs another way.
 async fn with_memory(plan: &Plan, text: String) -> laravel::Result<String> {
-    if plan.session_role == "routine" {
-        return Ok(text);
-    }
     let caller = MemoryCaller {
         role: Role::Agent,
         bot: None,
@@ -177,7 +169,7 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
         let saved = saved_settings(&plan, &launched.session_id).await?;
         // Agents hear about html_render only while figures are on.
         let figures = crate::figures::enabled().await?;
-        let context = context_of(&plan, figures).await?;
+        let (context, instructions) = context_of(&plan, figures).await?;
         // The user's MCP servers, in this harness's form behind Patterm's
         // shims.
         let helper = Helper::of(&config);
@@ -199,6 +191,18 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
             images: Some(config.transcript_images()),
             launch,
         };
+        if let Some(instructions) = instructions {
+            // A host can survive the server as soon as it accepts the launch.
+            db::connection(APP)?
+                .query(
+                    "update sessions set runtime_state = json_set(
+                       coalesce(runtime_state, '{}'), '$.botInstructions', ?) where id = ?",
+                )
+                .bind(instructions)
+                .bind(&launched.session_id)
+                .statement()
+                .await?;
+        }
         harnesses
             .start(&supervisor, start)
             .await
@@ -313,11 +317,7 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
     let files = SessionFiles::create(&config, session_id)
         .map_err(|error| unwakeable(format!("the agent's files could not be written: {error}")))?;
     let figures = crate::figures::enabled().await?;
-    let context = with_memory(
-        &plan,
-        context_for(&plan.session_role, &plan.project_id, &plan.harness, figures),
-    )
-    .await?;
+    let (context, instructions) = context_of(&plan, figures).await?;
     let helper = Helper::of(&config);
     let external = crate::mcp::external::delivery::launch_entries(
         &plan.harness,
@@ -349,12 +349,13 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
     // keeps its end, and the CLI stops again.
     let woken = db::connection(APP)?
         .query(
-            "update sessions set resume_id = ?, runtime_state = json_set(
-               coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?)
+            "update sessions set resume_id = ?, runtime_state = json_patch(json_set(
+               coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?), ?)
              where id = ? and exited_at is null",
         )
         .bind(&info.native_id)
         .bind(&info.epoch)
+        .bind(json!({ "botInstructions": instructions }).to_string())
         .bind(session_id)
         .statement()
         .await?;
@@ -954,11 +955,12 @@ async fn record_started(
     };
     db::connection(APP)?
         .query(
-            "update sessions set resume_id = ?, resume_status = ?, runtime_state = ? where id = ?",
+            "update sessions set resume_id = ?, resume_status = ?, runtime_state = json_set(
+               coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?) where id = ?",
         )
         .bind(&info.native_id)
         .bind(resume_status)
-        .bind(json!({ "hostKind": "harness", "epoch": info.epoch }).to_string())
+        .bind(&info.epoch)
         .bind(&launched.session_id)
         .statement()
         .await?;

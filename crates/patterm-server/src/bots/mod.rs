@@ -76,15 +76,12 @@ fn safe(bot_id: &str) -> String {
 }
 
 #[derive(db::FromRow)]
-struct Session {
-    process_id: String,
+struct PreviousSession {
     session_id: String,
     resume_id: Option<String>,
 }
 
-/// What a bot's live session launched with (`bot.launch.v1:<bot>`): a
-/// digest of its instructions, so a settings change that alters them
-/// restarts it, after a server restart too.
+/// The instruction digest of a session started before it was stored on the session.
 #[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Launch {
@@ -242,16 +239,25 @@ impl Bots {
 
     /// The system context a bot's session launches with: its instructions,
     /// with a handoff when its conversation couldn't resume.
-    pub async fn context(&self, bot_id: &str) -> laravel::Result<String> {
-        let Some(bot) = settings::bot(bot_id).await? else {
-            return Ok(String::new());
+    pub async fn context(
+        &self,
+        bot_id: &str,
+        harness: &str,
+    ) -> laravel::Result<(String, Option<String>)> {
+        let Some(mut bot) = settings::bot(bot_id).await? else {
+            return Ok((String::new(), None));
         };
+        if let Some(harness) = HarnessId::parse(harness) {
+            bot.harness = harness;
+        }
         let base = base_context(&bot).await?;
+        let instructions = digest(&base);
         let handoff = lock(&self.handoffs).get(bot_id).cloned();
-        Ok(match handoff {
+        let text = match handoff {
             Some(handoff) => handoff::append(&base, &handoff, max_context_bytes(bot.harness)),
             None => base,
-        })
+        };
+        Ok((text.trim().to_owned(), Some(instructions)))
     }
 
     /// Starts a bot that isn't running: on its latest conversation, or a new
@@ -373,22 +379,24 @@ impl Bots {
         if context_has_memory(&bot) {
             return Ok(None);
         }
-        let Some(running) = self.current_process(bot_id).await? else {
+        let Some(running) = current(bot_id).await? else {
             return Ok(None);
         };
         let wanted = digest(&base_context(&bot).await?);
-        match launch_record(bot_id).await? {
-            Some(launch) if launch.process_id == running => {
-                if launch.instructions == wanted {
+        let launched_with = match running.instructions {
+            Some(instructions) => instructions,
+            None => match launch_record(bot_id).await? {
+                Some(launch) if launch.process_id == running.process_id => launch.instructions,
+                _ => {
+                    record_legacy_launch(bot_id, &running.process_id, &wanted).await?;
                     return Ok(None);
                 }
-            }
-            _ => {
-                record_launch(bot_id, &running, Some(&wanted)).await?;
-                return Ok(None);
-            }
+            },
+        };
+        if launched_with == wanted {
+            return Ok(None);
         }
-        self.restart_now(bot_id, false, Some(&running))
+        self.restart_now(bot_id, false, Some(&running.process_id))
             .await
             .map(Some)
     }
@@ -460,7 +468,9 @@ impl Bots {
         let timers = laravel::resolve::<Timers>().await?;
         let mut held = held.unwrap_or_default();
         let result = async {
-            if current(bot_id).await?.is_some() {
+            if let Some(running) = current(bot_id).await? {
+                // A reattached session may have started before its predecessor was adopted.
+                adopt_previous(bot_id, &running.session_id, &running.process_id).await?;
                 return state(bot_id).await;
             }
             let bot = enabled_bot(bot_id).await?;
@@ -541,13 +551,6 @@ impl Bots {
         } else {
             previous(&bot.id, bot.harness).await?
         };
-        // Instructions holding a memory snapshot change with every note, so
-        // they aren't tracked.
-        let launched_with = if context_has_memory(bot) {
-            None
-        } else {
-            Some(digest(&base_context(bot).await?))
-        };
         let request = |resume: Option<Resume>| agents::start::Request {
             harness: Some(bot.harness),
             model: bot.model.clone(),
@@ -576,7 +579,7 @@ impl Bots {
             })))
             .await;
             match resumed {
-                Ok(_) => return self.launched(&bot.id, launched_with).await,
+                Ok(launched) => return self.launched(&bot.id, launched).await,
                 // A conversation the CLI can no longer resume starts over
                 // rather than leaving the bot down.
                 Err(error) => {
@@ -595,22 +598,17 @@ impl Bots {
         }
         let started = agents::start::start(request(None)).await;
         lock(&self.handoffs).remove(&bot.id);
-        started?;
-        self.launched(&bot.id, launched_with).await
+        self.launched(&bot.id, started?).await
     }
 
     async fn launched(
         &self,
         bot_id: &str,
-        instructions: Option<String>,
+        launched: agents::launch::Launched,
     ) -> laravel::Result<BotState> {
-        let state = state(bot_id).await?;
-        if let Some(process_id) = &state.process_id {
-            record_launch(bot_id, process_id, instructions.as_deref()).await?;
-            adopt_previous(bot_id, process_id).await?;
-        }
+        adopt_previous(bot_id, &launched.session_id, &launched.process_id).await?;
         emit(bot_id).await;
-        Ok(state)
+        state(bot_id).await
     }
 
     /// The bot's hidden project and folder, kept where the TypeScript server
@@ -823,25 +821,33 @@ fn conversation_saved(harness: HarnessId, cwd: &str, resume_id: &str) -> bool {
     })
 }
 
-async fn current(bot_id: &str) -> laravel::Result<Option<Session>> {
+#[derive(db::FromRow)]
+struct CurrentSession {
+    process_id: String,
+    session_id: String,
+    instructions: Option<String>,
+}
+
+const CURRENT_SESSION: &str = "select sessions.process_id, sessions.id as session_id,
+       json_extract(sessions.runtime_state, '$.botInstructions') as instructions
+     from sessions join processes on processes.id = sessions.process_id
+     where sessions.session_role = ? and sessions.bot_id = ?
+       and sessions.exited_at is null and processes.status = 'running'
+     order by sessions.started_at desc, sessions.rowid desc limit 1";
+
+async fn current(bot_id: &str) -> laravel::Result<Option<CurrentSession>> {
     db::connection(APP_READ)?
-        .query(
-            "select sessions.process_id, sessions.id as session_id, sessions.resume_id
-             from sessions join processes on processes.id = sessions.process_id
-             where sessions.session_role = ? and sessions.bot_id = ?
-               and sessions.exited_at is null and processes.status = 'running'
-             order by sessions.started_at desc limit 1",
-        )
+        .query(CURRENT_SESSION)
         .bind(role(bot_id))
         .bind(bot_id)
         .select_one_as()
         .await
 }
 
-async fn previous(bot_id: &str, harness: HarnessId) -> laravel::Result<Option<Session>> {
+async fn previous(bot_id: &str, harness: HarnessId) -> laravel::Result<Option<PreviousSession>> {
     db::connection(APP_READ)?
         .query(
-            "select process_id, id as session_id, resume_id from sessions
+            "select id as session_id, resume_id from sessions
              where session_role = ? and bot_id = ? and harness = ? and resume_id is not null
                and process_id is not null
              order by started_at desc limit 1",
@@ -889,9 +895,20 @@ async fn sessions(bot_id: &str, except: Option<&str>) -> laravel::Result<Vec<Str
 /// to the new one, so their reports still reach it. The earlier sessions
 /// are read in the transaction that moves the helpers and replies, and
 /// the timers move from the same ones.
-async fn adopt_previous(bot_id: &str, process_id: &str) -> laravel::Result<()> {
+async fn adopt_previous(bot_id: &str, session_id: &str, process_id: &str) -> laravel::Result<()> {
     let (previous, adopted, replies) = db::connection(APP)?
         .transaction(async |tx| {
+            let target = tx
+                .query(CURRENT_SESSION)
+                .bind(role(bot_id))
+                .bind(bot_id)
+                .select_one_as::<CurrentSession>()
+                .await?;
+            if !target.is_some_and(|target| {
+                target.session_id == session_id && target.process_id == process_id
+            }) {
+                return Ok((Vec::new(), 0, 0));
+            }
             let previous: Vec<String> = tx
                 .query(PREVIOUS_SESSIONS)
                 .bind(role(bot_id))
@@ -905,11 +922,12 @@ async fn adopt_previous(bot_id: &str, process_id: &str) -> laravel::Result<()> {
             let adopted = tx
                 .query(
                     "update processes set parent_process_id = ?
-                     where parent_process_id in (
+                     where id <> ? and parent_process_id in (
                        select distinct process_id from sessions
                        where session_role = ? and bot_id = ? and process_id is not null
                          and process_id is not ?)",
                 )
+                .bind(process_id)
                 .bind(process_id)
                 .bind(role(bot_id))
                 .bind(bot_id)
@@ -917,8 +935,10 @@ async fn adopt_previous(bot_id: &str, process_id: &str) -> laravel::Result<()> {
                 .statement()
                 .await?
                 .rows_affected();
-            let replies =
-                crate::notifications::transfer_unread_replies_in(tx, &previous, process_id).await?;
+            let replies = crate::notifications::transfer_unread_replies_in(
+                tx, &previous, process_id, session_id,
+            )
+            .await?;
             Ok((previous, adopted, replies))
         })
         .await?;
@@ -935,7 +955,7 @@ async fn adopt_previous(bot_id: &str, process_id: &str) -> laravel::Result<()> {
     if !previous.is_empty() {
         laravel::resolve::<Timers>()
             .await?
-            .transfer_owner(&previous, process_id)
+            .transfer_owner(&previous, process_id, session_id)
             .await?;
     }
     Ok(())
@@ -954,16 +974,12 @@ async fn launch_record(bot_id: &str) -> laravel::Result<Option<Launch>> {
         .and_then(|json| serde_json::from_str(&json).ok()))
 }
 
-/// Records what `process_id` launched with; `None` for instructions that
-/// aren't tracked, which forgets any record.
-async fn record_launch(
+/// Establishes a comparison point for a session without recorded instructions.
+async fn record_legacy_launch(
     bot_id: &str,
     process_id: &str,
-    instructions: Option<&str>,
+    instructions: &str,
 ) -> laravel::Result<()> {
-    let Some(instructions) = instructions else {
-        return crate::settings::remove_raw(&launch_key(bot_id)).await;
-    };
     let launch = Launch {
         process_id: process_id.to_owned(),
         instructions: instructions.to_owned(),
@@ -973,7 +989,7 @@ async fn record_launch(
 
 fn digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(text.as_bytes())
+    Sha256::digest(text.trim().as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()

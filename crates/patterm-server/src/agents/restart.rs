@@ -263,7 +263,11 @@ async fn restart(
     }
     crate::search::reindex_session(&launched.session_id).await;
     timers
-        .transfer_owner(&[process_id.to_owned()], &launched.process_id)
+        .transfer_owner(
+            &[process_id.to_owned()],
+            &launched.process_id,
+            &launched.session_id,
+        )
         .await?;
     timers.release(&held).await?;
     // Its subagents now belong to the new process, so closing stops

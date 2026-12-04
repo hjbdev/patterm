@@ -1115,19 +1115,21 @@ pub async fn transfer_unread_replies_in(
     tx: &mut AnyTransaction<'_>,
     from: &[String],
     to: &str,
+    session_id: &str,
 ) -> laravel::Result<u64> {
     if from.is_empty() {
         return Ok(0);
     }
     let sql = format!(
-        "update notifications set process_id = ?1,
-           session_id = (select sessions.id from sessions where sessions.process_id = ?1
-                         order by sessions.started_at desc limit 1)
+        "update notifications set process_id = ?1, session_id = ?2
          where process_id in ({}) and kind = 'turn_finished' and read_at is null and resolved_at is null
            and exists (select 1 from processes where processes.id = ?1)",
-        (0..from.len()).map(|index| format!("?{}", index + 2)).collect::<Vec<_>>().join(", ")
+        (0..from.len()).map(|index| format!("?{}", index + 3)).collect::<Vec<_>>().join(", ")
     );
-    let mut query = tx.query(db::sqlx::AssertSqlSafe(sql)).bind(to);
+    let mut query = tx
+        .query(db::sqlx::AssertSqlSafe(sql))
+        .bind(to)
+        .bind(session_id);
     for process_id in from {
         query = query.bind(process_id);
     }
