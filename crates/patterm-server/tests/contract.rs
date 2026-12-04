@@ -2634,15 +2634,46 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
             ..old
         };
 
-        // A holds old-project prose in one WAL snapshot.
+        let old_batch = summary
+            .prepare(&old, SummaryContext::default())
+            .await
+            .expect("prepare")
+            .expect("old prose");
+        assert_eq!(old_batch.text(), "User: Old project prose");
+
+        // Two WAL snapshots overlap: A keeps the old project's prose, while a
+        // second writer relinks the conversation and replaces its message.
         let mut a = summary.snapshot().await.expect("snapshot");
         assert!(a.load(&old).await.expect("load").is_some());
+        let mut history_a = history
+            .reader()
+            .summary_snapshot()
+            .await
+            .expect("history snapshot");
+        assert!(history_a.source(&old).await.expect("source").is_some());
 
-        relink_summary_conversation(&database, "relink-conversation", "summary_project_b").await;
+        replace_and_relink_summary(
+            &history,
+            &database,
+            "relink-conversation",
+            "summary_project_b",
+            "User",
+            "New project prose",
+        )
+        .await;
 
-        // A still sees the old snapshot, but prepare must not use its thread.
+        // A still sees the old snapshot. The fresh combined prepare sees the
+        // relinked conversation and its distinct prose, never A's old thread.
+        assert!(history_a.source(&old).await.expect("source").is_some());
+        assert_eq!(
+            history_a
+                .first_user_text("relink-conversation")
+                .await
+                .expect("first user")
+                .as_deref(),
+            Some("Old project prose")
+        );
         assert!(a.load(&old).await.expect("load").is_some());
-        drop(a);
         assert!(
             summary
                 .prepare(&old, SummaryContext::default())
@@ -2655,10 +2686,26 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
             .await
             .expect("prepare")
             .expect("relinked prose");
-        assert_eq!(batch.text(), "User: Old project prose");
+        assert_eq!(batch.text(), "User: New project prose");
+        assert_eq!(
+            batch.context().owner_goal.as_deref(),
+            Some("New project prose")
+        );
         assert_eq!(
             batch.coverage(),
             patterm_server::auto_summaries::history::Coverage::Complete
+        );
+        drop(a);
+
+        // A batch prepared for the old identity cannot be revalidated as the
+        // new one, even though the conversation row itself is the same.
+        let mut fresh = summary.snapshot().await.expect("snapshot");
+        assert!(
+            fresh
+                .revalidate(&new, &old_batch)
+                .await
+                .expect("revalidate")
+                .is_none()
         );
     })
     .await;
@@ -2777,11 +2824,32 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
     .await;
 }
 
-async fn relink_summary_conversation(
+async fn replace_and_relink_summary(
+    history: &patterm_history::History,
     database: &std::path::Path,
     conversation_id: &str,
     project_id: &str,
+    label: &str,
+    text: &str,
 ) {
+    history
+        .writer()
+        .replace_messages(
+            conversation_id,
+            &[patterm_history::NewMessage {
+                id: format!("{conversation_id}-0"),
+                seq: 0,
+                role: "user".into(),
+                kind: "message".into(),
+                text: text.into(),
+                metadata: "{}".into(),
+                created_at: "2024-01-01T00:00:00Z".into(),
+                ..patterm_history::NewMessage::default()
+            }],
+        )
+        .await
+        .expect("replaced message");
+
     use laravel::db::sqlx::Connection as _;
     use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
@@ -2789,6 +2857,28 @@ async fn relink_summary_conversation(
         SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
             .await
             .expect("history connection");
+    let message_hash = summary_hash(&format!("{label}\n{text}"));
+    let prefix = summary_hash(&format!("\n{message_hash}"));
+    laravel::db::sqlx::query("insert into summary_prose values (?, 0, ?, ?, ?, ?, ?)")
+        .bind(conversation_id)
+        .bind(format!("{conversation_id}-0"))
+        .bind(label)
+        .bind(text.len() as i64)
+        .bind(&message_hash)
+        .bind(&prefix)
+        .execute(&mut connection)
+        .await
+        .expect("replaced prose");
+    laravel::db::sqlx::query(
+        "update summary_prose_sources set revision = revision + 1, message_count = 1,
+          total_bytes = ?, content_hash = ? where conversation_id = ?",
+    )
+    .bind(text.len() as i64)
+    .bind(&prefix)
+    .bind(conversation_id)
+    .execute(&mut connection)
+    .await
+    .expect("replaced source");
     laravel::db::sqlx::query("update conversations set project_id = ? where id = ?")
         .bind(project_id)
         .bind(conversation_id)
