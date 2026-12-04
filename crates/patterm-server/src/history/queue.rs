@@ -31,6 +31,13 @@ pub enum Action {
     },
     DeleteConversation(String),
     DeleteProjectHistory(String),
+    /// Purges a project's history and deletes its app records in one job, so
+    /// no import can start between them.
+    RemoveProject {
+        project_id: String,
+        project_name: String,
+        actor: crate::timeline::Actor,
+    },
 }
 
 impl Action {
@@ -40,6 +47,7 @@ impl Action {
             Self::ResetImports { .. } => "reset_imports",
             Self::DeleteConversation(_) => "delete_conversation",
             Self::DeleteProjectHistory(_) => "delete_project_history",
+            Self::RemoveProject { .. } => "remove_project",
         }
     }
 
@@ -135,6 +143,7 @@ impl Job {
             project_id: match &self.action {
                 Action::Import(request) => request.project_id.clone(),
                 Action::DeleteProjectHistory(project_id) => Some(project_id.clone()),
+                Action::RemoveProject { project_id, .. } => Some(project_id.clone()),
                 _ => None,
             },
             queued_at: self.queued_at.clone(),
@@ -222,6 +231,20 @@ impl State {
     }
 }
 
+fn push_job(
+    state: &mut State,
+    action: Action,
+    waiter: Option<oneshot::Sender<Result<Value, String>>>,
+) -> String {
+    let job = Job::new(action, 0);
+    let job_id = job.id.clone();
+    if let Some(waiter) = waiter {
+        state.waiters.insert(job_id.clone(), waiter);
+    }
+    state.queued.push_back(job);
+    job_id
+}
+
 /// Runs after each job with its outcome, such as waking semantic search.
 pub type OnFinished = Arc<dyn Fn(&Action, &Value) + Send + Sync>;
 
@@ -267,6 +290,14 @@ impl ImportQueue {
     }
 
     pub fn enqueue(&self, action: Action) -> Enqueued {
+        self.enqueue_with(action, None)
+    }
+
+    fn enqueue_with(
+        &self,
+        action: Action,
+        waiter: Option<oneshot::Sender<Result<Value, String>>>,
+    ) -> Enqueued {
         let mut state = self.state();
         if self.is_stopped() {
             return Enqueued {
@@ -282,8 +313,12 @@ impl ImportQueue {
                 .iter()
                 .position(|job| job.action.coalesce_key().as_ref() == Some(&key))
             {
+                let job_id = state.queued[index].id.clone();
+                if let Some(waiter) = waiter {
+                    state.waiters.insert(job_id.clone(), waiter);
+                }
                 return Enqueued {
-                    job_id: state.queued[index].id.clone(),
+                    job_id,
                     status: "queued",
                     position: Some(index + 1),
                     queue_depth: state.depth(),
@@ -294,6 +329,9 @@ impl ImportQueue {
             {
                 let job_id = active.id.clone();
                 state.dirty.insert(key, action);
+                if let Some(waiter) = waiter {
+                    state.waiters.insert(job_id.clone(), waiter);
+                }
                 return Enqueued {
                     job_id,
                     status: "queued",
@@ -302,9 +340,7 @@ impl ImportQueue {
                 };
             }
         }
-        let job = Job::new(action, 0);
-        let job_id = job.id.clone();
-        state.queued.push_back(job);
+        let job_id = push_job(&mut state, action, waiter);
         let position = state.queued.len();
         let queue_depth = state.depth();
         drop(state);
@@ -317,16 +353,14 @@ impl ImportQueue {
         }
     }
 
-    /// Queues `action` and waits for its result.
+    /// Queues `action` and waits for its result. The waiter is registered
+    /// with the job before the worker can take it, so a fast job can't finish
+    /// first.
     pub async fn run_now(&self, action: Action) -> Result<Value, String> {
         let (sender, receiver) = oneshot::channel();
-        let enqueued = self.enqueue(action);
-        {
-            let mut state = self.state();
-            if self.is_stopped() {
-                return Err("the history queue stopped".to_owned());
-            }
-            state.waiters.insert(enqueued.job_id, sender);
+        let enqueued = self.enqueue_with(action, Some(sender));
+        if enqueued.status == "stopped" {
+            return Err("the history queue stopped".to_owned());
         }
         receiver
             .await
@@ -448,11 +482,32 @@ impl ImportQueue {
                     .map_err(|e| message(&e))?;
                 Ok(json!({ "deletedConversations": deleted }))
             }
+            Action::RemoveProject {
+                project_id,
+                project_name,
+                actor,
+            } => {
+                let deleted = history
+                    .writer()
+                    .delete_project_history(project_id)
+                    .await
+                    .map_err(|e| message(&e))?;
+                crate::projects::delete_records(project_id, project_name, actor)
+                    .await
+                    .map_err(|e| message(&e))?;
+                Ok(json!({ "deletedConversations": deleted, "removed": true }))
+            }
         }
     }
 
     async fn import(&self, history: &History, request: &ImportRequest) -> Result<Value, String> {
-        let inputs = super::sources::import_inputs()
+        let secrets = laravel::resolve::<crate::secrets::Secrets>()
+            .await
+            .map_err(|error| error.to_string())?
+            .known_values()
+            .await
+            .map_err(|error| error.to_string())?;
+        let inputs = super::sources::import_inputs(&secrets)
             .await
             .map_err(|error| error.to_string())?;
         let state = self.state.clone();

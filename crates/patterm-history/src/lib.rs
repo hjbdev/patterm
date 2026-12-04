@@ -156,6 +156,9 @@ pub struct History {
     reader: Reader,
     redactor: Arc<redact::Redactor>,
     prefixes: Mutex<ingest::Prefixes>,
+    /// The redactor revision whose values the stored titles were last masked
+    /// with, so an unchanged set doesn't rescan them on every import.
+    title_revision: Mutex<Option<u64>>,
     quiet_replies: Option<PathBuf>,
 }
 
@@ -182,6 +185,7 @@ impl History {
             ),
             redactor,
             prefixes: Mutex::default(),
+            title_revision: Mutex::default(),
             quiet_replies: options.quiet_replies,
         })
     }
@@ -198,6 +202,39 @@ impl History {
 
     pub fn reader(&self) -> &Reader {
         &self.reader
+    }
+
+    /// Retitles conversations from their sessions, masking stored values in
+    /// the titles before they are written and indexed.
+    pub async fn sync_session_titles(&self, sessions: &[SessionTitle]) -> Result<Vec<String>> {
+        self.writer
+            .sync_session_titles(sessions, &self.redactor)
+            .await
+    }
+
+    /// Masks every stored title with these known values. The first import and
+    /// every change to the known set run it, so imported and migrated titles
+    /// are corrected before the file fast paths can skip them.
+    pub async fn redact_titles(&self, values: &[String]) -> Result<u64> {
+        self.redactor.use_known_values(values);
+        self.redact_titles_if_needed().await
+    }
+
+    pub(crate) async fn redact_titles_if_needed(&self) -> Result<u64> {
+        let revision = self.redactor.revision();
+        let current = *self
+            .title_revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current == Some(revision) {
+            return Ok(0);
+        }
+        let changed = self.writer.redact_titles(&self.redactor).await?;
+        *self
+            .title_revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(revision);
+        Ok(changed)
     }
 
     /// Checks that the keyword index holds exactly what the rows project.

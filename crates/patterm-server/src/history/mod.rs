@@ -84,6 +84,19 @@ impl HistoryService {
             .await
             .map_err(|error| laravel::Error::msg(error.to_string()))?,
         );
+        // A staged history database was copied before this server could read
+        // the vault. Mask stored titles before readers see the database.
+        let known = laravel::resolve::<crate::secrets::Secrets>()
+            .await?
+            .known_values()
+            .await?;
+        let titles = history
+            .redact_titles(&known)
+            .await
+            .map_err(|error| laravel::Error::msg(error.to_string()))?;
+        if titles > 0 {
+            tracing::info!(titles, "redacted stored history titles");
+        }
         let defaults = match home {
             HistoryHome::Owner => {
                 patterm_history::default_sources(&crate::paths::home()?, &|name| {

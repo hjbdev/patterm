@@ -334,7 +334,7 @@ async fn imports_and_reads_like_typescript() {
         if index == 0 {
             let titles: Vec<SessionTitle> =
                 serde_json::from_value(golden["titles"].clone()).unwrap();
-            let retitled = history.writer().sync_session_titles(&titles).await.unwrap();
+            let retitled = history.sync_session_titles(&titles).await.unwrap();
             assert_eq!(
                 retitled.len() as u64,
                 golden["retitled"].as_u64().unwrap(),
