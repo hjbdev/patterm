@@ -50,7 +50,12 @@ export class ApiRequestError extends Error {
 
 // The Rust server's page advertises its typed API. A TypeScript-served page
 // or Electron has no marker, so its calls keep the MCP tool path.
-export const typedApi = (): boolean => (window.patterm as { typedApi?: boolean }).typedApi === true;
+export const typedApi = (): boolean => window.patterm.typedApi === true;
+
+// One transport per backend: the typed route on a Rust page, the legacy MCP
+// tool elsewhere. A failed call is never retried on the other transport.
+const legacy = <T>(tool: string, args: unknown = {}): Promise<T> =>
+  window.patterm.call(tool, args) as Promise<T>;
 
 // A failed request's message: the Rust server sends `message`, the
 // TypeScript server `error`.
@@ -381,27 +386,56 @@ export const browserApi = {
 };
 
 // This host's imported conversation history. A paired host's records keep
-// using its tools until pairing moves to the typed API.
+// using its tools until pairing moves to the typed API; a TypeScript-served
+// page keeps the tool path for this host too.
 export const historyApi = {
-  list: (projectId: string, input: HistoryListQuery = {}) => apiRequest<ConversationList>('GET', `${project(projectId)}/history${query(input)}`),
-  families: (projectId: string, input: HistoryFamiliesQuery = {}) => apiRequest<Families>('GET', `${project(projectId)}/history/families${query(input)}`),
-  search: (projectId: string, input: HistorySearchQuery) => apiRequest<FamilySearch>('GET', `${project(projectId)}/history/search${query(input)}`),
-  conversation: (conversationId: string, input: HistoryPageQuery = {}) => apiRequest<ConversationPage>('GET', `/api/history/conversations/${id(conversationId)}${query(input)}`),
+  list: (projectId: string, input: HistoryListQuery = {}) => typedApi()
+    ? apiRequest<ConversationList>('GET', `${project(projectId)}/history${query(input)}`)
+    : legacy<ConversationList>('history_list', { project_id: projectId, ...input }),
+  families: (projectId: string, input: HistoryFamiliesQuery = {}) => typedApi()
+    ? apiRequest<Families>('GET', `${project(projectId)}/history/families${query(input)}`)
+    : legacy<Families>('history_families', { project_id: projectId, ...input }),
+  search: (projectId: string, input: HistorySearchQuery) => typedApi()
+    ? apiRequest<FamilySearch>('GET', `${project(projectId)}/history/search${query(input)}`)
+    : legacy<FamilySearch>('history_search', { project_id: projectId, ...input }),
+  conversation: (conversationId: string, input: HistoryPageQuery = {}) => typedApi()
+    ? apiRequest<ConversationPage>('GET', `/api/history/conversations/${id(conversationId)}${query(input)}`)
+    : legacy<ConversationPage>('history_get', { conversation_id: conversationId, ...input }),
   // Continues a conversation as a live agent, replacing an empty tab.
-  resume: (input: HistoryResume) => apiRequest<HistoryResumed>('POST', '/api/history/resume', input),
-  media: (projectId: string, input: MediaQuery = {}) => apiRequest<MediaList>('GET', `${project(projectId)}/media${query(input)}`),
-  mediaData: (projectId: string, sha256: string) => apiRequest<MediaData>('GET', `${project(projectId)}/media/${id(sha256)}`)
+  resume: (input: HistoryResume) => typedApi()
+    ? apiRequest<HistoryResumed>('POST', '/api/history/resume', input)
+    : legacy<HistoryResumed>('history_resume', input),
+  media: (projectId: string, input: MediaQuery = {}) => typedApi()
+    ? apiRequest<MediaList>('GET', `${project(projectId)}/media${query(input)}`)
+    : legacy<MediaList>('media_list', { project_id: projectId, ...input }),
+  mediaData: (projectId: string, sha256: string) => typedApi()
+    ? apiRequest<MediaData>('GET', `${project(projectId)}/media/${id(sha256)}`)
+    : legacy<MediaData>('media_get', { project_id: projectId, sha256 })
 };
 
 export const usageApi = {
-  summary: (days: number) => apiRequest<UsageSummary>('GET', `/api/usage${query({ days })}`),
-  plans: () => apiRequest<UsagePlanSettings>('GET', '/api/settings/usage-plans'),
-  updatePlans: (settings: UsagePlanSettings) => apiRequest<UsagePlanSettings>('PUT', '/api/settings/usage-plans', settings)
+  summary: (days: number) => typedApi()
+    ? apiRequest<UsageSummary>('GET', `/api/usage${query({ days })}`)
+    : legacy<UsageSummary>('usage_summary', { days }),
+  plans: () => typedApi()
+    ? apiRequest<UsagePlanSettings>('GET', '/api/settings/usage-plans')
+    : legacy<UsagePlanSettings>('settings_usage_plans_get'),
+  updatePlans: (settings: UsagePlanSettings) => typedApi()
+    ? apiRequest<UsagePlanSettings>('PUT', '/api/settings/usage-plans', settings)
+    : legacy<UsagePlanSettings>('settings_usage_plans_update', settings)
 };
 
 export const telemetryApi = {
-  settings: () => apiRequest<TelemetrySettings>('GET', '/api/settings/telemetry'),
-  update: (settings: TelemetrySettingsUpdate) => apiRequest<TelemetrySettings>('PUT', '/api/settings/telemetry', settings),
-  record: (report: TelemetryRecord) => apiRequest<TelemetryAccepted>('POST', '/api/telemetry/record', report),
-  feedback: (feedback: TelemetryFeedback) => apiRequest<TelemetryAccepted>('POST', '/api/telemetry/feedback', feedback)
+  settings: () => typedApi()
+    ? apiRequest<TelemetrySettings>('GET', '/api/settings/telemetry')
+    : legacy<TelemetrySettings>('settings_telemetry_get'),
+  update: (settings: TelemetrySettingsUpdate) => typedApi()
+    ? apiRequest<TelemetrySettings>('PUT', '/api/settings/telemetry', settings)
+    : legacy<TelemetrySettings>('settings_telemetry_update', settings),
+  record: (report: TelemetryRecord) => typedApi()
+    ? apiRequest<TelemetryAccepted>('POST', '/api/telemetry/record', report)
+    : legacy<TelemetryAccepted>('telemetry_record', report),
+  feedback: (feedback: TelemetryFeedback) => typedApi()
+    ? apiRequest<TelemetryAccepted>('POST', '/api/telemetry/feedback', feedback)
+    : legacy<TelemetryAccepted>('telemetry_feedback', feedback)
 };
