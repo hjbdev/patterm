@@ -1,15 +1,17 @@
 //! `GET` and `PUT /api/settings/{appearance,layout,sidebar}`, and the
 //! status labels: `GET` and `POST /api/settings/status-labels`, and
-//! `DELETE /api/settings/status-labels/{id}`.
+//! `DELETE /api/settings/status-labels/{id}`. A scope's tab layout: `GET`
+//! and `PUT /api/settings/tab-layouts/{scope}`.
 
 use laravel::http::Json;
 use laravel::routing::{Params, Router};
 use patterm_protocol::settings::{AppearanceSettings, SidebarState, WorkspaceLayout};
 use patterm_protocol::status_labels::{SaveStatusLabel, StatusLabelSettings};
+use patterm_protocol::tab_layouts::{SaveTabLayout, StoredTabLayout};
 
 use super::ApiJson;
 use crate::settings::{self, Setting};
-use crate::status_labels;
+use crate::{status_labels, tab_layouts};
 
 pub fn routes(route: &mut Router) {
     route.get("/settings/appearance", show::<AppearanceSettings>);
@@ -21,6 +23,8 @@ pub fn routes(route: &mut Router) {
     route.get("/settings/status-labels", status_labels);
     route.post("/settings/status-labels", save_status_label);
     route.delete("/settings/status-labels/{label}", delete_status_label);
+    route.get("/settings/tab-layouts/{scope}", tab_layout);
+    route.put("/settings/tab-layouts/{scope}", save_tab_layout);
 }
 
 async fn status_labels() -> laravel::Result<Json<StatusLabelSettings>> {
@@ -38,6 +42,17 @@ async fn delete_status_label(
     Params(id): Params<String>,
 ) -> laravel::Result<Json<StatusLabelSettings>> {
     Ok(Json(status_labels::delete(&id).await?))
+}
+
+async fn tab_layout(Params(scope): Params<String>) -> laravel::Result<Json<StoredTabLayout>> {
+    Ok(Json(tab_layouts::get(&scope).await?))
+}
+
+async fn save_tab_layout(
+    Params(scope): Params<String>,
+    ApiJson(layout): ApiJson<SaveTabLayout>,
+) -> laravel::Result<Json<StoredTabLayout>> {
+    Ok(Json(tab_layouts::save(&scope, layout).await?))
 }
 
 async fn show<S: Setting>() -> laravel::Result<Json<S>> {

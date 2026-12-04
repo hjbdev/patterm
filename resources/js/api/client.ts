@@ -10,6 +10,7 @@ import type { AppearanceSettings, WorkspaceLayout } from './generated/settings';
 import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs';
 import type { SearchQuery, SearchResponse } from './generated/search';
 import type { PinnedStatusLabel, SaveStatusLabel, StatusLabelSettings } from './generated/statusLabels';
+import type { SaveTabLayout, StoredTabLayout } from './generated/tabLayouts';
 import type { SetTimer, Timer } from './generated/timers';
 import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
 import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
@@ -93,6 +94,13 @@ export const statusLabelsApi = {
   // Adds a label, or edits the one `id` names.
   save: (input: SaveStatusLabel) => apiRequest<StatusLabelSettings>('POST', '/api/settings/status-labels', input),
   remove: (labelId: string) => apiRequest<StatusLabelSettings>('DELETE', `/api/settings/status-labels/${id(labelId)}`)
+};
+
+// The owner's tab layouts, one per scope. A save names the revision it
+// edited and is refused (409) if another client saved since.
+export const tabLayoutsApi = {
+  get: (scope: string) => apiRequest<StoredTabLayout>('GET', `/api/settings/tab-layouts/${id(scope)}`),
+  save: (scope: string, input: SaveTabLayout) => apiRequest<StoredTabLayout>('PUT', `/api/settings/tab-layouts/${id(scope)}`, input)
 };
 
 export const searchApi = {

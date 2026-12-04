@@ -28,6 +28,7 @@ pub mod session_worktrees;
 pub mod settings;
 pub mod socket;
 pub mod status_labels;
+pub mod tab_layouts;
 pub mod terminals;
 pub mod time;
 pub mod timeline;
