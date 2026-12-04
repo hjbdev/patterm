@@ -228,10 +228,15 @@ impl Installer {
         });
         *slot = Some(Arc::clone(&operation));
         drop(slot);
+        let guard = OperationGuard {
+            inner: Arc::clone(&self.inner),
+            operation: Arc::clone(&operation),
+            armed: true,
+        };
         let inner = Arc::clone(&self.inner);
         let worker = Arc::clone(&operation);
         drop(laravel::task::spawn(async move {
-            inner.run(worker).await;
+            inner.run(worker, guard).await;
         }));
         operation
     }
@@ -253,7 +258,7 @@ impl Inner {
         installed_on_disk(&self.directory, &self.path, &self.manifest)
     }
 
-    async fn run(self: Arc<Self>, operation: Arc<Operation>) {
+    async fn run(self: Arc<Self>, operation: Arc<Operation>, guard: OperationGuard) {
         let mut cancelled = operation.cancel.subscribe();
         let result = self.perform(&mut cancelled, &operation).await;
         let state = match &result {
@@ -265,6 +270,9 @@ impl Inner {
         };
         self.set(state, &operation);
         self.finish(&operation, result);
+        // Only normal completion disarms; an abort before this point settles
+        // as Aborted and leaves no stuck operation.
+        guard.disarm();
     }
 
     async fn perform(
@@ -530,6 +538,39 @@ impl Inner {
         }
     }
 
+    /// Settles an operation whose worker was dropped before it could finish,
+    /// including one that was never polled. The slot is released only when it
+    /// still names this operation, and the abort is stored for current and
+    /// late followers alike.
+    fn abort(&self, operation: &Arc<Operation>) {
+        let owned = {
+            let mut slot = self
+                .operation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, operation))
+            {
+                slot.take();
+                true
+            } else {
+                false
+            }
+        };
+        if owned {
+            let state = if self.installed() {
+                InstallState::Installed
+            } else {
+                InstallState::Absent
+            };
+            self.set(state, operation);
+        }
+        operation
+            .done
+            .send_replace(Some(Err(InstallError::Aborted)));
+    }
+
     fn finish(&self, operation: &Arc<Operation>, result: InstallResult) {
         let mut slot = self
             .operation
@@ -543,6 +584,30 @@ impl Inner {
         }
         drop(slot);
         operation.done.send_replace(Some(result));
+    }
+}
+
+/// Owns an operation from the moment it is published. If the worker future is
+/// dropped before normal completion, including before its first poll, this
+/// releases the slot and stores an abort for every follower. Normal completion
+/// consumes it with [`disarm`](Self::disarm).
+struct OperationGuard {
+    inner: Arc<Inner>,
+    operation: Arc<Operation>,
+    armed: bool,
+}
+
+impl OperationGuard {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.abort(&self.operation);
+        }
     }
 }
 
@@ -778,8 +843,56 @@ mod tests {
         (format!("http://{address}/model.gguf"), task)
     }
 
+    /// Serves a stalled first request after a partial write, then serves the
+    /// full body to the next request.
+    async fn stalled_then_full_server(
+        body: Vec<u8>,
+        hits: Arc<AtomicUsize>,
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut request = vec![0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let (first, _) = body.split_at(16.min(body.len()));
+                let _ = stream.write_all(first).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if let Ok((mut stream, _)) = listener.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut request = vec![0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{address}/model.gguf"), task)
+    }
+
     fn installer(directory: &Path, manifest: Manifest) -> Installer {
         Installer::with_manifest(directory.to_owned(), manifest)
+    }
+
+    fn operation() -> Arc<Operation> {
+        let (cancel, _) = watch::channel(false);
+        let (done, _) = watch::channel::<Option<InstallResult>>(None);
+        Arc::new(Operation {
+            cancel,
+            done,
+            callbacks: Arc::new(Mutex::new(Vec::new())),
+        })
     }
 
     /// The HTTP client needs the application it belongs to, as the server
@@ -802,6 +915,23 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the fixture server was not reached");
+    }
+
+    fn no_partials(directory: &Path) -> bool {
+        std::fs::read_dir(directory)
+            .expect("directory")
+            .filter_map(Result::ok)
+            .all(|entry| !entry.file_name().to_string_lossy().ends_with(".partial"))
+    }
+
+    async fn wait_for_partial(directory: &Path) {
+        for _ in 0..400 {
+            if !no_partials(directory) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the partial file was not created");
     }
 
     fn marker_temps(directory: &Path) -> Vec<String> {
@@ -1120,13 +1250,7 @@ mod tests {
             directory.path(),
             manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
         );
-        let (cancel, _) = watch::channel(false);
-        let (done, _) = watch::channel::<Option<InstallResult>>(None);
-        let operation = Arc::new(Operation {
-            cancel,
-            done,
-            callbacks: Arc::new(Mutex::new(Vec::new())),
-        });
+        let operation = operation();
         let path = directory.path().join(".model.partial");
         std::fs::write(&path, b"partial").expect("partial");
         drop(PartialFile {
@@ -1250,6 +1374,131 @@ mod tests {
             1,
             "the retry adopts the verified model without another download"
         );
+        assert!(installer.installed());
+    }
+    #[test]
+    fn an_abort_guard_releases_only_its_own_slot() {
+        let directory = tempfile::tempdir().expect("directory");
+        let installer = installer(
+            directory.path(),
+            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
+        );
+        let first = operation();
+        let second = operation();
+        *installer.inner.operation.lock().expect("slot") = Some(Arc::clone(&second));
+        drop(OperationGuard {
+            inner: Arc::clone(&installer.inner),
+            operation: Arc::clone(&first),
+            armed: true,
+        });
+        assert!(
+            installer
+                .inner
+                .operation
+                .lock()
+                .expect("slot")
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &second))
+        );
+        let receiver = first.done.subscribe();
+        let result = receiver.borrow().as_ref().cloned();
+        assert!(
+            matches!(result, Some(Err(InstallError::Aborted))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_never_polled_worker_releases_the_slot_and_reports_aborted() {
+        let directory = tempfile::tempdir().expect("directory");
+        let installer = installer(
+            directory.path(),
+            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"never-fetched"),
+        );
+        let app = application();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let operation = runtime.block_on(app.scope(async || installer.begin(Arc::new(|| {}))));
+        // The worker was spawned but never polled; dropping the runtime drops
+        // the future and its operation guard.
+        drop(runtime);
+        assert!(installer.inner.operation.lock().expect("slot").is_none());
+        assert_eq!(installer.state(), InstallState::Absent);
+        assert!(!installer.path().exists());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let result = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                Installer::follow(operation.done.subscribe()),
+            )
+            .await
+        });
+        let result = result.expect("the abort is stored for a late follower");
+        assert!(matches!(result, Err(InstallError::Aborted)), "{result:?}");
+        // No implicit retry: the abort released the slot, so a new explicit
+        // request starts its own attempt.
+        let retry = runtime.block_on(app.scope(async || {
+            tokio::time::timeout(Duration::from_secs(2), installer.install(|| {})).await
+        }));
+        assert!(matches!(retry, Ok(Err(InstallError::Http(_)))), "{retry:?}");
+    }
+
+    #[tokio::test]
+    async fn an_aborted_download_after_a_partial_write_settles_and_allows_a_retry() {
+        let directory = tempfile::tempdir().expect("directory");
+        let body = b"aborted-after-a-partial-write".to_vec();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (url, task) = stalled_then_full_server(body.clone(), hits.clone()).await;
+        let installer = installer(directory.path(), manifest(url, &body));
+        let app = application();
+        let operation = operation();
+        let handle = app
+            .scope(async || {
+                *installer.inner.operation.lock().expect("slot") = Some(Arc::clone(&operation));
+                let guard = OperationGuard {
+                    inner: Arc::clone(&installer.inner),
+                    operation: Arc::clone(&operation),
+                    armed: true,
+                };
+                let inner = Arc::clone(&installer.inner);
+                let worker = Arc::clone(&operation);
+                Some(laravel::task::spawn(async move {
+                    inner.run(worker, guard).await;
+                }))
+            })
+            .await
+            .expect("worker");
+        wait_for_partial(directory.path()).await;
+        handle.abort();
+        let _ = handle.await;
+        assert!(!installer.path().exists());
+        assert!(no_partials(directory.path()));
+        assert!(!directory.path().join(MARKER).exists());
+        assert!(marker_temps(directory.path()).is_empty());
+        assert_eq!(installer.state(), InstallState::Absent);
+        assert!(installer.inner.operation.lock().expect("slot").is_none());
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            Installer::follow(operation.done.subscribe()),
+        )
+        .await
+        .expect("the abort is stored for a late follower");
+        assert!(matches!(result, Err(InstallError::Aborted)), "{result:?}");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            app.scope(async || installer.install(|| {}).await),
+        )
+        .await
+        .expect("the retry starts")
+        .expect("the retry installs");
+        task.await.expect("server");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read(installer.path()).expect("model"), body);
         assert!(installer.installed());
     }
 }
