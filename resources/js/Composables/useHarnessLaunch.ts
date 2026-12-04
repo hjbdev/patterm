@@ -1,6 +1,7 @@
 import { computed, watchEffect } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { harnessApi } from '../api/client';
+import type { LaunchedAgent } from '../api/generated/agents';
 import { harnessLaunches, type HarnessLaunchInput } from '../lib/harnessLaunches';
 import { useWorkbench } from './useWorkbench';
 
@@ -8,7 +9,10 @@ export function useHarnessLaunch() {
   const router = useRouter();
   const { refresh } = useWorkbench();
   function launchHarness(input: HarnessLaunchInput): void {
-    const launch = harnessLaunches.start(input, harnessApi.launch);
+    // The desktop app's IPC serves launches until cutover.
+    const launch = harnessLaunches.start(input, window.patterm.runtime === 'browser'
+      ? harnessApi.launch
+      : (args) => window.patterm.call('harness_launch', args) as Promise<LaunchedAgent>);
     const from = router.currentRoute.value.fullPath;
     const opened = router.push({ name: 'launch', params: { projectId: input.projectId, launchId: launch.id } })
       .then((failure) => !failure, () => false);

@@ -974,6 +974,7 @@ async fn run_external(
             .await
             .map_err(|error| Failure::new("ToolError", shown(error)))?;
         let name = &entry.name;
+        let mut connection = prepared.connection;
         match policy {
             McpToolPolicy::Allow => {}
             McpToolPolicy::Deny => {
@@ -1014,9 +1015,16 @@ async fn run_external(
                     .ask_external(process_id, &ask, &Value::Object(args.clone()), &caller.deadline)
                     .await
                     .map_err(|denied| Failure::new("PermissionDenied", denied))?;
+                // The idle reaper may have closed the connection while the
+                // card waited, so the call takes a live one.
+                connection = hub
+                    .prepare_call(&entry.id, tool)
+                    .await
+                    .map_err(|error| Failure::new("ToolError", error.to_string()))?
+                    .connection;
             }
         }
-        hub.dispatch_call(&prepared.connection, tool, args)
+        hub.dispatch_call(&connection, tool, args)
             .await
             .map_err(|error| Failure::new("ToolError", error.to_string()))
     }
