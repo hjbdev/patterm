@@ -136,13 +136,14 @@ pub(crate) fn clean(text: &str) -> String {
     js::trim(&CONTROL.replace_all(&stripped, "")).to_owned()
 }
 
-/// A final boundary shape: clean, clip to `max` bytes at a UTF-8 boundary,
-/// then mask. Redaction runs last because it can expand the text.
+/// A final boundary shape: clean the whole field, mask it before clipping so
+/// a marker crossing the clip cannot leave a fragment, clip at a UTF-8
+/// boundary, then mask the shaped value again.
 pub(crate) fn shape(redactor: &Redactor, text: &str, max: usize) -> String {
     let clean = clean(text);
-    redactor
-        .redact(Some(&clean[..clean.floor_char_boundary(max)]))
-        .text
+    let masked = redactor.redact(Some(&clean)).text;
+    let clipped = &masked[..masked.floor_char_boundary(max)];
+    redactor.redact(Some(clipped)).text
 }
 
 /// Rewrites a conversation's prose rows and bumps its revision when they

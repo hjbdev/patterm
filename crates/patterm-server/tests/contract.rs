@@ -1980,7 +1980,7 @@ fn mcp_fixture(root: &str) -> String {
 /// rebuild. Synthetic history and app rows only.
 #[tokio::test]
 async fn auto_summary_history_round_trip() {
-    use patterm_harness::auto_summary::SummaryContext;
+    use patterm_harness::auto_summary::{SummaryContext, SummaryMemory};
     use patterm_server::auto_summaries::history::{AutoSummaryHistory, Coverage, SummaryIdentity};
 
     let server = server(None).await;
@@ -2094,16 +2094,21 @@ async fn auto_summary_history_round_trip() {
             Some("")
         );
         assert_eq!(batch.coverage(), Coverage::Complete);
-        let recap = r#"{"goal":"g","decisions":"d","completed":"c","unresolved":"u"}"#;
+        let memory = SummaryMemory {
+            goal: "g".into(),
+            decisions: "d".into(),
+            completed: "c".into(),
+            unresolved: "u".into(),
+        };
         assert!(
             summary
-                .save(&batch, recap, "2024-01-01T00:00:01Z")
+                .save(&batch, &memory, "2024-01-01T00:00:01Z")
                 .await
                 .expect("save")
         );
         assert!(
             !summary
-                .save(&batch, recap, "2024-01-01T00:00:02Z")
+                .save(&batch, &memory, "2024-01-01T00:00:02Z")
                 .await
                 .expect("guarded")
         );
@@ -2174,7 +2179,7 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(Coverage::of(&source, &paused), Coverage::Paused);
         assert!(
             !summary
-                .save(&batch, recap, "2024-01-01T00:00:03Z")
+                .save(&batch, &memory, "2024-01-01T00:00:03Z")
                 .await
                 .expect("guarded")
         );
@@ -2256,7 +2261,7 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(coverage, Coverage::CatchingUp);
         assert!(
             summary
-                .save(&revalidate_batch, recap, "2024-01-01T00:00:04Z")
+                .save(&revalidate_batch, &memory, "2024-01-01T00:00:04Z")
                 .await
                 .expect("save")
         );
@@ -2752,6 +2757,17 @@ async fn auto_summary_prepare_redacts_after_shaping() {
         &[("User", "Goal synthetic-secret tail")],
     )
     .await;
+    let split = format!("{}a\u{7}a", "a\u{7}a ".repeat(999));
+    let joined = format!("{}aa", "aa ".repeat(999));
+    seed_summary_history(
+        &history,
+        "overflow-conversation",
+        "overflow-session",
+        Some("native-overflow"),
+        &[("user", &split)],
+    )
+    .await;
+    publish_summary_prose(&database, "overflow-conversation", &[("User", &joined)]).await;
     history
         .redact_titles(&["synthetic-secret".into()])
         .await
@@ -2876,17 +2892,75 @@ async fn auto_summary_prepare_redacts_after_shaping() {
             assert!(text.contains("[REDACTED]"), "{text}");
         }
 
-        // A short known value can expand shaped fields past the input budget.
-        // The boundary must reject it rather than building an oversized call.
+        // Typed save masks memory itself, and malformed carried memory yields
+        // a fixed error that never quotes the stored value.
+        let memory = SummaryMemory {
+            goal: "synthetic-\u{7}secret goal".into(),
+            decisions: "synthetic-\u{7}secret decisions".into(),
+            completed: "synthetic-\u{7}secret completed".into(),
+            unresolved: "synthetic-\u{7}secret unresolved".into(),
+        };
+        assert!(
+            summary
+                .save(&batch, &memory, "2024-01-01T00:00:05Z")
+                .await
+                .expect("save")
+        );
+        let saved: String = laravel::db::connection(database::APP)
+            .expect("app")
+            .query(
+                "select recap from auto_summary_memory
+                 where project_id = 'summary_project' and provider = 'claude'
+                   and native_id = 'native-redaction'",
+            )
+            .scalar::<String>()
+            .await
+            .expect("recap")
+            .unwrap_or_default();
+        assert!(!saved.contains("synthetic-secret"), "{saved}");
+        assert!(saved.contains("[REDACTED]"), "{saved}");
+
+        run_sql(
+            "update auto_summary_memory set recap = '\"synthetic-secret\"'
+             where project_id = 'summary_project' and provider = 'claude'
+               and native_id = 'native-redaction'",
+        )
+        .await
+        .expect("malformed recap");
+        let error = match summary.prepare(&identity, SummaryContext::default()).await {
+            Err(error) => error,
+            Ok(_) => panic!("malformed memory prepared"),
+        };
+        assert_eq!(error.to_string(), "Stored summary memory is invalid.");
+        assert!(!error.to_string().contains("synthetic-secret"));
+        run_sql(
+            "update auto_summary_memory set recap = '{}'
+             where project_id = 'summary_project' and provider = 'claude'
+               and native_id = 'native-redaction'",
+        )
+        .await
+        .expect("reset recap");
+
+        // A known value shorter than its marker can expand the final page past
+        // the prose budget even when the pre-mask page and envelope fit.
         history
-            .redact_titles(&["a".into()])
+            .redact_titles(&["aa".into()])
             .await
             .expect("known values");
-        let context = SummaryContext {
-            references: Some((0..20).map(|_| "a".repeat(160)).collect()),
-            ..SummaryContext::default()
+        let overflow = SummaryIdentity {
+            project_id: "summary_project",
+            provider: "claude",
+            session_id: "overflow-session",
+            resume_id: Some("native-overflow"),
         };
-        assert!(summary.prepare(&identity, context).await.is_err());
+        let error = match summary.prepare(&overflow, SummaryContext::default()).await {
+            Err(error) => error,
+            Ok(_) => panic!("oversized page prepared"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "Summary text exceeded the limit after redaction."
+        );
     })
     .await;
 }

@@ -246,12 +246,28 @@ impl<'a> AutoSummaryHistory<'a> {
     pub async fn save(
         &self,
         batch: &SummaryBatch,
-        recap: &str,
+        memory: &SummaryMemory,
         now: &str,
     ) -> laravel::Result<bool> {
         let cursor = &batch.cursor;
         let thread = &batch.thread;
         let state = thread.state();
+        let memory = SummaryMemory {
+            goal: self
+                .history
+                .shape_summary_text(&memory.goal, MEMORY_FIELD_BYTES),
+            decisions: self
+                .history
+                .shape_summary_text(&memory.decisions, MEMORY_FIELD_BYTES),
+            completed: self
+                .history
+                .shape_summary_text(&memory.completed, MEMORY_FIELD_BYTES),
+            unresolved: self
+                .history
+                .shape_summary_text(&memory.unresolved, MEMORY_FIELD_BYTES),
+        };
+        let recap = serde_json::to_string(&memory)
+            .map_err(|_| laravel::Error::msg("Summary memory could not be stored."))?;
         Ok(db::connection(APP)?
             .query(
                 "update auto_summary_memory set position = ?, byte_offset = ?, prefix_hash = ?,
@@ -264,7 +280,7 @@ impl<'a> AutoSummaryHistory<'a> {
             .bind(cursor.byte_offset)
             .bind(&cursor.prefix_hash)
             .bind(&cursor.message_hash)
-            .bind(recap)
+            .bind(&recap)
             .bind(now)
             .bind(cursor.position)
             .bind(cursor.byte_offset)
@@ -504,7 +520,8 @@ impl SummarySnapshot<'_> {
                 *text = self.shape(text, SHAPED_FIELD_BYTES)?;
             }
         }
-        let mut memory = memory(&state.recap)?;
+        let mut memory = memory(&state.recap)
+            .map_err(|_| laravel::Error::msg("Stored summary memory is invalid."))?;
         memory.goal = self.shape(&memory.goal, MEMORY_FIELD_BYTES)?;
         memory.decisions = self.shape(&memory.decisions, MEMORY_FIELD_BYTES)?;
         memory.completed = self.shape(&memory.completed, MEMORY_FIELD_BYTES)?;
@@ -536,6 +553,15 @@ impl SummarySnapshot<'_> {
         );
         context.coverage = coverage.context();
         let text = self.redact(&page.text)?;
+        let escaped = serde_json::to_string(&text)
+            .map_err(|_| laravel::Error::msg("Summary text could not be encoded."))?
+            .len() as i64
+            - 2;
+        if escaped > budget {
+            return Err(laravel::Error::msg(
+                "Summary text exceeded the limit after redaction.",
+            ));
+        }
         let input = input_envelope(&context, &text)?;
         if input.len() + SUMMARY_SYSTEM_PROMPT.len() > SUMMARY_INPUT_BYTES {
             return Err(laravel::Error::msg(
