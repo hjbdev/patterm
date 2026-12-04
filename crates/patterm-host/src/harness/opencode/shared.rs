@@ -103,6 +103,27 @@ impl Slot {
     }
 }
 
+impl Slot {
+    /// The directory a native session records now, through the client the
+    /// host's sessions are on, or one made for the request when there is
+    /// none, which goes with it.
+    pub(in crate::harness) async fn session_directory(
+        &self,
+        request: harness_host::OpenCodeSessionDirectory,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        let live = lock(&self.0).upgrade().filter(|daemon| !daemon.is_failed());
+        let daemon = match live {
+            Some(daemon) => daemon,
+            None => self.daemon(&request.daemon)?,
+        };
+        daemon
+            .client
+            .session_directory(&request.executable, &request.cwd, &request.session_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
 impl Daemon {
     /// Installs the launch's MCP servers and creates or resumes its native
     /// session. A launch shares the client's directory gates and caches,

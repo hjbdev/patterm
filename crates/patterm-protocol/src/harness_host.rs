@@ -18,6 +18,7 @@
 //! | `harness.stop` | [`SessionRef`] | `{}` |
 //! | `harness.drain` | — | `{}`; the host exits once its last session ends |
 //! | `harness.opencode_restart` | [`OpenCodeRestart`] | [`OpenCodeRestarted`] |
+//! | `harness.opencode_session_directory` | [`OpenCodeSessionDirectory`] | [`OpenCodeSessionLocated`] |
 //!
 //! A subscribed session's events arrive as [`FRAME_EVENTS`] frames holding
 //! [`EventBatch`]. Revisions count up by one within an epoch; a reader that
@@ -86,6 +87,26 @@ pub struct OpenCodeRestart {
 pub struct OpenCodeRestarted {
     /// The version the server runs now, which matches the CLI's.
     pub version: String,
+}
+
+/// Reads the directory an OpenCode session records now. `session_move`
+/// changes it, so a restart resumes there. The session need not be
+/// attached: an ended agent's is read too.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenCodeSessionDirectory {
+    pub executable: PathBuf,
+    /// Where the CLI stands in for the server, if it has to.
+    pub cwd: PathBuf,
+    /// OpenCode's session ID.
+    pub session_id: String,
+    /// As for [`OpenCodeRestart::daemon`].
+    pub daemon: OpenCodeDaemon,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenCodeSessionLocated {
+    /// None when the session records no directory.
+    pub directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

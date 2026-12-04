@@ -6,7 +6,10 @@
 //! The new agent keeps the model, effort and speed the old one runs on now.
 //! Its session inherits the old one's worktrees, todos, scratchpads and
 //! links, and its subagents and timers move across. A turn in progress
-//! needs `force`, because stopping the process ends it.
+//! needs `force`, because stopping the process ends it. An OpenCode
+//! session the agent moved (`session_move`) restarts where it now is, if
+//! that is still in the project; otherwise the agent keeps running and the
+//! restart is refused.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -152,11 +155,22 @@ async fn restart(
     let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
     let outcome = async {
         // Read before the stop, while the agent can still report them.
-        let live = if source.status == "running" {
-            live_settings(&agents, process_id, &source.harness).await
-        } else {
-            LiveSettings::default()
+        let settings = async {
+            if source.status == "running" {
+                live_settings(&agents, process_id, &source.harness).await
+            } else {
+                LiveSettings::default()
+            }
         };
+        // An unreadable location leaves the launch's own directory check
+        // to decide.
+        let location = async {
+            super::opencode::session_directory(process_id)
+                .await
+                .ok()
+                .flatten()
+        };
+        let (live, located) = tokio::join!(settings, location);
         // A prompt can start a turn during the read.
         let current = source_row(process_id, project_id).await?;
         match &current {
@@ -166,7 +180,7 @@ async fn restart(
         }
         // Checked before the stop: a resume that can't work mustn't end
         // the agent.
-        let (cwd, worktree_id) = launch_target(&source).await?;
+        let (cwd, worktree_id) = launch_target(&source, located.as_deref()).await?;
         let resumed = async {
             // The native conversation can only be open in one process, so a
             // running one stops before the new one resumes it.
@@ -336,8 +350,46 @@ async fn live_settings(agents: &Arc<Agents>, process_id: &str, harness: &str) ->
 }
 
 /// Where the resume launches, and the registered worktree that directory
-/// is in, if any.
-async fn launch_target(source: &Source) -> laravel::Result<(Option<String>, Option<String>)> {
+/// is in, if any. A session that moved (OpenCode's `session_move`) resumes
+/// in its new directory. One that is gone or outside the project is
+/// refused, before a running agent stops.
+async fn launch_target(
+    source: &Source,
+    located: Option<&str>,
+) -> laravel::Result<(Option<String>, Option<String>)> {
+    let Some(located) = located else {
+        return unchanged_target(source).await;
+    };
+    let directory = Path::new(located);
+    let moved = source
+        .cwd
+        .as_deref()
+        .is_none_or(|cwd| Path::new(cwd) != directory);
+    let kept = if source.status == "running" {
+        " It is still running."
+    } else {
+        ""
+    };
+    if !directory.is_dir() {
+        return Err(refused(format!(
+            "This agent's session is in {located}, which no longer exists, so it was not restarted.{kept}"
+        )));
+    }
+    if !moved {
+        return unchanged_target(source).await;
+    }
+    if !within_project(&source.project_id, directory).await? {
+        return Err(refused(format!(
+            "This agent's session moved to {located}, outside this project, so it was not restarted.{kept}"
+        )));
+    }
+    let worktree = project_worktree_at(&source.project_id, directory).await?;
+    Ok((Some(located.to_owned()), worktree))
+}
+
+/// The launch's own directory, while it exists, with the worktree it lies
+/// in; otherwise its recorded worktree, while that exists.
+async fn unchanged_target(source: &Source) -> laravel::Result<(Option<String>, Option<String>)> {
     if let Some(cwd) = source.cwd.as_deref().filter(|cwd| Path::new(cwd).is_dir()) {
         let worktree = worktree_for_directory(
             &source.project_id,
@@ -363,6 +415,52 @@ async fn launch_target(source: &Source) -> laravel::Result<(Option<String>, Opti
     ))
 }
 
+#[derive(db::FromRow)]
+struct WorktreeRow {
+    id: String,
+    worktree_path: String,
+}
+
+async fn project_worktrees(project_id: &str) -> laravel::Result<Vec<WorktreeRow>> {
+    db::connection(APP_READ)?
+        .query("select id, worktree_path from worktrees where project_id = ?")
+        .bind(project_id)
+        .select_as::<WorktreeRow>()
+        .await
+}
+
+/// How deep `root` is when it is a live directory containing `target`.
+fn containing_depth(root: &str, target: &Path) -> Option<usize> {
+    let root = Path::new(root);
+    if !root.is_dir() {
+        return None;
+    }
+    let root = real(root);
+    target.starts_with(&root).then(|| root.components().count())
+}
+
+/// The innermost live registered worktree the directory lies in.
+/// Unregistered directories have none: Patterm never registers a
+/// worktree as a side effect.
+fn innermost(rows: &[WorktreeRow], target: &Path) -> Option<String> {
+    rows.iter()
+        .filter_map(|row| {
+            containing_depth(&row.worktree_path, target).map(|depth| (depth, &row.id))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, id)| id.clone())
+}
+
+async fn project_worktree_at(
+    project_id: &str,
+    directory: &Path,
+) -> laravel::Result<Option<String>> {
+    Ok(innermost(
+        &project_worktrees(project_id).await?,
+        &real(directory),
+    ))
+}
+
 /// The recorded worktree when the directory still lies in it, otherwise
 /// the innermost live registered worktree it lies in.
 async fn worktree_for_directory(
@@ -370,35 +468,33 @@ async fn worktree_for_directory(
     worktree_id: Option<&str>,
     directory: &Path,
 ) -> laravel::Result<Option<String>> {
-    #[derive(db::FromRow)]
-    struct Row {
-        id: String,
-        worktree_path: String,
-    }
-    let rows = db::connection(APP_READ)?
-        .query("select id, worktree_path from worktrees where project_id = ?")
-        .bind(project_id)
-        .select_as::<Row>()
-        .await?;
+    let rows = project_worktrees(project_id).await?;
     let target = real(directory);
-    let contains = |root: &str| -> Option<usize> {
-        let root = Path::new(root);
-        if !root.is_dir() {
-            return None;
-        }
-        let root = real(root);
-        target.starts_with(&root).then(|| root.components().count())
-    };
     if let Some(recorded) = worktree_id.and_then(|id| rows.iter().find(|row| row.id == id))
-        && contains(&recorded.worktree_path).is_some()
+        && containing_depth(&recorded.worktree_path, &target).is_some()
     {
         return Ok(Some(recorded.id.clone()));
     }
-    Ok(rows
+    Ok(innermost(&rows, &target))
+}
+
+/// True when the directory lies in the project or one of its registered
+/// worktrees once symlinks are resolved, so a link can't lead outside.
+async fn within_project(project_id: &str, directory: &Path) -> laravel::Result<bool> {
+    let Ok(target) = directory.canonicalize() else {
+        return Ok(false);
+    };
+    let project: Option<String> = db::connection(APP_READ)?
+        .query("select path from projects where id = ?")
+        .bind(project_id)
+        .scalar()
+        .await?;
+    let worktrees = project_worktrees(project_id).await?;
+    Ok(project
         .iter()
-        .filter_map(|row| contains(&row.worktree_path).map(|depth| (depth, &row.id)))
-        .max_by_key(|(depth, _)| *depth)
-        .map(|(_, id)| id.clone()))
+        .chain(worktrees.iter().map(|row| &row.worktree_path))
+        .filter_map(|root| Path::new(root).canonicalize().ok())
+        .any(|root| target.starts_with(root)))
 }
 
 fn real(path: &Path) -> PathBuf {

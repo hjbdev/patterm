@@ -1,7 +1,6 @@
 //! A session's model, thinking level, agent and commands.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
@@ -420,13 +419,6 @@ impl OpenCodeSession {
     /// too.
     pub async fn native_settings(&self) -> Result<Option<NativeSettings>, OpenCodeError> {
         Ok(native_settings(&self.get("").await?["data"]))
-    }
-
-    /// The directory the native session records. `session_move` changes it,
-    /// so it can differ from the directory Patterm launched in.
-    pub async fn session_directory(&self) -> Result<Option<PathBuf>, OpenCodeError> {
-        let session = self.get("").await?;
-        Ok(text(&session["data"]["location"], "directory").map(PathBuf::from))
     }
 }
 

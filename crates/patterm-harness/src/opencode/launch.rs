@@ -120,6 +120,24 @@ impl OpenCodeDaemon {
         self.shared.replace_service(executable).await
     }
 
+    /// The directory a native session records. `session_move` changes it,
+    /// so it can differ from the directory Patterm launched in. It needs no
+    /// attached session, so an ended agent's is read too.
+    pub async fn session_directory(
+        &self,
+        executable: &Path,
+        cwd: &Path,
+        session_id: &str,
+    ) -> Result<Option<PathBuf>, OpenCodeError> {
+        let cli = Cli {
+            executable: executable.to_owned(),
+            cwd: cwd.to_owned(),
+        };
+        let route = format!("/api/session/{}", component(session_id));
+        let session = self.shared.get(&cli, &route).await?;
+        Ok(text(&session["data"]["location"], "directory").map(PathBuf::from))
+    }
+
     /// The models OpenCode can run, as it lists them. Discovery only needs
     /// the CLI; the caller owns caching.
     pub async fn list_models(&self, executable: &Path) -> Result<Value, OpenCodeError> {

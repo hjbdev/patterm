@@ -21,7 +21,8 @@ use std::time::Duration;
 use patterm_protocol::conversation::{Event, OlderPage};
 use patterm_protocol::harness_host::{
     Command, CommandRequest, EventBatch, FRAME_EVENTS, FRAME_SESSION, OlderRequest,
-    OpenCodeRestart, OpenCodeRestarted, SessionInfo, SessionRef, Sessions, Start, Subscribed,
+    OpenCodeRestart, OpenCodeRestarted, OpenCodeSessionDirectory, OpenCodeSessionLocated,
+    SessionInfo, SessionRef, Sessions, Start, Subscribed,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -199,6 +200,28 @@ impl Harnesses {
                     "harness.opencode_restart",
                     serde_json::to_value(&request)?,
                     START_TIMEOUT,
+                )
+                .await?,
+        )
+    }
+
+    /// The directory an OpenCode session records now, read on the current
+    /// generation, which starts if it isn't running. The session need not
+    /// be attached to a host.
+    pub async fn opencode_session_directory(
+        &self,
+        supervisor: &Supervisor,
+        request: OpenCodeSessionDirectory,
+    ) -> Result<OpenCodeSessionLocated, HostError> {
+        if self.stopping() {
+            return Err(HostError::Refused("Patterm is shutting down".to_owned()));
+        }
+        let (_, connection) = self.current(supervisor).await?;
+        decode(
+            connection
+                .request(
+                    "harness.opencode_session_directory",
+                    serde_json::to_value(&request)?,
                 )
                 .await?,
         )

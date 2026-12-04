@@ -1,6 +1,7 @@
 //! The server's half of OpenCode: prompt tracking (TypeScript
-//! `OpenCodeServerService`'s `opencode_pending_prompts`) and restarting its
-//! shared server ([`restart_service`]).
+//! `OpenCodeServerService`'s `opencode_pending_prompts`), restarting its
+//! shared server ([`restart_service`]) and reading where a session moved
+//! ([`session_directory`]).
 //!
 //! OpenCode accepts a prompt into its inbox and shows it in the transcript
 //! only at the next step boundary. The host tracks each accepted prompt
@@ -24,7 +25,9 @@ use std::path::PathBuf;
 
 use laravel::db;
 use laravel::http::StatusCode;
-use patterm_protocol::harness_host::{OpenCodeRestart, TrackedPrompt, TrackedState};
+use patterm_protocol::harness_host::{
+    OpenCodeRestart, OpenCodeSessionDirectory, TrackedPrompt, TrackedState,
+};
 use patterm_protocol::harnesses::OpenCodeServiceRestarted;
 
 use super::delivery::Helper;
@@ -155,32 +158,20 @@ async fn replace(process_id: &str, native: &str, prompts: &[TrackedPrompt]) -> l
 /// turn on that server, including sessions outside Patterm; Patterm's own
 /// sessions reconnect their streams.
 pub async fn restart_service() -> laravel::Result<OpenCodeServiceRestarted> {
-    let executable: Option<String> = db::connection(APP_READ)?
-        .query(
-            "select executable_path from harness_installations
-             where harness = 'opencode' and status = 'available'
-             order by last_checked_at desc limit 1",
-        )
-        .scalar()
-        .await?;
-    let Some(executable) = executable.filter(|path| !path.is_empty()) else {
+    let Some(executable) = installed().await? else {
         return Err(laravel::abort_with(
             StatusCode::UNPROCESSABLE_ENTITY,
             "OpenCode is not installed",
         ));
     };
-    let config = laravel::resolve::<ServerConfig>().await?;
     let supervisor = laravel::resolve::<Supervisor>().await?;
-    let helper = Helper::of(&config);
-    let daemon =
-        super::launch::opencode_daemon(&config, &helper, child_environment().into_iter().collect());
     let restarted = laravel::resolve::<Harnesses>()
         .await?
         .opencode_restart(
             &supervisor,
             OpenCodeRestart {
-                executable: PathBuf::from(executable),
-                daemon,
+                executable,
+                daemon: daemon().await?,
             },
         )
         .await
@@ -198,4 +189,72 @@ pub async fn restart_service() -> laravel::Result<OpenCodeServiceRestarted> {
     Ok(OpenCodeServiceRestarted {
         version: restarted.version,
     })
+}
+
+/// The directory an OpenCode agent's native session records now
+/// (TypeScript `OpenCodeServerService.sessionDirectory`). `session_move`
+/// changes it, so it can differ from where Patterm launched the agent.
+/// Ended agents are read too: they restart from here. None for other
+/// harnesses, or a session with no conversation or directory yet.
+pub async fn session_directory(process_id: &str) -> laravel::Result<Option<String>> {
+    let row: Option<(String, Option<String>)> = db::connection(APP_READ)?
+        .query(
+            "select sessions.resume_id, processes.cwd from sessions
+             join processes on processes.id = sessions.process_id
+             where sessions.process_id = ? and sessions.harness = 'opencode'
+               and sessions.resume_id is not null
+             order by sessions.started_at desc limit 1",
+        )
+        .bind(process_id)
+        .select_one_as()
+        .await?;
+    let Some((resume_id, Some(cwd))) = row else {
+        return Ok(None);
+    };
+    let Some(executable) = installed().await? else {
+        return Ok(None);
+    };
+    let supervisor = laravel::resolve::<Supervisor>().await?;
+    let located = laravel::resolve::<Harnesses>()
+        .await?
+        .opencode_session_directory(
+            &supervisor,
+            OpenCodeSessionDirectory {
+                executable,
+                cwd: PathBuf::from(cwd),
+                session_id: resume_id,
+                daemon: daemon().await?,
+            },
+        )
+        .await
+        .map_err(|error| laravel::abort_with(StatusCode::CONFLICT, error.to_string()))?;
+    Ok(located
+        .directory
+        .map(|directory| directory.to_string_lossy().into_owned()))
+}
+
+/// The OpenCode CLI Patterm last found installed.
+async fn installed() -> laravel::Result<Option<PathBuf>> {
+    let executable: Option<String> = db::connection(APP_READ)?
+        .query(
+            "select executable_path from harness_installations
+             where harness = 'opencode' and status = 'available'
+             order by last_checked_at desc limit 1",
+        )
+        .scalar()
+        .await?;
+    Ok(executable
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from))
+}
+
+/// The shared daemon's settings, as a launch sends them.
+async fn daemon() -> laravel::Result<patterm_protocol::harness_host::OpenCodeDaemon> {
+    let config = laravel::resolve::<ServerConfig>().await?;
+    let helper = Helper::of(&config);
+    Ok(super::launch::opencode_daemon(
+        &config,
+        &helper,
+        child_environment().into_iter().collect(),
+    ))
 }

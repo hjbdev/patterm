@@ -225,6 +225,11 @@ async fn run(registry: &Arc<Registry>, method: &str, params_value: Value) -> Res
             let version = registry.opencode.restart(request).await?;
             to_value(&harness_host::OpenCodeRestarted { version })
         }
+        "harness.opencode_session_directory" => {
+            let request = params::<harness_host::OpenCodeSessionDirectory>(params_value)?;
+            let directory = registry.opencode.session_directory(request).await?;
+            to_value(&harness_host::OpenCodeSessionLocated { directory })
+        }
         other => Err(format!("unknown method: {other}")),
     }
 }
