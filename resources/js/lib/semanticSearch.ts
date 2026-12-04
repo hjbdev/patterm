@@ -63,15 +63,6 @@ async function load(): Promise<void> {
   } catch { /* The next announcement retries. */ }
 }
 
-// Polling bypasses the topic cache so progress is live.
-async function poll(): Promise<void> {
-  const read = ++reads;
-  try {
-    const next = await readState();
-    if (read === reads) state.value = next;
-  } catch { /* The panel keeps its last state until the next read succeeds. */ }
-}
-
 async function apply(next: Promise<SemanticSearchState>, host?: string | null): Promise<SemanticSearchState> {
   const value = await next;
   if (!host) {
@@ -94,9 +85,10 @@ function needsPoll(value: SemanticSearchState | null): boolean {
 
 export function useSemanticSearch(host?: string | null) {
   if (!host) {
-    useTopicRefresh(['semantic-search'], () => void load());
+    const typed = typedApi();
     let timer: ReturnType<typeof setInterval> | null = null;
     let pending = false;
+    let dirty = false;
     let disposed = false;
     const clearPoll = (): void => {
       if (timer) {
@@ -104,11 +96,25 @@ export function useSemanticSearch(host?: string | null) {
         timer = null;
       }
     };
+    // One fresh read at a time. A topic announcement or poll that arrives
+    // during a read sets `dirty`, so the transition is read again rather than
+    // dropped or fetched twice concurrently.
     const refresh = async (): Promise<void> => {
-      if (disposed || pending) return;
+      if (disposed) return;
+      if (pending) {
+        dirty = true;
+        return;
+      }
       pending = true;
       try {
-        await poll();
+        do {
+          dirty = false;
+          const read = ++reads;
+          try {
+            const next = await readState();
+            if (!disposed && read === reads) state.value = next;
+          } catch { /* Keep the last state until the next read succeeds. */ }
+        } while (dirty && !disposed);
       } finally {
         pending = false;
       }
@@ -116,20 +122,29 @@ export function useSemanticSearch(host?: string | null) {
     const syncPoll = (value: SemanticSearchState | null): void => {
       // The TypeScript/Electron backend announces progress on the topic; only
       // the typed Rust page needs bounded polling.
-      const active = !disposed && typedApi() && needsPoll(value);
+      const active = !disposed && typed && needsPoll(value);
       if (active && !timer) {
         timer = setInterval(() => void refresh(), 1500);
       } else if (!active) {
         clearPoll();
       }
     };
+    useTopicRefresh(['semantic-search'], () => {
+      if (typed) void refresh();
+      else void load();
+    });
     watch(state, syncPoll);
     onScopeDispose(() => {
       disposed = true;
       clearPoll();
     });
-    onMounted(() => { void load(); });
-    return { state, refresh: load };
+    onMounted(() => {
+      // A typed mount reads fresh, so an install started before the panel
+      // opened is not hidden by a cached absent status.
+      if (typed) void refresh();
+      else void load();
+    });
+    return { state, refresh: typed ? refresh : load };
   }
 
   const remoteState = shallowRef<SemanticSearchState | null>(null);

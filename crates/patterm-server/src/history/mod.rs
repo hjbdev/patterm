@@ -15,11 +15,28 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use patterm_history::{History, HistoryWatcher, ImportRequest, Options, Trigger, WatchOptions};
+use patterm_protocol::changes::ChangeTopic;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 pub use queue::{Action, AlertAdmission, ImportQueue};
 pub use semantic::Semantic;
+
+/// Tells clients that semantic search's model or index state changed. Called
+/// from work that has the application context, such as the embedding loop or
+/// an install task.
+pub(crate) fn announce_semantic_search() {
+    if laravel::context::Context::current().is_none() {
+        return;
+    }
+    drop(laravel::task::spawn(async {
+        let _ = crate::events::DataChanged {
+            topics: vec![ChangeTopic::SemanticSearch],
+        }
+        .dispatch()
+        .await;
+    }));
+}
 
 /// The first import waits this long, so startup isn't competing with it.
 const STARTUP_IMPORT_DELAY: Duration = Duration::from_secs(10);

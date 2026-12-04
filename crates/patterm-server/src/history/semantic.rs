@@ -150,9 +150,16 @@ impl Semantic {
     }
 
     fn set(&self, index: IndexState, error: Option<String>) {
-        let mut state = self.state();
-        state.index = index;
-        state.error = error;
+        let changed = {
+            let mut state = self.state();
+            let changed = state.index != index || state.error != error;
+            state.index = index;
+            state.error = error;
+            changed
+        };
+        if changed {
+            crate::history::announce_semantic_search();
+        }
     }
 
     /// The model, loading it if needed. `None` when it is off or failed.
@@ -267,10 +274,8 @@ impl Semantic {
                 }
                 Ok(IndexStep::Waiting) => self.rest(IndexState::Waiting, WAITING_POLL).await,
                 Ok(_) => {
-                    let mut state = self.state();
-                    state.last_use = Instant::now();
-                    state.index = IndexState::Indexing;
-                    state.error = None;
+                    self.state().last_use = Instant::now();
+                    self.set(IndexState::Indexing, None);
                 }
                 Err(error) => self.failed(&error).await,
             }
@@ -292,16 +297,50 @@ impl Semantic {
     async fn rest(&self, index: IndexState, poll: Duration) {
         {
             let mut state = self.state();
-            state.index = index;
-            state.error = None;
             if state.last_use.elapsed() >= UNLOAD_AFTER {
                 state.embedder = None;
             }
         }
+        self.set(index, None);
         self.sleep(poll).await;
     }
 
     async fn sleep(&self, duration: Duration) {
         let _ = tokio::time::timeout(duration, self.wake.notified()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use patterm_history::Options;
+
+    #[tokio::test]
+    async fn a_state_change_announces_the_semantic_topic_once() {
+        let directory = tempfile::tempdir().expect("directory");
+        let history = Arc::new(
+            History::open(&directory.path().join("history.db"), Options::default())
+                .await
+                .expect("history"),
+        );
+        let semantic = Semantic::new(history, directory.path());
+        let app = laravel::Application::configure().create();
+        app.scope(async || {
+            let events = laravel::event::fake();
+            semantic.set(IndexState::Loading, None);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while events.dispatched::<crate::events::DataChanged>().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the transition announced");
+            events.assert_dispatched_times::<crate::events::DataChanged>(1);
+
+            semantic.set(IndexState::Loading, None);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            events.assert_dispatched_times::<crate::events::DataChanged>(1);
+        })
+        .await;
     }
 }

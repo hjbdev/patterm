@@ -613,10 +613,20 @@ impl Inner {
     }
 
     fn set(&self, state: InstallState, operation: &Operation) {
-        *self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+        // Progress ticks keep the same variant; only a status change wakes
+        // clients. The panel polls progress while an install is active.
+        let changed = {
+            let mut current = self
+                .current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = std::mem::discriminant(&*current) != std::mem::discriminant(&state);
+            *current = state;
+            changed
+        };
+        if changed {
+            crate::history::announce_semantic_search();
+        }
         let callbacks = operation
             .callbacks
             .lock()
@@ -1784,5 +1794,53 @@ mod tests {
                 assert_eq!(installer.state(), InstallState::Absent);
             })
             .await;
+    }
+    #[tokio::test]
+    async fn install_status_changes_announce_once_without_progress_spam() {
+        let directory = tempfile::tempdir().expect("directory");
+        let installer = installer(
+            directory.path(),
+            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
+        );
+        let operation = operation();
+        let app = application();
+        app.scope(async || {
+            let events = laravel::event::fake();
+            const TOPIC: usize = 1;
+            installer.inner.set(
+                InstallState::Downloading {
+                    received_bytes: 0,
+                    total_bytes: 2,
+                },
+                &operation,
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while events.dispatched::<crate::events::DataChanged>().len() < TOPIC {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the install announced");
+            installer.inner.set(
+                InstallState::Downloading {
+                    received_bytes: 1,
+                    total_bytes: 2,
+                },
+                &operation,
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            events.assert_dispatched_times::<crate::events::DataChanged>(TOPIC);
+
+            installer.inner.set(InstallState::Verifying, &operation);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while events.dispatched::<crate::events::DataChanged>().len() < TOPIC + 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("verifying announced");
+            events.assert_dispatched_times::<crate::events::DataChanged>(TOPIC + 1);
+        })
+        .await;
     }
 }
