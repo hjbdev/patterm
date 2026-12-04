@@ -91,6 +91,10 @@ fn optional(property: &mut Value) {
             let single = single.clone();
             object.insert("type".to_owned(), single);
         }
+        // An optional enum lists `null` among its values too.
+        if let Some(Value::Array(values)) = object.get_mut("enum") {
+            values.retain(|value| !value.is_null());
+        }
         return;
     }
     for key in ["anyOf", "oneOf"] {
