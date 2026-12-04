@@ -14,11 +14,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use hmac::{Hmac, Mac as _};
 use laravel::Application;
 use laravel::testing::prelude::*;
+use patterm_protocol::remote::{RemoteAccess, RemoteAccessMode};
 use patterm_server::access::ServerAccess;
 use patterm_server::config::ServerConfig;
 use patterm_server::events::DataChanged;
+use patterm_server::remote::{self, RouteAction, Tailscale};
 use patterm_server::socket::{Access, Caller, Lane, Operations, Sockets};
 use patterm_server::{configure, database};
+use std::sync::{Arc, Mutex};
 
 const PORT: u16 = 48019;
 const HOST: &str = "127.0.0.1:48019";
@@ -59,6 +62,8 @@ async fn server_with(
         renderer_dir: data.path().join("renderer"),
         listen: vec![[127, 0, 0, 1].into()],
         host_binary: data.path().join("patterm-host"),
+        origin_from_env: false,
+        supervised: false,
     };
     let access = ServerAccess::load(data.path()).expect("access");
     let mut builder = configure(config, access);
@@ -755,6 +760,294 @@ async fn projects_round_trip() {
         .await
         .assert_status(404)
         .assert_exact_json(json!({ "message": format!("unknown project {id}") }));
+}
+
+/// A `tailscale` CLI that records its calls: `status` reports a connected
+/// machine, and `serve status` the given Serve configuration.
+fn fake_tailscale(serve: serde_json::Value) -> (Tailscale, Arc<Mutex<Vec<String>>>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&calls);
+    let tailscale = Tailscale::with_runner(move |args: Vec<String>| {
+        let command = args.join(" ");
+        log.lock().expect("calls").push(command.clone());
+        let serve = serve.clone();
+        async move {
+            Ok(match command.as_str() {
+                "status --json" => json!({
+                    "BackendState": "Running",
+                    "Self": { "DNSName": "box.tail1234.ts.net.", "UserID": 7 },
+                    "User": { "7": { "LoginName": "owner@example.com" } }
+                })
+                .to_string(),
+                "serve status --json" => serve.to_string(),
+                _ => String::new(),
+            })
+        }
+    });
+    (tailscale, calls)
+}
+
+#[tokio::test]
+async fn remote_access_plans_routes_and_owner_checks() {
+    let data = tempfile::tempdir().expect("data directory");
+    let mut config = ServerConfig {
+        data_dir: data.path().to_path_buf(),
+        port: PORT,
+        public_origin: ORIGIN.to_owned(),
+        owner_login: None,
+        renderer_dir: data.path().join("renderer"),
+        listen: vec![[127, 0, 0, 1].into()],
+        host_binary: data.path().join("patterm-host"),
+        origin_from_env: false,
+        supervised: false,
+    };
+    let (tailscale, calls) = fake_tailscale(json!({}));
+    let down = Tailscale::with_runner(|_| async {
+        Err("tailscale status --json failed: not running".to_owned())
+    });
+    let machine = remote::machine_addresses();
+    let tailnet = RemoteAccess {
+        mode: RemoteAccessMode::Tailscale,
+        bind: None,
+        owner_login: Some("owner@example.com".into()),
+    };
+    let local = RemoteAccess {
+        mode: RemoteAccessMode::Local,
+        bind: None,
+        owner_login: None,
+    };
+
+    // Without the setting, this machine only, and the route is left alone.
+    let plan = remote::plan(None, false, &config, &tailscale, &machine).await;
+    assert_eq!(
+        (plan.mode, plan.origin.as_str(), plan.route.clone()),
+        (RemoteAccessMode::Local, ORIGIN, None)
+    );
+    // A server set up before the setting keeps its tailnet origin and owner.
+    let legacy = ServerConfig {
+        public_origin: "https://box.tail1234.ts.net".into(),
+        owner_login: Some("owner@example.com".into()),
+        origin_from_env: true,
+        ..config.clone()
+    };
+    let plan = remote::plan(None, false, &legacy, &tailscale, &machine).await;
+    assert_eq!(
+        (
+            plan.mode,
+            plan.origin.as_str(),
+            plan.owner_login.as_deref(),
+            plan.route.clone()
+        ),
+        (
+            RemoteAccessMode::Tailscale,
+            "https://box.tail1234.ts.net",
+            Some("owner@example.com"),
+            None
+        )
+    );
+    // Chosen here: serve through Tailscale, with its owner.
+    let plan = remote::plan(Some(&tailnet), false, &config, &tailscale, &machine).await;
+    assert_eq!(
+        (plan.origin.as_str(), plan.owner_login.as_deref()),
+        ("https://box.tail1234.ts.net", Some("owner@example.com"))
+    );
+    assert_eq!(
+        plan.route,
+        Some((RouteAction::Ensure, "box.tail1234.ts.net".to_owned()))
+    );
+    // Tailscale down, or network mode without a password or a missing
+    // address: this machine only, with a warning.
+    let plan = remote::plan(Some(&tailnet), false, &config, &down, &machine).await;
+    assert_eq!(
+        (plan.mode, plan.route.clone()),
+        (RemoteAccessMode::Local, None)
+    );
+    assert!(
+        plan.warnings[0].starts_with("Tailscale access is off: "),
+        "{:?}",
+        plan.warnings
+    );
+    let network = RemoteAccess {
+        mode: RemoteAccessMode::Network,
+        bind: Some("192.0.2.7".into()),
+        owner_login: None,
+    };
+    let plan = remote::plan(Some(&network), false, &config, &tailscale, &machine).await;
+    assert_eq!(
+        plan.warnings,
+        ["Network access is off because no password is set."]
+    );
+    let plan = remote::plan(Some(&network), true, &config, &tailscale, &machine).await;
+    assert_eq!(
+        plan.warnings,
+        ["Network access is off because this machine no longer has the address 192.0.2.7."]
+    );
+    let plan = remote::plan(
+        Some(&network),
+        true,
+        &config,
+        &tailscale,
+        &["192.0.2.7".parse().expect("address")],
+    )
+    .await;
+    assert_eq!(
+        (plan.origin.as_str(), plan.listen.clone()),
+        (
+            "http://192.0.2.7:48019",
+            vec!["192.0.2.7".parse::<std::net::IpAddr>().expect("address")]
+        )
+    );
+    // Leaving Tailscale for this machine removes Patterm's route, if it's ours.
+    let plan = remote::plan(Some(&local), false, &config, &tailscale, &machine).await;
+    assert_eq!(
+        plan.route,
+        Some((RouteAction::Remove, "box.tail1234.ts.net".to_owned()))
+    );
+
+    // Routes: never over Funnel or someone else's root, added once, and
+    // removed only when they point at this server.
+    let ours = json!({ "TCP": { "443": { "HTTPS": true } }, "Web": { "box.tail1234.ts.net:443": { "Handlers": { "/": { "Proxy": ORIGIN } } } } });
+    let theirs = json!({ "Web": { "box.tail1234.ts.net:443": { "Handlers": { "/": { "Path": "/srv/www" } } } } });
+    let funnel = json!({ "AllowFunnel": { "box.tail1234.ts.net:443": true } });
+    let ensure = remote::Plan {
+        route: Some((RouteAction::Ensure, "box.tail1234.ts.net".into())),
+        ..plan.clone()
+    };
+    let remove = remote::Plan {
+        route: Some((RouteAction::Remove, "box.tail1234.ts.net".into())),
+        ..plan.clone()
+    };
+    for (serve, plan, warning, changed) in [
+        (
+            json!({}),
+            &ensure,
+            None,
+            Some("serve --bg --https=443 --set-path=/ http://127.0.0.1:48019"),
+        ),
+        (ours.clone(), &ensure, None, None),
+        (
+            theirs.clone(),
+            &ensure,
+            Some("Tailscale Serve was not changed: Tailscale already serves something else"),
+            None,
+        ),
+        (
+            funnel,
+            &ensure,
+            Some("Tailscale Serve was not changed: Tailscale Funnel is on"),
+            None,
+        ),
+        (
+            ours,
+            &remove,
+            None,
+            Some("serve --https=443 --set-path=/ off"),
+        ),
+        (theirs, &remove, None, None),
+    ] {
+        let (fake, log) = fake_tailscale(serve);
+        let found = remote::apply_route(plan, PORT, &fake).await;
+        match warning {
+            Some(warning) => assert!(
+                found
+                    .as_deref()
+                    .is_some_and(|found| found.starts_with(warning)),
+                "{found:?}"
+            ),
+            None => assert_eq!(found, None),
+        }
+        let changes: Vec<String> = log
+            .lock()
+            .expect("calls")
+            .iter()
+            .filter(|call| !call.ends_with("--json"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            changes,
+            changed.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        );
+        assert!(
+            log.lock()
+                .expect("calls")
+                .iter()
+                .all(|call| !call.contains("funnel")),
+            "Funnel is never touched"
+        );
+    }
+
+    // Settings › Remote access, with the fake CLI and owner checks on a
+    // tailnet origin.
+    config.public_origin = "https://box.tail1234.ts.net".into();
+    config.owner_login = Some("owner@example.com".into());
+    let access = ServerAccess::load(data.path()).expect("access");
+    let app = configure(config, access)
+        .with_services(move |app| {
+            app.instance(tailscale);
+        })
+        .create();
+    app.boot().await.expect("boot");
+    let migrations = database::migrations();
+    app.scope(async || database::migrate(&migrations).await)
+        .await
+        .expect("migrate");
+    app.scope(async || {
+        let tailnet_host = "box.tail1234.ts.net";
+        let as_login = |login: &str| {
+            app.get("/api/access/remote").header("host", tailnet_host).header("tailscale-user-login", login)
+        };
+        as_login("someone@example.com").await.assert_status(403);
+        app.get("/api/access/remote")
+            .header("host", tailnet_host)
+            .header("tailscale-user-login", "owner@example.com")
+            .header("tailscale-funnel-request", "?1")
+            .await
+            .assert_status(403);
+        let view: serde_json::Value = as_login("owner@example.com").await.assert_ok().json();
+        assert_eq!(view["saved"], json!(null));
+        assert_eq!(view["running"], json!({ "mode": "local", "origin": "https://box.tail1234.ts.net", "warnings": [] }));
+        assert_eq!(view["tailscale"], json!({ "hostname": "box.tail1234.ts.net", "owner_login": "owner@example.com" }));
+        assert_eq!((&view["password_set"], &view["can_restart"]), (&json!(false), &json!(false)));
+        assert!(view["addresses"].as_array().is_some_and(|addresses| addresses.iter().all(|address| address != "127.0.0.1")));
+
+        let post = |body: serde_json::Value| {
+            app.post("/api/access/remote")
+                .header("host", HOST)
+                .header("origin", ORIGIN)
+                .json(body)
+        };
+        post(json!({ "mode": "network", "bind": "192.0.2.7" })).await.assert_status(422);
+        if let Some(address) = remote::machine_addresses().first() {
+            post(json!({ "mode": "network", "bind": address.to_string() }))
+                .await
+                .assert_status(422)
+                .assert_exact_json(json!({ "message": "Set a password before opening Patterm to a network" }));
+        }
+        post(json!({ "mode": "tailscale", "owner_login": "someone@example.com" }))
+            .await
+            .assert_status(422)
+            .assert_exact_json(json!({ "message": "Only this machine's own Tailscale login can be the owner" }));
+        post(json!({ "mode": "tailscale", "owner_login": "owner@example.com", "extra": 1 })).await.assert_status(422);
+        let saved: serde_json::Value = post(json!({ "mode": "tailscale", "bind": "10.0.0.1", "owner_login": " owner@example.com " }))
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(saved["saved"], json!({ "mode": "tailscale", "bind": null, "owner_login": "owner@example.com" }));
+        assert_eq!(saved["restarting"], json!(false));
+        let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(data.path().join("server-access.json")).expect("server-access.json")).expect("JSON");
+        assert_eq!(stored["remote"], saved["saved"]);
+        // Saving changes nothing in Tailscale Serve: routes change at start.
+        assert!(calls.lock().expect("calls").iter().all(|call| call.ends_with("--json")));
+    })
+    .await;
+    // A stored setting that isn't valid is refused, as TypeScript refused it.
+    let mut stored: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(data.path().join("server-access.json")).expect("file"),
+    )
+    .expect("JSON");
+    stored["remote"] = json!({ "mode": "everywhere" });
+    std::fs::write(data.path().join("server-access.json"), stored.to_string()).expect("write");
+    assert!(ServerAccess::load(data.path()).is_err());
 }
 
 #[tokio::test]

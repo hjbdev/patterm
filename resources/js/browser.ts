@@ -350,13 +350,6 @@ function createBrowserApi(): Window['patterm'] {
     pushSubscriptions: () => rpc('patterm:push:list'),
     serverAccess: async () => (await readSession()) ?? Promise.reject(new Error('Patterm is unreachable')),
     serverPasswordUpdate: (args) => postJson('/api/access/password', args) as Promise<{ password_set: boolean }>,
-    serverRemoteAccess: async () => {
-      const response = await fetch('/api/access/remote', { cache: 'no-store' });
-      const payload = await response.json() as RemoteAccessView & { error?: string };
-      if (!response.ok || payload.error) throw new Error(payload.error ?? `Request failed (${response.status})`);
-      return payload;
-    },
-    serverRemoteAccessUpdate: (input) => postJson('/api/access/remote', input) as Promise<RemoteAccessView & { restarting: boolean }>,
     signIn: async (password) => { await postJson('/api/login', { password }); },
     signOut: async () => { await postJson('/api/logout', {}); window.location.reload(); },
     terminalInput: (args) => terminalRequest('input', args),

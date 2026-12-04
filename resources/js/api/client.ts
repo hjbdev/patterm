@@ -1,6 +1,7 @@
 // The typed client API. Request and response types come from Rust
 // (crates/patterm-protocol) through ./generated, which `mbx test -p
 // patterm-protocol` rewrites.
+import type { RemoteAccess, RemoteAccessSaved, RemoteAccessView } from './generated/remote';
 import type { ApiError } from './generated/error';
 import type { DirectoryListing, DirectoryQuery } from './generated/directories';
 import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
@@ -180,4 +181,10 @@ export const figuresApi = {
   templates: () => apiRequest<TemplateHistory>('GET', '/api/settings/figure-templates'),
   stored: (sha256: string) => apiRequest<StoredFigure>('GET', `/api/figures/${id(sha256)}`),
   templatePage: (input: TemplatePageQuery) => apiRequest<TemplatePage>('GET', `/api/figure-templates/page${query(input)}`)
+};
+
+// Settings › Remote access. A saved change applies when the server restarts.
+export const accessApi = {
+  remote: () => apiRequest<RemoteAccessView>('GET', '/api/access/remote'),
+  updateRemote: (input: RemoteAccess) => apiRequest<RemoteAccessSaved>('POST', '/api/access/remote', input)
 };

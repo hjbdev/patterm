@@ -70,6 +70,13 @@ pub async fn change_password(
     sockets: Inject<Sockets>,
     ApiJson(input): ApiJson<PasswordChange>,
 ) -> laravel::Result<Response> {
+    // The network listener runs until the server restarts, whatever is saved.
+    if input.password.is_none() && config.listen.len() > 1 {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Patterm is open to a network, which needs a password. Switch Remote access to this machine or Tailscale and let it restart first.",
+        ));
+    }
     let token = access
         .set_password(input.password, input.current)
         .await
@@ -99,7 +106,9 @@ fn refused(error: AccessError) -> laravel::Error {
         AccessError::WrongCurrentPassword
         | AccessError::TooShort
         | AccessError::TooLong
-        | AccessError::NetworkNeedsPassword => StatusCode::UNPROCESSABLE_ENTITY,
+        | AccessError::NetworkNeedsPassword
+        | AccessError::NoBindAddress
+        | AccessError::NetworkWithoutPassword => StatusCode::UNPROCESSABLE_ENTITY,
         AccessError::Hash | AccessError::Read { .. } | AccessError::Write { .. } => {
             return laravel::Error::new(StatusCode::INTERNAL_SERVER_ERROR, error);
         }

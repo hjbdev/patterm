@@ -64,6 +64,8 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
+import { accessApi } from '../api/client';
+import type { RemoteAccessView } from '../api/generated/remote';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Switch } from './ui/switch';
@@ -124,7 +126,7 @@ function resetDraft(): void {
 
 async function loadRemote(): Promise<void> {
   try {
-    remote.value = await window.patterm.serverRemoteAccess!();
+    remote.value = await accessApi.remote();
     remoteError.value = '';
     resetDraft();
   } catch (error) {
@@ -136,7 +138,7 @@ async function applyRemote(): Promise<void> {
   applying.value = true;
   remoteError.value = '';
   try {
-    const result = await window.patterm.serverRemoteAccessUpdate!({ mode: draft.mode, bind: draft.mode === 'network' ? draft.bind : null, owner_login: draft.mode === 'tailscale' ? draft.owner_login : null });
+    const result = await accessApi.updateRemote({ mode: draft.mode, bind: draft.mode === 'network' ? draft.bind : null, owner_login: draft.mode === 'tailscale' ? draft.owner_login : null });
     remote.value = result;
     resetDraft();
     remoteNotice.value = result.restarting

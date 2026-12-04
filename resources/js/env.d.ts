@@ -12,16 +12,6 @@ declare module '*?worker' {
 }
 
 declare global {
-  // Settings › Remote access, as the server reports it.
-  interface RemoteAccessView {
-    saved: { mode: 'local' | 'tailscale' | 'network'; bind: string | null; owner_login: string | null } | null;
-    running: { mode: 'local' | 'tailscale' | 'network'; origin: string; warnings: string[] };
-    password_set: boolean;
-    addresses: string[];
-    tailscale: { hostname: string; owner_login: string | null } | { error: string };
-    can_restart: boolean;
-  }
-
   // The app version from package.json, set by vite.config.ts.
   const __PATTERM_VERSION__: string;
 
@@ -107,8 +97,6 @@ declare global {
       // Browser only: the server's optional password and this browser's sign-in.
       serverAccess?(): Promise<{ password_set: boolean; signed_in: boolean; tailnet: boolean }>;
       serverPasswordUpdate?(args: { current: string | null; password: string | null }): Promise<{ password_set: boolean }>;
-      serverRemoteAccess?(): Promise<RemoteAccessView>;
-      serverRemoteAccessUpdate?(input: { mode: 'local' | 'tailscale' | 'network'; bind: string | null; owner_login: string | null }): Promise<RemoteAccessView & { restarting: boolean }>;
       signIn?(password: string): Promise<void>;
       signOut?(): Promise<void>;
       terminalInput(args: unknown): Promise<unknown>;

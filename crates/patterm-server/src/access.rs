@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use hmac::{Hmac, Mac as _};
+use patterm_protocol::remote::{RemoteAccess, RemoteAccessMode};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
 use unicode_normalization::UnicodeNormalization as _;
@@ -48,6 +49,10 @@ pub enum AccessError {
         "Patterm is open to a network, which needs a password. Switch Remote access to this machine or Tailscale first."
     )]
     NetworkNeedsPassword,
+    #[error("Choose an address to listen on")]
+    NoBindAddress,
+    #[error("Set a password before opening Patterm to a network")]
+    NetworkWithoutPassword,
     #[error("hashing the password failed")]
     Hash,
     #[error("reading {path} failed")]
@@ -73,9 +78,11 @@ struct Stored {
     #[serde(deserialize_with = "present")]
     password: Option<String>,
     secret: String,
-    /// The Remote access setting, which M7 applies. Kept as it was read.
+    /// The Remote access setting. Absent on servers set up before it
+    /// existed; they keep `PATTERM_PUBLIC_ORIGIN` and `PATTERM_OWNER_LOGIN`.
+    /// An invalid one is refused, as the TypeScript server refused it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    remote: Option<serde_json::Value>,
+    remote: Option<RemoteAccess>,
 }
 
 /// Reads an `Option` that must be in the file. Serde reads a missing
@@ -129,6 +136,41 @@ impl ServerAccess {
             state: Mutex::new(Arc::new(state)),
             attempts: Arc::default(),
         })
+    }
+
+    pub fn remote_access(&self) -> Option<RemoteAccess> {
+        self.current().remote.clone()
+    }
+
+    /// Saves the Remote access setting, applied when the server next starts.
+    /// Network mode needs a password, because anyone on that network could
+    /// otherwise use Patterm. Only the mode's own field is kept.
+    pub fn set_remote_access(&self, remote: RemoteAccess) -> Result<RemoteAccess, AccessError> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let network = remote.mode == RemoteAccessMode::Network;
+        if network && remote.bind.as_deref().is_none_or(str::is_empty) {
+            return Err(AccessError::NoBindAddress);
+        }
+        if network && guard.password.is_none() {
+            return Err(AccessError::NetworkWithoutPassword);
+        }
+        let remote = RemoteAccess {
+            bind: remote.bind.filter(|_| network),
+            owner_login: remote
+                .owner_login
+                .filter(|_| remote.mode == RemoteAccessMode::Tailscale),
+            mode: remote.mode,
+        };
+        let next = Arc::new(Stored {
+            remote: Some(remote.clone()),
+            ..(**guard).clone()
+        });
+        write_atomically(&self.file, &next).map_err(|source| AccessError::Write {
+            path: self.file.clone(),
+            source,
+        })?;
+        *guard = next;
+        Ok(remote)
     }
 
     pub fn password_set(&self) -> bool {
@@ -210,9 +252,7 @@ impl ServerAccess {
             && before
                 .remote
                 .as_ref()
-                .and_then(|remote| remote.get("mode"))
-                .and_then(|mode| mode.as_str())
-                == Some("network")
+                .is_some_and(|remote| remote.mode == RemoteAccessMode::Network)
         {
             return Err(AccessError::NetworkNeedsPassword);
         }

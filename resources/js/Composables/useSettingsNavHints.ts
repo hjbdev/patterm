@@ -1,6 +1,7 @@
 import { computed, ref, type Ref } from 'vue';
 import { useMcpServers } from '../lib/mcpServers';
 import { useUpdates } from '../lib/updates';
+import { accessApi } from '../api/client';
 
 export interface SettingsNavHint { text: string; tone?: 'warning' }
 
@@ -12,7 +13,7 @@ export function useSettingsNavHints(options: { serverAccess: boolean; host?: Ref
   const accessMode = ref<'local' | 'tailscale' | 'network' | null>(null);
 
   if (options.serverAccess) {
-    void window.patterm.serverRemoteAccess?.()
+    void accessApi.remote()
       .then((view) => { accessMode.value = view.saved?.mode ?? view.running.mode; })
       .catch(() => { accessMode.value = null; });
   }

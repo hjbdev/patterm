@@ -18,6 +18,7 @@ pub mod mcp_servers;
 pub mod palette;
 pub mod processes;
 pub mod projects;
+pub mod remote;
 pub mod search;
 pub mod secrets;
 pub mod session;

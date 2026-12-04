@@ -42,6 +42,12 @@ pub struct ServerConfig {
     pub listen: Vec<IpAddr>,
     /// `patterm-host`, installed beside the server.
     pub host_binary: PathBuf,
+    /// Whether `PATTERM_PUBLIC_ORIGIN` set the origin, as on servers set up
+    /// before the Remote access setting.
+    pub origin_from_env: bool,
+    /// Whether a supervisor (systemd) restarts the server when it exits to
+    /// restart, so a Remote access change can apply itself.
+    pub supervised: bool,
 }
 
 impl ServerConfig {
@@ -60,7 +66,9 @@ impl ServerConfig {
                 .ok_or(ConfigError::Port)?,
             None => DEFAULT_PORT,
         };
-        let public_origin = match var("PATTERM_PUBLIC_ORIGIN")? {
+        let env_origin = var("PATTERM_PUBLIC_ORIGIN")?;
+        let origin_from_env = env_origin.is_some();
+        let public_origin = match env_origin {
             Some(origin) => checked_origin(origin)?,
             None => format!("http://127.0.0.1:{port}"),
         };
@@ -78,7 +86,16 @@ impl ServerConfig {
             host_binary: std::env::current_exe()
                 .map_err(ConfigError::NoHostBinary)?
                 .with_file_name("patterm-host"),
+            origin_from_env,
+            supervised: var("INVOCATION_ID")?.is_some(),
         })
+    }
+
+    /// Takes the Remote access plan: its origin, owner and extra addresses.
+    pub fn apply(&mut self, plan: &crate::remote::Plan) {
+        self.public_origin.clone_from(&plan.origin);
+        self.owner_login.clone_from(&plan.owner_login);
+        self.listen.extend(plan.listen.iter().copied());
     }
 
     /// Origins a browser may send: the public one, and the loopback ones a

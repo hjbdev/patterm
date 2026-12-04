@@ -29,6 +29,12 @@ fn export_bindings() {
         &config,
         [
             changes::ChangeTopic,
+            remote::RemoteAccessMode,
+            remote::RemoteAccess,
+            remote::RunningAccess,
+            remote::TailscaleView,
+            remote::RemoteAccessView,
+            remote::RemoteAccessSaved,
             conversation::Snapshot,
             conversation::OlderPage,
             conversation::TaskOutput,

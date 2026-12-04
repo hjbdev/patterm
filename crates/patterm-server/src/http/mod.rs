@@ -13,6 +13,7 @@ mod mcp_servers;
 mod palette;
 mod processes;
 mod projects;
+mod remote;
 mod search;
 mod secrets;
 mod session;
@@ -60,6 +61,7 @@ pub fn api_routes(route: &mut Router) {
     route.middleware(require_sign_in).group(|route| {
         route.get("/events", events::connect);
         route.post("/access/password", session::change_password);
+        remote::routes(route);
         settings::routes(route);
         projects::routes(route);
         processes::routes(route);

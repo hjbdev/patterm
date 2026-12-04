@@ -23,6 +23,7 @@ pub mod peer;
 pub mod processes;
 pub mod projects;
 pub mod quit;
+pub mod remote;
 pub mod runtime_lock;
 pub mod search;
 pub mod secrets;
@@ -89,6 +90,12 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(harness::Harnesses::default());
             app.instance(figures::Figures::new(&config.data_dir));
             app.instance(secrets::Secrets::new(&config.data_dir));
+            app.instance(remote::RemoteStatus::new(
+                patterm_protocol::remote::RemoteAccessMode::Local,
+                config.public_origin.clone(),
+                Vec::new(),
+            ));
+            app.instance(remote::Tailscale::default());
             app.instance(config);
             app.instance(access);
             app.instance(Lifecycle::default());

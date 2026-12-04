@@ -20,6 +20,7 @@ use patterm_server::lifecycle::Lifecycle;
 use patterm_server::mcp::external::service::External;
 use patterm_server::mcp::{self, McpSocket, Tools};
 use patterm_server::peer::CheckedListener;
+use patterm_server::remote::{self, Plan, RemoteStatus, Tailscale};
 use patterm_server::runtime_lock::RuntimeLock;
 use patterm_server::secrets::{self, Secrets, proxy::Proxy};
 use patterm_server::socket::Sockets;
@@ -66,14 +67,46 @@ fn main() -> ExitCode {
 
 /// Everything before serving: the lock, then the files it guards, then the
 /// database, backed up before any migration runs.
-async fn start() -> anyhow::Result<(ServerConfig, RuntimeLock, Application, LogGuard)> {
-    let config = ServerConfig::from_process()?;
+///
+/// To serve, the Remote access setting is planned once the lock is held,
+/// since the installer writes it under the lock.
+async fn start(
+    serving: bool,
+) -> anyhow::Result<(
+    ServerConfig,
+    RuntimeLock,
+    Application,
+    LogGuard,
+    Option<Plan>,
+)> {
+    let mut config = ServerConfig::from_process()?;
     // The service installer writes server-access.json under this lock.
     let lock = RuntimeLock::acquire(&config.data_dir).await?;
     let access = ServerAccess::load(&config.data_dir)?;
+    let plan = if serving {
+        let plan = remote::plan(
+            access.remote_access().as_ref(),
+            access.password_set(),
+            &config,
+            &Tailscale::default(),
+            &remote::machine_addresses(),
+        )
+        .await;
+        config.apply(&plan);
+        Some(plan)
+    } else {
+        None
+    };
     let migrations = database::migrations();
     backup::before_migrations(&config.data_dir, &migrations).await?;
-    let application = configure(config.clone(), access).create();
+    let mut builder = configure(config.clone(), access);
+    if let Some(plan) = &plan {
+        let status = RemoteStatus::new(plan.mode, plan.origin.clone(), plan.warnings.clone());
+        builder = builder.with_services(move |app| {
+            app.instance(status);
+        });
+    }
+    let application = builder.create();
     let logging = application
         .init_logging()
         .context("Laravel's logger could not start")?;
@@ -88,11 +121,14 @@ async fn start() -> anyhow::Result<(ServerConfig, RuntimeLock, Application, LogG
     if ran > 0 {
         tracing::info!(migrations = ran, "migrated app.db");
     }
-    Ok((config, lock, application, logging))
+    Ok((config, lock, application, logging, plan))
 }
 
 async fn serve() -> anyhow::Result<u8> {
-    let (config, lock, application, _logging) = start().await?;
+    let (config, lock, application, _logging, plan) = start(true).await?;
+    for warning in plan.iter().flat_map(|plan| &plan.warnings) {
+        tracing::warn!("{warning}");
+    }
     application
         .scope(async || projects::ensure_personal_project(&config.data_dir).await)
         .await
@@ -185,6 +221,12 @@ async fn serve() -> anyhow::Result<u8> {
         data = %config.data_dir.display(),
         "Patterm is listening"
     );
+    if let Some(plan) = &plan {
+        let tailscale = application.resolve::<Tailscale>().await;
+        if let Some(warning) = remote::apply_route(plan, config.port, &tailscale).await {
+            application.resolve::<RemoteStatus>().await.warn(warning);
+        }
+    }
 
     let code = tokio::select! {
         () = lifecycle.restart_requested() => RESTART_EXIT_CODE,
@@ -291,7 +333,7 @@ async fn stop_signal() -> anyhow::Result<()> {
 }
 
 async fn migrate() -> anyhow::Result<()> {
-    let (_config, lock, application, _logging) = start().await?;
+    let (_config, lock, application, _logging, _) = start(false).await?;
     application
         .resolve::<laravel::db::DatabaseManager>()
         .await
