@@ -201,7 +201,7 @@ impl Installer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(operation) = operation.as_ref() {
-            let _ = operation.cancel.send(true);
+            operation.cancel.send_replace(true);
         }
     }
 
@@ -502,11 +502,15 @@ impl Inner {
         {
             options.mode(0o600);
         }
+        let mut guard = MarkerTemp {
+            path: temporary.clone(),
+        };
         let mut file = options.open(&temporary).await?;
         file.write_all(&content).await?;
         file.sync_all().await?;
         drop(file);
         tokio::fs::rename(&temporary, self.directory.join(MARKER)).await?;
+        guard.disarm();
         Ok(())
     }
 
@@ -538,7 +542,27 @@ impl Inner {
             slot.take();
         }
         drop(slot);
-        let _ = operation.done.send(Some(result));
+        operation.done.send_replace(Some(result));
+    }
+}
+
+/// A marker temp removes itself if the rename never happens, so a failed
+/// publish leaves no `.tmp` file beside the verified model.
+struct MarkerTemp {
+    path: PathBuf,
+}
+
+impl MarkerTemp {
+    fn disarm(&mut self) {
+        self.path = PathBuf::new();
+    }
+}
+
+impl Drop for MarkerTemp {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -778,6 +802,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the fixture server was not reached");
+    }
+
+    fn marker_temps(directory: &Path) -> Vec<String> {
+        std::fs::read_dir(directory)
+            .expect("directory")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&format!(".{MARKER}.")) && name.ends_with(".tmp"))
+            .collect()
     }
 
     async fn wait_state(installer: &Installer, expected: InstallState) {
@@ -1134,5 +1167,89 @@ mod tests {
         task.abort();
         assert!(!installer.path().exists());
         assert!(!directory.path().join(MARKER).exists());
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancel_before_the_worker_polls_is_observed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let installer = installer(
+            directory.path(),
+            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"never-fetched"),
+        );
+        let result = application()
+            .scope(async || {
+                // The worker is spawned but cannot run until this task
+                // yields, so the cancel lands with no receiver yet.
+                let operation = installer.begin(Arc::new(|| {}));
+                installer.cancel();
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    Installer::follow(operation.done.subscribe()),
+                )
+                .await
+                .expect("the stored cancel is observed")
+            })
+            .await;
+        assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
+        assert_eq!(installer.state(), InstallState::Absent);
+        assert!(!installer.path().exists());
+        assert!(!directory.path().join(MARKER).exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_caller_sees_the_finished_result() {
+        let directory = tempfile::tempdir().expect("directory");
+        let body = b"already-installed".to_vec();
+        std::fs::write(directory.path().join("model.gguf"), &body).expect("model");
+        let installer = installer(
+            directory.path(),
+            manifest("http://127.0.0.1:9/model.gguf".to_owned(), &body),
+        );
+        application()
+            .scope(async || {
+                let operation = installer.begin(Arc::new(|| {}));
+                wait_state(&installer, InstallState::Installed).await;
+                // The worker has finished and left its result in the watch;
+                // subscribing now must still receive it.
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    Installer::follow(operation.done.subscribe()),
+                )
+                .await
+                .expect("the stored result is observed")
+                .expect("adopted");
+            })
+            .await;
+        assert!(installer.installed());
+    }
+
+    #[tokio::test]
+    async fn a_failed_marker_rename_cleans_the_temp_and_keeps_the_model() {
+        let directory = tempfile::tempdir().expect("directory");
+        let body = b"verified-despite-marker".to_vec();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (url, task) = server(body.clone(), None, None, hits.clone()).await;
+        let installer = installer(directory.path(), manifest(url, &body));
+        // A directory at the marker path makes the final rename fail after
+        // the model itself has been verified and published.
+        std::fs::create_dir(directory.path().join(MARKER)).expect("marker directory");
+        let error = install(&installer).await.expect_err("marker rename");
+        task.await.expect("server");
+        assert!(
+            matches!(installer.state(), InstallState::Error { .. }),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(installer.path()).expect("model"), body);
+        assert!(
+            marker_temps(directory.path()).is_empty(),
+            "a failed rename must remove its temp"
+        );
+        std::fs::remove_dir(directory.path().join(MARKER)).expect("marker directory");
+        install(&installer).await.expect("adoption retry");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the retry adopts the verified model without another download"
+        );
+        assert!(installer.installed());
     }
 }
