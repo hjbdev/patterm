@@ -16,10 +16,6 @@ use crate::wire::{self, Discovery, Object, TokenError};
 /// Refresh a minute early so a token doesn't expire mid-request.
 const EXPIRY_MARGIN_MS: i64 = 60_000;
 
-/// Lookups of an endpoint whose server's settings changed under it before
-/// it gives up.
-const ENDPOINT_ATTEMPTS: usize = 3;
-
 /// Milliseconds since the Unix epoch. Tests swap it to move time.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// Called with a server's ID when its sign-in state changes, so the server
@@ -372,22 +368,23 @@ impl Tokens {
     /// server's settings change meanwhile (a new URL, then a sign-in to it),
     /// the credentials read afterwards are the new server's. So the
     /// settings are read again after the credentials, and the pair is only
-    /// returned when they are unchanged.
+    /// returned when they are unchanged. A change fails the lookup rather
+    /// than retrying: the caller checked delivery (enabled, policy) against
+    /// the settings it started with, and the next request checks again.
     pub async fn endpoint(
         &self,
         server_id: &str,
         rejected: Option<&str>,
     ) -> Result<(String, BTreeMap<String, String>), Error> {
-        for _ in 0..ENDPOINT_ATTEMPTS {
-            let server = self.core.server(server_id).await?;
-            let endpoint = self.endpoint_for(server.clone(), rejected).await?;
-            if self.core.server(server_id).await? == server {
-                return Ok(endpoint);
-            }
+        let server = self.core.server(server_id).await?;
+        let endpoint = self.endpoint_for(server.clone(), rejected).await?;
+        if self.core.server(server_id).await? != server {
+            return Err(Error::Request(format!(
+                "{}'s settings changed during the request; try again",
+                server.name
+            )));
         }
-        Err(Error::Request(
-            "The server's settings kept changing; try again".to_owned(),
-        ))
+        Ok(endpoint)
     }
 
     async fn endpoint_for(
