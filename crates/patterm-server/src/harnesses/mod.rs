@@ -31,6 +31,8 @@ use providers::{PROVIDERS, Provider};
 use run::Run;
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a failed first discovery waits before it tries again.
+const DISCOVERY_RETRY: Duration = Duration::from_secs(30);
 const VERSION_OUTPUT_LIMIT: usize = 1024 * 1024;
 
 #[derive(db::FromRow)]
@@ -52,29 +54,46 @@ struct Recorded {
     executable_path: String,
 }
 
-/// Start-up: scans for harnesses in the background, then runs
-/// `discovered`, which can rely on the executables the scan found, and
-/// refreshes stale model lists and keeps them fresh. Failures are logged
-/// and never hold up start-up.
-pub fn start(catalog: Inject<ModelCatalog>, discovered: impl Future<Output = ()> + Send + 'static) {
+/// Start-up: scans for harnesses in the background, then refreshes stale
+/// model lists, which need the executables the scan found, and keeps them
+/// fresh. `discovered` runs once a scan has recorded what it found; a
+/// failed first scan is retried until one does. Failures are logged and
+/// never hold up start-up.
+pub fn start(catalog: Inject<ModelCatalog>, discovered: impl FnOnce() + Send + 'static) {
     laravel::task::spawn(async move {
-        let started = std::time::Instant::now();
         let environment = crate::shell_environment::resolved().await;
-        match discover(&environment).await {
-            Ok(discovery) => tracing::info!(
-                elapsed_ms = started.elapsed().as_millis(),
-                available = ?discovery
-                    .harnesses
-                    .iter()
-                    .filter(|row| row.status == HarnessStatus::Available)
-                    .map(|row| row.harness.as_str())
-                    .collect::<Vec<_>>(),
-                "discovered harnesses"
-            ),
-            Err(error) => tracing::warn!(%error, "harness discovery failed"),
+        let mut first = true;
+        loop {
+            let started = std::time::Instant::now();
+            let found = match discover(&environment).await {
+                Ok(discovery) => {
+                    tracing::info!(
+                        elapsed_ms = started.elapsed().as_millis(),
+                        available = ?discovery
+                            .harnesses
+                            .iter()
+                            .filter(|row| row.status == HarnessStatus::Available)
+                            .map(|row| row.harness.as_str())
+                            .collect::<Vec<_>>(),
+                        "discovered harnesses"
+                    );
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "harness discovery failed");
+                    false
+                }
+            };
+            if first {
+                first = false;
+                ModelCatalog::start(Inject::clone(&catalog));
+            }
+            if found {
+                discovered();
+                return;
+            }
+            tokio::time::sleep(DISCOVERY_RETRY).await;
         }
-        discovered.await;
-        ModelCatalog::start(catalog);
     });
 }
 

@@ -211,9 +211,7 @@ async fn serve() -> anyhow::Result<u8> {
             // ones can launch theirs.
             let routines = laravel::resolve::<Routines>().await?;
             laravel::task::spawn(Routines::run(laravel::container::Inject::clone(&routines)));
-            patterm_server::harnesses::start(catalog, async move {
-                routines.activate().await;
-            });
+            patterm_server::harnesses::start(catalog, move || routines.ready());
             Ok::<_, laravel::Error>(())
         })
         .await
@@ -298,7 +296,8 @@ async fn serve() -> anyhow::Result<u8> {
     application.resolve::<Updates>().await.stop();
     // Waits for launches under way, which a stuck harness could hold.
     let routines = application.resolve::<Routines>().await;
-    if tokio::time::timeout(DRAIN, routines.stop()).await.is_err() {
+    routines.shut_down();
+    if tokio::time::timeout(DRAIN, routines.drain()).await.is_err() {
         tracing::warn!("routine launches were still under way at shutdown");
     }
     let browsers = application.resolve::<Browsers>().await;

@@ -303,15 +303,26 @@ struct LaunchSettings {
 #[derive(Debug)]
 pub struct Routines {
     data_dir: PathBuf,
-    /// Open while runs may start. Admitting a run and starting its agent
-    /// hold it open, so closing it waits for launches under way, and none
-    /// begins while the server starts up or quits.
-    gate: Arc<RwLock<bool>>,
+    /// Admitting a run and starting its agent hold this, so closing the
+    /// gate can wait for launches under way.
+    gate: Arc<RwLock<()>>,
+    /// Whether runs may start: once the CLIs are known, and not while the
+    /// server quits or shuts down.
+    state: Mutex<GateState>,
     wake: Notify,
     /// Routines starting a run now.
     firing: Arc<Mutex<HashSet<String>>>,
     /// Runs whose agent is being stopped.
     stopping: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Why runs may or may not start. Each closer sets and clears only its own
+/// flag, so a failed Quit can't reopen a shutdown, nor readiness a Quit.
+#[derive(Debug, Default)]
+struct GateState {
+    ready: bool,
+    quitting: bool,
+    shutting_down: bool,
 }
 
 /// A routine's place in `firing`, from admitting a run until its agent has
@@ -343,30 +354,58 @@ impl Routines {
         Self {
             data_dir: data_dir.to_owned(),
             gate: Arc::default(),
+            state: Mutex::default(),
             wake: Notify::new(),
             firing: Arc::default(),
             stopping: Arc::default(),
         }
     }
 
-    /// Starts the schedule. Called once agents are reconciled and the
-    /// first harness discovery has found the installed CLIs.
-    pub async fn activate(&self) {
-        *self.gate.write().await = true;
+    /// The installed CLIs are known, from a discovery that recorded them
+    /// after agents were reconciled, so overdue runs can launch.
+    pub fn ready(&self) {
+        lock(&self.state).ready = true;
         self.wake.notify_one();
     }
 
-    /// Stops the schedule once the launches under way have settled.
-    /// Routines and their runs stay saved.
-    pub async fn stop(&self) {
-        *self.gate.write().await = false;
+    /// Quit: no run starts from now on, and this returns once launches
+    /// under way have settled, before any host stops.
+    pub async fn quit(&self) {
+        lock(&self.state).quitting = true;
+        self.wake.notify_one();
+        self.drain().await;
+    }
+
+    /// Quit failed, so runs may start again, if nothing else holds them.
+    pub fn quit_failed(&self) {
+        lock(&self.state).quitting = false;
         self.wake.notify_one();
     }
 
-    /// The open gate, held for as long as a run is admitted and started.
-    async fn open(&self) -> Option<OwnedRwLockReadGuard<bool>> {
+    /// The server is shutting down: no run starts again. Callers wait for
+    /// launches under way with [`Routines::drain`].
+    pub fn shut_down(&self) {
+        lock(&self.state).shutting_down = true;
+        self.wake.notify_one();
+    }
+
+    /// Waits for the launches under way. A run that starts after the gate
+    /// closed sees it closed, so this only waits for earlier ones.
+    pub async fn drain(&self) {
+        drop(self.gate.write().await);
+    }
+
+    fn is_open(&self) -> bool {
+        let state = lock(&self.state);
+        state.ready && !state.quitting && !state.shutting_down
+    }
+
+    /// The gate, held for as long as a run is admitted and started; `None`
+    /// while it's closed. Taken before the state is read, so a close that
+    /// lands after the read waits for this run in [`Routines::drain`].
+    async fn open(&self) -> Option<OwnedRwLockReadGuard<()>> {
         let gate = Arc::clone(&self.gate).read_owned().await;
-        (*gate).then_some(gate)
+        self.is_open().then_some(gate)
     }
 
     /// Fires routines as they fall due and sweeps finished runs each
@@ -375,7 +414,7 @@ impl Routines {
     pub async fn run(routines: Inject<Self>) {
         let mut next_sweep = Instant::now();
         loop {
-            let active = *routines.gate.read().await;
+            let active = routines.is_open();
             let next = if active {
                 if Instant::now() >= next_sweep {
                     if let Err(error) = routines.sweep().await {

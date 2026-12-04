@@ -29,14 +29,14 @@ pub async fn quit(
     // No run starts, or is used up by a launch that fails, while the
     // hosts go; launches already under way finish first.
     let routines = laravel::resolve::<Routines>().await?;
-    routines.stop().await;
+    routines.quit().await;
     hosts.terminals.begin_stopping();
     hosts.harnesses.begin_stopping();
     if let Err(error) = hosts.supervisor.stop_all().await {
         tracing::error!(%error, "Quit could not stop every host");
         hosts.terminals.end_stopping();
         hosts.harnesses.end_stopping();
-        routines.activate().await;
+        routines.quit_failed();
         return Err(laravel::abort_with(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Quit could not stop every managed process; check the service journal",
