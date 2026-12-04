@@ -296,8 +296,16 @@ Common to every request, so they come in Part A.
   - The one exception is `agents.message`, whose durable queue retries with
     the same ID and is deduplicated as above.
 - **Unpairing a connected peer.** The owner's host sends the event
-  `peer.unpaired`, then closes 4003, in that order on one socket. The
-  receiver treats a `peer.unpaired` of at most 4 KiB as a control frame:
+  `peer.unpaired`, then closes 4003, in that order on one socket.
+  - Both are queued on the one open link, under the fence, after the
+    unpair commits. The event is never refused for a full outbox.
+  - Removing the host's dialler doesn't cut the outbox short: a writer
+    whose transport is dropped without being stopped keeps flushing for
+    the 2 s close grace, so data queued ahead of the event still goes out
+    and the event and close follow it. Only an explicit stop (a link that
+    fell behind, or one this host terminates) drops the outbox at once.
+
+  The receiver treats a `peer.unpaired` of at most 4 KiB as a control frame:
   - It is never charged to or dropped by the ingress bounds.
   - The link's read loop applies it inline, as TS applied it
     synchronously: under the fence, while its generation is current, it

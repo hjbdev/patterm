@@ -280,7 +280,6 @@ pub async fn accept_pairing(peers: &Peers, body: Value) -> laravel::Result<PairA
 /// Forgets the host here and, when it's connected, there too. A host that
 /// is offline keeps its entry and can no longer connect.
 pub async fn unpair(peers: &Peers, host_id: &str) -> laravel::Result<HostOverview> {
-    peers.emit(host_id, "peer.unpaired", None);
     forget(peers, host_id, "Unpaired", None).await?;
     overview(peers).await
 }
@@ -288,7 +287,8 @@ pub async fn unpair(peers: &Peers, host_id: &str) -> laravel::Result<HostOvervie
 /// Removes a host under the fence, closes its link and settles the
 /// messages still waiting for it. With `generation`, only while that link
 /// generation is current: a late `peer.unpaired` from a retired link must
-/// not revoke the pairing that replaced it.
+/// not revoke the pairing that replaced it. Without it the owner unpaired
+/// here, and the open link is told `peer.unpaired` before it closes.
 async fn forget(
     peers: &Peers,
     host_id: &str,
@@ -313,7 +313,11 @@ async fn forget(
             crate::cross_host::settle_unpaired(host_id, &name).await
         })
         .await?;
-        peers.retire(host_id, CLOSE_UNPAIRED, reason);
+        if generation.is_some() {
+            peers.retire(host_id, CLOSE_UNPAIRED, reason);
+        } else {
+            peers.retire_unpaired(host_id, reason);
+        }
         unpaired
     };
     crate::cross_host::tell_unpaired(peers, unpaired).await;

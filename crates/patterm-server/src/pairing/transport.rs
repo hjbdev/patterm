@@ -97,6 +97,17 @@ struct Envelope {
     event: Option<String>,
 }
 
+/// Resolves when the writer must stop: at once when `stop` is set, or a
+/// close grace after the transport is dropped without setting it, as when
+/// its dialler is removed. Until then the writer flushes what is queued,
+/// such as an unpair's event and close.
+async fn halted(mut stop: watch::Receiver<bool>) {
+    if stop.wait_for(|set| *set).await.is_ok() {
+        return;
+    }
+    tokio::time::sleep(super::CLOSE_GRACE).await;
+}
+
 /// What the reader keeps track of to decide what a frame may hold.
 struct Reader {
     charges: Charge,
@@ -269,12 +280,13 @@ where
         responses: Arc::new(AtomicUsize::new(0)),
         hello: false,
     };
-    let mut writer_stopped = stopped.clone();
+    let halt = halted(stopped.clone());
     tokio::spawn(async move {
+        tokio::pin!(halt);
         loop {
             let next = tokio::select! {
                 next = outgoing_receiver.recv() => next,
-                () = super::until(&mut writer_stopped) => return,
+                () = &mut halt => return,
             };
             let Some(next) = next else {
                 break;
@@ -285,17 +297,20 @@ where
                 Outgoing::Close(..) => (0, true),
             };
             // Stopping interrupts a write a slow socket holds up, so a
-            // retired link drops its outbox.
+            // terminated link drops its outbox.
             let sent = tokio::select! {
                 sent = sink.send(M::outgoing(next)) => sent,
-                () = super::until(&mut writer_stopped) => return,
+                () = &mut halt => return,
             };
             written.fetch_sub(counted, Ordering::Relaxed);
             if sent.is_err() || closing {
                 break;
             }
         }
-        let _ = sink.close().await;
+        tokio::select! {
+            _ = sink.close() => {}
+            () = &mut halt => {}
+        }
     });
     let mut reader_stopped = stopped;
     tokio::spawn(async move {

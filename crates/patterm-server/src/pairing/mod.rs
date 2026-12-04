@@ -636,6 +636,24 @@ impl Peers {
         }
     }
 
+    /// Retires the host's open generation after telling it `peer.unpaired`:
+    /// the event and the close go on that one link, in order. Call under
+    /// the fence after the unpair commits.
+    pub fn retire_unpaired(&self, host_id: &str, reason: &str) {
+        let link = lock(&self.inner.state).links.remove(host_id);
+        if let Some(link) = link {
+            // A small control frame, never refused for a full outbox: the
+            // other host takes it the same way.
+            let frame = json!({ "type": "event", "event": "peer.unpaired" }).to_string();
+            let bytes = frame.len();
+            link.buffered.fetch_add(bytes, Ordering::Relaxed);
+            if link.outgoing.send(Outgoing::Text(frame, bytes)).is_err() {
+                link.buffered.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            link.close(CLOSE_UNPAIRED, reason);
+        }
+    }
+
     /// Takes the fence if `generation` is still the host's open link, so
     /// a write it guards can't land after an unpair or re-pair retired it.
     pub async fn commit(
