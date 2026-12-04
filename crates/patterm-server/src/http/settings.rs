@@ -6,11 +6,11 @@
 
 use laravel::http::Json;
 use laravel::routing::{Params, Router};
-use patterm_protocol::settings::{
-    AppearanceSettings, IdleCompaction, IdleCompactionSettings, SidebarState, WorkspaceLayout,
-};
 use patterm_protocol::onboarding::{
     OnboardingQuery, OnboardingStatus, OnboardingUpdated, UpdateOnboarding,
+};
+use patterm_protocol::settings::{
+    AppearanceSettings, IdleCompaction, IdleCompactionSettings, SidebarState, WorkspaceLayout,
 };
 use patterm_protocol::status_labels::{SaveStatusLabel, StatusLabelSettings};
 use patterm_protocol::tab_layouts::{SaveTabLayout, StoredTabLayout};

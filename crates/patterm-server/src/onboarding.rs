@@ -50,8 +50,10 @@ pub async fn status(refresh: bool) -> laravel::Result<OnboardingStatus> {
         crate::shell_environment::resolved().await
     };
     let harnesses = harnesses(&environment).await?;
-    let installed: Vec<&OnboardingHarness> =
-        harnesses.iter().filter(|harness| harness.installed).collect();
+    let installed: Vec<&OnboardingHarness> = harnesses
+        .iter()
+        .filter(|harness| harness.installed)
+        .collect();
     let steps = OnboardingSteps {
         install: !installed.is_empty(),
         // An agent without a check counts as signed in.
@@ -94,7 +96,9 @@ pub async fn update(dismissed: bool) -> laravel::Result<OnboardingUpdated> {
 /// so each reads and writes in one transaction on the single writer rather
 /// than saving what an earlier read saw. A stored value that no longer reads
 /// counts as the defaults, as [`settings::read`] has it.
-async fn merge(change: impl FnOnce(&mut OnboardingSettings)) -> laravel::Result<OnboardingSettings> {
+async fn merge(
+    change: impl FnOnce(&mut OnboardingSettings),
+) -> laravel::Result<OnboardingSettings> {
     db::connection(APP)?
         .transaction(async |tx| {
             let stored: Option<String> = tx
@@ -128,10 +132,9 @@ async fn harnesses(
     let recorded = crate::harnesses::list().await?;
     let checks = laravel::resolve::<SignInChecks>().await?;
     let rows = HarnessId::ALL.iter().map(|&id| {
-        let found = recorded
-            .iter()
-            .find(|row| row.harness == id)
-            .filter(|row| row.status == HarnessStatus::Available && !row.executable_path.is_empty());
+        let found = recorded.iter().find(|row| row.harness == id).filter(|row| {
+            row.status == HarnessStatus::Available && !row.executable_path.is_empty()
+        });
         let checks = &checks;
         async move {
             let provider = provider(id);
@@ -149,7 +152,10 @@ async fn harnesses(
                 installed: found.is_some(),
                 version: found.and_then(|row| row.version.clone()),
                 sign_in,
-                sign_in_optional: provider.sign_in.as_ref().is_some_and(|check| check.optional),
+                sign_in_optional: provider
+                    .sign_in
+                    .as_ref()
+                    .is_some_and(|check| check.optional),
                 sign_in_command: Some(provider.sign_in_command.to_owned()),
                 install_url: Some(provider.install_url.to_owned()),
             }
