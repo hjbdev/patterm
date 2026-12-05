@@ -53,6 +53,10 @@ pub async fn capture(run: Run<'_>) -> Option<Output> {
     if let Some(cwd) = run.cwd {
         command.current_dir(cwd);
     }
+    // A probe owns no work: its own group lets a deadline kill everything the
+    // CLI left behind, as the TypeScript one-shot helpers did.
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command
         .args(run.args)
         .env_clear()
@@ -63,6 +67,7 @@ pub async fn capture(run: Run<'_>) -> Option<Output> {
         .kill_on_drop(true)
         .spawn()
         .ok()?;
+    let group = child.id();
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let finished = tokio::time::timeout(run.timeout, async {
@@ -84,11 +89,25 @@ pub async fn capture(run: Run<'_>) -> Option<Output> {
         Ok((_, _, Err(_))) => None,
         Err(_) => {
             let _ = child.start_kill();
+            kill_group(group);
             let _ = child.wait().await;
             None
         }
     }
 }
+
+#[cfg(unix)]
+fn kill_group(pid: Option<u32>) {
+    if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pid: Option<u32>) {}
 
 /// Reads a pipe to its end, keeping at most `limit` bytes.
 async fn drain(mut pipe: impl AsyncRead + Unpin, limit: usize) -> (Vec<u8>, bool) {
