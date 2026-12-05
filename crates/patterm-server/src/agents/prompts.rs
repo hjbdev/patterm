@@ -2043,12 +2043,41 @@ mod focus_tests {
                 )
                 .await?;
             timers.fire_due_now().await?;
+            // Controls: a legacy unscoped notice TS really stored, and a
+            // legacy row whose single tagged scope must still work.
+            db::connection(APP)?
+                .query(
+                    "insert into assistant_inbox
+                       (id, bot_id, kind, source_process_id, source_scope, source_scopes, title, body,
+                        created_at, updated_at)
+                     values
+                       ('legacy_null', 'assistant', 'agent_notice', null, null, null,
+                        'Legacy null', 'legacy null body',
+                        '2026-12-01T00:00:02.000Z', '2026-12-01T00:00:02.000Z'),
+                       ('legacy_tagged', 'assistant', 'agent_notice', null, 'project:project_a', null,
+                        'Legacy tagged', 'legacy tagged body',
+                        '2026-12-01T00:00:03.000Z', '2026-12-01T00:00:03.000Z')",
+                )
+                .statement()
+                .await?;
             let held = inbox::list("assistant", None, 100, 0).await?;
-            assert_eq!(held.total, 1);
-            assert_eq!(held.items[0].kind, inbox::Kind::Timer);
-            assert_eq!(
-                held.items[0].source_scopes,
-                ["project:project_a", "project:project_b"]
+            assert_eq!(held.total, 2);
+            assert!(
+                held.items
+                    .iter()
+                    .all(|item| item.body != "legacy null body"),
+                "an unscoped legacy row is not admitted"
+            );
+            let tagged = held
+                .items
+                .iter()
+                .find(|item| item.body == "legacy tagged body")
+                .expect("tagged legacy scope is preserved");
+            assert_eq!(tagged.source_scopes, ["project:project_a"]);
+            assert!(
+                held.items
+                    .iter()
+                    .any(|item| item.kind == inbox::Kind::Timer)
             );
 
             // B leaves the bot's accessible projects: the held digest must
@@ -2061,14 +2090,13 @@ mod focus_tests {
                 .query("delete from projects where id = 'project_b'")
                 .statement()
                 .await?;
-            assert_eq!(inbox::list("assistant", None, 100, 0).await?.total, 0);
+            let held = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(held.total, 1);
+            assert_eq!(held.items[0].body, "legacy tagged body");
             let claim = inbox::claim("assistant").await?.expect("claim");
-            assert_eq!(
-                inbox::list("assistant", Some(&claim.digest_id), 100, 0)
-                    .await?
-                    .total,
-                0
-            );
+            let digest = inbox::list("assistant", Some(&claim.digest_id), 100, 0).await?;
+            assert_eq!(digest.total, 1);
+            assert_eq!(digest.items[0].body, "legacy tagged body");
             Ok::<_, laravel::Error>(())
         })
         .await

@@ -780,13 +780,13 @@ fn scope_predicate(bot: &Bot) -> (String, i64, i64, String) {
            select 1 from json_each(
              coalesce(source_scopes, json_array(source_scope))
            ) scope
-           where not (
+           where not coalesce(
              (scope.value = 'workspace' and ?)
              or scope.value in (
                select 'project:' || id from projects
                where kind in ('workspace', 'personal')
                  and (? or id in (select value from json_each(?)))
-             )
+             ), 0
            )
          )"
         .to_owned(),
