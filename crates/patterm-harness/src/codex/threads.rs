@@ -134,17 +134,25 @@ impl State {
         let own = thread.as_deref() == Some(self.thread_id.as_str());
         if own {
             match method.as_str() {
+                // v0.169 announces `started` before WebRTC's SDP answer, so
+                // check which event this call is waiting for before taking it.
                 "thread/realtime/sdp" => {
-                    if let Some(sdp) = params["sdp"].as_str()
+                    if self
+                        .realtime_wait
+                        .as_ref()
+                        .is_some_and(|wait| wait.wait_for == RealtimeWaitFor::Sdp)
+                        && let Some(sdp) = params["sdp"].as_str()
                         && let Some(wait) = self.realtime_wait.take()
-                        && wait.wait_for == RealtimeWaitFor::Sdp
                     {
                         let _ = wait.sender.send(Ok(serde_json::json!({ "sdp": sdp })));
                     }
                 }
                 "thread/realtime/started" => {
-                    if let Some(wait) = self.realtime_wait.take()
-                        && wait.wait_for == RealtimeWaitFor::Started
+                    if self
+                        .realtime_wait
+                        .as_ref()
+                        .is_some_and(|wait| wait.wait_for == RealtimeWaitFor::Started)
+                        && let Some(wait) = self.realtime_wait.take()
                     {
                         let _ = wait.sender.send(Ok(params.clone()));
                     }

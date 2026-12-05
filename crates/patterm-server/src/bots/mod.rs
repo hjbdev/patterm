@@ -179,17 +179,19 @@ impl Bots {
         // their conversations continue untouched. Fresh calls wait for this.
         self.voice_ready.store(false, Ordering::SeqCst);
         laravel::task::spawn(async {
-            let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                let bots = laravel::resolve::<Self>().await?;
-                bots.stop_orphan_voice().await
-            })
-            .await;
-            match result {
-                Ok(Err(error)) => {
-                    tracing::debug!(%error, "orphan voice calls could not be stopped")
+            // Admission opens only once every tracked stop has settled. The
+            // driver waits up to its own close window for `realtime/closed`,
+            // so a shorter outer timeout would admit a call while the old
+            // native one is still closing.
+            match laravel::resolve::<Self>().await {
+                Ok(bots) => {
+                    if let Err(error) = bots.stop_orphan_voice().await {
+                        tracing::debug!(%error, "orphan voice calls could not be stopped");
+                    }
                 }
-                Err(_) => tracing::debug!("the orphan voice sweep timed out"),
-                Ok(Ok(())) => {}
+                Err(error) => {
+                    tracing::debug!(%error, "orphan voice sweep could not start");
+                }
             }
             if let Ok(bots) = laravel::resolve::<Self>().await {
                 bots.voice_ready.store(true, Ordering::SeqCst);
@@ -222,16 +224,25 @@ impl Bots {
         let Ok(harnesses) = laravel::resolve::<crate::harness::Harnesses>().await else {
             return Ok(());
         };
+        // Concurrently, so the sweep is bounded by one native close (the
+        // driver's window), not one per session.
+        let mut stops = Vec::with_capacity(sessions.len());
         for session_id in sessions {
-            if let Err(error) = harnesses
-                .command(
-                    &session_id,
-                    patterm_protocol::harness_host::Command::RealtimeStop,
-                )
-                .await
-            {
-                tracing::debug!(%error, session = %session_id, "an orphan voice call was not stopped");
-            }
+            let harnesses = harnesses.clone();
+            stops.push(laravel::task::spawn(async move {
+                if let Err(error) = harnesses
+                    .command(
+                        &session_id,
+                        patterm_protocol::harness_host::Command::RealtimeStop,
+                    )
+                    .await
+                {
+                    tracing::debug!(%error, session = %session_id, "an orphan voice call was not stopped");
+                }
+            }));
+        }
+        for stop in stops {
+            let _ = stop.await;
         }
         Ok(())
     }

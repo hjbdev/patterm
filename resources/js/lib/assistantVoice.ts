@@ -21,6 +21,7 @@ export class AssistantVoiceSession {
   private capture: AudioNode | null = null;
   private mute: GainNode | null = null;
   private releaseAudio: (() => void) | null = null;
+  private releaseConnection: (() => void) | null = null;
   private playhead = 0;
   private pendingAudio = 0;
   private readonly samples = new Uint8Array(512);
@@ -117,6 +118,13 @@ export class AssistantVoiceSession {
     this.releaseAudio = window.patterm.onVoiceAudio((raw) => this.playAudio(raw));
     await this.startCapture(source);
     void this.context.resume().catch(() => undefined);
+    // The signed-in socket is this call's only path. If it drops, no server
+    // event can reach this client, so end the call locally and let the user
+    // retry rather than leaving the microphone open.
+    this.releaseConnection = window.patterm.onConnectionChanged?.((state) => {
+      if (state !== 'connected') this.fail('Patterm disconnected, so the voice call ended. Try again.');
+    }) ?? null;
+    if (this.stopped) return;
     this.claimMediaSession();
     this.onStatus('connected');
   }
@@ -286,6 +294,8 @@ export class AssistantVoiceSession {
 
   private release(): void {
     this.releaseMediaSession();
+    this.releaseConnection?.();
+    this.releaseConnection = null;
     this.releaseAudio?.();
     this.releaseAudio = null;
     this.peer?.close();

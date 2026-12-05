@@ -36,6 +36,9 @@ const AUDIO_QUEUE: usize = 8;
 /// client can neither balloon memory nor build a long audio delay.
 const AUDIO_CHUNK_CHARS: usize = 16 * 1024;
 const AUDIO_SAMPLES: u32 = 8 * 1024;
+/// A fresh call waits this long for the previous call's native close and
+/// pump. The driver itself waits up to 20s for `thread/realtime/closed`.
+const VOICE_STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
 
 static BACKGROUND_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^\[(?:Patterm |System notification|system\]|message from |report from |agent message from |Attention requested by |Attention needed by |Failure reported by |Notification from process_\d+ \(|Routine "[^"\n]*" reported\. |delivery failed: your message to )"#)
@@ -64,7 +67,6 @@ struct State {
     stopping: Option<String>,
 }
 
-#[derive(Clone)]
 struct Call {
     bot_id: String,
     process_id: String,
@@ -72,6 +74,10 @@ struct Call {
     call_id: String,
     client: crate::socket::ClientId,
     audio: mpsc::Sender<RealtimeAudioChunk>,
+    // Firing this, or dropping it with the call, stops the pump before it
+    // can drain queued input into whatever call comes next.
+    cancel: tokio::sync::watch::Sender<()>,
+    pump: tokio::task::JoinHandle<()>,
 }
 
 struct Starting {
@@ -84,7 +90,9 @@ struct Starting {
 /// the native thread to stop the call it may have answered.
 struct StartingGuard {
     state: std::sync::Arc<Mutex<State>>,
+    changed: std::sync::Arc<tokio::sync::Notify>,
     call_id: String,
+    process_id: String,
     session_id: String,
     harnesses: laravel::container::Inject<crate::harness::Harnesses>,
 }
@@ -103,11 +111,26 @@ impl Drop for StartingGuard {
             return;
         }
         state.starting = None;
+        // The native start may already be live; a replacement waits for the
+        // stop below, not just for this reservation to disappear.
+        state.stopping = Some(self.process_id.clone());
         drop(state);
+        self.changed.notify_waiters();
         let harnesses = self.harnesses.clone();
         let session_id = self.session_id.clone();
+        let process_id = self.process_id.clone();
+        let state = self.state.clone();
+        let changed = self.changed.clone();
         tokio::spawn(async move {
             let _ = harnesses.command(&session_id, Command::RealtimeStop).await;
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.stopping.as_deref() == Some(process_id.as_str()) {
+                state.stopping = None;
+            }
+            drop(state);
+            changed.notify_waiters();
         });
     }
 }
@@ -217,8 +240,13 @@ impl Bots {
             })?,
         };
         require_voice_controller(&sockets, client, &session.process_id)?;
+        // The user has one microphone: a newer call ends the old one first,
+        // and a call that is still ending must settle its native close and
+        // pump before a replacement can start.
+        self.stop_active_voice().await;
+        self.await_idle().await?;
         {
-            let state = self
+            let mut state = self
                 .voice
                 .state
                 .lock()
@@ -226,15 +254,6 @@ impl Bots {
             if state.starting.is_some() {
                 return Err(refused("Voice is already starting"));
             }
-        }
-        // The user has one microphone: a newer call ends the old one first.
-        self.stop_active_voice().await;
-        {
-            let mut state = self
-                .voice
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.starting = Some(Starting {
                 process_id: session.process_id.clone(),
                 call_id: call_id.clone(),
@@ -243,7 +262,9 @@ impl Bots {
         }
         let _guard = StartingGuard {
             state: self.voice.state.clone(),
+            changed: self.voice.stop_changed.clone(),
             call_id: call_id.clone(),
+            process_id: session.process_id.clone(),
             session_id: session.session_id.clone(),
             harnesses: harnesses.clone(),
         };
@@ -277,6 +298,9 @@ impl Bots {
         match result {
             Ok(sdp) => {
                 let (audio, chunks) = mpsc::channel(AUDIO_QUEUE);
+                let (cancel, cancelled) = tokio::sync::watch::channel(());
+                let pump =
+                    laravel::task::spawn(audio_pump(session.session_id.clone(), chunks, cancelled));
                 let accepted =
                     {
                         let mut state = self
@@ -295,6 +319,8 @@ impl Bots {
                                 call_id: call_id.clone(),
                                 client,
                                 audio,
+                                cancel,
+                                pump,
                             });
                             true
                         } else {
@@ -302,11 +328,13 @@ impl Bots {
                             false
                         }
                     };
+                self.voice.stop_changed.notify_waiters();
                 if !accepted {
+                    finish_starting(&self.voice, &call_id, &session.process_id);
                     self.command_realtime_stop(&session.session_id).await;
+                    self.settle_stopping(&session.process_id);
                     return Err(refused("The voice call was cancelled"));
                 }
-                laravel::task::spawn(audio_pump(session.session_id.clone(), chunks));
                 laravel::task::spawn(voice_guard(
                     self.voice.state.clone(),
                     call_id.clone(),
@@ -317,8 +345,9 @@ impl Bots {
                 Ok(json!({ "sdp": sdp, "call_id": call_id }))
             }
             Err(error) => {
-                clear_starting(&self.voice, &call_id);
+                finish_starting(&self.voice, &call_id, &session.process_id);
                 self.command_realtime_stop(&session.session_id).await;
+                self.settle_stopping(&session.process_id);
                 Err(error)
             }
         }
@@ -360,10 +389,7 @@ impl Bots {
             }
         };
         if let Some(call) = call {
-            self.command_realtime_stop(&call.session_id).await;
-            self.wait_stopping(&call.process_id).await;
-            self.notify_closed(&call).await;
-            emit(&call.bot_id).await;
+            self.end_call(call).await;
         }
         Ok(json!({ "ok": true }))
     }
@@ -474,10 +500,7 @@ impl Bots {
             }
         };
         if let Some(call) = call {
-            self.command_realtime_stop(&call.session_id).await;
-            self.wait_stopping(&call.process_id).await;
-            self.notify_closed(&call).await;
-            emit(&call.bot_id).await;
+            self.end_call(call).await;
         }
     }
 
@@ -495,32 +518,52 @@ impl Bots {
             call
         };
         if let Some(call) = call {
-            self.command_realtime_stop(&call.session_id).await;
-            self.wait_stopping(&call.process_id).await;
-            self.notify_closed(&call).await;
-            emit(&call.bot_id).await;
+            self.end_call(call).await;
         }
     }
 
-    async fn wait_stopping(&self, process_id: &str) {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    /// Ends one call completely: discard its queued input, wait for the
+    /// pump's last append, then let the driver see the native close. Only
+    /// then is the shared `stopping` slot released for a replacement.
+    async fn end_call(&self, call: Call) {
+        let bot_id = call.bot_id.clone();
+        let process_id = call.process_id.clone();
+        let session_id = call.session_id.clone();
+        let client = call.client;
+        let _ = call.cancel.send(());
+        let _ = call.pump.await;
+        self.command_realtime_stop(&session_id).await;
+        self.settle_stopping(&process_id);
+        self.notify_closed(&bot_id, client).await;
+        emit(&bot_id).await;
+    }
+
+    /// A fresh call waits until no other call is starting or finishing.
+    async fn await_idle(&self) -> laravel::Result<()> {
+        let deadline = tokio::time::Instant::now() + VOICE_STOP_SETTLE;
         loop {
             let notified = self.voice.stop_changed.notified();
-            let stopping = {
+            {
                 let state = self
                     .voice
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.stopping.as_deref() == Some(process_id)
-            };
-            if !stopping {
-                return;
+                if state.starting.is_none() && state.stopping.is_none() {
+                    return Ok(());
+                }
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                break;
+                return Err(refused(
+                    "The previous voice call is still ending; try again in a moment",
+                ));
             }
         }
+    }
+
+    /// Releases the `stopping` slot once the native close and its pump have
+    /// settled, waking any fresh start that is waiting.
+    fn settle_stopping(&self, process_id: &str) {
         let mut state = self
             .voice
             .state
@@ -529,15 +572,17 @@ impl Bots {
         if state.stopping.as_deref() == Some(process_id) {
             state.stopping = None;
         }
+        drop(state);
+        self.voice.stop_changed.notify_waiters();
     }
 
-    async fn notify_closed(&self, call: &Call) {
+    async fn notify_closed(&self, bot_id: &str, client: crate::socket::ClientId) {
         if let Ok(sockets) = laravel::resolve::<crate::socket::Sockets>().await {
             sockets.send(
-                call.client,
+                client,
                 &patterm_protocol::socket::ServerEvent::AssistantEvent(
                     patterm_protocol::bots::BotEvent::Realtime {
-                        bot_id: call.bot_id.clone(),
+                        bot_id: bot_id.to_owned(),
                         method: "thread/realtime/closed".to_owned(),
                         params: serde_json::Map::new(),
                     },
@@ -656,7 +701,7 @@ impl Bots {
             return Ok(());
         }
         if method == "thread/realtime/closed" {
-            let changed = {
+            let (closed, stopping) = {
                 let mut state = self
                     .voice
                     .state
@@ -673,15 +718,17 @@ impl Bots {
                         .active
                         .as_ref()
                         .is_some_and(|call| call.session_id == session_id);
-                if closing {
-                    state.active = None;
-                }
-                (closing, stopping)
+                let closed = if closing { state.active.take() } else { None };
+                (closed, stopping)
             };
-            if changed.1 {
+            if stopping {
                 self.voice.stop_changed.notify_waiters();
             }
-            if changed.0 {
+            if let Some(call) = closed {
+                // The call ended natively: stop its pump, and wait for any
+                // append already in flight, before a replacement can start.
+                let _ = call.cancel.send(());
+                let _ = call.pump.await;
                 emit(&bot_id).await;
             }
         }
@@ -733,11 +780,25 @@ async fn voice_guard(
     }
 }
 
-async fn audio_pump(session_id: String, mut chunks: mpsc::Receiver<RealtimeAudioChunk>) {
+async fn audio_pump(
+    session_id: String,
+    mut chunks: mpsc::Receiver<RealtimeAudioChunk>,
+    mut cancelled: tokio::sync::watch::Receiver<()>,
+) {
     let Ok(harnesses) = laravel::resolve::<crate::harness::Harnesses>().await else {
         return;
     };
-    while let Some(chunk) = chunks.recv().await {
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            // The call ended: discard anything still queued rather than
+            // appending it to whatever call comes next.
+            _ = cancelled.changed() => return,
+            chunk = chunks.recv() => match chunk {
+                Some(chunk) => chunk,
+                None => return,
+            },
+        };
         if let Err(error) = harnesses
             .command(&session_id, Command::RealtimeAppendAudio(chunk))
             .await
@@ -761,7 +822,9 @@ fn require_voice_controller(
     }
 }
 
-fn clear_starting(voice: &Voice, call_id: &str) {
+/// Clears a reserved start and marks its native stop, atomically, so a
+/// waiting replacement cannot slip between the two.
+fn finish_starting(voice: &Voice, call_id: &str, process_id: &str) {
     let mut state = voice
         .state
         .lock()
@@ -773,6 +836,9 @@ fn clear_starting(voice: &Voice, call_id: &str) {
     {
         state.starting = None;
     }
+    state.stopping = Some(process_id.to_owned());
+    drop(state);
+    voice.stop_changed.notify_waiters();
 }
 
 /// Whether a live voice call keeps this process awake and uncompacted.

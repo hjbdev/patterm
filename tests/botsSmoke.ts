@@ -661,6 +661,7 @@ async function main(): Promise<void> {
   const realFetch = globalThis.fetch;
   const realWindow = (globalThis as { window?: unknown }).window;
   let emitAssistant: ((event: unknown) => void) | null = null;
+  let connectionHandler: ((state: 'connecting' | 'connected' | 'disconnected') => void) | null = null;
   (globalThis as { window?: unknown }).window = {
     patterm: {
       typedApi: true,
@@ -668,7 +669,10 @@ async function main(): Promise<void> {
         emitAssistant = handler;
         return () => { emitAssistant = null; };
       },
-      onConnectionChanged: () => () => {},
+      onConnectionChanged: (handler: (state: 'connecting' | 'connected' | 'disconnected') => void) => {
+        connectionHandler = handler;
+        return () => { connectionHandler = null; };
+      },
       socketCall: (channel: string, args: unknown) => {
         requests.push({ url: `socket:${channel}`, body: args });
         return Promise.resolve({ sdp: null, call_id: (args as { call_id?: string }).call_id });
@@ -717,7 +721,8 @@ async function main(): Promise<void> {
     };
     const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     const savedAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext;
-    const tracks = [{ enabled: true, stop() {} }];
+    let stoppedTracks = 0;
+    const tracks = [{ enabled: true, stop() { stoppedTracks += 1; } }];
     Object.defineProperty(globalThis, 'navigator', {
       configurable: true,
       value: { mediaDevices: { getUserMedia: async () => ({ getAudioTracks: () => tracks, getTracks: () => tracks }) } }
@@ -746,8 +751,13 @@ async function main(): Promise<void> {
     }
     (globalThis as { AudioContext?: unknown }).AudioContext = FakeAudioContext;
     try {
-      const session = new AssistantVoiceSession({ id: 'assistant', name: 'Assistant' }, () => {});
+      const statuses: string[] = [];
+      const session = new AssistantVoiceSession(
+        { id: 'assistant', name: 'Assistant' },
+        (status) => statuses.push(status)
+      );
       await session.start();
+      assert.deepEqual(statuses, ['connecting', 'connected']);
       assert.match(requests.find((request) => request.url === 'socket:patterm:voice:start')?.url ?? '', /socket:patterm:voice:start/);
       processor!.onaudioprocess!({ inputBuffer: { getChannelData: () => new Float32Array([0, 0.5, -0.5]) } });
       assert.equal(audio.length, 1);
@@ -758,7 +768,13 @@ async function main(): Promise<void> {
       assert.equal(atob(audio[0]!.data).length, 4);
       voiceHandler!({ callId: audio[0]!.call_id, data: audio[0]!.data, sampleRate: 24_000, numChannels: 1 });
       assert.equal(buffers, 1);
-      await session.stop();
+      // A dropped shell socket cannot receive a server close, so the session
+      // releases its own microphone and playback and offers a retry.
+      connectionHandler!('disconnected');
+      assert.equal(statuses.at(-1), 'failed');
+      assert.equal(stoppedTracks, 1);
+      assert.equal(voiceHandler, null);
+      // The failed session asked to hang up so the server can settle too.
       assert.equal(requests.at(-1)?.url, '/api/bots/voice/stop');
       const goodSocket = (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.socketCall;
       (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.socketCall = async () => {

@@ -680,41 +680,34 @@ mod fake {
             "thread/realtime/start" => {
                 assert_eq!(params["outputModality"], "audio");
                 assert_eq!(params["version"], "v3");
-                if params["transport"]["type"] == "websocket"
-                    || params["transport"]["sdp"] == "no-answer"
-                {
-                    reply(json!({}));
-                    if params["voice"] == "fail" {
-                        notify(
-                            out,
-                            "thread/realtime/error",
-                            json!({ "threadId": "thread-1", "message": "{\"error\":{\"message\":\"synthetic startup failed\"}}" }),
-                        );
-                    } else if params["transport"]["type"] == "websocket" {
-                        notify(
-                            out,
-                            "thread/realtime/started",
-                            json!({ "threadId": "thread-1", "version": "v3" }),
-                        );
-                    }
-                } else if params["transport"]["sdp"] == "retry-sdp" {
-                    reply(json!({}));
-                    notify(
-                        out,
-                        "thread/realtime/sdp",
-                        json!({ "threadId": "thread-1", "sdp": "answer-sdp" }),
-                    );
-                } else {
-                    assert_eq!(params["transport"]["sdp"], "offer-sdp");
+                let websocket = params["transport"]["type"] == "websocket";
+                let sdp = params["transport"]["sdp"].as_str().unwrap_or_default();
+                if sdp == "offer-sdp" {
                     assert_eq!(params["voice"], "cove");
                     assert_eq!(params["initialItems"][0]["role"], "developer");
                     assert_eq!(params["initialItems"][0]["text"], "synthetic brief");
-                    reply(json!({}));
+                }
+                reply(json!({}));
+                if params["voice"] == "fail" {
                     notify(
                         out,
-                        "thread/realtime/sdp",
-                        json!({ "threadId": "thread-1", "sdp": "answer-sdp" }),
+                        "thread/realtime/error",
+                        json!({ "threadId": "thread-1", "message": "{\"error\":{\"message\":\"synthetic startup failed\"}}" }),
                     );
+                } else {
+                    // v0.169 announces the call before WebRTC's SDP answer.
+                    notify(
+                        out,
+                        "thread/realtime/started",
+                        json!({ "threadId": "thread-1", "version": "v3" }),
+                    );
+                    if !websocket && sdp != "no-answer" {
+                        notify(
+                            out,
+                            "thread/realtime/sdp",
+                            json!({ "threadId": "thread-1", "sdp": "answer-sdp" }),
+                        );
+                    }
                 }
             }
             "thread/realtime/appendAudio" => {
