@@ -84,12 +84,31 @@ fn laravel_env(config: &ServerConfig) -> Env {
         ("APP_NAME", "Patterm".to_owned()),
         ("APP_ENV", "production".to_owned()),
         ("APP_DEBUG", "false".to_owned()),
+        ("APP_URL", config.public_origin.clone()),
         // Laravel serves `<base>/public` before routing; the data directory has none.
         (
             "APP_BASE_PATH",
             config.data_dir.to_string_lossy().into_owned(),
         ),
         ("LOG_CHANNEL", "stderr".to_owned()),
+        // Browser sign-in is a Laravel session in app.db's private
+        // `owner_sessions` table, kept for a year and scoped to this data
+        // directory. It is separate from the imported Patterm `sessions`
+        // table, which holds agents.
+        ("SESSION_DRIVER", "database".to_owned()),
+        ("SESSION_TABLE", "owner_sessions".to_owned()),
+        ("SESSION_COOKIE", http::SESSION_COOKIE.to_owned()),
+        ("SESSION_LIFETIME", (365 * 24 * 60).to_string()),
+        ("SESSION_EXPIRE_ON_CLOSE", "false".to_owned()),
+        // The session row only names the owner; the ID is the bearer token,
+        // as in every session store, and app.db is private.
+        ("SESSION_ENCRYPT", "false".to_owned()),
+        ("SESSION_HTTP_ONLY", "true".to_owned()),
+        ("SESSION_SAME_SITE", "strict".to_owned()),
+        (
+            "SESSION_SECURE_COOKIE",
+            if config.secure() { "true" } else { "false" }.to_owned(),
+        ),
     ];
     let format = std::env::var("LOG_FORMAT")
         .ok()

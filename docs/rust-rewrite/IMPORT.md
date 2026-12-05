@@ -60,6 +60,15 @@ patterm-server import SOURCE_DIR TARGET_DIR --cutover --ts-stopped --swap
 
 The free-disk reserve is checked before each write transaction.
 
+## Sign-in after activation
+
+The imported password works unchanged: `server-access.json` keeps the same
+scrypt hash, length and NFKC rules. Browser cookies do not. The Rust server
+uses Laravel's database session driver (`owner_sessions` in `app.db`) instead
+of the TypeScript HMAC token, so every signed-in browser signs in once more
+after cutover. Passwords are never reset or re-hashed, and passwordless local
+mode still needs no sign-in.
+
 ## Rolling back after activation
 
 The exchange is reversible while both trees still share the runtime-lock

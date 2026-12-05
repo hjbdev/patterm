@@ -58,7 +58,11 @@ survives only in `resources/js` (the Vue client) until Rune replaces it.
   memory notes refer to them. A tool changes only for a defect listed below.
 - **The terminal damage frame format (v3).** Already Rust-encoded; the renderer
   decodes it.
-- **Sign-ins.** Same scrypt hash, HMAC cookie format and `server-access.json`.
+- **Sign-ins.** The same scrypt password hash, length and NFKC rules, and
+  `server-access.json`, so the imported password keeps working. The browser
+  cookie changes: it is now Laravel's session ID rather than the TypeScript
+  HMAC token. Each signed-in browser therefore signs in once more after
+  cutover; this replaces the earlier "HMAC cookie format" decision.
 - **Web Push subscriptions.** Same VAPID keys (`push-vapid.json`), or every
   subscribed phone silently stops getting notifications.
 
@@ -197,9 +201,16 @@ Build notes (M0.6, M0.8):
   readers per database. Transactions are always `BEGIN DEFERRED` (#466),
   harmless with one writer. The runtime lock is a plain
   `sqlx::SqliteConnection` holding `BEGIN EXCLUSIVE`.
-- Port `ServerAccess` as is; the spike verified Node-minted cookies and scrypt
-  hashes. WebSocket writers sit on a bounded `mpsc`; a full queue disconnects
-  the client.
+- Keep the imported scrypt password verification in `ServerAccess`, but use
+  Laravel's `database` session driver for sign-in, storing `owner_sessions` in
+  private `app.db`. This drops the duplicated HMAC cookie runtime, signs every
+  browser in once more at cutover, and gives password changes session
+  revocation: each session carries the password generation it signed in
+  under, so even a password written by the installer while the server is
+  stopped signs old browsers out, and the driver's `UPDATE`-only write means
+  an in-flight request cannot revive a deleted session. The peer link stays a
+  separate, non-browser authentication. WebSocket writers sit on a bounded
+  `mpsc`; a full queue disconnects the client.
 - Shell: a persistent `WebContext` directory (wry keeps cookies in memory by
   default), a theme-matched window background (white flash otherwise), a
   permission handler scoped to the server origin (media, notifications,
@@ -593,7 +604,7 @@ rebuilt, or dropped if empty. `COVERAGE.md` maps each table to its milestone.
 
 | Path | Why it matters |
 |---|---|
-| `server-access.json` | Password and cookie secret; sign-ins survive |
+| `server-access.json` | Password and Remote access. The retained `secret` keeps an old file readable, but browser sessions are Laravel rows now, so each browser signs in once more after cutover. |
 | `push-vapid.json` | Phone push subscriptions keep working |
 | `secrets.key` | Vault key; ciphertext AAD is the record ID, so IDs must not change. If absent, the importer generates a fresh 0600 key to seal migrated credentials. |
 | `discord-tokens.json` | **Imported into the vault; the plaintext file is not copied.** |

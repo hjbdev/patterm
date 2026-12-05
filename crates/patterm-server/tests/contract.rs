@@ -1,18 +1,18 @@
-//! Contract tests: sign-in stays byte-compatible with the TypeScript server,
-//! settings round-trip as the client expects, and the `/api/events` socket
-//! keeps its lanes, control gate and bounds. Projects, folder listing and the
-//! workbench round-trip as the client expects, and the server refuses work
-//! past its request bounds. MCP tools answer agents as the TypeScript
+//! Contract tests: the imported password signs in through Laravel's browser
+//! session, settings round-trip as the client expects, and the `/api/events`
+//! socket keeps its lanes, control gate and bounds. Projects, folder listing
+//! and the workbench round-trip as the client expects, and the server refuses
+//! work past its request bounds. MCP tools answer agents as the TypeScript
 //! server's did, notifications round-trip as the client reads them, and
 //! status labels and app search round-trip.
 //!
-//! The goldens came from the TypeScript `ServerAccess` (`app/Http/ServerAccess.ts`),
-//! bundled with esbuild and run under Node 26: `hashPassword("correct horse ﬁ")`,
-//! then `signIn("correct horse fi")` with the clock at 1700000000000.
+//! The hash golden came from the TypeScript `ServerAccess`
+//! (`app/Http/ServerAccess.ts`), bundled with esbuild and run under Node 26:
+//! `hashPassword("correct horse ﬁ")`. The TypeScript HMAC cookie is no longer
+//! accepted; every browser signs in once through the Laravel session.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
-use hmac::{Hmac, Mac as _};
 
 use laravel::Application;
 use laravel::testing::prelude::*;
@@ -33,7 +33,8 @@ const ORIGIN: &str = "http://127.0.0.1:48019";
 const NODE_HASH: &str =
     "scrypt$32768$8$1$LETN2E8Vi86CUPPfMmmTTg$Y1R0tqYtC22Rl2vgacKAt5bfhr4R-jkwXRJlXUYLN5c";
 const NODE_SECRET: &str = "S3cr3t-golden-key_for-patterm-contract-tests-0123456789";
-const NODE_TOKEN: &str = "1700000000000.v2_g6EgIkVTmaP_aojhpa9lxGAI-nlYoxNpjP4iYudI";
+/// A TypeScript `server-access.json` cookie, no longer a valid session.
+const OLD_COOKIE: &str = "1700000000000.v2_g6EgIkVTmaP_aojhpa9lxGAI-nlYoxNpjP4iYudI";
 
 struct Server {
     app: Application,
@@ -136,28 +137,34 @@ fn node_access() -> serde_json::Value {
     json!({ "version": 1, "password": NODE_HASH, "secret": NODE_SECRET })
 }
 
-/// Node's `createHmac('sha256', secret).update('session.' + issued).digest('base64url')`.
-fn node_signature(secret: &str, issued: &str) -> String {
-    let mut mac = <Hmac<sha2::Sha256>>::new_from_slice(secret.as_bytes()).expect("key");
-    mac.update(format!("session.{issued}").as_bytes());
-    BASE64URL.encode(mac.finalize().into_bytes())
-}
-
-fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_millis()
+/// The session cookie's value from a `Set-Cookie` header.
+fn session_cookie(response: &laravel::testing::TestResponse) -> String {
+    let set_cookie = response
+        .header("set-cookie")
+        .unwrap_or_else(|| panic!("set-cookie"));
+    let value = set_cookie
+        .strip_prefix("patterm_session=")
+        .and_then(|rest| rest.split_once(';'))
+        .map(|(value, _)| value)
+        .expect("cookie value")
+        .to_owned();
+    assert!(
+        value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+        "a Laravel session ID: {value}"
+    );
+    for attribute in ["Path=/", "Max-Age=31536000", "HttpOnly", "SameSite=Strict"] {
+        assert!(
+            set_cookie.split(';').any(|part| part.trim() == attribute),
+            "{attribute} in {set_cookie}"
+        );
+    }
+    value
 }
 
 #[tokio::test]
-async fn a_node_password_signs_in_and_its_cookie_matches_node() {
+async fn an_imported_password_signs_in_through_a_laravel_session() {
     let server = server(Some(node_access())).await;
     let app = &server.app;
-
-    // The test's signer reproduces Node's cookie, so it stands in for Node below.
-    let (issued, signature) = NODE_TOKEN.split_once('.').expect("token");
-    assert_eq!(node_signature(NODE_SECRET, issued), signature);
 
     app.post("/api/login")
         .header("host", HOST)
@@ -166,6 +173,19 @@ async fn a_node_password_signs_in_and_its_cookie_matches_node() {
         .await
         .assert_status(401)
         .assert_exact_json(json!({ "message": "Wrong password" }));
+
+    // The TypeScript cookie is not a session ID; a browser with it is refused
+    // and reads as signed out.
+    app.get("/api/settings/layout")
+        .header("host", HOST)
+        .header("cookie", format!("other=1; patterm_session={OLD_COOKIE}"))
+        .await
+        .assert_status(401);
+    app.get("/api/session")
+        .header("host", HOST)
+        .header("cookie", format!("patterm_session={OLD_COOKIE}"))
+        .await
+        .assert_exact_json(json!({ "password_set": true, "signed_in": false, "tailnet": false }));
 
     // NFKC: the hash was made from "ﬁ", the sign-in sends "fi".
     let response = app
@@ -177,40 +197,247 @@ async fn a_node_password_signs_in_and_its_cookie_matches_node() {
     response
         .assert_ok()
         .assert_exact_json(json!({ "signed_in": true }));
-    let set_cookie = response
-        .header("set-cookie")
-        .expect("set-cookie")
-        .to_owned();
-    let token = set_cookie
-        .strip_prefix("patterm_session=")
-        .and_then(|rest| rest.split_once(';'))
-        .map(|(token, _)| token)
-        .expect("cookie value");
-    assert!(
-        set_cookie.ends_with("; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict"),
-        "{set_cookie}"
-    );
-    let (issued, signature) = token.split_once('.').expect("issued.signature");
-    assert_eq!(
-        node_signature(NODE_SECRET, issued),
-        signature,
-        "the server signs as Node does"
-    );
+    let cookie = session_cookie(&response);
+    let header = format!("other=1; patterm_session={cookie}");
 
-    // A cookie Node would mint now is accepted; Node's own from 2023 has expired.
-    let issued = now_ms().to_string();
-    let fresh = format!("{issued}.{}", node_signature(NODE_SECRET, &issued));
-    for (cookie, status) in [(fresh.as_str(), 200), (NODE_TOKEN, 401), ("1.x", 401)] {
-        app.get("/api/settings/layout")
-            .header("host", HOST)
-            .header("cookie", format!("other=1; patterm_session={cookie}"))
-            .await
-            .assert_status(status);
-    }
+    // The real protected route now answers, and the page carries the state.
+    app.get("/api/settings/layout")
+        .header("host", HOST)
+        .header("cookie", &header)
+        .await
+        .assert_ok();
     app.get("/api/session")
         .header("host", HOST)
+        .header("cookie", &header)
         .await
-        .assert_exact_json(json!({ "password_set": true, "signed_in": false, "tailnet": false }));
+        .assert_exact_json(json!({ "password_set": true, "signed_in": true, "tailnet": false }));
+
+    // The page carries the same state, so it starts signed in without asking.
+    let renderer = server._data.path().join("renderer");
+    std::fs::create_dir_all(&renderer).expect("renderer");
+    std::fs::write(
+        renderer.join("index.html"),
+        "<html><head></head><body></body></html>",
+    )
+    .expect("index");
+    let page = app
+        .get("/")
+        .header("host", HOST)
+        .header("cookie", &header)
+        .await;
+    page.assert_ok();
+    assert!(
+        page.text().contains(r#"&quot;signed_in&quot;:true"#),
+        "{}",
+        page.text()
+    );
+    let page = app.get("/").header("host", HOST).await;
+    page.assert_ok();
+    assert!(
+        page.text().contains(r#"&quot;signed_in&quot;:false"#),
+        "{}",
+        page.text()
+    );
+
+    // Health carries the cookie back but never starts a session for it.
+    let health = app
+        .get("/health")
+        .header("host", HOST)
+        .header("cookie", &header)
+        .await;
+    health.assert_ok();
+    assert!(
+        health.header("set-cookie").is_none(),
+        "health must not write a session"
+    );
+
+    // A second browser signs in separately.
+    let second = app
+        .post("/api/login")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "password": "correct horse fi" }))
+        .await;
+    second.assert_ok();
+    let second_cookie = session_cookie(&second);
+    assert_ne!(cookie, second_cookie);
+
+    // Logging out invalidates the first session only. A copy of its cookie no
+    // longer works; the second browser stays signed in.
+    app.post("/api/logout")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", &header)
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "signed_in": false }));
+    app.get("/api/settings/layout")
+        .header("host", HOST)
+        .header("cookie", &header)
+        .await
+        .assert_status(401);
+    app.get("/api/settings/layout")
+        .header("host", HOST)
+        .header("cookie", format!("patterm_session={second_cookie}"))
+        .await
+        .assert_ok();
+}
+
+#[tokio::test]
+async fn rotating_the_password_closes_sockets_and_revokes_other_sessions() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let host = format!("127.0.0.1:{port}");
+    let server = server_with(port, Some(node_access()), Some(lane_operations())).await;
+    let app = &server.app;
+    let router = app.clone().into_router();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+
+    let first = app
+        .post("/api/login")
+        .header("host", &host)
+        .header("origin", &origin)
+        .json(json!({ "password": "correct horse fi" }))
+        .await;
+    first.assert_ok();
+    let first_cookie = session_cookie(&first);
+    let second = app
+        .post("/api/login")
+        .header("host", &host)
+        .header("origin", &origin)
+        .json(json!({ "password": "correct horse fi" }))
+        .await;
+    second.assert_ok();
+    let second_cookie = session_cookie(&second);
+
+    // Both browsers hold authenticated sockets.
+    let first_header = format!("patterm_session={first_cookie}");
+    let second_header = format!("patterm_session={second_cookie}");
+    let mut first_socket = Client::connect_with_cookie(port, Some(&origin), Some(&first_header))
+        .await
+        .expect("first socket");
+    let mut second_socket = Client::connect_with_cookie(port, Some(&origin), Some(&second_header))
+        .await
+        .expect("second socket");
+    assert_eq!(
+        first_socket.call("nope", json!({})).await["error"],
+        "Unknown operation"
+    );
+    assert_eq!(
+        second_socket.call("nope", json!({})).await["error"],
+        "Unknown operation"
+    );
+
+    // Changing the password as the first browser closes every live socket,
+    // gives that browser a fresh session, and revokes the second's session.
+    let rotated = app
+        .post("/api/access/password")
+        .header("host", &host)
+        .header("origin", &origin)
+        .header("cookie", &first_header)
+        .json(json!({
+            "current": "correct horse fi",
+            "password": "correct horse battery"
+        }))
+        .await;
+    rotated
+        .assert_ok()
+        .assert_exact_json(json!({ "password_set": true }));
+    let rotated_cookie = session_cookie(&rotated);
+    assert_ne!(rotated_cookie, first_cookie);
+    assert_eq!(first_socket.close_code().await, Some(4001));
+    assert_eq!(second_socket.close_code().await, Some(4001));
+
+    for cookie in [&first_cookie, &second_cookie] {
+        app.get("/api/settings/layout")
+            .header("host", &host)
+            .header("cookie", format!("patterm_session={cookie}"))
+            .await
+            .assert_status(401);
+    }
+    app.get("/api/settings/layout")
+        .header("host", &host)
+        .header("cookie", format!("patterm_session={rotated_cookie}"))
+        .await
+        .assert_ok();
+
+    // A reconnect with the revoked cookie is refused; the changing browser's
+    // new one is accepted.
+    assert!(
+        Client::connect_with_cookie(port, Some(&origin), Some(&second_header))
+            .await
+            .is_err()
+    );
+    let mut reconnected = Client::connect_with_cookie(
+        port,
+        Some(&origin),
+        Some(&format!("patterm_session={rotated_cookie}")),
+    )
+    .await
+    .expect("reconnect");
+    assert_eq!(
+        reconnected.call("nope", json!({})).await["error"],
+        "Unknown operation"
+    );
+
+    // The new password signs in a fresh browser.
+    app.post("/api/login")
+        .header("host", &host)
+        .header("origin", &origin)
+        .json(json!({ "password": "correct horse battery" }))
+        .await
+        .assert_ok();
+}
+
+/// The owner UI's peer link authenticates as a host; it is not a browser
+/// session. A browser with no session is refused, while a `client.api`
+/// request carrying the link's marker reaches the same owner route.
+#[tokio::test]
+async fn an_authenticated_peer_reaches_owner_routes_without_a_browser_session() {
+    let server = server(Some(node_access())).await;
+    server
+        .app
+        .get("/api/projects")
+        .header("host", HOST)
+        .await
+        .assert_status(401);
+
+    let routes = server.app.clone().into_router();
+    let sockets = server.app.resolve::<Sockets>().await;
+    let peers = server.app.resolve::<patterm_server::pairing::Peers>().await;
+    patterm_server::relay::start(&peers, Sockets::clone(&sockets), routes);
+    let caller = patterm_server::pairing::PeerCaller {
+        host_id: "host_a".to_owned(),
+        name: "workstation".to_owned(),
+        generation: 1,
+    };
+    let listed = server
+        .app
+        .scope(async || {
+            patterm_server::relay::serve::api(
+                &peers,
+                &caller,
+                json!({ "method": "GET", "path": "/api/projects" }),
+            )
+            .await
+        })
+        .await
+        .expect("the relayed owner read runs");
+    assert!(
+        listed
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == "project_personal")),
+        "{listed}"
+    );
 }
 
 #[test]
@@ -228,11 +455,12 @@ fn an_access_file_without_a_password_field_is_refused() {
     write(json!({ "version": 1, "password": null, "secret": NODE_SECRET }));
     let access = ServerAccess::load(data.path()).expect("passwordless");
     assert!(!access.password_set());
-    assert!(access.allows(None));
+    assert!(access.allows(false));
 
     write(node_access());
     let access = ServerAccess::load(data.path()).expect("with a password");
-    assert!(!access.allows(None));
+    assert!(!access.allows(false));
+    assert!(access.allows(true));
 }
 
 /// Presets, models and transcript images as the client reads them. The
@@ -784,6 +1012,14 @@ impl Client {
         port: u16,
         origin: Option<&str>,
     ) -> Result<Self, tokio_tungstenite::tungstenite::Error> {
+        Self::connect_with_cookie(port, origin, None).await
+    }
+
+    async fn connect_with_cookie(
+        port: u16,
+        origin: Option<&str>,
+        cookie: Option<&str>,
+    ) -> Result<Self, tokio_tungstenite::tungstenite::Error> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
         let mut request = format!("ws://127.0.0.1:{port}/api/events")
             .into_client_request()
@@ -792,6 +1028,11 @@ impl Client {
             request
                 .headers_mut()
                 .insert("origin", origin.parse().expect("origin"));
+        }
+        if let Some(cookie) = cookie {
+            request
+                .headers_mut()
+                .insert("cookie", cookie.parse().expect("cookie"));
         }
         let (stream, _) = tokio_tungstenite::connect_async(request).await?;
         Ok(Self {

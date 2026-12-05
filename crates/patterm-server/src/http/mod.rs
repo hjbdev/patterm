@@ -43,10 +43,14 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use laravel::container::Inject;
 use laravel::http::{Next, Request, Response, middleware};
 use laravel::routing::Router;
+use laravel::session::{Session, StartSession};
 use patterm_protocol::error::ApiError;
 
 use crate::access::ServerAccess;
 use crate::config::ServerConfig;
+
+/// The browser cookie Laravel's session middleware reads and writes.
+pub(crate) const SESSION_COOKIE: &str = "patterm_session";
 
 pub use body::{ApiJson, ApiQuery, PeerRelayed};
 pub use events::send_data_changes;
@@ -64,21 +68,36 @@ pub fn routes(route: &mut Router) {
     route.get("/health", frontend::health);
     route.get(frontend::FIGURE_FRAME_PATH, frontend::figure_frame);
     route.get(patterm_mcp_client::CALLBACK_PATH, mcp_servers::callback);
-    route.fallback(frontend::file);
+    // Only a page reads the session for its sign-in meta; assets don't.
+    route.fallback(frontend::file).middleware(owner_session);
 }
 
 /// Mounted under `/api`.
 pub fn api_routes(route: &mut Router) {
-    route.get("/session", session::show);
-    route.post("/login", session::login);
-    route.post("/logout", session::logout);
+    // A sign-in must create a session, even on a first visit with no cookie.
+    route
+        .get("/session", session::show)
+        .middleware(owner_session);
+    route
+        .post("/login", session::login)
+        .middleware(StartSession);
+    route
+        .post("/logout", session::logout)
+        .middleware(owner_session);
+    // Changing a password changes the session too, and may be the first one.
+    route
+        .post("/access/password", session::change_password)
+        .middleware(StartSession)
+        .middleware(require_sign_in)
+        .middleware(telemetry::count_route);
+    // Peer pairing and links authenticate as a host, never as a browser.
     peer::routes(route);
     route
+        .middleware(owner_session)
         .middleware(require_sign_in)
         .middleware(telemetry::count_route)
         .group(|route| {
             route.get("/events", events::connect);
-            route.post("/access/password", session::change_password);
             remote::routes(route);
             // Owner-local: the model and index never leave this host.
             semantic::routes(route);
@@ -114,6 +133,31 @@ pub fn api_routes(route: &mut Router) {
                     telemetry::routes(route);
                 });
         });
+}
+
+/// Starts Laravel's session for the requests that can use one: a page or API
+/// request carrying the browser's cookie while a password is set. Assets,
+/// passwordless local mode, and a paired host's authenticated `client.api`
+/// request do no session work.
+#[middleware]
+pub async fn owner_session(
+    access: Inject<ServerAccess>,
+    request: Request,
+    next: Next,
+) -> laravel::Result<Response> {
+    let app_path = request.path().starts_with("/api/");
+    let uses_session = access.password_set()
+        && request
+            .extension::<crate::relay::serve::Relayed>()
+            .is_none()
+        && request
+            .cookie(SESSION_COOKIE)
+            .is_some_and(|value| !value.is_empty())
+        && (app_path || frontend::is_page(request.path()));
+    if !uses_session {
+        return Ok(next.run(request).await);
+    }
+    StartSession.handle(request, next).await
 }
 
 /// Requests in flight, against [`MAX_API_REQUESTS`] and [`MAX_FILE_REQUESTS`].
@@ -212,11 +256,15 @@ pub async fn require_sign_in(
     request: Request,
     next: Next,
 ) -> laravel::Result<Response> {
-    // `client.api` from a paired host, which its link authenticated.
+    // `client.api` from a paired host, which its link authenticated. The
+    // peer link is separate from browser sessions and never routes onward.
     let relayed = request
         .extension::<crate::relay::serve::Relayed>()
         .is_some();
-    if !relayed && !access.allows(request.header(header::COOKIE)) {
+    let signed_in = request
+        .extension::<Session>()
+        .is_some_and(|session| session::is_signed_in(&access, session));
+    if !relayed && !access.allows(signed_in) {
         return Err(laravel::abort_with(
             StatusCode::UNAUTHORIZED,
             "Sign in to Patterm",

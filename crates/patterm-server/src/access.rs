@@ -1,27 +1,26 @@
-//! The server's optional password and the key that signs sign-in cookies,
-//! byte-compatible with the TypeScript server's `ServerAccess`.
+//! The server's optional password, byte-compatible with the TypeScript
+//! server's `ServerAccess`.
 //!
-//! They live in `server-access.json` in the data directory, outside the
-//! database, so the service installer can set them while Patterm is stopped:
-//! `{ version: 1, password: "scrypt$N$r$p$salt$hash" | null, secret }`. The
-//! cookie is `patterm_session=<issuedAtMs>.<base64url(HMAC-SHA256(secret,
-//! "session.<issuedAtMs>"))>`, where the secret's base64url text is the key.
+//! It lives in `server-access.json` in the data directory, outside the
+//! database, so the service installer can set it while Patterm is stopped:
+//! `{ version: 1, password: "scrypt$N$r$p$salt$hash" | null, secret }`.
+//! The password hash and its length, NFKC and throttling rules are unchanged.
+//! Browser sign-in itself is Laravel's session lifecycle; the `secret` field
+//! remains only so a file written by the TypeScript server still loads.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
-use hmac::{Hmac, Mac as _};
 use patterm_protocol::remote::{RemoteAccess, RemoteAccessMode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use unicode_normalization::UnicodeNormalization as _;
 
 pub const SERVER_ACCESS_FILE: &str = "server-access.json";
-pub const SESSION_COOKIE: &str = "patterm_session";
-const SESSION_DAYS: u64 = 365;
 const MIN_PASSWORD_LENGTH: usize = 8;
 pub const MAX_PASSWORD_LENGTH: usize = 1024;
 /// About 100 ms per check, so guessing is slow even before the failure limit.
@@ -177,49 +176,40 @@ impl ServerAccess {
         self.current().password.is_some()
     }
 
-    /// True when no password is set, or the cookie header carries a valid
-    /// session.
-    pub fn allows(&self, cookie_header: Option<&str>) -> bool {
-        let state = self.current();
-        if state.password.is_none() {
-            return true;
-        }
-        let mut parts = read_cookie(cookie_header, SESSION_COOKIE)
-            .unwrap_or_default()
-            .split('.');
-        let (Some(issued), Some(signature)) = (parts.next(), parts.next()) else {
-            return false;
-        };
-        if issued.is_empty() || !issued.bytes().all(|byte| byte.is_ascii_digit()) {
-            return false;
-        }
-        let Ok(issued_at) = issued.parse::<u64>() else {
-            return false;
-        };
-        let now = now_ms();
-        if issued_at > now + 60_000 || now.saturating_sub(issued_at) > SESSION_DAYS * 86_400_000 {
-            return false;
-        }
-        let expected = sign(&state.secret, issued);
-        expected.len() == signature.len()
-            && bool::from(expected.as_bytes().ct_eq(signature.as_bytes()))
+    /// Whether the owner may use the server: always without a password,
+    /// otherwise only with a signed-in browser session.
+    pub fn allows(&self, signed_in: bool) -> bool {
+        self.current().password.is_none() || signed_in
     }
 
-    /// A cookie value on success; `None` for a wrong password or when no
-    /// password is set.
+    /// A stable, non-secret tag for the current password hash. A session
+    /// carries the tag it signed in under, so changing the password outside a
+    /// running request (such as with the service installer) still signs old
+    /// sessions out. `None` while no password is set.
+    pub fn password_version(&self) -> Option<String> {
+        self.current().password.as_deref().map(version_of)
+    }
+
+    /// The password generation the accepted password belongs to, or `None`
+    /// for a wrong password or when no password is set. Capturing the
+    /// generation here means a password change after the check cannot make
+    /// this sign-in valid under the new password.
     pub async fn sign_in(&self, password: String) -> Result<Option<String>, AccessError> {
         let state = self.current();
         if state.password.is_none() || !self.attempt(&state, password).await? {
             return Ok(None);
         }
         // A password change while this one was checked makes the check stale.
-        Ok(Arc::ptr_eq(&state, &self.current()).then(|| session_token(&state.secret, now_ms())))
+        if !Arc::ptr_eq(&state, &self.current()) {
+            return Ok(None);
+        }
+        Ok(state.password.as_deref().map(version_of))
     }
 
     /// Sets, changes or removes the password. Changing or removing one needs
-    /// the current password. Every change replaces the signing key, which
-    /// signs out every browser; the returned cookie value keeps the caller
-    /// signed in.
+    /// the current password. Every change still replaces the retained
+    /// `secret`, which rotates old TypeScript cookies out of validity. Returns
+    /// the new password generation, or `None` when the password is removed.
     pub async fn set_password(
         &self,
         next: Option<String>,
@@ -270,10 +260,7 @@ impl ServerAccess {
             source,
         })?;
         *guard = Arc::clone(&next);
-        Ok(next
-            .password
-            .as_ref()
-            .map(|_| session_token(&next.secret, now_ms())))
+        Ok(next.password.as_deref().map(version_of))
     }
 
     fn current(&self) -> Arc<Stored> {
@@ -311,21 +298,6 @@ impl ServerAccess {
         });
         Ok(check.await.unwrap_or(false))
     }
-}
-
-pub fn session_cookie(token: &str, secure: bool) -> String {
-    format!(
-        "{SESSION_COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{}",
-        SESSION_DAYS * 86_400,
-        if secure { "; Secure" } else { "" }
-    )
-}
-
-pub fn cleared_cookie(secure: bool) -> String {
-    format!(
-        "{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{}",
-        if secure { "; Secure" } else { "" }
-    )
 }
 
 /// JavaScript strings count UTF-16 code units, and so do these limits.
@@ -386,34 +358,12 @@ fn decode_base64url(text: &str) -> Result<Vec<u8>, base64::DecodeError> {
     BASE64URL.decode(text.trim_end_matches('='))
 }
 
-fn sign(secret: &str, issued: &str) -> String {
-    let mut mac = <Hmac<sha2::Sha256>>::new_from_slice(secret.as_bytes())
-        .expect("HMAC takes a key of any length");
-    mac.update(format!("session.{issued}").as_bytes());
-    BASE64URL.encode(mac.finalize().into_bytes())
-}
-
-fn session_token(secret: &str, issued_at: u64) -> String {
-    format!("{issued_at}.{}", sign(secret, &issued_at.to_string()))
-}
-
 fn new_secret() -> String {
     BASE64URL.encode(rand::random::<[u8; 32]>())
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
-pub fn read_cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
-    header?.split(';').find_map(|part| {
-        let (key, value) = part.split_once('=')?;
-        (!key.is_empty() && key.trim() == name).then(|| value.trim())
-    })
+fn version_of(encoded: &str) -> String {
+    BASE64URL.encode(Sha256::digest(encoded.as_bytes()))
 }
 
 fn write_atomically(file: &Path, state: &Stored) -> std::io::Result<()> {
@@ -442,4 +392,57 @@ fn write_atomically(file: &Path, state: &Stored) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&temporary);
     }
     written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_access(dir: &Path, password: Option<&str>) {
+        let stored = Stored {
+            version: 1,
+            password: password.map(str::to_owned),
+            secret: new_secret(),
+            remote: None,
+        };
+        std::fs::write(
+            dir.join(SERVER_ACCESS_FILE),
+            serde_json::to_vec(&stored).expect("access JSON"),
+        )
+        .expect("server-access.json");
+    }
+
+    #[test]
+    fn a_password_change_changes_the_session_version() {
+        let data = tempfile::tempdir().expect("data directory");
+        write_access(
+            data.path(),
+            Some(&hash_password("first password").expect("hash")),
+        );
+        let first = ServerAccess::load(data.path())
+            .expect("first")
+            .password_version()
+            .expect("a password version");
+
+        write_access(
+            data.path(),
+            Some(&hash_password("second password").expect("hash")),
+        );
+        let second = ServerAccess::load(data.path())
+            .expect("second")
+            .password_version()
+            .expect("a password version");
+        assert_ne!(
+            first, second,
+            "an external password change revokes sessions"
+        );
+
+        write_access(data.path(), None);
+        assert_eq!(
+            ServerAccess::load(data.path())
+                .expect("passwordless")
+                .password_version(),
+            None
+        );
+    }
 }

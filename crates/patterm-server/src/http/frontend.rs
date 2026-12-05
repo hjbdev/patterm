@@ -77,7 +77,11 @@ pub async fn file(
         return super::error(StatusCode::NOT_FOUND, "Not found");
     };
     let body = if relative == Path::new("index.html") {
-        let session = session_state(&access, &config, request.header(header::COOKIE));
+        let session = session_state(
+            &access,
+            &config,
+            request.extension::<laravel::session::Session>(),
+        );
         with_session(
             &String::from_utf8_lossy(&body),
             &serde_json::to_string(&session).unwrap_or_default(),
@@ -98,6 +102,11 @@ pub async fn file(
         ],
         body,
     ))
+}
+
+/// Whether a URL path loads the client's page, which carries the session meta.
+pub(crate) fn is_page(path: &str) -> bool {
+    relative_path(path).is_some_and(|relative| relative == Path::new("index.html"))
 }
 
 /// The file a URL path names inside the build, or `None` for a path that
