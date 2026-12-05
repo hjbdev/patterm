@@ -542,6 +542,7 @@ async fn serve() -> anyhow::Result<u8> {
             patterm_server::harnesses::start(catalog, move || {
                 routines.ready();
                 bots.ready();
+                patterm_server::bots::relay::Relay::start();
                 patterm_server::bots::discord::Discord::start();
             });
             Ok::<_, laravel::Error>(())

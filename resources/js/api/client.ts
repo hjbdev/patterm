@@ -285,6 +285,7 @@ export const botsApi = {
   states: () => apiRequest<BotStates>('GET', '/api/bots/state'),
   state: (botId: string) => apiRequest<BotRelayState>('GET', `/api/bots/${id(botId)}/state`),
   start: (botId: string, input: BotStart) => apiRequest<BotState>('POST', `/api/bots/${id(botId)}/start`, input),
+  setFocus: (botId: string, enabled: boolean) => apiRequest<BotRelayState>('PUT', `/api/bots/${id(botId)}/focus`, { enabled }),
   discordStatus: (botId: string) => apiRequest<DiscordBotStatus>('GET', `/api/bots/${id(botId)}/discord`),
   setDiscordToken: (botId: string, token: string | null) => apiRequest<DiscordBotStatus>('PUT', `/api/bots/${id(botId)}/discord/token`, { token }),
 };

@@ -38,10 +38,8 @@ use crate::time::now_iso;
 /// Outcomes kept in full per agent; older ones keep only the id and hash.
 const SUBMISSION_WINDOW: i64 = 500;
 /// A Focus digest names at most this many items; the rest are counted.
-#[allow(dead_code)] // The gated seam has no producer yet.
 const FOCUS_DIGEST_LIMIT: usize = 12;
 /// One rendered Focus line's bound.
-#[allow(dead_code)] // The gated seam has no producer yet.
 const FOCUS_LINE_LIMIT: usize = 240;
 /// When to ask the agent for its conversation's title after a prompt.
 const TITLE_RETRY_DELAYS: [Duration; 5] = [
@@ -68,6 +66,32 @@ pub struct Resolved {
     /// starts leaves the agent's open notices alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_attention: bool,
+    /// A bot-bound prompt's immutable source scope, rechecked after wake,
+    /// memory and on held-queue replay. `source_scope` is the older
+    /// single-scope form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_scope: Option<String>,
+    /// Every project the prompt draws from, for multi-project timer and
+    /// notification digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_scopes: Vec<String>,
+    /// A routine report's user fallback if its project is revoked before
+    /// native acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_fallback: Option<crate::routines::launch::Fallback>,
+}
+
+impl Resolved {
+    /// Every source scope this prompt must still satisfy, primary first.
+    pub(crate) fn scope_set(&self) -> Vec<&str> {
+        let mut scopes: Vec<&str> = self.source_scopes.iter().map(String::as_str).collect();
+        if let Some(scope) = self.source_scope.as_deref()
+            && !scopes.contains(&scope)
+        {
+            scopes.push(scope);
+        }
+        scopes
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -163,10 +187,11 @@ enum Failed {
     Uncertain(String),
     Busy(String),
     Rejected(laravel::Error),
+    /// The source scope or bot purview was revoked before native handoff.
+    Dropped,
 }
 
-/// What the internal Focus dispatch seam did. No producer calls it yet.
-#[allow(dead_code)] // The gated seam has no producer yet.
+/// The outcome of handing a Focus digest to the native host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FocusOutcome {
     /// An ordinary held prompt waits first, so the digest did not start.
@@ -414,6 +439,18 @@ impl Agents {
                 }
                 Err(error)
             }
+            Err(Failed::Dropped) => {
+                if hash.is_some() {
+                    remove_submission(process_id, message_id).await?;
+                }
+                Ok(AgentSent {
+                    delivery: DeliveryOutcome::Dropped,
+                    message_id: Some(message_id.to_owned()),
+                    error: Some(
+                        "The source project is no longer in this bot's purview.".to_owned(),
+                    ),
+                })
+            }
         }
     }
 
@@ -444,6 +481,15 @@ impl Agents {
                     .await
                     .map_err(Failed::Rejected)?;
                 self.push_memory(&harnesses, process_id, &session_id).await;
+                // The source scope is checked again after waking and memory,
+                // immediately before the native handoff.
+                if !resolved.scope_set().is_empty()
+                    && !crate::bots::relay::Relay::allow_held_prompt(process_id, resolved)
+                        .await
+                        .map_err(Failed::Rejected)?
+                {
+                    return Err(Failed::Dropped);
+                }
                 harnesses
                     .command(&session_id, Command::Prompt(resolved.prompt(message_id)))
                     .await
@@ -517,6 +563,27 @@ impl Agents {
         .await
     }
 
+    /// A bot-bound prompt with its immutable source scopes and, for a routine
+    /// report, the user fallback a revoked project needs.
+    pub async fn send_scoped(
+        self: &Arc<Self>,
+        process_id: &str,
+        text: &str,
+        source_scopes: Vec<String>,
+        routine_fallback: Option<crate::routines::launch::Fallback>,
+    ) -> laravel::Result<AgentSent> {
+        self.send(
+            process_id,
+            Resolved {
+                text: text.to_owned(),
+                source_scopes,
+                routine_fallback,
+                ..Resolved::default()
+            },
+        )
+        .await
+    }
+
     /// A parent's review of a child's request. Offers expire, so one is
     /// never held: it goes now, or the request moves on.
     pub async fn review_prompt(
@@ -558,6 +625,7 @@ impl Agents {
                 "Parent cannot review this offer now: it is running a {turn_kind} turn"
             ))),
             Err(Failed::Rejected(error)) => Err(error),
+            Err(Failed::Dropped) => Err(conflict("Parent cannot review this offer now")),
         }
     }
 
@@ -631,6 +699,7 @@ impl Agents {
                 "The agent is running a {turn_kind} turn and cannot take this yet; try again when it ends."
             ))),
             Err(Failed::Rejected(error)) => Err(error),
+            Err(Failed::Dropped) => Err(conflict("The agent is no longer accepting this prompt")),
         }
     }
 
@@ -649,7 +718,6 @@ impl Agents {
     /// prompt, but never schedules a title refresh with rendered digest
     /// text: that would outlive the admission and could carry revoked
     /// content into a later native command.
-    #[allow(dead_code)] // The gated seam has no producer yet.
     async fn focus_admitted(self: &Arc<Self>, process_id: &str) {
         self.admitted_inner(process_id, None, false).await;
     }
@@ -866,18 +934,20 @@ impl Agents {
                     self.queue_changed(process_id).await;
                     return Ok(());
                 }
+                Err(Failed::Dropped) => {
+                    remove_submission(process_id, &row.message_id).await?;
+                    self.queue_changed(process_id).await;
+                }
             }
         }
         Ok(())
     }
 
-    /// The internal Focus digest seam. It is not scheduled by any producer
-    /// yet: a caller must already own the decision to flush. The ordinary
+    /// The relay is responsible for scheduling a Focus digest. The ordinary
     /// prompt chain and held queue go first, then wake and memory, then the
     /// inbox writer rechecks bot, scope, route and digest immediately before
     /// fresh bounded rendering and one native prompt. Only the digest ID is
     /// durable; no rendered text is stored anywhere.
-    #[allow(dead_code)] // The gated seam has no producer yet.
     pub(crate) async fn focus_dispatch(
         self: &Arc<Self>,
         bot_id: &str,
@@ -966,7 +1036,6 @@ impl Agents {
     /// malformed or unrecognised reply is terminal uncertain, never a
     /// success. A host refusal is definitive and frees the digest for a
     /// later attempt; every other send error may have arrived.
-    #[allow(dead_code)] // The gated seam has no producer yet.
     async fn settle_focus(
         self: &Arc<Self>,
         bot_id: &str,
@@ -1258,7 +1327,6 @@ fn held_result(message_id: &str, turn_kind: &str) -> AgentSent {
 /// The stable native prompt ID for a digest. Digests are `digest_<uuid>`;
 /// ACP and Claude reject anything but a bare UUID, so anything else fails
 /// closed rather than inventing a different stable ID.
-#[allow(dead_code)] // The gated seam has no producer yet.
 fn focus_native_id(digest_id: &str) -> Option<String> {
     let id = digest_id.strip_prefix("digest_")?;
     uuid::Uuid::parse_str(id).ok().map(|id| id.to_string())
@@ -1266,7 +1334,6 @@ fn focus_native_id(digest_id: &str) -> Option<String> {
 
 /// Renders one bounded, non-user Focus digest from the fenced inbox items.
 /// This is the only copy: nothing here is persisted.
-#[allow(dead_code)] // The gated seam has no producer yet.
 fn focus_message(dispatch: &Dispatch) -> String {
     let items = &dispatch.items;
     let plural = if items.len() == 1 { "" } else { "s" };
@@ -1531,6 +1598,35 @@ mod focus_tests {
         }
     }
 
+    fn notification(
+        project_id: Option<&str>,
+        title: &str,
+    ) -> patterm_protocol::notifications::NotificationRecord {
+        patterm_protocol::notifications::NotificationRecord {
+            id: format!("notification_{title}"),
+            project_id: project_id.map(str::to_owned),
+            process_id: None,
+            session_id: None,
+            source: patterm_protocol::notifications::NotificationSource::Runtime,
+            kind: patterm_protocol::notifications::NotificationKind::Message,
+            urgency: patterm_protocol::notifications::NotificationUrgency::Normal,
+            delivery: patterm_protocol::notifications::NotificationDelivery::InApp,
+            held: false,
+            audience: patterm_protocol::notifications::NotificationAudience::User,
+            routed_to_process_id: None,
+            title: title.to_owned(),
+            body: format!("{title} body"),
+            occurrences: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+            read_at: None,
+            resolved_at: None,
+            url: String::new(),
+            project_name: project_id.map(str::to_owned),
+            process_name: None,
+        }
+    }
+
     async fn write_response(
         write: &mut (impl AsyncWrite + Unpin),
         id: Option<u64>,
@@ -1754,6 +1850,7 @@ mod focus_tests {
                     kind: Kind::AgentMessage,
                     source_process_id: Some("process_sender".to_owned()),
                     source_scope: scope.to_owned(),
+                    source_scopes: Vec::new(),
                     title: "Message".to_owned(),
                     body: body.to_owned(),
                     dedupe_key: None,
@@ -1804,6 +1901,403 @@ mod focus_tests {
         })
         .await
         .expect("rotation");
+    }
+
+    #[tokio::test]
+    async fn routine_report_holds_for_focus_before_any_native_delivery() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            inbox::set_focus("assistant", true).await?;
+            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+            let report = crate::routines::launch::Report {
+                run_id: "run_1".to_owned(),
+                routine_name: "Nightly".to_owned(),
+                project_id: None,
+                report: "done".to_owned(),
+            };
+            let outcome = relay
+                .deliver_routine_report("assistant", &report, "process_sender", "[Routine report]")
+                .await?;
+            assert_eq!(outcome, crate::routines::launch::Handoff::Queued);
+            let listed = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(listed.total, 1);
+            assert_eq!(
+                listed.items[0].dedupe_key.as_deref(),
+                Some("routine-report:run_1")
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("routine hold");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held report reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_with_focus_on_is_held_not_prompted() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            seed_wake(&app).await?;
+            inbox::set_focus("assistant", true).await?;
+            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+            let notification = patterm_protocol::notifications::NotificationRecord {
+                id: "notification_1".to_owned(),
+                project_id: None,
+                process_id: None,
+                session_id: None,
+                source: patterm_protocol::notifications::NotificationSource::Runtime,
+                kind: patterm_protocol::notifications::NotificationKind::Message,
+                urgency: patterm_protocol::notifications::NotificationUrgency::Normal,
+                delivery: patterm_protocol::notifications::NotificationDelivery::InApp,
+                held: false,
+                audience: patterm_protocol::notifications::NotificationAudience::User,
+                routed_to_process_id: None,
+                title: "Hello".to_owned(),
+                body: "A message".to_owned(),
+                occurrences: 1,
+                created_at: String::new(),
+                updated_at: String::new(),
+                read_at: None,
+                resolved_at: None,
+                url: String::new(),
+                project_name: None,
+                process_name: None,
+            };
+            relay.handle_notification(notification).await?;
+            let listed = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(listed.total, 1);
+            assert_eq!(listed.items[0].kind, inbox::Kind::Notification);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("notification hold");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held notification reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn timer_callback_to_focused_bot_holds_before_native_delivery() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            seed_wake(&app).await?;
+            inbox::set_focus("assistant", true).await?;
+            let timers = laravel::resolve::<crate::timers::Timers>().await?;
+            timers.activate();
+            timers
+                .set_delay(
+                    0.0,
+                    Some("process_assistant".to_owned()),
+                    "timer body".to_owned(),
+                    None,
+                )
+                .await?;
+            timers.fire_due_now().await?;
+            let listed = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(listed.total, 1);
+            assert_eq!(listed.items[0].kind, inbox::Kind::Timer);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("timer hold");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held timer callback reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn child_notice_to_focused_bot_holds_before_native_delivery() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            seed_wake(&app).await?;
+            db::connection(APP)?
+                .query(
+                    "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                       ('process_child', 'project_a', 'agent', 'Child', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+                )
+                .statement()
+                .await?;
+            inbox::set_focus("assistant", true).await?;
+            let messages = laravel::resolve::<crate::agent_messages::AgentMessages>().await?;
+            let typed = messages
+                .deliver(
+                    "process_assistant",
+                    "[report from process_child: completed]\nfound it",
+                    "process_child",
+                )
+                .await?;
+            assert!(matches!(
+                typed,
+                crate::agent_messages::Typed::Queued(_)
+            ));
+            let listed = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(listed.total, 1);
+            assert_eq!(listed.items[0].kind, inbox::Kind::AgentNotice);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("notice hold");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held child notice reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn timer_holds_every_watched_project_and_withholds_after_revoke() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            seed_wake(&app).await?;
+            db::connection(APP)?
+                .query(
+                    "insert into projects (id, name, path, kind, created_at, updated_at) values
+                       ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                     insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                       ('process_a', 'project_a', 'agent', 'A', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z'),
+                       ('process_b', 'project_b', 'agent', 'B', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z');",
+                )
+                .statement()
+                .await?;
+            inbox::set_focus("assistant", true).await?;
+            let timers = laravel::resolve::<crate::timers::Timers>().await?;
+            timers.activate();
+            timers
+                .set_idle(
+                    patterm_protocol::timers::TimerKind::IdleAny,
+                    vec!["process_a".to_owned(), "process_b".to_owned()],
+                    Some("process_assistant".to_owned()),
+                    "watch both".to_owned(),
+                    None,
+                    None,
+                )
+                .await?;
+            timers.fire_due_now().await?;
+            // Controls: a legacy unscoped notice TS really stored, and a
+            // legacy row whose single tagged scope must still work.
+            db::connection(APP)?
+                .query(
+                    "insert into assistant_inbox
+                       (id, bot_id, kind, source_process_id, source_scope, source_scopes, title, body,
+                        created_at, updated_at)
+                     values
+                       ('legacy_null', 'assistant', 'agent_notice', null, null, null,
+                        'Legacy null', 'legacy null body',
+                        '2026-12-01T00:00:02.000Z', '2026-12-01T00:00:02.000Z'),
+                       ('legacy_tagged', 'assistant', 'agent_notice', null, 'project:project_a', null,
+                        'Legacy tagged', 'legacy tagged body',
+                        '2026-12-01T00:00:03.000Z', '2026-12-01T00:00:03.000Z')",
+                )
+                .statement()
+                .await?;
+            let held = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(held.total, 2);
+            assert!(
+                held.items
+                    .iter()
+                    .all(|item| item.body != "legacy null body"),
+                "an unscoped legacy row is not admitted"
+            );
+            let tagged = held
+                .items
+                .iter()
+                .find(|item| item.body == "legacy tagged body")
+                .expect("tagged legacy scope is preserved");
+            assert_eq!(tagged.source_scopes, ["project:project_a"]);
+            assert!(
+                held.items
+                    .iter()
+                    .any(|item| item.kind == inbox::Kind::Timer)
+            );
+
+            // B leaves the bot's accessible projects: the held digest must
+            // not show either excerpt, because it carries both sources.
+            db::connection(APP)?
+                .query("delete from processes where id = 'process_b'")
+                .statement()
+                .await?;
+            db::connection(APP)?
+                .query("delete from projects where id = 'project_b'")
+                .statement()
+                .await?;
+            let held = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(held.total, 1);
+            assert_eq!(held.items[0].body, "legacy tagged body");
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            let digest = inbox::list("assistant", Some(&claim.digest_id), 100, 0).await?;
+            assert_eq!(digest.total, 1);
+            assert_eq!(digest.items[0].body, "legacy tagged body");
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("timer scopes");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held timer reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_batch_holds_scoped_prompt_until_purview_recheck() {
+        let (app, _data, script) = test_app().await;
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Busy);
+        app.scope(async || {
+            seed_wake(&app).await?;
+            db::connection(APP)?
+                .query(
+                    "insert into projects (id, name, path, kind, created_at, updated_at) values
+                       ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+                )
+                .statement()
+                .await?;
+            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+            relay
+                .handle_notification(notification(Some("project_a"), "A notice"))
+                .await?;
+            relay
+                .handle_notification(notification(Some("project_b"), "B notice"))
+                .await?;
+            relay.flush_pending_digest("assistant").await;
+            assert_eq!(count_op(&script, "prompt"), 1);
+            let payload: String = db::connection(APP)?
+                .query(
+                    "select payload from integrated_held_prompts where process_id = 'process_assistant'",
+                )
+                .scalar()
+                .await?
+                .expect("held notification digest");
+            let held: Resolved = serde_json::from_str(&payload)?;
+            assert_eq!(
+                held.scope_set(),
+                ["project:project_a", "project:project_b"]
+            );
+
+            db::connection(APP)?
+                .query("delete from projects where id = 'project_b'")
+                .statement()
+                .await?;
+            let agents: Arc<Agents> = app.resolve::<Agents>().await.into();
+            agents.deliver_held("process_assistant", false).await?;
+            let remaining: i64 = db::connection(APP)?
+                .query(
+                    "select count(*) from integrated_held_prompts where process_id = 'process_assistant'",
+                )
+                .scalar()
+                .await?
+                .unwrap_or(0);
+            assert_eq!(remaining, 0);
+            assert_eq!(
+                count_op(&script, "prompt"),
+                1,
+                "a revoked held notification must not reach the native host"
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("notification replay guard");
+    }
+
+    #[tokio::test]
+    async fn direct_assistant_message_holds_without_timers_or_prompt() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            seed_wake(&app).await?;
+            db::connection(APP)?
+                .query(
+                    "insert into projects (id, name, path, kind, created_at, updated_at) values
+                       ('project_sender', 'Sender', '/tmp/sender', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+                )
+                .statement()
+                .await?;
+            db::connection(APP)?
+                .query(
+                    "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                       ('process_sender', 'project_sender', 'agent', 'Sender', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+                )
+                .statement()
+                .await?;
+            db::connection(APP)?
+                .query(
+                    "insert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity, runtime_state) values
+                       ('session_sender', 'project_sender', 'process_sender', 'codex', 'agent', '2026-12-01T00:00:00.000Z', '/tmp/sender', 'identity-sender', '{}')",
+                )
+                .statement()
+                .await?;
+            inbox::set_focus("assistant", true).await?;
+            let caller = crate::mcp::Caller {
+                session_id: "session_sender".to_owned(),
+                project_id: "project_sender".to_owned(),
+                process_id: Some("process_sender".to_owned()),
+                session_role: "agent".to_owned(),
+                bot_id: None,
+                harness: Some("codex".to_owned()),
+                cwd: Some("/tmp/sender".to_owned()),
+                worktree_id: None,
+                title: Some("Sender".to_owned()),
+                parent_process_id: None,
+                project_path: Some("/tmp/sender".to_owned()),
+            };
+            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+            let delivered = relay
+                .deliver_agent_message(&caller, "assistant", "hello")
+                .await?;
+            assert!(matches!(
+                delivered.outcome,
+                crate::bots::relay::Outcome::Queued(_)
+            ));
+            assert_eq!(inbox::list("assistant", None, 0, 0).await?.total, 1);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("direct hold");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held direct message reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_off_flushes_held_digest_once() {
+        let (app, _data, script) = test_app().await;
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Accepted);
+        app.scope(async || {
+            seed_wake(&app).await?;
+            inbox::set_focus("assistant", true).await?;
+            assert!(
+                inbox::hold_for(
+                    "assistant",
+                    inbox::Input {
+                        kind: inbox::Kind::Notification,
+                        source_process_id: None,
+                        source_scope: "workspace".to_owned(),
+                        source_scopes: Vec::new(),
+                        title: "Held".to_owned(),
+                        body: "held body".to_owned(),
+                        dedupe_key: None,
+                    },
+                )
+                .await?
+            );
+            inbox::set_focus("assistant", false).await?;
+            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+            relay.flush_bot("assistant").await;
+            assert_eq!(inbox::list("assistant", None, 0, 0).await?.total, 0);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("focus flush");
+        assert_eq!(count_op(&script, "prompt"), 1);
     }
 
     fn count_op(script: &Script, op: &str) -> usize {

@@ -1120,7 +1120,9 @@ impl Routines {
                                 let handoff =
                                     launch::hand_to_bot(&bot_id, &process_id, &text, handed).await;
                                 let fallback = match handoff {
-                                    Ok(launch::Handoff::Delivered) => false,
+                                    Ok(launch::Handoff::Delivered | launch::Handoff::Queued) => {
+                                        false
+                                    }
                                     Ok(launch::Handoff::Uncertain) => {
                                         tracing::info!(
                                             run_id,

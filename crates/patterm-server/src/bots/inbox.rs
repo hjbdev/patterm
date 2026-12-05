@@ -9,7 +9,7 @@
 
 use laravel::db;
 use laravel::db::AnyTransaction;
-use patterm_protocol::bots::{ASSISTANT_BOT_ID, Bot, BotPurview};
+use patterm_protocol::bots::{Bot, BotPurview};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -21,8 +21,8 @@ use crate::timeline::{Actor, ActorKind, TimelineEvent};
 const BODY_LIMIT: usize = 64 * 1024;
 const RETENTION: &str = "julianday('now', '-30 days')";
 const SELECT: &str =
-    "select id, kind, source_process_id, source_scope, dedupe_key, title, body, occurrences,
-       created_at, updated_at, digest_id, dispatch_started_at, delivered_at, delivery
+    "select id, kind, source_process_id, source_scope, source_scopes, dedupe_key, title, body,
+       occurrences, created_at, updated_at, digest_id, dispatch_started_at, delivered_at, delivery
      from assistant_inbox";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,8 +85,11 @@ impl Delivery {
 pub struct Input {
     pub kind: Kind,
     pub source_process_id: Option<String>,
-    /// `workspace` or `project:<id>`.
+    /// `workspace` or `project:<id>`; the primary scope for dedupe and older
+    /// rows.
     pub source_scope: String,
+    /// Every project this item draws from. Empty means `source_scope` alone.
+    pub source_scopes: Vec<String>,
     pub title: String,
     pub body: String,
     /// Pending items with one key coalesce; null keeps every item.
@@ -106,6 +109,8 @@ pub struct Item {
     pub kind: Kind,
     pub source_process_id: Option<String>,
     pub source_scope: Option<String>,
+    /// The full set, or `source_scope` alone for older rows.
+    pub source_scopes: Vec<String>,
     pub dedupe_key: Option<String>,
     pub title: String,
     pub body: String,
@@ -175,6 +180,7 @@ struct Row {
     kind: String,
     source_process_id: Option<String>,
     source_scope: Option<String>,
+    source_scopes: Option<String>,
     dedupe_key: Option<String>,
     title: String,
     body: String,
@@ -189,11 +195,22 @@ struct Row {
 
 impl Row {
     fn item(self) -> Item {
+        let mut source_scopes: Vec<String> = self
+            .source_scopes
+            .as_deref()
+            .and_then(|scopes| serde_json::from_str(scopes).ok())
+            .unwrap_or_default();
+        if source_scopes.is_empty()
+            && let Some(scope) = &self.source_scope
+        {
+            source_scopes.push(scope.clone());
+        }
         Item {
             id: self.id,
             kind: Kind::parse(&self.kind).unwrap_or(Kind::AgentNotice),
             source_process_id: self.source_process_id,
             source_scope: self.source_scope,
+            source_scopes,
             dedupe_key: self.dedupe_key,
             title: self.title,
             body: self.body,
@@ -317,6 +334,19 @@ fn focus_key(bot_id: &str) -> String {
     format!("bot.focus.v1:{bot_id}")
 }
 
+impl Input {
+    /// Every scope this item draws from, primary first.
+    fn scopes(&self) -> Vec<&str> {
+        let mut scopes = vec![self.source_scope.as_str()];
+        for scope in &self.source_scopes {
+            if !scopes.contains(&scope.as_str()) {
+                scopes.push(scope);
+            }
+        }
+        scopes
+    }
+}
+
 /// Whether a producer may hold for this bot now: Focus must be allowed and
 /// on, or an earlier backlog must still be waiting. The decision and the
 /// insert share one writer transaction.
@@ -327,10 +357,12 @@ pub async fn hold_for(bot_id: &str, input: Input) -> laravel::Result<bool> {
             if !hold_allowed(tx, bot_id, bot.as_ref()).await? {
                 return Ok(false);
             }
-            if !scope_exists(tx, &input.source_scope).await? {
-                return Err(crate::mcp::refused(
-                    "Focus items need a workspace or existing project:<id> source scope",
-                ));
+            for scope in input.scopes() {
+                if !scope_exists(tx, scope).await? {
+                    return Err(crate::mcp::refused(
+                        "Focus items need a workspace or existing project:<id> source scope",
+                    ));
+                }
             }
             enqueue_in(tx, bot_id, input).await?;
             Ok(true)
@@ -361,68 +393,77 @@ async fn hold_allowed(
     Ok(pending > 0 || (allowed && focus.enabled))
 }
 
-/// Holds one direct message for the assistant. The caller is only the
-/// authenticated `Caller`; the writer re-reads its session, process and
-/// project, the enabled assistant's current route and purview, Focus/backlog
-/// and the immutable source scope before inserting the row and its
-/// non-counted `message.held` mark in one APP transaction. It does not touch
-/// report timers or write `message.sent`, and no rendered body enters the
-/// event.
-pub async fn hold_direct(sender: &Caller, body: &str) -> laravel::Result<Option<HeldDirect>> {
+/// Holds one direct message for a bot. The caller is only the authenticated
+/// `Caller`; the writer re-reads its session, process and project, the
+/// enabled bot's current route and purview, Focus/backlog and the immutable
+/// source scope before inserting the row and its non-counted `message.held`
+/// mark in one APP transaction. It does not touch report timers or write
+/// `message.sent`, and no rendered body enters the event.
+pub async fn hold_direct(
+    sender: &Caller,
+    bot_id: &str,
+    body: &str,
+) -> laravel::Result<Option<HeldDirect>> {
     if body.len() > super::relay::BOT_MESSAGE_MAX_BYTES {
         return Err(crate::mcp::refused(
-            "send_message: messages to the assistant are limited to 8 KB; put details in a scratchpad and link it",
+            "send_message: messages to a bot are limited to 8 KB; put details in a scratchpad and link it",
         ));
     }
     let Some(process_id) = sender.process_id.as_deref() else {
         return Err(crate::mcp::refused(
-            "send_message: only a local agent can send a held assistant message",
+            "send_message: only a local agent can send a held bot message",
         ));
     };
     if process_id.contains(':') {
         return Err(crate::mcp::refused(
-            "send_message: a held assistant message must come from this host",
+            "send_message: a held bot message must come from this host",
         ));
     }
     let (session_id, project_id) = (sender.session_id.as_str(), sender.project_id.as_str());
     db::connection(APP)?
         .transaction(async |tx| {
-            let Some(bot) = super::settings::bot_in(tx, ASSISTANT_BOT_ID).await? else {
-                return Err(crate::mcp::refused(
-                    "send_message: the assistant is not configured",
-                ));
+            let Some(bot) = super::settings::bot_in(tx, bot_id).await? else {
+                return Err(crate::mcp::refused(format!("unknown bot: {bot_id}")));
             };
             if !bot.enabled {
-                return Err(crate::mcp::refused(
-                    "send_message: the assistant is turned off",
-                ));
+                return Err(crate::mcp::refused(format!(
+                    "send_message: {} is turned off",
+                    bot.name
+                )));
             }
-            if !hold_allowed(tx, ASSISTANT_BOT_ID, Some(&bot)).await? {
+            if !hold_allowed(tx, bot_id, Some(&bot)).await? {
                 return Ok(None);
             }
-            let Some((target_process_id, target_session_id)) = assistant_route(tx).await? else {
-                return Err(crate::mcp::refused(
-                    "send_message: the assistant is not running",
-                ));
+            let Some((target_process_id, target_session_id)) = bot_route(tx, bot_id).await? else {
+                return Err(crate::mcp::refused(format!(
+                    "send_message: {} is not running",
+                    bot.name
+                )));
             };
             if target_process_id == process_id {
                 return Err(crate::mcp::refused(
-                    "send_message: the assistant cannot message itself",
+                    "send_message: a bot cannot message itself",
                 ));
             }
             let source = direct_source(tx, session_id, process_id, project_id).await?;
+            // A bot's own hidden project has no user-facing scope. Deliver
+            // directly rather than inventing a scope it might escape.
+            let Some(source_scope) = source.scope else {
+                return Ok(None);
+            };
             if !bot.purview.allows(&source.project_id) {
                 return Err(crate::mcp::refused(
-                    "send_message: the caller's project is outside the assistant's purview",
+                    "send_message: the caller's project is outside the bot's purview",
                 ));
             }
             let item_id = enqueue_in(
                 tx,
-                ASSISTANT_BOT_ID,
+                bot_id,
                 Input {
                     kind: Kind::AgentMessage,
                     source_process_id: Some(process_id.to_owned()),
-                    source_scope: format!("project:{}", source.project_id),
+                    source_scope,
+                    source_scopes: Vec::new(),
                     title: source.title,
                     body: body.to_owned(),
                     dedupe_key: None,
@@ -440,7 +481,7 @@ pub async fn hold_direct(sender: &Caller, body: &str) -> laravel::Result<Option<
                 process_id: Some(process_id),
                 actor: &actor,
                 metadata: json!({
-                    "to_bot_id": ASSISTANT_BOT_ID,
+                    "to_bot_id": bot_id,
                     "to_process_id": target_process_id,
                     "to_session_id": target_session_id,
                     "hold_id": item_id,
@@ -448,10 +489,11 @@ pub async fn hold_direct(sender: &Caller, body: &str) -> laravel::Result<Option<
             }
             .append()
             .await?;
-            tx.after_commit(|| async {
+            let bot_id = bot_id.to_owned();
+            tx.after_commit(move || async move {
                 // The row and its mark are committed; let clients read the
                 // new pending state. No body is carried here.
-                super::emit(ASSISTANT_BOT_ID).await;
+                super::emit(&bot_id).await;
                 Ok(())
             })
             .await?;
@@ -460,22 +502,27 @@ pub async fn hold_direct(sender: &Caller, body: &str) -> laravel::Result<Option<
         .await
 }
 
-/// The assistant's current running route, read in the writer so a moved
-/// session cannot be bound to an old process.
-async fn assistant_route(tx: &mut AnyTransaction<'_>) -> laravel::Result<Option<(String, String)>> {
+/// The bot's current running route, read in the writer so a moved session
+/// cannot be bound to an old process.
+async fn bot_route(
+    tx: &mut AnyTransaction<'_>,
+    bot_id: &str,
+) -> laravel::Result<Option<(String, String)>> {
     let sql = format!(
         "select process_id, session_id from ({}) current_route limit 1",
         super::CURRENT_SESSION
     );
     tx.query(db::sqlx::AssertSqlSafe(sql))
-        .bind(super::role(ASSISTANT_BOT_ID))
-        .bind(ASSISTANT_BOT_ID)
+        .bind(super::role(bot_id))
+        .bind(bot_id)
         .select_one_as()
         .await
 }
 
 struct DirectSource {
     project_id: String,
+    /// `workspace`, `project:<id>`, or none for a bot's hidden project.
+    scope: Option<String>,
     title: String,
 }
 
@@ -491,7 +538,6 @@ async fn direct_source(
     #[derive(db::FromRow)]
     struct Row {
         project_kind: String,
-        session_role: String,
         exited_at: Option<String>,
         process_project_id: String,
         process_status: String,
@@ -500,7 +546,7 @@ async fn direct_source(
     }
     let row: Option<Row> = tx
         .query(
-            "select projects.kind as project_kind, sessions.session_role,
+            "select projects.kind as project_kind,
                sessions.exited_at, processes.project_id as process_project_id,
                processes.status as process_status, projects.name as project_name,
                coalesce(sessions.title, processes.name) as name
@@ -523,8 +569,10 @@ async fn direct_source(
     if row.exited_at.is_some()
         || row.process_status != "running"
         || row.process_project_id != project_id
-        || row.session_role == "assistant"
-        || !matches!(row.project_kind.as_str(), "workspace" | "personal")
+        || !matches!(
+            row.project_kind.as_str(),
+            "workspace" | "personal" | "assistant" | "bots"
+        )
     {
         return Err(crate::mcp::refused(
             "send_message: the caller session or project is no longer valid for a held message",
@@ -541,8 +589,14 @@ async fn direct_source(
     } else {
         format!("Message from {where_text}")
     };
+    let scope = match row.project_kind.as_str() {
+        "assistant" => Some("workspace".to_owned()),
+        "workspace" | "personal" => Some(format!("project:{project_id}")),
+        _ => None,
+    };
     Ok(DirectSource {
         project_id: project_id.to_owned(),
+        scope,
         title,
     })
 }
@@ -562,11 +616,118 @@ async fn scope_exists(tx: &mut AnyTransaction<'_>, scope: &str) -> laravel::Resu
         .is_some())
 }
 
+/// The immutable scope a producer stores for a project, as the TypeScript
+/// relay did: none for a workspace-wide item, `project:<id>` for a user
+/// project, and none for a bot's own hidden project.
+pub async fn scope_for_project(project_id: Option<&str>) -> laravel::Result<Option<String>> {
+    let Some(project_id) = project_id else {
+        return Ok(Some("workspace".to_owned()));
+    };
+    let kind = project_kind(project_id).await?;
+    Ok(match kind.as_deref() {
+        Some("assistant") => Some("workspace".to_owned()),
+        Some("workspace" | "personal") => Some(format!("project:{project_id}")),
+        _ => None,
+    })
+}
+
+pub async fn project_kind(project_id: &str) -> laravel::Result<Option<String>> {
+    db::connection(APP_READ)?
+        .query("select kind from projects where id = ?")
+        .bind(project_id)
+        .scalar()
+        .await
+}
+
+/// Whether any item would be held for this bot now: Focus is on, or an
+/// earlier backlog still waits.
+pub async fn holds_now(bot_id: &str) -> laravel::Result<bool> {
+    if focus(bot_id).await?.enabled {
+        return Ok(true);
+    }
+    Ok(list(bot_id, None, 0, 0).await?.total > 0)
+}
+
+/// The bot whose session, live or stopped, ran in `process_id`.
+pub async fn bot_for(process_id: &str) -> laravel::Result<Option<String>> {
+    db::connection(APP_READ)?
+        .query(
+            "select bot_id from sessions
+             where process_id = ? and session_role in ('assistant', 'bot') and bot_id is not null
+             order by started_at desc limit 1",
+        )
+        .bind(process_id)
+        .scalar()
+        .await
+}
+
+/// The immutable scope of the project a process works in: `workspace` for the
+/// assistant, `project:<id>` for a user project, and none for a hidden bot
+/// project or one that no longer exists.
+pub async fn scope_for_process(process_id: &str) -> laravel::Result<Option<String>> {
+    let project_id: Option<String> = db::connection(APP_READ)?
+        .query("select project_id from processes where id = ?")
+        .bind(process_id)
+        .scalar()
+        .await?;
+    match project_id {
+        Some(project_id) => scope_for_project(Some(&project_id)).await,
+        None => Ok(Some("workspace".to_owned())),
+    }
+}
+
+/// Whether `scope` still names this server's workspace or a live user
+/// project. A report from a removed project falls back to the user instead.
+pub async fn scope_is_live(scope: &str) -> laravel::Result<bool> {
+    if scope == "workspace" {
+        return Ok(true);
+    }
+    let Some(project_id) = scope.strip_prefix("project:").filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    Ok(db::connection(APP_READ)?
+        .query("select 1 from projects where id = ? and kind in ('workspace', 'personal')")
+        .bind(project_id)
+        .scalar::<i64>()
+        .await?
+        .is_some())
+}
+
+/// Whether every `scope` is still live and inside `bot`'s current purview.
+pub async fn scopes_allowed(bot: &Bot, scopes: &[&str]) -> laravel::Result<bool> {
+    for scope in scopes {
+        if !scope_allowed(bot, scope).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `scope` is still live and inside `bot`'s current purview.
+pub async fn scope_allowed(bot: &Bot, scope: &str) -> laravel::Result<bool> {
+    if scope == "workspace" {
+        return Ok(bot.purview == BotPurview::All);
+    }
+    let Some(project_id) = scope.strip_prefix("project:").filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    if !bot.purview.allows(project_id) {
+        return Ok(false);
+    }
+    Ok(db::connection(APP_READ)?
+        .query("select 1 from projects where id = ? and kind in ('workspace', 'personal')")
+        .bind(project_id)
+        .scalar::<i64>()
+        .await?
+        .is_some())
+}
+
 async fn enqueue_in(
     tx: &mut AnyTransaction<'_>,
     bot_id: &str,
     input: Input,
 ) -> laravel::Result<String> {
+    let scopes = serde_json::to_string(&input.scopes())?;
     let mut body = input.body;
     if body.chars().count() > BODY_LIMIT {
         body = format!(
@@ -579,13 +740,14 @@ async fn enqueue_in(
     let persisted: Option<String> = tx
         .query(
             "insert into assistant_inbox
-               (id, bot_id, kind, source_process_id, source_scope, title, body, dedupe_key,
-                created_at, updated_at)
-             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               (id, bot_id, kind, source_process_id, source_scope, source_scopes, title, body,
+                dedupe_key, created_at, updated_at)
+             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              on conflict (bot_id, source_scope, dedupe_key)
                where dedupe_key is not null and digest_id is null
              do update set title = excluded.title, body = excluded.body,
                source_process_id = excluded.source_process_id,
+               source_scopes = excluded.source_scopes,
                occurrences = occurrences + 1, updated_at = excluded.updated_at
              returning id",
         )
@@ -594,6 +756,7 @@ async fn enqueue_in(
         .bind(input.kind.as_str())
         .bind(input.source_process_id)
         .bind(input.source_scope)
+        .bind(scopes)
         .bind(input.title)
         .bind(body)
         .bind(input.dedupe_key)
@@ -613,14 +776,20 @@ fn scope_predicate(bot: &Bot) -> (String, i64, i64, String) {
         _ => "[]".to_owned(),
     };
     (
-        "coalesce(
-           (source_scope = 'workspace' and ?)
-           or source_scope in (
-             select 'project:' || id from projects
-             where kind in ('workspace', 'personal')
-               and (? or id in (select value from json_each(?)))
-           ), 0)"
-            .to_owned(),
+        "not exists (
+           select 1 from json_each(
+             coalesce(source_scopes, json_array(source_scope))
+           ) scope
+           where not coalesce(
+             (scope.value = 'workspace' and ?)
+             or scope.value in (
+               select 'project:' || id from projects
+               where kind in ('workspace', 'personal')
+                 and (? or id in (select value from json_each(?)))
+             ), 0
+           )
+         )"
+        .to_owned(),
         all,
         all,
         visible,

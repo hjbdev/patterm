@@ -378,6 +378,13 @@ pub struct DiscordTokenUpdate {
     pub token: Option<String>,
 }
 
+/// Turns a bot's Focus mode on or off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "bots.ts")]
+pub struct BotFocusUpdate {
+    pub enabled: bool,
+}
+
 /// A change to a bot that clients show live.
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(tag = "type", rename_all = "lowercase")]

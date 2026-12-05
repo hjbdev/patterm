@@ -8050,7 +8050,7 @@ async fn focus_direct_hold_records_provenance_without_counting_or_timers() {
 
             // Focus off and no backlog: the direct lane does not hold, so
             // public send_message's ordinary path is unchanged.
-            assert!(inbox::hold_direct(&sender, "ordinary").await?.is_none());
+            assert!(inbox::hold_direct(&sender, "assistant", "ordinary").await?.is_none());
             let rows: i64 = laravel::db::connection(database::APP_READ)?
                 .query("select count(*) from assistant_inbox")
                 .scalar()
@@ -8061,7 +8061,7 @@ async fn focus_direct_hold_records_provenance_without_counting_or_timers() {
             // A capability change with no backlog also does not hold.
             set_assistant_focus_capability(false).await?;
             inbox::set_focus("assistant", true).await?;
-            assert!(inbox::hold_direct(&sender, "no capability").await?.is_none());
+            assert!(inbox::hold_direct(&sender, "assistant", "no capability").await?.is_none());
             set_assistant_focus_capability(true).await?;
             inbox::set_focus("assistant", true).await?;
 
@@ -8094,7 +8094,7 @@ async fn focus_direct_hold_records_provenance_without_counting_or_timers() {
                 )
                 .await?;
 
-            let held = inbox::hold_direct(&sender, "held body").await?.expect("held");
+            let held = inbox::hold_direct(&sender, "assistant", "held body").await?.expect("held");
             let row: (String, String, Option<String>, String) =
                 laravel::db::connection(database::APP_READ)?
                     .query(
@@ -8166,7 +8166,7 @@ async fn focus_direct_hold_records_provenance_without_counting_or_timers() {
                    ('session_assistant_two', 'project_assistant', 'process_assistant_two', 'codex', 'assistant', 'assistant', '2026-12-01T00:01:00.000Z')",
             )
             .await?;
-            let second = inbox::hold_direct(&sender, "backlog body")
+            let second = inbox::hold_direct(&sender, "assistant", "backlog body")
                 .await?
                 .expect("backlog hold");
             let second_event: (String, String) = laravel::db::connection(database::APP_READ)?
@@ -8220,7 +8220,7 @@ async fn focus_direct_hold_rolls_back_and_rejects_stale_provenance() {
                 )
                 .statement()
                 .await?;
-            assert!(inbox::hold_direct(&sender, "rolled back").await.is_err());
+            assert!(inbox::hold_direct(&sender, "assistant", "rolled back").await.is_err());
             let rows: i64 = laravel::db::connection(database::APP_READ)?
                 .query("select count(*) from assistant_inbox")
                 .scalar()
@@ -8234,24 +8234,24 @@ async fn focus_direct_hold_rolls_back_and_rejects_stale_provenance() {
 
             let mut wrong_project = sender.clone();
             wrong_project.project_id = "project_missing".to_owned();
-            assert!(inbox::hold_direct(&wrong_project, "wrong project").await.is_err());
+            assert!(inbox::hold_direct(&wrong_project, "assistant", "wrong project").await.is_err());
             let mut moved = sender.clone();
             moved.process_id = Some("process_old".to_owned());
-            assert!(inbox::hold_direct(&moved, "moved process").await.is_err());
+            assert!(inbox::hold_direct(&moved, "assistant", "moved process").await.is_err());
             let mut processless = sender.clone();
             processless.process_id = None;
-            assert!(inbox::hold_direct(&processless, "no process").await.is_err());
+            assert!(inbox::hold_direct(&processless, "assistant", "no process").await.is_err());
             let mut remote = sender.clone();
             remote.process_id = Some("workstation:process_9".to_owned());
-            assert!(inbox::hold_direct(&remote, "remote").await.is_err());
+            assert!(inbox::hold_direct(&remote, "assistant", "remote").await.is_err());
             let mut self_message = sender.clone();
             self_message.session_id = "session_assistant".to_owned();
             self_message.process_id = Some("process_assistant".to_owned());
             self_message.project_id = "project_assistant".to_owned();
-            assert!(inbox::hold_direct(&self_message, "self").await.is_err());
+            assert!(inbox::hold_direct(&self_message, "assistant", "self").await.is_err());
 
             run_sql("delete from projects where id = 'project_sender'").await?;
-            assert!(inbox::hold_direct(&sender, "revoked").await.is_err());
+            assert!(inbox::hold_direct(&sender, "assistant", "revoked").await.is_err());
             let rows: i64 = laravel::db::connection(database::APP_READ)?
                 .query("select count(*) from assistant_inbox")
                 .scalar()
@@ -8309,25 +8309,26 @@ async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
         async move { mcp_request(&socket, &request).await }
     };
 
-    // Focus is already on, so a direct message refuses before rate, timer or
-    // native work.
-    let refused = send("hello", "identity-orch").await;
+    // Focus is already on, so a direct message is held in the inbox before
+    // rate, timer or native work.
+    let held = send("hello", "identity-orch").await;
+    assert_eq!(held["result"]["delivery"], json!("queued"));
     assert_eq!(
-        refused["error"],
+        held["result"]["detail"],
         json!(
-            "send_message: the assistant is in Focus mode, and held message delivery is not available yet. Turn Focus off and try again."
+            "The assistant is in Focus mode. Your message is held and reaches it when focus ends; do not resend it."
         )
     );
 
     // A local process written with this host's own prefix is normalised
-    // before the assistant/bot lookup, so it reaches the same guard.
+    // before the assistant/bot lookup, so it reaches the same hold.
     let host = server
         .app
         .scope(async || patterm_server::pairing::hosts::identity().await)
         .await
         .expect("host identity")
         .name;
-    let refused = mcp_request(
+    let held = mcp_request(
         &socket,
         &json!({
             "tool": "send_message",
@@ -8339,12 +8340,19 @@ async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
         }),
     )
     .await;
-    assert_eq!(
-        refused["error"],
-        json!(
-            "send_message: the assistant is in Focus mode, and held message delivery is not available yet. Turn Focus off and try again."
-        )
-    );
+    assert_eq!(held["result"]["delivery"], json!("queued"));
+    let queued: i64 = server
+        .app
+        .scope(async || {
+            laravel::db::connection(database::APP_READ)?
+                .query("select count(*) from assistant_inbox where bot_id = 'assistant' and delivered_at is null")
+                .scalar()
+                .await
+        })
+        .await
+        .expect("inbox count")
+        .unwrap_or(0);
+    assert_eq!(queued, 2);
 
     server
         .app
@@ -8585,6 +8593,7 @@ async fn focus_dispatch_rechecks_bot_purview_after_claim() {
                 kind: Kind::AgentMessage,
                 source_process_id: None,
                 source_scope: scope.to_owned(),
+                source_scopes: Vec::new(),
                 title: String::new(),
                 body: body.to_owned(),
                 dedupe_key: Some(body.to_owned()),
@@ -8646,6 +8655,7 @@ async fn focus_hold_rechecks_capability_in_the_writer() {
                 kind: Kind::AgentMessage,
                 source_process_id: None,
                 source_scope: "project:project_a".to_owned(),
+                source_scopes: Vec::new(),
                 title: String::new(),
                 body: body.to_owned(),
                 dedupe_key: Some(key.to_owned()),
@@ -8761,6 +8771,7 @@ async fn focus_inbox_empty_dedupe_key_recovers() {
                 kind: Kind::AgentMessage,
                 source_process_id: None,
                 source_scope: "project:project_a".to_owned(),
+                source_scopes: Vec::new(),
                 title: String::new(),
                 body: body.to_owned(),
                 dedupe_key: Some(String::new()),
@@ -8826,6 +8837,7 @@ async fn focus_inbox_state_claims_and_recovery() {
                 kind: Kind::AgentMessage,
                 source_process_id: Some("process_sender".to_owned()),
                 source_scope: scope.to_owned(),
+                source_scopes: Vec::new(),
                 title: "Message".to_owned(),
                 body: body.to_owned(),
                 dedupe_key: Some(key.to_owned()),

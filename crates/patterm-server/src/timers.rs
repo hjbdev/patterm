@@ -244,6 +244,12 @@ impl Timers {
         self.wake.notify_one();
     }
 
+    /// Runs one due-timer pass, for tests that don't start the loop.
+    #[cfg(test)]
+    pub(crate) async fn fire_due_now(&self) -> laravel::Result<()> {
+        self.tick().await
+    }
+
     fn active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
     }
@@ -996,11 +1002,34 @@ impl Timers {
         if let Some(owner) = &consumed.timer.owner_process_id
             && !text.is_empty()
         {
-            let terminals = laravel::resolve::<Terminals>().await?;
-            if let Err(error) =
-                crate::processes::send_input(&terminals, owner, "text", &text, true).await
+            // A bot in Focus mode holds the callback in its scoped inbox
+            // before any native prompt; other owners read it directly.
+            match crate::bots::relay::Relay::deliver_timer(
+                owner,
+                &text,
+                &consumed.timer.id,
+                &consumed.timer.watched,
+            )
+            .await
             {
-                tracing::warn!(timer_id = saved.timer.id, process_id = owner, %error, "a timer callback could not be sent");
+                Ok(crate::agent_messages::Typed::Queued(_)) => {
+                    tracing::debug!(
+                        timer_id = saved.timer.id,
+                        process_id = owner,
+                        "a timer callback was held for Focus"
+                    );
+                }
+                Ok(crate::agent_messages::Typed::Dropped) => {
+                    tracing::debug!(
+                        timer_id = saved.timer.id,
+                        process_id = owner,
+                        "a timer callback was dropped with its purview"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(timer_id = saved.timer.id, process_id = owner, %error, "a timer callback could not be sent");
+                }
             }
         }
         Ok(())

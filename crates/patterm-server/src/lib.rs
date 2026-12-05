@@ -213,6 +213,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(notifications::notifications_changed);
             events.listen(crate::relay::notifications::forward);
             events.listen(push::delivery::notification_raised);
+            events.listen(bots::relay::notification_changed);
             events.listen(notifications::peer_message_bounced);
             events.listen(notifications::peer_refused);
             events.listen(notifications::activity::activity_changed);

@@ -8,6 +8,7 @@ pub mod conversation;
 pub mod coordination;
 pub mod discord;
 pub mod figures;
+pub mod focus;
 pub mod harness;
 pub mod history;
 pub mod hosts;

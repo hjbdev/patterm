@@ -1,33 +1,50 @@
-//! What reaches a bot's thread besides the user: for now, `send_message`
-//! from another agent to the assistant. The TypeScript `BotRelay` also
-//! carries Focus digests, notification digests, routine reports and voice;
-//! those arrive with their own cohort.
+//! What reaches a bot's thread besides the user: agent messages, routine
+//! reports, notification digests and the Focus inbox. Each bot opts into
+//! digests and Focus in its settings; the assistant has them by default.
+//!
+//! The inbox is the gate. A producer asks it first; while Focus is on, or an
+//! earlier backlog is waiting, the item is stored with its immutable source
+//! scope. Turning Focus off, a bot launch, or a newly held item schedules a
+//! flush through `Agents::focus_dispatch`, which rechecks the target, scope
+//! and token-owner state before one native prompt.
 
-use std::collections::HashMap;
-use std::future::Future;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use laravel::db;
-use laravel::http::StatusCode;
-use patterm_protocol::bots::ASSISTANT_BOT_ID;
+use laravel::event::Event;
+use patterm_protocol::agents::DeliveryOutcome;
+use patterm_protocol::bots::{ASSISTANT_BOT_ID, Bot};
+use patterm_protocol::notifications::{
+    NotificationChange, NotificationKind, NotificationRecord, NotificationSource,
+    NotificationUrgency,
+};
 use serde_json::json;
 
-use super::Bots;
+use super::inbox::{self, FocusAuthority, Input, Kind};
+use super::{Bots, emit};
 use crate::agent_messages::{Typed, type_into};
+use crate::agents::{self, Agents};
 use crate::database::APP_READ;
 use crate::mcp::Caller;
 use crate::mcp::refused;
+use crate::notifications::{Dedupe, NotificationsChanged, Raise};
+use crate::routines::launch::Fallback;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 use crate::timers::{Message, Timers};
 
-/// Messages to the assistant are bounded per sender.
+/// Messages to a bot are bounded per sender.
 const BOT_MESSAGE_WINDOW: Duration = Duration::from_secs(60);
 const BOT_MESSAGES_PER_WINDOW: usize = 6;
-/// Messages to the assistant are bounded; the direct-hold action checks the
-/// same limit, and the ordinary path keeps its existing rate window.
+/// Messages to a bot are bounded; the direct-hold action checks the same
+/// limit, and the ordinary path keeps its existing rate window.
 pub const BOT_MESSAGE_MAX_BYTES: usize = 8 * 1024;
+
+const DIGEST_DELAY: Duration = Duration::from_secs(5);
+const DIGEST_LIMIT: usize = 12;
+const FLUSH_RETRY: Duration = Duration::from_secs(5);
 
 /// A recorded message delivery and what happened to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +56,7 @@ pub struct Delivery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Delivered,
-    /// Held until a compaction or review turn ends.
+    /// Held until Focus ends, or until a compaction or review turn ends.
     Queued(String),
     /// The native call may or may not have received it.
     Uncertain,
@@ -51,6 +68,10 @@ pub enum Outcome {
 pub struct Relay {
     recent: Mutex<HashMap<String, Vec<Recent>>>,
     next: AtomicU64,
+    digests: Mutex<HashMap<String, DigestBatch>>,
+    digest_seq: AtomicU64,
+    flushing: Mutex<HashSet<String>>,
+    flush_again: Mutex<HashSet<String>>,
 }
 
 struct Recent {
@@ -58,39 +79,154 @@ struct Recent {
     id: u64,
 }
 
+struct DigestBatch {
+    items: Vec<NotificationRecord>,
+    token: u64,
+}
+
 impl Relay {
-    /// Delivers an agent message to the assistant's live session, taking the
-    /// report timers the message answers along and restoring them if it may
-    /// not have arrived.
-    async fn deliver(
+    /// Starts flush attempts for every bot whose held items can be delivered.
+    pub fn start() {
+        laravel::task::spawn(async {
+            let Ok(relay) = laravel::resolve::<Relay>().await else {
+                return;
+            };
+            let Ok(settings) = super::settings::read().await else {
+                return;
+            };
+            for bot in settings.bots {
+                relay.schedule_flush(&bot.id);
+            }
+        });
+    }
+
+    /// A bot session started: deliver what waited for it.
+    pub fn launched(&self, bot_id: &str) {
+        self.schedule_flush(bot_id);
+    }
+
+    /// Runs one flush now, for a caller that already knows the bot is ready.
+    #[cfg(test)]
+    pub(crate) async fn flush_bot(&self, bot_id: &str) {
+        self.flush(bot_id.to_owned()).await;
+    }
+
+    /// Flushes the current notification batch without waiting for the test
+    /// to sit through the production delay.
+    #[cfg(test)]
+    pub(crate) async fn flush_pending_digest(&self, bot_id: &str) {
+        let token = lock(&self.digests).get(bot_id).map(|batch| batch.token);
+        if let Some(token) = token {
+            self.flush_digest(bot_id, token).await;
+        }
+    }
+
+    /// After bots' settings change: end Focus a bot can no longer use, let
+    /// its held items go, and refresh every client.
+    pub async fn settings_changed(&self) -> laravel::Result<()> {
+        for bot in super::settings::read().await?.bots {
+            if !bot.focus && inbox::focus(&bot.id).await?.enabled {
+                inbox::set_focus_as(&bot.id, false, FocusAuthority::Owner).await?;
+                self.schedule_flush(&bot.id);
+            } else if !bot.focus {
+                self.schedule_flush(&bot.id);
+            }
+            emit(&bot.id).await;
+        }
+        Ok(())
+    }
+
+    pub async fn set_focus_owner(&self, bot_id: &str, enabled: bool) -> laravel::Result<()> {
+        self.set_focus(bot_id, enabled, FocusAuthority::Owner).await
+    }
+
+    pub async fn set_focus_caller(
+        &self,
+        bot_id: &str,
+        enabled: bool,
+        authority: FocusAuthority<'_>,
+    ) -> laravel::Result<()> {
+        self.set_focus(bot_id, enabled, authority).await
+    }
+
+    async fn set_focus(
+        &self,
+        bot_id: &str,
+        enabled: bool,
+        authority: FocusAuthority<'_>,
+    ) -> laravel::Result<()> {
+        inbox::set_focus_as(bot_id, enabled, authority).await?;
+        emit(bot_id).await;
+        if !enabled {
+            self.schedule_flush(bot_id);
+        }
+        Ok(())
+    }
+
+    /// Delivers an agent message to a bot, taking the report timers it
+    /// answers only after the inbox has declined to hold it. A held message
+    /// takes no timers and records `message.held`, never `message.sent`.
+    pub async fn deliver_agent_message(
         &self,
         sender: &Caller,
-        from_process_id: &str,
+        bot_id: &str,
         message: &str,
     ) -> laravel::Result<Delivery> {
-        if focus_active().await? {
-            return Err(refused(
-                "send_message: the assistant is in Focus mode, and held message delivery is not available yet. Turn Focus off and try again.",
-            ));
+        let Some(from_process_id) = sender.process_id.clone() else {
+            return Err(refused("send_message: only agents can message a bot"));
+        };
+        let bot = super::settings::bot(bot_id)
+            .await?
+            .ok_or_else(|| refused("send_message: the bot is unavailable"))?;
+        if message.len() > BOT_MESSAGE_MAX_BYTES {
+            return Err(refused(format!(
+                "send_message: messages to {} are limited to 8 KB; put details in a scratchpad and link it",
+                bot_name(&bot)
+            )));
         }
-        let process_id = laravel::resolve::<Bots>()
+        let slot = self.reserve(bot_id, &from_process_id)?;
+        let held = match inbox::hold_direct(sender, bot_id, message).await {
+            Ok(held) => held,
+            Err(error) => {
+                self.release(bot_id, &from_process_id, slot);
+                return Err(error);
+            }
+        };
+        if let Some(held) = held {
+            self.schedule_flush(bot_id);
+            return Ok(Delivery {
+                event_id: held.event_id,
+                outcome: Outcome::Queued(focus_detail(bot_id)),
+            });
+        }
+        let process_id = match laravel::resolve::<Bots>()
             .await?
-            .current_process(ASSISTANT_BOT_ID)
+            .current_process(bot_id)
             .await?
-            .ok_or_else(|| refused("send_message: the assistant is not running"))?;
+        {
+            Some(process_id) => process_id,
+            None => {
+                self.release(bot_id, &from_process_id, slot);
+                return Err(refused(format!(
+                    "send_message: {} is not running",
+                    bot_name(&bot)
+                )));
+            }
+        };
         if process_id == from_process_id {
-            return Err(refused("send_message: the assistant cannot message itself"));
+            self.release(bot_id, &from_process_id, slot);
+            return Err(refused("send_message: a bot cannot message itself"));
         }
         // Built before the slot is taken, so a failed read has nothing to
         // refund.
-        let text = format!("{}\n{message}", heading(from_process_id).await?);
-        let slot = self.reserve(from_process_id)?;
+        let text = format!("{}\n{message}", heading(&from_process_id).await?);
+        let source_scope = inbox::scope_for_project(Some(&sender.project_id)).await?;
         let timers = laravel::resolve::<Timers>().await?;
         let taken = match timers
             .take_report_callbacks(
                 &process_id,
                 Some(Message {
-                    from_process_id,
+                    from_process_id: &from_process_id,
                     body: message,
                 }),
             )
@@ -98,7 +234,7 @@ impl Relay {
         {
             Ok(taken) => taken,
             Err(error) => {
-                self.release(from_process_id, slot);
+                self.release(bot_id, &from_process_id, slot);
                 return Err(error);
             }
         };
@@ -107,16 +243,31 @@ impl Relay {
         } else {
             format!("{text}\n\n{}", taken.texts.join("\n\n"))
         };
-        let outcome = match type_into(&process_id, &body, false).await {
+        let outcome = match send_scoped_prompt(
+            &process_id,
+            &body,
+            source_scope.clone().into_iter().collect(),
+            None,
+        )
+        .await
+        {
             Ok(Typed::Sent) => Outcome::Delivered,
             Ok(Typed::Queued(detail)) => Outcome::Queued(detail),
             Ok(Typed::Uncertain) => {
                 timers.restore_taken(taken).await?;
                 Outcome::Uncertain
             }
+            Ok(Typed::Dropped) => {
+                timers.restore_taken(taken).await?;
+                self.release(bot_id, &from_process_id, slot);
+                return Err(refused(format!(
+                    "send_message: {} is no longer accepting messages from this project",
+                    bot_name(&bot)
+                )));
+            }
             Err(error) => {
                 timers.restore_taken(taken).await?;
-                self.release(from_process_id, slot);
+                self.release(bot_id, &from_process_id, slot);
                 return Err(error);
             }
         };
@@ -130,14 +281,203 @@ impl Relay {
         Ok(Delivery { event_id, outcome })
     }
 
-    fn reserve(&self, from_process_id: &str) -> laravel::Result<u64> {
+    /// Gives a routine's report to a bot. A Focus hold carries the immutable
+    /// source scope and dedupe key; a definite refusal is returned so the
+    /// caller can fall back to the user.
+    pub async fn deliver_routine_report(
+        &self,
+        bot_id: &str,
+        run: &crate::routines::launch::Report,
+        process_id: &str,
+        text: &str,
+    ) -> laravel::Result<crate::routines::launch::Handoff> {
+        let source_scope = inbox::scope_for_project(run.project_id.as_deref()).await?;
+        if let Some(scope) = source_scope.clone()
+            && inbox::hold_for(
+                bot_id,
+                Input {
+                    kind: Kind::Report,
+                    source_process_id: Some(process_id.to_owned()),
+                    source_scope: scope,
+                    source_scopes: Vec::new(),
+                    title: format!("{}: done", run.routine_name),
+                    body: text.to_owned(),
+                    dedupe_key: Some(format!("routine-report:{}", run.run_id)),
+                },
+            )
+            .await?
+        {
+            self.schedule_flush(bot_id);
+            return Ok(crate::routines::launch::Handoff::Queued);
+        }
+        let Some(bot_process) = laravel::resolve::<Bots>()
+            .await?
+            .current_process(bot_id)
+            .await?
+        else {
+            return Err(refused("the target bot is not running"));
+        };
+        let fallback = Fallback {
+            run_id: run.run_id.clone(),
+            process_id: process_id.to_owned(),
+            title: format!("{}: done", run.routine_name),
+            body: run.report.clone(),
+        };
+        // A bot in Focus mode must not take an unscoped report directly.
+        if source_scope.is_none() && inbox::holds_now(bot_id).await? {
+            notify_fallback_run(&fallback).await?;
+            return Ok(crate::routines::launch::Handoff::Delivered);
+        }
+        let body = format!("{}\n{text}", heading(process_id).await?);
+        match send_scoped_prompt(
+            &bot_process,
+            &body,
+            source_scope.clone().into_iter().collect(),
+            Some(fallback),
+        )
+        .await?
+        {
+            Typed::Uncertain => Ok(crate::routines::launch::Handoff::Uncertain),
+            Typed::Sent | Typed::Queued(_) => Ok(crate::routines::launch::Handoff::Delivered),
+            Typed::Dropped => Err(refused(
+                "the target bot is no longer accepting reports from this project",
+            )),
+        }
+    }
+
+    /// A child's attention or failure notice routed to its parent. A focused
+    /// bot holds it before any native prompt; a revoked source project drops
+    /// it rather than leaking into focus.
+    pub async fn deliver_notice(
+        target_process_id: &str,
+        text: &str,
+        from_process_id: &str,
+    ) -> laravel::Result<Typed> {
+        let scope = inbox::scope_for_process(from_process_id).await?;
+        let bot = inbox::bot_for(target_process_id).await?;
+        if let Some(bot_id) = &bot {
+            if let Some(primary) = scope.clone() {
+                let (heading, body) = text.split_once('\n').unwrap_or((text, ""));
+                let held = inbox::hold_for(
+                    bot_id,
+                    Input {
+                        kind: Kind::AgentNotice,
+                        source_process_id: Some(from_process_id.to_owned()),
+                        source_scope: primary,
+                        source_scopes: Vec::new(),
+                        title: heading.trim_matches(['[', ']']).to_owned(),
+                        body: body.to_owned(),
+                        dedupe_key: Some(format!("notice:{from_process_id}:{text}")),
+                    },
+                )
+                .await?;
+                if held {
+                    if let Ok(relay) = laravel::resolve::<Relay>().await {
+                        relay.launched(bot_id);
+                    }
+                    return Ok(Typed::Queued(focus_detail(bot_id)));
+                }
+                if inbox::holds_now(bot_id).await? {
+                    return Ok(Typed::Dropped);
+                }
+            } else if inbox::holds_now(bot_id).await? {
+                return Ok(Typed::Dropped);
+            }
+        }
+        if bot.is_some()
+            && let Some(scope) = scope
+        {
+            return send_scoped_prompt(target_process_id, text, vec![scope], None).await;
+        }
+        type_into(target_process_id, text, false).await
+    }
+
+    /// A timer callback for its owner. A focused bot holds it as a scoped
+    /// item; other owners take it as ordinary Patterm input.
+    pub(crate) async fn deliver_timer(
+        owner_process_id: &str,
+        text: &str,
+        timer_id: &str,
+        watched: &[String],
+    ) -> laravel::Result<Typed> {
+        if let Some(bot_id) = inbox::bot_for(owner_process_id).await? {
+            let scopes = timer_scopes(&bot_id, watched).await?;
+            if let Some(primary) = scopes.first().cloned() {
+                let held = inbox::hold_for(
+                    &bot_id,
+                    Input {
+                        kind: Kind::Timer,
+                        source_process_id: None,
+                        source_scope: primary,
+                        source_scopes: scopes.clone(),
+                        title: format!("Timer {timer_id} fired"),
+                        body: text.to_owned(),
+                        dedupe_key: Some(format!("timer:{timer_id}")),
+                    },
+                )
+                .await?;
+                if held {
+                    if let Ok(relay) = laravel::resolve::<Relay>().await {
+                        relay.launched(&bot_id);
+                    }
+                    return Ok(Typed::Queued(focus_detail(&bot_id)));
+                }
+                if inbox::holds_now(&bot_id).await? {
+                    return Ok(Typed::Dropped);
+                }
+                return send_scoped_prompt(owner_process_id, text, scopes, None).await;
+            } else if inbox::holds_now(&bot_id).await? {
+                return Ok(Typed::Dropped);
+            }
+        }
+        type_into(owner_process_id, text, false).await
+    }
+
+    /// The latest admission check for a bot-bound prompt: the bot is still on
+    /// and its project still exists in the bot's purview. A revoked routine
+    /// report falls back to the user once, without re-sending to the bot.
+    pub(crate) async fn allow_held_prompt(
+        process_id: &str,
+        resolved: &crate::agents::prompts::Resolved,
+    ) -> laravel::Result<bool> {
+        let Some(bot_id) = inbox::bot_for(process_id).await? else {
+            return Ok(true);
+        };
+        let scopes = resolved.scope_set();
+        if scopes.is_empty() {
+            return Ok(true);
+        }
+        let Some(bot) = super::settings::bot(&bot_id).await? else {
+            return Ok(false);
+        };
+        if bot.enabled && inbox::scopes_allowed(&bot, &scopes).await? {
+            return Ok(true);
+        }
+        if let Some(fallback) = &resolved.routine_fallback {
+            let mut live = true;
+            for scope in &scopes {
+                if !inbox::scope_is_live(scope).await? {
+                    live = false;
+                    break;
+                }
+            }
+            if live {
+                notify_fallback_run(fallback).await?;
+            }
+        }
+        Ok(false)
+    }
+
+    fn reserve(&self, bot_id: &str, from_process_id: &str) -> laravel::Result<u64> {
         let now = Instant::now();
         let mut recent = lock(&self.recent);
-        let entries = recent.entry(from_process_id.to_owned()).or_default();
+        let entries = recent
+            .entry(format!("{bot_id}\0{from_process_id}"))
+            .or_default();
         entries.retain(|entry| now.duration_since(entry.at) < BOT_MESSAGE_WINDOW);
         if entries.len() >= BOT_MESSAGES_PER_WINDOW {
             return Err(refused(
-                "send_message: too many messages to the assistant; wait a minute",
+                "send_message: too many messages to that bot; wait a minute",
             ));
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -145,56 +485,547 @@ impl Relay {
         Ok(id)
     }
 
-    fn release(&self, from_process_id: &str, id: u64) {
+    fn release(&self, bot_id: &str, from_process_id: &str, id: u64) {
         let mut recent = lock(&self.recent);
-        if let Some(entries) = recent.get_mut(from_process_id) {
+        let key = format!("{bot_id}\0{from_process_id}");
+        if let Some(entries) = recent.get_mut(&key) {
             entries.retain(|entry| entry.id != id);
             if entries.is_empty() {
-                recent.remove(from_process_id);
+                recent.remove(&key);
+            }
+        }
+    }
+
+    fn schedule_flush(&self, bot_id: &str) {
+        let bot_id = bot_id.to_owned();
+        laravel::task::spawn(async move {
+            let Ok(relay) = laravel::resolve::<Relay>().await else {
+                return;
+            };
+            relay.flush(bot_id).await;
+        });
+    }
+
+    async fn flush(&self, bot_id: String) {
+        if !lock(&self.flushing).insert(bot_id.clone()) {
+            lock(&self.flush_again).insert(bot_id);
+            return;
+        }
+        if let Err(error) = self.flush_once(&bot_id).await {
+            tracing::warn!(%error, bot = %bot_id, "a Focus flush failed");
+        }
+        emit(&bot_id).await;
+        lock(&self.flushing).remove(&bot_id);
+        if lock(&self.flush_again).remove(&bot_id) {
+            self.schedule_flush(&bot_id);
+        }
+    }
+
+    async fn flush_once(&self, bot_id: &str) -> laravel::Result<()> {
+        let Some(bot) = super::settings::bot(bot_id).await? else {
+            return Ok(());
+        };
+        if !bot.enabled || inbox::focus(bot_id).await?.enabled {
+            return Ok(());
+        }
+        let Some(process_id) = laravel::resolve::<Bots>()
+            .await?
+            .current_process(bot_id)
+            .await?
+        else {
+            return Ok(());
+        };
+        let Some(claim) = inbox::claim(bot_id).await? else {
+            return Ok(());
+        };
+        let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
+        match agents
+            .focus_dispatch(bot_id, &process_id, &claim.digest_id)
+            .await?
+        {
+            agents::prompts::FocusOutcome::Accepted
+            | agents::prompts::FocusOutcome::Uncertain(_)
+            | agents::prompts::FocusOutcome::Rejected(_) => {}
+            agents::prompts::FocusOutcome::Busy(_) | agents::prompts::FocusOutcome::Backlog => {
+                inbox::release(bot_id, &claim.digest_id).await?;
+                self.retry_flush(bot_id);
+            }
+            // Focus came on, the bot or route went away, or the digest was
+            // never dispatchable. Safety triggers will try again.
+            agents::prompts::FocusOutcome::NotAdmitted => {
+                inbox::release(bot_id, &claim.digest_id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn retry_flush(&self, bot_id: &str) {
+        let bot_id = bot_id.to_owned();
+        laravel::task::spawn(async move {
+            tokio::time::sleep(FLUSH_RETRY).await;
+            let Ok(relay) = laravel::resolve::<Relay>().await else {
+                return;
+            };
+            relay.schedule_flush(&bot_id);
+        });
+    }
+
+    /// A notification raised for the user reaches each bot with digests on,
+    /// in its purview: held while Focus is on, otherwise batched briefly and
+    /// sent as one `[Patterm notifications]` prompt.
+    pub async fn handle_notification(
+        &self,
+        notification: NotificationRecord,
+    ) -> laravel::Result<()> {
+        if notification.audience != patterm_protocol::notifications::NotificationAudience::User {
+            return Ok(());
+        }
+        if !matches!(
+            notification.kind,
+            NotificationKind::Attention
+                | NotificationKind::Permission
+                | NotificationKind::Failure
+                | NotificationKind::TurnFinished
+                | NotificationKind::Message
+        ) {
+            return Ok(());
+        }
+        if notification.kind == NotificationKind::TurnFinished
+            && notification.urgency == NotificationUrgency::Low
+        {
+            return Ok(());
+        }
+        if let Some(project_id) = notification.project_id.as_deref()
+            && matches!(
+                inbox::project_kind(project_id).await?.as_deref(),
+                Some("assistant" | "bots")
+            )
+        {
+            return Ok(());
+        }
+        let scope = inbox::scope_for_project(notification.project_id.as_deref()).await?;
+        let Some(scope) = scope else {
+            return Ok(());
+        };
+        let settings = super::settings::read().await?;
+        for bot in settings.bots {
+            let in_purview = match notification.project_id.as_deref() {
+                Some(project_id) => bot.purview.allows(project_id),
+                None => bot.purview == patterm_protocol::bots::BotPurview::All,
+            };
+            if !bot.enabled || !bot.digests || !in_purview {
+                continue;
+            }
+            if laravel::resolve::<Bots>()
+                .await?
+                .current_process(&bot.id)
+                .await?
+                .is_none()
+            {
+                continue;
+            }
+            let input = notification_input(&notification, &scope);
+            if inbox::hold_for(&bot.id, input).await? {
+                self.schedule_flush(&bot.id);
+                continue;
+            }
+            self.queue_digest(&bot.id, notification.clone());
+        }
+        Ok(())
+    }
+
+    fn queue_digest(&self, bot_id: &str, notification: NotificationRecord) {
+        let token = {
+            let mut digests = lock(&self.digests);
+            let batch = digests
+                .entry(bot_id.to_owned())
+                .or_insert_with(|| DigestBatch {
+                    items: Vec::new(),
+                    token: self.digest_seq.fetch_add(1, Ordering::Relaxed),
+                });
+            batch.items.push(notification);
+            batch.token
+        };
+        let bot_id = bot_id.to_owned();
+        laravel::task::spawn(async move {
+            tokio::time::sleep(DIGEST_DELAY).await;
+            let Ok(relay) = laravel::resolve::<Relay>().await else {
+                return;
+            };
+            relay.flush_digest(&bot_id, token).await;
+        });
+    }
+
+    async fn flush_digest(&self, bot_id: &str, token: u64) {
+        let items = {
+            let mut digests = lock(&self.digests);
+            let Some(batch) = digests.get(bot_id) else {
+                return;
+            };
+            if batch.token != token {
+                return;
+            }
+            digests
+                .remove(bot_id)
+                .map(|batch| batch.items)
+                .unwrap_or_default()
+        };
+        if items.is_empty() {
+            return;
+        }
+        let Some(bot) = super::settings::bot(bot_id).await.ok().flatten() else {
+            return;
+        };
+        let Ok(bots) = laravel::resolve::<Bots>().await else {
+            return;
+        };
+        let Some(process_id) = bots.current_process(bot_id).await.ok().flatten() else {
+            return;
+        };
+        if !bot.enabled {
+            return;
+        }
+        // The batch gathered up to five seconds ago: recheck each source
+        // against the bot's current purview and drop revoked projects.
+        let mut allowed = Vec::new();
+        let mut scopes: Vec<String> = Vec::new();
+        for notification in items {
+            let scope = match notification_scope(&notification).await {
+                Ok(scope) => scope,
+                Err(error) => {
+                    tracing::warn!(%error, bot = bot_id, "a notification digest's scope could not be read");
+                    continue;
+                }
+            };
+            if notification_allowed(&bot, scope.as_deref()) {
+                if let Some(scope) = &scope
+                    && !scopes.contains(scope)
+                {
+                    scopes.push(scope.clone());
+                }
+                allowed.push(notification);
+            }
+        }
+        if allowed.is_empty() {
+            return;
+        }
+        let items = allowed;
+        if bot.focus
+            && (inbox::focus(bot_id)
+                .await
+                .ok()
+                .is_some_and(|focus| focus.enabled)
+                || inbox::list(bot_id, None, 0, 0)
+                    .await
+                    .ok()
+                    .is_some_and(|listed| listed.total > 0))
+        {
+            for notification in items {
+                if let Some(scope) = notification_scope(&notification).await.ok().flatten() {
+                    let _ =
+                        inbox::hold_for(bot_id, notification_input(&notification, &scope)).await;
+                }
+            }
+            self.schedule_flush(bot_id);
+            return;
+        }
+        let mut lines = digest_lines(&items);
+        if items
+            .iter()
+            .any(|item| item.kind == NotificationKind::Permission)
+        {
+            lines.push_str(if bot.requests {
+                "\n- To see what an agent waits on, read pending_requests with get_conversation_output. You may answer within your limits with agent_request_reply, or leave it for the user."
+            } else {
+                "\n- To see what an agent waits on, read pending_requests with get_conversation_output. The user answers these."
+            });
+        }
+        let text = format!("[Patterm notifications]\n{lines}");
+        match send_scoped_prompt(&process_id, &text, scopes, None).await {
+            Ok(Typed::Dropped) => {
+                tracing::info!(
+                    bot = bot_id,
+                    "a notification digest was dropped with its purview"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, bot = bot_id, "a notification digest failed");
             }
         }
     }
 }
 
-/// Delivers the message in a task of its own: an MCP caller that
-/// disconnects must not leave taken report timers unsettled or the
-/// durable sent record unwritten.
-pub async fn deliver_agent_message(sender: &Caller, message: &str) -> laravel::Result<Delivery> {
-    let Some(from_process_id) = sender.process_id.clone() else {
-        return Err(refused(
-            "send_message: only agents can message the assistant",
-        ));
-    };
-    let (sender, message) = (sender.clone(), message.to_owned());
-    detached(async move {
-        let bots = laravel::resolve::<Bots>().await?;
-        let relay = laravel::resolve::<Relay>().await?;
-        bots.serial(
-            ASSISTANT_BOT_ID,
-            relay.deliver(&sender, &from_process_id, &message),
-        )
-        .await
-    })
-    .await
-}
-
-/// Whether the assistant's stored Focus setting is on. The direct-hold
-/// action is internal and unwired, so public send_message still refuses
-/// rather than holding a message no flush can reach.
-async fn focus_active() -> laravel::Result<bool> {
-    #[derive(Default, serde::Deserialize)]
-    struct Stored {
-        #[serde(default)]
-        enabled: bool,
+/// A notification's immutable inbox source.
+fn notification_input(notification: &NotificationRecord, scope: &str) -> Input {
+    let where_text = [
+        notification.project_name.as_deref(),
+        notification.process_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" / ");
+    let source = notification
+        .process_id
+        .as_deref()
+        .or(notification.project_id.as_deref())
+        .unwrap_or("patterm");
+    Input {
+        kind: Kind::Notification,
+        source_process_id: notification.process_id.clone(),
+        source_scope: scope.to_owned(),
+        source_scopes: Vec::new(),
+        title: format!(
+            "[{}] {} — {}",
+            kind_name(notification.kind),
+            if where_text.is_empty() {
+                "Patterm"
+            } else {
+                &where_text
+            },
+            notification.title
+        ),
+        body: notification.body.clone(),
+        dedupe_key: Some(format!(
+            "notification:{source}:{}",
+            kind_name(notification.kind)
+        )),
     }
-    let stored = crate::settings::read_raw(&format!("bot.focus.v1:{ASSISTANT_BOT_ID}")).await?;
-    Ok(stored
-        .and_then(|json| serde_json::from_str::<Stored>(&json).ok())
-        .is_some_and(|focus| focus.enabled))
 }
 
-/// The message's sender, as the assistant reads it. Never phrased as the
-/// user.
+fn digest_lines(items: &[NotificationRecord]) -> String {
+    let start = items.len().saturating_sub(DIGEST_LIMIT);
+    let mut lines: Vec<String> = items[start..].iter().map(describe_notification).collect();
+    if start > 0 {
+        lines.insert(
+            0,
+            format!(
+                "- {start} earlier notification{} omitted",
+                if start == 1 { "" } else { "s" }
+            ),
+        );
+    }
+    lines.join("\n")
+}
+
+fn describe_notification(notification: &NotificationRecord) -> String {
+    let where_text = [
+        notification.project_name.as_deref(),
+        notification.process_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" / ");
+    let body = notification
+        .body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let body = if body.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", body.chars().take(300).collect::<String>())
+    };
+    let process = notification
+        .process_id
+        .as_deref()
+        .map(|process| format!(" (process {process})"))
+        .unwrap_or_default();
+    format!(
+        "- [{}] {} — {}{body}{process}",
+        kind_name(notification.kind),
+        if where_text.is_empty() {
+            "Patterm"
+        } else {
+            &where_text
+        },
+        notification.title
+    )
+}
+
+fn kind_name(kind: NotificationKind) -> &'static str {
+    match kind {
+        NotificationKind::Attention => "attention",
+        NotificationKind::Permission => "permission",
+        NotificationKind::TurnFinished => "turn_finished",
+        NotificationKind::Bell => "bell",
+        NotificationKind::Message => "message",
+        NotificationKind::Failure => "failure",
+    }
+}
+
+fn bot_name(bot: &Bot) -> String {
+    if bot.id == ASSISTANT_BOT_ID {
+        "the assistant".to_owned()
+    } else {
+        format!("that bot ({})", bot.name)
+    }
+}
+
+fn focus_detail(bot_id: &str) -> String {
+    if bot_id == ASSISTANT_BOT_ID {
+        "The assistant is in Focus mode. Your message is held and reaches it when focus ends; do not resend it.".to_owned()
+    } else {
+        "That bot is in Focus mode. Your message is held and reaches it when focus ends; do not resend it.".to_owned()
+    }
+}
+
+/// Notification raised: give it to every bot with digests on.
+pub async fn notification_changed(event: Event<NotificationsChanged>) {
+    let NotificationChange::Raised { notification } = &event.change else {
+        return;
+    };
+    let Ok(relay) = laravel::resolve::<Relay>().await else {
+        return;
+    };
+    if let Err(error) = relay.handle_notification(notification.clone()).await {
+        tracing::warn!(%error, "a bot notification digest failed");
+    }
+}
+
+/// Sends a bot-bound prompt with its immutable scope, so a held one is
+/// rechecked after wake, memory or a compaction before native handoff.
+async fn send_scoped_prompt(
+    process_id: &str,
+    text: &str,
+    source_scopes: Vec<String>,
+    routine_fallback: Option<Fallback>,
+) -> laravel::Result<Typed> {
+    let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
+    let sent = agents
+        .send_scoped(process_id, text, source_scopes, routine_fallback)
+        .await?;
+    Ok(match sent.delivery {
+        DeliveryOutcome::Accepted => Typed::Sent,
+        DeliveryOutcome::Held => match sent.error {
+            Some(detail) => Typed::Queued(detail),
+            None => Typed::Sent,
+        },
+        DeliveryOutcome::Uncertain => Typed::Uncertain,
+        DeliveryOutcome::Dropped => Typed::Dropped,
+    })
+}
+
+/// A timer's source scopes: every project it watched, all of which must stay
+/// inside the bot's current purview. No watched process means an
+/// owner-level reminder.
+async fn timer_scopes(bot_id: &str, watched: &[String]) -> laravel::Result<Vec<String>> {
+    let Some(bot) = super::settings::bot(bot_id).await? else {
+        return Ok(Vec::new());
+    };
+    if watched.is_empty() {
+        return Ok(match &bot.purview {
+            patterm_protocol::bots::BotPurview::All => vec!["workspace".to_owned()],
+            patterm_protocol::bots::BotPurview::Projects { project_ids } => {
+                for project_id in project_ids {
+                    let scope = format!("project:{project_id}");
+                    if inbox::scope_allowed(&bot, &scope).await? {
+                        return Ok(vec![scope]);
+                    }
+                }
+                Vec::new()
+            }
+            patterm_protocol::bots::BotPurview::None => Vec::new(),
+        });
+    }
+    let mut scopes: Vec<String> = Vec::new();
+    for process_id in watched {
+        // A paired host's process has no local project scope.
+        if process_id.contains(':') {
+            continue;
+        }
+        let Some(scope) = inbox::scope_for_process(process_id).await? else {
+            return Ok(Vec::new());
+        };
+        if !inbox::scope_allowed(&bot, &scope).await? {
+            return Ok(Vec::new());
+        }
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+    Ok(scopes)
+}
+
+/// A routine report that could not reach its bot reaches the user instead,
+/// once, unless the run later reported a problem or no findings.
+async fn notify_fallback_run(fallback: &Fallback) -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct Run {
+        process_id: Option<String>,
+        report_status: Option<String>,
+        name: String,
+        report: Option<String>,
+        excerpt: Option<String>,
+    }
+    let run: Option<Run> = db::connection(APP_READ)?
+        .query(
+            "select routine_runs.process_id, routine_runs.report_status, routines.name,
+               routine_runs.report, routine_runs.excerpt
+             from routine_runs join routines on routines.id = routine_runs.routine_id
+             where routine_runs.id = ?",
+        )
+        .bind(&fallback.run_id)
+        .select_one_as()
+        .await?;
+    if run.as_ref().is_some_and(|run| {
+        run.report_status
+            .as_deref()
+            .is_some_and(|status| status != "completed")
+    }) {
+        return Ok(());
+    }
+    let process_id = run
+        .as_ref()
+        .and_then(|run| run.process_id.clone())
+        .unwrap_or_else(|| fallback.process_id.clone());
+    let title = run
+        .as_ref()
+        .map(|run| format!("{}: done", run.name))
+        .unwrap_or_else(|| fallback.title.clone());
+    let body = run
+        .as_ref()
+        .and_then(|run| run.report.clone().or_else(|| run.excerpt.clone()))
+        .unwrap_or_else(|| fallback.body.clone());
+    let messages = laravel::resolve::<crate::agent_messages::AgentMessages>().await?;
+    crate::notifications::raise(
+        &messages,
+        Raise {
+            process_id: Some(&process_id),
+            title: Some(&title),
+            body: Some(&body),
+            dedupe: Dedupe::Key(format!("routine-report:{}", fallback.run_id)),
+            ..Raise::new(NotificationSource::Runtime, NotificationKind::Message)
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// A notification's immutable source scope, or none if its project is gone
+/// or not user-facing.
+async fn notification_scope(notification: &NotificationRecord) -> laravel::Result<Option<String>> {
+    match notification.project_id.as_deref() {
+        Some(project_id) => inbox::scope_for_project(Some(project_id)).await,
+        None => Ok(Some("workspace".to_owned())),
+    }
+}
+
+fn notification_allowed(bot: &Bot, scope: Option<&str>) -> bool {
+    let Some(scope) = scope else {
+        return false;
+    };
+    if scope == "workspace" {
+        return bot.purview == patterm_protocol::bots::BotPurview::All;
+    }
+    scope
+        .strip_prefix("project:")
+        .is_some_and(|project_id| bot.purview.allows(project_id))
+}
+
+/// The message's sender, as a bot reads it. Never phrased as the user.
 async fn heading(from_process_id: &str) -> laravel::Result<String> {
     #[derive(db::FromRow)]
     struct Sender {
@@ -257,22 +1088,6 @@ pub async fn record_message_sent(
     .await
 }
 
-async fn detached<T: Send + 'static>(
-    work: impl Future<Output = laravel::Result<T>> + Send + 'static,
-) -> laravel::Result<T> {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    laravel::task::spawn(async move {
-        // The caller may have gone; the work is settled either way.
-        sender.send(work.await).ok();
-    });
-    receiver.await.map_err(|_| {
-        laravel::abort_with(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "the message ended before it settled",
-        )
-    })?
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -282,17 +1097,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rate_slots_reserve_per_sender_and_refund_a_failure() {
+    fn rate_slots_reserve_per_bot_and_sender_and_refund_a_failure() {
         let relay = Relay::default();
         let slots: Vec<u64> = (0..BOT_MESSAGES_PER_WINDOW)
-            .map(|_| relay.reserve("process_1").expect("a slot"))
+            .map(|_| relay.reserve("assistant", "process_1").expect("a slot"))
             .collect();
-        assert!(relay.reserve("process_1").is_err());
-        assert!(relay.reserve("process_2").is_ok(), "senders are separate");
-        relay.release("process_1", slots[0]);
+        assert!(relay.reserve("assistant", "process_1").is_err());
         assert!(
-            relay.reserve("process_1").is_ok(),
+            relay.reserve("assistant", "process_2").is_ok(),
+            "senders are separate"
+        );
+        assert!(
+            relay.reserve("bot_1", "process_1").is_ok(),
+            "bots are separate"
+        );
+        relay.release("assistant", "process_1", slots[0]);
+        assert!(
+            relay.reserve("assistant", "process_1").is_ok(),
             "a refund frees the slot"
         );
+    }
+
+    #[test]
+    fn digest_lines_bound_and_count_the_rest() {
+        let items: Vec<NotificationRecord> = (0..14)
+            .map(|index| NotificationRecord {
+                id: format!("notification_{index}"),
+                project_id: None,
+                process_id: None,
+                session_id: None,
+                source: patterm_protocol::notifications::NotificationSource::Runtime,
+                kind: NotificationKind::Message,
+                urgency: NotificationUrgency::Normal,
+                delivery: patterm_protocol::notifications::NotificationDelivery::InApp,
+                held: false,
+                audience: patterm_protocol::notifications::NotificationAudience::User,
+                routed_to_process_id: None,
+                title: format!("Title {index}"),
+                body: "body".to_owned(),
+                occurrences: 1,
+                created_at: String::new(),
+                updated_at: String::new(),
+                read_at: None,
+                resolved_at: None,
+                url: String::new(),
+                project_name: None,
+                process_name: None,
+            })
+            .collect();
+        let lines = digest_lines(&items);
+        assert!(lines.starts_with("- 2 earlier notifications omitted"));
+        assert_eq!(lines.lines().count(), 13);
     }
 }

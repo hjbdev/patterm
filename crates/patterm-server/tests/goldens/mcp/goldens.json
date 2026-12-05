@@ -39,15 +39,15 @@
      "description": "Assistant and bots with Focus mode: turn Focus mode on or off. While on, notifications, agent messages, reports, and timer callbacks are held instead of interrupting you.",
      "inputSchema": {
       "type": "object",
-      "required": [
-       "enabled"
-      ],
       "properties": {
        "enabled": {
         "type": "boolean",
         "description": "True holds incoming items; false delivers everything held as one digest."
        }
-      }
+      },
+      "required": [
+       "enabled"
+      ]
      },
      "changes": [],
      "usageNotes": [
@@ -4781,15 +4781,15 @@
      "description": "Assistant and bots with Focus mode: turn Focus mode on or off. While on, notifications, agent messages, reports, and timer callbacks are held instead of interrupting you.",
      "inputSchema": {
       "type": "object",
-      "required": [
-       "enabled"
-      ],
       "properties": {
        "enabled": {
         "type": "boolean",
         "description": "True holds incoming items; false delivers everything held as one digest."
        }
-      }
+      },
+      "required": [
+       "enabled"
+      ]
      },
      "changes": [],
      "usageNotes": [
@@ -9721,15 +9721,15 @@
      "description": "Assistant and bots with Focus mode: turn Focus mode on or off. While on, notifications, agent messages, reports, and timer callbacks are held instead of interrupting you.",
      "inputSchema": {
       "type": "object",
-      "required": [
-       "enabled"
-      ],
       "properties": {
        "enabled": {
         "type": "boolean",
         "description": "True holds incoming items; false delivers everything held as one digest."
        }
-      }
+      },
+      "required": [
+       "enabled"
+      ]
      },
      "changes": [],
      "usageNotes": [
@@ -20268,15 +20268,15 @@
      "description": "Assistant and bots with Focus mode: turn Focus mode on or off. While on, notifications, agent messages, reports, and timer callbacks are held instead of interrupting you.",
      "inputSchema": {
       "type": "object",
-      "required": [
-       "enabled"
-      ],
       "properties": {
        "enabled": {
         "type": "boolean",
         "description": "True holds incoming items; false delivers everything held as one digest."
        }
-      }
+      },
+      "required": [
+       "enabled"
+      ]
      },
      "changes": [],
      "usageNotes": [
@@ -29172,15 +29172,15 @@
      "description": "Assistant and bots with Focus mode: turn Focus mode on or off. While on, notifications, agent messages, reports, and timer callbacks are held instead of interrupting you.",
      "inputSchema": {
       "type": "object",
-      "required": [
-       "enabled"
-      ],
       "properties": {
        "enabled": {
         "type": "boolean",
         "description": "True holds incoming items; false delivers everything held as one digest."
        }
-      }
+      },
+      "required": [
+       "enabled"
+      ]
      },
      "changes": [],
      "usageNotes": [

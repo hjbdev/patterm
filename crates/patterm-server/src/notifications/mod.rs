@@ -569,6 +569,7 @@ async fn deliver_to_parent(
             &process.id,
         )
         .await
+        .map(|_| ())
         .map_err(|error| error.into_http())
 }
 

@@ -44,7 +44,7 @@ impl DeliveryError {
     }
 }
 
-pub type Delivery<'a> = Pin<Box<dyn Future<Output = Result<(), DeliveryError>> + Send + 'a>>;
+pub type Delivery<'a> = Pin<Box<dyn Future<Output = Result<Typed, DeliveryError>> + Send + 'a>>;
 
 /// Something that types a notice into an agent's conversation and submits
 /// it, as the user would.
@@ -78,7 +78,7 @@ impl AgentMessages {
         process_id: &str,
         text: &str,
         from_process_id: &str,
-    ) -> Result<(), DeliveryError> {
+    ) -> Result<Typed, DeliveryError> {
         self.inner.deliver(process_id, text, from_process_id).await
     }
 }
@@ -106,14 +106,21 @@ impl Deliver for Unavailable {
 }
 
 /// Types into agents and terminals, as the TypeScript `messageProcess` did:
-/// an agent takes it as a prompt that answers nothing of the user's.
+/// an agent takes it as a prompt that answers nothing of the user's. A notice
+/// to a bot in Focus mode is held in its inbox before any native prompt.
 struct Live;
 
 impl Deliver for Live {
-    fn deliver<'a>(&'a self, process_id: &'a str, text: &'a str, _: &'a str) -> Delivery<'a> {
+    fn deliver<'a>(
+        &'a self,
+        process_id: &'a str,
+        text: &'a str,
+        from_process_id: &'a str,
+    ) -> Delivery<'a> {
         Box::pin(async move {
-            match type_into(process_id, text, false).await {
-                Ok(_) => Ok(()),
+            match crate::bots::relay::Relay::deliver_notice(process_id, text, from_process_id).await
+            {
+                Ok(typed) => Ok(typed),
                 Err(error) if error.status().is_client_error() => {
                     Err(DeliveryError::Refused(error.to_string()))
                 }
@@ -132,6 +139,8 @@ pub enum Typed {
     Queued(String),
     /// The agent may or may not have received it. Never resend it blindly.
     Uncertain,
+    /// Its source project was revoked or the bot no longer accepts it.
+    Dropped,
 }
 
 /// Types `text` into a running process and submits it: an Integrated agent
@@ -180,7 +189,8 @@ pub async fn type_into(
                 Some(detail) => Typed::Queued(detail),
                 None => Typed::Sent,
             },
-            DeliveryOutcome::Accepted | DeliveryOutcome::Dropped => Typed::Sent,
+            DeliveryOutcome::Accepted => Typed::Sent,
+            DeliveryOutcome::Dropped => Typed::Dropped,
         });
     }
     let terminals = laravel::resolve::<crate::terminals::Terminals>().await?;
