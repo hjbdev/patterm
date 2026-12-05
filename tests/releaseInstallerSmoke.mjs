@@ -506,7 +506,29 @@ test('the vault exporter unwraps a synthetic wrapped key into a new private file
       () => exporter({ source, output: path.join(path.dirname(source), 'new.secrets.key'), decryptString: () => plain.toString('base64') }),
       /outside the data directory/
     );
+    const alias = path.join(root, 'data-link');
+    fs.symlinkSync(path.dirname(source), alias);
+    const viaAlias = path.join(path.dirname(source), 'via-alias.key');
+    assert.throws(
+      () => exporter({ source: path.join(alias, 'secrets.key'), output: viaAlias, decryptString: () => plain.toString('base64') }),
+      /outside the data directory/
+    );
+    assert.equal(fs.existsSync(viaAlias), false, 'a symlinked data alias never receives the plain key');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+
+test('the exporter runs when Electron dynamically imports its argument entry', () => {
+  const exporter = path.resolve('scripts/release/export-secrets-key.cjs');
+  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { pathToFileURL } from 'node:url';
+    import { resolve } from 'node:path';
+    const filePath = resolve(${JSON.stringify(exporter)});
+    process.argv = [process.execPath, filePath, '--help'];
+    await import(pathToFileURL(filePath).toString());
+  `], { cwd: process.cwd(), encoding: 'utf8' });
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.match(probe.stdout, /^Usage: electron export-secrets-key\.cjs/);
 });

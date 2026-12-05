@@ -20,13 +20,29 @@ const path = require('node:path');
 const KEY_BYTES = 32;
 const MAX_KEY_FILE = 4096;
 
+// Resolve the parent through existing symlinks, appending any missing tail
+// components. The source and output then compare in one real namespace.
+function canonicalThroughParent(file) {
+  let parent = path.dirname(path.resolve(file));
+  const missing = [];
+  while (!fs.existsSync(parent)) {
+    missing.unshift(path.basename(parent));
+    const next = path.dirname(parent);
+    if (next === parent) break;
+    parent = next;
+  }
+  return path.join(fs.realpathSync(parent), ...missing, path.basename(file));
+}
+
 // Exported for a synthetic-wrapper smoke test; the Electron identity and
-// safeStorage call stay in main() below.
+// safeStorage call stay in runCli() below.
 function exportWrappedKey({ source, output, decryptString }) {
-  const dataDir = path.dirname(path.resolve(source));
+  const sourcePath = fs.realpathSync(source);
+  const dataDir = fs.realpathSync(path.dirname(sourcePath));
+  const canonicalOutput = canonicalThroughParent(output);
   output = path.resolve(output);
-  if (output === path.resolve(source)) throw new Error('--out must not be the wrapped secrets.key');
-  if (output.startsWith(`${dataDir}${path.sep}`)) {
+  if (canonicalOutput === sourcePath) throw new Error('--out must not be the wrapped secrets.key');
+  if (canonicalOutput.startsWith(`${dataDir}${path.sep}`)) {
     throw new Error('--out must be outside the data directory');
   }
   if (fs.existsSync(output)) throw new Error(`${output} already exists; choose a new file`);
@@ -82,19 +98,33 @@ function parseArguments(argv) {
   return options;
 }
 
-function main() {
-  const { app, safeStorage } = require('electron');
+function runCli() {
+  let options;
+  try {
+    options = parseArguments(process.argv);
+  } catch (error) {
+    process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  if (options.help) {
+    process.stdout.write(`${usage()}\n`);
+    return;
+  }
+  let electron;
+  try {
+    electron = require('electron');
+  } catch (error) {
+    process.stderr.write(`error: run this with Electron: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  const { app, safeStorage } = electron;
   const fail = (message) => {
     process.stderr.write(`error: ${message}\n`);
     app.exit(1);
   };
   try {
-    const options = parseArguments(process.argv);
-    if (options.help) {
-      process.stdout.write(`${usage()}\n`);
-      app.exit(0);
-      return;
-    }
     if (!options.out) {
       fail(`--out is required\n${usage()}`);
       return;
@@ -131,6 +161,20 @@ function main() {
   }
 }
 
-if (require.main === module) main();
+// Electron 42's default app loads this file with dynamic import(), so
+// require.main is false even when it is the requested entry. The argument
+// list still names that entry; a helper import does not.
+function isEntryPoint() {
+  if (require.main === module) return true;
+  return process.argv.slice(1).some((argument) => {
+    try {
+      return fs.realpathSync(argument) === fs.realpathSync(__filename);
+    } catch {
+      return false;
+    }
+  });
+}
+
+if (isEntryPoint()) runCli();
 
 module.exports = { exportWrappedKey };
