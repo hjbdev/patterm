@@ -6,13 +6,12 @@
 //! the parsed result to the history queue for ordered admission. The visible
 //! recap, status and generated title are updated by that admission.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
 use patterm_harness::auto_summary::{
     SummaryContext, SummaryMode, SummaryOutput, SummaryRequest, SummaryRunner, SummaryUsage,
 };
@@ -23,10 +22,13 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use super::history::{AutoSummaryHistory, Coverage, SummaryAdmission, SummaryBatch, SummaryTarget};
+use super::history::{
+    AutoSummaryHistory, Coverage, SummaryAdmission, SummaryBatch, SummaryCancellation,
+    SummaryTarget,
+};
 use crate::app::App;
 use crate::database::Database;
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::events::{self, ActivityChanged, DataChanged};
 use crate::history::Action;
 use crate::time::now_iso;
@@ -44,18 +46,14 @@ const JOB_LIMIT: usize = 2;
 const FAILURE_MESSAGE: &str = "Auto-summary failed. Test the summariser in Settings.";
 const REFUSED_BUSY: &str = "Summarisers are busy. Try again shortly.";
 
-/// Set while the service runs so a history job can wake the next sweep
-/// without waiting for the periodic recovery pass.
-static HISTORY_CHANGED: Mutex<Option<Arc<Notify>>> = Mutex::new(None);
-
 /// A running scheduler. One per server, from the container.
 #[derive(Default)]
 pub struct AutoSummaries {
     state: Mutex<State>,
     wake: Arc<Notify>,
     done: Arc<Notify>,
-    stop: Cancel,
-    stopping: AtomicBool,
+    stop: SummaryCancellation,
+    settings_epoch: AtomicU64,
     runner: OnceLock<SummaryRunner>,
     opencode: OnceLock<patterm_harness::opencode::OpenCodeDaemon>,
     loop_task: Mutex<Option<JoinHandle<()>>>,
@@ -94,11 +92,7 @@ struct Pending {
     attempted: Option<Instant>,
     retry_at: Instant,
     failures: u32,
-    cancel: Option<Cancel>,
-    /// The result waiting for or occupying its FIFO admission slot. It
-    /// shares its cancellation with the provider call, so an activity
-    /// change can still stop it after the provider returned.
-    admission: Option<SummaryAdmission>,
+    cancel: Option<SummaryCancellation>,
     batch_started: Option<Instant>,
     source_revision: Option<i64>,
 }
@@ -111,63 +105,17 @@ impl Pending {
             retry_at: now,
             failures: 0,
             cancel: None,
-            admission: None,
             batch_started: None,
             source_revision: None,
         }
     }
 }
 
-/// Cancellation shared by the scheduler and one provider call, or by the
-/// service and every call.
-#[derive(Clone, Debug, Default)]
-struct Cancel(Arc<CancelState>);
-
-#[derive(Debug, Default)]
-struct CancelState {
-    cancelled: AtomicBool,
-    wake: Notify,
-}
-
-impl Cancel {
-    fn cancel(&self) {
-        self.0.cancelled.store(true, Ordering::SeqCst);
-        self.0.wake.notify_waiters();
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.0.cancelled.load(Ordering::SeqCst)
-    }
-
-    fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
-    async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
-        }
-        loop {
-            let notified = self.0.wake.notified();
-            if self.is_cancelled() {
-                return;
-            }
-            notified.await;
-            if self.is_cancelled() {
-                return;
-            }
-        }
-    }
-}
-
 /// Stops one thread's provider call and any result already queued for
-/// admission.
+/// admission (both share the same [`SummaryCancellation`]).
 fn stop_pending(pending: &mut Pending) {
     if let Some(cancel) = pending.cancel.take() {
         cancel.cancel();
-    }
-    if let Some(admission) = pending.admission.take() {
-        admission.cancel();
     }
 }
 
@@ -244,9 +192,6 @@ impl AutoSummaries {
         {
             let _ = self.opencode.set(daemon);
         }
-        *HISTORY_CHANGED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&self.wake));
         let bg_app = app.clone();
         let handle = tokio::spawn(async move { bg_app.auto_summaries.run(&bg_app).await });
         *self
@@ -256,24 +201,26 @@ impl AutoSummaries {
         Ok(())
     }
 
+    pub(crate) fn waker(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
+    }
+
+    pub(crate) fn settings_stamp(&self) -> String {
+        self.settings_epoch.load(Ordering::SeqCst).to_string()
+    }
+
     /// Stops scheduling, cancels provider calls, and waits for the jobs that
     /// were in flight to release their admission.
     pub async fn stop(&self) {
-        if self.stopping.swap(true, Ordering::SeqCst) {
+        if !self.stop.cancel() {
             return;
         }
-        self.stop.cancel();
         {
             let mut state = self.state();
             for pending in state.pending.values_mut() {
-                if let Some(cancel) = pending.cancel.take() {
-                    cancel.cancel();
-                }
+                stop_pending(pending);
             }
         }
-        *HISTORY_CHANGED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.wake.notify_waiters();
         let task = self
             .loop_task
@@ -324,6 +271,7 @@ impl AutoSummaries {
 
     /// A setting save or cancellation invalidates every prepared result.
     pub fn settings_changed(&self) {
+        self.settings_epoch.fetch_add(1, Ordering::SeqCst);
         let mut state = self.state();
         for pending in state.pending.values_mut() {
             stop_pending(pending);
@@ -365,7 +313,7 @@ impl AutoSummaries {
                     self.state().dirty = true;
                 }
             }
-            if self.stopping.load(Ordering::SeqCst) {
+            if self.stop.is_cancelled() {
                 break;
             }
             if self.due() {
@@ -391,7 +339,7 @@ impl AutoSummaries {
     }
 
     async fn sweep(&self, app: &App) {
-        let Ok((settings, stamp)) = super::settings_with_stamp(&app.db).await else {
+        let Ok((settings, stamp)) = super::settings_with_stamp(app).await else {
             self.defer(Instant::now() + TICK);
             return;
         };
@@ -410,10 +358,16 @@ impl AutoSummaries {
         self.prune(&threads);
         let now = Instant::now();
         let mut earliest = now + TICK;
+        let attempts: HashMap<String, Option<Instant>> = self
+            .state()
+            .pending
+            .iter()
+            .map(|(id, pending)| (id.clone(), pending.attempted))
+            .collect();
         let mut ordered = threads;
-        ordered.sort_by_key(|thread| self.attempted(&thread.process_id));
+        ordered.sort_by_key(|thread| attempts.get(&thread.process_id).copied().flatten());
         for thread in ordered {
-            if self.job_count() >= JOB_LIMIT {
+            if self.in_flight() >= JOB_LIMIT {
                 earliest = earliest.min(now + TICK);
                 break;
             }
@@ -421,7 +375,7 @@ impl AutoSummaries {
                 self.cancel_thread(&thread.process_id);
                 continue;
             }
-            if self.has_job(&thread.process_id) {
+            if has_in_flight_job(&self.state(), &thread.process_id) {
                 continue;
             }
             if let Some(at) = self.due_at(&thread.process_id, &settings, now) {
@@ -458,24 +412,6 @@ impl AutoSummaries {
         });
     }
 
-    fn attempted(&self, process_id: &str) -> Option<Instant> {
-        self.state()
-            .pending
-            .get(process_id)
-            .and_then(|pending| pending.attempted)
-    }
-
-    fn job_count(&self) -> usize {
-        self.state().in_flight
-    }
-
-    fn has_job(&self, process_id: &str) -> bool {
-        self.state()
-            .pending
-            .get(process_id)
-            .is_some_and(|pending| pending.cancel.is_some())
-    }
-
     fn due_at(
         &self,
         process_id: &str,
@@ -497,13 +433,13 @@ impl AutoSummaries {
     }
 
     fn prune(&self, threads: &[Thread]) {
-        let live: HashMap<&str, ()> = threads
+        let live: HashSet<&str> = threads
             .iter()
-            .map(|thread| (thread.process_id.as_str(), ()))
+            .map(|thread| thread.process_id.as_str())
             .collect();
         let mut state = self.state();
         state.pending.retain(|process_id, pending| {
-            if live.contains_key(process_id.as_str()) {
+            if live.contains(process_id.as_str()) {
                 return true;
             }
             stop_pending(pending);
@@ -595,10 +531,10 @@ impl AutoSummaries {
         settings: AutoSummarySettings,
         stamp: Option<String>,
     ) {
-        let cancel = Cancel::default();
+        let cancel = SummaryCancellation::default();
         {
             let mut state = self.state();
-            if state.in_flight >= JOB_LIMIT || self_in_flight_job(&state, &thread.process_id) {
+            if state.in_flight >= JOB_LIMIT || has_in_flight_job(&state, &thread.process_id) {
                 return;
             }
             let pending = state
@@ -636,7 +572,7 @@ impl AutoSummaries {
         batch: SummaryBatch,
         settings: AutoSummarySettings,
         stamp: Option<String>,
-        cancel: Cancel,
+        cancel: SummaryCancellation,
     ) {
         let interval = settings.interval_seconds;
         let result = self.invoke(app, &settings, &batch, &cancel).await;
@@ -684,31 +620,13 @@ impl AutoSummaries {
             settings,
             stamp,
             result,
-        ) else {
+        )
+        .map(|admission| admission.with_cancellation(cancel.clone())) else {
             self.touch(&process_id);
             self.finish(&process_id, &cancel);
             return;
         };
-        // Publish the same cancellation to the queued admission before it
-        // enters the FIFO. A permission/question transition can then stop a
-        // result that has not reached its commit fence yet.
-        let published = {
-            let mut state = self.state();
-            match state.pending.get_mut(&process_id) {
-                Some(pending)
-                    if pending
-                        .cancel
-                        .as_ref()
-                        .is_some_and(|current| current.same(&cancel)) =>
-                {
-                    pending.admission = Some(admission.clone());
-                    true
-                }
-                _ => false,
-            }
-        };
-        if !published || cancel.is_cancelled() {
-            admission.cancel();
+        if cancel.is_cancelled() {
             self.finish(&process_id, &cancel);
             return;
         }
@@ -738,7 +656,7 @@ impl AutoSummaries {
         app: &App,
         settings: &AutoSummarySettings,
         batch: &SummaryBatch,
-        cancel: &Cancel,
+        cancel: &SummaryCancellation,
     ) -> Result<SummaryOutput, patterm_harness::auto_summary::SummaryError> {
         let provider = settings.provider;
         let Some(runner) = self.runner.get() else {
@@ -772,7 +690,7 @@ impl AutoSummaries {
             .await
     }
 
-    fn finish(&self, process_id: &str, cancel: &Cancel) {
+    fn finish(&self, process_id: &str, cancel: &SummaryCancellation) {
         let mut state = self.state();
         state.in_flight = state.in_flight.saturating_sub(1);
         if let Some(pending) = state.pending.get_mut(process_id)
@@ -782,7 +700,6 @@ impl AutoSummaries {
                 .is_some_and(|current| current.same(cancel))
         {
             pending.cancel = None;
-            pending.admission = None;
         }
         state.dirty = true;
         drop(state);
@@ -810,11 +727,7 @@ impl AutoSummaries {
 
     fn cancel_thread(&self, process_id: &str) -> bool {
         let mut state = self.state();
-        let stopped = state
-            .pending
-            .get(process_id)
-            .is_some_and(|pending| pending.cancel.is_some() || pending.admission.is_some());
-        if !stopped {
+        if !has_in_flight_job(&state, process_id) {
             return false;
         }
         if let Some(mut pending) = state.pending.remove(process_id) {
@@ -829,11 +742,11 @@ impl AutoSummaries {
     /// Runs the Settings test with the setting the panel is about to save.
     pub async fn test(&self, db: &Database, settings: AutoSummarySettings) -> AppResult<()> {
         if self.in_flight() >= JOB_LIMIT {
-            return Err(refused(REFUSED_BUSY));
+            return Err(super::refused(REFUSED_BUSY));
         }
         let provider = settings.provider;
         let Some(runner) = self.runner.get() else {
-            return Err(refused(provider_reason(provider)));
+            return Err(super::refused(super::provider_reason(provider)));
         };
         let executable = crate::harnesses::executable(db, super::harness(provider)).await?;
         let context = SummaryContext::default();
@@ -853,13 +766,13 @@ impl AutoSummaries {
             )
             .await;
         self.end_test();
-        let output = result.map_err(|error| refused(error.to_string()))?;
+        let output = result.map_err(|error| super::refused(error.to_string()))?;
         record_usage(db, None, provider, &output.usage).await;
         let result = output
             .result
-            .map_err(|error| refused(error.to_string()))?;
+            .map_err(|error| super::refused(error.to_string()))?;
         if result.summary.trim().to_lowercase() != "patterm okay" {
-            return Err(refused(
+            return Err(super::refused(
                 "Summariser health check did not return the expected phrase.",
             ));
         }
@@ -900,7 +813,7 @@ impl AutoSummaries {
             .fetch_optional(app.db.read())
             .await?;
             if latest.as_deref() != Some(session_id) {
-                return Err(refused(
+                return Err(super::refused(
                     "Open the latest resumed session to change its summary.",
                 ));
             }
@@ -908,21 +821,22 @@ impl AutoSummaries {
         let running = app
             .history
             .get()
-            .map_err(|_| refused("Imported conversation history is not ready yet."))?;
+            .map_err(|_| super::refused("Imported conversation history is not ready yet."))?;
         let summary = AutoSummaryHistory::new(&running.history);
         let identity = thread.identity();
         let mut snapshot = summary.snapshot().await?;
         let source = snapshot
             .source(&identity)
             .await?
-            .ok_or_else(|| refused("Imported conversation history is not ready yet."))?;
+            .ok_or_else(|| super::refused("Imported conversation history is not ready yet."))?;
         drop(snapshot);
 
+        let enabled = super::settings(&app.db).await?.enabled;
         match operation {
             Operation::Inspect => {}
             Operation::Rebuild => {
-                if !super::settings(&app.db).await?.enabled {
-                    return Err(refused("Enable auto-summaries before rebuilding."));
+                if !enabled {
+                    return Err(super::refused("Enable auto-summaries before rebuilding."));
                 }
                 summary.rebuild(&app.db, &identity).await?;
                 sqlx::query("insert or ignore into auto_summary_enrollments values (?)")
@@ -931,8 +845,8 @@ impl AutoSummaries {
                     .await?;
             }
             Operation::Resume => {
-                if !super::settings(&app.db).await?.enabled {
-                    return Err(refused("Enable auto-summaries before resuming."));
+                if !enabled {
+                    return Err(super::refused("Enable auto-summaries before resuming."));
                 }
                 summary.resume(&app.db, &identity).await?;
             }
@@ -948,7 +862,7 @@ impl AutoSummaries {
         let state = snapshot
             .state(&app.db, &identity, &source)
             .await?
-            .ok_or_else(|| refused("Imported conversation history is not ready yet."))?;
+            .ok_or_else(|| super::refused("Imported conversation history is not ready yet."))?;
         drop(snapshot);
         let coverage = Coverage::of(&source, &state);
         sqlx::query(
@@ -967,7 +881,7 @@ impl AutoSummaries {
             "estimatedCalls": ((source.total_bytes + 5999) / 6000).max((source.message_count + 63) / 64),
             "rebuilding": state.rebuild_end.is_some(),
             "paused": state.paused,
-            "enabled": super::settings(&app.db).await?.enabled,
+            "enabled": enabled,
         }))
     }
 }
@@ -985,21 +899,9 @@ struct Target {
     resume_id: Option<String>,
 }
 
-/// The history job queue finished a write. The scheduler re-reads its
-/// enrolled threads rather than waiting for the periodic recovery pass.
-pub fn history_changed() {
-    if let Some(wake) = HISTORY_CHANGED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-    {
-        wake.notify_one();
-    }
-}
-
 /// An activity change can end a turn or leave an agent waiting on the owner.
 pub async fn activity_changed(app: &App, event: &ActivityChanged) {
-    let waiting = matches!(event.activity.as_str(), "permission" | "question");
+    let waiting = awaiting_user(&event.activity);
     if !matches!(
         event.previous.as_str(),
         "permission" | "question" | "working" | "thinking"
@@ -1022,7 +924,7 @@ fn awaiting_user(activity: &str) -> bool {
     matches!(activity, "permission" | "question")
 }
 
-fn self_in_flight_job(state: &State, process_id: &str) -> bool {
+fn has_in_flight_job(state: &State, process_id: &str) -> bool {
     state
         .pending
         .get(process_id)
@@ -1132,7 +1034,7 @@ async fn control_thread(
     .bind(project_id)
     .fetch_optional(db.read())
     .await?
-    .ok_or_else(|| refused("Summary session not found."))
+    .ok_or_else(|| super::refused("Summary session not found."))
 }
 
 async fn record_usage(
@@ -1200,15 +1102,4 @@ fn registered_opencode(
     Some(patterm_harness::opencode::OpenCodeDaemon::new(
         patterm_harness::opencode::DaemonConfig::new(state_home, home, env, token, mcp),
     ))
-}
-
-fn provider_reason(provider: SummaryProvider) -> String {
-    format!(
-        "{} was not discovered. Install it and sign in with its native CLI.",
-        provider.label()
-    )
-}
-
-fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }

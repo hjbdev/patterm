@@ -3892,7 +3892,11 @@ async fn auto_summary_native_import_redaction_order() {
             assert!(!batch.text().contains(suffix), "{}", batch.text());
             assert!(!batch.text().contains("Qin"), "{}", batch.text());
             assert!(!batch.text().contains("Tail"), "{}", batch.text());
-            assert!(goal.is_none(), "{name}: {goal:?}");
+            match *name {
+                "normal" => assert_eq!(goal.as_deref(), Some("prefix [REDACTED] suffix")),
+                "adjacent" => assert_eq!(goal.as_deref(), Some("Authorization: Bearer [REDACTED]")),
+                _ => assert!(goal.is_none(), "{name}: {goal:?}"),
+            }
         }
     }
 }
@@ -4050,7 +4054,7 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
     };
     let settings_json = serde_json::to_string(&settings).expect("settings JSON");
     store_summary_settings(&app.db, &settings_json, "2024-01-01T00:00:00Z").await;
-    let (settings, updated) = patterm_server::auto_summaries::settings_with_stamp(&app.db)
+    let (settings, updated) = patterm_server::auto_summaries::settings_with_stamp(app)
         .await
         .expect("settings pair");
 
@@ -4526,7 +4530,7 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
     };
     let settings_json = serde_json::to_string(&settings).expect("settings JSON");
     store_summary_settings(&app.db, &settings_json, "2024-01-01T00:00:00Z").await;
-    let (settings, updated) = patterm_server::auto_summaries::settings_with_stamp(&app.db)
+    let (settings, updated) = patterm_server::auto_summaries::settings_with_stamp(app)
         .await
         .expect("settings pair");
     let stamp = std::cell::RefCell::new(updated);
@@ -4674,7 +4678,7 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
             .await
             .expect("identical settings save");
         assert_eq!(saved, settings);
-        let (_, after) = patterm_server::auto_summaries::settings_with_stamp(&app.db)
+        let (_, after) = patterm_server::auto_summaries::settings_with_stamp(app)
             .await
             .expect("save stamp");
         assert_ne!(before, after);

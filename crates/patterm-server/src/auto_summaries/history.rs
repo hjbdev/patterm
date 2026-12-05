@@ -22,8 +22,15 @@ const PAGE_BYTES: i64 = 8 * 1024;
 const OWNER_GOAL_BYTES: usize = 1000;
 const SHAPED_FIELD_BYTES: usize = 160;
 const PREVIOUS_SUMMARY_BYTES: usize = 600;
-const MEMORY_FIELD_BYTES: usize = 500;
+pub(super) const MEMORY_FIELD_BYTES: usize = 500;
 const SUMMARY_MEMORY: &str = "{}";
+
+pub(super) fn shape_memory(memory: &mut SummaryMemory, mask: &SummaryMask) {
+    memory.goal = mask.shape(&memory.goal, MEMORY_FIELD_BYTES);
+    memory.decisions = mask.shape(&memory.decisions, MEMORY_FIELD_BYTES);
+    memory.completed = mask.shape(&memory.completed, MEMORY_FIELD_BYTES);
+    memory.unresolved = mask.shape(&memory.unresolved, MEMORY_FIELD_BYTES);
+}
 
 /// Where a thread's coverage stands. `Stale` and `Paused` never produce a
 /// batch; the other three are what the runner's context names.
@@ -184,59 +191,83 @@ pub struct SummaryTarget<'a> {
 /// single-use cell, so queue diagnostics keep only scalars.
 #[derive(Clone)]
 pub struct SummaryAdmission {
-    facts: Box<SummaryAdmissionFacts>,
+    pub(super) facts: Arc<SummaryAdmissionFacts>,
     result: Arc<Mutex<Option<SummaryResult>>>,
-    cancellation: SummaryCancellation,
+    pub(super) cancellation: SummaryCancellation,
 }
 
 /// Cancellation and the commit claim share one atomic state, so exactly one
 /// wins. Before the claim, cancellation stops the write; after it, the result
 /// is already committed and later cancellation cannot roll it back.
-#[derive(Clone, Default)]
-pub struct SummaryCancellation(Arc<AtomicU8>);
+#[derive(Clone, Debug, Default)]
+pub struct SummaryCancellation(Arc<CancellationInner>);
+
+#[derive(Debug, Default)]
+struct CancellationInner {
+    state: AtomicU8,
+    wake: tokio::sync::Notify,
+}
 
 const OPEN: u8 = 0;
 const CANCELLED: u8 = 1;
 const COMMITTING: u8 = 2;
 
 impl SummaryCancellation {
-    pub fn cancel(&self) {
-        let _ = self
+    pub fn cancel(&self) -> bool {
+        let won = self
             .0
-            .compare_exchange(OPEN, CANCELLED, Ordering::SeqCst, Ordering::SeqCst);
+            .state
+            .compare_exchange(OPEN, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if won {
+            self.0.wake.notify_waiters();
+        }
+        won
     }
 
-    fn cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == CANCELLED
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.0.state.load(Ordering::SeqCst) == CANCELLED
     }
 
     /// The linearisation point: false when cancellation won first. A second
     /// claim is also true, so only the first caller here decides.
-    fn claim_commit(&self) -> bool {
+    pub(super) fn claim_commit(&self) -> bool {
         match self
             .0
+            .state
             .compare_exchange(OPEN, COMMITTING, Ordering::SeqCst, Ordering::SeqCst)
         {
             Ok(_) | Err(COMMITTING) => true,
             Err(_) => false,
         }
     }
+
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) async fn cancelled(&self) {
+        loop {
+            let notified = self.0.wake.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
-#[derive(Clone)]
-struct SummaryAdmissionFacts {
-    project_id: String,
-    process_id: String,
-    session_id: String,
-    provider: String,
-    source: SummarySource,
-    harness: String,
-    resume_id: Option<String>,
-    settings: AutoSummarySettings,
-    settings_stamp: Option<String>,
-    revision: i64,
-    cursor: SummaryCursor,
-    origin: String,
+pub(super) struct SummaryAdmissionFacts {
+    pub(super) project_id: String,
+    pub(super) process_id: String,
+    pub(super) session_id: String,
+    pub(super) source: SummarySource,
+    pub(super) resume_id: Option<String>,
+    pub(super) settings: AutoSummarySettings,
+    pub(super) settings_stamp: Option<String>,
+    pub(super) revision: i64,
+    pub(super) cursor: SummaryCursor,
+    pub(super) origin: String,
 }
 
 impl std::fmt::Debug for SummaryAdmission {
@@ -245,7 +276,7 @@ impl std::fmt::Debug for SummaryAdmission {
             .debug_struct("SummaryAdmission")
             .field("project_id", &self.facts.project_id)
             .field("process_id", &self.facts.process_id)
-            .field("provider", &self.facts.provider)
+            .field("provider", &self.facts.source.provider)
             .finish_non_exhaustive()
     }
 }
@@ -257,7 +288,7 @@ impl PartialEq for SummaryAdmission {
         self.facts.project_id == other.facts.project_id
             && self.facts.process_id == other.facts.process_id
             && self.facts.session_id == other.facts.session_id
-            && self.facts.provider == other.facts.provider
+            && self.facts.source.provider == other.facts.source.provider
             && self.facts.source.native_id == other.facts.source.native_id
             && self.facts.revision == other.facts.revision
     }
@@ -289,13 +320,11 @@ impl SummaryAdmission {
         let state = batch.thread.state();
         let source = batch.thread.source();
         Some(Self {
-            facts: Box::new(SummaryAdmissionFacts {
+            facts: Arc::new(SummaryAdmissionFacts {
                 project_id: state.project_id.clone(),
                 process_id: target.process_id.to_owned(),
                 session_id: target.session_id.to_owned(),
-                provider: source.provider.clone(),
                 source: source.clone(),
-                harness: target.harness.to_owned(),
                 resume_id: target.resume_id.map(str::to_owned),
                 settings,
                 settings_stamp,
@@ -306,6 +335,11 @@ impl SummaryAdmission {
             result: Arc::new(Mutex::new(Some(result))),
             cancellation: SummaryCancellation::default(),
         })
+    }
+
+    pub(super) fn with_cancellation(mut self, cancellation: SummaryCancellation) -> Self {
+        self.cancellation = cancellation;
+        self
     }
 
     /// Cancels every clone, including one already waiting in the history
@@ -319,60 +353,7 @@ impl SummaryAdmission {
         &self.facts.project_id
     }
 
-    pub(crate) fn process_id(&self) -> &str {
-        &self.facts.process_id
-    }
-
-    pub(crate) fn session_id(&self) -> &str {
-        &self.facts.session_id
-    }
-
-    pub(crate) fn provider(&self) -> &str {
-        &self.facts.provider
-    }
-
-    pub(crate) fn source(&self) -> &SummarySource {
-        &self.facts.source
-    }
-
-    pub(crate) fn harness(&self) -> &str {
-        &self.facts.harness
-    }
-
-    pub(crate) fn resume_id(&self) -> Option<&str> {
-        self.facts.resume_id.as_deref()
-    }
-
-    pub(crate) fn settings(&self) -> &AutoSummarySettings {
-        &self.facts.settings
-    }
-
-    pub(crate) fn settings_stamp(&self) -> Option<&str> {
-        self.facts.settings_stamp.as_deref()
-    }
-
-    pub(crate) fn revision(&self) -> i64 {
-        self.facts.revision
-    }
-
-    pub(crate) fn cursor(&self) -> &SummaryCursor {
-        &self.facts.cursor
-    }
-
-    pub(crate) fn origin(&self) -> &str {
-        &self.facts.origin
-    }
-
-    pub(crate) fn cancelled(&self) -> bool {
-        self.cancellation.cancelled()
-    }
-
-    /// Takes the commit decision atomically against cancellation.
-    pub(crate) fn claim_commit(&self) -> bool {
-        self.cancellation.claim_commit()
-    }
-
-    pub(crate) fn take_result(&self) -> Option<SummaryResult> {
+    pub(super) fn take_result(&self) -> Option<SummaryResult> {
         self.result
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -461,10 +442,7 @@ impl<'a> AutoSummaryHistory<'a> {
             result.status = None;
         }
         if let Some(memory) = result.memory.as_mut() {
-            memory.goal = mask.shape(&memory.goal, 500);
-            memory.decisions = mask.shape(&memory.decisions, 500);
-            memory.completed = mask.shape(&memory.completed, 500);
-            memory.unresolved = mask.shape(&memory.unresolved, 500);
+            shape_memory(memory, mask);
         }
         Ok(())
     }
@@ -734,10 +712,7 @@ impl SummarySnapshot<'_> {
         }
         let mut memory = memory(&state.recap)
             .map_err(|_| AppError::msg("Stored summary memory is invalid."))?;
-        memory.goal = mask.shape(&memory.goal, MEMORY_FIELD_BYTES);
-        memory.decisions = mask.shape(&memory.decisions, MEMORY_FIELD_BYTES);
-        memory.completed = mask.shape(&memory.completed, MEMORY_FIELD_BYTES);
-        memory.unresolved = mask.shape(&memory.unresolved, MEMORY_FIELD_BYTES);
+        shape_memory(&mut memory, mask);
         context.memory = Some(memory);
         context.owner_goal =
             Some(mask.shape(first.as_deref().unwrap_or_default(), OWNER_GOAL_BYTES));
@@ -750,58 +725,40 @@ impl SummarySnapshot<'_> {
             return Err(AppError::msg("Summary context exceeded the limit."));
         }
 
-        // Masking can grow a page (a marker may be longer than the value it
-        // replaces) and JSON escaping can grow it again. Retry a bounded
-        // number of times with a smaller page rather than failing a thread
-        // whose prose would fit in a shorter slice.
-        let mut page_budget = budget;
-        let mut text_overflow = false;
-        for attempt in 0..=4 {
-            let Some(page) = self
-                .history()?
-                .page(source, &state.cursor(), end, page_budget, mask)
-                .await?
-            else {
-                return Ok(None);
-            };
-            let coverage = Coverage::at(
-                source,
-                page.cursor.position,
-                page.cursor.byte_offset,
-                &state.origin,
-            );
-            context.coverage = coverage.context();
-            let text = mask.redact(&page.text);
-            let escaped = serde_json::to_string(&text)
-                .map_err(|_| AppError::msg("Summary text could not be encoded."))?
-                .len() as i64
-                - 2;
-            let input = input_envelope(&context, &text)?;
-            if escaped > page_budget {
-                text_overflow = true;
-            }
-            if escaped <= page_budget
-                && input.len() + SUMMARY_SYSTEM_PROMPT.len() <= SUMMARY_INPUT_BYTES
-            {
-                return Ok(Some(SummaryBatch {
-                    thread: thread.clone(),
-                    prepared_session: String::new(),
-                    prepared_resume: None,
-                    context,
-                    text,
-                    cursor: page.cursor,
-                    coverage,
-                }));
-            }
-            if attempt == 4 || page_budget <= 128 {
-                break;
-            }
-            page_budget = (page_budget / 2).max(128);
+        let Some(page) = self
+            .history()?
+            .page(source, &state.cursor(), end, budget, mask)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let coverage = Coverage::at(
+            source,
+            page.cursor.position,
+            page.cursor.byte_offset,
+            &state.origin,
+        );
+        context.coverage = coverage.context();
+        let text = mask.redact(&page.text);
+        let escaped = serde_json::to_string(&text)
+            .map_err(|_| AppError::msg("Summary text could not be encoded."))?
+            .len() as i64
+            - 2;
+        if escaped > budget {
+            return Err(AppError::msg("Summary text exceeded the limit after redaction."));
         }
-        Err(AppError::msg(if text_overflow {
-            "Summary text exceeded the limit after redaction."
-        } else {
-            "Summary input exceeded the limit after redaction."
+        let input = input_envelope(&context, &text)?;
+        if input.len() + SUMMARY_SYSTEM_PROMPT.len() > SUMMARY_INPUT_BYTES {
+            return Err(AppError::msg("Summary input exceeded the limit after redaction."));
+        }
+        Ok(Some(SummaryBatch {
+            thread: thread.clone(),
+            prepared_session: String::new(),
+            prepared_resume: None,
+            context,
+            text,
+            cursor: page.cursor,
+            coverage,
         }))
     }
 
@@ -886,11 +843,11 @@ mod tests {
         let token = SummaryCancellation::default();
         assert!(token.claim_commit());
         token.cancel();
-        assert!(!token.cancelled());
+        assert!(!token.is_cancelled());
 
         let token = SummaryCancellation::default();
         token.cancel();
-        assert!(token.cancelled());
+        assert!(token.is_cancelled());
         assert!(!token.claim_commit());
     }
 }

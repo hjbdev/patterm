@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use sqlx::{Sqlite, Transaction};
 
-use crate::redact::Redactor;
+use crate::redact::{MASK_SPANS_LIMIT, REDACTED, Redactor, SecretSet};
 use crate::sources::sha256_hex;
 use crate::{Reader, Result};
 
@@ -17,35 +17,25 @@ const SEED_THREAD_BYTES: i64 = 32 * 1024;
 /// The tail a large thread starts from, and its byte budget.
 const SEED_TAIL_ROWS: i64 = 64;
 const SEED_TAIL_BYTES: i64 = 6 * 1024;
-/// Above this many matches in one row, withhold the whole row rather than
-/// spend unbounded time assembling spans.
-const MASK_SPANS_LIMIT: usize = 4_096;
-const REDACTED_MARKER: &str = "[REDACTED]";
 
 /// Known values supplied by one operation, independent of history's cached
 /// import redactor. Boundary shaping and page masking use these values.
 pub struct SummaryMask {
-    redactor: Redactor,
-    values: Vec<String>,
+    secrets: SecretSet,
 }
 
 impl SummaryMask {
     pub fn new(values: &[String]) -> Self {
         let mut known: Vec<String> = Vec::new();
         for value in values.iter().filter(|value| !value.is_empty()) {
-            if !known.contains(value) {
-                known.push(value.clone());
-            }
+            known.push(value.clone());
             let cleaned = crate::prose::clean(value);
-            if !cleaned.is_empty() && !known.contains(&cleaned) {
+            if !cleaned.is_empty() {
                 known.push(cleaned);
             }
         }
-        let redactor = Redactor::default();
-        redactor.use_known_values(&known);
         Self {
-            redactor,
-            values: known,
+            secrets: SecretSet::new(&known),
         }
     }
 
@@ -54,16 +44,34 @@ impl SummaryMask {
     /// withheld with a safe repeated character.
     pub fn shape(&self, text: &str, max: usize) -> String {
         let clean = crate::prose::clean(text);
-        if self.redactor.patterns_match(text)
-            || self.redactor.patterns_match(&clean)
-            || self.crosses_known(text)
-            || self.crosses_known(&clean)
+        let clean_differs = clean != text;
+        if crate::redact::patterns_match_unmasked(text)
+            || (clean_differs && crate::redact::patterns_match_unmasked(&clean))
+            || self.secrets.crosses_known(text)
+            || (clean_differs && self.secrets.crosses_known(&clean))
             || self.joins_known(text, &clean)
         {
             return self.withheld(text.len().min(max));
         }
-        let shaped = crate::prose::shape(&self.redactor, text, max);
-        if self.contains_known(&shaped) || self.redactor.patterns_match(&shaped) {
+        let raw = self.secrets.redact(text).text;
+        let cleaned = crate::prose::clean(&raw);
+        let masked = if cleaned != raw {
+            self.secrets.redact(&cleaned).text
+        } else {
+            cleaned
+        };
+        let clipped = &masked[..masked.floor_char_boundary(max)];
+        let shaped = if clipped.len() < masked.len() {
+            let s = self.secrets.redact(clipped).text;
+            if s.len() <= max {
+                s
+            } else {
+                s[..s.floor_char_boundary(max)].to_owned()
+            }
+        } else {
+            masked
+        };
+        if self.secrets.contains_known(&shaped) || crate::redact::patterns_match_unmasked(&shaped) {
             self.withheld(shaped.len().min(max))
         } else {
             shaped
@@ -72,11 +80,13 @@ impl SummaryMask {
 
     /// Mask an already-shaped value without changing its shape.
     pub fn redact(&self, text: &str) -> String {
-        if self.redactor.patterns_match(text) {
+        if crate::redact::patterns_match_unmasked(text) {
             return self.withheld(text.len());
         }
-        let redacted = self.redactor.redact(Some(text)).text;
-        if self.contains_known(&redacted) || self.redactor.patterns_match(&redacted) {
+        let redacted = self.secrets.redact(text).text;
+        if self.secrets.contains_known(&redacted)
+            || crate::redact::patterns_match_unmasked(&redacted)
+        {
             self.withheld(text.len())
         } else {
             redacted
@@ -90,7 +100,7 @@ impl SummaryMask {
     pub fn visible_line(&self, text: &str, max: usize) -> Option<String> {
         let clean = crate::prose::clean(text);
         let folded_clean = fold_whitespace(&clean);
-        if self.folded_secret(text, &clean) {
+        if self.folded_secret(text, &clean, &folded_clean) {
             let masked = self.withheld(folded_clean.len().min(max));
             return (!masked.is_empty()).then_some(masked);
         }
@@ -98,108 +108,38 @@ impl SummaryMask {
         (!shaped.is_empty()).then_some(shaped)
     }
 
-    /// Crossing known spans cannot be covered by longest-first replacement:
-    /// the longer span consumes the shorter one's prefix and leaves its
-    /// suffix. Nested, equal and touching-adjacent spans stay ordinary.
-    fn crosses_known(&self, text: &str) -> bool {
-        let Some(mut spans) = self.known_intervals(text) else {
-            return true;
-        };
-        spans.sort_by(|(a_start, a_end), (b_start, b_end)| {
-            a_start.cmp(b_start).then(b_end.cmp(a_end))
-        });
-        let mut maximal_end = 0;
-        for (start, end) in spans {
-            if start < maximal_end && end > maximal_end {
-                return true;
-            }
-            maximal_end = maximal_end.max(end);
-        }
-        false
-    }
-
     /// A known value wholly present only after cleanup would lose its raw
     /// prefix to a shorter known substitution before cleanup joins the rest.
-    /// Count occurrences so one exact raw occurrence cannot vouch for a
-    /// second split one.
+    /// Map every cleaned occurrence back to raw coordinates so one exact raw
+    /// occurrence cannot vouch for a second split one.
     fn joins_known(&self, raw: &str, clean: &str) -> bool {
-        // With no raw known form, the ordinary pass reaches cleanup before
-        // any substitution, so every cleaned occurrence is masked safely.
-        if !self.values.iter().any(|form| raw.contains(form)) {
+        if !self.secrets.contains_known(raw) {
             return false;
         }
         let (cleaned, runs) = crate::prose::clean_runs(raw);
         if cleaned != clean {
             return true;
         }
-        for value in &self.values {
-            if value.is_empty() {
-                continue;
-            }
-            let mut at = 0;
-            while at <= clean.len() {
-                let Some(found) = clean[at..].find(value) else {
-                    break;
-                };
-                let start = at + found;
-                let end = start + value.len();
-                if !self.raw_range_proven(raw, &runs, start, end) {
-                    return true;
-                }
-                let Some(character) = clean[start..].chars().next() else {
-                    break;
-                };
-                at = start + character.len_utf8();
-            }
-        }
-        false
+        let Some(spans) = self.secrets.find_known_spans(clean, None) else {
+            return true;
+        };
+        spans.into_iter().any(|(start, end)| {
+            crate::prose::map_clean_range(&runs, start, end)
+                .is_none_or(|mapped| !self.secrets.contains(&raw[mapped.start..mapped.end]))
+        })
     }
 
-    /// Whether a cleaned literal span maps to one exact raw known form,
-    /// including any removed controls inside the span. A literal that only
-    /// exists after cleanup, or one whose cleaned occurrence came from a
-    /// different raw region, is not proven.
-    fn raw_range_proven(
-        &self,
-        raw: &str,
-        runs: &[(usize, usize, usize)],
-        start: usize,
-        end: usize,
-    ) -> bool {
-        if start >= end {
-            return false;
-        }
-        let first = runs.partition_point(|(clean_start, _, len)| clean_start + len <= start);
-        let Some(&(clean_start, raw_start, len)) = runs.get(first) else {
-            return false;
-        };
-        if start < clean_start || start >= clean_start + len {
-            return false;
-        }
-        let raw_from = raw_start + (start - clean_start);
-        let last = runs.partition_point(|(clean_start, _, len)| clean_start + len < end);
-        let Some(&(last_clean, last_raw, last_len)) = runs.get(last) else {
-            return false;
-        };
-        if end > last_clean + last_len {
-            return false;
-        }
-        let raw_to = last_raw + (end - last_clean);
-        self.values
-            .iter()
-            .any(|form| form == &raw[raw_from..raw_to])
-    }
-
-    fn folded_secret(&self, text: &str, clean: &str) -> bool {
+    fn folded_secret(&self, text: &str, clean: &str, folded_clean: &str) -> bool {
         if self.pattern_hit(text, clean) {
             return true;
         }
         let folded = fold_whitespace(text);
-        let folded_clean = fold_whitespace(clean);
-        if self.redactor.patterns_match(&folded) || self.redactor.patterns_match(&folded_clean) {
+        if crate::redact::patterns_match_unmasked(&folded)
+            || crate::redact::patterns_match_unmasked(folded_clean)
+        {
             return true;
         }
-        self.values.iter().any(|value| {
+        self.secrets.values().iter().any(|value| {
             if text.contains(value) || clean.contains(value) {
                 return true;
             }
@@ -215,98 +155,107 @@ impl SummaryMask {
         })
     }
 
-    pub(crate) fn contains_known(&self, text: &str) -> bool {
-        self.values.iter().any(|value| text.contains(value))
-    }
-
     pub(crate) fn pattern_hit(&self, raw: &str, source: &str) -> bool {
-        self.redactor.patterns_match(raw)
-            || self.redactor.patterns_match(&crate::prose::clean(raw))
-            || self.redactor.patterns_match(source)
+        crate::redact::patterns_match_unmasked(raw)
+            || crate::redact::patterns_match_unmasked(&crate::prose::clean(raw))
+            || crate::redact::patterns_match_unmasked(source)
     }
 
     fn withheld(&self, len: usize) -> String {
         for safe in ['#', '*', '~', '='] {
-            if !self.values.iter().any(|value| value.contains(safe)) {
+            if !self.secrets.values().iter().any(|value| value.contains(safe)) {
                 return safe.to_string().repeat(len);
             }
         }
         String::new()
     }
 
-    /// A stored row whose untouched text still carries the legacy marker
-    /// cannot prove redaction ordering once projection can consume part of
-    /// it, so both page and owner goal withhold it.
+    /// A stored row whose untouched text carries `[REDACTED]` abutting a token
+    /// character cannot prove redaction ordering once projection can consume
+    /// part of it, so both page and owner goal withhold it. Standalone
+    /// `[REDACTED]` (the normal output of `redact_native`) stays allowed.
     pub(crate) fn marker_hit(&self, raw: &str, source: &str) -> bool {
-        raw.contains(crate::redact::REDACTED) || source.contains(crate::redact::REDACTED)
+        has_abutting_marker(raw) || (source != raw && has_abutting_marker(source))
     }
 
-    /// A same-byte-length row with every known span replaced, so slicing can
-    /// never split a known value and logical source offsets do not move.
-    pub(crate) fn mask_row(&self, raw: &str, source: &str) -> String {
-        if self.pattern_hit(raw, source) || self.marker_hit(raw, source) {
-            return self.withheld(source.len());
+    /// A same-byte-length row with every known and pattern secret span
+    /// replaced in-place, preserving surrounding context and logical offsets.
+    pub(crate) fn mask_row(&self, raw: &str, normalized: &str) -> String {
+        if self.marker_hit(raw, normalized) {
+            return self.withheld(normalized.len());
         }
-        let text = source;
-        let spans = self.spans(text);
-        let mut masked = String::with_capacity(text.len());
+        let Some(mut all) = collect_row_spans(&self.secrets, normalized) else {
+            return self.withheld(normalized.len());
+        };
+        let (clean, runs) = crate::prose::clean_runs(normalized);
+        if clean != normalized {
+            let Some(clean_spans) = collect_row_spans(&self.secrets, &clean) else {
+                return self.withheld(normalized.len());
+            };
+            for (cs, ce) in clean_spans {
+                let Some(mapped) = crate::prose::map_clean_range(&runs, cs, ce) else {
+                    return self.withheld(normalized.len());
+                };
+                all.push((mapped.start, mapped.end));
+            }
+        }
+        let spans = crate::redact::union_spans(all, true);
+        let mut masked = String::with_capacity(normalized.len());
         let mut at = 0;
         for (start, end) in spans {
-            masked.push_str(&text[at..start]);
+            masked.push_str(&normalized[at..start]);
             masked.push_str(&replacement(end - start));
             at = end;
         }
-        masked.push_str(&text[at..]);
-        if self.redactor.redact(Some(&masked)).text != masked || self.contains_known(&masked) {
-            // A pattern-only match or marker-collision residual remains
-            // outside the known-value spans. Withhold the whole row.
-            return self.withheld(text.len());
+        masked.push_str(&normalized[at..]);
+        let residual = |s: &str| {
+            self.secrets.contains_known(s) || crate::redact::patterns_match_unmasked(s)
+        };
+        let clean_masked = crate::prose::clean(&masked);
+        if residual(&masked) || (clean_masked != masked && residual(&clean_masked)) {
+            return self.withheld(normalized.len());
         }
         masked
     }
 
+    #[cfg(test)]
     pub(crate) fn spans(&self, text: &str) -> Vec<(usize, usize)> {
-        let Some(mut spans) = self.known_intervals(text) else {
+        let Some(spans) = self.secrets.find_known_spans(text, Some(MASK_SPANS_LIMIT)) else {
             return vec![(0, text.len())];
         };
-        spans.sort_by(|(a_start, a_end), (b_start, b_end)| {
-            a_start.cmp(b_start).then(b_end.cmp(a_end))
-        });
-        let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (start, end) in spans {
-            match merged.last_mut() {
-                Some((_, previous_end)) if start <= *previous_end => {
-                    *previous_end = (*previous_end).max(end);
-                }
-                _ => merged.push((start, end)),
-            }
-        }
-        merged
+        crate::redact::union_spans(spans, true)
     }
+}
 
-    /// Every known-value occurrence, self-overlaps included. None when the
-    /// bounded interval count is exhausted, so callers fail closed.
-    fn known_intervals(&self, text: &str) -> Option<Vec<(usize, usize)>> {
-        let mut spans = Vec::new();
-        for value in &self.values {
-            if value.is_empty() {
-                continue;
-            }
-            let mut at = 0;
-            while at < text.len() {
-                let Some(found) = text[at..].find(value) else {
-                    break;
-                };
-                let start = at + found;
-                spans.push((start, start + value.len()));
-                if spans.len() > MASK_SPANS_LIMIT {
-                    return None;
-                }
-                at = start + text[start..].chars().next().map_or(1, char::len_utf8);
-            }
+fn collect_row_spans(secrets: &SecretSet, text: &str) -> Option<Vec<(usize, usize)>> {
+    let mut spans = secrets.find_known_spans(text, Some(MASK_SPANS_LIMIT))?;
+    let matches = crate::redact::find_pattern_matches(text).ok()?;
+    for m in matches {
+        if text[m.secret.0..m.secret.1].trim() != REDACTED {
+            spans.push(m.secret);
         }
-        Some(spans)
     }
+    Some(spans)
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b':' | b'/' | b'+' | b'.')
+}
+
+fn has_abutting_marker(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while let Some(found) = text[at..].find(REDACTED) {
+        let start = at + found;
+        let end = start + REDACTED.len();
+        let before = start > 0 && is_token_byte(bytes[start - 1]);
+        let after = end < bytes.len() && is_token_byte(bytes[end]);
+        if before || after {
+            return true;
+        }
+        at = end;
+    }
+    false
 }
 
 /// The TypeScript `oneLine` fold: JavaScript whitespace runs become one
@@ -329,13 +278,13 @@ fn fold_whitespace(text: &str) -> String {
 }
 
 fn replacement(bytes: usize) -> String {
-    if bytes >= REDACTED_MARKER.len() {
+    if bytes >= REDACTED.len() {
         let mut marker = String::with_capacity(bytes);
-        marker.push_str(REDACTED_MARKER);
-        marker.push_str(&" ".repeat(bytes - REDACTED_MARKER.len()));
+        marker.push_str(REDACTED);
+        marker.push_str(&" ".repeat(bytes - REDACTED.len()));
         marker
     } else {
-        REDACTED_MARKER[..bytes].to_owned()
+        REDACTED[..bytes].to_owned()
     }
 }
 
@@ -551,7 +500,10 @@ impl SummarySnapshot {
         let Some(normalized) = self.normalized(&row) else {
             return Ok(None);
         };
-        if mask.pattern_hit(&row.text, &normalized) || mask.marker_hit(&row.text, &normalized) {
+        if normalized.trim() == REDACTED
+            || mask.pattern_hit(&row.text, &normalized)
+            || mask.marker_hit(&row.text, &normalized)
+        {
             return Ok(None);
         }
         Ok(Some(normalized))
@@ -1437,8 +1389,11 @@ mod tests {
         );
         let withheld = pattern.mask_row(&row, &row);
         assert_eq!(withheld.len(), row.len());
+        assert!(withheld.starts_with("before "), "{withheld}");
+        assert!(withheld.ends_with(" after"), "{withheld}");
         assert!(!withheld.contains("PRIVATE"), "{withheld}");
-        assert!(withheld.chars().all(|ch| ch == '#'), "{withheld}");
+        assert!(!withheld.contains("aaaaaaaaaa"), "{withheld}");
+        assert!(withheld.contains("[REDACTED]"), "{withheld}");
     }
 
     #[tokio::test]

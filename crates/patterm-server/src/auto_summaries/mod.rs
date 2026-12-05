@@ -32,11 +32,6 @@ impl Setting for AutoSummarySettings {
     const CHANGES: &'static [ChangeTopic] = &[ChangeTopic::Settings];
 }
 
-/// Monotonic per-setting save stamp, bumped by every successful save, even
-/// one that keeps the same value. It is small, auto-summary-specific state in
-/// the settings table, not a schema or generic settings change.
-const SAVE_STAMP: &str = "auto_summaries.revision.v1";
-
 /// The setting as stored. A value that no longer reads, or no longer
 /// passes the checks, reads as the defaults, as the TypeScript schema's
 /// parse did.
@@ -69,6 +64,13 @@ pub async fn status(app: &App) -> AppResult<AutoSummaryStatus> {
     })
 }
 
+pub(super) fn provider_reason(provider: SummaryProvider) -> String {
+    format!(
+        "{} was not discovered. Install it and sign in with its native CLI.",
+        provider.label()
+    )
+}
+
 /// Whether discovery found a provider's CLI, read on `executor`.
 async fn availability<'e, E: SqliteExecutor<'e>>(
     executor: E,
@@ -80,12 +82,7 @@ async fn availability<'e, E: SqliteExecutor<'e>>(
     Ok(SummaryProviderStatus {
         provider,
         available,
-        reason: (!available).then(|| {
-            format!(
-                "{} was not discovered. Install it and sign in with its native CLI.",
-                provider.label()
-            )
-        }),
+        reason: (!available).then(|| provider_reason(provider)),
     })
 }
 
@@ -129,22 +126,10 @@ pub async fn update(
             .await?
             .rows_affected()
             > 0;
-    // TypeScript invalidates in-flight results on every successful save,
-    // including one that leaves the value identical.
-    let current = settings::read_raw_in(&mut tx, SAVE_STAMP).await?;
-    let next = match current {
-        Some(value) => value
-            .parse::<i64>()
-            .ok()
-            .and_then(|stamp| stamp.checked_add(1))
-            .ok_or_else(stamp_invalid)?,
-        None => 1,
-    };
-    settings::write_raw_in(&mut tx, SAVE_STAMP, &next.to_string()).await?;
     tx.commit().await?;
     let saved = after;
-    settings::announce_change(app, &before, &saved).await;
     app.auto_summaries.settings_changed();
+    settings::announce_change(app, &before, &saved).await;
     if titles_cleared {
         events::dispatch(
             app,
@@ -213,33 +198,15 @@ fn merged(
     base.merge(patch).validated()
 }
 
-fn refused(message: String) -> AppError {
+pub(super) fn refused(message: impl Into<String>) -> AppError {
     AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }
 
-/// The validated setting and its save stamp, captured before a provider call
+/// The validated setting and its save epoch, captured before a provider call
 /// so a later save can be detected even when the value is unchanged.
-pub async fn settings_with_stamp(
-    db: &Database,
-) -> AppResult<(AutoSummarySettings, Option<String>)> {
-    let (stored, stamp) = stored_settings(db.read()).await?;
-    Ok((decode(stored), stamp))
-}
-
-/// Both rows in one statement, so a concurrent save cannot pair a value with
-/// another save's stamp.
-async fn stored_settings<'e, E: SqliteExecutor<'e>>(
-    executor: E,
-) -> AppResult<(Option<String>, Option<String>)> {
-    Ok(sqlx::query_as(
-        "select (select value from settings where key = ?),
-          (select value from settings where key = ?)",
-    )
-    .bind(AutoSummarySettings::KEY)
-    .bind(SAVE_STAMP)
-    .fetch_optional(executor)
-    .await?
-    .unwrap_or((None, None)))
+pub async fn settings_with_stamp(app: &App) -> AppResult<(AutoSummarySettings, Option<String>)> {
+    let stamp = app.auto_summaries.settings_stamp();
+    Ok((settings(&app.db).await?, Some(stamp)))
 }
 
 /// Admits one prepared result inside a whole history job: fresh history
@@ -255,31 +222,32 @@ pub(crate) async fn admit(
     let Some(result) = admission.take_result() else {
         return Ok(unchanged());
     };
-    if admission.cancelled() {
+    if admission.cancellation.is_cancelled() {
         return Ok(unchanged());
     }
-    let (stored, stamp) = stored_settings(app.db.read()).await?;
-    if !same_settings(&decode(stored), stamp.as_deref(), admission) || admission.cancelled() {
+    let current_settings = settings(&app.db).await?;
+    if !same_settings(app, &current_settings, admission) || admission.cancellation.is_cancelled() {
         return Ok(unchanged());
     }
 
     // Fresh history first, then release the WAL snapshot before APP writes.
+    let facts = &admission.facts;
     let summary = history::AutoSummaryHistory::new(history);
     let identity = patterm_history::SummaryIdentity {
-        project_id: admission.project_id(),
-        provider: admission.provider(),
-        session_id: admission.session_id(),
-        resume_id: admission.resume_id(),
+        project_id: &facts.project_id,
+        provider: &facts.source.provider,
+        session_id: &facts.session_id,
+        resume_id: facts.resume_id.as_deref(),
     };
     let coverage = {
         let mut snapshot = summary.snapshot().await?;
         match snapshot
             .revalidate_consumed(
-                admission.project_id(),
+                &facts.project_id,
                 &identity,
-                admission.source(),
-                admission.cursor(),
-                admission.origin(),
+                &facts.source,
+                &facts.cursor,
+                &facts.origin,
             )
             .await?
         {
@@ -287,7 +255,7 @@ pub(crate) async fn admit(
             None => return Ok(unchanged()),
         }
     };
-    if admission.cancelled() {
+    if admission.cancellation.is_cancelled() {
         return Ok(unchanged());
     }
 
@@ -295,12 +263,11 @@ pub(crate) async fn admit(
     let mut tx = app.db.begin().await?;
     // Settings can be saved again while the job waits. Re-read inside the
     // writer so the comparison is against the row this commit keeps.
-    let (stored, stamp) = stored_settings(&mut *tx).await?;
-    let settings = decode(stored);
-    if !same_settings(&settings, stamp.as_deref(), admission) || admission.cancelled() {
+    let settings = decode(settings::read_raw_in(&mut tx, AutoSummarySettings::KEY).await?);
+    if !same_settings(app, &settings, admission) || admission.cancellation.is_cancelled() {
         return Ok(unchanged());
     }
-    if !eligible(&mut tx, admission).await? || admission.cancelled() {
+    if !eligible(&mut tx, admission).await? || admission.cancellation.is_cancelled() {
         return Ok(unchanged());
     }
 
@@ -308,24 +275,22 @@ pub(crate) async fn admit(
     // beside it. No provider call is in flight and no lock spans one.
     let known = app.secrets.known_values_in(&mut tx).await?;
     let mask = SummaryMask::new(&known);
-    let mut result = result;
-    let raw_summary = result.summary.clone();
-    let raw_title = result.title.clone();
-    let raw_status = result.status.clone();
-    summary.shape_result(&mut result, &mask)?;
-    let Some(memory) = result.memory.clone() else {
-        return Err(no_recap());
-    };
-    let recap = serde_json::to_string(&memory)
-        .map_err(|_| AppError::msg("Summary memory could not be stored."))?;
-    let visible = visible_summary(&raw_summary, &mask);
+    let visible = visible_summary(&result.summary, &mask);
     if visible.is_empty() {
         return Err(empty_summary());
     }
-    let status = raw_status
+    let Some(mut memory) = result.memory else {
+        return Err(no_recap());
+    };
+    history::shape_memory(&mut memory, &mask);
+    let recap = serde_json::to_string(&memory)
+        .map_err(|_| AppError::msg("Summary memory could not be stored."))?;
+    let status = result
+        .status
         .as_deref()
         .and_then(|text| mask.visible_line(text, 120));
-    let title = raw_title
+    let title = result
+        .title
         .as_deref()
         .and_then(|text| mask.visible_line(text, 80));
     // The update's WHERE is the stale/paused/revision CAS; no extra read.
@@ -336,18 +301,18 @@ pub(crate) async fn admit(
          where project_id = ? and provider = ? and native_id = ? and revision = ?
           and stale = 0 and paused = 0",
     )
-    .bind(admission.cursor().position)
-    .bind(admission.cursor().byte_offset)
-    .bind(&admission.cursor().prefix_hash)
-    .bind(&admission.cursor().message_hash)
+    .bind(facts.cursor.position)
+    .bind(facts.cursor.byte_offset)
+    .bind(&facts.cursor.prefix_hash)
+    .bind(&facts.cursor.message_hash)
     .bind(&recap)
     .bind(&now)
-    .bind(admission.cursor().position)
-    .bind(admission.cursor().byte_offset)
-    .bind(admission.project_id())
-    .bind(admission.provider())
-    .bind(&admission.source().native_id)
-    .bind(admission.revision())
+    .bind(facts.cursor.position)
+    .bind(facts.cursor.byte_offset)
+    .bind(&facts.project_id)
+    .bind(&facts.source.provider)
+    .bind(&facts.source.native_id)
+    .bind(facts.revision)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -355,9 +320,6 @@ pub(crate) async fn admit(
         return Ok(unchanged());
     }
     let (admitted, visible_changed, titled) = if matches!(coverage, history::Coverage::CatchingUp) {
-        if !admission.claim_commit() {
-            return Err(cancelled());
-        }
         (true, false, false)
     } else {
         sqlx::query(
@@ -371,7 +333,7 @@ pub(crate) async fn admit(
         .bind(settings.provider.as_str())
         .bind(settings.models.of(settings.provider))
         .bind(coverage.as_str())
-        .bind(admission.process_id())
+        .bind(&facts.process_id)
         .execute(&mut *tx)
         .await?;
         let titled = if settings.titles {
@@ -382,7 +344,7 @@ pub(crate) async fn admit(
                          where id = ? and auto_title is not ?",
                     )
                     .bind(title)
-                    .bind(admission.session_id())
+                    .bind(&facts.session_id)
                     .bind(title)
                     .execute(&mut *tx)
                     .await?
@@ -394,11 +356,11 @@ pub(crate) async fn admit(
         } else {
             false
         };
-        if !admission.claim_commit() {
-            return Err(cancelled());
-        }
         (true, true, titled)
     };
+    if !admission.cancellation.claim_commit() {
+        return Ok(unchanged());
+    }
     tx.commit().await?;
 
     if admitted {
@@ -427,14 +389,6 @@ pub(crate) async fn admit(
     }))
 }
 
-fn stamp_invalid() -> AppError {
-    AppError::msg("Summary settings save stamp is invalid.")
-}
-
-fn cancelled() -> AppError {
-    AppError::msg("Summary cancelled.")
-}
-
 fn no_recap() -> AppError {
     AppError::msg("Summary returned no internal recap.")
 }
@@ -444,11 +398,14 @@ fn empty_summary() -> AppError {
 }
 
 fn same_settings(
+    app: &App,
     settings: &AutoSummarySettings,
-    stamp: Option<&str>,
     admission: &history::SummaryAdmission,
 ) -> bool {
-    settings.enabled && settings == admission.settings() && admission.settings_stamp() == stamp
+    let stamp = app.auto_summaries.settings_stamp();
+    settings.enabled
+        && *settings == admission.facts.settings
+        && admission.facts.settings_stamp.as_deref() == Some(stamp.as_str())
 }
 
 /// The exact thread scope from the TypeScript eligible query, plus the
@@ -459,6 +416,7 @@ async fn eligible(
     tx: &mut SqliteConnection,
     admission: &history::SummaryAdmission,
 ) -> AppResult<bool> {
+    let facts = &admission.facts;
     let found: Option<i64> = sqlx::query_scalar(
         "select 1 from processes p join sessions s on s.process_id = p.id
          where p.id = ? and p.project_id = ? and s.project_id = p.project_id
@@ -476,18 +434,17 @@ async fn eligible(
                and (newer.started_at > s.started_at
                  or (newer.started_at = s.started_at and newer.rowid > s.rowid)))",
     )
-    .bind(admission.process_id())
-    .bind(admission.project_id())
-    .bind(admission.session_id())
-    .bind(admission.resume_id())
-    .bind(admission.harness())
+    .bind(&facts.process_id)
+    .bind(&facts.project_id)
+    .bind(&facts.session_id)
+    .bind(facts.resume_id.as_deref())
+    .bind(&facts.source.provider)
     .fetch_optional(tx)
     .await?;
     Ok(found.is_some())
 }
 
-/// The TypeScript visible summary shape: shape the original, keep its last
-/// hundred lines, then apply one final bounded shape to the trimmed tail.
+/// Masks and bounds the visible summary once, then keeps its trimmed last 100 lines.
 fn visible_summary(text: &str, mask: &SummaryMask) -> String {
     let shaped = mask.shape(text, 600);
     let lines: Vec<&str> = shaped.split('\n').collect();
@@ -496,7 +453,7 @@ fn visible_summary(text: &str, mask: &SummaryMask) -> String {
     } else {
         shaped
     };
-    mask.shape(tail.trim(), 600)
+    tail.trim().to_owned()
 }
 
 /// A session's recap from its process's columns, when it has one.

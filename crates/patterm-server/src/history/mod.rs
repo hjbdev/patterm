@@ -131,13 +131,14 @@ impl HistoryService {
             }
         }));
         let woken = semantic.clone();
+        let summaries_wake = app.auto_summaries.waker();
         let (queue, worker) = ImportQueue::start(
             app,
             history.clone(),
             Arc::new(move |action, _result| {
                 if !matches!(action, Action::AdmitAlert(_) | Action::AdmitSummary(_)) {
                     woken.wake();
-                    crate::auto_summaries::service::history_changed();
+                    summaries_wake.notify_one();
                 }
             }),
         );

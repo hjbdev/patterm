@@ -83,9 +83,8 @@ static PATTERNS: LazyLock<Vec<(Regex, bool)>> = LazyLock::new(|| {
     .collect()
 });
 
-/// The byte range a pattern actually masks. Prefix-preserving patterns keep
-/// group 1 and group 2 and replace the text between them; other patterns
-/// replace their first capture, or the whole match when they have none.
+pub(crate) const MASK_SPANS_LIMIT: usize = 4_096;
+
 fn secret_bounds(
     captures: &Captures<'_>,
     keeps: bool,
@@ -105,25 +104,207 @@ fn secret_bounds(
     (start, end)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PatternMatch {
+    pub whole: (usize, usize),
+    pub secret: (usize, usize),
+}
+
+/// Every applicable pattern match in `text` with its full match and
+/// confidential interior bounds.
+pub(crate) fn find_pattern_matches(text: &str) -> Result<Vec<PatternMatch>, ()> {
+    let mut matches = Vec::new();
+    for (pattern, keeps) in PATTERNS.iter() {
+        for captures in pattern.captures_iter(text) {
+            let captures = captures.map_err(|_| ())?;
+            let Some(whole) = captures.get(0) else {
+                continue;
+            };
+            let secret = secret_bounds(&captures, *keeps, whole.start(), whole.end());
+            if secret.0 < secret.1 {
+                matches.push(PatternMatch {
+                    whole: (whole.start(), whole.end()),
+                    secret,
+                });
+            }
+        }
+    }
+    Ok(matches)
+}
+
+/// Whether any pattern match still carries a secret that is not already the
+/// `[REDACTED]` placeholder.
+pub(crate) fn patterns_match_unmasked(text: &str) -> bool {
+    let Ok(matches) = find_pattern_matches(text) else {
+        return true;
+    };
+    matches
+        .into_iter()
+        .any(|m| text[m.secret.0..m.secret.1].trim() != REDACTED)
+}
+
+/// Unions half-open byte intervals. When `merge_touching` is true, adjacent
+/// intervals `(a, b)` and `(b, c)` are merged; when false, only overlapping
+/// intervals (`next.0 < cur.1`) are merged.
+pub(crate) fn union_spans(
+    mut spans: Vec<(usize, usize)>,
+    merge_touching: bool,
+) -> Vec<(usize, usize)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if start >= end {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((_, prev_end))
+                if if merge_touching {
+                    start <= *prev_end
+                } else {
+                    start < *prev_end
+                } =>
+            {
+                *prev_end = (*prev_end).max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Redacted {
     pub text: String,
     pub count: i64,
 }
 
+/// Lock-free set of known secret literals, deduplicated and ordered longest
+/// first by UTF-16 length.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SecretSet {
+    values: Vec<String>,
+}
+
+impl SecretSet {
+    pub(crate) fn new(values: &[String]) -> Self {
+        let mut next: Vec<String> = Vec::new();
+        for value in values.iter().filter(|v| !v.is_empty()) {
+            if !next.contains(value) {
+                next.push(value.clone());
+            }
+        }
+        next.sort_by_key(|value| std::cmp::Reverse(js::len16(value)));
+        Self { values: next }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub(crate) fn values(&self) -> &[String] {
+        &self.values
+    }
+
+    pub(crate) fn contains(&self, value: &str) -> bool {
+        self.values.iter().any(|known| known == value)
+    }
+
+    pub(crate) fn contains_known(&self, text: &str) -> bool {
+        self.values.iter().any(|value| text.contains(value.as_str()))
+    }
+
+    /// Finds every occurrence of every known value in `text` (including
+    /// self-overlaps). Returns `None` if `limit` is exceeded.
+    pub(crate) fn find_known_spans(
+        &self,
+        text: &str,
+        limit: Option<usize>,
+    ) -> Option<Vec<(usize, usize)>> {
+        let mut spans = Vec::new();
+        for value in &self.values {
+            let mut at = 0;
+            while at < text.len() {
+                let Some(found) = text[at..].find(value.as_str()) else {
+                    break;
+                };
+                let start = at + found;
+                spans.push((start, start + value.len()));
+                if let Some(max) = limit
+                    && spans.len() > max
+                {
+                    return None;
+                }
+                at = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        Some(spans)
+    }
+
+    /// Whether any two known spans strictly cross each other (`start < maximal_end < end`).
+    /// Nested, equal, and touching-adjacent spans do not count as crossing.
+    pub(crate) fn crosses_known(&self, text: &str) -> bool {
+        let Some(mut spans) = self.find_known_spans(text, Some(MASK_SPANS_LIMIT)) else {
+            return true;
+        };
+        spans.sort_by(|(a_start, a_end), (b_start, b_end)| {
+            a_start.cmp(b_start).then(b_end.cmp(a_end))
+        });
+        let mut maximal_end = 0;
+        for (start, end) in spans {
+            if start < maximal_end && end > maximal_end {
+                return true;
+            }
+            maximal_end = maximal_end.max(end);
+        }
+        false
+    }
+
+    /// Plans and unions all known spans before replacing, then applies
+    /// credential patterns.
+    pub(crate) fn redact(&self, input: &str) -> Redacted {
+        let (text, count) = if self.values.is_empty() {
+            (input.to_owned(), 0)
+        } else {
+            let spans = union_spans(
+                self.find_known_spans(input, None).unwrap_or_default(),
+                false,
+            );
+            if spans.is_empty() {
+                (input.to_owned(), 0)
+            } else {
+                let mut out = String::with_capacity(input.len());
+                let mut at = 0;
+                for &(start, end) in &spans {
+                    out.push_str(&input[at..start]);
+                    out.push_str(REDACTED);
+                    at = end;
+                }
+                out.push_str(&input[at..]);
+                (out, spans.len() as i64)
+            }
+        };
+        match apply_patterns(text, count) {
+            Ok((text, count)) => Redacted { text, count },
+            Err(count) => Redacted {
+                text: REDACTED.to_owned(),
+                count,
+            },
+        }
+    }
+}
+
 /// Stored agent secrets, masked before the patterns run. The revision moves
 /// whenever they change, which invalidates comparisons made with old ones.
 #[derive(Debug, Default)]
 pub struct Redactor {
-    known: std::sync::RwLock<Vec<String>>,
+    known: std::sync::RwLock<SecretSet>,
     revision: AtomicU64,
 }
 
 impl Redactor {
     /// Replaces the stored secret values, longest first.
     pub fn use_known_values(&self, values: &[String]) {
-        let mut next: Vec<String> = values.iter().filter(|v| !v.is_empty()).cloned().collect();
-        next.sort_by_key(|value| std::cmp::Reverse(js::len16(value)));
+        let next = SecretSet::new(values);
         let mut known = self
             .known
             .write()
@@ -138,96 +319,11 @@ impl Redactor {
         self.revision.load(Ordering::Relaxed)
     }
 
-    /// Whether any pattern matches without consulting known values. Used
-    /// before known substitution, which can otherwise hide a credential.
-    pub(crate) fn patterns_match(&self, text: &str) -> bool {
-        PATTERNS
-            .iter()
-            .any(|(pattern, _)| pattern.is_match(text).unwrap_or(true))
-    }
-
-    /// Whether any match still carries a secret that is not already the fixed
-    /// placeholder. A prefix-preserving pattern keeps its structural groups,
-    /// so a masked match has the placeholder between them. A slice that is
-    /// exactly `[REDACTED]` is an ordinary masked credential, not a residual.
-    fn patterns_match_unmasked(&self, text: &str) -> bool {
-        let Ok(spans) = pattern_spans(text) else {
-            return true;
-        };
-        spans
-            .into_iter()
-            .any(|(start, end)| text[start..end].trim() != REDACTED)
-    }
-
-    fn known(&self) -> std::sync::RwLockReadGuard<'_, Vec<String>> {
+    fn known(&self) -> SecretSet {
         self.known
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Whether a known value overlaps a pattern match in a way that would
-    /// break the match or leave part of a credential behind once the value is
-    /// replaced. A known value that is exactly the whole secret portion is
-    /// safe: the normal mask still produces one placeholder in its place.
-    /// This also covers prefix-preserving patterns, whose structural prefix a
-    /// known value can disrupt.
-    pub(crate) fn patterns_overlap_known(&self, text: &str) -> bool {
-        let known = self.known();
-        if known.is_empty() {
-            return false;
-        }
-        let mut spans = Vec::new();
-        for value in known.iter() {
-            spans.extend(known_spans(text, value));
-            if spans.len() > 4_096 {
-                // Too much overlap to reason about cheaply: withhold.
-                return true;
-            }
-        }
-        if spans.is_empty() {
-            return false;
-        }
-        let Ok(matches) = pattern_match_spans(text) else {
-            return true;
-        };
-        for (whole_start, whole_end, secret_start, secret_end) in matches {
-            for &(start, end) in &spans {
-                if start >= whole_end || whole_start >= end {
-                    continue;
-                }
-                if start == secret_start && end == secret_end {
-                    continue;
-                }
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Whether every cleaned confidential capture maps back to one contiguous
-    /// raw run and exactly matches a raw pattern secret there. A capture joined
-    /// by removed ANSI/CONTROL bytes, or backed only by a same-valued match
-    /// elsewhere, is not proven.
-    fn clean_preserves_captures(&self, raw: &str, clean: &str) -> bool {
-        let (mapped, runs) = crate::prose::clean_runs(raw);
-        if mapped != clean {
-            return false;
-        }
-        let Ok(raw_spans) = pattern_spans(raw) else {
-            return false;
-        };
-        let Ok(clean_spans) = pattern_spans(clean) else {
-            return false;
-        };
-        for (start, end) in clean_spans {
-            let Some((raw_start, raw_end)) = map_clean_span(&runs, start, end) else {
-                return false;
-            };
-            if !raw_spans.contains(&(raw_start, raw_end)) {
-                return false;
-            }
-        }
-        true
+            .clone()
     }
 
     /// Native import redaction. Before known values can break a credential
@@ -235,8 +331,6 @@ impl Redactor {
     /// withheld whole when a known value would break a pattern, when cleanup
     /// adds or lengthens a credential capture the raw text did not expose, or
     /// when any unmasked credential span remains after normal redaction.
-    /// Ordinary pattern-only redaction, including preserved named/bearer
-    /// prefixes, is unchanged.
     pub(crate) fn redact_native(&self, input: Option<&str>, cap: usize) -> Redacted {
         let Some(raw) = input else {
             return self.redact_and_cap(None, cap);
@@ -245,17 +339,21 @@ impl Redactor {
             text: REDACTED.to_owned(),
             count: 1,
         };
-        let clean = crate::prose::clean(raw);
-        if self.patterns_overlap_known(raw) || self.patterns_overlap_known(&clean) {
+        let secrets = self.known();
+        let (clean, runs) = crate::prose::clean_runs(raw);
+        let clean_differs = clean != raw;
+        if patterns_overlap_known(&secrets, raw)
+            || (clean_differs && patterns_overlap_known(&secrets, &clean))
+        {
             return withheld();
         }
-        if clean != raw && !self.clean_preserves_captures(raw, &clean) {
+        if clean_differs && !clean_preserves_captures(raw, &clean, &runs) {
             return withheld();
         }
         let redacted = self.redact_and_cap(Some(raw), cap);
         let rendered_clean = crate::prose::clean(&redacted.text);
-        if self.patterns_match_unmasked(&redacted.text)
-            || self.patterns_match_unmasked(&rendered_clean)
+        if patterns_match_unmasked(&redacted.text)
+            || (rendered_clean != redacted.text && patterns_match_unmasked(&rendered_clean))
         {
             return Redacted {
                 text: REDACTED.to_owned(),
@@ -266,22 +364,7 @@ impl Redactor {
     }
 
     pub(crate) fn redact(&self, input: Option<&str>) -> Redacted {
-        let mut text = input.unwrap_or_default().to_owned();
-        let mut count = 0;
-        for value in self.known().iter() {
-            if !text.contains(value.as_str()) {
-                continue;
-            }
-            count += text.matches(value.as_str()).count() as i64;
-            text = text.replace(value.as_str(), REDACTED);
-        }
-        match apply_patterns(text, count) {
-            Ok((text, count)) => Redacted { text, count },
-            Err(count) => Redacted {
-                text: REDACTED.to_owned(),
-                count,
-            },
-        }
+        self.known().redact(input.unwrap_or_default())
     }
 
     /// Text cut to `cap` UTF-16 units after redaction.
@@ -348,35 +431,20 @@ impl Redactor {
         if input.is_empty() {
             return Some(String::new());
         }
-        let pattern_spans = match pattern_spans(input) {
-            Ok(spans) => spans,
+        let secrets = self.known();
+        let mut spans: Vec<(usize, usize)> = match find_pattern_matches(input) {
+            Ok(matches) => matches.into_iter().map(|m| m.secret).collect(),
             Err(()) => return Some(REDACTED.to_owned()),
         };
-        // Do not hold the known-values read guard while the planner runs.
-        let merged = {
-            let known = self.known();
-            let mut spans = pattern_spans;
-            for value in known.iter() {
-                spans.extend(known_spans(input, value));
-            }
-            if min_suffix > 0
-                && let Some(suffix) = terminal_prefix(input, &known, min_suffix)
-            {
-                spans.push(suffix);
-            }
-            spans.sort_unstable();
-            let mut merged: Vec<(usize, usize)> = Vec::new();
-            for (start, end) in spans {
-                if let Some(last) = merged.last_mut()
-                    && start < last.1
-                {
-                    last.1 = last.1.max(end);
-                } else {
-                    merged.push((start, end));
-                }
-            }
-            merged
-        };
+        if let Some(known_spans) = secrets.find_known_spans(input, None) {
+            spans.extend(known_spans);
+        }
+        if min_suffix > 0
+            && let Some(suffix) = terminal_prefix(input, secrets.values(), min_suffix)
+        {
+            spans.push(suffix);
+        }
+        let merged = union_spans(spans, false);
         let mut text = String::new();
         let mut cursor = 0;
         for (start, end) in merged {
@@ -405,8 +473,59 @@ impl Redactor {
         if known.is_empty() {
             return value.clone();
         }
-        mask(value, &known)
+        mask(value, known.values())
     }
+}
+
+fn patterns_overlap_known(secrets: &SecretSet, text: &str) -> bool {
+    if secrets.is_empty() {
+        return false;
+    }
+    let Some(spans) = secrets.find_known_spans(text, Some(MASK_SPANS_LIMIT)) else {
+        return true;
+    };
+    if spans.is_empty() {
+        return false;
+    }
+    let Ok(matches) = find_pattern_matches(text) else {
+        return true;
+    };
+    for m in matches {
+        for &(start, end) in &spans {
+            if start >= m.whole.1 || m.whole.0 >= end {
+                continue;
+            }
+            if (start, end) == m.secret {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether every cleaned confidential capture maps back to one contiguous raw
+/// run and exactly matches a raw pattern secret there.
+fn clean_preserves_captures(
+    raw: &str,
+    clean: &str,
+    runs: &[crate::prose::CleanRun],
+) -> bool {
+    let Ok(raw_matches) = find_pattern_matches(raw) else {
+        return false;
+    };
+    let Ok(clean_matches) = find_pattern_matches(clean) else {
+        return false;
+    };
+    clean_matches.into_iter().all(|m| {
+        crate::prose::map_clean_range(runs, m.secret.0, m.secret.1)
+            .is_some_and(|mapped| {
+                mapped.contiguous
+                    && raw_matches
+                        .iter()
+                        .any(|raw_m| raw_m.secret == (mapped.start, mapped.end))
+            })
+    })
 }
 
 /// The existing pattern pass, shared by ordinary redaction and stored-title
@@ -435,66 +554,6 @@ fn apply_patterns(mut text: String, mut count: i64) -> Result<(String, i64), i64
     Ok((text, count))
 }
 
-/// The confidential interior of every applicable pattern on the raw title.
-/// Capture groups 1 and 2 are the preserved prefix and suffix. A pattern
-/// error withholds the whole field, as the ordinary redactor does.
-fn pattern_spans(input: &str) -> Result<Vec<(usize, usize)>, ()> {
-    let mut spans = Vec::new();
-    for (pattern, keeps) in PATTERNS.iter() {
-        for captures in pattern.captures_iter(input) {
-            let captures = captures.map_err(|_| ())?;
-            let Some(whole) = captures.get(0) else {
-                continue;
-            };
-            let (start, end) = if *keeps {
-                (
-                    captures.get(1).map_or(whole.start(), |group| group.end()),
-                    captures.get(2).map_or(whole.end(), |group| group.start()),
-                )
-            } else {
-                (whole.start(), whole.end())
-            };
-            if start < end {
-                spans.push((start, end));
-            }
-        }
-    }
-    Ok(spans)
-}
-
-/// Every applicable pattern match with its full match and confidential
-/// interior, so a known value that overlaps a preserved prefix is visible.
-fn pattern_match_spans(input: &str) -> Result<Vec<(usize, usize, usize, usize)>, ()> {
-    let mut spans = Vec::new();
-    for (pattern, keeps) in PATTERNS.iter() {
-        for captures in pattern.captures_iter(input) {
-            let captures = captures.map_err(|_| ())?;
-            let Some(whole) = captures.get(0) else {
-                continue;
-            };
-            let (start, end) = secret_bounds(&captures, *keeps, whole.start(), whole.end());
-            spans.push((whole.start(), whole.end(), start, end));
-        }
-    }
-    Ok(spans)
-}
-
-/// One cleaned range's exact raw coordinates, or none when it crosses a run
-/// boundary created by removed text.
-fn map_clean_span(
-    runs: &[(usize, usize, usize)],
-    start: usize,
-    end: usize,
-) -> Option<(usize, usize)> {
-    let index = runs.partition_point(|(clean_start, _, len)| clean_start + len <= start);
-    let &(clean_start, raw_start, len) = runs.get(index)?;
-    if end > clean_start + len {
-        return None;
-    }
-    let offset = start - clean_start;
-    Some((raw_start + offset, raw_start + offset + end - start))
-}
-
 /// The longest eligible terminal proper prefix of a known value, as raw byte
 /// offsets into `input`.
 fn terminal_prefix(input: &str, known: &[String], minimum: usize) -> Option<(usize, usize)> {
@@ -517,24 +576,6 @@ fn terminal_prefix(input: &str, known: &[String], minimum: usize) -> Option<(usi
     }
     let suffix = js::slice16(input, length - longest, length);
     Some((input.len() - suffix.len(), input.len()))
-}
-
-/// Every occurrence of `value`, including self-overlapping ones.
-fn known_spans(input: &str, value: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut at = 0;
-    while at <= input.len() {
-        let Some(found) = input[at..].find(value) else {
-            break;
-        };
-        let start = at + found;
-        spans.push((start, start + value.len()));
-        let Some(character) = input[start..].chars().next() else {
-            break;
-        };
-        at = start + character.len_utf8();
-    }
-    spans
 }
 
 fn mask(value: &Value, known: &[String]) -> Value {

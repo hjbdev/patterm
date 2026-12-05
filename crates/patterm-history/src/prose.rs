@@ -136,10 +136,26 @@ pub(crate) fn clean(text: &str) -> String {
     js::trim(&CONTROL.replace_all(&stripped, "")).to_owned()
 }
 
-/// `clean` plus the ordered raw runs every kept byte came from. Each tuple is
-/// `(clean_start, raw_start, len)`; a cleaned range inside one run has exact
-/// raw coordinates, and a range crossing runs was joined by removed text.
-pub(crate) fn clean_runs(text: &str) -> (String, Vec<(usize, usize, usize)>) {
+/// One contiguous kept slice in cleaned and raw coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CleanRun {
+    pub clean_start: usize,
+    pub raw_start: usize,
+    pub len: usize,
+}
+
+/// Raw byte bounds corresponding to a slice of cleaned text. `contiguous` is
+/// `true` iff the cleaned slice lies inside a single `CleanRun` (nothing was
+/// stripped inside it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawMapping {
+    pub start: usize,
+    pub end: usize,
+    pub contiguous: bool,
+}
+
+/// `clean` plus the ordered raw runs every kept byte came from.
+pub(crate) fn clean_runs(text: &str) -> (String, Vec<CleanRun>) {
     let mut removed: Vec<(usize, usize)> = Vec::new();
     if text.contains(['\u{1b}', '\u{9b}']) {
         removed.extend(
@@ -183,31 +199,42 @@ pub(crate) fn clean_runs(text: &str) -> (String, Vec<(usize, usize, usize)>) {
         let from = clean_at.max(lead);
         let to = run_end.min(end);
         if from < to {
-            runs.push((from - lead, raw_start + from - clean_at, to - from));
+            runs.push(CleanRun {
+                clean_start: from - lead,
+                raw_start: raw_start + from - clean_at,
+                len: to - from,
+            });
         }
         clean_at = run_end;
     }
     debug_assert_eq!(
         trimmed.len(),
-        runs.iter().map(|(_, _, len)| len).sum::<usize>()
+        runs.iter().map(|run| run.len).sum::<usize>()
     );
     (trimmed.to_owned(), runs)
 }
 
-/// A final boundary shape: mask the raw field first (vault values can contain
-/// controls), clean it, mask again so values joined by cleanup are caught,
-/// clip, then mask and cap the shaped value again.
-pub(crate) fn shape(redactor: &Redactor, text: &str, max: usize) -> String {
-    let raw = redactor.redact(Some(text)).text;
-    let clean = clean(&raw);
-    let masked = redactor.redact(Some(&clean)).text;
-    let clipped = &masked[..masked.floor_char_boundary(max)];
-    let shaped = redactor.redact(Some(clipped)).text;
-    if shaped.len() <= max {
-        shaped
-    } else {
-        shaped[..shaped.floor_char_boundary(max)].to_owned()
+/// Maps a non-empty byte range `[start, end)` in cleaned text back to its raw
+/// byte coordinates, recording whether it spans a single contiguous raw run.
+pub(crate) fn map_clean_range(runs: &[CleanRun], start: usize, end: usize) -> Option<RawMapping> {
+    if start >= end {
+        return None;
     }
+    let first = runs.partition_point(|run| run.clean_start + run.len <= start);
+    let first_run = runs.get(first)?;
+    if start < first_run.clean_start || start >= first_run.clean_start + first_run.len {
+        return None;
+    }
+    let last = runs.partition_point(|run| run.clean_start + run.len < end);
+    let last_run = runs.get(last)?;
+    if end <= last_run.clean_start || end > last_run.clean_start + last_run.len {
+        return None;
+    }
+    Some(RawMapping {
+        start: first_run.raw_start + (start - first_run.clean_start),
+        end: last_run.raw_start + (end - last_run.clean_start),
+        contiguous: first == last,
+    })
 }
 
 /// Rewrites a conversation's prose rows and bumps its revision when they
@@ -333,7 +360,7 @@ mod tests {
             let (cleaned, runs) = clean_runs(input);
             assert_eq!(cleaned, clean(input), "{input:?}");
             assert_eq!(
-                runs.iter().map(|(_, _, len)| len).sum::<usize>(),
+                runs.iter().map(|run| run.len).sum::<usize>(),
                 cleaned.len(),
                 "{input:?}"
             );
