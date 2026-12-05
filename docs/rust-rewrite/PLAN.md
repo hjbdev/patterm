@@ -491,7 +491,17 @@ Secrets and voice notes (M0.6, M0.7):
    (stored vectors, ranking and query latency) with the shipping build on each
    host. Each host's CPU supports x86-64-v3 (AVX2), the baseline the
    embedding engine is built for. Any desktop data directory with an
-   Electron-wrapped `secrets.key` is exported while Electron still exists.
+   Electron-wrapped `secrets.key` is exported while Electron still exists:
+   run `scripts/release/export-secrets-key.cjs` with that app's Electron
+   identity and an explicit new 0600 output file, then pass the file to
+   `patterm-server import ... --secrets-key FILE`; a wrapped source without
+   one is refused. The importer replaces only the staged copy, pins the
+   exported bytes and file identity under the source lock, and leaves the
+   original wrapped key untouched. Before publishing it must open every
+   carried `session_secrets` ciphertext with that staged key and its record
+   ID; an empty set is allowed, a mismatch refuses. This export is
+   not used to overwrite a TypeScript install; the verified data exchange
+   below stays the only handoff.
 2. **Drain, then stop.** With both hosts online, wait a bounded time for
    neither to have pending or claimed `peer_messages`. Then stop the TS
    server's service, then its agent and terminal host units, on both hosts;
@@ -538,7 +548,12 @@ Secrets and voice notes (M0.6, M0.7):
    directory. Fsync the exchange and the completed phase before restoring
    normal SQLite locking on that same inode. The source remains at the backup
    name. Retry by identity after an interruption. See [IMPORT.md](IMPORT.md).
-6. **Install** the Rust systemd units and start the server.
+6. **Install** the Rust systemd units and start the server. After the
+   verified exchange, the packaged `patterm-server install-service
+   --output-dir DIR` renders the permanent `patterm.service` and `patterm.env`
+   for that exchanged Rust data directory; install those files explicitly.
+   This is separate from the bootstrap installer, which refuses an existing
+   TypeScript install rather than overwrite it.
 7. **Check:** peer v3 reconnects without re-pairing; `host_identity`,
    `paired_hosts`, `peer_grants`, `project_links`, `peer_messages` and remote
    timer watches (`host_id:process_id`) match; bots and the Personal project

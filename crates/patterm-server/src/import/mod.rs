@@ -11,6 +11,8 @@ mod snapshot;
 mod swap;
 
 use std::fs;
+use std::io::Read as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -46,6 +48,9 @@ pub struct Options {
     pub cutover: bool,
     pub ts_stopped: bool,
     pub swap: bool,
+    /// The owner's exported plain `secrets.key`, replacing the source's
+    /// Electron-wrapped copy in staging only.
+    pub secrets_key: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,6 +84,20 @@ struct Verified {
     source: Snapshot,
     output: Snapshot,
     report_hash: [u8; 32],
+    /// The exact exported key bytes and file identity a build consumed.
+    #[serde(default)]
+    secrets_key: Option<KeyPin>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct KeyPin {
+    identity: Identity,
+    digest: [u8; 32],
+}
+
+struct KeyOverride {
+    pin: KeyPin,
+    bytes: Vec<u8>,
 }
 
 const OWNER_FILE: &str = ".import-owner";
@@ -180,9 +199,23 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
             }
             let source_lock = SourceLock::acquire(&source, fresh)?;
             source_lock.require_unblocked()?;
+            let key_override = read_key_override(options.secrets_key.as_deref(), &source)?;
             let published = matches!(&marker, Some(Marker::Published { .. }));
             let reusing = verified_state.is_some();
             let (verified, report) = if let Some(verified) = verified_state {
+                match (&verified.secrets_key, key_override.as_ref()) {
+                    (None, None) => {}
+                    (Some(pin), Some(current)) if *pin == current.pin => {}
+                    (Some(_), None) => bail!(
+                        "this output was built with an exported secrets key; pass --secrets-key FILE"
+                    ),
+                    (None, Some(_)) => bail!(
+                        "the recorded output was not built with an exported secrets key; use a fresh TARGET"
+                    ),
+                    (Some(_), Some(_)) => {
+                        bail!("the exported secrets key changed since the recorded import")
+                    }
+                }
                 // A marker written before a file became a seam could otherwise
                 // be reused on its old fingerprint. The source lock now keeps
                 // the cooperating runtime out through both this check and the
@@ -257,7 +290,15 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
                 }
                 (verified.clone(), report)
             } else {
-                build(&options, &source, &target, &partial, marker).await?
+                build(
+                    &options,
+                    &source,
+                    &target,
+                    &partial,
+                    marker,
+                    key_override.as_ref(),
+                )
+                .await?
             };
             let output = match (directory(&partial)?, directory(&target)?) {
                 (Some(tree), None) if !published && tree == verified.output.tree => &partial,
@@ -389,12 +430,73 @@ fn check_flags(options: &Options, source: &Path, target: &Path, live: &Path) -> 
     Ok(())
 }
 
+fn read_key_override(path: Option<&Path>, source: &Path) -> anyhow::Result<Option<KeyOverride>> {
+    let source_key = source.join("secrets.key");
+    let Some(path) = path else {
+        if crate::secrets::vault::is_wrapped(&source_key)? == Some(true) {
+            bail!(
+                "SOURCE has an Electron-wrapped secrets.key; export it with \
+                 scripts/release/export-secrets-key.cjs and pass --secrets-key FILE"
+            );
+        }
+        return Ok(None);
+    };
+    match crate::secrets::vault::is_wrapped(&source_key)? {
+        Some(true) => {}
+        Some(false) => bail!("SOURCE already has a plain secrets.key; omit --secrets-key"),
+        None => bail!("SOURCE has no secrets.key for an exported key to replace"),
+    }
+    let path = resolve(path)?;
+    ensure!(
+        !path.starts_with(source),
+        "keep the exported key outside SOURCE"
+    );
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&path)
+        .with_context(|| format!("opening the exported key {}", path.display()))?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1,
+        "the exported key must be a regular, unaliased file"
+    );
+    ensure!(
+        meta.uid() == nix::unistd::geteuid().as_raw(),
+        "the exported key must be owned by this user"
+    );
+    ensure!(
+        meta.permissions().mode() & 0o077 == 0,
+        "the exported key must not be group- or other-accessible"
+    );
+    ensure!(
+        meta.len() <= 4096,
+        "the exported key file is larger than 4096 bytes"
+    );
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    (&mut file).take(4097).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == meta.len(),
+        "the exported key changed while reading"
+    );
+    crate::secrets::vault::check_plain_key_file(&bytes)
+        .map_err(|error| anyhow::anyhow!("the exported key is invalid: {error}"))?;
+    Ok(Some(KeyOverride {
+        pin: KeyPin {
+            identity: Identity::from(&meta),
+            digest: Sha256::digest(&bytes).into(),
+        },
+        bytes,
+    }))
+}
+
 async fn build(
     options: &Options,
     source: &Path,
     target: &Path,
     partial: &Path,
     marker: Option<Marker>,
+    key_override: Option<&KeyOverride>,
 ) -> anyhow::Result<(Verified, Report)> {
     let snapshot = Snapshot::capture(source, true)?;
     let mut report = Report {
@@ -435,7 +537,7 @@ async fn build(
         )?;
     }
 
-    if let Err(error) = stage(options, source, partial, &mut report).await {
+    if let Err(error) = stage(options, source, partial, key_override, &mut report).await {
         // Keep ownership available for a retry, with the partial files cleared.
         if let Err(cleanup) = clear_staging(partial) {
             return Err(error.context(format!("could not clear staging: {cleanup:#}")));
@@ -448,6 +550,7 @@ async fn build(
         source: snapshot,
         output: Snapshot::capture(partial, false)?,
         report_hash: write_report(target, &report)?,
+        secrets_key: key_override.map(|key| key.pin.clone()),
     };
     write_phase(
         target,
@@ -541,6 +644,7 @@ async fn stage(
     options: &Options,
     source: &Path,
     partial: &Path,
+    key_override: Option<&KeyOverride>,
     report: &mut Report,
 ) -> anyhow::Result<()> {
     patterm_staging::check_free(partial, options.reserve_bytes, app::WRITE_HEADROOM)?;
@@ -583,7 +687,12 @@ async fn stage(
         options.reserve_bytes,
         import.report,
     )?;
+    if let Some(key_override) = key_override {
+        files::replace_secret_key(partial, &key_override.bytes)?;
+        import.report.files.key_override = true;
+    }
     import.copy(&plan).await?;
+    import.authenticate_carried().await?;
     import
         .seal_discord_tokens(&source.join("discord-tokens.json"))
         .await?;
@@ -734,4 +843,112 @@ fn load_report(target: &Path, verified: &Verified) -> anyhow::Result<Report> {
         path.display()
     );
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::vault::Vault;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    fn key_file(wrapped: bool, key: [u8; 32]) -> String {
+        serde_json::json!({
+            "version": 1,
+            "wrapped": wrapped,
+            "key": BASE64.encode(key),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn an_exported_key_replaces_the_wrapped_copy_and_opens_carried_ciphertext() {
+        let root = tempfile::tempdir().expect("root");
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).expect("source");
+        std::fs::write(source.join("secrets.key"), key_file(true, [9; 32])).expect("wrapped key");
+        let exported = root.path().join("exported.secrets.key");
+        std::fs::write(&exported, key_file(false, [7; 32])).expect("exported key");
+        std::fs::set_permissions(&exported, std::fs::Permissions::from_mode(0o600))
+            .expect("private export");
+
+        let error = read_key_override(None, &source)
+            .err()
+            .expect("a wrapped source needs an export");
+        assert!(error.to_string().contains("Electron-wrapped"));
+        let key = read_key_override(Some(&exported), &source)
+            .expect("override")
+            .expect("key");
+        let carried = Vault::new(&exported)
+            .seal("session_1", "carried secret")
+            .expect("seal");
+        let staging = root.path().join("staging");
+        std::fs::create_dir(&staging).expect("staging");
+        std::fs::write(staging.join("secrets.key"), key_file(true, [9; 32]))
+            .expect("wrapped staged key");
+        files::replace_secret_key(&staging, &key.bytes).expect("replace staged key");
+        assert_eq!(
+            Vault::new(staging.join("secrets.key"))
+                .open("session_1", &carried)
+                .expect("open carried ciphertext"),
+            "carried secret"
+        );
+        assert_eq!(key.pin.digest, <[u8; 32]>::from(Sha256::digest(&key.bytes)));
+    }
+
+    // The MCP contract fixture's TypeScript-sealed session secret and the
+    // synthetic key that sealed it. No real key or database is used.
+    #[test]
+    fn a_wrong_export_fails_on_existing_carried_ciphertext() {
+        let root = tempfile::tempdir().expect("root");
+        let mut right_key = [0u8; 32];
+        for (index, byte) in right_key.iter_mut().enumerate() {
+            *byte = index as u8 + 1;
+        }
+        let right = root.path().join("right.secrets.key");
+        std::fs::write(&right, key_file(false, right_key)).expect("right key");
+        let wrong = root.path().join("wrong.secrets.key");
+        std::fs::write(&wrong, key_file(false, [9; 32])).expect("wrong key");
+        std::fs::set_permissions(&right, std::fs::Permissions::from_mode(0o600))
+            .expect("private right key");
+        std::fs::set_permissions(&wrong, std::fs::Permissions::from_mode(0o600))
+            .expect("private wrong key");
+        let hex = "d0e390658994f972bc9e7264e986d3edaeeba6bfc5292324ede5bb7851819e0a\
+                   cfbed86db5d3197cdcc906cb956d437c221393598cde713615f6c044";
+        let ciphertext: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("hex"))
+            .collect();
+        let carried = [(
+            "secret_00000000-0000-4000-8000-000000000001".to_owned(),
+            ciphertext,
+        )];
+        app::authenticate_carried_values(&Vault::new(&right), &carried).expect("right key opens");
+        app::authenticate_carried_values(&Vault::new(&wrong), &[]).expect("no carried ciphertext");
+        let error = app::authenticate_carried_values(&Vault::new(&wrong), &carried)
+            .expect_err("a wrong key is refused");
+        assert_eq!(
+            error.to_string(),
+            "the staged secrets.key does not open the carried session secrets"
+        );
+    }
+
+    #[test]
+    fn an_exported_key_must_be_private() {
+        let root = tempfile::tempdir().expect("root");
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).expect("source");
+        std::fs::write(source.join("secrets.key"), key_file(true, [9; 32])).expect("wrapped key");
+        let exported = root.path().join("exported.secrets.key");
+        std::fs::write(&exported, key_file(false, [7; 32])).expect("exported key");
+        std::fs::set_permissions(&exported, std::fs::Permissions::from_mode(0o644))
+            .expect("public export");
+        let error = read_key_override(Some(&exported), &source)
+            .err()
+            .expect("a public export is refused");
+        assert_eq!(
+            error.to_string(),
+            "the exported key must not be group- or other-accessible"
+        );
+    }
 }

@@ -140,6 +140,26 @@ pub fn copy(
     Ok(())
 }
 
+/// Replaces the staged copy of the wrapped `secrets.key` with the owner's
+/// exported plain key. The source stays untouched; the staged bytes are what
+/// the output snapshot and later reuse pin.
+pub fn replace_secret_key(staging: &Path, key: &[u8]) -> anyhow::Result<()> {
+    let path = staging.join("secrets.key");
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&path)?;
+    if !output.metadata()?.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    output.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    output.write_all(key)?;
+    output.sync_all()?;
+    Ok(())
+}
+
 /// Creates `directory` and its parents below `staging`, private.
 fn create_dirs(staging: &Path, directory: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;

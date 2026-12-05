@@ -470,3 +470,65 @@ test('the Rust packager stages an installer and no bundled runtime', { skip: lin
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('the vault exporter unwraps a synthetic wrapped key into a new private file', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-vault-export-'));
+  try {
+    const source = path.join(root, 'data', 'secrets.key');
+    const output = path.join(root, 'export', 'secrets.key');
+    fs.mkdirSync(path.dirname(source), { recursive: true });
+    const plain = crypto.randomBytes(32);
+    const wrapped = JSON.stringify({ version: 1, wrapped: true, key: crypto.randomBytes(48).toString('base64') });
+    fs.writeFileSync(source, wrapped, { mode: 0o600 });
+    const module = await import('../scripts/release/export-secrets-key.cjs');
+    const exporter = module.exportWrappedKey ?? module.default?.exportWrappedKey;
+    assert.equal(typeof exporter, 'function');
+    assert.equal(
+      exporter({ source, output, decryptString: () => plain.toString('base64') }),
+      output
+    );
+    assert.deepEqual(JSON.parse(fs.readFileSync(output, 'utf8')), {
+      version: 1,
+      wrapped: false,
+      key: plain.toString('base64')
+    });
+    if (process.platform !== 'win32') assert.equal(fs.statSync(output).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(source, 'utf8'), wrapped, 'the wrapped source is unchanged');
+    assert.throws(
+      () => exporter({ source, output, decryptString: () => plain.toString('base64') }),
+      /already exists/
+    );
+    assert.throws(
+      () => exporter({ source, output: source, decryptString: () => plain.toString('base64') }),
+      /must not be the wrapped/
+    );
+    assert.throws(
+      () => exporter({ source, output: path.join(path.dirname(source), 'new.secrets.key'), decryptString: () => plain.toString('base64') }),
+      /outside the data directory/
+    );
+    const alias = path.join(root, 'data-link');
+    fs.symlinkSync(path.dirname(source), alias, 'junction');
+    const viaAlias = path.join(path.dirname(source), 'via-alias.key');
+    assert.throws(
+      () => exporter({ source: path.join(alias, 'secrets.key'), output: viaAlias, decryptString: () => plain.toString('base64') }),
+      /outside the data directory/
+    );
+    assert.equal(fs.existsSync(viaAlias), false, 'a symlinked data alias never receives the plain key');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('the exporter runs when Electron dynamically imports its argument entry', () => {
+  const exporter = path.resolve('scripts/release/export-secrets-key.cjs');
+  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { pathToFileURL } from 'node:url';
+    import { resolve } from 'node:path';
+    const filePath = resolve(${JSON.stringify(exporter)});
+    process.argv = [process.execPath, filePath, '--help'];
+    await import(pathToFileURL(filePath).toString());
+  `], { cwd: process.cwd(), encoding: 'utf8' });
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.match(probe.stdout, /^Usage: electron export-secrets-key\.cjs/);
+});

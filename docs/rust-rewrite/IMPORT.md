@@ -5,7 +5,7 @@ Rust one. It covers `app.db`, `history.db` and the manifest files. Step 5,
 the swap, is a later phase of the same command.
 
 ```sh
-patterm-server import SOURCE_DIR TARGET_DIR [--reserve-gib N] [--rehearsal]
+patterm-server import SOURCE_DIR TARGET_DIR [--reserve-gib N] [--rehearsal] [--secrets-key FILE]
 patterm-server import SOURCE_DIR TARGET_DIR --cutover --ts-stopped --swap
 ```
 
@@ -240,7 +240,17 @@ tables are carried now that their schema has merged.
 
 Values are sealed in memory, so plaintext never reaches the staging
 database or its WAL. If the source has no `secrets.key`, a fresh key is
-written with mode 0600.
+written with mode 0600. If the source key is Electron-wrapped, export it once
+with the desktop app's safeStorage identity
+(`scripts/release/export-secrets-key.cjs --out NEW_FILE`) and pass the new
+0600 file as `import --secrets-key FILE`; a wrapped source without one is
+refused. The importer replaces only the staged copy with those exact bytes,
+pins their digest and file identity in the verified marker under the source
+lock, and never changes the source. Before search, history and publication it
+opens every carried `session_secrets` ciphertext with that staged vault and
+its bare record ID, refusing on any mismatch; no carried ciphertext is
+allowed after the structural checks. A plain source key keeps the existing
+path and needs no option.
 
 | Source | Sealed as |
 |---|---|

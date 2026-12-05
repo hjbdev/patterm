@@ -823,7 +823,7 @@ async fn migration_status() -> anyhow::Result<()> {
     Ok(())
 }
 
-const IMPORT_USAGE: &str = "usage: patterm-server import SOURCE TARGET [--reserve-gib N] [--rehearsal]\n\
+const IMPORT_USAGE: &str = "usage: patterm-server import SOURCE TARGET [--reserve-gib N] [--rehearsal] [--secrets-key FILE]\n\
      \x20      patterm-server import SOURCE TARGET --cutover --ts-stopped [--swap]  (the live data directory, M8 runbook)";
 
 /// `import`: imports a stopped TypeScript data directory into TARGET, which
@@ -841,6 +841,7 @@ async fn import(args: Vec<String>) -> anyhow::Result<()> {
         cutover: false,
         ts_stopped: false,
         swap: false,
+        secrets_key: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -849,6 +850,12 @@ async fn import(args: Vec<String>) -> anyhow::Result<()> {
             "--cutover" => options.cutover = true,
             "--ts-stopped" => options.ts_stopped = true,
             "--swap" => options.swap = true,
+            "--secrets-key" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--secrets-key takes a file\n{IMPORT_USAGE}"))?;
+                options.secrets_key = Some(std::path::PathBuf::from(path));
+            }
             "--reserve-gib" => {
                 let gib: u64 = args
                     .next()

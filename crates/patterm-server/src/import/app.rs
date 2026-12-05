@@ -415,6 +415,18 @@ impl<'a> Import<'a> {
         self.staging.join("app.db")
     }
 
+    /// Fails before publishing if the staged key does not open the carried
+    /// TypeScript ciphertext. No values or IDs are included in the error.
+    pub async fn authenticate_carried(&self) -> anyhow::Result<()> {
+        let mut target = SqliteConnection::connect_with(&read_only(&self.database())).await?;
+        let carried: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "select id, ciphertext from session_secrets where ciphertext is not null",
+        )
+        .fetch_all(&mut target)
+        .await?;
+        authenticate_carried_values(self.vault, &carried)
+    }
+
     async fn target(&mut self) -> anyhow::Result<&mut SqliteConnection> {
         if self.target.is_none() {
             self.target = Some(SqliteConnection::connect_with(&writer(&self.database())).await?);
@@ -1222,6 +1234,20 @@ impl<'a> Import<'a> {
         }
         Ok(())
     }
+}
+
+/// Checks carried TypeScript sealed values with the staged vault and their
+/// bare record IDs. An empty set is allowed; a mismatch is a fixed refusal.
+pub(crate) fn authenticate_carried_values(
+    vault: &Vault,
+    carried: &[(String, Vec<u8>)],
+) -> anyhow::Result<()> {
+    for (id, ciphertext) in carried {
+        if vault.open(id, ciphertext).is_err() {
+            bail!("the staged secrets.key does not open the carried session secrets");
+        }
+    }
+    Ok(())
 }
 
 fn set(values: &mut [Cell], index: Option<usize>, value: Cell) {
