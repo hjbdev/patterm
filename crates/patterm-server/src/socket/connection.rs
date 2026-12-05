@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
-use laravel::context::Context;
 use patterm_protocol::socket::{SocketReply, SocketRequest};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -17,6 +16,8 @@ use super::{
     Admission, ClientId, Inbox, MAX_QUEUED_BYTES, PASSWORD_CHANGED, Shutdown, Sockets, lock,
     message_size,
 };
+use crate::app::App;
+use crate::error::AppError;
 
 /// Requests one client may have waiting or running.
 const MAX_PENDING: usize = 128;
@@ -27,14 +28,13 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 
 type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Serves one client until it leaves or the server drops it. `context` is the
-/// upgrade request's, so operations can use `laravel::db` (#462).
+/// Serves one client until it leaves or the server drops it.
 pub async fn serve(
     mut socket: WebSocket,
-    sockets: Sockets,
-    context: Context,
+    app: App,
     still_valid: impl FnOnce() -> bool + Send + 'static,
 ) {
+    let sockets = app.sockets.clone();
     let (client, mut inbox) = match sockets.connect_browser(still_valid) {
         Admission::Accepted(client, inbox) => (client, inbox),
         Admission::Busy => return,
@@ -51,11 +51,11 @@ pub async fn serve(
         }
     };
     let (lane, queue) = mpsc::unbounded_channel();
-    let ordered = tokio::spawn(run_lane(queue, context.clone()));
+    let ordered = tokio::spawn(run_lane(queue));
     let mut connection = Connection {
+        app,
         client,
         sockets: sockets.clone(),
-        context,
         load: Arc::default(),
         lane,
         tasks: JoinSet::new(),
@@ -80,9 +80,9 @@ pub async fn serve(
 }
 
 struct Connection {
+    app: App,
     client: ClientId,
     sockets: Sockets,
-    context: Context,
     load: Arc<Load>,
     lane: mpsc::UnboundedSender<Job>,
     tasks: JoinSet<()>,
@@ -194,7 +194,7 @@ impl Connection {
         let id = request.id;
         let job = self.job(operation, request, process_id.clone(), pending);
         if lane == Lane::Unordered && !self.sockets.stopping() {
-            self.context.clone().scope(job).await;
+            job.await;
         } else {
             self.schedule(lane, id, process_id, job);
         }
@@ -208,7 +208,12 @@ impl Connection {
         process_id: Option<String>,
         pending: Pending,
     ) -> Job {
-        let (client, sockets, load) = (self.client, self.sockets.clone(), Arc::clone(&self.load));
+        let (app, client, sockets, load) = (
+            self.app.clone(),
+            self.client,
+            self.sockets.clone(),
+            Arc::clone(&self.load),
+        );
         Box::pin(async move {
             let _pending = pending;
             if load.closed.load(Ordering::Relaxed) {
@@ -225,6 +230,7 @@ impl Connection {
                         .map_err(Failed::Here)?;
                 }
                 let caller = Caller {
+                    app: app.clone(),
                     client,
                     sockets: sockets.clone(),
                 };
@@ -277,10 +283,10 @@ impl Connection {
                     {
                         match Arc::clone(&load.interrupt).try_lock_owned() {
                             Ok(held) => {
-                                self.tasks.spawn(self.context.clone().scope(async move {
+                                self.tasks.spawn(async move {
                                     job.await;
                                     drop(held);
-                                }));
+                                });
                             }
                             Err(_) => {
                                 drop(running);
@@ -292,10 +298,10 @@ impl Connection {
                 }
                 Lane::Concurrent if load.concurrent.load(Ordering::Relaxed) < MAX_CONCURRENT => {
                     let held = Held::new(load, |load| &load.concurrent);
-                    self.tasks.spawn(self.context.clone().scope(async move {
+                    self.tasks.spawn(async move {
                         job.await;
                         drop(held);
-                    }));
+                    });
                     return;
                 }
                 _ => {}
@@ -315,25 +321,25 @@ impl Connection {
     }
 }
 
-async fn run_lane(mut queue: mpsc::UnboundedReceiver<Job>, context: Context) {
+async fn run_lane(mut queue: mpsc::UnboundedReceiver<Job>) {
     while let Some(job) = queue.recv().await {
         // Each in its own task, so a request that panics doesn't end the lane.
-        let _ = tokio::spawn(context.clone().scope(job)).await;
+        let _ = tokio::spawn(job).await;
     }
 }
 
 enum Failed {
-    Here(laravel::Error),
+    Here(AppError),
     There(String),
 }
 
 /// What the client sees of a failed request: the message of one it caused,
-/// or "Server Error" for a fault, which is reported.
-fn shown(error: laravel::Error) -> String {
-    if error.status().is_client_error() {
-        error.to_string()
+/// or "Server Error" for a fault, which is logged.
+fn shown(error: AppError) -> String {
+    if error.status_code().is_client_error() {
+        error.client_message()
     } else {
-        laravel::report(error);
+        tracing::error!(%error, "socket operation failed");
         "Server Error".to_owned()
     }
 }

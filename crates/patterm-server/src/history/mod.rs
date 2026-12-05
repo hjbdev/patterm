@@ -22,21 +22,9 @@ use tokio::task::JoinHandle;
 pub use queue::{Action, AlertAdmission, ImportQueue};
 pub use semantic::Semantic;
 
-/// Tells clients that semantic search's model or index state changed. Called
-/// from work that has the application context, such as the embedding loop or
-/// an install task.
-pub(crate) fn announce_semantic_search() {
-    if laravel::context::Context::current().is_none() {
-        return;
-    }
-    drop(laravel::task::spawn(async {
-        let _ = crate::events::DataChanged {
-            topics: vec![ChangeTopic::SemanticSearch],
-        }
-        .dispatch()
-        .await;
-    }));
-}
+use crate::app::App;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 
 /// The first import waits this long, so startup isn't competing with it.
 const STARTUP_IMPORT_DELAY: Duration = Duration::from_secs(10);
@@ -76,11 +64,11 @@ impl std::fmt::Debug for HistoryService {
 }
 
 impl HistoryService {
-    pub fn get(&self) -> laravel::Result<Arc<Running>> {
+    pub fn get(&self) -> AppResult<Arc<Running>> {
         self.running
             .get()
             .cloned()
-            .ok_or_else(|| laravel::Error::msg("conversation history is not available"))
+            .ok_or_else(|| AppError::msg("conversation history is not available"))
     }
 
     /// Opens history.db, saves the CLIs' default sources, and starts the
@@ -88,10 +76,11 @@ impl HistoryService {
     /// [`STARTUP_IMPORT_DELAY`] unless `startup_import` is false.
     pub async fn start(
         &self,
+        app: &App,
         data_dir: &Path,
         home: &HistoryHome,
         startup_import: bool,
-    ) -> laravel::Result<Arc<Running>> {
+    ) -> AppResult<Arc<Running>> {
         let history = Arc::new(
             History::open(
                 &data_dir.join("history.db"),
@@ -101,18 +90,15 @@ impl HistoryService {
                 },
             )
             .await
-            .map_err(|error| laravel::Error::msg(error.to_string()))?,
+            .map_err(|error| AppError::msg(error.to_string()))?,
         );
         // A staged history database was copied before this server could read
         // the vault. Mask stored titles before readers see the database.
-        let known = laravel::resolve::<crate::secrets::Secrets>()
-            .await?
-            .known_values()
-            .await?;
+        let known = app.secrets.known_values(&app.db).await?;
         let titles = history
             .redact_titles(&known)
             .await
-            .map_err(|error| laravel::Error::msg(error.to_string()))?;
+            .map_err(|error| AppError::msg(error.to_string()))?;
         if titles > 0 {
             tracing::info!(titles, "redacted stored history titles");
         }
@@ -124,11 +110,29 @@ impl HistoryService {
             }
             HistoryHome::Isolated(home) => patterm_history::default_sources(home, &|_| None),
         };
-        sources::enable_defaults(&defaults).await?;
+        sources::enable_defaults(&app.db, &defaults).await?;
 
         let semantic = Semantic::new(history.clone(), data_dir);
+        let weak = Arc::downgrade(app);
+        semantic.on_change(Arc::new(move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    events::dispatch(
+                        &app,
+                        DataChanged {
+                            topics: vec![ChangeTopic::SemanticSearch],
+                        },
+                    )
+                    .await;
+                });
+            }
+        }));
         let woken = semantic.clone();
         let (queue, worker) = ImportQueue::start(
+            app,
             history.clone(),
             Arc::new(move |action, _result| {
                 if !matches!(action, Action::AdmitAlert(_) | Action::AdmitSummary(_)) {
@@ -137,15 +141,18 @@ impl HistoryService {
                 }
             }),
         );
-        let mut tasks = vec![worker, laravel::task::spawn(semantic.clone().run())];
+        let mut tasks = vec![worker, tokio::spawn(semantic.clone().run(app.db.clone()))];
         let (stopping, _) = watch::channel(false);
 
         let (imports, mut requested) = mpsc::unbounded_channel::<ImportRequest>();
-        let watcher =
-            HistoryWatcher::start(sources::watched().await?, imports, WatchOptions::default());
+        let watcher = HistoryWatcher::start(
+            sources::watched(&app.db).await?,
+            imports,
+            WatchOptions::default(),
+        );
         let forwarded = queue.clone();
         let mut stopped = stopping.subscribe();
-        tasks.push(laravel::task::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             loop {
                 tokio::select! {
                     request = requested.recv() => match request {
@@ -161,7 +168,7 @@ impl HistoryService {
         if startup_import {
             let startup = queue.clone();
             let mut stopped = stopping.subscribe();
-            tasks.push(laravel::task::spawn(async move {
+            tasks.push(tokio::spawn(async move {
                 tokio::select! {
                     () = tokio::time::sleep(STARTUP_IMPORT_DELAY) => {
                         startup.enqueue(Action::Import(ImportRequest {
@@ -184,9 +191,8 @@ impl HistoryService {
         });
         self.running
             .set(running.clone())
-            .map_err(|_| laravel::Error::msg("conversation history already started"))?;
-        laravel::resolve::<crate::memory::review::MemoryReview>()
-            .await?
+            .map_err(|_| AppError::msg("conversation history already started"))?;
+        app.memory_review
             .set_history(Some(running.history.clone()));
         Ok(running)
     }

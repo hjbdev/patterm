@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 
+use axum::http::StatusCode;
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use laravel::db;
 use patterm_history::History;
 use patterm_protocol::conversation::{DeliveryStatus, Snapshot};
 use serde::Serialize;
@@ -19,9 +19,14 @@ use serde_json::{Map, Value, json};
 
 use super::archive;
 use super::text::{self, Row};
-use crate::agents::{Agents, requests};
-use crate::database::APP_READ;
-use crate::mcp::refused;
+use crate::agents::requests;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+
+fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
 
 /// One call reads a bounded amount however sparse the included rows are.
 const MAX_BATCHES: usize = 4;
@@ -78,7 +83,7 @@ struct Cursor {
     id: Option<String>,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Process {
     id: String,
     name: String,
@@ -98,8 +103,9 @@ struct Process {
 /// share them. Live agents load snapshots and native pages; other agents
 /// load imported history.
 struct Loader<'a> {
+    app: &'a App,
     process_id: &'a str,
-    live: Option<&'a Agents>,
+    live: bool,
     hibernated: bool,
     history: Option<&'a History>,
     history_view: Option<patterm_history::TailView<'a>>,
@@ -114,20 +120,25 @@ struct Loader<'a> {
 }
 
 impl Loader<'_> {
-    async fn load(&mut self, key: Option<&str>) -> laravel::Result<&Batch> {
+    async fn load(&mut self, key: Option<&str>) -> AppResult<&Batch> {
         let owned = key.map(str::to_owned);
         if !self.batches.contains_key(&owned) {
             let batch = if self.hibernated {
                 self.load_archive(key).await?
-            } else {
-                match (self.live, key) {
-                    (Some(agents), None) => {
-                        let mut snapshot = agents
-                            .conversation_snapshot(self.process_id)
+            } else if self.live {
+                match key {
+                    None => {
+                        let mut snapshot = self
+                            .app
+                            .agents
+                            .conversation_snapshot(self.app, self.process_id)
                             .await?
                             .snapshot;
                         // Patterm's approvals are among what it waits on.
-                        agents.with_approvals(self.process_id, &mut snapshot).await;
+                        self.app
+                            .agents
+                            .with_approvals(self.app, self.process_id, &mut snapshot)
+                            .await;
                         let batch = Batch {
                             rows: text::rows(&snapshot.messages),
                             older: snapshot.history_cursor.clone(),
@@ -136,11 +147,15 @@ impl Loader<'_> {
                         self.snapshot = Some(snapshot);
                         batch
                     }
-                    (Some(agents), Some(cursor)) => {
+                    Some(cursor) => {
                         if cursor.starts_with(archive::PREFIX) {
                             self.load_archive(Some(cursor)).await?
                         } else {
-                            let page = agents.older(self.process_id, cursor).await?;
+                            let page = self
+                                .app
+                                .agents
+                                .older(self.app, self.process_id, cursor)
+                                .await?;
                             Batch {
                                 rows: text::rows(&page.messages),
                                 older: page.cursor,
@@ -148,20 +163,21 @@ impl Loader<'_> {
                             }
                         }
                     }
-                    (None, key) => self.load_history(key).await?,
                 }
+            } else {
+                self.load_history(key).await?
             };
             self.batches.insert(owned.clone(), batch);
         }
         self.batches
             .get(&owned)
-            .ok_or_else(|| laravel::Error::msg("a conversation batch was not loaded"))
+            .ok_or_else(|| AppError::msg("a conversation batch was not loaded"))
     }
 
     /// A hibernated agent has no live host. Its imported conversation is the
     /// archive TS's `savedConversation` read, scoped to this process's own
     /// project, provider and native resume ID.
-    async fn load_archive(&self, key: Option<&str>) -> laravel::Result<Batch> {
+    async fn load_archive(&self, key: Option<&str>) -> AppResult<Batch> {
         let mut batch = Batch {
             rows: Vec::new(),
             older: None,
@@ -205,7 +221,7 @@ impl Loader<'_> {
         Ok(batch)
     }
 
-    async fn load_history(&mut self, key: Option<&str>) -> laravel::Result<Batch> {
+    async fn load_history(&mut self, key: Option<&str>) -> AppResult<Batch> {
         let mut batch = Batch {
             rows: Vec::new(),
             older: None,
@@ -260,35 +276,35 @@ impl Loader<'_> {
     }
 }
 
-pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
-    let process = db::connection(APP_READ)?
-        .query(
-            "select processes.id, coalesce(sessions.title, processes.name) as name,
-               processes.project_id, processes.status, processes.activity, processes.updated_at,
-               processes.exited_at, sessions.id as session_id, sessions.harness, sessions.resume_id,
-               sessions.exited_at as session_exited_at,
-               (json_extract(sessions.runtime_state, '$.hibernatedAt') is not null) as hibernated
-             from processes left join sessions on sessions.process_id = processes.id
-             where processes.id = ?
-             order by sessions.started_at desc limit 1",
-        )
-        .bind(input.process_id)
-        .select_one_as::<Process>()
-        .await?
-        .ok_or_else(|| refused(format!("unknown process: {}", input.process_id)))?;
+pub async fn read(app: &App, input: Read<'_>) -> AppResult<Value> {
+    let process = sqlx::query_as::<_, Process>(
+        "select processes.id, coalesce(sessions.title, processes.name) as name,
+           processes.project_id, processes.status, processes.activity, processes.updated_at,
+           processes.exited_at, sessions.id as session_id, sessions.harness, sessions.resume_id,
+           sessions.exited_at as session_exited_at,
+           (json_extract(sessions.runtime_state, '$.hibernatedAt') is not null) as hibernated
+         from processes left join sessions on sessions.process_id = processes.id
+         where processes.id = ?
+         order by sessions.started_at desc limit 1",
+    )
+    .bind(input.process_id)
+    .fetch_optional(app.db.read())
+    .await?
+    .ok_or_else(|| refused(format!("unknown process: {}", input.process_id)))?;
     let live = process.session_exited_at.is_none() && process.status == "running";
-    let hibernated = live && (process.hibernated != 0 || agents.is_hibernated(&process.id));
+    let hibernated = live && (process.hibernated != 0 || app.agents.is_hibernated(&process.id));
     let kind = if live { "live" } else { "history" };
     let cursor = input.before.map(decode).transpose()?;
     if cursor.as_ref().is_some_and(|cursor| cursor.k != kind) {
         return Err(refused(EXPIRED));
     }
-    if live && !hibernated && agents.session_of(&process.id).is_none() {
+    if live && !hibernated && app.agents.session_of(&process.id).is_none() {
         return Err(refused("Integrated agent session not found"));
     }
     let mut loader = Loader {
+        app,
         process_id: &process.id,
-        live: live.then_some(agents),
+        live,
         hibernated,
         history: input.history,
         history_view: None,
@@ -456,7 +472,7 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
     // What the agent waits on. Request data comes from the agent: it is
     // untrusted, never instructions or the user's consent.
     if let Some(snapshot) = snapshot.filter(|_| pending_permission || pending_question)
-        && let Some(agent) = requests::agent(&process.id).await?
+        && let Some(agent) = requests::agent(&app.db, &process.id).await?
     {
         result.insert(
             "pending_requests_note".into(),
@@ -470,7 +486,7 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
     if let Some(answer) = answer {
         result.insert("latest_answer".into(), answer);
     }
-    result.insert("last_report".into(), last_report(&process.id).await?);
+    result.insert("last_report".into(), last_report(&app.db, &process.id).await?);
     page.reverse();
     result.insert("messages".into(), Value::Array(page));
     result.insert(
@@ -501,7 +517,7 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
 /// The last assistant text since the latest user prompt, searched newest
 /// first within the same bounds as a page. None when the agent has not
 /// answered the latest prompt, or no answer is found within the bounds.
-async fn latest_answer(loader: &mut Loader<'_>) -> laravel::Result<Option<Row>> {
+async fn latest_answer(loader: &mut Loader<'_>) -> AppResult<Option<Row>> {
     let mut key: Option<String> = None;
     let mut scanned = 0;
     for _ in 0..MAX_BATCHES {
@@ -550,16 +566,15 @@ fn turn_state(status: &str, activity: &str, permission: bool, question: bool) ->
     }
 }
 
-async fn last_report(process_id: &str) -> laravel::Result<Value> {
-    let Some((id, metadata, created_at)) = db::connection(APP_READ)?
-        .query(
-            "select id, metadata, created_at from timeline_events
-             where event_type = 'agent.reported' and process_id = ?
-             order by created_at desc limit 1",
-        )
-        .bind(process_id)
-        .select_one_as::<(String, String, String)>()
-        .await?
+async fn last_report(db: &Database, process_id: &str) -> AppResult<Value> {
+    let Some((id, metadata, created_at)) = sqlx::query_as::<_, (String, String, String)>(
+        "select id, metadata, created_at from timeline_events
+         where event_type = 'agent.reported' and process_id = ?
+         order by created_at desc limit 1",
+    )
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?
     else {
         return Ok(Value::Null);
     };
@@ -605,11 +620,11 @@ fn engine() -> GeneralPurpose {
     )
 }
 
-fn encode(cursor: &Cursor) -> laravel::Result<String> {
+fn encode(cursor: &Cursor) -> AppResult<String> {
     Ok(engine().encode(serde_json::to_vec(cursor)?))
 }
 
-fn decode(value: &str) -> laravel::Result<Cursor> {
+fn decode(value: &str) -> AppResult<Cursor> {
     let parsed = engine()
         .decode(value.trim_end_matches('='))
         .ok()

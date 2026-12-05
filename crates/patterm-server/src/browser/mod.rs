@@ -20,9 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use laravel::container::Inject;
-use laravel::db;
-use laravel::event::Event;
+use axum::http::StatusCode;
+use jiff::Timestamp;
 use patterm_protocol::browser::{
     BrowserFrame, BrowserHelpRequest, BrowserInput, BrowserState, BrowserTab, ChromeInstallState,
 };
@@ -33,10 +32,15 @@ use tokio::sync::{mpsc, watch};
 
 use self::cdp::{Cdp, CdpEvent};
 use self::chrome::{ChromeInstaller, InstalledChrome};
-use crate::database::APP_READ;
-use crate::events::{BrowserAgentMessage, BrowserHelpRequested, BrowserHelpSettled, DataChanged};
-use crate::mcp::refused;
-use crate::secrets::{BrowserFill, Secrets};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, BrowserAgentMessage, BrowserHelpRequested, BrowserHelpSettled, DataChanged};
+use crate::secrets::BrowserFill;
+
+fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
 
 pub const VIEWPORT: (u32, u32) = (1366, 900);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -185,7 +189,7 @@ impl Browsers {
         installer: ChromeInstaller,
         idle_retire: Option<Duration>,
     ) -> Self {
-        let now = laravel::time::Timestamp::now().as_millisecond();
+        let now = Timestamp::now().as_millisecond();
         Self {
             directory: directory.to_path_buf(),
             installer,
@@ -221,17 +225,19 @@ impl Browsers {
             .and_then(|browsers| browsers.get(session_id).cloned())
     }
 
-    fn require(&self, session_id: &str) -> laravel::Result<Arc<Managed>> {
+    fn require(&self, session_id: &str) -> AppResult<Arc<Managed>> {
         self.get(session_id)
             .ok_or_else(|| refused("This agent has no browser open"))
     }
 
     /// Starts the session's browser if needed and says how to reach it.
-    pub async fn open(&self, session_id: &str, process_id: &str) -> laravel::Result<Opened> {
-        let browser = self.ensure(session_id, process_id).await?;
+    pub async fn open(&self, app: &App, session_id: &str, process_id: &str) -> AppResult<Opened> {
+        let browser = self.ensure(app, session_id, process_id).await?;
         browser.touch();
-        let websocket_url = laravel::http::client::get(format!("{}/json/version", browser.cdp_url))
-            .total_timeout(laravel::time::ToSpan::seconds(10))
+        let websocket_url = app
+            .http
+            .get(format!("{}/json/version", browser.cdp_url))
+            .total_timeout(Duration::from_secs(10))
             .send()
             .await
             .ok()
@@ -314,7 +320,7 @@ impl Browsers {
 
     /// Input waits briefly for the watched tab to attach, never long enough
     /// to hold up the other requests on the user's connection.
-    pub async fn input(&self, session_id: &str, input: BrowserInput) -> laravel::Result<()> {
+    pub async fn input(&self, session_id: &str, input: BrowserInput) -> AppResult<()> {
         let browser = self.require(session_id)?;
         browser.touch();
         let _ = tokio::time::timeout(INPUT_WAIT, self.ensure_screencast(&browser, false)).await;
@@ -353,12 +359,12 @@ impl Browsers {
     /// the secret's expiry.
     pub async fn fill_secret(
         &self,
+        app: &App,
         session_id: &str,
         target_id: Option<&str>,
         selector: &str,
         fill: &BrowserFill,
-        secrets: &Secrets,
-    ) -> laravel::Result<(String, String)> {
+    ) -> AppResult<(String, String)> {
         let Some(browser) = self.get(session_id) else {
             return Err(refused(
                 "Your browser is not running. Call browser_open and load the sign-in page first.",
@@ -388,7 +394,7 @@ impl Browsers {
         let Some(attached) = attached["sessionId"].as_str().map(str::to_owned) else {
             return Err(refused("Could not read the page"));
         };
-        let filled = type_secret(&browser.cdp, &attached, selector, fill, secrets).await;
+        let filled = type_secret(app, &browser.cdp, &attached, selector, fill).await;
         let _ = browser
             .cdp
             .send(
@@ -404,31 +410,36 @@ impl Browsers {
     /// running starts in the background, since it may first need Chrome
     /// downloaded; its state shows the progress.
     pub async fn navigate(
-        self: Arc<Self>,
+        &self,
+        app: &App,
         session_id: &str,
         process_id: &str,
         url: &str,
-    ) -> laravel::Result<bool> {
+    ) -> AppResult<bool> {
         if let Some(browser) = self.get(session_id) {
             self.show(&browser, url).await?;
             return Ok(false);
         }
-        let (session_id, process_id, url) =
-            (session_id.to_owned(), process_id.to_owned(), url.to_owned());
-        laravel::task::spawn(async move {
-            let shown = match self.ensure(&session_id, &process_id).await {
-                Ok(browser) => self.show(&browser, &url).await,
+        let (app, session_id, process_id, url) = (
+            app.clone(),
+            session_id.to_owned(),
+            process_id.to_owned(),
+            url.to_owned(),
+        );
+        tokio::spawn(async move {
+            let shown = match app.browsers.ensure(&app, &session_id, &process_id).await {
+                Ok(browser) => app.browsers.show(&browser, &url).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = shown {
                 tracing::debug!(%error, "browser.navigate_failed");
-                changed().await;
+                changed(&app).await;
             }
         });
         Ok(true)
     }
 
-    async fn show(&self, browser: &Managed, url: &str) -> laravel::Result<()> {
+    async fn show(&self, browser: &Managed, url: &str) -> AppResult<()> {
         browser.touch();
         self.ensure_screencast(browser, false).await;
         let streaming = browser.view().screencast.clone();
@@ -449,7 +460,12 @@ impl Browsers {
         sent.map(drop).map_err(refused)
     }
 
-    pub async fn select_tab(&self, session_id: &str, target_id: &str) -> laravel::Result<()> {
+    pub async fn select_tab(
+        &self,
+        app: &App,
+        session_id: &str,
+        target_id: &str,
+    ) -> AppResult<()> {
         let browser = self.require(session_id)?;
         {
             let mut view = browser.view();
@@ -469,17 +485,18 @@ impl Browsers {
             )
             .await;
         self.ensure_screencast(&browser, true).await;
-        changed().await;
+        changed(app).await;
         Ok(())
     }
 
     pub async fn request_help(
         &self,
+        app: &App,
         session_id: &str,
         process_id: &str,
         reason: &str,
-    ) -> laravel::Result<()> {
-        let browser = self.ensure(session_id, process_id).await?;
+    ) -> AppResult<()> {
+        let browser = self.ensure(app, session_id, process_id).await?;
         {
             let mut view = browser.view();
             view.last_activity = Instant::now();
@@ -488,32 +505,40 @@ impl Browsers {
                 requested_at: crate::time::now_iso(),
             });
         }
-        BrowserHelpRequested {
-            process_id: process_id.to_owned(),
-            reason: reason.to_owned(),
-        }
-        .dispatch()
-        .await?;
-        changed().await;
+        events::dispatch(
+            app,
+            BrowserHelpRequested {
+                process_id: process_id.to_owned(),
+                reason: reason.to_owned(),
+            },
+        )
+        .await;
+        changed(app).await;
         Ok(())
     }
 
     /// The user finished what the agent asked for, or stepped in unasked.
-    pub async fn finish_help(&self, session_id: &str, note: Option<&str>) -> laravel::Result<()> {
+    pub async fn finish_help(
+        &self,
+        app: &App,
+        session_id: &str,
+        note: Option<&str>,
+    ) -> AppResult<()> {
         let browser = self.require(session_id)?;
         let asked = {
             let mut view = browser.view();
             view.last_activity = Instant::now();
             view.help.take()
         };
-        settle(&browser.process_id).await;
-        changed().await;
+        settle(app, &browser.process_id).await;
+        changed(app).await;
         let lead = if asked.is_some() {
             "The user finished in your browser."
         } else {
             "The user used your browser."
         };
         message_agent(
+            app,
             &browser.process_id,
             format!(
                 "[browser] {lead}{} Check its current state before you carry on.",
@@ -525,7 +550,12 @@ impl Browsers {
     }
 
     /// The user won't do what the agent asked for in its browser.
-    pub async fn decline_help(&self, session_id: &str, note: Option<&str>) -> laravel::Result<()> {
+    pub async fn decline_help(
+        &self,
+        app: &App,
+        session_id: &str,
+        note: Option<&str>,
+    ) -> AppResult<()> {
         let browser = self.require(session_id)?;
         let asked = {
             let mut view = browser.view();
@@ -535,9 +565,10 @@ impl Browsers {
             view.last_activity = Instant::now();
             asked
         };
-        settle(&browser.process_id).await;
-        changed().await;
+        settle(app, &browser.process_id).await;
+        changed(app).await;
         message_agent(
+            app,
             &browser.process_id,
             format!(
                 "[browser] The user declined your request for help (\"{}\").{} Don't ask again for the same thing; carry on another way, or say what you're blocked on.",
@@ -550,9 +581,9 @@ impl Browsers {
     }
 
     /// Stops the session's browser, and removes its profile if asked.
-    pub async fn stop(&self, session_id: &str, remove_profile: bool) {
+    pub async fn stop(&self, app: Option<&App>, session_id: &str, remove_profile: bool) {
         if let Some(browser) = self.get(session_id) {
-            self.shutdown(&browser).await;
+            self.shutdown(app, &browser).await;
         }
         if remove_profile {
             let _ = tokio::fs::remove_dir_all(self.profiles().join(safe_name(session_id))).await;
@@ -562,15 +593,15 @@ impl Browsers {
     /// Stops the browsers of sessions that have ended and removes their
     /// profiles, including ones left from before a restart. A browser still
     /// starting checks for itself once it is up.
-    pub async fn reap(&self) -> laravel::Result<()> {
+    pub async fn reap(&self, app: &App) -> AppResult<()> {
         let running: Vec<String> = self
             .browsers
             .lock()
             .map(|browsers| browsers.keys().cloned().collect())
             .unwrap_or_default();
         for session_id in running {
-            if !is_live(&session_id).await? {
-                self.stop(&session_id, true).await;
+            if !is_live(&app.db, &session_id).await? {
+                self.stop(Some(app), &session_id, true).await;
             }
         }
         let Ok(mut entries) = tokio::fs::read_dir(self.profiles()).await else {
@@ -582,7 +613,7 @@ impl Browsers {
                 .launching
                 .lock()
                 .is_ok_and(|launching| launching.contains(&name));
-            if self.get(&name).is_none() && !launching && !is_live(&name).await? {
+            if self.get(&name).is_none() && !launching && !is_live(&app.db, &name).await? {
                 let _ = tokio::fs::remove_dir_all(entry.path()).await;
             }
         }
@@ -615,7 +646,8 @@ impl Browsers {
             .lock()
             .map(|browsers| browsers.values().cloned().collect())
             .unwrap_or_default();
-        futures_util::future::join_all(running.iter().map(|browser| self.shutdown(browser))).await;
+        futures_util::future::join_all(running.iter().map(|browser| self.shutdown(None, browser)))
+            .await;
         if let Some(mut display) = self.display.lock().await.take() {
             terminate(&mut display.child).await;
         }
@@ -623,7 +655,7 @@ impl Browsers {
 
     /// Stops screencasts nobody watches, and browsers idle past the
     /// retirement window.
-    pub async fn run(&self) {
+    pub async fn run(&self, app: &App) {
         let mut stop = self.stop.subscribe();
         loop {
             tokio::select! {
@@ -651,13 +683,18 @@ impl Browsers {
                 if unwatched && let Ok(_switching) = browser.switching.try_lock() {
                     stop_screencast(&browser).await;
                 } else if idle && browser.switching.try_lock().is_ok() {
-                    self.shutdown(&browser).await;
+                    self.shutdown(Some(app), &browser).await;
                 }
             }
         }
     }
 
-    async fn ensure(&self, session_id: &str, process_id: &str) -> laravel::Result<Arc<Managed>> {
+    async fn ensure(
+        &self,
+        app: &App,
+        session_id: &str,
+        process_id: &str,
+    ) -> AppResult<Arc<Managed>> {
         if self.disposed.load(Ordering::Acquire) {
             return Err(refused("Patterm is shutting down"));
         }
@@ -668,22 +705,26 @@ impl Browsers {
         // a cancelled MCP call, never leaves Chrome, the display or the
         // profile behind: the launch finishes and registers the browser,
         // or cleans up after itself.
-        let (session_id, process_id) = (session_id.to_owned(), process_id.to_owned());
-        laravel::task::spawn(async move {
-            laravel::resolve::<Self>()
-                .await?
-                .ensure_owned(&session_id, &process_id)
+        let (app, session_id, process_id) = (
+            app.clone(),
+            session_id.to_owned(),
+            process_id.to_owned(),
+        );
+        tokio::spawn(async move {
+            app.browsers
+                .ensure_owned(&app, &session_id, &process_id)
                 .await
         })
         .await
-        .map_err(|error| laravel::Error::msg(error.to_string()))?
+        .map_err(|error| AppError::msg(error.to_string()))?
     }
 
     async fn ensure_owned(
         &self,
+        app: &App,
         session_id: &str,
         process_id: &str,
-    ) -> laravel::Result<Arc<Managed>> {
+    ) -> AppResult<Arc<Managed>> {
         let _launch = self.launch.lock().await;
         if self.disposed.load(Ordering::Acquire) {
             return Err(refused("Patterm is shutting down"));
@@ -696,15 +737,18 @@ impl Browsers {
         }
         let launched = async {
             let mut stop = self.stop.subscribe();
+            let notify_app = app.clone();
+            let on_change = move || {
+                let app = notify_app.clone();
+                tokio::spawn(async move { changed(&app).await; });
+            };
             let chrome = tokio::select! {
                 _ = stop.wait_for(|stopped| *stopped) => {
                     return Err(refused("Patterm is shutting down"));
                 }
-                chrome = self.installer.ensure(&|| {
-                    laravel::task::spawn(changed());
-                }) => chrome.map_err(refused)?,
+                chrome = self.installer.ensure(&app.http, &on_change) => chrome.map_err(refused)?,
             };
-            self.launch(session_id, process_id, &chrome).await
+            self.launch(app, session_id, process_id, &chrome).await
         }
         .await;
         if let Ok(mut launching) = self.launching.lock() {
@@ -715,10 +759,11 @@ impl Browsers {
 
     async fn launch(
         &self,
+        app: &App,
         session_id: &str,
         process_id: &str,
         chrome: &InstalledChrome,
-    ) -> laravel::Result<Arc<Managed>> {
+    ) -> AppResult<Arc<Managed>> {
         let valid = !session_id.is_empty()
             && session_id.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-')
@@ -727,7 +772,7 @@ impl Browsers {
             return Err(refused("Invalid session id"));
         }
         // A first download can outlast the session that asked for it.
-        if !is_live(session_id).await? {
+        if !is_live(&app.db, session_id).await? {
             return Err(refused("The session has ended"));
         }
         let profile = self.profiles().join(safe_name(session_id));
@@ -739,7 +784,7 @@ impl Browsers {
             _ => None,
         };
         let launched = self
-            .start_chrome(session_id, process_id, chrome, &profile, display.clone())
+            .start_chrome(app, session_id, process_id, chrome, &profile, display.clone())
             .await;
         match launched {
             Ok(browser) => Ok(browser),
@@ -747,7 +792,7 @@ impl Browsers {
                 if display.is_some() {
                     self.release_display().await;
                 }
-                if !is_live(session_id).await.unwrap_or(false) {
+                if !is_live(&app.db, session_id).await.unwrap_or(false) {
                     let _ = tokio::fs::remove_dir_all(&profile).await;
                 }
                 Err(refused(error))
@@ -757,6 +802,7 @@ impl Browsers {
 
     async fn start_chrome(
         &self,
+        app: &App,
         session_id: &str,
         process_id: &str,
         chrome: &InstalledChrome,
@@ -820,7 +866,7 @@ impl Browsers {
                 return Err(error);
             }
         };
-        if self.disposed.load(Ordering::Acquire) || !is_live(session_id).await.unwrap_or(false) {
+        if self.disposed.load(Ordering::Acquire) || !is_live(&app.db, session_id).await.unwrap_or(false) {
             cdp.close().await;
             kill_group(pid);
             if tokio::time::timeout(STOP_WAIT, child.wait()).await.is_ok() {
@@ -860,19 +906,19 @@ impl Browsers {
         // Stopping the browser now kills its process group.
         guard.disarm();
         let watched = Arc::clone(&browser);
-        laravel::task::spawn(async move {
+        let watch_app = app.clone();
+        tokio::spawn(async move {
             let _ = child.wait().await;
             exited_tx.send_replace(true);
-            if let Ok(browsers) = laravel::resolve::<Self>().await {
-                browsers.shutdown(&watched).await;
-            }
+            watch_app.browsers.shutdown(Some(&watch_app), &watched).await;
         });
-        laravel::task::spawn(follow(
+        tokio::spawn(follow(
+            app.clone(),
             Arc::clone(&browser),
             events,
             Arc::clone(&self.frame_seq),
         ));
-        changed().await;
+        changed(app).await;
         Ok(browser)
     }
 
@@ -916,7 +962,7 @@ impl Browsers {
         }
     }
 
-    async fn shutdown(&self, browser: &Arc<Managed>) {
+    async fn shutdown(&self, app: Option<&App>, browser: &Arc<Managed>) {
         if browser.stopping.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -928,8 +974,10 @@ impl Browsers {
             browsers.remove(&browser.session_id);
         }
         browser.frames.send_modify(|_| {});
-        if browser.view().help.take().is_some() {
-            settle(&browser.process_id).await;
+        if browser.view().help.take().is_some()
+            && let Some(app) = app
+        {
+            settle(app, &browser.process_id).await;
         }
         let _ = browser
             .cdp
@@ -946,8 +994,10 @@ impl Browsers {
         if browser.display {
             self.release_display().await;
         }
-        if !self.disposed.load(Ordering::Acquire) {
-            changed().await;
+        if !self.disposed.load(Ordering::Acquire)
+            && let Some(app) = app
+        {
+            changed(app).await;
         }
     }
 }
@@ -959,12 +1009,12 @@ impl Browsers {
 /// can't reach the DOM's methods, and held by a reference that doesn't
 /// survive the page navigating away.
 async fn type_secret(
+    app: &App,
     cdp: &Cdp,
     session: &str,
     selector: &str,
     fill: &BrowserFill,
-    secrets: &Secrets,
-) -> laravel::Result<String> {
+) -> AppResult<String> {
     // Text input goes only to a focused page, and Patterm's Chrome has no
     // focused window. Detaching ends the emulation.
     cdp.send(
@@ -1034,7 +1084,7 @@ async fn type_secret(
             "The page changed while the secret was being filled",
         ));
     }
-    let value = fill.value(secrets, &host).await?;
+    let value = fill.value(&app.db, &app.secrets, &host).await?;
     // Checked and typed in one step, so focus can't move between them.
     let typed = call_on(
         cdp,
@@ -1078,7 +1128,7 @@ struct Shown {
     url: String,
 }
 
-async fn top_frame(cdp: &Cdp, session: &str) -> laravel::Result<Shown> {
+async fn top_frame(cdp: &Cdp, session: &str) -> AppResult<Shown> {
     let tree = cdp
         .send("Page.getFrameTree", json!({}), Some(session))
         .await
@@ -1117,7 +1167,7 @@ async fn call_on(
     object: &str,
     function: &str,
     arguments: &[Value],
-) -> laravel::Result<Value> {
+) -> AppResult<Value> {
     let arguments: Vec<Value> = arguments
         .iter()
         .map(|value| json!({ "value": value }))
@@ -1145,6 +1195,7 @@ async fn call_on(
 
 /// The browser's events: its tabs and the streamed tab's frames.
 async fn follow(
+    app: App,
     browser: Arc<Managed>,
     mut events: mpsc::UnboundedReceiver<CdpEvent>,
     frame_seq: Arc<AtomicU64>,
@@ -1188,7 +1239,7 @@ async fn follow(
                 if follow {
                     restream(&browser);
                 }
-                changed().await;
+                changed(&app).await;
             }
             "Target.targetDestroyed" => {
                 let target = event.params["targetId"].as_str().unwrap_or_default();
@@ -1217,7 +1268,7 @@ async fn follow(
                 if follow {
                     restream(&browser);
                 }
-                changed().await;
+                changed(&app).await;
             }
             "Page.screencastFrame" => {
                 let streamed = browser.view().screencast.clone();
@@ -1364,54 +1415,53 @@ fn without_kind(input: &BrowserInput) -> Value {
     params
 }
 
-pub async fn is_live(session_id: &str) -> laravel::Result<bool> {
-    Ok(db::connection(APP_READ)?
-        .query("select 1 from sessions where id = ? and exited_at is null")
-        .bind(session_id)
-        .scalar::<Option<i64>>()
-        .await?
-        .is_some())
+pub async fn is_live(db: &Database, session_id: &str) -> AppResult<bool> {
+    Ok(
+        sqlx::query_scalar::<_, i64>("select 1 from sessions where id = ? and exited_at is null")
+            .bind(session_id)
+            .fetch_optional(db.read())
+            .await?
+            .is_some(),
+    )
 }
 
-async fn changed() {
-    let sent = DataChanged {
-        topics: vec![ChangeTopic::Browser],
-    }
-    .dispatch()
+async fn changed(app: &App) {
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: vec![ChangeTopic::Browser],
+        },
+    )
     .await;
-    if let Err(error) = sent {
-        tracing::debug!(%error, "browser.changed_failed");
-    }
 }
 
-async fn settle(process_id: &str) {
-    let sent = BrowserHelpSettled {
-        process_id: process_id.to_owned(),
-    }
-    .dispatch()
+async fn settle(app: &App, process_id: &str) {
+    events::dispatch(
+        app,
+        BrowserHelpSettled {
+            process_id: process_id.to_owned(),
+        },
+    )
     .await;
-    if let Err(error) = sent {
-        tracing::warn!(%error, "settling a browser help request failed");
-    }
 }
 
 /// Sends `[browser] ..` text to an agent, through `notifications::listeners`.
-async fn message_agent(process_id: &str, text: String) {
-    let sent = BrowserAgentMessage {
-        process_id: process_id.to_owned(),
-        text,
-    }
-    .dispatch()
+async fn message_agent(app: &App, process_id: &str, text: String) {
+    events::dispatch(
+        app,
+        BrowserAgentMessage {
+            process_id: process_id.to_owned(),
+            text,
+        },
+    )
     .await;
-    if let Err(error) = sent {
-        tracing::warn!(%error, "telling an agent about its browser failed");
-    }
 }
 
 /// Stops ended sessions' browsers a second after the workbench changes.
-pub async fn reap_on_change(event: Event<DataChanged>, browsers: Inject<Browsers>) {
+pub async fn reap_on_change(app: &App, event: &DataChanged) {
     static REAPING: AtomicBool = AtomicBool::new(false);
-    let any = browsers
+    let any = app
+        .browsers
         .browsers
         .lock()
         .is_ok_and(|running| !running.is_empty());
@@ -1421,10 +1471,11 @@ pub async fn reap_on_change(event: Event<DataChanged>, browsers: Inject<Browsers
     {
         return;
     }
-    laravel::task::spawn(async move {
+    let app = app.clone();
+    tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
         REAPING.store(false, Ordering::Release);
-        if let Err(error) = browsers.reap().await {
+        if let Err(error) = app.browsers.reap(&app).await {
             tracing::warn!(%error, "stopping ended agents' browsers failed");
         }
     });

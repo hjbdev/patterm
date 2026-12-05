@@ -1,4 +1,4 @@
-use laravel::time::Timestamp;
+use jiff::Timestamp;
 
 /// Now as JavaScript's `toISOString` writes it, UTC with milliseconds, which
 /// is how every stored time reads.

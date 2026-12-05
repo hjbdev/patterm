@@ -10,11 +10,11 @@ use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::path::Path;
 
-use laravel::db;
 use serde_json::Value;
 
+use crate::app::App;
 use crate::config::ServerConfig;
-use crate::database::APP_READ;
+use crate::error::AppResult;
 use crate::mcp::refused;
 
 const INVALID: &str = "Invalid OpenCode bridge identity";
@@ -22,10 +22,10 @@ const INVALID: &str = "Invalid OpenCode bridge identity";
 /// The agent identity behind an OpenCode tool call: the session must belong
 /// to exactly one running Patterm agent.
 pub async fn identity(
+    app: &App,
     token: Option<&Value>,
     session_id: Option<&Value>,
-) -> laravel::Result<String> {
-    let config = laravel::resolve::<ServerConfig>().await?;
+) -> AppResult<String> {
     let token = token.and_then(Value::as_str);
     let session_id = session_id
         .and_then(Value::as_str)
@@ -33,24 +33,23 @@ pub async fn identity(
     let (Some(token), Some(session_id)) = (token, session_id) else {
         return Err(refused(INVALID));
     };
-    if !saved_token(&config.data_dir).is_some_and(|saved| saved == token) {
+    if !saved_token(&app.config.data_dir).is_some_and(|saved| saved == token) {
         return Err(refused(INVALID));
     }
-    #[derive(db::FromRow)]
+    #[derive(sqlx::FromRow)]
     struct Row {
         mcp_identity: String,
     }
-    let identities = db::connection(APP_READ)?
-        .query(
-            "select sessions.mcp_identity from sessions
-             join processes on processes.id = sessions.process_id
-             where sessions.harness = 'opencode' and sessions.resume_id = ?
-               and sessions.exited_at is null and processes.status = 'running'
-               and sessions.mcp_identity is not null",
-        )
-        .bind(session_id)
-        .select_as::<Row>()
-        .await?;
+    let identities: Vec<Row> = sqlx::query_as(
+        "select sessions.mcp_identity from sessions
+         join processes on processes.id = sessions.process_id
+         where sessions.harness = 'opencode' and sessions.resume_id = ?
+           and sessions.exited_at is null and processes.status = 'running'
+           and sessions.mcp_identity is not null",
+    )
+    .bind(session_id)
+    .fetch_all(app.db.read())
+    .await?;
     match identities.as_slice() {
         [row] => Ok(row.mcp_identity.clone()),
         _ => Err(refused(
@@ -60,11 +59,10 @@ pub async fn identity(
 }
 
 /// Whether `token` is the bridge's, for its catalogue requests.
-pub async fn is_bridge(token: Option<&Value>) -> laravel::Result<bool> {
-    let config = laravel::resolve::<ServerConfig>().await?;
-    Ok(token
+pub fn is_bridge(config: &ServerConfig, token: Option<&Value>) -> bool {
+    token
         .and_then(Value::as_str)
-        .is_some_and(|token| saved_token(&config.data_dir).is_some_and(|saved| saved == token)))
+        .is_some_and(|token| saved_token(&config.data_dir).is_some_and(|saved| saved == token))
 }
 
 /// The saved token, when the file is this user's alone and holds a UUID.

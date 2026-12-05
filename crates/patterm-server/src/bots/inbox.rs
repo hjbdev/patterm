@@ -7,13 +7,15 @@
 //! one as uncertain instead of sending it again. Scope is stored with each item and
 //! checked before counting, paging or rendering.
 
-use laravel::db;
-use laravel::db::AnyTransaction;
 use patterm_protocol::bots::{Bot, BotPurview};
 use serde::Deserialize;
 use serde_json::json;
+use sqlx::SqliteConnection;
+use uuid::Uuid;
 
-use crate::database::{APP, APP_READ};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::mcp::Caller;
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
@@ -174,7 +176,7 @@ pub struct Listed {
     pub total: usize,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Row {
     id: String,
     kind: String,
@@ -235,8 +237,8 @@ struct StoredFocus {
 
 /// The bot's stored Focus setting. The controls that change it arrive with
 /// native digest delivery.
-pub async fn focus(bot_id: &str) -> laravel::Result<StoredFocusView> {
-    let stored = crate::settings::read_raw(&focus_key(bot_id)).await?;
+pub async fn focus(db: &Database, bot_id: &str) -> AppResult<StoredFocusView> {
+    let stored = crate::settings::read_raw(db, &focus_key(bot_id)).await?;
     let focus = stored
         .as_deref()
         .and_then(|json| serde_json::from_str::<StoredFocus>(json).ok())
@@ -255,18 +257,23 @@ pub struct StoredFocusView {
 
 /// Stores a Focus change, merging on the writer connection. Off always
 /// records the intent to flush; the native digest delivery follows.
-pub async fn set_focus(bot_id: &str, enabled: bool) -> laravel::Result<StoredFocusView> {
+pub async fn set_focus(
+    db: &Database,
+    bot_id: &str,
+    enabled: bool,
+) -> AppResult<StoredFocusView> {
     let key = focus_key(bot_id);
-    db::connection(APP)?
-        .transaction(async |tx| write_focus_in(tx, &key, enabled).await)
-        .await
+    let mut tx = db.begin().await?;
+    let view = write_focus_in(&mut tx, &key, enabled).await?;
+    tx.commit().await?;
+    Ok(view)
 }
 
 async fn write_focus_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     key: &str,
     enabled: bool,
-) -> laravel::Result<StoredFocusView> {
+) -> AppResult<StoredFocusView> {
     let current = read_focus(tx, key).await?;
     if current.enabled == enabled {
         return Ok(current);
@@ -284,41 +291,41 @@ async fn write_focus_in(
 /// released after a capability change. This is not registered as a public
 /// tool until native digest delivery lands.
 pub async fn set_focus_as(
+    db: &Database,
     bot_id: &str,
     enabled: bool,
     authority: FocusAuthority<'_>,
-) -> laravel::Result<StoredFocusView> {
+) -> AppResult<StoredFocusView> {
     let key = focus_key(bot_id);
-    db::connection(APP)?
-        .transaction(async |tx| {
-            let bot = super::settings::bot_in(tx, bot_id)
-                .await?
-                .ok_or_else(|| crate::mcp::refused(format!("unknown bot: {bot_id}")))?;
-            let permitted = match authority {
-                FocusAuthority::Owner => true,
-                FocusAuthority::Assistant(caller) => {
-                    bot_id == patterm_protocol::bots::ASSISTANT_BOT_ID
-                        && caller == patterm_protocol::bots::ASSISTANT_BOT_ID
-                }
-                FocusAuthority::Bot(caller) => bot_id == caller,
-            };
-            if !permitted {
-                return Err(crate::mcp::refused(
-                    "Focus mode can only be changed by the owner or by the bot itself",
-                ));
-            }
-            if enabled && !bot.focus {
-                return Err(crate::mcp::refused(format!(
-                    "{} doesn't use Focus mode. Turn it on in Settings › Bots.",
-                    bot.name
-                )));
-            }
-            write_focus_in(tx, &key, enabled).await
-        })
-        .await
+    let mut tx = db.begin().await?;
+    let bot = super::settings::bot_in(&mut tx, bot_id)
+        .await?
+        .ok_or_else(|| crate::mcp::refused(format!("unknown bot: {bot_id}")))?;
+    let permitted = match authority {
+        FocusAuthority::Owner => true,
+        FocusAuthority::Assistant(caller) => {
+            bot_id == patterm_protocol::bots::ASSISTANT_BOT_ID
+                && caller == patterm_protocol::bots::ASSISTANT_BOT_ID
+        }
+        FocusAuthority::Bot(caller) => bot_id == caller,
+    };
+    if !permitted {
+        return Err(crate::mcp::refused(
+            "Focus mode can only be changed by the owner or by the bot itself",
+        ));
+    }
+    if enabled && !bot.focus {
+        return Err(crate::mcp::refused(format!(
+            "{} doesn't use Focus mode. Turn it on in Settings › Bots.",
+            bot.name
+        )));
+    }
+    let view = write_focus_in(&mut tx, &key, enabled).await?;
+    tx.commit().await?;
+    Ok(view)
 }
 
-async fn read_focus(tx: &mut AnyTransaction<'_>, key: &str) -> laravel::Result<StoredFocusView> {
+async fn read_focus(tx: &mut SqliteConnection, key: &str) -> AppResult<StoredFocusView> {
     let stored = crate::settings::read_raw_in(tx, key).await?;
     let focus = stored
         .as_deref()
@@ -350,43 +357,39 @@ impl Input {
 /// Whether a producer may hold for this bot now: Focus must be allowed and
 /// on, or an earlier backlog must still be waiting. The decision and the
 /// insert share one writer transaction.
-pub async fn hold_for(bot_id: &str, input: Input) -> laravel::Result<bool> {
-    db::connection(APP)?
-        .transaction(async |tx| {
-            let bot = super::settings::bot_in(tx, bot_id).await?;
-            if !hold_allowed(tx, bot_id, bot.as_ref()).await? {
-                return Ok(false);
-            }
-            for scope in input.scopes() {
-                if !scope_exists(tx, scope).await? {
-                    return Err(crate::mcp::refused(
-                        "Focus items need a workspace or existing project:<id> source scope",
-                    ));
-                }
-            }
-            enqueue_in(tx, bot_id, input).await?;
-            Ok(true)
-        })
-        .await
+pub async fn hold_for(db: &Database, bot_id: &str, input: Input) -> AppResult<bool> {
+    let mut tx = db.begin().await?;
+    let bot = super::settings::bot_in(&mut tx, bot_id).await?;
+    if !hold_allowed(&mut tx, bot_id, bot.as_ref()).await? {
+        return Ok(false);
+    }
+    for scope in input.scopes() {
+        if !scope_exists(&mut tx, scope).await? {
+            return Err(crate::mcp::refused(
+                "Focus items need a workspace or existing project:<id> source scope",
+            ));
+        }
+    }
+    enqueue_in(&mut tx, bot_id, input).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Whether the bot may hold now: its Focus capability is on and the stored
 /// Focus is on, or an earlier backlog is still waiting.
 async fn hold_allowed(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     bot_id: &str,
     bot: Option<&Bot>,
-) -> laravel::Result<bool> {
+) -> AppResult<bool> {
     let focus = read_focus(tx, &focus_key(bot_id)).await?;
-    let pending: i64 = tx
-        .query(
-            "select count(*) from assistant_inbox
-             where bot_id = ? and delivered_at is null",
-        )
-        .bind(bot_id)
-        .scalar()
-        .await?
-        .unwrap_or(0);
+    let pending: i64 = sqlx::query_scalar(
+        "select count(*) from assistant_inbox
+         where bot_id = ? and delivered_at is null",
+    )
+    .bind(bot_id)
+    .fetch_one(tx)
+    .await?;
     let allowed = bot.is_some_and(|bot| bot.enabled && bot.focus);
     // The backlog exception is historical: a missing or non-Focus config
     // with pending items still keeps later items behind them.
@@ -400,10 +403,11 @@ async fn hold_allowed(
 /// mark in one APP transaction. It does not touch report timers or write
 /// `message.sent`, and no rendered body enters the event.
 pub async fn hold_direct(
+    app: &App,
     sender: &Caller,
     bot_id: &str,
     body: &str,
-) -> laravel::Result<Option<HeldDirect>> {
+) -> AppResult<Option<HeldDirect>> {
     if body.len() > super::relay::BOT_MESSAGE_MAX_BYTES {
         return Err(crate::mcp::refused(
             "send_message: messages to a bot are limited to 8 KB; put details in a scratchpad and link it",
@@ -420,103 +424,96 @@ pub async fn hold_direct(
         ));
     }
     let (session_id, project_id) = (sender.session_id.as_str(), sender.project_id.as_str());
-    db::connection(APP)?
-        .transaction(async |tx| {
-            let Some(bot) = super::settings::bot_in(tx, bot_id).await? else {
-                return Err(crate::mcp::refused(format!("unknown bot: {bot_id}")));
-            };
-            if !bot.enabled {
-                return Err(crate::mcp::refused(format!(
-                    "send_message: {} is turned off",
-                    bot.name
-                )));
-            }
-            if !hold_allowed(tx, bot_id, Some(&bot)).await? {
-                return Ok(None);
-            }
-            let Some((target_process_id, target_session_id)) = bot_route(tx, bot_id).await? else {
-                return Err(crate::mcp::refused(format!(
-                    "send_message: {} is not running",
-                    bot.name
-                )));
-            };
-            if target_process_id == process_id {
-                return Err(crate::mcp::refused(
-                    "send_message: a bot cannot message itself",
-                ));
-            }
-            let source = direct_source(tx, session_id, process_id, project_id).await?;
-            // A bot's own hidden project has no user-facing scope. Deliver
-            // directly rather than inventing a scope it might escape.
-            let Some(source_scope) = source.scope else {
-                return Ok(None);
-            };
-            if !bot.purview.allows(&source.project_id) {
-                return Err(crate::mcp::refused(
-                    "send_message: the caller's project is outside the bot's purview",
-                ));
-            }
-            let item_id = enqueue_in(
-                tx,
-                bot_id,
-                Input {
-                    kind: Kind::AgentMessage,
-                    source_process_id: Some(process_id.to_owned()),
-                    source_scope,
-                    source_scopes: Vec::new(),
-                    title: source.title,
-                    body: body.to_owned(),
-                    dedupe_key: None,
-                },
-            )
-            .await?;
-            let actor = Actor {
-                kind: ActorKind::Agent,
-                id: Some(session_id.to_owned()),
-            };
-            let event_id = TimelineEvent {
-                event_type: "message.held",
-                project_id: Some(&source.project_id),
-                session_id: Some(session_id),
-                process_id: Some(process_id),
-                actor: &actor,
-                metadata: json!({
-                    "to_bot_id": bot_id,
-                    "to_process_id": target_process_id,
-                    "to_session_id": target_session_id,
-                    "hold_id": item_id,
-                }),
-            }
-            .append()
-            .await?;
-            let bot_id = bot_id.to_owned();
-            tx.after_commit(move || async move {
-                // The row and its mark are committed; let clients read the
-                // new pending state. No body is carried here.
-                super::emit(&bot_id).await;
-                Ok(())
-            })
-            .await?;
-            Ok(Some(HeldDirect { item_id, event_id }))
-        })
-        .await
+    let mut tx = app.db.begin().await?;
+    let Some(bot) = super::settings::bot_in(&mut tx, bot_id).await? else {
+        return Err(crate::mcp::refused(format!("unknown bot: {bot_id}")));
+    };
+    if !bot.enabled {
+        return Err(crate::mcp::refused(format!(
+            "send_message: {} is turned off",
+            bot.name
+        )));
+    }
+    if !hold_allowed(&mut tx, bot_id, Some(&bot)).await? {
+        return Ok(None);
+    }
+    let Some((target_process_id, target_session_id)) = bot_route(&mut tx, bot_id).await? else {
+        return Err(crate::mcp::refused(format!(
+            "send_message: {} is not running",
+            bot.name
+        )));
+    };
+    if target_process_id == process_id {
+        return Err(crate::mcp::refused(
+            "send_message: a bot cannot message itself",
+        ));
+    }
+    let source = direct_source(&mut tx, session_id, process_id, project_id).await?;
+    // A bot's own hidden project has no user-facing scope. Deliver
+    // directly rather than inventing a scope it might escape.
+    let Some(source_scope) = source.scope else {
+        return Ok(None);
+    };
+    if !bot.purview.allows(&source.project_id) {
+        return Err(crate::mcp::refused(
+            "send_message: the caller's project is outside the bot's purview",
+        ));
+    }
+    let item_id = enqueue_in(
+        &mut tx,
+        bot_id,
+        Input {
+            kind: Kind::AgentMessage,
+            source_process_id: Some(process_id.to_owned()),
+            source_scope,
+            source_scopes: Vec::new(),
+            title: source.title,
+            body: body.to_owned(),
+            dedupe_key: None,
+        },
+    )
+    .await?;
+    let actor = Actor {
+        kind: ActorKind::Agent,
+        id: Some(session_id.to_owned()),
+    };
+    let event_id = TimelineEvent {
+        event_type: "message.held",
+        project_id: Some(&source.project_id),
+        session_id: Some(session_id),
+        process_id: Some(process_id),
+        actor: &actor,
+        metadata: json!({
+            "to_bot_id": bot_id,
+            "to_process_id": target_process_id,
+            "to_session_id": target_session_id,
+            "hold_id": item_id,
+        }),
+    }
+    .append_in(&mut tx)
+    .await?;
+    tx.commit().await?;
+    // The row and its mark are committed; let clients read the
+    // new pending state. No body is carried here.
+    super::emit(app, bot_id).await;
+    Ok(Some(HeldDirect { item_id, event_id }))
 }
 
 /// The bot's current running route, read in the writer so a moved session
 /// cannot be bound to an old process.
 async fn bot_route(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     bot_id: &str,
-) -> laravel::Result<Option<(String, String)>> {
+) -> AppResult<Option<(String, String)>> {
     let sql = format!(
         "select process_id, session_id from ({}) current_route limit 1",
         super::CURRENT_SESSION
     );
-    tx.query(db::sqlx::AssertSqlSafe(sql))
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(super::role(bot_id))
         .bind(bot_id)
-        .select_one_as()
-        .await
+        .fetch_optional(tx)
+        .await?)
 }
 
 struct DirectSource {
@@ -530,12 +527,12 @@ struct DirectSource {
 /// moved session, stopped process, missing/revoked project or non-user
 /// project fails closed before anything is inserted.
 async fn direct_source(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     session_id: &str,
     process_id: &str,
     project_id: &str,
-) -> laravel::Result<DirectSource> {
-    #[derive(db::FromRow)]
+) -> AppResult<DirectSource> {
+    #[derive(sqlx::FromRow)]
     struct Row {
         project_kind: String,
         exited_at: Option<String>,
@@ -544,23 +541,22 @@ async fn direct_source(
         project_name: String,
         name: Option<String>,
     }
-    let row: Option<Row> = tx
-        .query(
-            "select projects.kind as project_kind,
-               sessions.exited_at, processes.project_id as process_project_id,
-               processes.status as process_status, projects.name as project_name,
-               coalesce(sessions.title, processes.name) as name
-             from sessions
-             join processes on processes.id = sessions.process_id
-             join projects on projects.id = sessions.project_id
-             where sessions.id = ? and sessions.process_id = ?
-               and sessions.project_id = ?",
-        )
-        .bind(session_id)
-        .bind(process_id)
-        .bind(project_id)
-        .select_one_as()
-        .await?;
+    let row: Option<Row> = sqlx::query_as(
+        "select projects.kind as project_kind,
+           sessions.exited_at, processes.project_id as process_project_id,
+           processes.status as process_status, projects.name as project_name,
+           coalesce(sessions.title, processes.name) as name
+         from sessions
+         join processes on processes.id = sessions.process_id
+         join projects on projects.id = sessions.project_id
+         where sessions.id = ? and sessions.process_id = ?
+           and sessions.project_id = ?",
+    )
+    .bind(session_id)
+    .bind(process_id)
+    .bind(project_id)
+    .fetch_optional(tx)
+    .await?;
     let Some(row) = row else {
         return Err(crate::mcp::refused(
             "send_message: the caller is no longer the same running session and project",
@@ -601,29 +597,33 @@ async fn direct_source(
     })
 }
 
-async fn scope_exists(tx: &mut AnyTransaction<'_>, scope: &str) -> laravel::Result<bool> {
+async fn scope_exists(tx: &mut SqliteConnection, scope: &str) -> AppResult<bool> {
     if scope == "workspace" {
         return Ok(true);
     }
     let Some(project_id) = scope.strip_prefix("project:").filter(|id| !id.is_empty()) else {
         return Ok(false);
     };
-    Ok(tx
-        .query("select 1 from projects where id = ? and kind in ('workspace', 'personal')")
-        .bind(project_id)
-        .scalar::<i64>()
-        .await?
-        .is_some())
+    Ok(sqlx::query_scalar::<_, i64>(
+        "select 1 from projects where id = ? and kind in ('workspace', 'personal')",
+    )
+    .bind(project_id)
+    .fetch_optional(tx)
+    .await?
+    .is_some())
 }
 
 /// The immutable scope a producer stores for a project, as the TypeScript
 /// relay did: none for a workspace-wide item, `project:<id>` for a user
 /// project, and none for a bot's own hidden project.
-pub async fn scope_for_project(project_id: Option<&str>) -> laravel::Result<Option<String>> {
+pub async fn scope_for_project(
+    db: &Database,
+    project_id: Option<&str>,
+) -> AppResult<Option<String>> {
     let Some(project_id) = project_id else {
         return Ok(Some("workspace".to_owned()));
     };
-    let kind = project_kind(project_id).await?;
+    let kind = project_kind(db, project_id).await?;
     Ok(match kind.as_deref() {
         Some("assistant") => Some("workspace".to_owned()),
         Some("workspace" | "personal") => Some(format!("project:{project_id}")),
@@ -631,72 +631,78 @@ pub async fn scope_for_project(project_id: Option<&str>) -> laravel::Result<Opti
     })
 }
 
-pub async fn project_kind(project_id: &str) -> laravel::Result<Option<String>> {
-    db::connection(APP_READ)?
-        .query("select kind from projects where id = ?")
+pub async fn project_kind(db: &Database, project_id: &str) -> AppResult<Option<String>> {
+    Ok(sqlx::query_scalar("select kind from projects where id = ?")
         .bind(project_id)
-        .scalar()
-        .await
+        .fetch_optional(db.read())
+        .await?)
 }
 
 /// Whether any item would be held for this bot now: Focus is on, or an
 /// earlier backlog still waits.
-pub async fn holds_now(bot_id: &str) -> laravel::Result<bool> {
-    if focus(bot_id).await?.enabled {
+pub async fn holds_now(db: &Database, bot_id: &str) -> AppResult<bool> {
+    if focus(db, bot_id).await?.enabled {
         return Ok(true);
     }
-    Ok(list(bot_id, None, 0, 0).await?.total > 0)
+    Ok(list(db, bot_id, None, 0, 0).await?.total > 0)
 }
 
 /// The bot whose session, live or stopped, ran in `process_id`.
-pub async fn bot_for(process_id: &str) -> laravel::Result<Option<String>> {
-    db::connection(APP_READ)?
-        .query(
-            "select bot_id from sessions
-             where process_id = ? and session_role in ('assistant', 'bot') and bot_id is not null
-             order by started_at desc limit 1",
-        )
-        .bind(process_id)
-        .scalar()
-        .await
+pub async fn bot_for(db: &Database, process_id: &str) -> AppResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "select bot_id from sessions
+         where process_id = ? and session_role in ('assistant', 'bot') and bot_id is not null
+         order by started_at desc limit 1",
+    )
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 /// The immutable scope of the project a process works in: `workspace` for the
 /// assistant, `project:<id>` for a user project, and none for a hidden bot
 /// project or one that no longer exists.
-pub async fn scope_for_process(process_id: &str) -> laravel::Result<Option<String>> {
-    let project_id: Option<String> = db::connection(APP_READ)?
-        .query("select project_id from processes where id = ?")
-        .bind(process_id)
-        .scalar()
-        .await?;
+pub async fn scope_for_process(
+    db: &Database,
+    process_id: &str,
+) -> AppResult<Option<String>> {
+    let project_id: Option<String> =
+        sqlx::query_scalar("select project_id from processes where id = ?")
+            .bind(process_id)
+            .fetch_optional(db.read())
+            .await?;
     match project_id {
-        Some(project_id) => scope_for_project(Some(&project_id)).await,
+        Some(project_id) => scope_for_project(db, Some(&project_id)).await,
         None => Ok(Some("workspace".to_owned())),
     }
 }
 
 /// Whether `scope` still names this server's workspace or a live user
 /// project. A report from a removed project falls back to the user instead.
-pub async fn scope_is_live(scope: &str) -> laravel::Result<bool> {
+pub async fn scope_is_live(db: &Database, scope: &str) -> AppResult<bool> {
     if scope == "workspace" {
         return Ok(true);
     }
     let Some(project_id) = scope.strip_prefix("project:").filter(|id| !id.is_empty()) else {
         return Ok(false);
     };
-    Ok(db::connection(APP_READ)?
-        .query("select 1 from projects where id = ? and kind in ('workspace', 'personal')")
-        .bind(project_id)
-        .scalar::<i64>()
-        .await?
-        .is_some())
+    Ok(sqlx::query_scalar::<_, i64>(
+        "select 1 from projects where id = ? and kind in ('workspace', 'personal')",
+    )
+    .bind(project_id)
+    .fetch_optional(db.read())
+    .await?
+    .is_some())
 }
 
 /// Whether every `scope` is still live and inside `bot`'s current purview.
-pub async fn scopes_allowed(bot: &Bot, scopes: &[&str]) -> laravel::Result<bool> {
+pub async fn scopes_allowed(
+    db: &Database,
+    bot: &Bot,
+    scopes: &[&str],
+) -> AppResult<bool> {
     for scope in scopes {
-        if !scope_allowed(bot, scope).await? {
+        if !scope_allowed(db, bot, scope).await? {
             return Ok(false);
         }
     }
@@ -704,7 +710,7 @@ pub async fn scopes_allowed(bot: &Bot, scopes: &[&str]) -> laravel::Result<bool>
 }
 
 /// Whether `scope` is still live and inside `bot`'s current purview.
-pub async fn scope_allowed(bot: &Bot, scope: &str) -> laravel::Result<bool> {
+pub async fn scope_allowed(db: &Database, bot: &Bot, scope: &str) -> AppResult<bool> {
     if scope == "workspace" {
         return Ok(bot.purview == BotPurview::All);
     }
@@ -714,19 +720,20 @@ pub async fn scope_allowed(bot: &Bot, scope: &str) -> laravel::Result<bool> {
     if !bot.purview.allows(project_id) {
         return Ok(false);
     }
-    Ok(db::connection(APP_READ)?
-        .query("select 1 from projects where id = ? and kind in ('workspace', 'personal')")
-        .bind(project_id)
-        .scalar::<i64>()
-        .await?
-        .is_some())
+    Ok(sqlx::query_scalar::<_, i64>(
+        "select 1 from projects where id = ? and kind in ('workspace', 'personal')",
+    )
+    .bind(project_id)
+    .fetch_optional(db.read())
+    .await?
+    .is_some())
 }
 
 async fn enqueue_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     bot_id: &str,
     input: Input,
-) -> laravel::Result<String> {
+) -> AppResult<String> {
     let scopes = serde_json::to_string(&input.scopes())?;
     let mut body = input.body;
     if body.chars().count() > BODY_LIMIT {
@@ -736,34 +743,33 @@ async fn enqueue_in(
         );
     }
     let at = now_iso();
-    let id = format!("inbox_{}", laravel::str::uuid());
-    let persisted: Option<String> = tx
-        .query(
-            "insert into assistant_inbox
-               (id, bot_id, kind, source_process_id, source_scope, source_scopes, title, body,
-                dedupe_key, created_at, updated_at)
-             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             on conflict (bot_id, source_scope, dedupe_key)
-               where dedupe_key is not null and digest_id is null
-             do update set title = excluded.title, body = excluded.body,
-               source_process_id = excluded.source_process_id,
-               source_scopes = excluded.source_scopes,
-               occurrences = occurrences + 1, updated_at = excluded.updated_at
-             returning id",
-        )
-        .bind(id)
-        .bind(bot_id)
-        .bind(input.kind.as_str())
-        .bind(input.source_process_id)
-        .bind(input.source_scope)
-        .bind(scopes)
-        .bind(input.title)
-        .bind(body)
-        .bind(input.dedupe_key)
-        .bind(&at)
-        .bind(&at)
-        .scalar()
-        .await?;
+    let id = format!("inbox_{}", Uuid::new_v4());
+    let persisted: Option<String> = sqlx::query_scalar(
+        "insert into assistant_inbox
+           (id, bot_id, kind, source_process_id, source_scope, source_scopes, title, body,
+            dedupe_key, created_at, updated_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         on conflict (bot_id, source_scope, dedupe_key)
+           where dedupe_key is not null and digest_id is null
+         do update set title = excluded.title, body = excluded.body,
+           source_process_id = excluded.source_process_id,
+           source_scopes = excluded.source_scopes,
+           occurrences = occurrences + 1, updated_at = excluded.updated_at
+         returning id",
+    )
+    .bind(id)
+    .bind(bot_id)
+    .bind(input.kind.as_str())
+    .bind(input.source_process_id)
+    .bind(input.source_scope)
+    .bind(scopes)
+    .bind(input.title)
+    .bind(body)
+    .bind(input.dedupe_key)
+    .bind(&at)
+    .bind(&at)
+    .fetch_optional(tx)
+    .await?;
     persisted.ok_or_else(|| crate::mcp::refused("the held item was not persisted"))
 }
 
@@ -800,7 +806,11 @@ fn scope_predicate(bot: &Bot) -> (String, i64, i64, String) {
 /// it, including a hibernated session (wake clears the mark later). Used
 /// before wake and memory so an arbitrary process cannot be woken or given
 /// memory with a digest ID.
-pub async fn current_route(bot_id: &str, process_id: &str) -> laravel::Result<Option<String>> {
+pub async fn current_route(
+    db: &Database,
+    bot_id: &str,
+    process_id: &str,
+) -> AppResult<Option<String>> {
     let sql = format!(
         "select current_route.session_id from ({}) current_route
          join sessions current on current.id = current_route.session_id
@@ -809,101 +819,93 @@ pub async fn current_route(bot_id: &str, process_id: &str) -> laravel::Result<Op
          limit 1",
         super::CURRENT_SESSION
     );
-    db::connection(APP_READ)?
-        .query(db::sqlx::AssertSqlSafe(sql))
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(super::role(bot_id))
         .bind(bot_id)
         .bind(process_id)
-        .scalar()
-        .await
+        .fetch_optional(db.read())
+        .await?)
 }
 
 /// A purview-filtered page: one read transaction snapshots the policy,
 /// count and page, the count and page are filtered in SQL before offset, and
 /// only the page's bodies are loaded. A zero limit runs the count only.
 pub async fn list(
+    db: &Database,
     bot_id: &str,
     digest_id: Option<&str>,
     limit: usize,
     offset: usize,
-) -> laravel::Result<Listed> {
-    db::connection(APP_READ)?
-        .transaction(async |tx| {
-            let Some(bot) = super::settings::bot_in(tx, bot_id).await? else {
-                return Ok(Listed {
-                    items: Vec::new(),
-                    total: 0,
-                });
-            };
-            let (scope, workspace, all, visible) = scope_predicate(&bot);
-            let mut filter = format!("bot_id = ? and {scope}");
-            if digest_id.is_some() {
-                filter.push_str(" and digest_id = ?");
-            } else {
-                filter.push_str(" and delivered_at is null");
-            }
-            let count_sql = format!("select count(*) from assistant_inbox where {filter}");
-            let mut count = tx
-                .query(db::sqlx::AssertSqlSafe(count_sql))
-                .bind(bot_id)
-                .bind(workspace)
-                .bind(all)
-                .bind(visible.clone());
-            if let Some(digest_id) = digest_id {
-                count = count.bind(digest_id);
-            }
-            let total: i64 = count.scalar().await?.unwrap_or(0);
-            let total = usize::try_from(total).unwrap_or(0);
-            if limit == 0 {
-                return Ok(Listed {
-                    items: Vec::new(),
-                    total,
-                });
-            }
-            let page_sql = format!("{SELECT} where {filter} order by seq limit ? offset ?");
-            let mut page = tx
-                .query(db::sqlx::AssertSqlSafe(page_sql))
-                .bind(bot_id)
-                .bind(workspace)
-                .bind(all)
-                .bind(visible);
-            if let Some(digest_id) = digest_id {
-                page = page.bind(digest_id);
-            }
-            page = page
-                .bind(i64::try_from(limit.min(100)).unwrap_or(100))
-                .bind(i64::try_from(offset).unwrap_or(i64::MAX));
-            let rows: Vec<Row> = page.select_as().await?;
-            Ok(Listed {
-                items: rows.into_iter().map(Row::item).collect(),
-                total,
-            })
-        })
-        .await
+) -> AppResult<Listed> {
+    let mut tx = db.read().begin().await?;
+    let Some(bot) = super::settings::bot_in(&mut tx, bot_id).await? else {
+        return Ok(Listed {
+            items: Vec::new(),
+            total: 0,
+        });
+    };
+    let (scope, workspace, all, visible) = scope_predicate(&bot);
+    let mut filter = format!("bot_id = ? and {scope}");
+    if digest_id.is_some() {
+        filter.push_str(" and digest_id = ?");
+    } else {
+        filter.push_str(" and delivered_at is null");
+    }
+    let count_sql = format!("select count(*) from assistant_inbox where {filter}");
+    let mut count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql))
+        .bind(bot_id)
+        .bind(workspace)
+        .bind(all)
+        .bind(visible.clone());
+    if let Some(digest_id) = digest_id {
+        count = count.bind(digest_id);
+    }
+    let total = count.fetch_one(&mut *tx).await?;
+    let total = usize::try_from(total).unwrap_or(0);
+    if limit == 0 {
+        tx.commit().await?;
+        return Ok(Listed {
+            items: Vec::new(),
+            total,
+        });
+    }
+    let page_sql = format!("{SELECT} where {filter} order by seq limit ? offset ?");
+    let mut page = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(page_sql))
+        .bind(bot_id)
+        .bind(workspace)
+        .bind(all)
+        .bind(visible);
+    if let Some(digest_id) = digest_id {
+        page = page.bind(digest_id);
+    }
+    page = page
+        .bind(i64::try_from(limit.min(100)).unwrap_or(100))
+        .bind(i64::try_from(offset).unwrap_or(i64::MAX));
+    let rows = page.fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Listed {
+        items: rows.into_iter().map(Row::item).collect(),
+        total,
+    })
 }
 
 /// Claims every unclaimed pending item under one digest, oldest first.
-pub async fn claim(bot_id: &str) -> laravel::Result<Option<Claim>> {
-    let digest_id = format!("digest_{}", laravel::str::uuid());
-    let claimed = db::connection(APP)?
-        .transaction(async |tx| {
-            Ok(tx
-                .query(
-                    "update assistant_inbox set digest_id = ?
-                     where bot_id = ? and digest_id is null and delivered_at is null
-                       and not exists (
-                         select 1 from assistant_inbox
-                         where bot_id = ? and digest_id is not null and delivered_at is null
-                       )",
-                )
-                .bind(&digest_id)
-                .bind(bot_id)
-                .bind(bot_id)
-                .statement()
-                .await?
-                .rows_affected())
-        })
-        .await?;
+pub async fn claim(db: &Database, bot_id: &str) -> AppResult<Option<Claim>> {
+    let digest_id = format!("digest_{}", Uuid::new_v4());
+    let claimed = sqlx::query(
+        "update assistant_inbox set digest_id = ?
+         where bot_id = ? and digest_id is null and delivered_at is null
+           and not exists (
+             select 1 from assistant_inbox
+             where bot_id = ? and digest_id is not null and delivered_at is null
+           )",
+    )
+    .bind(&digest_id)
+    .bind(bot_id)
+    .bind(bot_id)
+    .execute(db.write())
+    .await?
+    .rows_affected();
     Ok((claimed > 0).then_some(Claim { digest_id }))
 }
 
@@ -915,11 +917,11 @@ pub async fn claim(bot_id: &str) -> laravel::Result<Option<Claim>> {
 /// are checked together in the writer that fences, so a digest cannot be
 /// redirected to an older or arbitrary process.
 async fn target_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     bot_id: &str,
     process_id: &str,
     session_id: &str,
-) -> laravel::Result<Option<String>> {
+) -> AppResult<Option<String>> {
     let sql = format!(
         "select current_route.harness from ({}) current_route
          join sessions current on current.id = current_route.session_id
@@ -929,13 +931,13 @@ async fn target_in(
          limit 1",
         super::CURRENT_SESSION
     );
-    tx.query(db::sqlx::AssertSqlSafe(sql))
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(super::role(bot_id))
         .bind(bot_id)
         .bind(session_id)
         .bind(process_id)
-        .scalar()
-        .await
+        .fetch_optional(tx)
+        .await?)
 }
 
 /// Admits one active digest for one exact live target and returns only the
@@ -945,160 +947,159 @@ async fn target_in(
 /// settled, uncertain or already-started digest is never admitted. The
 /// returned session is the one the native command must use.
 pub async fn begin_dispatch(
+    db: &Database,
     bot_id: &str,
     target: &Target,
     digest_id: &str,
-) -> laravel::Result<Option<Dispatch>> {
-    db::connection(APP)?
-        .transaction(async |tx| {
-            let Some(bot) = super::settings::bot_in(tx, bot_id).await? else {
-                return Ok(None);
-            };
-            if !bot.enabled || read_focus(tx, &focus_key(bot_id)).await?.enabled {
-                return Ok(None);
-            }
-            let Some(harness) =
-                target_in(tx, bot_id, &target.process_id, &target.session_id).await?
-            else {
-                return Ok(None);
-            };
-            if !matches!(harness.as_str(), "codex" | "claude" | "opencode" | "agy") {
-                return Ok(None);
-            }
-            // An ordinary held prompt goes first, checked in the same writer
-            // as the fence so one held during the pre-admission wait cannot
-            // be overtaken.
-            let held: Option<i64> = tx
-                .query(
-                    "select 1 from integrated_held_prompts
-                     where process_id = ? and state = 'held' limit 1",
-                )
-                .bind(&target.process_id)
-                .scalar()
-                .await?;
-            if held.is_some() {
-                return Ok(None);
-            }
-            let active: Option<i64> = tx
-                .query(
-                    "select 1 from assistant_inbox
-                     where bot_id = ? and digest_id = ? and delivered_at is null
-                       and dispatch_started_at is null and delivery is null
-                       and not exists (
-                         select 1 from assistant_inbox started
-                         where started.bot_id = ? and started.digest_id = ?
-                           and started.dispatch_started_at is not null
-                       ) limit 1",
-                )
-                .bind(bot_id)
-                .bind(digest_id)
-                .bind(bot_id)
-                .bind(digest_id)
-                .scalar()
-                .await?;
-            if active.is_none() {
-                return Ok(None);
-            }
-            let (scope, workspace, all, visible) = scope_predicate(&bot);
-            let delete_sql = format!(
-                "delete from assistant_inbox
-                 where bot_id = ? and digest_id = ? and delivered_at is null
-                   and dispatch_started_at is null and ({scope}) = 0"
-            );
-            tx.query(db::sqlx::AssertSqlSafe(delete_sql))
-                .bind(bot_id)
-                .bind(digest_id)
-                .bind(workspace)
-                .bind(all)
-                .bind(visible.clone())
-                .statement()
-                .await?;
-            let fence_sql = format!(
-                "update assistant_inbox set dispatch_started_at = ?
-                 where bot_id = ? and digest_id = ? and delivered_at is null
-                   and dispatch_started_at is null and delivery is null and ({scope}) = 1"
-            );
-            let fenced = tx
-                .query(db::sqlx::AssertSqlSafe(fence_sql))
-                .bind(now_iso())
-                .bind(bot_id)
-                .bind(digest_id)
-                .bind(workspace)
-                .bind(all)
-                .bind(visible.clone())
-                .statement()
-                .await?
-                .rows_affected();
-            if fenced == 0 {
-                return Ok(None);
-            }
-            let payload_sql = format!(
-                "{SELECT} where bot_id = ? and digest_id = ?
-                 and dispatch_started_at is not null and delivered_at is null
-                 and delivery is null and ({scope}) = 1 order by seq"
-            );
-            let rows: Vec<Row> = tx
-                .query(db::sqlx::AssertSqlSafe(payload_sql))
-                .bind(bot_id)
-                .bind(digest_id)
-                .bind(workspace)
-                .bind(all)
-                .bind(visible)
-                .select_as()
-                .await?;
-            Ok(Some(Dispatch {
-                digest_id: digest_id.to_owned(),
-                session_id: target.session_id.clone(),
-                harness,
-                items: rows.into_iter().map(Row::item).collect(),
-            }))
-        })
-        .await
+) -> AppResult<Option<Dispatch>> {
+    let mut tx = db.begin().await?;
+    let Some(bot) = super::settings::bot_in(&mut tx, bot_id).await? else {
+        return Ok(None);
+    };
+    if !bot.enabled || read_focus(&mut tx, &focus_key(bot_id)).await?.enabled {
+        return Ok(None);
+    }
+    let Some(harness) = target_in(&mut tx, bot_id, &target.process_id, &target.session_id).await?
+    else {
+        return Ok(None);
+    };
+    if !matches!(harness.as_str(), "codex" | "claude" | "opencode" | "agy") {
+        return Ok(None);
+    }
+    // An ordinary held prompt goes first, checked in the same writer
+    // as the fence so one held during the pre-admission wait cannot
+    // be overtaken.
+    let held: Option<i64> = sqlx::query_scalar(
+        "select 1 from integrated_held_prompts
+         where process_id = ? and state = 'held' limit 1",
+    )
+    .bind(&target.process_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if held.is_some() {
+        return Ok(None);
+    }
+    let active: Option<i64> = sqlx::query_scalar(
+        "select 1 from assistant_inbox
+         where bot_id = ? and digest_id = ? and delivered_at is null
+           and dispatch_started_at is null and delivery is null
+           and not exists (
+             select 1 from assistant_inbox started
+             where started.bot_id = ? and started.digest_id = ?
+               and started.dispatch_started_at is not null
+           ) limit 1",
+    )
+    .bind(bot_id)
+    .bind(digest_id)
+    .bind(bot_id)
+    .bind(digest_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if active.is_none() {
+        return Ok(None);
+    }
+    let (scope, workspace, all, visible) = scope_predicate(&bot);
+    let delete_sql = format!(
+        "delete from assistant_inbox
+         where bot_id = ? and digest_id = ? and delivered_at is null
+           and dispatch_started_at is null and ({scope}) = 0"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(delete_sql))
+        .bind(bot_id)
+        .bind(digest_id)
+        .bind(workspace)
+        .bind(all)
+        .bind(visible.clone())
+        .execute(&mut *tx)
+        .await?;
+    let fence_sql = format!(
+        "update assistant_inbox set dispatch_started_at = ?
+         where bot_id = ? and digest_id = ? and delivered_at is null
+           and dispatch_started_at is null and delivery is null and ({scope}) = 1"
+    );
+    let fenced = sqlx::query(sqlx::AssertSqlSafe(fence_sql))
+        .bind(now_iso())
+        .bind(bot_id)
+        .bind(digest_id)
+        .bind(workspace)
+        .bind(all)
+        .bind(visible.clone())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if fenced == 0 {
+        tx.commit().await?;
+        return Ok(None);
+    }
+    let payload_sql = format!(
+        "{SELECT} where bot_id = ? and digest_id = ?
+         and dispatch_started_at is not null and delivered_at is null
+         and delivery is null and ({scope}) = 1 order by seq"
+    );
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(payload_sql))
+        .bind(bot_id)
+        .bind(digest_id)
+        .bind(workspace)
+        .bind(all)
+        .bind(visible)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(Dispatch {
+        digest_id: digest_id.to_owned(),
+        session_id: target.session_id.clone(),
+        harness,
+        items: rows.into_iter().map(Row::item).collect(),
+    }))
 }
 
 /// A digest reached the bot, or may have. Either way it is never sent again.
-pub async fn confirm(bot_id: &str, digest_id: &str, delivery: Delivery) -> laravel::Result<u64> {
-    Ok(db::connection(APP)?
-        .query(
-            "update assistant_inbox set delivered_at = ?, delivery = ?
-             where bot_id = ? and digest_id = ? and delivered_at is null",
-        )
-        .bind(now_iso())
-        .bind(delivery.as_str())
-        .bind(bot_id)
-        .bind(digest_id)
-        .statement()
-        .await?
-        .rows_affected())
+pub async fn confirm(
+    db: &Database,
+    bot_id: &str,
+    digest_id: &str,
+    delivery: Delivery,
+) -> AppResult<u64> {
+    Ok(sqlx::query(
+        "update assistant_inbox set delivered_at = ?, delivery = ?
+         where bot_id = ? and digest_id = ? and delivered_at is null",
+    )
+    .bind(now_iso())
+    .bind(delivery.as_str())
+    .bind(bot_id)
+    .bind(digest_id)
+    .execute(db.write())
+    .await?
+    .rows_affected())
 }
 
 /// A digest definitively did not reach the bot. Its items wait again, with
 /// a newer pending repeat folded into the claimed item's place.
-pub async fn release(bot_id: &str, digest_id: &str) -> laravel::Result<u64> {
-    db::connection(APP)?
-        .transaction(async |tx| release_in(tx, bot_id, digest_id).await)
-        .await
+pub async fn release(db: &Database, bot_id: &str, digest_id: &str) -> AppResult<u64> {
+    let mut tx = db.begin().await?;
+    let released = release_in(&mut tx, bot_id, digest_id).await?;
+    tx.commit().await?;
+    Ok(released)
 }
 
 async fn release_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     bot_id: &str,
     digest_id: &str,
-) -> laravel::Result<u64> {
-    let rows: Vec<(i64, Option<String>, Option<String>)> = tx
-        .query(
-            "select seq, dedupe_key, source_scope
-             from assistant_inbox
-             where bot_id = ? and digest_id = ? and delivered_at is null order by seq",
-        )
-        .bind(bot_id)
-        .bind(digest_id)
-        .select_as()
-        .await?;
+) -> AppResult<u64> {
+    let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "select seq, dedupe_key, source_scope
+         from assistant_inbox
+         where bot_id = ? and digest_id = ? and delivered_at is null order by seq",
+    )
+    .bind(bot_id)
+    .bind(digest_id)
+    .fetch_all(&mut *tx)
+    .await?;
     for (seq, dedupe_key, source_scope) in &rows {
         let newer: Option<(i64, Option<String>, String, String, i64, String)> =
             if let Some(dedupe_key) = dedupe_key {
-                tx.query(
+                sqlx::query_as(
                     "select seq, source_process_id, title, body, occurrences, updated_at
                      from assistant_inbox
                      where bot_id = ? and source_scope is ? and dedupe_key = ?
@@ -1107,17 +1108,17 @@ async fn release_in(
                 .bind(bot_id)
                 .bind(source_scope)
                 .bind(dedupe_key)
-                .select_one_as()
+                .fetch_optional(&mut *tx)
                 .await?
             } else {
                 None
             };
         if let Some((newer_seq, source_process_id, title, body, occurrences, updated_at)) = newer {
-            tx.query("delete from assistant_inbox where seq = ?")
+            sqlx::query("delete from assistant_inbox where seq = ?")
                 .bind(newer_seq)
-                .statement()
+                .execute(&mut *tx)
                 .await?;
-            tx.query(
+            sqlx::query(
                 "update assistant_inbox set digest_id = null, dispatch_started_at = null,
                    delivery = null, source_process_id = ?, title = ?, body = ?,
                    occurrences = occurrences + ?, updated_at = ?
@@ -1129,15 +1130,15 @@ async fn release_in(
             .bind(occurrences)
             .bind(updated_at)
             .bind(seq)
-            .statement()
+            .execute(&mut *tx)
             .await?;
         } else {
-            tx.query(
+            sqlx::query(
                 "update assistant_inbox set digest_id = null, dispatch_started_at = null,
                    delivery = null where seq = ?",
             )
             .bind(seq)
-            .statement()
+            .execute(&mut *tx)
             .await?;
         }
     }
@@ -1147,56 +1148,51 @@ async fn release_in(
 /// After a restart: release claims that never started, settle claims that
 /// did as uncertain, and prune old deliveries. A released item folds any
 /// newer pending repeat through the same path as an explicit release.
-pub async fn recover() -> laravel::Result<Recovery> {
-    db::connection(APP)?
-        .transaction(async |tx| {
-            let claimed: Vec<(String, String)> = tx
-                .query(
-                    "select distinct bot_id, digest_id from assistant_inbox
-                     where digest_id is not null and delivered_at is null
-                       and dispatch_started_at is null",
-                )
-                .select_as()
-                .await?;
-            let mut released = 0;
-            for (bot_id, digest_id) in claimed {
-                released += release_in(tx, &bot_id, &digest_id).await?;
-            }
-            let at = now_iso();
-            let uncertain = tx
-                .query(
-                    "update assistant_inbox set delivered_at = ?, delivery = 'uncertain'
-                     where digest_id is not null and delivered_at is null
-                       and dispatch_started_at is not null",
-                )
-                .bind(&at)
-                .statement()
-                .await?
-                .rows_affected();
-            let pruned = tx
-                .query(db::sqlx::AssertSqlSafe(format!(
-                    "delete from assistant_inbox
-                     where delivered_at is not null and julianday(delivered_at) < {RETENTION}"
-                )))
-                .statement()
-                .await?
-                .rows_affected();
-            Ok(Recovery {
-                released,
-                uncertain,
-                pruned,
-            })
-        })
-        .await
+pub async fn recover(db: &Database) -> AppResult<Recovery> {
+    let mut tx = db.begin().await?;
+    let claimed: Vec<(String, String)> = sqlx::query_as(
+        "select distinct bot_id, digest_id from assistant_inbox
+         where digest_id is not null and delivered_at is null
+           and dispatch_started_at is null",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut released = 0;
+    for (bot_id, digest_id) in claimed {
+        released += release_in(&mut tx, &bot_id, &digest_id).await?;
+    }
+    let at = now_iso();
+    let uncertain = sqlx::query(
+        "update assistant_inbox set delivered_at = ?, delivery = 'uncertain'
+         where digest_id is not null and delivered_at is null
+           and dispatch_started_at is not null",
+    )
+    .bind(&at)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let pruned_sql = format!(
+        "delete from assistant_inbox
+         where delivered_at is not null and julianday(delivered_at) < {RETENTION}"
+    );
+    let pruned = sqlx::query(sqlx::AssertSqlSafe(pruned_sql))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(Recovery {
+        released,
+        uncertain,
+        pruned,
+    })
 }
 
-pub async fn drop_items(ids: &[String]) -> laravel::Result<u64> {
+pub async fn drop_items(db: &Database, ids: &[String]) -> AppResult<u64> {
     let mut dropped = 0;
     for id in ids {
-        dropped += db::connection(APP)?
-            .query("delete from assistant_inbox where id = ?")
+        dropped += sqlx::query("delete from assistant_inbox where id = ?")
             .bind(id)
-            .statement()
+            .execute(db.write())
             .await?
             .rows_affected();
     }

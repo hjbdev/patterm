@@ -1,7 +1,7 @@
 //! Instants as milliseconds since the epoch, as the TypeScript server's
 //! usage maths used them, and the server's local calendar days.
 
-use laravel::time::{Timestamp, ToSpan, tz::TimeZone};
+use jiff::{Timestamp, ToSpan, tz::TimeZone};
 
 /// An ISO time as JavaScript's `Date.parse` reads it, in milliseconds.
 pub fn parse_ms(text: &str) -> Option<i64> {

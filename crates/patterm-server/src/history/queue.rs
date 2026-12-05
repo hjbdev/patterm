@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::events::{self, DataChanged};
 
 const RECENT_JOBS: usize = 20;
 /// Follow-ups a watcher import may queue for changes made while it ran.
@@ -195,21 +196,11 @@ impl Job {
 }
 
 fn now_ms() -> i64 {
-    laravel::time::Timestamp::now().as_millisecond()
-}
-
-/// A deletion changes history rows without moving the usage marker, so the
-/// usage and alert attribution caches must not outlive it. The combined
-/// history branch's `RemoveProject` job must call this after its purge and
-/// before deleting app records.
-async fn forget_usage_history() {
-    if let Ok(usage) = laravel::resolve::<crate::usage::Usage>().await {
-        usage.invalidate_history();
-    }
+    jiff::Timestamp::now().as_millisecond()
 }
 
 fn parse_ms(iso: &str) -> i64 {
-    iso.parse::<laravel::time::Timestamp>()
+    iso.parse::<jiff::Timestamp>()
         .map_or(0, |timestamp| timestamp.as_millisecond())
 }
 
@@ -289,14 +280,18 @@ pub struct ImportQueue {
 
 impl ImportQueue {
     /// Starts the worker task, which runs until [`ImportQueue::stop`].
-    pub fn start(history: Arc<History>, finished: OnFinished) -> (Self, JoinHandle<()>) {
+    pub fn start(
+        app: &App,
+        history: Arc<History>,
+        finished: OnFinished,
+    ) -> (Self, JoinHandle<()>) {
         let queue = Self {
             state: Arc::default(),
             work: Arc::default(),
             stopped: Arc::default(),
             halt: Arc::default(),
         };
-        let worker = laravel::task::spawn(queue.clone().run(history, finished));
+        let worker = tokio::spawn(queue.clone().run(app.clone(), history, finished));
         (queue, worker)
     }
 
@@ -427,7 +422,7 @@ impl ImportQueue {
         Some(progress.batch_id.clone())
     }
 
-    async fn run(self, history: Arc<History>, finished: OnFinished) {
+    async fn run(self, app: App, history: Arc<History>, finished: OnFinished) {
         while !self.is_stopped() {
             let action = {
                 let mut state = self.state();
@@ -447,18 +442,19 @@ impl ImportQueue {
                 continue;
             };
             let outcome = tokio::select! {
-                outcome = self.perform(&history, &action) => outcome,
+                outcome = self.perform(&app, &history, &action) => outcome,
                 () = self.halt.notified() => break,
             };
             if let Ok(result) = &outcome {
                 finished(&action, result);
                 if changed(result) {
-                    let _ = DataChanged {
-                        topics: vec![ChangeTopic::History],
-                    }
-                    .dispatch()
-                    .await
-                    .inspect_err(|error| tracing::warn!(%error, "history change event failed"));
+                    events::dispatch(
+                        &app,
+                        DataChanged {
+                            topics: vec![ChangeTopic::History],
+                        },
+                    )
+                    .await;
                 }
             }
             self.finish(outcome);
@@ -470,22 +466,28 @@ impl ImportQueue {
         state.waiters.clear();
     }
 
-    async fn perform(&self, history: &History, action: &Action) -> Result<Value, String> {
+    async fn perform(
+        &self,
+        app: &App,
+        history: &History,
+        action: &Action,
+    ) -> Result<Value, String> {
         let message = |error: &dyn std::fmt::Display| error.to_string();
         match action {
-            Action::Import(request) => self.import(history, request).await,
+            Action::Import(request) => self.import(app, history, request).await,
             Action::ResetImports { reimport } => {
                 let deleted = history
                     .writer()
                     .reset_imports()
                     .await
                     .map_err(|e| message(&e))?;
-                forget_usage_history().await;
+                app.usage.invalidate_history();
                 if !reimport {
                     return Ok(json!({ "deletedConversations": deleted }));
                 }
                 let import = self
                     .import(
+                        app,
                         history,
                         &ImportRequest {
                             trigger: Trigger::Manual,
@@ -501,7 +503,7 @@ impl ImportQueue {
                     .delete_conversation(id)
                     .await
                     .map_err(|e| message(&e))?;
-                forget_usage_history().await;
+                app.usage.invalidate_history();
                 Ok(json!({ "deleted": deleted }))
             }
             Action::DeleteProjectHistory(project_id) => {
@@ -510,7 +512,7 @@ impl ImportQueue {
                     .delete_project_history(project_id)
                     .await
                     .map_err(|e| message(&e))?;
-                forget_usage_history().await;
+                app.usage.invalidate_history();
                 Ok(json!({ "deletedConversations": deleted }))
             }
             Action::RemoveProject {
@@ -523,17 +525,17 @@ impl ImportQueue {
                     .delete_project_history(project_id)
                     .await
                     .map_err(|e| message(&e))?;
-                forget_usage_history().await;
-                crate::projects::delete_records(project_id, project_name, actor)
+                app.usage.invalidate_history();
+                crate::projects::delete_records(app, project_id, project_name, actor)
                     .await
                     .map_err(|e| message(&e))?;
                 Ok(json!({ "deletedConversations": deleted, "removed": true }))
             }
-            Action::AdmitAlert(admission) => crate::usage::alerts::admit(history, admission)
+            Action::AdmitAlert(admission) => crate::usage::alerts::admit(app, history, admission)
                 .await
                 .map(|raised| json!({ "raised": raised }))
                 .map_err(|error| error.to_string()),
-            Action::AdmitSummary(admission) => crate::auto_summaries::admit(history, admission)
+            Action::AdmitSummary(admission) => crate::auto_summaries::admit(app, history, admission)
                 .await
                 .map_err(|_| {
                     tracing::debug!("summary admission failed");
@@ -542,14 +544,18 @@ impl ImportQueue {
         }
     }
 
-    async fn import(&self, history: &History, request: &ImportRequest) -> Result<Value, String> {
-        let secrets = laravel::resolve::<crate::secrets::Secrets>()
-            .await
-            .map_err(|error| error.to_string())?
-            .known_values()
+    async fn import(
+        &self,
+        app: &App,
+        history: &History,
+        request: &ImportRequest,
+    ) -> Result<Value, String> {
+        let secrets = app
+            .secrets
+            .known_values(&app.db)
             .await
             .map_err(|error| error.to_string())?;
-        let inputs = super::sources::import_inputs(&secrets)
+        let inputs = super::sources::import_inputs(&app.db, &secrets)
             .await
             .map_err(|error| error.to_string())?;
         let state = self.state.clone();

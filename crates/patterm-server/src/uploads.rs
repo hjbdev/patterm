@@ -74,7 +74,7 @@ impl Uploads {
         }
         let filename = self
             .directory
-            .join(format!("{}-{}", laravel::str::uuid(), safe_name(name)));
+            .join(format!("{}-{}", uuid::Uuid::new_v4(), safe_name(name)));
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

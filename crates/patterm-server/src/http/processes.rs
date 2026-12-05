@@ -4,9 +4,9 @@
 //! `PUT .../status-label`, and `POST` and `DELETE .../snooze` and
 //! `DELETE .../snooze/reminder`.
 
-use laravel::container::Inject;
-use laravel::http::Json;
-use laravel::routing::{Params, Router};
+use axum::extract::{Path, State};
+use axum::routing::{delete, post, put};
+use axum::{Json, Router};
 use patterm_protocol::processes::{
     ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess,
     UpdatedProcess,
@@ -15,87 +15,110 @@ use patterm_protocol::snooze::{AgentSnoozed, ReminderDismissed, SnoozeAgent};
 use patterm_protocol::status_labels::{PinnedStatusLabel, SetStatusLabel};
 
 use super::ApiJson;
+use crate::app::App;
+use crate::error::AppResult;
 use crate::processes;
 use crate::status_labels::{self, Source};
-use crate::terminals::Terminals;
 
-pub fn routes(route: &mut Router) {
-    route.post("/processes", create);
-    route.put("/processes/{process}", update);
-    route.put("/processes/{process}/name", rename);
-    route.post("/processes/{process}/restart", restart);
-    route.post("/processes/{process}/stop", stop);
-    route.post("/processes/{process}/close", close);
-    route.put("/processes/{process}/status-label", set_status_label);
-    route.post("/processes/{process}/snooze", snooze);
-    route.delete("/processes/{process}/snooze", unsnooze);
-    route.delete("/processes/{process}/snooze/reminder", dismiss_reminder);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/processes", post(create))
+        .route("/api/processes/{process}", put(update))
+        .route("/api/processes/{process}/name", put(rename))
+        .route("/api/processes/{process}/restart", post(restart))
+        .route("/api/processes/{process}/stop", post(stop))
+        .route("/api/processes/{process}/close", post(close))
+        .route(
+            "/api/processes/{process}/status-label",
+            put(set_status_label),
+        )
+        .route(
+            "/api/processes/{process}/snooze",
+            post(snooze).delete(unsnooze),
+        )
+        .route(
+            "/api/processes/{process}/snooze/reminder",
+            delete(dismiss_reminder),
+        )
 }
 
 /// Pins a label on an agent, by ID or name, or clears it with `null`.
 async fn set_status_label(
-    Params(id): Params<String>,
+    State(app): State<App>,
+    Path(id): Path<String>,
     ApiJson(input): ApiJson<SetStatusLabel>,
-) -> laravel::Result<Json<PinnedStatusLabel>> {
+) -> AppResult<Json<PinnedStatusLabel>> {
     Ok(Json(
-        status_labels::set(&id, input.label.as_deref(), Source::User).await?,
+        status_labels::set(&app, &id, input.label.as_deref(), Source::User).await?,
     ))
 }
 
 /// Snoozes a running agent until its next message.
 async fn snooze(
-    Params(id): Params<String>,
+    State(app): State<App>,
+    Path(id): Path<String>,
     ApiJson(input): ApiJson<SnoozeAgent>,
-) -> laravel::Result<Json<AgentSnoozed>> {
-    crate::snooze::snooze_agent(&id, input.reminder.as_deref()).await?;
+) -> AppResult<Json<AgentSnoozed>> {
+    crate::snooze::snooze_agent(&app, &id, input.reminder.as_deref()).await?;
     Ok(Json(AgentSnoozed { snoozed: true }))
 }
 
 /// Wakes it now and drops its reminder.
-async fn unsnooze(Params(id): Params<String>) -> laravel::Result<Json<AgentSnoozed>> {
-    crate::snooze::unsnooze_agent(&id).await?;
+async fn unsnooze(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> AppResult<Json<AgentSnoozed>> {
+    crate::snooze::unsnooze_agent(&app, &id).await?;
     Ok(Json(AgentSnoozed { snoozed: false }))
 }
 
-async fn dismiss_reminder(Params(id): Params<String>) -> laravel::Result<Json<ReminderDismissed>> {
+async fn dismiss_reminder(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> AppResult<Json<ReminderDismissed>> {
     Ok(Json(ReminderDismissed {
-        dismissed: crate::snooze::dismiss_reminder(&id).await?,
+        dismissed: crate::snooze::dismiss_reminder(&app, &id).await?,
     }))
 }
 
-async fn create(ApiJson(input): ApiJson<CreateProcess>) -> laravel::Result<Json<CreatedProcess>> {
-    Ok(Json(processes::create(input).await?))
+async fn create(
+    State(app): State<App>,
+    ApiJson(input): ApiJson<CreateProcess>,
+) -> AppResult<Json<CreatedProcess>> {
+    Ok(Json(processes::create(&app, input).await?))
 }
 
 async fn update(
-    Params(id): Params<String>,
+    State(app): State<App>,
+    Path(id): Path<String>,
     ApiJson(input): ApiJson<UpdateProcess>,
-) -> laravel::Result<Json<UpdatedProcess>> {
-    Ok(Json(processes::update(&id, input).await?))
+) -> AppResult<Json<UpdatedProcess>> {
+    Ok(Json(processes::update(&app, &id, input).await?))
 }
 
 async fn rename(
-    Params(id): Params<String>,
+    State(app): State<App>,
+    Path(id): Path<String>,
     ApiJson(input): ApiJson<RenameProcess>,
-) -> laravel::Result<Json<RenameProcess>> {
-    processes::rename(&id, &input.name).await?;
+) -> AppResult<Json<RenameProcess>> {
+    processes::rename(&app, &id, &input.name).await?;
     Ok(Json(input))
 }
 
-async fn restart(Params(id): Params<String>) -> laravel::Result<Json<CreatedProcess>> {
-    Ok(Json(processes::restart(&id).await?))
+async fn restart(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> AppResult<Json<CreatedProcess>> {
+    Ok(Json(processes::restart(&app, &id).await?))
 }
 
-async fn stop(
-    terminals: Inject<Terminals>,
-    Params(id): Params<String>,
-) -> laravel::Result<Json<StoppedProcess>> {
-    Ok(Json(processes::stop(&terminals, &id).await?))
+async fn stop(State(app): State<App>, Path(id): Path<String>) -> AppResult<Json<StoppedProcess>> {
+    Ok(Json(processes::stop(&app, &id).await?))
 }
 
 async fn close(
-    terminals: Inject<Terminals>,
-    Params(id): Params<String>,
-) -> laravel::Result<Json<ClosedProcesses>> {
-    Ok(Json(processes::close(&terminals, &id).await?))
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> AppResult<Json<ClosedProcesses>> {
+    Ok(Json(processes::close(&app, &id).await?))
 }

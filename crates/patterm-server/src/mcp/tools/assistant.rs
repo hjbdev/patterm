@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::project::workspace_overview;
+use crate::error::AppResult;
 use crate::mcp::{Availability, Call, Caller, Registry, refused};
 use crate::timeline::{Actor, ActorKind};
 
@@ -67,7 +68,7 @@ fn not_assistant(caller: Option<&Caller>, _availability: &Availability) -> Optio
 
 /// The assistant, recorded by its process as who made the change, as the
 /// TypeScript server did.
-fn manager(call: &Call, tool: &str) -> laravel::Result<Actor> {
+fn manager(call: &Call, tool: &str) -> AppResult<Actor> {
     if !call.caller.is_assistant() {
         return Err(refused(format!(
             "{tool}: only the assistant session can manage projects"
@@ -117,18 +118,18 @@ struct Listed {
     kind: patterm_protocol::projects::ProjectKind,
 }
 
-async fn overview(call: Call, _: Anything) -> laravel::Result<Value> {
+async fn overview(call: Call, _: Anything) -> AppResult<Value> {
     if !call.caller.has_workspace_scope() {
         return Err(refused(
             "assistant_overview: only the assistant and workspace routines can call this",
         ));
     }
-    workspace_overview(&call.caller).await
+    workspace_overview(&call.app, &call.caller).await
 }
 
-async fn list(call: Call, _: Anything) -> laravel::Result<Value> {
+async fn list(call: Call, _: Anything) -> AppResult<Value> {
     manager(&call, "assistant_project_list")?;
-    let projects: Vec<Listed> = crate::projects::list()
+    let projects: Vec<Listed> = crate::projects::list(&call.app.db)
         .await?
         .into_iter()
         .map(|project| Listed {
@@ -141,9 +142,10 @@ async fn list(call: Call, _: Anything) -> laravel::Result<Value> {
     Ok(json!({ "projects": projects }))
 }
 
-async fn create(call: Call, args: CreateArgs) -> laravel::Result<Value> {
+async fn create(call: Call, args: CreateArgs) -> AppResult<Value> {
     let actor = manager(&call, "assistant_project_create")?;
     let created = crate::projects::create(
+        &call.app,
         NewProject {
             path: args.path,
             name: args
@@ -164,8 +166,8 @@ async fn create(call: Call, args: CreateArgs) -> laravel::Result<Value> {
     }))
 }
 
-async fn rename(call: Call, args: RenameArgs) -> laravel::Result<Value> {
+async fn rename(call: Call, args: RenameArgs) -> AppResult<Value> {
     let actor = manager(&call, "assistant_project_rename")?;
-    let project = crate::projects::rename(&args.project_id, &args.name, &actor).await?;
+    let project = crate::projects::rename(&call.app, &args.project_id, &args.name, &actor).await?;
     Ok(json!({ "project_id": project.id, "name": project.name }))
 }

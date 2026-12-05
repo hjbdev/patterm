@@ -1,48 +1,32 @@
 //! `GET /api/commands`, with the client's context as its query, and
 //! `POST /api/commands/run`.
 
-use laravel::container::Inject;
-use laravel::http::Json;
-use laravel::routing::Router;
+use axum::extract::State;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use patterm_protocol::palette::{CommandContext, CommandList, CommandResult, RunCommand};
 
-use super::ApiJson;
-use super::ApiQuery;
-use crate::harness::Harnesses;
-use crate::hosts::Supervisor;
-use crate::lifecycle::Lifecycle;
+use super::{ApiJson, ApiQuery};
+use crate::app::App;
+use crate::error::AppResult;
 use crate::palette;
-use crate::quit;
-use crate::socket::Sockets;
-use crate::terminals::Terminals;
-use crate::workbench::Workbench;
 
-pub fn routes(route: &mut Router) {
-    route.get("/commands", list);
-    route.post("/commands/run", run);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/commands", get(list))
+        .route("/api/commands/run", post(run))
 }
 
 async fn list(
-    workbench: Inject<Workbench>,
+    State(app): State<App>,
     ApiQuery(context): ApiQuery<CommandContext>,
-) -> laravel::Result<Json<CommandList>> {
-    Ok(Json(palette::list(&workbench, &context).await?))
+) -> AppResult<Json<CommandList>> {
+    Ok(Json(palette::list(&app, &context).await?))
 }
 
 async fn run(
-    terminals: Inject<Terminals>,
-    harnesses: Inject<Harnesses>,
-    supervisor: Inject<Supervisor>,
-    lifecycle: Inject<Lifecycle>,
-    sockets: Inject<Sockets>,
+    State(app): State<App>,
     ApiJson(request): ApiJson<RunCommand>,
-) -> laravel::Result<Json<CommandResult>> {
-    let hosts = quit::Hosts {
-        terminals: &terminals,
-        harnesses: &harnesses,
-        supervisor: &supervisor,
-    };
-    Ok(Json(
-        palette::run(hosts, &lifecycle, &sockets, request).await?,
-    ))
+) -> AppResult<Json<CommandResult>> {
+    Ok(Json(palette::run(&app, request).await?))
 }

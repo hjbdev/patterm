@@ -9,6 +9,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::{ClientId, Sockets};
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 
 /// How a request runs beside the others from the same client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,11 +46,12 @@ pub enum Access {
 /// The client a request came from.
 #[derive(Clone)]
 pub struct Caller {
+    pub app: App,
     pub client: ClientId,
     pub sockets: Sockets,
 }
 
-type Reply = Pin<Box<dyn Future<Output = laravel::Result<Value>> + Send>>;
+type Reply = Pin<Box<dyn Future<Output = AppResult<Value>> + Send>>;
 type Handler = Arc<dyn Fn(Caller, Value) -> Reply + Send + Sync>;
 
 #[derive(Clone)]
@@ -77,14 +80,14 @@ impl Operations {
         A: DeserializeOwned + Send + 'static,
         R: Serialize + 'static,
         F: Fn(Caller, A) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = laravel::Result<R>> + Send + 'static,
+        Fut: Future<Output = AppResult<R>> + Send + 'static,
     {
         let handler = Arc::new(handler);
         let erased: Handler = Arc::new(move |caller, args| {
             let handler = Arc::clone(&handler);
             Box::pin(async move {
                 let args = serde_json::from_value(args).map_err(|error| {
-                    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+                    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
                 })?;
                 Ok(serde_json::to_value(handler(caller, args).await?)?)
             })

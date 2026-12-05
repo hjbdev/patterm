@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::error::AppResult;
 use crate::mcp::{Call, Registry, refused};
 use crate::timers::{OutputState, ReportWatch, Timers};
 
@@ -89,19 +90,19 @@ pub fn register(registry: &mut Registry) {
         .destructive()
         .handle(async |call: Call, args: TimerId| {
             let timers = owned(&call, &args.timer_id).await?;
-            timers.cancel(&args.timer_id).await.map(|()| "ok")
+            timers.cancel(&call.app, &args.timer_id).await.map(|()| "ok")
         });
     registry
         .tool("timer_pause", "cli.timer", "Pause a timer.")
         .handle(async |call: Call, args: TimerId| {
             let timers = owned(&call, &args.timer_id).await?;
-            timers.pause(&args.timer_id).await.map(|()| "ok")
+            timers.pause(&call.app, &args.timer_id).await.map(|()| "ok")
         });
     registry
         .tool("timer_resume", "cli.timer", "Resume a timer.")
         .handle(async |call: Call, args: TimerId| {
             let timers = owned(&call, &args.timer_id).await?;
-            timers.resume(&args.timer_id).await.map(|()| "ok")
+            timers.resume(&call.app, &args.timer_id).await.map(|()| "ok")
         });
     registry
         .tool("timer_list", "cli.timer", "List timers.")
@@ -215,9 +216,13 @@ impl From<Timer> for Listed {
 }
 
 /// The process a callback goes to: one the caller names, else itself.
-async fn owner(call: &Call, owner_process_id: Option<&str>) -> laravel::Result<Option<String>> {
+async fn owner(call: &Call, owner_process_id: Option<&str>) -> AppResult<Option<String>> {
     match owner_process_id {
-        Some(process_id) => call.caller.process_for(process_id).await.map(Some),
+        Some(process_id) => call
+            .caller
+            .process_for(&call.app.db, process_id)
+            .await
+            .map(Some),
         None => Ok(call.caller.process_id.clone()),
     }
 }
@@ -225,11 +230,11 @@ async fn owner(call: &Call, owner_process_id: Option<&str>) -> laravel::Result<O
 /// The watched processes, in the caller's scope. Report timers may watch
 /// agents on paired hosts, which answer by message; each is stored by its
 /// host's ID, so renaming the host keeps the watch.
-async fn watched(call: &Call, watched: &[String], report: bool) -> laravel::Result<Vec<String>> {
+async fn watched(call: &Call, watched: &[String], report: bool) -> AppResult<Vec<String>> {
     let mut scoped = Vec::with_capacity(watched.len());
     for process_id in watched {
-        let Some(remote) = crate::cross_host::parse_address(process_id).await? else {
-            scoped.push(call.caller.process_for(process_id).await?);
+        let Some(remote) = crate::cross_host::parse_address(&call.app.db, process_id).await? else {
+            scoped.push(call.caller.process_for(&call.app.db, process_id).await?);
             continue;
         };
         if !report {
@@ -243,17 +248,24 @@ async fn watched(call: &Call, watched: &[String], report: bool) -> laravel::Resu
                 "Only agents in a linked project can watch agents on other hosts.",
             ));
         }
-        crate::cross_host::remote_project(&remote.host_id, &call.caller.project_id).await?;
+        crate::cross_host::remote_project(
+            &call.app.db,
+            &remote.host_id,
+            &call.caller.project_id,
+        )
+        .await?;
         scoped.push(format!("{}:{}", remote.host_id, remote.process_id));
     }
     Ok(scoped)
 }
 
-async fn set(call: Call, args: Set) -> laravel::Result<Value> {
+async fn set(call: Call, args: Set) -> AppResult<Value> {
     let owner = owner(&call, args.owner_process_id.as_deref()).await?;
-    let timers = laravel::resolve::<Timers>().await?;
-    let timer = timers
+    let timer = call
+        .app
+        .timers
         .set_delay(
+            &call.app,
             args.seconds,
             owner,
             args.body.unwrap_or_default(),
@@ -263,12 +275,14 @@ async fn set(call: Call, args: Set) -> laravel::Result<Value> {
     Ok(json!({ "timer_id": timer.id }))
 }
 
-async fn idle(call: Call, args: Watch, kind: TimerKind) -> laravel::Result<Value> {
+async fn idle(call: Call, args: Watch, kind: TimerKind) -> AppResult<Value> {
     let owner = owner(&call, args.owner_process_id.as_deref()).await?;
     let watched = watched(&call, &args.watched, false).await?;
-    let timers = laravel::resolve::<Timers>().await?;
-    let timer = timers
+    let timer = call
+        .app
+        .timers
         .set_idle(
+            &call.app,
             kind,
             watched.clone(),
             owner,
@@ -280,12 +294,14 @@ async fn idle(call: Call, args: Watch, kind: TimerKind) -> laravel::Result<Value
     Ok(json!({ "timer_id": timer.id, "status": "pending", "waiting_on": watched }))
 }
 
-async fn reported(call: Call, args: Watch, kind: TimerKind) -> laravel::Result<Value> {
+async fn reported(call: Call, args: Watch, kind: TimerKind) -> AppResult<Value> {
     let owner = owner(&call, args.owner_process_id.as_deref()).await?;
     let watched = watched(&call, &args.watched, true).await?;
-    let timers = laravel::resolve::<Timers>().await?;
-    let (timer, callback) = timers
+    let (timer, callback) = call
+        .app
+        .timers
         .set_report(
+            &call.app,
             kind,
             ReportWatch {
                 project_id: &call.caller.project_id,
@@ -311,8 +327,8 @@ async fn reported(call: Call, args: Watch, kind: TimerKind) -> laravel::Result<V
 
 /// Timers are the caller's to change when they call back one of its
 /// projects' processes; the assistant's reach every timer.
-async fn owned(call: &Call, timer_id: &str) -> laravel::Result<laravel::container::Inject<Timers>> {
-    let timers = laravel::resolve::<Timers>().await?;
+async fn owned<'a>(call: &'a Call, timer_id: &str) -> AppResult<&'a Timers> {
+    let timers = &call.app.timers;
     if let Some(timer) = timers.find(timer_id)
         && !visible(call, &timer).await?
     {
@@ -321,19 +337,19 @@ async fn owned(call: &Call, timer_id: &str) -> laravel::Result<laravel::containe
     Ok(timers)
 }
 
-async fn visible(call: &Call, timer: &Timer) -> laravel::Result<bool> {
+async fn visible(call: &Call, timer: &Timer) -> AppResult<bool> {
     if call.caller.has_workspace_scope() {
         return Ok(true);
     }
     match &timer.owner_process_id {
-        Some(owner) => Ok(call.caller.process_for(owner).await.is_ok()),
+        Some(owner) => Ok(call.caller.process_for(&call.app.db, owner).await.is_ok()),
         None => Ok(false),
     }
 }
 
-async fn list(call: Call, _args: List) -> laravel::Result<Vec<Listed>> {
+async fn list(call: Call, _args: List) -> AppResult<Vec<Listed>> {
     let mut listed = Vec::new();
-    for timer in laravel::resolve::<Timers>().await?.list() {
+    for timer in call.app.timers.list() {
         if visible(&call, &timer).await? {
             listed.push(timer.into());
         }
@@ -341,15 +357,15 @@ async fn list(call: Call, _args: List) -> laravel::Result<Vec<Listed>> {
     Ok(listed)
 }
 
-async fn wait_for_pattern(call: Call, args: WaitForPattern) -> laravel::Result<Value> {
-    let process_id = call.caller.process_for(&args.process_id).await?;
+async fn wait_for_pattern(call: Call, args: WaitForPattern) -> AppResult<Value> {
+    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
     let Some(owner) = call.caller.process_id.clone() else {
         return Err(refused(
             "wait_for_pattern sends its result to the calling agent, so only agents can call it.",
         ));
     };
-    let timers = laravel::resolve::<Timers>().await?;
-    match timers.output_state(&process_id, &args.pattern).await? {
+    let timers = &call.app.timers;
+    match timers.output_state(&call.app, &process_id, &args.pattern).await? {
         OutputState::Matched { process_id, line } => {
             return Ok(json!({ "status": "matched", "process_id": process_id, "line": line }));
         }
@@ -378,6 +394,7 @@ async fn wait_for_pattern(call: Call, args: WaitForPattern) -> laravel::Result<V
         .or(args.timeout_seconds);
     let timer = timers
         .set_output(
+            &call.app,
             process_id.clone(),
             args.pattern.clone(),
             owner,

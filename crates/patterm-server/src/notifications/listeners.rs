@@ -2,22 +2,21 @@
 //! TypeScript `App` wired them: the owner's notifications and the text
 //! typed into agents.
 
-use laravel::container::Inject;
-use laravel::event::Event;
 use patterm_protocol::notifications::{NotificationKind, NotificationSource, NotificationUrgency};
 
 use super::{Dedupe, Raise, Selection};
-use crate::agent_messages::{AgentMessages, type_into};
+use crate::agent_messages::type_into;
+use crate::app::App;
 use crate::events::{
     BrowserAgentMessage, BrowserHelpRequested, BrowserHelpSettled, SecretAgentMessage,
     SecretRequested, SecretSettled, UpdateAvailable,
 };
 
 /// "Needs a secret", one per request.
-pub async fn secret_requested(event: Event<SecretRequested>, messages: Inject<AgentMessages>) {
+pub async fn secret_requested(app: &App, event: &SecretRequested) {
     let body = format!("{}: {}", event.secret.name, event.secret.purpose);
     let raised = super::raise(
-        &messages,
+        app,
         Raise {
             process_id: Some(&event.process_id),
             urgency: Some(NotificationUrgency::High),
@@ -33,23 +32,20 @@ pub async fn secret_requested(event: Event<SecretRequested>, messages: Inject<Ag
     }
 }
 
-pub async fn secret_settled(event: Event<SecretSettled>) {
+pub async fn secret_settled(app: &App, event: &SecretSettled) {
     let key = format!("secret:{}", event.secret_id);
-    settle(&event.process_id, &key).await;
+    settle(app, &event.process_id, &key).await;
 }
 
 /// `[secrets] ` text answers the agent like any prompt from Patterm.
-pub async fn secret_agent_message(event: Event<SecretAgentMessage>) {
-    message(&event.process_id, &event.text, false).await;
+pub async fn secret_agent_message(app: &App, event: &SecretAgentMessage) {
+    message(app, &event.process_id, &event.text, false).await;
 }
 
 /// "Needs you in its browser", one per agent.
-pub async fn browser_help_requested(
-    event: Event<BrowserHelpRequested>,
-    messages: Inject<AgentMessages>,
-) {
+pub async fn browser_help_requested(app: &App, event: &BrowserHelpRequested) {
     let raised = super::raise(
-        &messages,
+        app,
         Raise {
             process_id: Some(&event.process_id),
             urgency: Some(NotificationUrgency::High),
@@ -65,17 +61,17 @@ pub async fn browser_help_requested(
     }
 }
 
-pub async fn browser_help_settled(event: Event<BrowserHelpSettled>) {
-    settle(&event.process_id, "browser-help").await;
+pub async fn browser_help_settled(app: &App, event: &BrowserHelpSettled) {
+    settle(app, &event.process_id, "browser-help").await;
 }
 
 /// Answering the browser request leaves the agent's other requests open.
-pub async fn browser_agent_message(event: Event<BrowserAgentMessage>) {
-    message(&event.process_id, &event.text, true).await;
+pub async fn browser_agent_message(app: &App, event: &BrowserAgentMessage) {
+    message(app, &event.process_id, &event.text, true).await;
 }
 
 /// A newer Patterm release, announced once per version.
-pub async fn update_available(event: Event<UpdateAvailable>, messages: Inject<AgentMessages>) {
+pub async fn update_available(app: &App, event: &UpdateAvailable) {
     let title = format!("Patterm {} is available", event.version);
     let body = if event.can_apply {
         "Restart to update from Settings › About."
@@ -83,7 +79,7 @@ pub async fn update_available(event: Event<UpdateAvailable>, messages: Inject<Ag
         "See Settings › About for the release."
     };
     let raised = super::raise(
-        &messages,
+        app,
         Raise {
             urgency: Some(NotificationUrgency::Normal),
             title: Some(&title),
@@ -102,23 +98,26 @@ pub async fn update_available(event: Event<UpdateAvailable>, messages: Inject<Ag
     }
 }
 
-async fn settle(process_id: &str, dedupe_key: &str) {
-    let resolved = super::resolve(Selection {
-        ids: &[],
-        process_id: Some(process_id),
-        session_id: None,
-        all: false,
-        kinds: &[],
-        dedupe_key: Some(dedupe_key),
-    })
+async fn settle(app: &App, process_id: &str, dedupe_key: &str) {
+    let resolved = super::resolve(
+        app,
+        Selection {
+            ids: &[],
+            process_id: Some(process_id),
+            session_id: None,
+            all: false,
+            kinds: &[],
+            dedupe_key: Some(dedupe_key),
+        },
+    )
     .await;
     if let Err(error) = resolved {
         tracing::warn!(process = %process_id, %error, dedupe_key, "a notification could not be resolved");
     }
 }
 
-async fn message(process_id: &str, text: &str, preserve_attention: bool) {
-    if let Err(error) = type_into(process_id, text, preserve_attention).await {
+async fn message(app: &App, process_id: &str, text: &str, preserve_attention: bool) {
+    if let Err(error) = type_into(app, process_id, text, preserve_attention).await {
         tracing::warn!(process = %process_id, %error, "a message for an agent was not delivered");
     }
 }

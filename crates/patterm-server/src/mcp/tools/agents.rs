@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::agents::start::{self, Request};
+use crate::error::AppResult;
 use crate::mcp::{Call, Registry, refused};
 
 pub fn register(registry: &mut Registry) {
@@ -92,7 +93,7 @@ const DETACHED_AGENT_INSTRUCTION: &str = "You were started as a detached agent w
 
 const CHILD_AGENT_COMPLETION_INSTRUCTION: &str = "When this delegated work is done, blocked, failed, or has no findings, call report_to_parent with your result. Do not rely on terminal idle or get_process_output as the completion signal. Stay available after reporting: your parent may send follow-ups, such as re-reviewing fixes, and you should report again after each one.";
 
-async fn spawn(call: Call, args: Spawn) -> laravel::Result<Value> {
+async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
     let trimmed = |value: &Option<String>| {
         value
             .as_deref()
@@ -129,7 +130,10 @@ async fn spawn(call: Call, args: Spawn) -> laravel::Result<Value> {
             "spawn_agent: pass the project_id of one of this bot's projects. A bot's helpers run there; a bot without projects can't start them.",
         ));
     }
-    let Some(project_id) = caller.project_for(args.project_id.as_deref()).await? else {
+    let Some(project_id) = caller
+        .project_for(&call.app.db, args.project_id.as_deref())
+        .await?
+    else {
         return Err(refused(if caller.has_workspace_scope() {
             "spawn_agent: pass the project_id to spawn in"
         } else {
@@ -156,15 +160,18 @@ async fn spawn(call: Call, args: Spawn) -> laravel::Result<Value> {
                 "spawn_agent: resuming a conversation requires an active agent",
             ));
         }
-        let resumed = crate::agents::resume::resume(crate::agents::resume::Conversation {
-            conversation_id: args.conversation_id.clone().unwrap_or_default(),
-            project_id,
-            actor_id: Some(caller.session_id.clone()),
-            parent_process_id: parent_process_id.clone(),
-            name: args.name.clone(),
-            initial_prompt: Some(instructions),
-            replace_process_id: None,
-        })
+        let resumed = crate::agents::resume::resume(
+            &call.app,
+            crate::agents::resume::Conversation {
+                conversation_id: args.conversation_id.clone().unwrap_or_default(),
+                project_id,
+                actor_id: Some(caller.session_id.clone()),
+                parent_process_id: parent_process_id.clone(),
+                name: args.name.clone(),
+                initial_prompt: Some(instructions),
+                replace_process_id: None,
+            },
+        )
         .await?;
         let mut info = json!({
             "process_id": resumed.process_id,
@@ -178,32 +185,35 @@ async fn spawn(call: Call, args: Spawn) -> laravel::Result<Value> {
         return Ok(info);
     }
     let worktree_id = match args.worktree_id.as_deref().filter(|id| !id.is_empty()) {
-        Some(worktree_id) => Some(caller.worktree_for(worktree_id).await?),
+        Some(worktree_id) => Some(caller.worktree_for(&call.app.db, worktree_id).await?),
         None => None,
     };
-    let launched = start::start(Request {
-        harness: args.agent.map(HarnessId::from),
-        preset: trimmed(&args.preset),
-        model: trimmed(&args.model),
-        reasoning: trimmed(&args.reasoning),
-        service_tier: trimmed(&args.service_tier),
-        project_id,
-        worktree_id,
-        cwd: None,
-        actor_id: Some(caller.session_id.clone()),
-        parent_process_id: parent_process_id.clone(),
-        session_role: if args.detached {
-            "orchestrator"
-        } else {
-            "child"
-        }
-        .to_owned(),
-        bot_id: None,
-        name: args.name.clone(),
-        initial_prompt: Some(instructions),
-        initial_attachments: Vec::new(),
-        resume: None,
-    })
+    let launched = start::start(
+        &call.app,
+        Request {
+            harness: args.agent.map(HarnessId::from),
+            preset: trimmed(&args.preset),
+            model: trimmed(&args.model),
+            reasoning: trimmed(&args.reasoning),
+            service_tier: trimmed(&args.service_tier),
+            project_id,
+            worktree_id,
+            cwd: None,
+            actor_id: Some(caller.session_id.clone()),
+            parent_process_id: parent_process_id.clone(),
+            session_role: if args.detached {
+                "orchestrator"
+            } else {
+                "child"
+            }
+            .to_owned(),
+            bot_id: None,
+            name: args.name.clone(),
+            initial_prompt: Some(instructions),
+            initial_attachments: Vec::new(),
+            resume: None,
+        },
+    )
     .await?;
     let mut info = json!({
         "process_id": launched.process_id,

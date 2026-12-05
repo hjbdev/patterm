@@ -7,26 +7,23 @@
 
 use std::sync::Arc;
 
-use laravel::context::Context;
-use laravel::db;
 use patterm_mcp_client::{CredentialRecord, CredentialStore, StoreError};
 use serde_json::Value;
 
-use crate::database::{APP, APP_READ};
+use crate::database::Database;
 use crate::secrets::vault::Vault;
 
 pub const TABLE: &str = "mcp_server_credentials";
 /// The sealed columns.
 pub const SEALED: [&str; 3] = ["client_information", "tokens", "discovery_state"];
 
-/// Runs its queries in the application's context, captured when it's
-/// made: the MCP client saves refreshed tokens from its own tasks.
+/// Credentials stored in `mcp_server_credentials`, sealed by `vault`.
 pub struct SqliteCredentials {
-    pub context: Context,
+    pub db: Database,
     pub vault: Arc<Vault>,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Row {
     redirect_uri: Option<String>,
     client_information: Option<Vec<u8>>,
@@ -72,8 +69,7 @@ pub fn seal(
 #[async_trait::async_trait]
 impl CredentialStore for SqliteCredentials {
     async fn load(&self, server_id: &str) -> Result<Option<CredentialRecord>, StoreError> {
-        let vault = Arc::clone(&self.vault);
-        self.context.clone().scope(load(vault, server_id)).await
+        load(&self.db, &self.vault, server_id).await
     }
 
     async fn save(&self, server_id: &str, record: &CredentialRecord) -> Result<(), StoreError> {
@@ -93,38 +89,37 @@ impl CredentialStore for SqliteCredentials {
                 record.discovery_state.as_ref(),
             )?,
         };
-        self.context
-            .clone()
-            .scope(save(server_id, record.redirect_uri.as_deref(), sealed))
-            .await
+        save(&self.db, server_id, record.redirect_uri.as_deref(), sealed).await
     }
 
     async fn clear(&self, server_id: &str) -> Result<(), StoreError> {
-        self.context.clone().scope(clear(server_id)).await
+        clear(&self.db, server_id).await
     }
 }
 
-async fn load(vault: Arc<Vault>, server_id: &str) -> Result<Option<CredentialRecord>, StoreError> {
-    let row = db::connection(APP_READ)
-        .map_err(failed)?
-        .query(
-            "select redirect_uri, client_information, tokens, discovery_state
-                 from mcp_server_credentials where server_id = ?",
-        )
-        .bind(server_id)
-        .select_one_as::<Row>()
-        .await
-        .map_err(failed)?;
+async fn load(
+    db: &Database,
+    vault: &Vault,
+    server_id: &str,
+) -> Result<Option<CredentialRecord>, StoreError> {
+    let row = sqlx::query_as::<_, Row>(
+        "select redirect_uri, client_information, tokens, discovery_state
+             from mcp_server_credentials where server_id = ?",
+    )
+    .bind(server_id)
+    .fetch_optional(db.read())
+    .await
+    .map_err(failed)?;
     Ok(row.map(|row| CredentialRecord {
         redirect_uri: row.redirect_uri,
         client_information: open(
-            &vault,
+            vault,
             server_id,
             "client_information",
             row.client_information,
         ),
-        tokens: open(&vault, server_id, "tokens", row.tokens),
-        discovery_state: open(&vault, server_id, "discovery_state", row.discovery_state),
+        tokens: open(vault, server_id, "tokens", row.tokens),
+        discovery_state: open(vault, server_id, "discovery_state", row.discovery_state),
     }))
 }
 
@@ -135,39 +130,36 @@ struct Sealed {
 }
 
 async fn save(
+    db: &Database,
     server_id: &str,
     redirect_uri: Option<&str>,
     sealed: Sealed,
 ) -> Result<(), StoreError> {
     // A server deleted meanwhile has no row to keep credentials for.
-    db::connection(APP)
-        .map_err(failed)?
-        .query(
-            "insert into mcp_server_credentials
-               (server_id, redirect_uri, client_information, tokens, discovery_state, updated_at)
-             select ?1, ?2, ?3, ?4, ?5, ?6 where exists (select 1 from mcp_servers where id = ?1)
-             on conflict(server_id) do update set redirect_uri = excluded.redirect_uri,
-               client_information = excluded.client_information, tokens = excluded.tokens,
-               discovery_state = excluded.discovery_state, updated_at = excluded.updated_at",
-        )
-        .bind(server_id)
-        .bind(redirect_uri)
-        .bind(sealed.client_information)
-        .bind(sealed.tokens)
-        .bind(sealed.discovery_state)
-        .bind(crate::time::now_iso())
-        .statement()
-        .await
-        .map_err(failed)?;
+    sqlx::query(
+        "insert into mcp_server_credentials
+           (server_id, redirect_uri, client_information, tokens, discovery_state, updated_at)
+         select ?1, ?2, ?3, ?4, ?5, ?6 where exists (select 1 from mcp_servers where id = ?1)
+         on conflict(server_id) do update set redirect_uri = excluded.redirect_uri,
+           client_information = excluded.client_information, tokens = excluded.tokens,
+           discovery_state = excluded.discovery_state, updated_at = excluded.updated_at",
+    )
+    .bind(server_id)
+    .bind(redirect_uri)
+    .bind(sealed.client_information)
+    .bind(sealed.tokens)
+    .bind(sealed.discovery_state)
+    .bind(crate::time::now_iso())
+    .execute(db.write())
+    .await
+    .map_err(failed)?;
     Ok(())
 }
 
-async fn clear(server_id: &str) -> Result<(), StoreError> {
-    db::connection(APP)
-        .map_err(failed)?
-        .query("delete from mcp_server_credentials where server_id = ?")
+async fn clear(db: &Database, server_id: &str) -> Result<(), StoreError> {
+    sqlx::query("delete from mcp_server_credentials where server_id = ?")
         .bind(server_id)
-        .statement()
+        .execute(db.write())
         .await
         .map_err(failed)?;
     Ok(())

@@ -3,11 +3,10 @@
 //! running agent go over the `/api/events` socket, where only the
 //! controlling client may send them.
 
-use laravel::container::Inject;
-use laravel::db;
-use laravel::http::Json;
-use laravel::http::StatusCode;
-use laravel::routing::{Params, Router};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use patterm_protocol::agents::{
     AgentConversation, AgentDelivery, DeliveryQuery, LaunchAgent, LaunchedAgent, OlderQuery,
     TaskOutputQuery,
@@ -17,54 +16,60 @@ use patterm_protocol::harness_host::Command;
 use serde_json::Value;
 
 use super::{ApiJson, ApiQuery};
-use crate::agents::Agents;
 use crate::agents::start::{self, Request};
-use crate::database::APP_READ;
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 
 /// At most this many uploads go with a launch's first message.
 const MAX_INITIAL_ATTACHMENTS: usize = 20;
 
-pub fn routes(route: &mut Router) {
-    route.post("/agents", launch);
-    route.get("/agents/{process}/conversation", conversation);
-    route.get("/agents/{process}/older", older);
-    route.get("/agents/{process}/delivery", delivery);
-    route.get("/agents/{process}/tasks/{task}/output", task_output);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/agents", post(launch))
+        .route("/api/agents/{process}/conversation", get(conversation))
+        .route("/api/agents/{process}/older", get(older))
+        .route("/api/agents/{process}/delivery", get(delivery))
+        .route("/api/agents/{process}/tasks/{task}/output", get(task_output))
 }
 
 async fn conversation(
-    agents: Inject<Agents>,
-    Params(process_id): Params<String>,
-) -> laravel::Result<Json<AgentConversation>> {
-    Ok(Json(agents.conversation(&process_id).await?))
+    State(app): State<App>,
+    Path(process_id): Path<String>,
+) -> AppResult<Json<AgentConversation>> {
+    Ok(Json(app.agents.conversation(&app, &process_id).await?))
 }
 
 async fn older(
-    agents: Inject<Agents>,
-    Params(process_id): Params<String>,
+    State(app): State<App>,
+    Path(process_id): Path<String>,
     ApiQuery(query): ApiQuery<OlderQuery>,
-) -> laravel::Result<Json<OlderPage>> {
-    Ok(Json(agents.older(&process_id, &query.cursor).await?))
+) -> AppResult<Json<OlderPage>> {
+    Ok(Json(
+        app.agents.older(&app, &process_id, &query.cursor).await?,
+    ))
 }
 
 async fn delivery(
-    agents: Inject<Agents>,
-    Params(process_id): Params<String>,
+    State(app): State<App>,
+    Path(process_id): Path<String>,
     ApiQuery(query): ApiQuery<DeliveryQuery>,
-) -> laravel::Result<Json<AgentDelivery>> {
-    let agents: std::sync::Arc<Agents> = agents.into();
-    let state = agents.delivery(&process_id, &query.message_id).await?;
+) -> AppResult<Json<AgentDelivery>> {
+    let state = app
+        .agents
+        .delivery(&app, &process_id, &query.message_id)
+        .await?;
     Ok(Json(AgentDelivery { state }))
 }
 
 async fn task_output(
-    agents: Inject<Agents>,
-    Params((process_id, task_id)): Params<(String, String)>,
+    State(app): State<App>,
+    Path((process_id, task_id)): Path<(String, String)>,
     ApiQuery(query): ApiQuery<TaskOutputQuery>,
-) -> laravel::Result<Json<Value>> {
+) -> AppResult<Json<Value>> {
     Ok(Json(
-        agents
+        app.agents
             .command(
+                &app,
                 &process_id,
                 Command::TaskOutput {
                     task_id,
@@ -78,7 +83,10 @@ async fn task_output(
 
 /// Launches an installed harness for the user, as an orchestrator in the
 /// project, and registers its session.
-async fn launch(ApiJson(input): ApiJson<LaunchAgent>) -> laravel::Result<Json<LaunchedAgent>> {
+async fn launch(
+    State(app): State<App>,
+    ApiJson(input): ApiJson<LaunchAgent>,
+) -> AppResult<Json<LaunchedAgent>> {
     let preset = trimmed("preset", input.preset, 160)?;
     let model = trimmed("model", input.model, 160)?;
     let reasoning = trimmed("reasoning", input.reasoning, 60)?;
@@ -94,11 +102,9 @@ async fn launch(ApiJson(input): ApiJson<LaunchAgent>) -> laravel::Result<Json<La
             "initial_attachments holds at most {MAX_INITIAL_ATTACHMENTS} files"
         )));
     }
-    let read = db::connection(APP_READ)?;
-    let project: Option<i64> = read
-        .query("select 1 from projects where id = ?")
+    let project: Option<i64> = sqlx::query_scalar("select 1 from projects where id = ?")
         .bind(&input.project_id)
-        .scalar()
+        .fetch_optional(app.db.read())
         .await?;
     if project.is_none() {
         return Err(unprocessable(format!(
@@ -108,30 +114,33 @@ async fn launch(ApiJson(input): ApiJson<LaunchAgent>) -> laravel::Result<Json<La
     }
     let worktree_id = input.worktree_id.filter(|id| !id.is_empty());
     if let Some(worktree_id) = &worktree_id {
-        let found: Option<i64> = read
-            .query("select 1 from worktrees where id = ? and project_id = ?")
-            .bind(worktree_id)
-            .bind(&input.project_id)
-            .scalar()
-            .await?;
+        let found: Option<i64> =
+            sqlx::query_scalar("select 1 from worktrees where id = ? and project_id = ?")
+                .bind(worktree_id)
+                .bind(&input.project_id)
+                .fetch_optional(app.db.read())
+                .await?;
         if found.is_none() {
             return Err(unprocessable(format!("unknown worktree: {worktree_id}")));
         }
     }
-    let launched = start::start(Request {
-        harness: input.harness,
-        preset,
-        model,
-        reasoning,
-        service_tier,
-        project_id: input.project_id,
-        worktree_id,
-        session_role: "orchestrator".to_owned(),
-        name: input.name.filter(|name| !name.trim().is_empty()),
-        initial_prompt: input.initial_prompt,
-        initial_attachments: input.initial_attachments,
-        ..Request::default()
-    })
+    let launched = start::start(
+        &app,
+        Request {
+            harness: input.harness,
+            preset,
+            model,
+            reasoning,
+            service_tier,
+            project_id: input.project_id,
+            worktree_id,
+            session_role: "orchestrator".to_owned(),
+            name: input.name.filter(|name| !name.trim().is_empty()),
+            initial_prompt: input.initial_prompt,
+            initial_attachments: input.initial_attachments,
+            ..Request::default()
+        },
+    )
     .await?;
     Ok(Json(LaunchedAgent {
         session_id: launched.session_id,
@@ -143,7 +152,7 @@ async fn launch(ApiJson(input): ApiJson<LaunchAgent>) -> laravel::Result<Json<La
 
 /// A choice given as text: trimmed, never blank, and at most `max`
 /// characters.
-fn trimmed(field: &str, value: Option<String>, max: usize) -> laravel::Result<Option<String>> {
+fn trimmed(field: &str, value: Option<String>, max: usize) -> AppResult<Option<String>> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -159,6 +168,6 @@ fn trimmed(field: &str, value: Option<String>, max: usize) -> laravel::Result<Op
     Ok(Some(value.to_owned()))
 }
 
-fn unprocessable(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.into())
+fn unprocessable(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }

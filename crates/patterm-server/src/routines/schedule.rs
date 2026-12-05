@@ -5,9 +5,9 @@
 
 use std::sync::LazyLock;
 
-use laravel::time::Timestamp;
-use laravel::time::civil;
-use laravel::time::tz::{Offset, TimeZone};
+use jiff::Timestamp;
+use jiff::civil;
+use jiff::tz::{Offset, TimeZone};
 use regex::Regex;
 
 const WEEKDAYS: [&str; 7] = [
@@ -103,7 +103,7 @@ pub fn next_run(schedule: Schedule<'_>, after: i64) -> Option<i64> {
     let start = civil::Date::new(today.year, today.month, today.day).ok()?;
     for offset in 0..=7 {
         let day = start
-            .checked_add(laravel::time::Span::new().days(offset))
+            .checked_add(jiff::Span::new().days(offset))
             .ok()?;
         let weekday = i64::from(day.weekday().to_sunday_zero_offset());
         if !schedule.days.contains(&weekday) {

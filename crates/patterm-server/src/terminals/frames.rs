@@ -6,17 +6,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use laravel::container::Inject;
 use patterm_protocol::socket::{
     MouseReporting, ServerEvent, TerminalClipboard, TerminalMouseMode, TerminalStreamFailed,
 };
 use serde::Deserialize;
 use tokio::sync::{Notify, mpsc};
 
-use super::Terminals;
+use crate::app::App;
 use crate::hosts::Frame;
 use crate::processes::{self, ExitHandler};
-use crate::socket::Sockets;
 
 pub const DAMAGE: u8 = 0x05;
 pub const LIFECYCLE: u8 = 0x06;
@@ -41,22 +39,17 @@ struct Lifecycle {
     too_many_links: bool,
 }
 
-/// Runs until every host connection has closed. Call it inside the
-/// application's context: it writes `app.db`.
-pub async fn consume(
-    terminals: Inject<Terminals>,
-    sockets: Sockets,
-    mut frames: mpsc::Receiver<Frame>,
-) {
+/// Runs until every host connection has closed.
+pub async fn consume(app: App, mut frames: mpsc::Receiver<Frame>) {
     let exits = Arc::new(ExitHandler::default());
     let activity = Arc::new(Activity::default());
-    laravel::task::spawn(Arc::clone(&activity).record());
+    tokio::spawn(Arc::clone(&activity).record(app.clone()));
     while let Some(frame) = frames.recv().await {
         if frame.kind == DAMAGE {
             match damage_process_id(&frame.payload) {
                 Some(process_id) => {
                     let process_id = process_id.to_owned();
-                    sockets.send_frame(&process_id, Bytes::from(frame.payload));
+                    app.sockets.send_frame(&process_id, Bytes::from(frame.payload));
                 }
                 None => tracing::warn!("a terminal host sent an unreadable damage frame"),
             }
@@ -73,7 +66,7 @@ pub async fn consume(
             }
         };
         match (lifecycle.event.as_str(), lifecycle.activity) {
-            ("mouse_mode", _) => sockets.send_to_subscribers(
+            ("mouse_mode", _) => app.sockets.send_to_subscribers(
                 &lifecycle.process_id,
                 &ServerEvent::TerminalLifecycle(TerminalMouseMode {
                     process_id: lifecycle.process_id.clone(),
@@ -97,7 +90,7 @@ pub async fn consume(
                     let limit = lifecycle.limit.unwrap_or_default() as f64 / 1_000_000.0;
                     format!("is over {limit:.0} MB, too large to send")
                 };
-                sockets.send_to_subscribers(
+                app.sockets.send_to_subscribers(
                     &lifecycle.process_id,
                     &ServerEvent::TerminalStreamFailed(TerminalStreamFailed {
                         process_id: lifecycle.process_id.clone(),
@@ -110,7 +103,7 @@ pub async fn consume(
             }
             ("clipboard", _) => {
                 if let Some(text) = lifecycle.text {
-                    sockets.send_to_controller(
+                    app.sockets.send_to_controller(
                         &lifecycle.process_id,
                         &ServerEvent::TerminalClientRequest(TerminalClipboard {
                             process_id: lifecycle.process_id.clone(),
@@ -123,11 +116,11 @@ pub async fn consume(
             // An auto-restart spawns a terminal, which waits on the host;
             // frames for other terminals keep flowing meanwhile.
             ("exit", _) => {
-                let terminals = terminals.clone();
+                let app = app.clone();
                 let exits = Arc::clone(&exits);
-                laravel::task::spawn(async move {
+                tokio::spawn(async move {
                     let pty = lifecycle.process_id;
-                    if let Err(error) = exits.exited(&terminals, &pty, lifecycle.exit_code).await {
+                    if let Err(error) = exits.exited(&app, &pty, lifecycle.exit_code).await {
                         tracing::warn!(process_id = pty, %error, "recording a terminal's exit failed");
                     }
                 });
@@ -155,7 +148,7 @@ impl Activity {
         self.notify.notify_one();
     }
 
-    async fn record(self: Arc<Self>) {
+    async fn record(self: Arc<Self>, app: App) {
         loop {
             self.notify.notified().await;
             let pending = std::mem::take(
@@ -165,7 +158,7 @@ impl Activity {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
             for (pty, activity) in pending {
-                if let Err(error) = processes::activity_changed(&pty, &activity).await {
+                if let Err(error) = processes::activity_changed(&app, &pty, &activity).await {
                     tracing::warn!(process_id = pty, %error, "recording a terminal's activity failed");
                 }
             }

@@ -4,8 +4,9 @@
 //! and `PUT /api/settings/tab-layouts/{scope}`. The Get started checklist:
 //! `GET /api/settings/onboarding?refresh=` and `PUT /api/settings/onboarding`.
 
-use laravel::http::Json;
-use laravel::routing::{Params, Router};
+use axum::extract::{Path, State};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
 use patterm_protocol::auto_summaries::{
     AutoSummarySettings, AutoSummarySettingsPatch, AutoSummaryStatus,
 };
@@ -20,52 +21,81 @@ use patterm_protocol::status_labels::{SaveStatusLabel, StatusLabelSettings};
 use patterm_protocol::tab_layouts::{SaveTabLayout, StoredTabLayout};
 
 use super::{ApiJson, ApiQuery};
+use crate::app::App;
+use crate::error::AppResult;
 use crate::settings::{self, Setting};
 use crate::{status_labels, tab_layouts};
 
-pub fn routes(route: &mut Router) {
-    route.get("/settings/appearance", show::<AppearanceSettings>);
-    route.put("/settings/appearance", update::<AppearanceSettings>);
-    route.get("/settings/layout", show::<WorkspaceLayout>);
-    route.put("/settings/layout", update::<WorkspaceLayout>);
-    route.get("/settings/sidebar", show::<SidebarState>);
-    route.put("/settings/sidebar", update::<SidebarState>);
-    route.get("/settings/status-labels", status_labels);
-    route.post("/settings/status-labels", save_status_label);
-    route.delete("/settings/status-labels/{label}", delete_status_label);
-    route.get("/settings/notifications", show::<NotificationSettings>);
-    route.put("/settings/notifications", update_notifications);
-    route.get("/settings/onboarding", onboarding);
-    route.put("/settings/onboarding", update_onboarding);
-    route.get("/settings/tab-layouts/{scope}", tab_layout);
-    route.put("/settings/tab-layouts/{scope}", save_tab_layout);
-    // Read with each harness's idle time; saved as the settings alone.
-    route.get("/settings/idle-compaction", idle_compaction);
-    route.put(
-        "/settings/idle-compaction",
-        update::<IdleCompactionSettings>,
-    );
-    // Read with each provider's availability; saved field by field.
-    route.get("/settings/auto-summaries", auto_summaries);
-    route.put("/settings/auto-summaries", update_auto_summaries);
-    route.post("/settings/auto-summaries/test", test_auto_summaries);
-    route.post("/settings/auto-summaries/control", control_auto_summaries);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route(
+            "/api/settings/appearance",
+            get(show::<AppearanceSettings>).put(update::<AppearanceSettings>),
+        )
+        .route(
+            "/api/settings/layout",
+            get(show::<WorkspaceLayout>).put(update::<WorkspaceLayout>),
+        )
+        .route(
+            "/api/settings/sidebar",
+            get(show::<SidebarState>).put(update::<SidebarState>),
+        )
+        .route(
+            "/api/settings/status-labels",
+            get(status_labels).post(save_status_label),
+        )
+        .route(
+            "/api/settings/status-labels/{label}",
+            delete(delete_status_label),
+        )
+        .route(
+            "/api/settings/notifications",
+            get(show::<NotificationSettings>).put(update_notifications),
+        )
+        .route(
+            "/api/settings/onboarding",
+            get(onboarding).put(update_onboarding),
+        )
+        .route(
+            "/api/settings/tab-layouts/{scope}",
+            get(tab_layout).put(save_tab_layout),
+        )
+        // Read with each harness's idle time; saved as the settings alone.
+        .route(
+            "/api/settings/idle-compaction",
+            get(idle_compaction).put(update::<IdleCompactionSettings>),
+        )
+        // Read with each provider's availability; saved field by field.
+        .route(
+            "/api/settings/auto-summaries",
+            get(auto_summaries).put(update_auto_summaries),
+        )
+        .route(
+            "/api/settings/auto-summaries/test",
+            post(test_auto_summaries),
+        )
+        .route(
+            "/api/settings/auto-summaries/control",
+            post(control_auto_summaries),
+        )
 }
 
-async fn auto_summaries() -> laravel::Result<Json<AutoSummaryStatus>> {
-    Ok(Json(crate::auto_summaries::status().await?))
+async fn auto_summaries(State(app): State<App>) -> AppResult<Json<AutoSummaryStatus>> {
+    Ok(Json(crate::auto_summaries::status(&app).await?))
 }
 
 async fn update_auto_summaries(
+    State(app): State<App>,
     ApiJson(patch): ApiJson<AutoSummarySettingsPatch>,
-) -> laravel::Result<Json<AutoSummarySettings>> {
-    Ok(Json(crate::auto_summaries::update(patch).await?))
+) -> AppResult<Json<AutoSummarySettings>> {
+    Ok(Json(crate::auto_summaries::update(&app, patch).await?))
 }
 
 async fn test_auto_summaries(
+    State(app): State<App>,
     ApiJson(patch): ApiJson<AutoSummarySettingsPatch>,
-) -> laravel::Result<Json<serde_json::Value>> {
-    Ok(Json(crate::auto_summaries::test(patch).await?))
+) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(crate::auto_summaries::test(&app, patch).await?))
 }
 
 #[derive(serde::Deserialize)]
@@ -82,69 +112,86 @@ fn inspect() -> String {
 }
 
 async fn control_auto_summaries(
+    State(app): State<App>,
     ApiJson(input): ApiJson<SummaryControl>,
-) -> laravel::Result<Json<serde_json::Value>> {
+) -> AppResult<Json<serde_json::Value>> {
     Ok(Json(
-        crate::auto_summaries::control(&input.session_id, &input.operation, &input.project_id)
+        crate::auto_summaries::control(&app, &input.session_id, &input.operation, &input.project_id)
             .await?,
     ))
 }
 
-async fn idle_compaction() -> laravel::Result<Json<IdleCompaction>> {
-    Ok(Json(crate::agents::compaction::describe().await?))
+async fn idle_compaction(State(app): State<App>) -> AppResult<Json<IdleCompaction>> {
+    Ok(Json(crate::agents::compaction::describe(&app.db).await?))
 }
 
 /// Saved whole; turning subagent notifications off reads theirs.
 async fn update_notifications(
+    State(app): State<App>,
     ApiJson(input): ApiJson<NotificationSettings>,
-) -> laravel::Result<Json<NotificationSettings>> {
-    Ok(Json(crate::notifications::update_settings(input).await?))
+) -> AppResult<Json<NotificationSettings>> {
+    Ok(Json(
+        crate::notifications::update_settings(&app, input).await?,
+    ))
 }
 
 async fn onboarding(
+    State(app): State<App>,
     ApiQuery(query): ApiQuery<OnboardingQuery>,
-) -> laravel::Result<Json<OnboardingStatus>> {
-    Ok(Json(crate::onboarding::status(query.refresh).await?))
+) -> AppResult<Json<OnboardingStatus>> {
+    Ok(Json(crate::onboarding::status(&app, query.refresh).await?))
 }
 
 async fn update_onboarding(
+    State(app): State<App>,
     ApiJson(input): ApiJson<UpdateOnboarding>,
-) -> laravel::Result<Json<OnboardingUpdated>> {
-    Ok(Json(crate::onboarding::update(input.dismissed).await?))
+) -> AppResult<Json<OnboardingUpdated>> {
+    Ok(Json(
+        crate::onboarding::update(&app, input.dismissed).await?,
+    ))
 }
 
-async fn status_labels() -> laravel::Result<Json<StatusLabelSettings>> {
-    Ok(Json(status_labels::settings().await?))
+async fn status_labels(State(app): State<App>) -> AppResult<Json<StatusLabelSettings>> {
+    Ok(Json(status_labels::settings(&app.db).await?))
 }
 
 /// Adds a label, or edits the one its `id` names.
 async fn save_status_label(
+    State(app): State<App>,
     ApiJson(input): ApiJson<SaveStatusLabel>,
-) -> laravel::Result<Json<StatusLabelSettings>> {
-    Ok(Json(status_labels::save(input).await?))
+) -> AppResult<Json<StatusLabelSettings>> {
+    Ok(Json(status_labels::save(&app, input).await?))
 }
 
 async fn delete_status_label(
-    Params(id): Params<String>,
-) -> laravel::Result<Json<StatusLabelSettings>> {
-    Ok(Json(status_labels::delete(&id).await?))
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> AppResult<Json<StatusLabelSettings>> {
+    Ok(Json(status_labels::delete(&app, &id).await?))
 }
 
-async fn tab_layout(Params(scope): Params<String>) -> laravel::Result<Json<StoredTabLayout>> {
-    Ok(Json(tab_layouts::get(&scope).await?))
+async fn tab_layout(
+    State(app): State<App>,
+    Path(scope): Path<String>,
+) -> AppResult<Json<StoredTabLayout>> {
+    Ok(Json(tab_layouts::get(&app.db, &scope).await?))
 }
 
 async fn save_tab_layout(
-    Params(scope): Params<String>,
+    State(app): State<App>,
+    Path(scope): Path<String>,
     ApiJson(layout): ApiJson<SaveTabLayout>,
-) -> laravel::Result<Json<StoredTabLayout>> {
-    Ok(Json(tab_layouts::save(&scope, layout).await?))
+) -> AppResult<Json<StoredTabLayout>> {
+    Ok(Json(tab_layouts::save(&app, &scope, layout).await?))
 }
 
-async fn show<S: Setting>() -> laravel::Result<Json<S>> {
-    Ok(Json(settings::read::<S>().await?))
+async fn show<S: Setting>(State(app): State<App>) -> AppResult<Json<S>> {
+    Ok(Json(settings::read::<S>(&app.db).await?))
 }
 
-async fn update<S: Setting>(ApiJson(setting): ApiJson<S>) -> laravel::Result<Json<S>> {
-    Ok(Json(settings::update(setting).await?))
+async fn update<S: Setting>(
+    State(app): State<App>,
+    ApiJson(setting): ApiJson<S>,
+) -> AppResult<Json<S>> {
+    Ok(Json(settings::update(&app, setting).await?))
 }

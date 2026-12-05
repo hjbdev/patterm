@@ -10,11 +10,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use laravel::db;
-use laravel::http::StatusCode;
+use axum::http::StatusCode;
 use patterm_protocol::conversation::{
     FormConditionOp, FormField, FormFieldType, FormRequest, Permission, Question, QuestionOption,
     QuestionRequest, Snapshot,
@@ -26,9 +25,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
-use super::Agents;
-use crate::agent_messages::AgentMessages;
-use crate::database::APP_READ;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::notifications::{self, Dedupe, Raise, Selection};
 
 /// How long a parent has to answer an offer before it moves up.
@@ -132,7 +131,7 @@ pub fn native_requests(snapshot: &Snapshot) -> Vec<Native> {
 }
 
 /// An agent process and its live session.
-#[derive(Clone, Debug, PartialEq, db::FromRow)]
+#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
 pub struct Agent {
     pub id: String,
     pub project_id: String,
@@ -152,24 +151,20 @@ impl Agent {
     }
 }
 
-pub async fn agent(process_id: &str) -> laravel::Result<Option<Agent>> {
-    db::connection(APP_READ)?
-        .query(
-            "select p.id, p.project_id, p.parent_process_id, p.status, p.name,
-               s.id as session_id, s.harness, s.session_role, s.mcp_identity, s.cwd
-             from processes p left join sessions s on s.process_id = p.id and s.exited_at is null
-             where p.id = ? and p.kind = 'agent' order by s.started_at desc limit 1",
-        )
-        .bind(process_id)
-        .select_one_as::<Agent>()
-        .await
+pub async fn agent(db: &Database, process_id: &str) -> AppResult<Option<Agent>> {
+    Ok(sqlx::query_as::<_, Agent>(
+        "select p.id, p.project_id, p.parent_process_id, p.status, p.name,
+           s.id as session_id, s.harness, s.session_role, s.mcp_identity, s.cwd
+         from processes p left join sessions s on s.process_id = p.id and s.exited_at is null
+         where p.id = ? and p.kind = 'agent' order by s.started_at desc limit 1",
+    )
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 /// Routes a child's native requests to its parent as they change.
-pub async fn pending_changed(
-    event: laravel::event::Event<crate::events::PendingChanged>,
-    requests: laravel::container::Inject<ParentRequests>,
-) {
+pub async fn pending_changed(app: &App, event: &crate::events::PendingChanged) {
     let pending: Vec<Native> = event
         .permissions
         .iter()
@@ -178,7 +173,11 @@ pub async fn pending_changed(
         .chain(event.questions.iter().cloned().map(Native::Question))
         .chain(event.forms.iter().cloned().map(Native::Form))
         .collect();
-    if let Err(error) = requests.observe(&event.process_id, pending).await {
+    if let Err(error) = app
+        .parent_requests
+        .observe(app, &event.process_id, pending)
+        .await
+    {
         tracing::warn!(process = %event.process_id, %error, "a subagent's requests could not be routed");
     }
 }
@@ -239,25 +238,25 @@ pub struct ParentRequests {
 
 impl ParentRequests {
     /// Whether an agent's requests go to a parent before the user.
-    pub async fn handles(process_id: &str) -> laravel::Result<bool> {
-        Ok(agent(process_id)
+    pub async fn handles(db: &Database, process_id: &str) -> AppResult<bool> {
+        Ok(agent(db, process_id)
             .await?
             .is_some_and(|agent| agent.parent_process_id.is_some()))
     }
 
     /// Follows an agent's pending native requests. Several can arrive and
     /// be answered without a status change, so every read counts.
-    pub async fn observe(&self, process_id: &str, pending: Vec<Native>) -> laravel::Result<()> {
+    pub async fn observe(&self, app: &App, process_id: &str, pending: Vec<Native>) -> AppResult<()> {
         let mut state = self.state.lock().await;
         if pending.is_empty() && !state.requests.contains_key(process_id) {
             return Ok(());
         }
-        let source = agent(process_id).await?;
+        let source = agent(&app.db, process_id).await?;
         let Some(source) = source.filter(|source| {
             source.parent_process_id.is_some() && source.running() && source.session_id.is_some()
         }) else {
             drop(state);
-            return self.clear(process_id).await;
+            return self.clear(app, process_id).await;
         };
         let previous = state
             .requests
@@ -291,7 +290,7 @@ impl ParentRequests {
             state.requests.insert(process_id.to_owned(), requests);
             clear_locked(&mut state, process_id);
             drop(state);
-            return clear_notices(process_id, &[]).await;
+            return clear_notices(app, process_id, &[]).await;
         }
         let capabilities = interactions(source.harness.as_deref());
         let mut new = Vec::new();
@@ -320,25 +319,26 @@ impl ParentRequests {
         state.requests.insert(process_id.to_owned(), requests);
         let mut escalations = Vec::new();
         for (key, start) in new {
-            if let Some(kind) = advance(&mut state, process_id, &key, start).await? {
+            if let Some(kind) = advance(app, &mut state, process_id, &key, start).await? {
                 escalations.push(kind);
             }
         }
         let escalated = escalated_kinds(&state, process_id);
         drop(state);
         for kind in escalations {
-            notify_user(process_id, &kind).await?;
+            notify_user(app, process_id, &kind).await?;
         }
-        clear_notices(process_id, &escalated).await
+        clear_notices(app, process_id, &escalated).await
     }
 
     /// A parent's answer to an offer.
     pub async fn reply(
         &self,
+        app: &App,
         session_id: &str,
         offer_id: &str,
         reply: ParentReply,
-    ) -> laravel::Result<Value> {
+    ) -> AppResult<Value> {
         let stale = || conflict("This request offer is no longer pending for you");
         let (process_id, key, native, parent_id) = {
             let mut state = self.state.lock().await;
@@ -370,7 +370,7 @@ impl ParentRequests {
             )
         };
         let result = self
-            .settle(offer_id, &process_id, &key, &native, &parent_id, reply)
+            .settle(app, offer_id, &process_id, &key, &native, &parent_id, reply)
             .await;
         let mut state = self.state.lock().await;
         if let Some(request) = state
@@ -383,24 +383,25 @@ impl ParentRequests {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn settle(
         &self,
+        app: &App,
         offer_id: &str,
         process_id: &str,
         key: &str,
         native: &Native,
         parent_id: &str,
         reply: ParentReply,
-    ) -> laravel::Result<Value> {
+    ) -> AppResult<Value> {
         let stale = || conflict("This request offer is no longer pending for you");
-        if !self.is_current(offer_id).await? {
+        if !self.is_current(&app.db, offer_id).await? {
             return Err(stale());
         }
-        let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
         // Patterm's approvals wait beside the harness's requests.
-        let mut current = agents.snapshot(process_id).await?.snapshot;
-        agents.with_approvals(process_id, &mut current).await;
-        if !self.is_current(offer_id).await? {
+        let mut current = app.agents.snapshot(app, process_id).await?.snapshot;
+        app.agents.with_approvals(app, process_id, &mut current).await;
+        if !self.is_current(&app.db, offer_id).await? {
             return Err(stale());
         }
         let pending = native_requests(&current)
@@ -409,25 +410,25 @@ impl ParentRequests {
             .ok_or_else(stale)?;
         let direct = match reply {
             ParentReply::Escalate => {
-                let next = agent(parent_id)
+                let next = agent(&app.db, parent_id)
                     .await?
                     .and_then(|parent| parent.parent_process_id);
                 let mut state = self.state.lock().await;
-                let escalation = advance(&mut state, process_id, key, next).await?;
+                let escalation = advance(app, &mut state, process_id, key, next).await?;
                 let escalated = escalated_kinds(&state, process_id);
                 drop(state);
                 if let Some(kind) = escalation {
-                    notify_user(process_id, &kind).await?;
+                    notify_user(app, process_id, &kind).await?;
                 }
-                clear_notices(process_id, &escalated).await?;
+                clear_notices(app, process_id, &escalated).await?;
                 return Ok(json!({ "status": "escalated" }));
             }
             ParentReply::Once => DirectReply::Once,
             ParentReply::Reject => DirectReply::Reject,
             ParentReply::Answer { answers } => DirectReply::Answer(answers),
         };
-        let source = agent(process_id).await?.ok_or_else(stale)?;
-        apply(&agents, &source, &pending, &direct, Who::Parent).await?;
+        let source = agent(&app.db, process_id).await?.ok_or_else(stale)?;
+        apply(app, &source, &pending, &direct, Who::Parent).await?;
         let mut state = self.state.lock().await;
         let State {
             requests, offers, ..
@@ -454,22 +455,22 @@ impl ParentRequests {
     /// answer first.
     pub async fn overseer_reply(
         &self,
+        app: &App,
         process_id: &str,
         request_id: &str,
         reply: DirectReply,
         overseer_process_id: &str,
-    ) -> laravel::Result<(&'static str, RequestKind)> {
-        let source = agent(process_id)
+    ) -> AppResult<(&'static str, RequestKind)> {
+        let source = agent(&app.db, process_id)
             .await?
             .filter(|source| source.running() && source.session_id.is_some())
             .ok_or_else(|| conflict("This agent has no pending requests Patterm can answer"))?;
         if source.id == overseer_process_id {
             return Err(conflict("A bot can't answer its own requests"));
         }
-        let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
-        let mut current = agents.snapshot(process_id).await?.snapshot;
-        agents.with_approvals(process_id, &mut current).await;
-        let now = agent(process_id).await?;
+        let mut current = app.agents.snapshot(app, process_id).await?.snapshot;
+        app.agents.with_approvals(app, process_id, &mut current).await;
+        let now = agent(&app.db, process_id).await?;
         if !now
             .as_ref()
             .is_some_and(|now| now.running() && now.session_id == source.session_id)
@@ -523,7 +524,7 @@ impl ParentRequests {
             }
             state.overseeing.insert(busy.clone());
         }
-        let result = apply(&agents, &source, &pending, &reply, Who::Overseer).await;
+        let result = apply(app, &source, &pending, &reply, Who::Overseer).await;
         let mut state = self.state.lock().await;
         let State {
             requests,
@@ -545,19 +546,19 @@ impl ParentRequests {
     }
 
     /// Forgets an agent's requests, such as when it stops.
-    pub async fn clear(&self, process_id: &str) -> laravel::Result<()> {
+    pub async fn clear(&self, app: &App, process_id: &str) -> AppResult<()> {
         let mut state = self.state.lock().await;
         if !state.requests.contains_key(process_id) {
             return Ok(());
         }
         clear_locked(&mut state, process_id);
         drop(state);
-        clear_notices(process_id, &[]).await
+        clear_notices(app, process_id, &[]).await
     }
 
     /// An offer's 90 seconds passed, or its prompt couldn't be sent: the
     /// request moves up, unless the parent is answering it now.
-    async fn expire(&self, offer_id: &str) -> laravel::Result<()> {
+    async fn expire(&self, app: &App, offer_id: &str) -> AppResult<()> {
         let mut state = self.state.lock().await;
         let Some((process_id, key)) = state.offers.get(offer_id).cloned() else {
             return Ok(());
@@ -573,25 +574,25 @@ impl ParentRequests {
             return Ok(());
         };
         if request.replying {
-            offer.timer = schedule(offer_id.to_owned(), REVIEW);
+            offer.timer = schedule(app, offer_id.to_owned(), REVIEW);
             return Ok(());
         }
         let parent_id = offer.parent.id.clone();
-        let next = agent(&parent_id)
+        let next = agent(&app.db, &parent_id)
             .await?
             .and_then(|parent| parent.parent_process_id);
-        let escalation = advance(&mut state, &process_id, &key, next).await?;
+        let escalation = advance(app, &mut state, &process_id, &key, next).await?;
         let escalated = escalated_kinds(&state, &process_id);
         drop(state);
         if let Some(kind) = escalation {
-            notify_user(&process_id, &kind).await?;
+            notify_user(app, &process_id, &kind).await?;
         }
-        clear_notices(&process_id, &escalated).await
+        clear_notices(app, &process_id, &escalated).await
     }
 
     /// Whether an offer still stands: its source and parent still run the
     /// sessions it was made for, in the same project.
-    pub async fn is_current(&self, offer_id: &str) -> laravel::Result<bool> {
+    pub async fn is_current(&self, db: &Database, offer_id: &str) -> AppResult<bool> {
         let (source, parent) = {
             let state = self.state.lock().await;
             let Some((process_id, key)) = state.offers.get(offer_id) else {
@@ -609,7 +610,7 @@ impl ParentRequests {
             };
             (request.source.clone(), offer.parent.clone())
         };
-        let live = agent(&source.id).await?.is_some_and(|now| {
+        let live = agent(db, &source.id).await?.is_some_and(|now| {
             now.running()
                 && now.session_id == source.session_id
                 && now.parent_process_id == source.parent_process_id
@@ -617,7 +618,7 @@ impl ParentRequests {
         if !live {
             return Ok(false);
         }
-        Ok(agent(&parent.id).await?.is_some_and(|now| {
+        Ok(agent(db, &parent.id).await?.is_some_and(|now| {
             now.running()
                 && now.session_id == parent.session_id
                 && now.project_id == source.project_id
@@ -629,11 +630,12 @@ impl ParentRequests {
 /// the user past the last. The user's notice kind is returned when it
 /// reaches the user, to raise once the state is unlocked.
 async fn advance(
+    app: &App,
     state: &mut State,
     process_id: &str,
     key: &str,
     mut parent_id: Option<String>,
-) -> laravel::Result<Option<RequestKind>> {
+) -> AppResult<Option<RequestKind>> {
     let State {
         requests, offers, ..
     } = state;
@@ -647,7 +649,7 @@ async fn advance(
     if request.answered {
         return Ok(None);
     }
-    let Some(source) = agent(&request.source.id).await? else {
+    let Some(source) = agent(&app.db, &request.source.id).await? else {
         return Ok(None);
     };
     if !source.running() || source.session_id != request.source.session_id {
@@ -662,7 +664,7 @@ async fn advance(
         if !request.visited.insert(candidate.clone()) {
             break;
         }
-        let Some(parent) = agent(&candidate).await? else {
+        let Some(parent) = agent(&app.db, &candidate).await? else {
             break;
         };
         if parent.project_id != request.source.project_id {
@@ -683,10 +685,10 @@ async fn advance(
         request.offer = Some(Offer {
             id: id.clone(),
             parent: parent.clone(),
-            timer: schedule(id.clone(), REVIEW),
+            timer: schedule(app, id.clone(), REVIEW),
         });
         offers.insert(id.clone(), (process_id.to_owned(), key.to_owned()));
-        send_offer(parent.id, text, id);
+        send_offer(app, parent.id, text, id);
         return Ok(None);
     }
     request.escalated = true;
@@ -694,30 +696,27 @@ async fn advance(
 }
 
 /// Types an offer into its parent. One it can't take moves on at once.
-fn send_offer(parent_id: String, text: String, offer_id: String) {
-    laravel::task::spawn(async move {
-        let sent = async {
-            let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
-            agents.review_prompt(&parent_id, &text, &offer_id).await
-        }
-        .await;
+fn send_offer(app: &App, parent_id: String, text: String, offer_id: String) {
+    let app = app.clone();
+    tokio::spawn(async move {
+        let sent = app
+            .agents
+            .review_prompt(&app, &parent_id, &text, &offer_id)
+            .await;
         if let Err(error) = sent {
             tracing::debug!(%error, parent = %parent_id, "a parent couldn't take a review offer");
-            if let Ok(requests) = laravel::resolve::<ParentRequests>().await
-                && let Err(error) = requests.expire(&offer_id).await
-            {
+            if let Err(error) = app.parent_requests.expire(&app, &offer_id).await {
                 tracing::warn!(%error, "a subagent request could not move on");
             }
         }
     });
 }
 
-fn schedule(offer_id: String, after: Duration) -> tokio::task::AbortHandle {
-    laravel::task::spawn(async move {
+fn schedule(app: &App, offer_id: String, after: Duration) -> tokio::task::AbortHandle {
+    let app = app.clone();
+    tokio::spawn(async move {
         tokio::time::sleep(after).await;
-        if let Ok(requests) = laravel::resolve::<ParentRequests>().await
-            && let Err(error) = requests.expire(&offer_id).await
-        {
+        if let Err(error) = app.parent_requests.expire(&app, &offer_id).await {
             tracing::warn!(%error, "a subagent request could not move on");
         }
     })
@@ -759,14 +758,13 @@ fn escalated_kinds(state: &State, process_id: &str) -> Vec<RequestKind> {
     kinds
 }
 
-async fn notify_user(process_id: &str, kind: &RequestKind) -> laravel::Result<()> {
-    let messages = laravel::resolve::<AgentMessages>().await?;
+async fn notify_user(app: &App, process_id: &str, kind: &RequestKind) -> AppResult<()> {
     let body = match kind {
         RequestKind::Permission => "A subagent permission needs your decision",
         RequestKind::Question => "A subagent question needs your answer",
     };
     notifications::raise(
-        &messages,
+        app,
         Raise {
             process_id: Some(process_id),
             body: Some(body),
@@ -780,29 +778,36 @@ async fn notify_user(process_id: &str, kind: &RequestKind) -> laravel::Result<()
 }
 
 /// Resolves the user's notice for each kind no escalated request waits on.
-async fn clear_notices(process_id: &str, escalated: &[RequestKind]) -> laravel::Result<()> {
+async fn clear_notices(
+    app: &App,
+    process_id: &str,
+    escalated: &[RequestKind],
+) -> AppResult<()> {
     for kind in [RequestKind::Permission, RequestKind::Question] {
         if escalated.contains(&kind) {
             continue;
         }
         let key = format!("integrated:escalated_{}", kind.as_str());
-        notifications::resolve(Selection {
-            process_id: Some(process_id),
-            dedupe_key: Some(&key),
-            ..Selection::default()
-        })
+        notifications::resolve(
+            app,
+            Selection {
+                process_id: Some(process_id),
+                dedupe_key: Some(&key),
+                ..Selection::default()
+            },
+        )
         .await?;
     }
     Ok(())
 }
 
 async fn apply(
-    agents: &Arc<Agents>,
+    app: &App,
     source: &Agent,
     pending: &Native,
     reply: &DirectReply,
     who: Who,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
     let capabilities = interactions(source.harness.as_deref());
     let instead = match who {
         Who::Parent => "Reject or escalate this request.",
@@ -828,8 +833,8 @@ async fn apply(
                 }
                 DirectReply::Reject => PermissionReply::Reject { message: None },
             };
-            agents
-                .reply_permission(&source.id, &permission.id, reply)
+            app.agents
+                .reply_permission(app, &source.id, &permission.id, reply)
                 .await
         }
         Native::Question(question) => {
@@ -837,8 +842,8 @@ async fn apply(
                 return Err(unprocessable(answer_only(who)));
             };
             validate_answers(question, answers)?;
-            agents
-                .reply_question(&source.id, &question.id, answers.clone())
+            app.agents
+                .reply_question(app, &source.id, &question.id, answers.clone())
                 .await
         }
         Native::Form(form) => {
@@ -862,8 +867,8 @@ async fn apply(
                 raw.insert(field.key.clone(), value);
             }
             let answer = build_form_answer(form, &raw).map_err(unprocessable)?;
-            agents
-                .reply_form(&source.id, &form.id, FormAction::Accept, answer)
+            app.agents
+                .reply_form(app, &source.id, &form.id, FormAction::Accept, answer)
                 .await
         }
     }
@@ -954,7 +959,7 @@ fn option_value(field: &FormField, label: &str) -> String {
         .map_or_else(|| label.to_owned(), |option| option.value.clone())
 }
 
-fn validate_answers(request: &QuestionRequest, answers: &[Vec<String>]) -> laravel::Result<()> {
+fn validate_answers(request: &QuestionRequest, answers: &[Vec<String>]) -> AppResult<()> {
     if utf16_len(&question_data(&request.questions)) > QUESTION_LIMIT {
         return Err(unprocessable(
             "This question is too large for parent review; escalate it",
@@ -1474,10 +1479,10 @@ fn resolve(base: &Path, target: &Path) -> PathBuf {
     out
 }
 
-fn conflict(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::CONFLICT, message.into())
+fn conflict(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::CONFLICT, message.into())
 }
 
-fn unprocessable(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.into())
+fn unprocessable(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }

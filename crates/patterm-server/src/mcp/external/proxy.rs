@@ -26,7 +26,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::StreamExt as _;
 use hmac::{Hmac, Mac};
-use laravel::context::Context;
 use patterm_protocol::mcp::BearerAttempt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -159,8 +158,6 @@ struct Shared {
     secret: String,
     upstream: Arc<dyn Upstream>,
     client: reqwest::Client,
-    /// The application's context, so [`Upstream`] can use `laravel::db`.
-    context: Option<Context>,
     stopped: watch::Receiver<bool>,
 }
 
@@ -180,7 +177,6 @@ struct Route {
 impl McpHttpProxy {
     /// Listens on 127.0.0.1, on the port in `state_path` when it holds one,
     /// and saves the port and secret there, readable only by this user.
-    /// Call it in the application's context, which requests run in.
     pub async fn start(state_path: &Path, upstream: Arc<dyn Upstream>) -> Result<Self, ProxyError> {
         let (port, secret) = read_state(state_path)?;
         let listener = TcpListener::bind(("127.0.0.1", port))
@@ -203,7 +199,6 @@ impl McpHttpProxy {
             secret,
             upstream,
             client,
-            context: Context::current(),
             stopped: stopped.clone(),
         });
         let router = axum::Router::new()
@@ -218,12 +213,7 @@ impl McpHttpProxy {
                 tracing::warn!(%error, "the MCP proxy stopped");
             }
         };
-        // In Laravel's context, as CONVENTIONS asks of extra listeners; each
-        // request also runs in it (see `handle`).
-        let server = match shared.context.clone() {
-            Some(context) => tokio::spawn(context.scope(serving)),
-            None => tokio::spawn(serving),
-        };
+        let server = tokio::spawn(serving);
         Ok(Self {
             shared,
             stop,
@@ -418,12 +408,6 @@ fn fail(status: StatusCode, message: &'static str) -> Response {
 async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response {
     let mut stopped = shared.stopped.clone();
     let forward = forward(Arc::clone(&shared), request);
-    let forward = async move {
-        match shared.context.clone() {
-            Some(context) => context.scope(forward).await,
-            None => forward.await,
-        }
-    };
     tokio::select! {
         response = forward => response,
         _ = stopped.wait_for(|stop| *stop) => {

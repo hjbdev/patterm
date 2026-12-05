@@ -2,13 +2,14 @@
 //! (`sessions.worktree_id`) first, then up to ten more it links. Linked
 //! worktrees are listed with the session, and diffs default to its first.
 
-use laravel::db;
+use axum::http::StatusCode;
 use serde::Serialize;
 use serde_json::json;
+use sqlx::SqliteConnection;
 
 pub use crate::context::ContextActor;
-use crate::database::{APP, APP_READ};
-use crate::mcp::refused;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
@@ -20,7 +21,7 @@ pub struct Attachment {
 }
 
 /// One of a session's worktrees, as `session_context` lists them.
-#[derive(Clone, Debug, Serialize, db::FromRow)]
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct SessionWorktree {
     pub id: String,
     pub branch: Option<String>,
@@ -30,90 +31,96 @@ pub struct SessionWorktree {
     pub own: bool,
 }
 
+fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
+
 /// Links a worktree to a session; linking it again changes nothing.
 pub async fn attach(
+    db: &Database,
     actor: &ContextActor,
     worktree_id: &str,
     session_id: &str,
-) -> laravel::Result<Attachment> {
-    db::transaction(async |_| {
-        let own = scoped(actor, worktree_id, session_id).await?;
-        let linked: Option<i64> = db::connection(APP)?
-            .query("select 1 from session_worktrees where session_id = ? and worktree_id = ?")
+) -> AppResult<Attachment> {
+    let mut tx = db.begin().await?;
+    let own = scoped_in(&mut tx, actor, worktree_id, session_id).await?;
+    let linked: Option<i64> = sqlx::query_scalar(
+        "select 1 from session_worktrees where session_id = ? and worktree_id = ?",
+    )
+    .bind(session_id)
+    .bind(worktree_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if own || linked.is_some() {
+        return Ok(Attachment { attached: true });
+    }
+    let count: i64 =
+        sqlx::query_scalar("select count(*) from session_worktrees where session_id = ?")
             .bind(session_id)
-            .bind(worktree_id)
-            .scalar()
+            .fetch_one(&mut *tx)
             .await?;
-        if own || linked.is_some() {
-            return Ok(Attachment { attached: true });
-        }
-        let count: i64 = db::connection(APP)?
-            .query("select count(*) from session_worktrees where session_id = ?")
-            .bind(session_id)
-            .scalar()
-            .await?
-            .unwrap_or(0);
-        if count >= MAX_LINKED {
-            return Err(refused(format!(
-                "A session can link at most {MAX_LINKED} worktrees; detach one first."
-            )));
-        }
-        db::connection(APP)?
-            .query("insert into session_worktrees (session_id, worktree_id, created_at) values (?, ?, ?)")
-            .bind(session_id)
-            .bind(worktree_id)
-            .bind(now_iso())
-            .statement()
-            .await?;
-        changed(actor, worktree_id, session_id, false).await?;
-        Ok(Attachment { attached: true })
-    })
-    .await
+    if count >= MAX_LINKED {
+        return Err(refused(format!(
+            "A session can link at most {MAX_LINKED} worktrees; detach one first."
+        )));
+    }
+    sqlx::query(
+        "insert into session_worktrees (session_id, worktree_id, created_at) values (?, ?, ?)",
+    )
+    .bind(session_id)
+    .bind(worktree_id)
+    .bind(now_iso())
+    .execute(&mut *tx)
+    .await?;
+    changed_in(&mut tx, actor, worktree_id, session_id, false).await?;
+    tx.commit().await?;
+    Ok(Attachment { attached: true })
 }
 
 /// Unlinks a worktree. A session's own working directory stays.
 pub async fn detach(
+    db: &Database,
     actor: &ContextActor,
     worktree_id: &str,
     session_id: &str,
-) -> laravel::Result<Attachment> {
-    db::transaction(async |_| {
-        if scoped(actor, worktree_id, session_id).await? {
-            return Err(refused(
-                "This worktree is the session's own working directory and cannot be detached",
-            ));
-        }
-        let removed = db::connection(APP)?
-            .query("delete from session_worktrees where session_id = ? and worktree_id = ?")
+) -> AppResult<Attachment> {
+    let mut tx = db.begin().await?;
+    if scoped_in(&mut tx, actor, worktree_id, session_id).await? {
+        return Err(refused(
+            "This worktree is the session's own working directory and cannot be detached",
+        ));
+    }
+    let removed =
+        sqlx::query("delete from session_worktrees where session_id = ? and worktree_id = ?")
             .bind(session_id)
             .bind(worktree_id)
-            .statement()
+            .execute(&mut *tx)
             .await?
             .rows_affected();
-        if removed > 0 {
-            changed(actor, worktree_id, session_id, true).await?;
-        }
-        Ok(Attachment { attached: false })
-    })
-    .await
+    if removed > 0 {
+        changed_in(&mut tx, actor, worktree_id, session_id, true).await?;
+    }
+    tx.commit().await?;
+    Ok(Attachment { attached: false })
 }
 
 /// Links a worktree an agent just created or linked to its session. The
 /// worktree exists either way, so a failed link, such as a full session,
 /// comes back as a warning.
 pub async fn link_agent_worktree(
+    db: &Database,
     session_id: &str,
     project_id: &str,
     worktree_id: &str,
-) -> laravel::Result<serde_json::Value> {
+) -> AppResult<serde_json::Value> {
     let actor = ContextActor {
         project_id: project_id.to_owned(),
         session_id: Some(session_id.to_owned()),
         actor_id: session_id.to_owned(),
     };
-    Ok(match attach(&actor, worktree_id, session_id).await {
+    Ok(match attach(db, &actor, worktree_id, session_id).await {
         Ok(_) => json!({ "attached": true }),
-        Err(error) if error.status().is_client_error() => json!({
+        Err(error) if error.status_code().is_client_error() => json!({
             "attached": false,
             "warning": format!("The worktree was not linked to your session: {}", error),
         }),
@@ -135,27 +142,25 @@ impl From<SessionWorktree> for patterm_protocol::context::SessionWorktree {
 }
 
 /// The session's own worktree first, then the ones it linked, oldest first.
-pub async fn list(session_id: &str) -> laravel::Result<Vec<SessionWorktree>> {
-    let own = db::connection(APP_READ)?
-        .query(
-            "select w.id, w.branch, w.worktree_path, w.repo_path, null as linked_at, 1 as own
-             from sessions s join worktrees w on w.id = s.worktree_id and w.project_id = s.project_id
-             where s.id = ?",
-        )
-        .bind(session_id)
-        .select_one_as::<SessionWorktree>()
-        .await?;
-    let linked = db::connection(APP_READ)?
-        .query(
-            "select w.id, w.branch, w.worktree_path, w.repo_path, a.created_at as linked_at, 0 as own
-             from session_worktrees a
-             join worktrees w on w.id = a.worktree_id
-             join sessions s on s.id = a.session_id and s.project_id = w.project_id
-             where a.session_id = ? order by a.created_at, a.rowid",
-        )
-        .bind(session_id)
-        .select_as::<SessionWorktree>()
-        .await?;
+pub async fn list(db: &Database, session_id: &str) -> AppResult<Vec<SessionWorktree>> {
+    let own = sqlx::query_as::<_, SessionWorktree>(
+        "select w.id, w.branch, w.worktree_path, w.repo_path, null as linked_at, 1 as own
+         from sessions s join worktrees w on w.id = s.worktree_id and w.project_id = s.project_id
+         where s.id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(db.read())
+    .await?;
+    let linked = sqlx::query_as::<_, SessionWorktree>(
+        "select w.id, w.branch, w.worktree_path, w.repo_path, a.created_at as linked_at, 0 as own
+         from session_worktrees a
+         join worktrees w on w.id = a.worktree_id
+         join sessions s on s.id = a.session_id and s.project_id = w.project_id
+         where a.session_id = ? order by a.created_at, a.rowid",
+    )
+    .bind(session_id)
+    .fetch_all(db.read())
+    .await?;
     let own_id = own.as_ref().map(|own| own.id.clone());
     Ok(own
         .into_iter()
@@ -168,11 +173,14 @@ pub async fn list(session_id: &str) -> laravel::Result<Vec<SessionWorktree>> {
 }
 
 /// The worktree diffs read when an agent names none.
-pub async fn default_worktree_id(session_id: Option<&str>) -> laravel::Result<String> {
+pub async fn default_worktree_id(
+    db: &Database,
+    session_id: Option<&str>,
+) -> AppResult<String> {
     let Some(session_id) = session_id else {
         return Err(refused("worktree_id is required for owner requests"));
     };
-    list(session_id)
+    list(db, session_id)
         .await?
         .into_iter()
         .next()
@@ -186,38 +194,40 @@ pub async fn default_worktree_id(session_id: Option<&str>) -> laravel::Result<St
 
 /// Both records must be in the actor's project. True when the worktree is
 /// the session's own.
-async fn scoped(
+async fn scoped_in(
+    tx: &mut SqliteConnection,
     actor: &ContextActor,
     worktree_id: &str,
     session_id: &str,
-) -> laravel::Result<bool> {
-    let worktree: Option<i64> = db::connection(APP)?
-        .query("select 1 from worktrees where id = ? and project_id = ?")
-        .bind(worktree_id)
-        .bind(&actor.project_id)
-        .scalar()
-        .await?;
+) -> AppResult<bool> {
+    let worktree: Option<i64> =
+        sqlx::query_scalar("select 1 from worktrees where id = ? and project_id = ?")
+            .bind(worktree_id)
+            .bind(&actor.project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     if worktree.is_none() {
         return Err(refused("worktrees record not found in this project"));
     }
-    let session: Option<Option<String>> = db::connection(APP)?
-        .query("select worktree_id from sessions where id = ? and project_id = ?")
-        .bind(session_id)
-        .bind(&actor.project_id)
-        .scalar()
-        .await?;
+    let session: Option<Option<String>> =
+        sqlx::query_scalar("select worktree_id from sessions where id = ? and project_id = ?")
+            .bind(session_id)
+            .bind(&actor.project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     match session {
         None => Err(refused("sessions record not found in this project")),
         Some(own) => Ok(own.as_deref() == Some(worktree_id)),
     }
 }
 
-async fn changed(
+async fn changed_in(
+    tx: &mut SqliteConnection,
     actor: &ContextActor,
     worktree_id: &str,
     session_id: &str,
     removed: bool,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
     let kind = if actor.actor_id == "user" {
         ActorKind::User
     } else {
@@ -234,7 +244,7 @@ async fn changed(
         },
         metadata: json!({ "worktree_id": worktree_id, "session_id": session_id, "removed": removed }),
     }
-    .append()
+    .append_in(tx)
     .await?;
     Ok(())
 }

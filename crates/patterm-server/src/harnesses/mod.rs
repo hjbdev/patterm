@@ -14,17 +14,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use laravel::db;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{
     AgentCapabilities, DiscoveredHarness, Discovery, HarnessId, HarnessInstallation, HarnessStatus,
 };
 use serde_json::json;
 
-use laravel::container::Inject;
-
-use crate::database::{APP, APP_READ};
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
+use crate::events::{self, DataChanged};
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 use models::ModelCatalog;
 use providers::{PROVIDERS, Provider};
@@ -35,7 +34,7 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
 const DISCOVERY_RETRY: Duration = Duration::from_secs(30);
 const VERSION_OUTPUT_LIMIT: usize = 1024 * 1024;
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Row {
     id: String,
     harness: String,
@@ -46,7 +45,7 @@ struct Row {
     last_checked_at: String,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Recorded {
     harness: String,
     status: String,
@@ -59,13 +58,14 @@ struct Recorded {
 /// fresh. `discovered` runs once a scan has recorded what it found; a
 /// failed first scan is retried until one does. Failures are logged and
 /// never hold up start-up.
-pub fn start(catalog: Inject<ModelCatalog>, discovered: impl FnOnce() + Send + 'static) {
-    laravel::task::spawn(async move {
+pub fn start(app: &App, discovered: impl FnOnce() + Send + 'static) {
+    let app = std::sync::Arc::clone(app);
+    tokio::spawn(async move {
         let environment = crate::shell_environment::resolved().await;
         let mut first = true;
         loop {
             let started = std::time::Instant::now();
-            let found = match discover(&environment).await {
+            let found = match discover(&app, &environment).await {
                 Ok(discovery) => {
                     tracing::info!(
                         elapsed_ms = started.elapsed().as_millis(),
@@ -86,7 +86,7 @@ pub fn start(catalog: Inject<ModelCatalog>, discovered: impl FnOnce() + Send + '
             };
             if first {
                 first = false;
-                ModelCatalog::start(Inject::clone(&catalog));
+                ModelCatalog::start(&app);
             }
             if found {
                 discovered();
@@ -98,14 +98,13 @@ pub fn start(catalog: Inject<ModelCatalog>, discovered: impl FnOnce() + Send + '
 }
 
 /// Every known harness as the last discovery recorded it, by name.
-pub async fn list() -> laravel::Result<Vec<HarnessInstallation>> {
-    let rows = db::connection(APP_READ)?
-        .query(
-            "select id, harness, executable_path, version, status, discovered_at, last_checked_at
-             from harness_installations order by harness asc",
-        )
-        .select_as::<Row>()
-        .await?;
+pub async fn list(db: &Database) -> AppResult<Vec<HarnessInstallation>> {
+    let rows = sqlx::query_as::<_, Row>(
+        "select id, harness, executable_path, version, status, discovered_at, last_checked_at
+         from harness_installations order by harness asc",
+    )
+    .fetch_all(db.read())
+    .await?;
     Ok(rows
         .into_iter()
         .filter_map(|row| {
@@ -125,25 +124,24 @@ pub async fn list() -> laravel::Result<Vec<HarnessInstallation>> {
 }
 
 /// The executable the last discovery found for `harness`, if it ran.
-pub async fn executable(harness: HarnessId) -> laravel::Result<Option<PathBuf>> {
-    executable_on(APP_READ, harness).await
+pub async fn executable(db: &Database, harness: HarnessId) -> AppResult<Option<PathBuf>> {
+    executable_on(db.read(), harness).await
 }
 
-/// [`executable`] read on `connection`: the writer, for a save that decides
-/// on it inside its transaction.
-pub async fn executable_on(
-    connection: &str,
-    harness: HarnessId,
-) -> laravel::Result<Option<PathBuf>> {
-    let path: Option<String> = db::connection(connection)?
-        .query(
-            "select executable_path from harness_installations
-             where harness = ? and status = 'available'
-             order by last_checked_at desc limit 1",
-        )
-        .bind(harness.as_str())
-        .scalar()
-        .await?;
+/// [`executable`] read on `executor` (for example `&mut *tx` inside a
+/// transaction or `db.read()` outside one).
+pub async fn executable_on<'e, E>(executor: E, harness: HarnessId) -> AppResult<Option<PathBuf>>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
+    let path: Option<String> = sqlx::query_scalar(
+        "select executable_path from harness_installations
+         where harness = ? and status = 'available'
+         order by last_checked_at desc limit 1",
+    )
+    .bind(harness.as_str())
+    .fetch_optional(executor)
+    .await?;
     Ok(path
         .map(|path| path.trim().to_owned())
         .filter(|path| !path.is_empty())
@@ -231,86 +229,87 @@ async fn scan_one(
 /// Scans for harnesses and records what it found, one row per harness,
 /// keeping when each was first found. The timeline records a scan only
 /// when it changed something, since onboarding scans again while open.
-pub async fn discover(environment: &HashMap<String, String>) -> laravel::Result<Discovery> {
+pub async fn discover(
+    app: &App,
+    environment: &HashMap<String, String>,
+) -> AppResult<Discovery> {
     let found = scan(environment).await;
     let now = crate::time::now_iso();
-    let changed = db::connection(APP)?
-        .transaction(async |tx| {
-            let before = tx
-                .query(
-                    "select harness, status, version, executable_path from harness_installations",
-                )
-                .select_as::<Recorded>()
-                .await?;
-            let fingerprint = |status: &str, version: Option<&str>, path: &str| {
-                format!("{status}|{}|{path}", version.unwrap_or_default())
-            };
-            let before: HashMap<String, String> = before
-                .into_iter()
-                .map(|row| {
-                    let print = fingerprint(&row.status, row.version.as_deref(), &row.executable_path);
-                    (row.harness, print)
-                })
-                .collect();
-            let changed = found.iter().any(|row| {
-                before.get(row.harness.as_str())
-                    != Some(&fingerprint(
-                        row.status.as_str(),
-                        row.version.as_deref(),
-                        row.executable_path.as_deref().unwrap_or_default(),
-                    ))
-            });
-            for row in &found {
-                tx.query(
-                    "insert into harness_installations
-                       (id, harness, executable_path, version, status, discovered_at, last_checked_at)
-                     values (?, ?, ?, ?, ?, ?, ?)
-                     on conflict(harness) do update set
-                       executable_path = excluded.executable_path, version = excluded.version,
-                       status = excluded.status, last_checked_at = excluded.last_checked_at",
-                )
-                .bind(format!("harness_{}", laravel::str::uuid()))
-                .bind(row.harness.as_str())
-                .bind(row.executable_path.as_deref().unwrap_or_default())
-                .bind(row.version.as_deref())
-                .bind(row.status.as_str())
-                .bind(&now)
-                .bind(&now)
-                .statement()
-                .await?;
-            }
-            if changed {
-                TimelineEvent {
-                    event_type: "harness.discovered",
-                    project_id: None,
-                    session_id: None,
-                    process_id: None,
-                    actor: &Actor {
-                        kind: ActorKind::System,
-                        id: None,
-                    },
-                    metadata: json!({
-                        "count": found.len(),
-                        "available": found
-                            .iter()
-                            .filter(|row| row.status == HarnessStatus::Available)
-                            .map(|row| row.harness)
-                            .collect::<Vec<_>>(),
-                    }),
-                }
-                .append()
-                .await?;
-            }
-            Ok::<_, laravel::Error>(changed)
+    let mut tx = app.db.begin().await?;
+    let before = sqlx::query_as::<_, Recorded>(
+        "select harness, status, version, executable_path from harness_installations",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let fingerprint = |status: &str, version: Option<&str>, path: &str| {
+        format!("{status}|{}|{path}", version.unwrap_or_default())
+    };
+    let before: HashMap<String, String> = before
+        .into_iter()
+        .map(|row| {
+            let print = fingerprint(&row.status, row.version.as_deref(), &row.executable_path);
+            (row.harness, print)
         })
+        .collect();
+    let changed = found.iter().any(|row| {
+        before.get(row.harness.as_str())
+            != Some(&fingerprint(
+                row.status.as_str(),
+                row.version.as_deref(),
+                row.executable_path.as_deref().unwrap_or_default(),
+            ))
+    });
+    for row in &found {
+        sqlx::query(
+            "insert into harness_installations
+               (id, harness, executable_path, version, status, discovered_at, last_checked_at)
+             values (?, ?, ?, ?, ?, ?, ?)
+             on conflict(harness) do update set
+               executable_path = excluded.executable_path, version = excluded.version,
+               status = excluded.status, last_checked_at = excluded.last_checked_at",
+        )
+        .bind(format!("harness_{}", uuid::Uuid::new_v4()))
+        .bind(row.harness.as_str())
+        .bind(row.executable_path.as_deref().unwrap_or_default())
+        .bind(row.version.as_deref())
+        .bind(row.status.as_str())
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
         .await?;
+    }
+    if changed {
+        TimelineEvent {
+            event_type: "harness.discovered",
+            project_id: None,
+            session_id: None,
+            process_id: None,
+            actor: &Actor {
+                kind: ActorKind::System,
+                id: None,
+            },
+            metadata: json!({
+                "count": found.len(),
+                "available": found
+                    .iter()
+                    .filter(|row| row.status == HarnessStatus::Available)
+                    .map(|row| row.harness)
+                    .collect::<Vec<_>>(),
+            }),
+        }
+        .append_in(&mut tx)
+        .await?;
+    }
+    tx.commit().await?;
     if changed {
         // A newly found agent appears in the launch menus.
-        DataChanged {
-            topics: vec![ChangeTopic::Workbench],
-        }
-        .dispatch()
-        .await?;
+        events::dispatch(
+            app,
+            DataChanged {
+                topics: vec![ChangeTopic::Workbench],
+            },
+        )
+        .await;
     }
     Ok(Discovery {
         harnesses: found,

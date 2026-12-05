@@ -1,21 +1,22 @@
-//! Contract tests: the imported password signs in through Laravel's browser
-//! session, settings round-trip as the client expects, and the `/api/events`
-//! socket keeps its lanes, control gate and bounds. Projects, folder listing
-//! and the workbench round-trip as the client expects, and the server refuses
-//! work past its request bounds. MCP tools answer agents as the TypeScript
+//! Contract tests: sign-in stays byte-compatible with the TypeScript server,
+//! settings round-trip as the client expects, and the `/api/events` socket
+//! keeps its lanes, control gate and bounds. Projects, folder listing and the
+//! workbench round-trip as the client expects, and the server refuses work
+//! past its request bounds. MCP tools answer agents as the TypeScript
 //! server's did, notifications round-trip as the client reads them, and
 //! status labels and app search round-trip.
 //!
 //! The hash golden came from the TypeScript `ServerAccess`
 //! (`app/Http/ServerAccess.ts`), bundled with esbuild and run under Node 26:
-//! `hashPassword("correct horse ﬁ")`. The TypeScript HMAC cookie is no longer
-//! accepted; every browser signs in once through the Laravel session.
+//! `hashPassword("correct horse ﬁ")`, then `signIn("correct horse fi")` with
+//! the clock at 1700000000000.
+
+use std::future::{Future, IntoFuture};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
-
-use laravel::Application;
-use laravel::testing::prelude::*;
 use patterm_history::SummaryMask;
 use patterm_protocol::remote::{RemoteAccess, RemoteAccessMode};
 use patterm_server::access::ServerAccess;
@@ -23,8 +24,8 @@ use patterm_server::config::ServerConfig;
 use patterm_server::events::DataChanged;
 use patterm_server::remote::{self, RouteAction, Tailscale};
 use patterm_server::socket::{Access, Caller, Lane, Operations, Sockets};
-use patterm_server::{configure, database};
-use std::sync::{Arc, Mutex};
+use patterm_server::{App, AppOverrides, AppResult, AppState};
+use serde_json::json;
 
 const PORT: u16 = 48019;
 const HOST: &str = "127.0.0.1:48019";
@@ -33,11 +34,209 @@ const ORIGIN: &str = "http://127.0.0.1:48019";
 const NODE_HASH: &str =
     "scrypt$32768$8$1$LETN2E8Vi86CUPPfMmmTTg$Y1R0tqYtC22Rl2vgacKAt5bfhr4R-jkwXRJlXUYLN5c";
 const NODE_SECRET: &str = "S3cr3t-golden-key_for-patterm-contract-tests-0123456789";
-/// A TypeScript `server-access.json` cookie, no longer a valid session.
-const OLD_COOKIE: &str = "1700000000000.v2_g6EgIkVTmaP_aojhpa9lxGAI-nlYoxNpjP4iYudI";
+const NODE_TOKEN: &str = "1700000000000.v2_g6EgIkVTmaP_aojhpa9lxGAI-nlYoxNpjP4iYudI";
+
+#[derive(Clone)]
+struct TestApp(App);
+
+impl std::ops::Deref for TestApp {
+    type Target = App;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl TestApp {
+    fn into_router(self) -> axum::Router {
+        self.0.into_router()
+    }
+
+    fn request(&self, method: axum::http::Method, path: impl Into<String>) -> TestRequest {
+        TestRequest {
+            router: self.0.clone().into_router(),
+            method,
+            uri: path.into(),
+            headers: axum::http::HeaderMap::new(),
+            body: axum::body::Body::empty(),
+        }
+    }
+
+    fn get(&self, path: impl Into<String>) -> TestRequest {
+        self.request(axum::http::Method::GET, path)
+    }
+
+    fn post(&self, path: impl Into<String>) -> TestRequest {
+        self.request(axum::http::Method::POST, path)
+    }
+
+    fn put(&self, path: impl Into<String>) -> TestRequest {
+        self.request(axum::http::Method::PUT, path)
+    }
+
+    fn delete(&self, path: impl Into<String>) -> TestRequest {
+        self.request(axum::http::Method::DELETE, path)
+    }
+}
+
+struct TestRequest {
+    router: axum::Router,
+    method: axum::http::Method,
+    uri: String,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+}
+
+impl TestRequest {
+    fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+        let name = axum::http::header::HeaderName::from_bytes(name.as_ref().as_bytes())
+            .expect("header name");
+        let value =
+            axum::http::header::HeaderValue::from_str(value.as_ref()).expect("header value");
+        self.headers.insert(name, value);
+        self
+    }
+
+    fn json<T: serde::Serialize>(mut self, value: T) -> Self {
+        self.headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::HeaderValue::from_static("application/json"),
+        );
+        self.body = axum::body::Body::from(serde_json::to_vec(&value).expect("json body"));
+        self
+    }
+
+    fn body(mut self, body: impl Into<axum::body::Body>) -> Self {
+        self.body = body.into();
+        self
+    }
+}
+
+impl IntoFuture for TestRequest {
+    type Output = TestResponse;
+    type IntoFuture = Pin<Box<dyn Future<Output = TestResponse> + Send + 'static>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            use tower::ServiceExt as _;
+            let mut builder = axum::http::Request::builder()
+                .method(self.method)
+                .uri(&self.uri);
+            *builder.headers_mut().expect("headers") = self.headers;
+            let request = builder.body(self.body).expect("test request");
+            let response = self.router.oneshot(request).await.expect("router oneshot");
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("response body")
+                .to_vec();
+            TestResponse {
+                status,
+                headers,
+                body,
+            }
+        })
+    }
+}
+
+struct TestResponse {
+    status: axum::http::StatusCode,
+    headers: axum::http::HeaderMap,
+    body: Vec<u8>,
+}
+
+fn json_at<'a>(root: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let mut current = root;
+    for segment in path.split('.') {
+        if let Some(object) = current.as_object() {
+            current = object.get(segment)?;
+        } else {
+            let array = current.as_array()?;
+            let index: usize = segment.parse().ok()?;
+            current = array.get(index)?;
+        }
+    }
+    Some(current)
+}
+
+impl TestResponse {
+    fn assert_ok(&self) -> &Self {
+        assert!(
+            self.status.is_success(),
+            "expected 2xx, got {}: {}",
+            self.status,
+            self.text()
+        );
+        self
+    }
+
+    fn assert_status(&self, expected: u16) -> &Self {
+        assert_eq!(
+            self.status.as_u16(),
+            expected,
+            "expected {expected}, got {}: {}",
+            self.status,
+            self.text()
+        );
+        self
+    }
+
+    fn assert_exact_json(&self, expected: impl std::borrow::Borrow<serde_json::Value>) -> &Self {
+        assert_eq!(&self.json(), expected.borrow());
+        self
+    }
+
+    fn assert_header(&self, name: &str, expected: &str) -> &Self {
+        assert_eq!(self.header(name), Some(expected));
+        self
+    }
+
+    fn assert_json_path(&self, path: &str, expected: impl Into<serde_json::Value>) -> &Self {
+        let body = self.json();
+        let actual =
+            json_at(&body, path).unwrap_or_else(|| panic!("missing JSON path {path:?} in {body}"));
+        assert_eq!(actual, &expected.into(), "JSON path {path:?} in {body}");
+        self
+    }
+
+    fn assert_json_path_where<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        pred: impl FnOnce(T) -> bool,
+    ) -> &Self {
+        let body = self.json();
+        let actual =
+            json_at(&body, path).unwrap_or_else(|| panic!("missing JSON path {path:?} in {body}"));
+        let typed: T = serde_json::from_value(actual.clone())
+            .unwrap_or_else(|error| panic!("JSON path {path:?} decode failed ({error}): {actual}"));
+        assert!(
+            pred(typed),
+            "JSON path {path:?} predicate failed on {actual}"
+        );
+        self
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|error| panic!("invalid JSON ({error}): {}", self.text()))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn status(&self) -> u16 {
+        self.status.as_u16()
+    }
+}
 
 struct Server {
-    app: Application,
+    app: TestApp,
     _data: tempfile::TempDir,
 }
 
@@ -75,23 +274,22 @@ async fn server_with(
         supervised: false,
     };
     let access = ServerAccess::load(data.path()).expect("access");
-    let mut builder = configure(config, access);
-    if let Some(operations) = operations {
-        builder = builder.with_services(move |app| {
-            app.instance(Sockets::new(operations));
-        });
-    }
-    let app = builder.create();
-    app.boot().await.expect("boot");
-    let migrations = database::migrations();
-    app.scope(async || database::migrate(&migrations).await)
+    let overrides = AppOverrides {
+        sockets: operations.map(Sockets::new),
+        ..Default::default()
+    };
+    let app = AppState::build(config, access, overrides)
         .await
-        .expect("migrate");
+        .expect("build");
+    app.db.migrate().await.expect("migrate");
     // As `serve` does after migrating.
-    app.scope(async || patterm_server::projects::ensure_personal_project(data.path()).await)
+    patterm_server::projects::ensure_personal_project(&app.db, data.path())
         .await
         .expect("Personal");
-    Server { app, _data: data }
+    Server {
+        app: TestApp(app),
+        _data: data,
+    }
 }
 
 async fn call_conversation_output_result(
@@ -102,21 +300,17 @@ async fn call_conversation_output_result(
 ) -> Result<serde_json::Value, String> {
     let caller = caller.clone();
     let tool_tools = tools.clone();
-    let raw = server
-        .app
-        .scope(async move || {
-            tool_tools
-                .get("get_conversation_output")
-                .expect("get_conversation_output")
-                .run(
-                    patterm_server::mcp::Call {
-                        caller,
-                        tools: tool_tools.clone(),
-                    },
-                    args,
-                )
-                .await
-        })
+    let raw = tool_tools
+        .get("get_conversation_output")
+        .expect("get_conversation_output")
+        .run(
+            patterm_server::mcp::Call {
+                app: server.app.0.clone(),
+                caller,
+                tools: tool_tools.clone(),
+            },
+            args,
+        )
         .await
         .map_err(|error| error.to_string())?;
     serde_json::from_str(raw.get()).map_err(|error| error.to_string())
@@ -137,8 +331,23 @@ fn node_access() -> serde_json::Value {
     json!({ "version": 1, "password": NODE_HASH, "secret": NODE_SECRET })
 }
 
+/// Node's `createHmac('sha256', secret).update('session.' + issued).digest('base64url')`.
+fn node_signature(secret: &str, issued: &str) -> String {
+    use hmac::{Hmac, Mac as _};
+    let mut mac = <Hmac<sha2::Sha256>>::new_from_slice(secret.as_bytes()).expect("key");
+    mac.update(format!("session.{issued}").as_bytes());
+    BASE64URL.encode(mac.finalize().into_bytes())
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis()
+}
+
 /// The session cookie's value from a `Set-Cookie` header.
-fn session_cookie(response: &laravel::testing::TestResponse) -> String {
+fn session_cookie(response: &TestResponse) -> String {
     let set_cookie = response
         .header("set-cookie")
         .unwrap_or_else(|| panic!("set-cookie"));
@@ -148,9 +357,14 @@ fn session_cookie(response: &laravel::testing::TestResponse) -> String {
         .map(|(value, _)| value)
         .expect("cookie value")
         .to_owned();
+    let (issued, signature) = value.split_once('.').expect("issued.signature");
     assert!(
-        value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_alphanumeric()),
-        "a Laravel session ID: {value}"
+        !issued.is_empty() && issued.bytes().all(|byte| byte.is_ascii_digit()),
+        "issued-at timestamp in {value}"
+    );
+    assert!(
+        !signature.is_empty() && !signature.contains('.'),
+        "HMAC signature in {value}"
     );
     for attribute in ["Path=/", "Max-Age=31536000", "HttpOnly", "SameSite=Strict"] {
         assert!(
@@ -162,26 +376,15 @@ fn session_cookie(response: &laravel::testing::TestResponse) -> String {
 }
 
 #[tokio::test]
-async fn an_imported_password_signs_in_through_a_laravel_session() {
+async fn a_signed_in_cookie_matches_node() {
     let server = server(Some(node_access())).await;
     let app = &server.app;
 
-    let stored_sessions = || async {
-        app.scope(async || {
-            let count: i64 = laravel::db::connection(database::APP)?
-                .query("select count(*) from owner_sessions")
-                .scalar()
-                .await?
-                .expect("count");
-            Ok::<_, laravel::Error>(count)
-        })
-        .await
-        .expect("session count")
-    };
-    assert_eq!(stored_sessions().await, 0);
+    // The test's signer reproduces Node's cookie, so it stands in for Node below.
+    let (issued, signature) = NODE_TOKEN.split_once('.').expect("token");
+    assert_eq!(node_signature(NODE_SECRET, issued), signature);
 
-    // A refused login is checked before Laravel starts a session: no row and
-    // no reissued cookie.
+    // A refused login must not set a cookie.
     let refused = app
         .post("/api/login")
         .header("host", HOST)
@@ -195,22 +398,17 @@ async fn an_imported_password_signs_in_through_a_laravel_session() {
         refused.header("set-cookie").is_none(),
         "a refused login must not set a cookie"
     );
-    assert_eq!(
-        stored_sessions().await,
-        0,
-        "a refused login must not persist an anonymous session"
-    );
 
-    // The TypeScript cookie is not a session ID; a browser with it is refused
-    // and reads as signed out.
+    // Node's 2023 cookie is expired, so a browser with it is refused and
+    // reads as signed out.
     app.get("/api/settings/layout")
         .header("host", HOST)
-        .header("cookie", format!("other=1; patterm_session={OLD_COOKIE}"))
+        .header("cookie", format!("other=1; patterm_session={NODE_TOKEN}"))
         .await
         .assert_status(401);
     app.get("/api/session")
         .header("host", HOST)
-        .header("cookie", format!("patterm_session={OLD_COOKIE}"))
+        .header("cookie", format!("patterm_session={NODE_TOKEN}"))
         .await
         .assert_exact_json(json!({ "password_set": true, "signed_in": false, "tailnet": false }));
 
@@ -225,10 +423,16 @@ async fn an_imported_password_signs_in_through_a_laravel_session() {
         .assert_ok()
         .assert_exact_json(json!({ "signed_in": true }));
     let cookie = session_cookie(&response);
+    let (issued, signature) = cookie.split_once('.').expect("issued.signature");
+    assert_eq!(
+        node_signature(NODE_SECRET, issued),
+        signature,
+        "the server signs as Node does"
+    );
     let header = format!("other=1; patterm_session={cookie}");
 
     // The real protected route now answers, and the page carries the state.
-    // An ordinary request validates the session but never reissues its cookie.
+    // An ordinary request validates the cookie but never reissues it.
     let protected = app
         .get("/api/settings/layout")
         .header("host", HOST)
@@ -281,7 +485,6 @@ async fn an_imported_password_signs_in_through_a_laravel_session() {
         page.text()
     );
 
-    // Health carries the cookie back but never starts a session for it.
     let health = app
         .get("/health")
         .header("host", HOST)
@@ -290,23 +493,22 @@ async fn an_imported_password_signs_in_through_a_laravel_session() {
     health.assert_ok();
     assert!(
         health.header("set-cookie").is_none(),
-        "health must not write a session"
+        "health must not reissue the session cookie"
     );
 
-    // A second browser signs in separately.
-    let second = app
-        .post("/api/login")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .json(json!({ "password": "correct horse fi" }))
-        .await;
-    second.assert_ok();
-    let second_cookie = session_cookie(&second);
-    assert_ne!(cookie, second_cookie);
+    // A fresh Node-minted cookie is accepted; expired NODE_TOKEN and tampered
+    // cookies are refused.
+    let issued = now_ms().to_string();
+    let fresh = format!("{issued}.{}", node_signature(NODE_SECRET, &issued));
+    for (token, status) in [(fresh.as_str(), 200), (NODE_TOKEN, 401), ("1.x", 401)] {
+        app.get("/api/settings/layout")
+            .header("host", HOST)
+            .header("cookie", format!("other=1; patterm_session={token}"))
+            .await
+            .assert_status(status);
+    }
 
-    // Logging out invalidates the first session only. A copy of its cookie no
-    // longer works; the second browser stays signed in. Logout is a lifecycle
-    // change, so it does send the browser its new empty cookie.
+    // Logging out clears the cookie with Max-Age=0.
     let logged_out = app
         .post("/api/logout")
         .header("host", HOST)
@@ -316,63 +518,16 @@ async fn an_imported_password_signs_in_through_a_laravel_session() {
     logged_out
         .assert_ok()
         .assert_exact_json(json!({ "signed_in": false }));
-    assert!(
-        logged_out.header("set-cookie").is_some(),
-        "logout must send the fresh session cookie"
-    );
-    app.get("/api/settings/layout")
-        .header("host", HOST)
-        .header("cookie", &header)
-        .await
-        .assert_status(401);
-    app.get("/api/settings/layout")
-        .header("host", HOST)
-        .header("cookie", format!("patterm_session={second_cookie}"))
-        .await
-        .assert_ok();
-
-    // The old absolute one-year limit still applies, even though Laravel
-    // refreshes an active session's row on every request.
-    let payload: Option<String> = app
-        .scope(async || {
-            laravel::db::connection(database::APP)?
-                .query("select payload from owner_sessions where id = ?")
-                .bind(&second_cookie)
-                .scalar()
-                .await
-        })
-        .await
-        .expect("session payload");
-    let mut payload: serde_json::Value =
-        serde_json::from_str(&payload.expect("the second session's row")).expect("payload");
-    let issued = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_secs()
-        - 366 * 24 * 60 * 60;
-    payload["patterm"]["owner"]["issued_at"] = json!(issued);
-    let payload = payload.to_string();
-    app.scope(async || {
-        laravel::db::connection(database::APP)?
-            .query("update owner_sessions set payload = ? where id = ?")
-            .bind(&payload)
-            .bind(&second_cookie)
-            .statement()
-            .await?;
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("age the session");
-    app.get("/api/settings/layout")
-        .header("host", HOST)
-        .header("cookie", format!("patterm_session={second_cookie}"))
-        .await
-        .assert_status(401);
-    app.get("/api/session")
-        .header("host", HOST)
-        .header("cookie", format!("patterm_session={second_cookie}"))
-        .await
-        .assert_exact_json(json!({ "password_set": true, "signed_in": false, "tailnet": false }));
+    let cleared = logged_out
+        .header("set-cookie")
+        .expect("logout must send the cleared session cookie");
+    assert!(cleared.starts_with("patterm_session=;"), "{cleared}");
+    for attribute in ["Path=/", "Max-Age=0", "HttpOnly", "SameSite=Strict"] {
+        assert!(
+            cleared.split(';').any(|part| part.trim() == attribute),
+            "{attribute} in {cleared}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -524,26 +679,19 @@ async fn an_authenticated_peer_reaches_owner_routes_without_a_browser_session() 
         .assert_status(401);
 
     let routes = server.app.clone().into_router();
-    let sockets = server.app.resolve::<Sockets>().await;
-    let peers = server.app.resolve::<patterm_server::pairing::Peers>().await;
-    patterm_server::relay::start(&peers, Sockets::clone(&sockets), routes);
+    patterm_server::relay::start(&server.app.peers, server.app.sockets.clone(), routes);
     let caller = patterm_server::pairing::PeerCaller {
         host_id: "host_a".to_owned(),
         name: "workstation".to_owned(),
         generation: 1,
     };
-    let listed = server
-        .app
-        .scope(async || {
-            patterm_server::relay::serve::api(
-                &peers,
-                &caller,
-                json!({ "method": "GET", "path": "/api/projects" }),
-            )
-            .await
-        })
-        .await
-        .expect("the relayed owner read runs");
+    let listed = patterm_server::relay::serve::api(
+        &server.app,
+        &caller,
+        json!({ "method": "GET", "path": "/api/projects" }),
+    )
+    .await
+    .expect("the relayed owner read runs");
     assert!(
         listed
             .as_array()
@@ -567,12 +715,17 @@ fn an_access_file_without_a_password_field_is_refused() {
     write(json!({ "version": 1, "password": null, "secret": NODE_SECRET }));
     let access = ServerAccess::load(data.path()).expect("passwordless");
     assert!(!access.password_set());
-    assert!(access.allows(false));
+    assert!(access.allows(None));
 
     write(node_access());
     let access = ServerAccess::load(data.path()).expect("with a password");
-    assert!(!access.allows(false));
-    assert!(access.allows(true));
+    assert!(!access.allows(None));
+    let issued = now_ms().to_string();
+    let cookie = format!(
+        "patterm_session={issued}.{}",
+        node_signature(NODE_SECRET, &issued)
+    );
+    assert!(access.allows(Some(&cookie)));
 }
 
 /// Presets, models and transcript images as the client reads them. The
@@ -584,9 +737,8 @@ async fn harness_settings_round_trip() {
     let server = server(None).await;
     let app = &server.app;
     let images = server._data.path().join("transcript-images");
-    app.scope(async || {
-        let events = laravel::event::fake();
-        let get = |path: String| app.get(&path).header("host", HOST);
+    let events = app.events.fake();
+    let get = |path: String| app.get(&path).header("host", HOST);
         let put = |body: serde_json::Value| {
             app.put("/api/settings/harness-presets")
                 .header("host", HOST)
@@ -673,20 +825,17 @@ async fn harness_settings_round_trip() {
         let renamed = "ef".repeat(32);
         std::fs::write(images.join(format!("{renamed}.png")), &bytes).expect("renamed");
         get(format!("/api/transcript-images/{renamed}")).await.assert_status(404);
-        get("/api/transcript-images/..%2Fapp.db".into()).await.assert_status(404);
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("round trip");
+    get("/api/transcript-images/..%2Fapp.db".into())
+        .await
+        .assert_status(404);
 }
 
 #[tokio::test]
 async fn settings_round_trip() {
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        let events = laravel::event::fake();
-        let defaults = json!({
+    let events = app.events.fake();
+    let defaults = json!({
             "uiFont": { "preset": "inter", "customFamily": "" },
             "terminalFont": { "preset": "jetbrains-nerd", "customFamily": "" },
             "terminalFontSizePx": 14,
@@ -755,14 +904,12 @@ async fn settings_round_trip() {
         // each browser's own.
         events.assert_dispatched_times::<DataChanged>(2);
 
-        // A stored value that no longer reads gives the defaults.
-        laravel::db::connection(database::APP)
-            .expect("writer")
-            .query("update settings set value = ? where key = 'ui.appearance.v1'")
-            .bind(r#"{"terminalFontSizePx": 99}"#)
-            .statement()
-            .await
-            .expect("overwrite");
+    // A stored value that no longer reads gives the defaults.
+    sqlx::query("update settings set value = ? where key = 'ui.appearance.v1'")
+        .bind(r#"{"terminalFontSizePx": 99}"#)
+        .execute(app.db.write())
+        .await
+        .expect("overwrite");
         get("/api/settings/appearance").await.assert_exact_json(&defaults);
 
         // Usage: the plans, and the summary for each range the page offers.
@@ -844,122 +991,159 @@ async fn settings_round_trip() {
         post("/api/telemetry/feedback", json!({ "sentiment": "like", "note": " handy " }))
             .await
             .assert_exact_json(json!({ "accepted": true }));
-        // A send holds the opt-in's ID and identifiers, and turned off,
-        // nothing is sent.
-        let telemetry = laravel::resolve::<patterm_server::telemetry::Telemetry>().await.expect("telemetry");
-        // Whether consent was still in force, and no opt-out acknowledged,
-        // as each request reached the transport.
-        let opted_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let submitted = Arc::new(Mutex::new(Vec::<bool>::new()));
-        let http = {
-            let (telemetry, opted_out, submitted) = (telemetry.clone(), Arc::clone(&opted_out), Arc::clone(&submitted));
-            laravel::http::client::fake().with("*", move |_: &laravel::http::client::Request| {
-                let consented = telemetry.enabled() && !opted_out.load(std::sync::atomic::Ordering::SeqCst);
-                submitted.lock().expect("submissions").push(consented);
-                laravel::http::client::response()
-            })
-        };
-        telemetry.flush().await;
-        let sent = http.sent();
-        assert_eq!(sent.len(), 1, "one batch");
-        assert_eq!(sent[0].url(), "https://us.i.posthog.com/batch/");
-        let body: serde_json::Value = sent[0].json().expect("a JSON batch");
-        assert_eq!(body["api_key"], json!("phc_test-key"));
-        let batch = body["batch"].as_array().expect("events").clone();
-        assert!(batch.iter().all(|event| event["distinct_id"] == json!(epoch)
-            && event["properties"]["$process_person_profile"] == json!(false)
-            && event["properties"]["$geoip_disable"] == json!(true)));
-        let named = |name: &str| {
-            batch.iter().filter(|event| event["event"] == json!(name)).map(|event| event["properties"].clone()).collect::<Vec<_>>()
-        };
-        assert_eq!(named("ui_clicked")[0]["feature"], json!("Usage:button"));
-        assert_eq!(named("ui_clicked")[0]["count"], json!(2));
-        assert_eq!(named("feedback")[0]["note"], json!("handy"));
-        assert_eq!(named("telemetry_enabled").len(), 1);
-        let channels = named("channel_called");
-        assert!(channels.iter().any(|properties| properties["channel"] == json!("PUT /api/settings/telemetry")));
-        assert!(channels.iter().all(|properties| !properties["channel"].as_str().unwrap_or("").contains("/telemetry/")));
-        assert!(named("feature_inventory")[0]["tools"].as_array().is_some_and(|tools| tools.contains(&json!("usage_summary"))));
-        telemetry.flush().await;
-        assert_eq!(http.sent().len(), 1, "nothing new, nothing sent");
-        put("/api/settings/telemetry", json!({ "enabled": false, "apiKey": "phc_test-key", "host": "us" }))
-            .await
-            .assert_exact_json(json!({ "enabled": false, "apiKey": "phc_test-key", "host": "us", "epoch": null }));
-        post("/api/telemetry/feedback", json!({ "sentiment": "dislike" }))
-            .await
-            .assert_exact_json(json!({ "accepted": false }));
-        telemetry.flush().await;
-        assert_eq!(http.sent().len(), 1, "off sends nothing");
-        let reopened = put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "phc_test-key", "host": "us" }))
-            .await
-            .json();
-        assert_ne!(reopened["epoch"], json!(epoch), "turning it on again starts a new opt-in");
-        // Opting out while a send gathers and submits: the opt-out waits for
-        // the send, so nothing reaches the transport after it is acknowledged,
-        // and what goes out carries the opt-in it was gathered under.
-        let reopened = reopened["epoch"].as_str().expect("a new epoch").to_owned();
-        let before = http.sent().len();
-        let opt_out = patterm_protocol::telemetry::TelemetrySettingsUpdate {
-            enabled: false,
-            api_key: "phc_test-key".into(),
-            host: patterm_protocol::telemetry::TelemetryHost::Us,
-        };
-        let ((), off) = tokio::join!(telemetry.flush(), async {
-            let off = telemetry.update(opt_out).await;
-            opted_out.store(true, std::sync::atomic::Ordering::SeqCst);
-            off
-        });
-        assert_eq!(off.expect("opted out").epoch, None);
-        assert!(submitted.lock().expect("submissions").iter().all(|consented| *consented), "a request reached the transport after opting out");
-        let sent = http.sent();
-        for request in &sent[before..] {
-            let body: serde_json::Value = request.json().expect("a JSON batch");
-            assert!(
-                body["batch"].as_array().expect("events").iter().all(|event| event["distinct_id"] == json!(reopened)),
-                "each event carries the opt-in it was gathered under"
-            );
-        }
-        let after = sent.len();
-        telemetry.flush().await;
-        assert_eq!(http.sent().len(), after, "nothing is sent after opting out");
+    // A send holds the opt-in's ID and identifiers, and turned off,
+    // nothing is sent.
+    let telemetry = &app.telemetry;
+    // Whether consent was still in force, and no opt-out acknowledged,
+    // as each request reached the transport.
+    let opted_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let submitted = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let http = {
+        let (fake_app, opted_out, submitted) = (
+            app.0.clone(),
+            Arc::clone(&opted_out),
+            Arc::clone(&submitted),
+        );
+        app.http.fake(move |_| {
+            let consented = fake_app.telemetry.enabled()
+                && !opted_out.load(std::sync::atomic::Ordering::SeqCst);
+            submitted.lock().expect("submissions").push(consented);
+            patterm_server::outbound_http::OutboundHttp::response()
+        })
+    };
+    telemetry.flush(app).await;
+    let sent = http.sent();
+    assert_eq!(sent.len(), 1, "one batch");
+    assert_eq!(sent[0].url(), "https://us.i.posthog.com/batch/");
+    let body: serde_json::Value = sent[0].json().expect("a JSON batch");
+    assert_eq!(body["api_key"], json!("phc_test-key"));
+    let batch = body["batch"].as_array().expect("events").clone();
+    assert!(batch.iter().all(|event| event["distinct_id"] == json!(epoch)
+        && event["properties"]["$process_person_profile"] == json!(false)
+        && event["properties"]["$geoip_disable"] == json!(true)));
+    let named = |name: &str| {
+        batch
+            .iter()
+            .filter(|event| event["event"] == json!(name))
+            .map(|event| event["properties"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(named("ui_clicked")[0]["feature"], json!("Usage:button"));
+    assert_eq!(named("ui_clicked")[0]["count"], json!(2));
+    assert_eq!(named("feedback")[0]["note"], json!("handy"));
+    assert_eq!(named("telemetry_enabled").len(), 1);
+    let channels = named("channel_called");
+    assert!(channels
+        .iter()
+        .any(|properties| properties["channel"] == json!("PUT /api/settings/telemetry")));
+    assert!(channels.iter().all(|properties| !properties["channel"]
+        .as_str()
+        .unwrap_or("")
+        .contains("/telemetry/")));
+    assert!(named("feature_inventory")[0]["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.contains(&json!("usage_summary"))));
+    telemetry.flush(app).await;
+    assert_eq!(http.sent().len(), 1, "nothing new, nothing sent");
+    put(
+        "/api/settings/telemetry",
+        json!({ "enabled": false, "apiKey": "phc_test-key", "host": "us" }),
+    )
+    .await
+    .assert_exact_json(
+        json!({ "enabled": false, "apiKey": "phc_test-key", "host": "us", "epoch": null }),
+    );
+    post("/api/telemetry/feedback", json!({ "sentiment": "dislike" }))
+        .await
+        .assert_exact_json(json!({ "accepted": false }));
+    telemetry.flush(app).await;
+    assert_eq!(http.sent().len(), 1, "off sends nothing");
+    let reopened = put(
+        "/api/settings/telemetry",
+        json!({ "enabled": true, "apiKey": "phc_test-key", "host": "us" }),
+    )
+    .await
+    .json();
+    assert_ne!(
+        reopened["epoch"],
+        json!(epoch),
+        "turning it on again starts a new opt-in"
+    );
+    // Opting out while a send gathers and submits: the opt-out waits for
+    // the send, so nothing reaches the transport after it is acknowledged,
+    // and what goes out carries the opt-in it was gathered under.
+    let reopened = reopened["epoch"].as_str().expect("a new epoch").to_owned();
+    let before = http.sent().len();
+    let opt_out = patterm_protocol::telemetry::TelemetrySettingsUpdate {
+        enabled: false,
+        api_key: "phc_test-key".into(),
+        host: patterm_protocol::telemetry::TelemetryHost::Us,
+    };
+    let ((), off) = tokio::join!(telemetry.flush(app), async {
+        let off = telemetry.update(app, opt_out).await;
+        opted_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        off
+    });
+    assert_eq!(off.expect("opted out").epoch, None);
+    assert!(
+        submitted
+            .lock()
+            .expect("submissions")
+            .iter()
+            .all(|consented| *consented),
+        "a request reached the transport after opting out"
+    );
+    let sent = http.sent();
+    for request in &sent[before..] {
+        let body: serde_json::Value = request.json().expect("a JSON batch");
+        assert!(
+            body["batch"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .all(|event| event["distinct_id"] == json!(reopened)),
+            "each event carries the opt-in it was gathered under"
+        );
+    }
+    let after = sent.len();
+    telemetry.flush(app).await;
+    assert_eq!(http.sent().len(), after, "nothing is sent after opting out");
 
-        // Writes need this server's origin.
-        app.put("/api/settings/layout")
-            .header("host", HOST)
-            .json(json!({}))
-            .await
-            .assert_status(403)
-            .assert_exact_json(json!({ "message": "Request origin is not allowed" }));
-    })
-    .await;
+    // Writes need this server's origin.
+    app.put("/api/settings/layout")
+        .header("host", HOST)
+        .json(json!({}))
+        .await
+        .assert_status(403)
+        .assert_exact_json(json!({ "message": "Request origin is not allowed" }));
 }
 
 #[tokio::test]
 async fn auto_summary_settings_round_trip() {
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        let get = |path: &'static str| app.get(path).header("host", HOST);
-        let put = |body: serde_json::Value| {
-            app.put("/api/settings/auto-summaries")
-                .header("host", HOST)
-                .header("origin", ORIGIN)
-                .json(body)
-        };
-        run_sql(
-            "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at) values
-               ('harness_codex', 'codex', '/usr/bin/codex', '1', 'available', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-             insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
-             insert into processes (id, project_id, kind, name, status, created_at, updated_at,
-                 auto_summary, auto_summary_at, auto_summary_provider, auto_summary_model, auto_summary_coverage, auto_status) values
-               ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z',
-                 'Split the parser.', '2026-12-01T00:01:00.000Z', 'codex', 'gpt-5.6-luna', 'complete', 'Writing tests');
-             insert into sessions (id, project_id, process_id, harness, session_role, started_at, auto_title) values
-               ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z', 'Parser split')",
-        )
-        .await
-        .expect("fixture");
+    let get = |path: &'static str| app.get(path).header("host", HOST);
+    let put = |body: serde_json::Value| {
+        app.put("/api/settings/auto-summaries")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(body)
+    };
+    run_sql(
+        &app.db,
+        "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at) values
+           ('harness_codex', 'codex', '/usr/bin/codex', '1', 'available', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+         insert into processes (id, project_id, kind, name, status, created_at, updated_at,
+             auto_summary, auto_summary_at, auto_summary_provider, auto_summary_model, auto_summary_coverage, auto_status) values
+           ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z',
+             'Split the parser.', '2026-12-01T00:01:00.000Z', 'codex', 'gpt-5.6-luna', 'complete', 'Writing tests');
+         insert into sessions (id, project_id, process_id, harness, session_role, started_at, auto_title) values
+           ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z', 'Parser split')",
+    )
+    .await
+    .expect("fixture");
 
         let defaults = json!({
             "enabled": false,
@@ -1045,11 +1229,11 @@ async fn auto_summary_settings_round_trip() {
         put(json!({ "titles": false })).await.assert_ok();
         assert_eq!(session().await["title"], json!(null));
         // Another panel's edit to a different field keeps titles off.
-        saved["titles"] = json!(false);
-        saved["intervalSeconds"] = json!(15);
-        put(json!({ "intervalSeconds": 15 })).await.assert_exact_json(&saved);
-    })
-    .await;
+    saved["titles"] = json!(false);
+    saved["intervalSeconds"] = json!(15);
+    put(json!({ "intervalSeconds": 15 }))
+        .await
+        .assert_exact_json(&saved);
 }
 
 #[derive(serde::Deserialize)]
@@ -1061,7 +1245,7 @@ struct Args {
 
 /// Throwaway operations that wait `ms`, so the lanes show in reply order.
 fn lane_operations() -> Operations {
-    async fn wait(args: &Args, done: &'static str) -> laravel::Result<&'static str> {
+    async fn wait(args: &Args, done: &'static str) -> AppResult<&'static str> {
         tokio::time::sleep(std::time::Duration::from_millis(args.ms)).await;
         Ok(done)
     }
@@ -1810,17 +1994,17 @@ async fn remote_access_plans_routes_and_owner_checks() {
     config.public_origin = "https://box.tail1234.ts.net".into();
     config.owner_login = Some("owner@example.com".into());
     let access = ServerAccess::load(data.path()).expect("access");
-    let app = configure(config, access)
-        .with_services(move |app| {
-            app.instance(tailscale);
-        })
-        .create();
-    app.boot().await.expect("boot");
-    let migrations = database::migrations();
-    app.scope(async || database::migrate(&migrations).await)
-        .await
-        .expect("migrate");
-    app.scope(async || {
+    let overrides = AppOverrides {
+        tailscale: Some(tailscale),
+        ..Default::default()
+    };
+    let app = TestApp(
+        AppState::build(config, access, overrides)
+            .await
+            .expect("build"),
+    );
+    app.db.migrate().await.expect("migrate");
+    {
         let tailnet_host = "box.tail1234.ts.net";
         let as_login = |login: &str| {
             app.get("/api/access/remote").header("host", tailnet_host).header("tailscale-user-login", login)
@@ -1867,8 +2051,7 @@ async fn remote_access_plans_routes_and_owner_checks() {
         assert_eq!(stored["remote"], saved["saved"]);
         // Saving changes nothing in Tailscale Serve: routes change at start.
         assert!(calls.lock().expect("calls").iter().all(|call| call.ends_with("--json")));
-    })
-    .await;
+    }
     // A stored setting that isn't valid is refused, as TypeScript refused it.
     let mut stored: serde_json::Value = serde_json::from_slice(
         &std::fs::read(data.path().join("server-access.json")).expect("file"),
@@ -2130,27 +2313,29 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         "https://releases.test/",
         "https://api.test/releases",
     );
-    let app = configure(config, access)
-        .with_services(move |app| {
-            app.instance(service);
-        })
-        .create();
-    app.boot().await.expect("boot");
-    let migrations = database::migrations();
-    app.scope(async || database::migrate(&migrations).await)
-        .await
-        .expect("migrate");
-    app.scope(async || {
+    let overrides = AppOverrides {
+        updates: Some(service),
+        ..Default::default()
+    };
+    let app = TestApp(
+        AppState::build(config, access, overrides)
+            .await
+            .expect("build"),
+    );
+    app.db.migrate().await.expect("migrate");
+    {
         let http = {
             let (files, requests) = (Arc::clone(&files), Arc::clone(&requests));
-            laravel::http::client::fake().with("*", move |request: &laravel::http::client::Request| {
+            app.http.fake(move |request| {
                 requests
                     .lock()
                     .expect("requests")
                     .push(request.url().to_owned());
                 match files.lock().expect("files").get(request.url()) {
-                    Some(body) => laravel::http::client::response().body(body.clone()),
-                    None => laravel::http::client::response()
+                    Some(body) => {
+                        patterm_server::outbound_http::OutboundHttp::response().body(body.clone())
+                    }
+                    None => patterm_server::outbound_http::OutboundHttp::response()
                         .status(404)
                         .body("missing"),
                 }
@@ -2181,7 +2366,9 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         assert_eq!(state["status"], json!("available"), "{state}");
         assert_eq!(state["latest"], json!({ "version": "1.3.0", "prerelease": false, "publishedAt": "2026-10-14T00:00:00Z", "notesUrl": "https://releases.test/tag/v1.3.0", "sha256": "a".repeat(64) }));
         assert_eq!((&state["canApply"], &state["applyUnavailable"], &state["error"]), (&json!(false), &json!("This server is not running as the patterm service. Update it with install.sh --update."), &json!(null)));
-        let record = patterm_server::settings::read::<updates::UpdateRecord>().await.expect("record");
+        let record = patterm_server::settings::read::<updates::UpdateRecord>(&app.db)
+            .await
+            .expect("record");
         assert_eq!(record.notified_versions, ["1.3.0"]);
         // Applying checks again, and refuses what this install can't run.
         send("POST", "/api/updates/apply", Some(json!({ "confirmed": true, "version": "1.3.0", "sha256": "a".repeat(64) })))
@@ -2239,7 +2426,9 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         );
         let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
         assert_eq!((&state["status"], &state["latest"]["version"], &state["latest"]["prerelease"]), (&json!("available"), &json!("1.4.0-rc.1"), &json!(true)));
-        let record = patterm_server::settings::read::<updates::UpdateRecord>().await.expect("record");
+        let record = patterm_server::settings::read::<updates::UpdateRecord>(&app.db)
+            .await
+            .expect("record");
         assert_eq!(record.notified_versions, ["1.3.0", "1.4.0-rc.1"]);
         let api = requests.lock().expect("requests").iter().filter(|url| url.starts_with("https://api.test/")).count();
         assert_eq!(api, 1);
@@ -2248,7 +2437,7 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         // A source build never reaches the network.
         let before = requests.lock().expect("requests").len();
         let source = Updates::with_urls(None, false, data.path(), "https://releases.test", "https://api.test/releases");
-        let state = source.check().await.expect("state");
+        let state = source.check(&app.0).await.expect("state");
         assert_eq!((state.supported, state.apply_unavailable.as_deref()), (false, Some("This copy of Patterm was built from source, so it updates with git.")));
         assert_eq!(requests.lock().expect("requests").len(), before);
 
@@ -2264,18 +2453,21 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
             "https://releases.test",
             "https://api.test/releases",
         );
-        let state = service.state().await.expect("state");
+        let state = service.state(&app.db).await.expect("state");
         assert_eq!(
             (state.supported, state.can_apply, state.apply_unavailable.as_deref()),
             (true, false, None)
         );
         assert_eq!(
-            service.apply("1.4.0-rc.1", &"b".repeat(64)).await.map(drop).map_err(|error| error.to_string()),
+            service
+                .apply(&app.0, "1.4.0-rc.1", &"b".repeat(64))
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string()),
             Err("The Patterm 1.4.0-rc.1 package has changed. Review it, then update again.".to_owned())
         );
         drop(http);
-    })
-    .await;
+    }
 }
 
 #[tokio::test]
@@ -2416,13 +2608,11 @@ async fn auto_summary_history_round_trip() {
 
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        run_sql(
-            "insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('summary_project', 'Summary', '/tmp/summary', 'now', 'now', 'workspace')",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('summary_project', 'Summary', '/tmp/summary', 'now', 'now', 'workspace')",
+    )
     .await
     .expect("project");
 
@@ -2475,7 +2665,7 @@ async fn auto_summary_history_round_trip() {
     )
     .await;
 
-    app.scope(async || {
+    {
         let summary = AutoSummaryHistory::new(&history);
         let identity = SummaryIdentity {
             project_id: "summary_project",
@@ -2485,7 +2675,7 @@ async fn auto_summary_history_round_trip() {
         };
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("one conversation");
@@ -2503,7 +2693,7 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(Coverage::of(&source, &state), Coverage::CatchingUp);
 
         let batch = summary
-            .prepare(&identity, SummaryContext::default(), &no_mask())
+            .prepare(&app.db, &identity, SummaryContext::default(), &no_mask())
             .await
             .expect("batch")
             .expect("new prose");
@@ -2528,25 +2718,23 @@ async fn auto_summary_history_round_trip() {
         // Seed the consumed cursor for the reader's stale and rebuild cases.
         // The admission contracts exercise the guarded writer itself.
         drop(snapshot);
-        laravel::db::connection(database::APP)
-            .expect("APP")
-            .query(
-                "update auto_summary_memory set position = ?, byte_offset = ?, prefix_hash = ?,
-                  message_hash = ?, revision = 1, updated_at = '2024-01-01T00:00:01Z'
-                 where project_id = 'summary_project' and provider = 'claude'
-                   and native_id = 'native-summary'",
-            )
-            .bind(batch.cursor().position)
-            .bind(batch.cursor().byte_offset)
-            .bind(&batch.cursor().prefix_hash)
-            .bind(&batch.cursor().message_hash)
-            .statement()
-            .await
-            .expect("consumed cursor");
+        sqlx::query(
+            "update auto_summary_memory set position = ?, byte_offset = ?, prefix_hash = ?,
+              message_hash = ?, revision = 1, updated_at = '2024-01-01T00:00:01Z'
+             where project_id = 'summary_project' and provider = 'claude'
+               and native_id = 'native-summary'",
+        )
+        .bind(batch.cursor().position)
+        .bind(batch.cursor().byte_offset)
+        .bind(&batch.cursor().prefix_hash)
+        .bind(&batch.cursor().message_hash)
+        .execute(app.db.write())
+        .await
+        .expect("consumed cursor");
 
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let saved_thread = snapshot
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("current snapshot");
@@ -2559,11 +2747,11 @@ async fn auto_summary_history_round_trip() {
         change_summary_prefix(&database, "summary-conversation", 1, "changed").await;
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        assert!(snapshot.load(&identity).await.expect("load").is_none());
+        assert!(snapshot.load(&app.db, &identity).await.expect("load").is_none());
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let stale_thread = snapshot
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("stale snapshot");
@@ -2573,17 +2761,17 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(Coverage::of(&source, &stale), Coverage::Stale);
         assert!(
             summary
-                .prepare(&identity, SummaryContext::default(), &no_mask())
+                .prepare(&app.db, &identity, SummaryContext::default(), &no_mask())
                 .await
                 .expect("batch")
                 .is_none()
         );
 
-        summary.rebuild(&identity).await.expect("rebuild");
+        summary.rebuild(&app.db, &identity).await.expect("rebuild");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let rebuilt_thread = snapshot
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("current snapshot");
@@ -2596,23 +2784,23 @@ async fn auto_summary_history_round_trip() {
         assert_eq!(rebuilt.origin, "beginning");
         assert_eq!(Coverage::of(&source, &rebuilt), Coverage::CatchingUp);
 
-        summary.cancel(&identity).await.expect("pause");
+        summary.cancel(&app.db, &identity).await.expect("pause");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let paused_thread = snapshot
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("current snapshot");
         let paused = paused_thread.state().clone();
         assert!(paused.paused);
         assert_eq!(Coverage::of(&source, &paused), Coverage::Paused);
-        summary.resume(&identity).await.expect("resume");
+        summary.resume(&app.db, &identity).await.expect("resume");
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         assert!(
             !snapshot
-                .load(&identity)
+                .load(&app.db, &identity)
                 .await
                 .expect("load")
                 .expect("current snapshot")
@@ -2631,7 +2819,7 @@ async fn auto_summary_history_round_trip() {
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let large_thread = snapshot
-            .load(&large_identity)
+            .load(&app.db, &large_identity)
             .await
             .expect("load")
             .expect("large conversation");
@@ -2644,7 +2832,12 @@ async fn auto_summary_history_round_trip() {
             Coverage::CatchingUp
         );
         let page = summary
-            .prepare(&large_identity, SummaryContext::default(), &no_mask())
+            .prepare(
+                &app.db,
+                &large_identity,
+                SummaryContext::default(),
+                &no_mask(),
+            )
             .await
             .expect("batch")
             .expect("tail prose");
@@ -2661,7 +2854,12 @@ async fn auto_summary_history_round_trip() {
             resume_id: Some("native-revalidate"),
         };
         let revalidate_batch = summary
-            .prepare(&revalidate_identity, SummaryContext::default(), &no_mask())
+            .prepare(
+                &app.db,
+                &revalidate_identity,
+                SummaryContext::default(),
+                &no_mask(),
+            )
             .await
             .expect("batch")
             .expect("first prose");
@@ -2695,8 +2893,7 @@ async fn auto_summary_history_round_trip() {
                 .expect("revalidate")
                 .is_none()
         );
-    })
-    .await;
+    }
 }
 
 fn summary_hash(text: &str) -> String {
@@ -2766,8 +2963,8 @@ async fn publish_summary_prose(
     conversation_id: &str,
     rows: &[(&str, &str)],
 ) {
-    use laravel::db::sqlx::Connection as _;
-    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+    use sqlx::Connection as _;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
     let mut connection =
         SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
@@ -2779,7 +2976,7 @@ async fn publish_summary_prose(
         let message_hash = summary_hash(&format!("{label}\n{text}"));
         prefix = summary_hash(&format!("{prefix}\n{message_hash}"));
         bytes += text.len() as i64;
-        laravel::db::sqlx::query("insert into summary_prose values (?, ?, ?, ?, ?, ?, ?)")
+        sqlx::query("insert into summary_prose values (?, ?, ?, ?, ?, ?, ?)")
             .bind(conversation_id)
             .bind(position as i64)
             .bind(format!("{conversation_id}-{position}"))
@@ -2791,7 +2988,7 @@ async fn publish_summary_prose(
             .await
             .expect("prose row");
     }
-    laravel::db::sqlx::query("insert into summary_prose_sources values (?, 1, ?, ?, ?)")
+    sqlx::query("insert into summary_prose_sources values (?, 1, ?, ?, ?)")
         .bind(conversation_id)
         .bind(rows.len() as i64)
         .bind(bytes)
@@ -2827,14 +3024,14 @@ async fn append_summary_prose(
         .await
         .expect("appended message");
 
-    use laravel::db::sqlx::Connection as _;
-    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+    use sqlx::Connection as _;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
     let mut connection =
         SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
             .await
             .expect("history connection");
-    let previous: String = laravel::db::sqlx::query_scalar(
+    let previous: String = sqlx::query_scalar(
         "select content_hash from summary_prose_sources where conversation_id = ?",
     )
     .bind(conversation_id)
@@ -2843,7 +3040,7 @@ async fn append_summary_prose(
     .expect("source prefix");
     let message_hash = summary_hash(&format!("{label}\n{text}"));
     let prefix = summary_hash(&format!("{previous}\n{message_hash}"));
-    laravel::db::sqlx::query("insert into summary_prose values (?, ?, ?, ?, ?, ?, ?)")
+    sqlx::query("insert into summary_prose values (?, ?, ?, ?, ?, ?, ?)")
         .bind(conversation_id)
         .bind(position)
         .bind(format!("{conversation_id}-{position}"))
@@ -2854,7 +3051,7 @@ async fn append_summary_prose(
         .execute(&mut connection)
         .await
         .expect("appended prose");
-    laravel::db::sqlx::query(
+    sqlx::query(
         "update summary_prose_sources set revision = revision + 1,
           message_count = message_count + 1, total_bytes = total_bytes + ?, content_hash = ?
          where conversation_id = ?",
@@ -2873,14 +3070,14 @@ async fn change_summary_prefix(
     position: i64,
     prefix: &str,
 ) {
-    use laravel::db::sqlx::Connection as _;
-    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+    use sqlx::Connection as _;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
     let mut connection =
         SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
             .await
             .expect("history connection");
-    laravel::db::sqlx::query(
+    sqlx::query(
         "update summary_prose set prefix_hash = ? where conversation_id = ? and position = ?",
     )
     .bind(prefix)
@@ -2900,13 +3097,11 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
 
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        run_sql(
-            "insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('summary_project', 'Summary', '/tmp/summary-zero', 'now', 'now', 'workspace')",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('summary_project', 'Summary', '/tmp/summary-zero', 'now', 'now', 'workspace')",
+    )
     .await
     .expect("project");
 
@@ -2925,7 +3120,7 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
     .await;
     publish_summary_prose(&database, "empty-conversation", &[]).await;
 
-    app.scope(async || {
+    {
         let summary = AutoSummaryHistory::new(&history);
         let identity = SummaryIdentity {
             project_id: "summary_project",
@@ -2935,17 +3130,17 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
         };
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("empty conversation");
         assert_eq!(thread.source().message_count, 0);
         drop(snapshot);
-        summary.rebuild(&identity).await.expect("rebuild");
+        summary.rebuild(&app.db, &identity).await.expect("rebuild");
 
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let rebuilt = snapshot
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("rebuilt conversation");
@@ -2962,13 +3157,13 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
         .await;
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("appended conversation");
         assert_eq!(thread.source().message_count, 1);
         let batch = summary
-            .prepare(&identity, SummaryContext::default(), &no_mask())
+            .prepare(&app.db, &identity, SummaryContext::default(), &no_mask())
             .await
             .expect("batch")
             .expect("appended prose is buildable");
@@ -2979,6 +3174,7 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
         );
 
         run_sql(
+            &app.db,
             "update auto_summary_memory set rebuild_end = 0
              where project_id = 'summary_project' and provider = 'claude'
                and native_id = 'native-empty'",
@@ -2987,20 +3183,19 @@ async fn auto_summary_history_zero_rebuild_target_stays_buildable() {
         .expect("carried zero");
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("carried zero conversation");
         assert_eq!(thread.state().rebuild_end, Some(0));
         assert!(
             summary
-                .prepare(&identity, SummaryContext::default(), &no_mask())
+                .prepare(&app.db, &identity, SummaryContext::default(), &no_mask())
                 .await
                 .expect("batch")
                 .is_some()
         );
-    })
-    .await;
+    }
 }
 
 /// Prepare always resolves and reads on one fresh WAL snapshot. A snapshot
@@ -3013,14 +3208,12 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
 
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        run_sql(
-            "insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('summary_project', 'Old', '/tmp/summary-old', 'now', 'now', 'workspace'),
-               ('summary_project_b', 'New', '/tmp/summary-new', 'now', 'now', 'workspace')",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('summary_project', 'Old', '/tmp/summary-old', 'now', 'now', 'workspace'),
+           ('summary_project_b', 'New', '/tmp/summary-new', 'now', 'now', 'workspace')",
+    )
     .await
     .expect("projects");
 
@@ -3044,7 +3237,7 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
     )
     .await;
 
-    app.scope(async || {
+    {
         let summary = AutoSummaryHistory::new(&history);
         let old = SummaryIdentity {
             project_id: "summary_project",
@@ -3058,7 +3251,7 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
         };
 
         let old_batch = summary
-            .prepare(&old, SummaryContext::default(), &no_mask())
+            .prepare(&app.db, &old, SummaryContext::default(), &no_mask())
             .await
             .expect("prepare")
             .expect("old prose");
@@ -3067,7 +3260,7 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
         // Two WAL snapshots overlap: A keeps the old project's prose, while a
         // second writer relinks the conversation and replaces its message.
         let mut a = summary.snapshot().await.expect("snapshot");
-        assert!(a.load(&old).await.expect("load").is_some());
+        assert!(a.load(&app.db, &old).await.expect("load").is_some());
         let mut history_a = history
             .reader()
             .summary_snapshot()
@@ -3096,16 +3289,16 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
                 .as_deref(),
             Some("Old project prose")
         );
-        assert!(a.load(&old).await.expect("load").is_some());
+        assert!(a.load(&app.db, &old).await.expect("load").is_some());
         assert!(
             summary
-                .prepare(&old, SummaryContext::default(), &no_mask())
+                .prepare(&app.db, &old, SummaryContext::default(), &no_mask())
                 .await
                 .expect("prepare")
                 .is_none()
         );
         let batch = summary
-            .prepare(&new, SummaryContext::default(), &no_mask())
+            .prepare(&app.db, &new, SummaryContext::default(), &no_mask())
             .await
             .expect("prepare")
             .expect("relinked prose");
@@ -3130,8 +3323,7 @@ async fn auto_summary_prepare_ignores_a_relinked_project_snapshot() {
                 .expect("revalidate")
                 .is_none()
         );
-    })
-    .await;
+    }
 }
 
 /// Final redaction runs after shaping. A known value split by BEL joins when
@@ -3144,13 +3336,11 @@ async fn auto_summary_prepare_redacts_after_shaping() {
 
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        run_sql(
-            "insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('summary_project', 'Summary', '/tmp/summary-redact', 'now', 'now', 'workspace')",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('summary_project', 'Summary', '/tmp/summary-redact', 'now', 'now', 'workspace')",
+    )
     .await
     .expect("project");
 
@@ -3183,20 +3373,20 @@ async fn auto_summary_prepare_redacts_after_shaping() {
         "unresolved": "synthetic-\u{7}secret unresolved",
     })
     .to_string();
-    app.scope(async || {
-        run_sql(&format!(
+    run_sql(
+        &app.db,
+        &format!(
             "insert into auto_summary_memory
                (project_id, provider, native_id, position, byte_offset, prefix_hash,
                 message_hash, recap, origin, stale, paused, revision)
              values ('summary_project', 'claude', 'native-redaction', 0, 0, '', '', '{recap}',
                 'beginning', 0, 0, 0)"
-        ))
-        .await
-    })
+        ),
+    )
     .await
     .expect("carried memory");
 
-    app.scope(async || {
+    {
         let summary = AutoSummaryHistory::new(&history);
         let identity = SummaryIdentity {
             project_id: "summary_project",
@@ -3218,7 +3408,7 @@ async fn auto_summary_prepare_redacts_after_shaping() {
             ..SummaryContext::default()
         };
         let batch = summary
-            .prepare(&identity, context, &secret_mask)
+            .prepare(&app.db, &identity, context, &secret_mask)
             .await
             .expect("prepare")
             .expect("prepared prose");
@@ -3354,6 +3544,7 @@ async fn auto_summary_prepare_redacts_after_shaping() {
 
         // Malformed carried memory reports a fixed error.
         run_sql(
+            &app.db,
             "update auto_summary_memory set recap = '\"synthetic-secret\"'
              where project_id = 'summary_project' and provider = 'claude'
                and native_id = 'native-redaction'",
@@ -3361,7 +3552,7 @@ async fn auto_summary_prepare_redacts_after_shaping() {
         .await
         .expect("malformed recap");
         let error = match summary
-            .prepare(&identity, SummaryContext::default(), &secret_mask)
+            .prepare(&app.db, &identity, SummaryContext::default(), &secret_mask)
             .await
         {
             Err(error) => error,
@@ -3370,14 +3561,14 @@ async fn auto_summary_prepare_redacts_after_shaping() {
         assert_eq!(error.to_string(), "Stored summary memory is invalid.");
         assert!(!error.to_string().contains("synthetic-secret"));
         run_sql(
+            &app.db,
             "update auto_summary_memory set recap = '{}'
              where project_id = 'summary_project' and provider = 'claude'
                and native_id = 'native-redaction'",
         )
         .await
         .expect("reset recap");
-    })
-    .await;
+    }
 }
 
 /// A final label mask can grow a page that was exactly at the escaped limit.
@@ -3390,13 +3581,11 @@ async fn auto_summary_prepare_rejects_post_mask_label_overflow() {
 
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        run_sql(
-            "insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('summary_project', 'Summary', '/tmp/summary-overflow', 'now', 'now', 'workspace')",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('summary_project', 'Summary', '/tmp/summary-overflow', 'now', 'now', 'workspace')",
+    )
     .await
     .expect("project");
 
@@ -3446,7 +3635,7 @@ async fn auto_summary_prepare_rejects_post_mask_label_overflow() {
         8192
     );
 
-    app.scope(async || {
+    {
         let summary = AutoSummaryHistory::new(&history);
         let identity = SummaryIdentity {
             project_id: "summary_project",
@@ -3456,6 +3645,7 @@ async fn auto_summary_prepare_rejects_post_mask_label_overflow() {
         };
         let error = match summary
             .prepare(
+                &app.db,
                 &identity,
                 SummaryContext::default(),
                 &SummaryMask::new(&["User".into()]),
@@ -3472,15 +3662,14 @@ async fn auto_summary_prepare_rejects_post_mask_label_overflow() {
 
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let thread = snapshot
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("thread");
         assert_eq!(thread.state().position, 0);
         assert_eq!(thread.state().byte_offset, 0);
         assert_eq!(thread.state().revision, 0);
-    })
-    .await;
+    }
 }
 
 /// Native ingest must scan the original text before a cached literal can
@@ -3497,13 +3686,11 @@ async fn auto_summary_native_import_redaction_order() {
 
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        run_sql(
-            "insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('summary_project', 'Summary', '/tmp/summary-native', 'now', 'now', 'workspace')",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('summary_project', 'Summary', '/tmp/summary-native', 'now', 'now', 'workspace')",
+    )
     .await
     .expect("project");
 
@@ -3615,8 +3802,8 @@ async fn auto_summary_native_import_redaction_order() {
     // The normal row keeps ordinary surrounding prose and only its credential
     // token is replaced. Overlap rows are withheld whole.
     {
-        use laravel::db::sqlx::Connection as _;
-        use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+        use sqlx::Connection as _;
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
         let mut connection =
             SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&history_db))
                 .await
@@ -3639,7 +3826,7 @@ async fn auto_summary_native_import_redaction_order() {
             "plain",
             "plain_control",
         ] {
-            let text: String = laravel::db::sqlx::query_scalar(query)
+            let text: String = sqlx::query_scalar(query)
                 .bind(name)
                 .fetch_one(&mut connection)
                 .await
@@ -3663,7 +3850,7 @@ async fn auto_summary_native_import_redaction_order() {
         }
     }
 
-    app.scope(async || {
+    {
         let summary = AutoSummaryHistory::new(&history);
         let mask = SummaryMask::new(&[]);
         for (name, _) in &cases {
@@ -3675,13 +3862,13 @@ async fn auto_summary_native_import_redaction_order() {
                 resume_id: Some(name),
             };
             let batch = summary
-                .prepare(&identity, SummaryContext::default(), &mask)
+                .prepare(&app.db, &identity, SummaryContext::default(), &mask)
                 .await
                 .expect("prepare")
                 .expect("prepared batch");
             let mut snapshot = summary.snapshot().await.expect("snapshot");
             let thread = snapshot
-                .load(&identity)
+                .load(&app.db, &identity)
                 .await
                 .expect("load")
                 .expect("thread");
@@ -3707,11 +3894,11 @@ async fn auto_summary_native_import_redaction_order() {
             assert!(!batch.text().contains("Tail"), "{}", batch.text());
             assert!(goal.is_none(), "{name}: {goal:?}");
         }
-    })
-    .await;
+    }
 }
 
 async fn seed_summary_agent(
+    db: &patterm_server::database::Database,
     process: &str,
     session: &str,
     resume: Option<&str>,
@@ -3720,51 +3907,54 @@ async fn seed_summary_agent(
     started_at: &str,
 ) {
     let resume = resume.map_or_else(|| "null".to_owned(), |value| format!("'{value}'"));
-    run_sql(&format!(
-        "insert into processes (id, project_id, parent_process_id, kind, name, status, activity, created_at, updated_at)
-         values ('{process}', 'summary_project', null, 'agent', 'Agent', '{status}', '{activity}',
-           '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
-         insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at)
-         values ('{session}', 'summary_project', '{process}', 'claude', 'agent', {resume}, '{started_at}');
-         insert into auto_summary_enrollments (process_id) values ('{process}')"
-    ))
+    run_sql(
+        db,
+        &format!(
+            "insert into processes (id, project_id, parent_process_id, kind, name, status, activity, created_at, updated_at)
+             values ('{process}', 'summary_project', null, 'agent', 'Agent', '{status}', '{activity}',
+               '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+             insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at)
+             values ('{session}', 'summary_project', '{process}', 'claude', 'agent', {resume}, '{started_at}');
+             insert into auto_summary_enrollments (process_id) values ('{process}')"
+        ),
+    )
     .await
     .expect("summary agent");
 }
 
-async fn store_summary_settings(value: &str, updated: &str) {
-    laravel::db::connection(database::APP)
-        .expect("APP")
-        .query(
-            "insert into settings (key, value, updated_at) values ('auto_summaries.v1', ?, ?)
-             on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
-        )
-        .bind(value)
-        .bind(updated)
-        .statement()
-        .await
-        .expect("summary settings");
+async fn store_summary_settings(
+    db: &patterm_server::database::Database,
+    value: &str,
+    updated: &str,
+) {
+    sqlx::query(
+        "insert into settings (key, value, updated_at) values ('auto_summaries.v1', ?, ?)
+         on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(value)
+    .bind(updated)
+    .execute(db.write())
+    .await
+    .expect("summary settings");
 }
 
-async fn summary_memory(app: &Application, native: &str) -> (i64, String, i64) {
-    app.scope(async || {
-        laravel::db::connection(database::APP)?
-            .query(
-                "select position, recap, revision from auto_summary_memory
-                 where project_id = 'summary_project' and provider = 'claude' and native_id = ?",
-            )
-            .bind(native)
-            .select_one_as::<(i64, String, i64)>()
-            .await?
-            .ok_or_else(|| laravel::Error::msg("summary memory"))
-    })
+async fn summary_memory(
+    db: &patterm_server::database::Database,
+    native: &str,
+) -> (i64, String, i64) {
+    sqlx::query_as(
+        "select position, recap, revision from auto_summary_memory
+         where project_id = 'summary_project' and provider = 'claude' and native_id = ?",
+    )
+    .bind(native)
+    .fetch_one(db.read())
     .await
     .expect("summary memory")
 }
 
 #[allow(clippy::type_complexity)]
 async fn summary_visible(
-    app: &Application,
+    db: &patterm_server::database::Database,
     process: &str,
     session: &str,
 ) -> (
@@ -3774,41 +3964,36 @@ async fn summary_visible(
     Option<String>,
     Option<String>,
 ) {
-    app.scope(async || {
-        let process = laravel::db::connection(database::APP)?
-            .query(
-                "select auto_summary, auto_status, auto_summary_provider,
-                  auto_summary_coverage from processes where id = ?",
-            )
-            .bind(process)
-            .select_one_as::<(
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            )>()
-            .await?
-            .ok_or_else(|| laravel::Error::msg("summary process"))?;
-        let title: Option<String> = laravel::db::connection(database::APP)?
-            .query("select auto_title from sessions where id = ?")
-            .bind(session)
-            .scalar()
-            .await?;
-        Ok::<_, laravel::Error>((process.0, process.1, process.2, process.3, title))
-    })
+    let process: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "select auto_summary, auto_status, auto_summary_provider,
+          auto_summary_coverage from processes where id = ?",
+    )
+    .bind(process)
+    .fetch_one(db.read())
     .await
-    .expect("summary visible")
+    .expect("summary process");
+    let title: Option<String> = sqlx::query_scalar("select auto_title from sessions where id = ?")
+        .bind(session)
+        .fetch_one(db.read())
+        .await
+        .expect("summary title");
+    (process.0, process.1, process.2, process.3, title)
 }
 
 async fn history_execute(database: &std::path::Path, sql: &str) {
-    use laravel::db::sqlx::Connection as _;
-    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+    use sqlx::Connection as _;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
     let mut connection =
         SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
             .await
             .expect("history connection");
-    laravel::db::sqlx::query(laravel::db::sqlx::AssertSqlSafe(sql.to_owned()))
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
         .execute(&mut connection)
         .await
         .expect("history SQL");
@@ -3840,29 +4025,23 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
 
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        run_sql(
-            "insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('summary_project', 'Summary', '/tmp/summary-admission', 'now', 'now', 'workspace')",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('summary_project', 'Summary', '/tmp/summary-admission', 'now', 'now', 'workspace')",
+    )
     .await
     .expect("project");
-    app.scope(async || {
-        seed_summary_agent(
-            "summary_agent",
-            "summary_session",
-            Some("native-admission"),
-            "running",
-            "idle",
-            "2024-01-01T00:00:00Z",
-        )
-        .await;
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("thread");
+    seed_summary_agent(
+        &app.db,
+        "summary_agent",
+        "summary_session",
+        Some("native-admission"),
+        "running",
+        "idle",
+        "2024-01-01T00:00:00Z",
+    )
+    .await;
 
     let settings = AutoSummarySettings {
         enabled: true,
@@ -3870,14 +4049,8 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         ..AutoSummarySettings::default()
     };
     let settings_json = serde_json::to_string(&settings).expect("settings JSON");
-    app.scope(async || {
-        store_summary_settings(&settings_json, "2024-01-01T00:00:00Z").await;
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("settings");
-    let (settings, updated) = app
-        .scope(async || patterm_server::auto_summaries::settings_with_stamp().await)
+    store_summary_settings(&app.db, &settings_json, "2024-01-01T00:00:00Z").await;
+    let (settings, updated) = patterm_server::auto_summaries::settings_with_stamp(&app.db)
         .await
         .expect("settings pair");
 
@@ -3903,16 +4076,11 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
     )
     .await;
 
-    let (queue, worker) = app
-        .scope(async || {
-            let (queue, worker) = ImportQueue::start(
-                history.clone(),
-                Arc::new(|_: &patterm_server::history::Action, _: &serde_json::Value| {}),
-            );
-            Ok::<_, laravel::Error>((queue, worker))
-        })
-        .await
-        .expect("queue");
+    let (queue, worker) = ImportQueue::start(
+        app,
+        history.clone(),
+        Arc::new(|_: &patterm_server::history::Action, _: &serde_json::Value| {}),
+    );
 
     let identity = SummaryIdentity {
         project_id: "summary_project",
@@ -3938,12 +4106,13 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         }),
     };
 
-    let batch = app
-        .scope(async || {
-            AutoSummaryHistory::new(&history)
-                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
-                .await
-        })
+    let batch = AutoSummaryHistory::new(&history)
+        .prepare(
+            &app.db,
+            &identity,
+            SummaryContext::default(),
+            &SummaryMask::new(&[]),
+        )
         .await
         .expect("prepare")
         .expect("batch");
@@ -3965,17 +4134,17 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
     assert!(!debug.contains("Ship the thing"), "{debug}");
     assert!(!debug.contains("native-admission"), "{debug}");
 
-    let outcome = app
-        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+    let outcome = queue
+        .run_now(Action::AdmitSummary(admission))
         .await
         .expect("admit");
     assert_eq!(outcome["admitted"], json!(true), "{outcome}");
     assert_eq!(outcome["visibleChanged"], json!(true), "{outcome}");
 
-    let (position, recap, revision) = summary_memory(app, "native-admission").await;
+    let (position, recap, revision) = summary_memory(&app.db, "native-admission").await;
     assert_eq!((position, revision), (1, 1));
     assert!(recap.contains("Ship the thing"), "{recap}");
-    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    let visible = summary_visible(&app.db, "summary_agent", "summary_session").await;
     assert_eq!(
         visible.0.as_deref(),
         Some("The owner wants the thing shipped.")
@@ -4009,12 +4178,13 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         "Second message",
     )
     .await;
-    let batch = app
-        .scope(async || {
-            AutoSummaryHistory::new(&history)
-                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
-                .await
-        })
+    let batch = AutoSummaryHistory::new(&history)
+        .prepare(
+            &app.db,
+            &identity,
+            SummaryContext::default(),
+            &SummaryMask::new(&[]),
+        )
         .await
         .expect("prepare")
         .expect("batch");
@@ -4040,16 +4210,16 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         ),
     )
     .expect("admission");
-    let outcome = app
-        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+    let outcome = queue
+        .run_now(Action::AdmitSummary(admission))
         .await
         .expect("admit");
     assert_eq!(outcome["admitted"], json!(true), "{outcome}");
     assert_eq!(outcome["visibleChanged"], json!(false), "{outcome}");
-    let (position, recap, revision) = summary_memory(app, "native-admission").await;
+    let (position, recap, revision) = summary_memory(&app.db, "native-admission").await;
     assert_eq!((position, revision), (2, 2));
     assert!(recap.contains("Catch up goal"), "{recap}");
-    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    let visible = summary_visible(&app.db, "summary_agent", "summary_session").await;
     assert_eq!(
         visible.0.as_deref(),
         Some("The owner wants the thing shipped.")
@@ -4059,12 +4229,13 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
     assert_eq!(visible.4.as_deref(), Some("Ship the thing"));
 
     // The next batch covers the appended message, so the visible fields move.
-    let batch = app
-        .scope(async || {
-            AutoSummaryHistory::new(&history)
-                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
-                .await
-        })
+    let batch = AutoSummaryHistory::new(&history)
+        .prepare(
+            &app.db,
+            &identity,
+            SummaryContext::default(),
+            &SummaryMask::new(&[]),
+        )
         .await
         .expect("prepare")
         .expect("batch");
@@ -4076,15 +4247,15 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         result("A fresh recap.", "Working", "Fresh title", "Fresh goal"),
     )
     .expect("admission");
-    let outcome = app
-        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+    let outcome = queue
+        .run_now(Action::AdmitSummary(admission))
         .await
         .expect("admit");
     assert_eq!(outcome["admitted"], json!(true), "{outcome}");
     assert_eq!(outcome["visibleChanged"], json!(true), "{outcome}");
-    let (position, _, revision) = summary_memory(app, "native-admission").await;
+    let (position, _, revision) = summary_memory(&app.db, "native-admission").await;
     assert_eq!((position, revision), (3, 3));
-    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    let visible = summary_visible(&app.db, "summary_agent", "summary_session").await;
     assert_eq!(visible.0.as_deref(), Some("A fresh recap."));
     assert_eq!(visible.1.as_deref(), Some("Working"));
     assert_eq!(visible.3.as_deref(), Some("complete"));
@@ -4102,12 +4273,13 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         "Fourth message",
     )
     .await;
-    let batch = app
-        .scope(async || {
-            AutoSummaryHistory::new(&history)
-                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
-                .await
-        })
+    let batch = AutoSummaryHistory::new(&history)
+        .prepare(
+            &app.db,
+            &identity,
+            SummaryContext::default(),
+            &SummaryMask::new(&[]),
+        )
         .await
         .expect("prepare")
         .expect("batch");
@@ -4124,12 +4296,12 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         ),
     )
     .expect("admission");
-    let outcome = app
-        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+    let outcome = queue
+        .run_now(Action::AdmitSummary(admission))
         .await
         .expect("admit");
     assert_eq!(outcome["admitted"], json!(true), "{outcome}");
-    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    let visible = summary_visible(&app.db, "summary_agent", "summary_session").await;
     assert_eq!(visible.0.as_deref(), Some("Visible summary stays."));
     assert_eq!(visible.4.as_deref(), Some("Title with lines"));
     let status = visible.1.as_deref().unwrap_or_default();
@@ -4140,9 +4312,8 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
     // A short ready vault value can otherwise mask the raw prefix and hide a
     // longer value joined by CR or ANSI. Both the visible summary and the
     // typed recap must withhold the whole field.
-    app.scope(async || {
-        let secrets = laravel::resolve::<patterm_server::secrets::Secrets>().await?;
-        let vault = secrets.vault();
+    {
+        let vault = app.secrets.vault();
         for (id, value) in [
             ("overlap_short", "ReviewFixtureHead"),
             ("overlap_long", "ReviewFixtureHeadSyntheticRemainder"),
@@ -4150,25 +4321,22 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
             let sealed = vault
                 .seal(id, &serde_json::json!({"value": value}).to_string())
                 .expect("seal fixture");
-            laravel::db::connection(database::APP)?
-                .query(
-                    "insert into session_secrets (id, project_id, session_id, name, kind, purpose,
-                      status, allowed_hosts, uses, injection, ciphertext, expires_at, created_at,
-                      updated_at)
-                     values (?, 'summary_project', 'summary_session', ?, 'api_key', '', 'ready',
-                       '[]', '[\"env\"]', null, ?, null, '2024-01-01T00:00:00Z',
-                       '2024-01-01T00:00:00Z')",
-                )
-                .bind(id)
-                .bind(id)
-                .bind(sealed)
-                .statement()
-                .await?;
+            sqlx::query(
+                "insert into session_secrets (id, project_id, session_id, name, kind, purpose,
+                  status, allowed_hosts, uses, injection, ciphertext, expires_at, created_at,
+                  updated_at)
+                 values (?, 'summary_project', 'summary_session', ?, 'api_key', '', 'ready',
+                   '[]', '[\"env\"]', null, ?, null, '2024-01-01T00:00:00Z',
+                   '2024-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(sealed)
+            .execute(app.db.write())
+            .await
+            .expect("ready vault values");
         }
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("ready vault values");
+    }
 
     append_summary_prose(
         &history,
@@ -4179,12 +4347,13 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         "Fifth message",
     )
     .await;
-    let batch = app
-        .scope(async || {
-            AutoSummaryHistory::new(&history)
-                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
-                .await
-        })
+    let batch = AutoSummaryHistory::new(&history)
+        .prepare(
+            &app.db,
+            &identity,
+            SummaryContext::default(),
+            &SummaryMask::new(&[]),
+        )
         .await
         .expect("prepare")
         .expect("batch");
@@ -4201,12 +4370,12 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         ),
     )
     .expect("admission");
-    let outcome = app
-        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+    let outcome = queue
+        .run_now(Action::AdmitSummary(admission))
         .await
         .expect("admit");
     assert_eq!(outcome["admitted"], json!(true), "{outcome}");
-    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    let visible = summary_visible(&app.db, "summary_agent", "summary_session").await;
     let visible_summary = visible.0.as_deref().unwrap_or_default();
     assert!(
         !visible_summary.contains("ReviewFixtureHead"),
@@ -4220,15 +4389,14 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         visible_summary.chars().all(|c| c == '#'),
         "{visible_summary}"
     );
-    let (_, recap, _) = summary_memory(app, "native-admission").await;
+    let (_, recap, _) = summary_memory(&app.db, "native-admission").await;
     assert!(!recap.contains("ReviewFixtureHead"), "{recap}");
     assert!(!recap.contains("SyntheticRemainder"), "{recap}");
 
     // Crossing exact known spans: longest-first substitution would consume
     // the second value's prefix, so the whole field is withheld.
-    app.scope(async || {
-        let secrets = laravel::resolve::<patterm_server::secrets::Secrets>().await?;
-        let vault = secrets.vault();
+    {
+        let vault = app.secrets.vault();
         for (id, value) in [
             ("crossing_prefix", "SyntheticApprovalPrefix"),
             ("crossing_tail", "PrefixPrivateTail"),
@@ -4236,25 +4404,22 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
             let sealed = vault
                 .seal(id, &serde_json::json!({"value": value}).to_string())
                 .expect("seal fixture");
-            laravel::db::connection(database::APP)?
-                .query(
-                    "insert into session_secrets (id, project_id, session_id, name, kind, purpose,
-                      status, allowed_hosts, uses, injection, ciphertext, expires_at, created_at,
-                      updated_at)
-                     values (?, 'summary_project', 'summary_session', ?, 'api_key', '', 'ready',
-                       '[]', '[\"env\"]', null, ?, null, '2024-01-01T00:00:00Z',
-                       '2024-01-01T00:00:00Z')",
-                )
-                .bind(id)
-                .bind(id)
-                .bind(sealed)
-                .statement()
-                .await?;
+            sqlx::query(
+                "insert into session_secrets (id, project_id, session_id, name, kind, purpose,
+                  status, allowed_hosts, uses, injection, ciphertext, expires_at, created_at,
+                  updated_at)
+                 values (?, 'summary_project', 'summary_session', ?, 'api_key', '', 'ready',
+                   '[]', '[\"env\"]', null, ?, null, '2024-01-01T00:00:00Z',
+                   '2024-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(sealed)
+            .execute(app.db.write())
+            .await
+            .expect("crossing vault values");
         }
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("crossing vault values");
+    }
 
     append_summary_prose(
         &history,
@@ -4265,12 +4430,13 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         "Sixth message",
     )
     .await;
-    let batch = app
-        .scope(async || {
-            AutoSummaryHistory::new(&history)
-                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
-                .await
-        })
+    let batch = AutoSummaryHistory::new(&history)
+        .prepare(
+            &app.db,
+            &identity,
+            SummaryContext::default(),
+            &SummaryMask::new(&[]),
+        )
         .await
         .expect("prepare")
         .expect("batch");
@@ -4287,12 +4453,12 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         ),
     )
     .expect("admission");
-    let outcome = app
-        .scope(async || queue.run_now(Action::AdmitSummary(admission)).await)
+    let outcome = queue
+        .run_now(Action::AdmitSummary(admission))
         .await
         .expect("admit");
     assert_eq!(outcome["admitted"], json!(true), "{outcome}");
-    let visible = summary_visible(app, "summary_agent", "summary_session").await;
+    let visible = summary_visible(&app.db, "summary_agent", "summary_session").await;
     let visible_summary = visible.0.as_deref().unwrap_or_default();
     assert!(
         !visible_summary.contains("SyntheticApprovalPrefix"),
@@ -4306,7 +4472,7 @@ async fn auto_summary_admission_advances_after_append_and_catches_up() {
         visible_summary.chars().all(|c| c == '#'),
         "{visible_summary}"
     );
-    let (_, recap, _) = summary_memory(app, "native-admission").await;
+    let (_, recap, _) = summary_memory(&app.db, "native-admission").await;
     assert!(!recap.contains("SyntheticApprovalPrefix"), "{recap}");
     assert!(!recap.contains("PrivateTail"), "{recap}");
 
@@ -4331,32 +4497,26 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
 
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        run_sql(
-            "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at)
-             values ('harness_codex', 'codex', '/usr/bin/codex', '1', 'available',
-               '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
-             insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('summary_project', 'Summary', '/tmp/summary-refuse', 'now', 'now', 'workspace')",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at)
+         values ('harness_codex', 'codex', '/usr/bin/codex', '1', 'available',
+           '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+         insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('summary_project', 'Summary', '/tmp/summary-refuse', 'now', 'now', 'workspace')",
+    )
     .await
     .expect("project");
-    app.scope(async || {
-        seed_summary_agent(
-            "summary_agent",
-            "summary_session",
-            Some("native-refuse"),
-            "running",
-            "idle",
-            "2024-01-01T00:00:00Z",
-        )
-        .await;
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("thread");
+    seed_summary_agent(
+        &app.db,
+        "summary_agent",
+        "summary_session",
+        Some("native-refuse"),
+        "running",
+        "idle",
+        "2024-01-01T00:00:00Z",
+    )
+    .await;
 
     let settings = AutoSummarySettings {
         enabled: true,
@@ -4365,14 +4525,8 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
         ..AutoSummarySettings::default()
     };
     let settings_json = serde_json::to_string(&settings).expect("settings JSON");
-    app.scope(async || {
-        store_summary_settings(&settings_json, "2024-01-01T00:00:00Z").await;
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("settings");
-    let (settings, updated) = app
-        .scope(async || patterm_server::auto_summaries::settings_with_stamp().await)
+    store_summary_settings(&app.db, &settings_json, "2024-01-01T00:00:00Z").await;
+    let (settings, updated) = patterm_server::auto_summaries::settings_with_stamp(&app.db)
         .await
         .expect("settings pair");
     let stamp = std::cell::RefCell::new(updated);
@@ -4399,16 +4553,11 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
     )
     .await;
 
-    let (queue, worker) = app
-        .scope(async || {
-            let (queue, worker) = ImportQueue::start(
-                history.clone(),
-                Arc::new(|_: &patterm_server::history::Action, _: &serde_json::Value| {}),
-            );
-            Ok::<_, laravel::Error>((queue, worker))
-        })
-        .await
-        .expect("queue");
+    let (queue, worker) = ImportQueue::start(
+        app,
+        history.clone(),
+        Arc::new(|_: &patterm_server::history::Action, _: &serde_json::Value| {}),
+    );
 
     let identity = SummaryIdentity {
         project_id: "summary_project",
@@ -4434,12 +4583,13 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
         }),
     };
 
-    let batch = app
-        .scope(async || {
-            AutoSummaryHistory::new(&history)
-                .prepare(&identity, SummaryContext::default(), &SummaryMask::new(&[]))
-                .await
-        })
+    let batch = AutoSummaryHistory::new(&history)
+        .prepare(
+            &app.db,
+            &identity,
+            SummaryContext::default(),
+            &SummaryMask::new(&[]),
+        )
         .await
         .expect("prepare")
         .expect("batch");
@@ -4515,115 +4665,102 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
     let queued = original.clone();
     original.cancel();
     refuse_summary_admission(&queue, queued).await;
-    assert_eq!(summary_memory(app, "native-refuse").await.2, 0);
+    assert_eq!(summary_memory(&app.db, "native-refuse").await.2, 0);
 
     // A real identical save still invalidates, and so does a second fast save.
     for _ in 0..2 {
         let before = stamp.borrow().clone();
-        let saved = app
-            .scope(async || patterm_server::auto_summaries::update(patch()).await)
+        let saved = patterm_server::auto_summaries::update(app, patch())
             .await
             .expect("identical settings save");
         assert_eq!(saved, settings);
-        let (_, after) = app
-            .scope(async || patterm_server::auto_summaries::settings_with_stamp().await)
+        let (_, after) = patterm_server::auto_summaries::settings_with_stamp(&app.db)
             .await
             .expect("save stamp");
         assert_ne!(before, after);
         refuse_summary_admission(&queue, admission()).await;
-        assert_eq!(summary_memory(app, "native-refuse").await.2, 0);
+        assert_eq!(summary_memory(&app.db, "native-refuse").await.2, 0);
         *stamp.borrow_mut() = after;
     }
 
-    app.scope(async || {
+    {
         let changed = AutoSummarySettings {
             titles: false,
             interval_seconds: 60,
             ..settings.clone()
         };
         store_summary_settings(
+            &app.db,
             &serde_json::to_string(&changed).expect("changed settings"),
             "2024-01-02T00:00:00Z",
         )
         .await;
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("changed settings");
+    }
     refuse_summary_admission(&queue, admission()).await;
-    assert_eq!(summary_memory(app, "native-refuse").await.2, 0);
-    app.scope(async || {
-        store_summary_settings(&settings_json, "2024-01-01T00:00:00Z").await;
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("restored settings");
+    assert_eq!(summary_memory(&app.db, "native-refuse").await.2, 0);
+    store_summary_settings(&app.db, &settings_json, "2024-01-01T00:00:00Z").await;
 
-    app.scope(async || {
-        run_sql("update processes set status = 'closed' where id = 'summary_agent'").await
-    })
+    run_sql(
+        &app.db,
+        "update processes set status = 'closed' where id = 'summary_agent'",
+    )
     .await
     .expect("closed");
     refuse_summary_admission(&queue, admission()).await;
-    app.scope(async || {
-        run_sql("update processes set status = 'running' where id = 'summary_agent'").await
-    })
+    run_sql(
+        &app.db,
+        "update processes set status = 'running' where id = 'summary_agent'",
+    )
     .await
     .expect("reopened");
 
-    app.scope(async || {
-        run_sql(
-            "insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at)
-             values ('newer_session', 'summary_project', null, 'claude', 'agent', 'native-refuse',
-               '2024-01-02T00:00:00Z')",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at)
+         values ('newer_session', 'summary_project', null, 'claude', 'agent', 'native-refuse',
+           '2024-01-02T00:00:00Z')",
+    )
     .await
     .expect("newer session");
     refuse_summary_admission(&queue, admission()).await;
-    app.scope(async || run_sql("delete from sessions where id = 'newer_session'").await)
+    run_sql(&app.db, "delete from sessions where id = 'newer_session'")
         .await
         .expect("newer session removed");
 
-    app.scope(async || {
-        run_sql("update auto_summary_memory set stale = 1 where native_id = 'native-refuse'").await
-    })
+    run_sql(
+        &app.db,
+        "update auto_summary_memory set stale = 1 where native_id = 'native-refuse'",
+    )
     .await
     .expect("stale");
     refuse_summary_admission(&queue, admission()).await;
-    app.scope(async || {
-        run_sql(
-            "update auto_summary_memory set stale = 0, paused = 1 where native_id = 'native-refuse'",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "update auto_summary_memory set stale = 0, paused = 1 where native_id = 'native-refuse'",
+    )
     .await
     .expect("paused");
     refuse_summary_admission(&queue, admission()).await;
-    app.scope(async || {
-        run_sql("update auto_summary_memory set paused = 0 where native_id = 'native-refuse'").await
-    })
+    run_sql(
+        &app.db,
+        "update auto_summary_memory set paused = 0 where native_id = 'native-refuse'",
+    )
     .await
     .expect("fresh again");
 
-    app.scope(async || {
-        run_sql(
-            "update auto_summary_memory set revision = revision + 1
-             where native_id = 'native-refuse'",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "update auto_summary_memory set revision = revision + 1
+         where native_id = 'native-refuse'",
+    )
     .await
     .expect("revision moved");
     refuse_summary_admission(&queue, admission()).await;
-    app.scope(async || {
-        run_sql(
-            "update auto_summary_memory set revision = revision - 1
-             where native_id = 'native-refuse'",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "update auto_summary_memory set revision = revision - 1
+         where native_id = 'native-refuse'",
+    )
     .await
     .expect("revision restored");
 
@@ -4674,8 +4811,8 @@ async fn auto_summary_admission_refuses_stale_and_invalid_results() {
     .expect("admission");
     let debug = format!("{empty:?}");
     assert!(!debug.contains("Secret"), "{debug}");
-    let error = app
-        .scope(async || queue.run_now(Action::AdmitSummary(empty)).await)
+    let error = queue
+        .run_now(Action::AdmitSummary(empty))
         .await
         .expect_err("empty summary");
     assert_eq!(error, "Summary admission failed.");
@@ -4711,13 +4848,11 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
 
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        run_sql(
-            "insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('summary_project', 'Race', '/tmp/race', 'now', 'now', 'workspace')",
-        )
-        .await
-    })
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('summary_project', 'Race', '/tmp/race', 'now', 'now', 'workspace')",
+    )
     .await
     .expect("project");
 
@@ -4746,20 +4881,20 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
 
     let first_hash = summary_hash(&format!("User\n{first}"));
     let first_prefix = summary_hash(&format!("\n{first_hash}"));
-    app.scope(async || {
-        run_sql(&format!(
+    run_sql(
+        &app.db,
+        &format!(
             "insert into auto_summary_memory
                (project_id, provider, native_id, position, byte_offset, prefix_hash,
                 message_hash, recap, origin, stale, paused, revision)
              values ('summary_project', 'claude', 'native-race', 1, 0, '{first_prefix}',
                 '', '{{}}', 'beginning', 0, 0, 1)"
-        ))
-        .await
-    })
+        ),
+    )
     .await
     .expect("state");
 
-    app.scope(async || {
+    {
         let summary = AutoSummaryHistory::new(&history);
         let identity = SummaryIdentity {
             project_id: "summary_project",
@@ -4770,7 +4905,7 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
         // A resolves the thread at one row and keeps the pool's only reader.
         let mut a = summary.snapshot().await.expect("snapshot");
         let a_thread = a
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("race conversation");
@@ -4780,24 +4915,27 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
         append_summary_prose(&history, &database, "race-conversation", 1, "User", second).await;
         let second_hash = summary_hash(&format!("User\n{second}"));
         let second_prefix = summary_hash(&format!("{first_prefix}\n{second_hash}"));
-        run_sql(&format!(
-            "update auto_summary_memory set position = 2, byte_offset = 0,
-               prefix_hash = '{second_prefix}', message_hash = '', revision = 2,
-               updated_at = '2024-01-01T00:00:02Z'
-             where project_id = 'summary_project' and provider = 'claude'
-               and native_id = 'native-race' and revision = 1 and stale = 0 and paused = 0"
-        ))
+        run_sql(
+            &app.db,
+            &format!(
+                "update auto_summary_memory set position = 2, byte_offset = 0,
+                   prefix_hash = '{second_prefix}', message_hash = '', revision = 2,
+                   updated_at = '2024-01-01T00:00:02Z'
+                 where project_id = 'summary_project' and provider = 'claude'
+                   and native_id = 'native-race' and revision = 1 and stale = 0 and paused = 0"
+            ),
+        )
         .await
         .expect("B cursor");
 
         // A sees app position 2 against its one-row snapshot. It must abandon the
         // superseded read and leave B's valid cursor untouched.
-        assert!(a.load(&identity).await.expect("load").is_none());
+        assert!(a.load(&app.db, &identity).await.expect("load").is_none());
         drop(a);
 
         let mut check = summary.snapshot().await.expect("snapshot");
         let current_thread = check
-            .load(&identity)
+            .load(&app.db, &identity)
             .await
             .expect("load")
             .expect("race conversation");
@@ -4810,8 +4948,7 @@ async fn auto_summary_history_superseded_snapshot_keeps_appended_cursor() {
         );
         assert!(!state.stale && !state.paused);
         assert_eq!(Coverage::of(current, state), Coverage::Complete);
-    })
-    .await;
+    }
 }
 
 async fn replace_and_relink_summary(
@@ -4840,8 +4977,8 @@ async fn replace_and_relink_summary(
         .await
         .expect("replaced message");
 
-    use laravel::db::sqlx::Connection as _;
-    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+    use sqlx::Connection as _;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
     let mut connection =
         SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
@@ -4849,7 +4986,7 @@ async fn replace_and_relink_summary(
             .expect("history connection");
     let message_hash = summary_hash(&format!("{label}\n{text}"));
     let prefix = summary_hash(&format!("\n{message_hash}"));
-    laravel::db::sqlx::query("insert into summary_prose values (?, 0, ?, ?, ?, ?, ?)")
+    sqlx::query("insert into summary_prose values (?, 0, ?, ?, ?, ?, ?)")
         .bind(conversation_id)
         .bind(format!("{conversation_id}-0"))
         .bind(label)
@@ -4859,7 +4996,7 @@ async fn replace_and_relink_summary(
         .execute(&mut connection)
         .await
         .expect("replaced prose");
-    laravel::db::sqlx::query(
+    sqlx::query(
         "update summary_prose_sources set revision = revision + 1, message_count = 1,
           total_bytes = ?, content_hash = ? where conversation_id = ?",
     )
@@ -4869,7 +5006,7 @@ async fn replace_and_relink_summary(
     .execute(&mut connection)
     .await
     .expect("replaced source");
-    laravel::db::sqlx::query("update conversations set project_id = ? where id = ?")
+    sqlx::query("update conversations set project_id = ? where id = ?")
         .bind(project_id)
         .bind(conversation_id)
         .execute(&mut connection)
@@ -4895,7 +5032,7 @@ fn copy_home(from: &std::path::Path, to: &std::path::Path, root: &str) {
 /// Each imported conversation, message and file by the names the goldens
 /// use, as the capture script names them.
 async fn imported_ids(history: &std::path::Path) -> Vec<(String, String)> {
-    use laravel::db::sqlx::{self, Connection as _};
+    use sqlx::Connection as _;
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(history)
         .read_only(true);
@@ -4964,16 +5101,14 @@ fn no_mask() -> SummaryMask {
 }
 
 /// Runs `;`-separated statements against app.db.
-async fn run_sql(sql: &str) -> laravel::Result<()> {
+async fn run_sql(db: &patterm_server::database::Database, sql: &str) -> AppResult<()> {
     for statement in sql
         .split(';')
         .map(str::trim)
         .filter(|statement| !statement.is_empty())
     {
-        laravel::db::connection(database::APP)?
-            // The checked-in goldens and the fixture above.
-            .query(laravel::db::sqlx::AssertSqlSafe(statement.to_owned()))
-            .statement()
+        sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+            .execute(db.write())
             .await?;
     }
     Ok(())
@@ -5299,25 +5434,19 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
     let server = server(None).await;
     let home = tempfile::tempdir().expect("history home");
     let data_dir = server._data.path().to_path_buf();
-    let history = server
-        .app
-        .resolve::<patterm_server::history::HistoryService>()
-        .await;
     server
         .app
-        .scope(async || {
-            history
-                .start(
-                    &data_dir,
-                    &patterm_server::history::HistoryHome::Isolated(home.path().to_path_buf()),
-                    false,
-                )
-                .await
-        })
+        .history
+        .start(
+            &server.app,
+            &data_dir,
+            &patterm_server::history::HistoryHome::Isolated(home.path().to_path_buf()),
+            false,
+        )
         .await
         .expect("history");
     {
-        use laravel::db::sqlx::{self, Connection as _};
+        use sqlx::Connection as _;
         let mut connection = sqlx::SqliteConnection::connect(&format!(
             "sqlite://{}",
             data_dir.join("history.db").display()
@@ -5329,30 +5458,44 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
             .await
             .expect("history rows");
     }
-    let summaries = server
-        .app
-        .scope(async || {
-            run_sql("insert into projects (id, name, path, created_at, updated_at, kind) values ('project_u', 'Usage project', '/tmp/usage-project', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')").await?;
-            run_sql(USAGE_APP).await?;
-            let price = |input, output, cache_read, cache_write, cache_write_1h| patterm_server::usage::prices::ModelPrice { input, output, cache_read, cache_write, cache_write_1h };
-            patterm_server::usage::prices::apply(&patterm_server::usage::prices::ModelPriceCatalog {
-                refreshed_at: Some("parity".into()),
-                prices: [
-                    ("claude-opus-5-5".to_owned(), price(4.0, 20.0, 0.2, 5.0, 8.0)),
-                    ("claude-haiku-4-5".to_owned(), price(1.0, 5.0, 0.1, 1.25, 2.0)),
-                    ("gpt-6-sol".to_owned(), price(2.0, 10.0, 0.2, 2.0, 2.0)),
-                ]
-                .into(),
-                ..Default::default()
-            });
-            let usage = laravel::resolve::<patterm_server::usage::Usage>().await?;
-            let now = 1_796_299_200_000;
-            let plain = serde_json::to_value(usage.summary(7, now, false).await?)?;
-            let detail = serde_json::to_value(usage.summary(7, now, true).await?)?;
-            patterm_server::usage::prices::apply(&Default::default());
-            Ok::<_, laravel::Error>((plain, detail))
-        })
-        .await;
+    let summaries = async {
+        run_sql(
+            &server.app.db,
+            "insert into projects (id, name, path, created_at, updated_at, kind) values ('project_u', 'Usage project', '/tmp/usage-project', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+        )
+        .await?;
+        run_sql(&server.app.db, USAGE_APP).await?;
+        let price = |input, output, cache_read, cache_write, cache_write_1h| {
+            patterm_server::usage::prices::ModelPrice {
+                input,
+                output,
+                cache_read,
+                cache_write,
+                cache_write_1h,
+            }
+        };
+        patterm_server::usage::prices::apply(&patterm_server::usage::prices::ModelPriceCatalog {
+            refreshed_at: Some("parity".into()),
+            prices: [
+                ("claude-opus-5-5".to_owned(), price(4.0, 20.0, 0.2, 5.0, 8.0)),
+                (
+                    "claude-haiku-4-5".to_owned(),
+                    price(1.0, 5.0, 0.1, 1.25, 2.0),
+                ),
+                ("gpt-6-sol".to_owned(), price(2.0, 10.0, 0.2, 2.0, 2.0)),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        let now = 1_796_299_200_000;
+        let plain =
+            serde_json::to_value(server.app.usage.summary(&server.app, 7, now, false).await?)?;
+        let detail =
+            serde_json::to_value(server.app.usage.summary(&server.app, 7, now, true).await?)?;
+        patterm_server::usage::prices::apply(&Default::default());
+        Ok::<_, patterm_server::AppError>((plain, detail))
+    }
+    .await;
     patterm_server::usage::prices::apply(&Default::default());
     let (plain, detail) = summaries.expect("summaries");
     let close = |value: &serde_json::Value, expected: f64| {
@@ -5579,7 +5722,7 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         .expect("fixture root");
     let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
     let socket = server._data.path().join("mcp.sock");
-    let tools = server.app.resolve::<patterm_server::mcp::Tools>().await;
+    let tools = server.app.mcp_tools.clone();
     // The capture script's synthetic vault key, bytes 1 to 32: the secret
     // cases insert values the TypeScript vault sealed with it.
     std::fs::write(
@@ -5587,17 +5730,10 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         r#"{"version":1,"wrapped":false,"key":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="}"#,
     )
     .expect("secrets.key");
-    let mcp = server
-        .app
-        .scope(async || {
-            run_sql(&mcp_fixture(&root)).await?;
-            Ok::<_, laravel::Error>(patterm_server::mcp::McpSocket::start(
-                &socket,
-                patterm_server::mcp::Tools::clone(&tools),
-            ))
-        })
+    run_sql(&server.app.db, &mcp_fixture(&root))
         .await
-        .expect("fixture")
+        .expect("fixture");
+    let mcp = patterm_server::mcp::McpSocket::start(&socket, server.app.0.clone())
         .expect("MCP socket");
     let home = std::path::Path::new(&root).join("home");
     copy_home(
@@ -5605,33 +5741,21 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         &home,
         &root,
     );
-    let history = server
-        .app
-        .resolve::<patterm_server::history::HistoryService>()
-        .await;
     let data_dir = server._data.path().to_path_buf();
     let running = server
         .app
-        .scope(async || {
-            history
-                .start(
-                    &data_dir,
-                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
-                    false,
-                )
-                .await
-        })
+        .history
+        .start(
+            &server.app,
+            &data_dir,
+            &patterm_server::history::HistoryHome::Isolated(home.clone()),
+            false,
+        )
         .await
         .expect("history");
-    server
-        .app
-        .scope(async || {
-            running
-                .queue
-                .run_now(patterm_server::history::Action::Import(Default::default()))
-                .await
-                .map_err(laravel::Error::msg)
-        })
+    running
+        .queue
+        .run_now(patterm_server::history::Action::Import(Default::default()))
         .await
         .expect("import");
     let ids = imported_ids(&data_dir.join("history.db")).await;
@@ -5671,17 +5795,16 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
             std::fs::write(file, content).expect("fixture file");
         }
         if let Some(setup) = case["setup"].as_str() {
-            server
-                .app
-                .scope(async || {
-                    run_sql(setup).await?;
-                    // A setting changed behind the server's back, as at
-                    // start-up, which reads the figures switch.
-                    patterm_server::figures::enabled().await.map(drop)?;
-                    tools.refresh_availability().await
-                })
+            run_sql(&server.app.db, setup).await.expect("setup");
+            // A setting changed behind the server's back, as at
+            // start-up, which reads the figures switch.
+            patterm_server::figures::enabled(&server.app.db)
                 .await
-                .expect("setup");
+                .expect("figures");
+            tools
+                .refresh_availability(&server.app.db)
+                .await
+                .expect("availability");
         }
         let request = ids
             .iter()
@@ -5843,10 +5966,10 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
 /// The runtime handler still decides whether a reply may be sent.
 #[tokio::test]
 async fn mcp_catalogue_lists_discord_reply_only_for_enabled_bots() {
-    use patterm_server::mcp::{Caller, Tools};
+    use patterm_server::mcp::Caller;
 
     let server = server_with(48020, None, None).await;
-    let tools = server.app.resolve::<Tools>().await;
+    let tools = &server.app.mcp_tools;
     let caller = |role: &str, bot_id: Option<&str>| Caller {
         session_id: "session".to_owned(),
         project_id: "project".to_owned(),
@@ -5879,12 +6002,11 @@ async fn mcp_catalogue_lists_discord_reply_only_for_enabled_bots() {
             "insert into settings (key, value, updated_at) values ('bots.v1', '{{\"bots\":[{{\"id\":\"helper\",\"name\":\"Helper\",\"avatar\":{avatars},\"purview\":{{\"kind\":\"all\"}},\"discord\":{{\"enabled\":{enabled}}}}}]}}', '2026-12-01T00:00:00.000Z') on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at"
         )
     };
-    server
-        .app
-        .scope(async || {
-            run_sql(&enable(true)).await?;
-            tools.refresh_availability().await
-        })
+    run_sql(&server.app.db, &enable(true))
+        .await
+        .expect("enable Discord");
+    tools
+        .refresh_availability(&server.app.db)
         .await
         .expect("enable Discord");
 
@@ -5897,12 +6019,11 @@ async fn mcp_catalogue_lists_discord_reply_only_for_enabled_bots() {
     assert!(!listed(Some(&assistant_default)).contains(&"discord_reply"));
     assert!(!listed(Some(&orchestrator)).contains(&"discord_reply"));
 
-    server
-        .app
-        .scope(async || {
-            run_sql(&enable(false)).await?;
-            tools.refresh_availability().await
-        })
+    run_sql(&server.app.db, &enable(false))
+        .await
+        .expect("disable Discord");
+    tools
+        .refresh_availability(&server.app.db)
         .await
         .expect("disable Discord");
 
@@ -5925,24 +6046,18 @@ async fn ended_agent_output_reads_scoped_history() {
         std::fs::create_dir_all(std::path::Path::new(&root).join(project))
             .expect("project directory");
     }
-    server
-        .app
-        .scope(async || run_sql(&mcp_fixture(&root)).await)
+    run_sql(&server.app.db, &mcp_fixture(&root))
         .await
         .expect("fixture");
     // The session exists before the import with its exact native identity, so
     // the alpha transcript links canonically rather than by cwd.
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "update sessions set resume_id = 'aaaaaaaa-0000-4000-8000-000000000001'
-                 where id = 'session_child'",
-            )
-            .await
-        })
-        .await
-        .expect("session resume id");
+    run_sql(
+        &server.app.db,
+        "update sessions set resume_id = 'aaaaaaaa-0000-4000-8000-000000000001'
+         where id = 'session_child'",
+    )
+    .await
+    .expect("session resume id");
     let home = std::path::Path::new(&root).join("home");
     copy_home(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
@@ -5950,21 +6065,15 @@ async fn ended_agent_output_reads_scoped_history() {
         &root,
     );
     let data_dir = server._data.path().to_path_buf();
-    let history = server
-        .app
-        .resolve::<patterm_server::history::HistoryService>()
-        .await;
     let running = server
         .app
-        .scope(async || {
-            history
-                .start(
-                    &data_dir,
-                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
-                    false,
-                )
-                .await
-        })
+        .history
+        .start(
+            &server.app,
+            &data_dir,
+            &patterm_server::history::HistoryHome::Isolated(home.clone()),
+            false,
+        )
         .await
         .expect("history");
     running
@@ -5972,23 +6081,17 @@ async fn ended_agent_output_reads_scoped_history() {
         .run_now(patterm_server::history::Action::Import(Default::default()))
         .await
         .expect("import");
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z',
-                   updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
-                 update sessions set exited_at = '2026-12-01T05:00:00.000Z' where id = 'session_child'",
-            )
-            .await
-        })
-        .await
-        .expect("exit child");
+    run_sql(
+        &server.app.db,
+        "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z',
+           updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
+         update sessions set exited_at = '2026-12-01T05:00:00.000Z' where id = 'session_child'",
+    )
+    .await
+    .expect("exit child");
 
-    let tools = (*server.app.resolve::<patterm_server::mcp::Tools>().await).clone();
-    let caller = server
-        .app
-        .scope(async || patterm_server::mcp::Caller::resolve("identity-orch").await)
+    let tools = server.app.mcp_tools.clone();
+    let caller = patterm_server::mcp::Caller::resolve(&server.app.db, "identity-orch")
         .await
         .expect("caller");
     let caller = Arc::new(caller);
@@ -6063,21 +6166,17 @@ async fn ended_agent_output_reads_scoped_history() {
 
     // A hibernated agent has no usable host window. Its imported archive is
     // read through the same scoped output path, without waking it.
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "update processes set status = 'running', exited_at = null,
-                   updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
-                 update sessions set exited_at = null,
-                   runtime_state = json_set(coalesce(runtime_state, '{}'),
-                     '$.hibernatedAt', '2026-12-02T00:00:00.000Z')
-                 where id = 'session_child'",
-            )
-            .await
-        })
-        .await
-        .expect("hibernated child");
+    run_sql(
+        &server.app.db,
+        "update processes set status = 'running', exited_at = null,
+           updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
+         update sessions set exited_at = null,
+           runtime_state = json_set(coalesce(runtime_state, '{}'),
+             '$.hibernatedAt', '2026-12-02T00:00:00.000Z')
+         where id = 'session_child'",
+    )
+    .await
+    .expect("hibernated child");
     let hibernated = call_conversation_output(
         &server,
         &tools,
@@ -6131,38 +6230,32 @@ async fn ended_agent_output_reads_scoped_history() {
         expired.contains("cursor expired; read again without before"),
         "{expired}"
     );
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z',
-                   updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
-                 update sessions set exited_at = '2026-12-01T05:00:00.000Z',
-                   runtime_state = json_remove(runtime_state, '$.hibernatedAt')
-                 where id = 'session_child'",
-            )
-            .await
-        })
-        .await
-        .expect("restore ended child");
+    run_sql(
+        &server.app.db,
+        "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z',
+           updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
+         update sessions set exited_at = '2026-12-01T05:00:00.000Z',
+           runtime_state = json_remove(runtime_state, '$.hibernatedAt')
+         where id = 'session_child'",
+    )
+    .await
+    .expect("restore ended child");
 
     // A matching cwd is not a session identity, so this ended agent has no
     // history even though its cwd is the alpha project's.
-    server
-        .app
-        .scope(async || {
-            run_sql(&format!(
-                "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
-                   values ('process_14', 'project_alpha', null, 'agent', 'No history', 'exited', '{root}/alpha',
-                     '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, exited_at, display_name)
-                   values ('session_14', 'project_alpha', 'process_14', 'claude', 'orchestrator',
-                     '2026-12-01T01:00:00.000Z', '{root}/alpha', '2026-12-01T05:00:00.000Z', 'No history')"
-            ))
-            .await
-        })
-        .await
-        .expect("absent history process");
+    run_sql(
+        &server.app.db,
+        &format!(
+            "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
+               values ('process_14', 'project_alpha', null, 'agent', 'No history', 'exited', '{root}/alpha',
+                 '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
+             insert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, exited_at, display_name)
+               values ('session_14', 'project_alpha', 'process_14', 'claude', 'orchestrator',
+                 '2026-12-01T01:00:00.000Z', '{root}/alpha', '2026-12-01T05:00:00.000Z', 'No history')"
+        ),
+    )
+    .await
+    .expect("absent history process");
     let absent = call_conversation_output(
         &server,
         &tools,
@@ -6195,21 +6288,19 @@ async fn ended_agent_output_reads_scoped_history() {
         .next()
         .expect("beta conversation");
     let beta_native = beta.provider_conversation_id.expect("beta native id");
-    server
-        .app
-        .scope(async || {
-            run_sql(&format!(
-                "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
-                   values ('process_15', 'project_alpha', null, 'agent', 'Wrong project', 'exited', '{root}/alpha',
-                     '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at, cwd, exited_at, display_name)
-                   values ('session_15', 'project_alpha', 'process_15', 'claude', 'orchestrator', '{beta_native}',
-                     '2026-12-01T01:00:00.000Z', '{root}/alpha', '2026-12-01T05:00:00.000Z', 'Wrong project')"
-            ))
-            .await
-        })
-        .await
-        .expect("wrong-project process");
+    run_sql(
+        &server.app.db,
+        &format!(
+            "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
+               values ('process_15', 'project_alpha', null, 'agent', 'Wrong project', 'exited', '{root}/alpha',
+                 '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
+             insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at, cwd, exited_at, display_name)
+               values ('session_15', 'project_alpha', 'process_15', 'claude', 'orchestrator', '{beta_native}',
+                 '2026-12-01T01:00:00.000Z', '{root}/alpha', '2026-12-01T05:00:00.000Z', 'Wrong project')"
+        ),
+    )
+    .await
+    .expect("wrong-project process");
     let wrong = call_conversation_output(
         &server,
         &tools,
@@ -6224,20 +6315,16 @@ async fn ended_agent_output_reads_scoped_history() {
 
     // The archive fallback keeps the same owner scope: a hibernated session
     // whose native ID belongs to another project reads no archive.
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "update processes set status = 'running', exited_at = null where id = 'process_15';
-                 update sessions set exited_at = null,
-                   runtime_state = json_set(coalesce(runtime_state, '{}'),
-                     '$.hibernatedAt', '2026-12-02T00:00:00.000Z')
-                 where id = 'session_15'",
-            )
-            .await
-        })
-        .await
-        .expect("hibernated wrong-project process");
+    run_sql(
+        &server.app.db,
+        "update processes set status = 'running', exited_at = null where id = 'process_15';
+         update sessions set exited_at = null,
+           runtime_state = json_set(coalesce(runtime_state, '{}'),
+             '$.hibernatedAt', '2026-12-02T00:00:00.000Z')
+         where id = 'session_15'",
+    )
+    .await
+    .expect("hibernated wrong-project process");
     let wrong_hibernated = call_conversation_output(
         &server,
         &tools,
@@ -6248,20 +6335,16 @@ async fn ended_agent_output_reads_scoped_history() {
     assert_eq!(wrong_hibernated["conversation_id"], json!(null));
     assert_eq!(wrong_hibernated["messages"], json!([]));
     assert_eq!(wrong_hibernated["sources"], json!([]));
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z'
-                   where id = 'process_15';
-                 update sessions set exited_at = '2026-12-01T05:00:00.000Z',
-                   runtime_state = json_remove(runtime_state, '$.hibernatedAt')
-                 where id = 'session_15'",
-            )
-            .await
-        })
-        .await
-        .expect("restore wrong-project process");
+    run_sql(
+        &server.app.db,
+        "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z'
+           where id = 'process_15';
+         update sessions set exited_at = '2026-12-01T05:00:00.000Z',
+           runtime_state = json_remove(runtime_state, '$.hibernatedAt')
+         where id = 'session_15'",
+    )
+    .await
+    .expect("restore wrong-project process");
 
     // A relink between the first page and an older page must fail closed, not
     // read the other project's prose through the pinned conversation ID. Fill
@@ -6325,20 +6408,18 @@ async fn ended_agent_output_reads_scoped_history() {
         .expect("next_before")
         .to_owned();
     {
-        use laravel::db::sqlx::Connection as _;
-        let mut history_db = laravel::db::sqlx::SqliteConnection::connect(&format!(
+        use sqlx::Connection as _;
+        let mut history_db = sqlx::SqliteConnection::connect(&format!(
             "sqlite://{}",
             data_dir.join("history.db").display()
         ))
         .await
         .expect("history.db");
-        laravel::db::sqlx::query(
-            "update conversations set project_id = 'project_beta' where id = ?",
-        )
-        .bind(&conversation_id)
-        .execute(&mut history_db)
-        .await
-        .expect("relink conversation");
+        sqlx::query("update conversations set project_id = 'project_beta' where id = ?")
+            .bind(&conversation_id)
+            .execute(&mut history_db)
+            .await
+            .expect("relink conversation");
         history_db.close().await.expect("close history.db");
     }
     let relinked = call_conversation_output_result(
@@ -6359,53 +6440,45 @@ async fn ended_agent_output_reads_scoped_history() {
     // A batch-boundary archive cursor is anchored to its archive row. The
     // same archive continues; another project's transcript expires it.
     {
-        use laravel::db::sqlx::Connection as _;
-        let mut history_db = laravel::db::sqlx::SqliteConnection::connect(&format!(
+        use sqlx::Connection as _;
+        let mut history_db = sqlx::SqliteConnection::connect(&format!(
             "sqlite://{}",
             data_dir.join("history.db").display()
         ))
         .await
         .expect("history.db");
-        laravel::db::sqlx::query(
-            "update conversations set project_id = 'project_alpha' where id = ?",
-        )
-        .bind(&conversation_id)
-        .execute(&mut history_db)
-        .await
-        .expect("restore the alpha conversation");
+        sqlx::query("update conversations set project_id = 'project_alpha' where id = ?")
+            .bind(&conversation_id)
+            .execute(&mut history_db)
+            .await
+            .expect("restore the alpha conversation");
         history_db.close().await.expect("close history.db");
     }
-    server
-        .app
-        .scope(async || {
-            run_sql(&format!(
-                "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
-                   values ('process_16', 'project_alpha', null, 'agent', 'Exact native', 'exited', '{root}/alpha',
-                     '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at, cwd, exited_at, display_name)
-                   values ('session_16', 'project_alpha', 'process_16', 'claude', 'orchestrator',
-                     'aaaaaaaa-0000-4000-8000-000000000001', '2026-12-01T01:00:00.000Z',
-                     '{root}/alpha', '2026-12-01T05:00:00.000Z', 'Exact native')"
-            ))
-            .await
-        })
-        .await
-        .expect("second exact process");
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "update processes set status = 'running', exited_at = null
-                   where id in ('process_11', 'process_15', 'process_16');
-                 update sessions set exited_at = null,
-                   runtime_state = json_set(coalesce(runtime_state, '{}'),
-                     '$.hibernatedAt', '2026-12-02T00:00:00.000Z')
-                 where id in ('session_child', 'session_15', 'session_16')",
-            )
-            .await
-        })
-        .await
-        .expect("hibernated boundary processes");
+    run_sql(
+        &server.app.db,
+        &format!(
+            "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
+               values ('process_16', 'project_alpha', null, 'agent', 'Exact native', 'exited', '{root}/alpha',
+                 '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
+             insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at, cwd, exited_at, display_name)
+               values ('session_16', 'project_alpha', 'process_16', 'claude', 'orchestrator',
+                 'aaaaaaaa-0000-4000-8000-000000000001', '2026-12-01T01:00:00.000Z',
+                 '{root}/alpha', '2026-12-01T05:00:00.000Z', 'Exact native')"
+        ),
+    )
+    .await
+    .expect("second exact process");
+    run_sql(
+        &server.app.db,
+        "update processes set status = 'running', exited_at = null
+           where id in ('process_11', 'process_15', 'process_16');
+         update sessions set exited_at = null,
+           runtime_state = json_set(coalesce(runtime_state, '{}'),
+             '$.hibernatedAt', '2026-12-02T00:00:00.000Z')
+         where id in ('session_child', 'session_15', 'session_16')",
+    )
+    .await
+    .expect("hibernated boundary processes");
     let boundary_page = call_conversation_output(
         &server,
         &tools,
@@ -6444,20 +6517,16 @@ async fn ended_agent_output_reads_scoped_history() {
         wrong_boundary.contains("cursor expired; read again without before"),
         "{wrong_boundary}"
     );
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z'
-                   where id in ('process_11', 'process_15', 'process_16');
-                 update sessions set exited_at = '2026-12-01T05:00:00.000Z',
-                   runtime_state = json_remove(runtime_state, '$.hibernatedAt')
-                 where id in ('session_child', 'session_15', 'session_16')",
-            )
-            .await
-        })
-        .await
-        .expect("restore boundary processes");
+    run_sql(
+        &server.app.db,
+        "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z'
+           where id in ('process_11', 'process_15', 'process_16');
+         update sessions set exited_at = '2026-12-01T05:00:00.000Z',
+           runtime_state = json_remove(runtime_state, '$.hibernatedAt')
+         where id in ('session_child', 'session_15', 'session_16')",
+    )
+    .await
+    .expect("restore boundary processes");
 
     running.stop().await;
 }
@@ -6477,24 +6546,18 @@ async fn output_requires_exact_native_not_cwd_session_link() {
         std::fs::create_dir_all(std::path::Path::new(&root).join(project))
             .expect("project directory");
     }
-    server
-        .app
-        .scope(async || run_sql(&mcp_fixture(&root)).await)
+    run_sql(&server.app.db, &mcp_fixture(&root))
         .await
         .expect("fixture");
     // The session exists before the import but names a different native
     // thread, so the alpha transcript is linked to it only by cwd.
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "update sessions set resume_id = 'dddddddd-0000-4000-8000-000000000099'
-                 where id = 'session_child'",
-            )
-            .await
-        })
-        .await
-        .expect("wrong native id");
+    run_sql(
+        &server.app.db,
+        "update sessions set resume_id = 'dddddddd-0000-4000-8000-000000000099'
+         where id = 'session_child'",
+    )
+    .await
+    .expect("wrong native id");
     let home = std::path::Path::new(&root).join("home");
     copy_home(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
@@ -6502,21 +6565,15 @@ async fn output_requires_exact_native_not_cwd_session_link() {
         &root,
     );
     let data_dir = server._data.path().to_path_buf();
-    let history = server
-        .app
-        .resolve::<patterm_server::history::HistoryService>()
-        .await;
     let running = server
         .app
-        .scope(async || {
-            history
-                .start(
-                    &data_dir,
-                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
-                    false,
-                )
-                .await
-        })
+        .history
+        .start(
+            &server.app,
+            &data_dir,
+            &patterm_server::history::HistoryHome::Isolated(home.clone()),
+            false,
+        )
         .await
         .expect("history");
     running
@@ -6552,31 +6609,25 @@ async fn output_requires_exact_native_not_cwd_session_link() {
         Some("matched session cwd"),
         "the persisted mapping is cwd-derived, not native"
     );
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                &"update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z',
-                   updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
-                 update sessions set exited_at = '2026-12-01T05:00:00.000Z' where id = 'session_child';
-                 insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
-                   values ('process_16', 'project_alpha', null, 'agent', 'Exact native', 'exited', '<root>/alpha',
-                     '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at, cwd, exited_at, display_name)
-                   values ('session_16', 'project_alpha', 'process_16', 'claude', 'orchestrator',
-                     'aaaaaaaa-0000-4000-8000-000000000001', '2026-12-01T01:00:00.000Z',
-                     '<root>/alpha', '2026-12-01T05:00:00.000Z', 'Exact native')"
-                    .replace("<root>", &root),
-            )
-            .await
-        })
-        .await
-        .expect("exit and add exact process");
+    run_sql(
+        &server.app.db,
+        &"update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z',
+           updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
+         update sessions set exited_at = '2026-12-01T05:00:00.000Z' where id = 'session_child';
+         insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
+           values ('process_16', 'project_alpha', null, 'agent', 'Exact native', 'exited', '<root>/alpha',
+             '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at, cwd, exited_at, display_name)
+           values ('session_16', 'project_alpha', 'process_16', 'claude', 'orchestrator',
+             'aaaaaaaa-0000-4000-8000-000000000001', '2026-12-01T01:00:00.000Z',
+             '<root>/alpha', '2026-12-01T05:00:00.000Z', 'Exact native')"
+            .replace("<root>", &root),
+    )
+    .await
+    .expect("exit and add exact process");
 
-    let tools = (*server.app.resolve::<patterm_server::mcp::Tools>().await).clone();
-    let caller = server
-        .app
-        .scope(async || patterm_server::mcp::Caller::resolve("identity-orch").await)
+    let tools = server.app.mcp_tools.clone();
+    let caller = patterm_server::mcp::Caller::resolve(&server.app.db, "identity-orch")
         .await
         .expect("caller");
     let caller = Arc::new(caller);
@@ -6622,9 +6673,7 @@ async fn imported_conversations_resume_in_their_project_only() {
         std::fs::create_dir_all(std::path::Path::new(&root).join(project))
             .expect("project directory");
     }
-    server
-        .app
-        .scope(async || run_sql(&mcp_fixture(&root)).await)
+    run_sql(&server.app.db, &mcp_fixture(&root))
         .await
         .expect("fixture");
     let home = std::path::Path::new(&root).join("home");
@@ -6634,32 +6683,20 @@ async fn imported_conversations_resume_in_their_project_only() {
         &root,
     );
     let data_dir = server._data.path().to_path_buf();
-    let history = server
-        .app
-        .resolve::<patterm_server::history::HistoryService>()
-        .await;
     let running = server
         .app
-        .scope(async || {
-            history
-                .start(
-                    &data_dir,
-                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
-                    false,
-                )
-                .await
-        })
+        .history
+        .start(
+            &server.app,
+            &data_dir,
+            &patterm_server::history::HistoryHome::Isolated(home.clone()),
+            false,
+        )
         .await
         .expect("history");
-    server
-        .app
-        .scope(async || {
-            running
-                .queue
-                .run_now(patterm_server::history::Action::Import(Default::default()))
-                .await
-                .map_err(laravel::Error::msg)
-        })
+    running
+        .queue
+        .run_now(patterm_server::history::Action::Import(Default::default()))
         .await
         .expect("import");
     let alpha = running
@@ -6697,22 +6734,20 @@ async fn imported_conversations_resume_in_their_project_only() {
         .find(|conversation| conversation.provider == "claude")
         .expect("the beta transcript");
 
-    let outside = server
-        .app
-        .scope(async || {
-            patterm_server::agents::resume::resume(patterm_server::agents::resume::Conversation {
-                conversation_id: alpha.id.clone(),
-                project_id: "project_beta".to_owned(),
-                actor_id: None,
-                parent_process_id: None,
-                name: None,
-                initial_prompt: None,
-                replace_process_id: None,
-            })
-            .await
-        })
-        .await
-        .expect_err("a conversation outside the project is refused");
+    let outside = patterm_server::agents::resume::resume(
+        &server.app,
+        patterm_server::agents::resume::Conversation {
+            conversation_id: alpha.id.clone(),
+            project_id: "project_beta".to_owned(),
+            actor_id: None,
+            parent_process_id: None,
+            name: None,
+            initial_prompt: None,
+            replace_process_id: None,
+        },
+    )
+    .await
+    .expect_err("a conversation outside the project is refused");
     assert!(
         outside
             .to_string()
@@ -6720,22 +6755,20 @@ async fn imported_conversations_resume_in_their_project_only() {
         "{outside}"
     );
 
-    let unknown = server
-        .app
-        .scope(async || {
-            patterm_server::agents::resume::resume(patterm_server::agents::resume::Conversation {
-                conversation_id: "conversation_missing".to_owned(),
-                project_id: "project_alpha".to_owned(),
-                actor_id: None,
-                parent_process_id: None,
-                name: None,
-                initial_prompt: None,
-                replace_process_id: None,
-            })
-            .await
-        })
-        .await
-        .expect_err("an unknown conversation is refused");
+    let unknown = patterm_server::agents::resume::resume(
+        &server.app,
+        patterm_server::agents::resume::Conversation {
+            conversation_id: "conversation_missing".to_owned(),
+            project_id: "project_alpha".to_owned(),
+            actor_id: None,
+            parent_process_id: None,
+            name: None,
+            initial_prompt: None,
+            replace_process_id: None,
+        },
+    )
+    .await
+    .expect_err("an unknown conversation is refused");
     assert!(
         unknown
             .to_string()
@@ -6774,21 +6807,18 @@ async fn imported_conversations_resume_in_their_project_only() {
     assert_eq!(body["message"], json!("harness not available: claude"));
 
     // An agent resumes only a conversation linked to its own project.
-    let resolved = server.app.resolve::<patterm_server::mcp::Tools>().await;
-    let tools = (*resolved).clone();
+    let tools = server.app.mcp_tools.clone();
     let tool = tools.get("spawn_agent").expect("spawn_agent");
-    let caller = server
-        .app
-        .scope(async || patterm_server::mcp::Caller::resolve("identity-orch").await)
+    let caller = patterm_server::mcp::Caller::resolve(&server.app.db, "identity-orch")
         .await
         .expect("caller");
     let call = patterm_server::mcp::Call {
+        app: server.app.0.clone(),
         caller: std::sync::Arc::new(caller),
         tools: tools.clone(),
     };
-    let error = server
-        .app
-        .scope(async || tool.run(call, json!({ "conversation_id": beta.id })).await)
+    let error = tool
+        .run(call, json!({ "conversation_id": beta.id }))
         .await
         .expect_err("a conversation outside the caller project is refused");
     assert!(
@@ -6813,9 +6843,7 @@ async fn a_settled_turn_flushes_its_provider_into_history() {
         std::fs::create_dir_all(std::path::Path::new(&root).join(project))
             .expect("project directory");
     }
-    server
-        .app
-        .scope(async || run_sql(&mcp_fixture(&root)).await)
+    run_sql(&server.app.db, &mcp_fixture(&root))
         .await
         .expect("fixture");
     let home = std::path::Path::new(&root).join("home");
@@ -6832,21 +6860,15 @@ async fn a_settled_turn_flushes_its_provider_into_history() {
     )
     .expect("transcript");
     let data_dir = server._data.path().to_path_buf();
-    let history = server
-        .app
-        .resolve::<patterm_server::history::HistoryService>()
-        .await;
     let running = server
         .app
-        .scope(async || {
-            history
-                .start(
-                    &data_dir,
-                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
-                    false,
-                )
-                .await
-        })
+        .history
+        .start(
+            &server.app,
+            &data_dir,
+            &patterm_server::history::HistoryHome::Isolated(home.clone()),
+            false,
+        )
         .await
         .expect("history");
     // The watcher's debounce keeps the turn out of history on its own.
@@ -6861,21 +6883,17 @@ async fn a_settled_turn_flushes_its_provider_into_history() {
         before.conversations.is_empty(),
         "nothing imported before the checkpoint"
     );
-    server
-        .app
-        .scope(async || {
-            patterm_server::events::ActivityChanged {
-                process_id: "process_11".to_owned(),
-                previous: "working".to_owned(),
-                activity: "idle".to_owned(),
-                snapshot: false,
-                preserve_attention: false,
-            }
-            .dispatch()
-            .await
-        })
-        .await
-        .expect("activity");
+    patterm_server::events::dispatch(
+        &server.app,
+        patterm_server::events::ActivityChanged {
+            process_id: "process_11".to_owned(),
+            previous: "working".to_owned(),
+            activity: "idle".to_owned(),
+            snapshot: false,
+            preserve_attention: false,
+        },
+    )
+    .await;
     let mut imported = false;
     for _ in 0..100 {
         let list = running
@@ -6910,31 +6928,25 @@ async fn a_relayed_history_request_terminates_at_the_receiving_router() {
         std::fs::create_dir_all(std::path::Path::new(&root).join(project))
             .expect("project directory");
     }
-    server
-        .app
-        .scope(async || run_sql(&mcp_fixture(&root)).await)
+    run_sql(&server.app.db, &mcp_fixture(&root))
         .await
         .expect("fixture");
     // Both hosts keep the link. Without the Relayed guard the receiving host
     // would pick this peer for the unqualified resumable read.
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "insert into paired_hosts
-                   (host_id, name, url, credential, show_agents, created_at, updated_at)
-                 values
-                   ('host_a', 'workstation', 'http://127.0.0.1:9', x'00', 1,
-                    '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-                 insert into project_links
-                   (host_id, project_id, remote_project_id, remote_project_name, created_at)
-                 values
-                   ('host_a', 'project_alpha', 'project_local', 'Local', '2026-12-01T00:00:00.000Z');",
-            )
-            .await
-        })
-        .await
-        .expect("linked state");
+    run_sql(
+        &server.app.db,
+        "insert into paired_hosts
+           (host_id, name, url, credential, show_agents, created_at, updated_at)
+         values
+           ('host_a', 'workstation', 'http://127.0.0.1:9', x'00', 1,
+            '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into project_links
+           (host_id, project_id, remote_project_id, remote_project_name, created_at)
+         values
+           ('host_a', 'project_alpha', 'project_local', 'Local', '2026-12-01T00:00:00.000Z');",
+    )
+    .await
+    .expect("linked state");
     let home = std::path::Path::new(&root).join("home");
     copy_home(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
@@ -6958,105 +6970,69 @@ async fn a_relayed_history_request_terminates_at_the_receiving_router() {
         .expect("append image");
     }
     let data_dir = server._data.path().to_path_buf();
-    let history = server
-        .app
-        .resolve::<patterm_server::history::HistoryService>()
-        .await;
     let running = server
         .app
-        .scope(async || {
-            history
-                .start(
-                    &data_dir,
-                    &patterm_server::history::HistoryHome::Isolated(home.clone()),
-                    false,
-                )
-                .await
-        })
+        .history
+        .start(
+            &server.app,
+            &data_dir,
+            &patterm_server::history::HistoryHome::Isolated(home.clone()),
+            false,
+        )
         .await
         .expect("history");
-    server
-        .app
-        .scope(async || {
-            running
-                .queue
-                .run_now(patterm_server::history::Action::Import(Default::default()))
-                .await
-                .map_err(laravel::Error::msg)
-        })
+    running
+        .queue
+        .run_now(patterm_server::history::Action::Import(Default::default()))
         .await
         .expect("import");
     let routes = server.app.clone().into_router();
-    let sockets = server
-        .app
-        .resolve::<patterm_server::socket::Sockets>()
-        .await;
-    let peers = server.app.resolve::<patterm_server::pairing::Peers>().await;
-    patterm_server::relay::start(
-        &peers,
-        patterm_server::socket::Sockets::clone(&sockets),
-        routes,
-    );
+    patterm_server::relay::start(&server.app.peers, server.app.sockets.clone(), routes);
     let caller = patterm_server::pairing::PeerCaller {
         host_id: "host_a".to_owned(),
         name: "workstation".to_owned(),
         generation: 1,
     };
-    let list = server
-        .app
-        .scope(async || {
-            patterm_server::relay::serve::api(
-                &peers,
-                &caller,
-                json!({
-                    "method": "GET",
-                    "path": "/api/projects/project_alpha/history",
-                    "query": { "provider": "codex", "resumable": "true", "limit": "30", "offset": "0" }
-                }),
-            )
-            .await
-        })
-        .await
-        .expect("the receiving local list runs");
+    let list = patterm_server::relay::serve::api(
+        &server.app,
+        &caller,
+        json!({
+            "method": "GET",
+            "path": "/api/projects/project_alpha/history",
+            "query": { "provider": "codex", "resumable": "true", "limit": "30", "offset": "0" }
+        }),
+    )
+    .await
+    .expect("the receiving local list runs");
     assert!(
         list["conversations"]
             .as_array()
             .is_some_and(|rows| !rows.is_empty()),
         "{list}"
     );
-    let search = server
-        .app
-        .scope(async || {
-            patterm_server::relay::serve::api(
-                &peers,
-                &caller,
-                json!({
-                    "method": "GET",
-                    "path": "/api/projects/project_alpha/history/search",
-                    "query": { "query": "invoices", "provider": "codex", "resumable": "true", "limit": "30" }
-                }),
-            )
-            .await
-        })
-        .await
-        .expect("the receiving local search runs");
+    let search = patterm_server::relay::serve::api(
+        &server.app,
+        &caller,
+        json!({
+            "method": "GET",
+            "path": "/api/projects/project_alpha/history/search",
+            "query": { "query": "invoices", "provider": "codex", "resumable": "true", "limit": "30" }
+        }),
+    )
+    .await
+    .expect("the receiving local search runs");
     assert!(search["conversations"].is_array(), "{search}");
-    let families = server
-        .app
-        .scope(async || {
-            patterm_server::relay::serve::api(
-                &peers,
-                &caller,
-                json!({
-                    "method": "GET",
-                    "path": "/api/projects/project_alpha/history/families",
-                    "query": { "provider": "codex", "limit": "40", "offset": "0" }
-                }),
-            )
-            .await
-        })
-        .await
-        .expect("the receiving local families run");
+    let families = patterm_server::relay::serve::api(
+        &server.app,
+        &caller,
+        json!({
+            "method": "GET",
+            "path": "/api/projects/project_alpha/history/families",
+            "query": { "provider": "codex", "limit": "40", "offset": "0" }
+        }),
+    )
+    .await
+    .expect("the receiving local families run");
     assert!(
         families["conversations"]
             .as_array()
@@ -7066,81 +7042,61 @@ async fn a_relayed_history_request_terminates_at_the_receiving_router() {
     let conversation_id = list["conversations"][0]["id"]
         .as_str()
         .expect("a conversation id");
-    let conversation = server
-        .app
-        .scope(async || {
-            patterm_server::relay::serve::api(
-                &peers,
-                &caller,
-                json!({
-                    "method": "GET",
-                    "path": format!("/api/history/conversations/{conversation_id}"),
-                    "query": { "limit": "20", "offset": "0" }
-                }),
-            )
-            .await
-        })
-        .await
-        .expect("the receiving local conversation runs");
+    let conversation = patterm_server::relay::serve::api(
+        &server.app,
+        &caller,
+        json!({
+            "method": "GET",
+            "path": format!("/api/history/conversations/{conversation_id}"),
+            "query": { "limit": "20", "offset": "0" }
+        }),
+    )
+    .await
+    .expect("the receiving local conversation runs");
     assert_eq!(conversation["conversation"]["id"], conversation_id);
     assert!(conversation["messages"].is_array(), "{conversation}");
-    let media = server
-        .app
-        .scope(async || {
-            patterm_server::relay::serve::api(
-                &peers,
-                &caller,
-                json!({
-                    "method": "GET",
-                    "path": "/api/projects/project_alpha/media",
-                    "query": { "limit": "48", "offset": "0" }
-                }),
-            )
-            .await
-        })
-        .await
-        .expect("the receiving local media list runs");
+    let media = patterm_server::relay::serve::api(
+        &server.app,
+        &caller,
+        json!({
+            "method": "GET",
+            "path": "/api/projects/project_alpha/media",
+            "query": { "limit": "48", "offset": "0" }
+        }),
+    )
+    .await
+    .expect("the receiving local media list runs");
     assert!(
         !media["items"].as_array().expect("media items").is_empty(),
         "{media}"
     );
     let media_hash = media["items"][0]["sha256"].as_str().expect("a media hash");
-    let media_data = server
-        .app
-        .scope(async || {
-            patterm_server::relay::serve::api(
-                &peers,
-                &caller,
-                json!({
-                    "method": "GET",
-                    "path": format!("/api/projects/project_alpha/media/{media_hash}")
-                }),
-            )
-            .await
-        })
-        .await
-        .expect("the receiving local media bytes run");
+    let media_data = patterm_server::relay::serve::api(
+        &server.app,
+        &caller,
+        json!({
+            "method": "GET",
+            "path": format!("/api/projects/project_alpha/media/{media_hash}")
+        }),
+    )
+    .await
+    .expect("the receiving local media bytes run");
     assert_eq!(media_data["mime"], "image/png");
     assert!(!media_data["data"].as_str().unwrap_or_default().is_empty());
     let anchor = conversation["messages"][0]["id"]
         .as_str()
         .expect("a message id");
-    let anchored = server
-        .app
-        .scope(async || {
-            patterm_server::relay::serve::api(
-                &peers,
-                &caller,
-                json!({
-                    "method": "GET",
-                    "path": format!("/api/history/conversations/{conversation_id}"),
-                    "query": { "anchor_message_id": anchor, "limit": "20", "offset": "0" }
-                }),
-            )
-            .await
-        })
-        .await
-        .expect("the receiving anchored conversation runs");
+    let anchored = patterm_server::relay::serve::api(
+        &server.app,
+        &caller,
+        json!({
+            "method": "GET",
+            "path": format!("/api/history/conversations/{conversation_id}"),
+            "query": { "anchor_message_id": anchor, "limit": "20", "offset": "0" }
+        }),
+    )
+    .await
+    .expect("the receiving anchored conversation runs");
     assert!(
         anchored["messages"]
             .as_array()
@@ -7190,11 +7146,8 @@ async fn presence_tracks_the_socket_while_ordered_work_drains() {
     let port = listener.local_addr().expect("address").port();
     let origin = format!("http://127.0.0.1:{port}");
     let server = server_with(port, None, Some(operations)).await;
-    let presence = server
-        .app
-        .resolve::<patterm_server::push::presence::Presence>()
-        .await;
-    let sockets = server.app.resolve::<Sockets>().await;
+    let presence = &server.app.presence;
+    let sockets = &server.app.sockets;
     let router = server.app.clone().into_router();
     tokio::spawn(async move {
         axum::serve(
@@ -7210,13 +7163,13 @@ async fn presence_tracks_the_socket_while_ordered_work_drains() {
         client.call(PRESENCE, state(true)).await["result"]["ok"],
         true
     );
-    assert!(presence.present(&sockets));
+    assert!(presence.present(sockets));
 
     client.send("hold", json!({})).await;
     started.notified().await;
     let blur = client.send(PRESENCE, state(false)).await;
     assert_eq!(ids(&client.replies(1).await), [blur]);
-    assert!(!presence.present(&sockets));
+    assert!(!presence.present(sockets));
     assert_eq!(
         client.call(PRESENCE, state(true)).await["result"]["ok"],
         true
@@ -7229,7 +7182,7 @@ async fn presence_tracks_the_socket_while_ordered_work_drains() {
         .await
         .expect("close");
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while presence.present(&sockets) {
+        while presence.present(sockets) {
             tokio::task::yield_now().await;
         }
     })
@@ -7274,26 +7227,22 @@ async fn push_subscriptions_round_trip() {
     assert_eq!(listed, json!([replacement]));
 
     let id = first["id"].as_str().expect("subscription ID");
-    app.scope(async || {
-        let sealed: Vec<u8> = laravel::db::connection(database::APP)?
-            .query("select auth from push_subscriptions where id = ?")
-            .bind(id)
-            .scalar()
-            .await?
-            .expect("stored subscription");
+    {
+        let sealed: Vec<u8> =
+            sqlx::query_scalar("select auth from push_subscriptions where id = ?")
+                .bind(id)
+                .fetch_one(app.db.read())
+                .await
+                .expect("stored subscription");
         assert_ne!(sealed, auth.as_bytes());
-        let secrets = laravel::resolve::<patterm_server::secrets::Secrets>().await?;
         assert_eq!(
-            secrets
+            app.secrets
                 .vault()
                 .open_field("push_subscriptions", id, "auth", &sealed)
                 .expect("open fixture auth"),
             auth
         );
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("sealed subscription");
+    }
 
     for removed in [true, false] {
         app.delete("/api/push/subscriptions")
@@ -7318,18 +7267,10 @@ async fn notifications_round_trip() {
     let root = server._data.path().join("fixture");
     let root = root.to_str().expect("UTF-8 path").to_owned();
     let socket = server._data.path().join("mcp.sock");
-    let tools = app.resolve::<patterm_server::mcp::Tools>().await;
-    let mcp = app
-        .scope(async || {
-            run_sql(&mcp_fixture(&root)).await?;
-            Ok::<_, laravel::Error>(patterm_server::mcp::McpSocket::start(
-                &socket,
-                patterm_server::mcp::Tools::clone(&tools),
-            ))
-        })
+    run_sql(&app.db, &mcp_fixture(&root))
         .await
-        .expect("fixture")
-        .expect("MCP socket");
+        .expect("fixture");
+    let mcp = patterm_server::mcp::McpSocket::start(&socket, app.0.clone()).expect("MCP socket");
     let call = |identity: &str, tool: &str, args: serde_json::Value| {
         let request = json!({ "tool": tool, "identity": identity, "args": args });
         let socket = socket.clone();
@@ -7475,19 +7416,17 @@ async fn notifications_round_trip() {
     // A turn: work after idle starts it, and idle ends it with a notice,
     // or with the close request the agent made meanwhile.
     let activity = |previous: &'static str, activity: &'static str| async move {
-        app.scope(async || {
+        patterm_server::events::dispatch(
+            app,
             patterm_server::events::ActivityChanged {
                 process_id: "process_10".to_owned(),
                 previous: previous.to_owned(),
                 activity: activity.to_owned(),
                 snapshot: false,
                 preserve_attention: false,
-            }
-            .dispatch()
-            .await
-        })
-        .await
-        .expect("activity");
+            },
+        )
+        .await;
     };
     activity("idle", "working").await;
     let status = call("identity-orch", "get_project_status", json!({})).await;
@@ -7571,17 +7510,8 @@ async fn notifications_round_trip() {
     )
     .await
     .assert_status(422);
-    let started = app
-        .scope(async || {
-            let terminals = laravel::resolve::<patterm_server::terminals::Terminals>().await?;
-            patterm_server::agents::new_session::new_session(
-                &terminals,
-                "process_12",
-                "project_alpha",
-            )
-            .await
-        })
-        .await;
+    let started =
+        patterm_server::agents::new_session::new_session(app, "process_12", "project_alpha").await;
     let error = started.err().map(|error| error.to_string());
     assert_eq!(
         error.as_deref(),
@@ -7592,7 +7522,7 @@ async fn notifications_round_trip() {
 
 /// The browser reads back what `html_render` stored: the page, its image,
 /// its video and the template pages it may draw.
-async fn figures_read_back(app: &Application, rendered: &serde_json::Value) {
+async fn figures_read_back(app: &TestApp, rendered: &serde_json::Value) {
     // The MCP test's server listens on 48018.
     let get = |path: String| app.get(path).header("host", "127.0.0.1:48018");
     let sha256 = rendered["sha256"].as_str().expect("sha256");
@@ -7778,19 +7708,13 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
 
     // Timers: a reminder with the default message. The owner is a real
     // process row so the registration guard accepts it.
-    let timer_project = project.clone();
-    app.scope(async || {
-        laravel::db::connection(database::APP)?
-            .query(
-                "insert into processes (id, project_id, kind, name, status, created_at, updated_at)
-                 values ('process_1', ?, 'command', 'shell', 'closed',
-                   '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
-            )
-            .bind(&timer_project)
-            .statement()
-            .await?;
-        Ok::<_, laravel::Error>(())
-    })
+    sqlx::query(
+        "insert into processes (id, project_id, kind, name, status, created_at, updated_at)
+         values ('process_1', ?, 'command', 'shell', 'closed',
+           '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+    )
+    .bind(&project)
+    .execute(app.db.write())
     .await
     .expect("the timer owner process");
     send(
@@ -7866,15 +7790,15 @@ async fn agent_files_search_and_resolve_prompt_files() {
     std::os::unix::fs::symlink(folders.path().join("outside.txt"), root.join("escape.txt"))
         .expect("link");
     let cwd = root.to_str().expect("UTF-8").to_owned();
-    app.scope(async || {
-        run_sql(&format!(
+    run_sql(
+        &app.db,
+        &format!(
             "insert into processes (id, project_id, kind, name, status, cwd, created_at, updated_at) values
                ('process_files', 'project_personal', 'agent', 'Agent', 'running', '{cwd}', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
              insert into sessions (id, project_id, process_id, harness, session_role, started_at, mcp_identity, display_name) values
                ('session_files', 'project_personal', 'process_files', 'claude', 'orchestrator', '2026-12-01T00:00:00.000Z', 'identity-files', 'Agent')"
-        ))
-        .await
-    })
+        ),
+    )
     .await
     .expect("fixture");
 
@@ -7934,17 +7858,14 @@ async fn agent_files_search_and_resolve_prompt_files() {
             .map(|path| (*path).to_owned())
             .collect::<Vec<_>>()
     };
-    let (references, attachments) = app
-        .scope(async || {
-            resolve(
-                "process_files",
-                &refs(&["src/main.rs", "src/", "src/main.rs"]),
-                &[attachment(&stored)],
-            )
-            .await
-        })
-        .await
-        .expect("resolved");
+    let (references, attachments) = resolve(
+        app,
+        "process_files",
+        &refs(&["src/main.rs", "src/", "src/main.rs"]),
+        &[attachment(&stored)],
+    )
+    .await
+    .expect("resolved");
     let real = std::fs::canonicalize(&root).expect("real");
     assert_eq!(references.len(), 2);
     assert_eq!(references[0].relative_path, "src/main.rs");
@@ -7958,11 +7879,14 @@ async fn agent_files_search_and_resolve_prompt_files() {
     assert_eq!(attachments[0].mime, "text/plain");
     assert_eq!(attachments[0].size, 6);
 
-    let refused = |references: Vec<String>, attachments: Vec<AgentAttachment>| async move {
-        app.scope(async || resolve("process_files", &references, &attachments).await)
-            .await
-            .expect_err("refused")
-            .to_string()
+    let refused = |references: Vec<String>, attachments: Vec<AgentAttachment>| {
+        let app = app.0.clone();
+        async move {
+            resolve(&app, "process_files", &references, &attachments)
+                .await
+                .expect_err("refused")
+                .to_string()
+        }
     };
     for (reference, message) in [
         (
@@ -8104,8 +8028,9 @@ async fn routines_round_trip() {
 
     // The sweep settles runs whose agent never started or has ended, and
     // leaves a live one alone.
-    app.scope(async || {
-        run_sql(&format!(
+    run_sql(
+        &app.db,
+        &format!(
             "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
                ('process_gone', 'project_personal', 'agent', 'Gone', 'exited', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
                ('process_done', 'project_personal', 'agent', 'Done', 'exited', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
@@ -8115,15 +8040,11 @@ async fn routines_round_trip() {
                ('run_gone', '{routine}', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z', null, 'process_gone', 'running', null, '2026-12-01T02:00:00.000Z'),
                ('run_done', '{routine}', '2026-12-01T03:00:00.000Z', '2026-12-01T03:00:00.000Z', '2026-12-01T03:05:00.000Z', 'process_done', 'reported', 'completed', '2026-12-01T03:00:00.000Z'),
                ('run_live', '{routine}', '2026-12-01T04:00:00.000Z', '2026-12-01T04:00:00.000Z', null, 'process_live', 'running', null, '2026-12-01T04:00:00.000Z')"
-        ))
-        .await?;
-        laravel::resolve::<patterm_server::routines::Routines>()
-            .await?
-            .sweep()
-            .await
-    })
+        ),
+    )
     .await
-    .expect("sweep");
+    .expect("fixture");
+    app.routines.sweep(app).await.expect("sweep");
     let swept: serde_json::Value = get(&format!("/api/routines/{routine}/runs"))
         .await
         .assert_ok()
@@ -8175,19 +8096,17 @@ async fn routines_round_trip() {
         )
     };
     let runs_in = |project: &'static str| async move {
-        app.scope(async || {
-            laravel::db::connection(patterm_server::database::APP_READ)?
-                .query("select count(*) from routine_runs where project_id = ?")
+        let count: i64 =
+            sqlx::query_scalar("select count(*) from routine_runs where project_id = ?")
                 .bind(project)
-                .scalar::<i64>()
+                .fetch_one(app.db.read())
                 .await
-        })
-        .await
-        .expect("runs")
-        .unwrap_or(0)
+                .expect("runs");
+        count
     };
-    app.scope(async || {
-        run_sql(&format!(
+    run_sql(
+        &app.db,
+        &format!(
             "insert into projects (id, name, path, created_at, updated_at) values
                ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
                ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
@@ -8197,22 +8116,12 @@ async fn routines_round_trip() {
                ('run_at_home', 'routine_home', 'project_b', '2026-12-01T01:00:00.000Z', 'reported', '2026-12-01T01:00:00.000Z');",
             routine_row("routine_moved", "project_b", None, true),
             routine_row("routine_home", "project_b", None, true),
-        ))
-        .await
-    })
+        ),
+    )
     .await
     .expect("moved routine");
     let delete = |routine: &'static str, within: patterm_server::routines::Within<'static>| async move {
-        app.scope(async || {
-            Ok::<_, laravel::Error>(
-                laravel::resolve::<patterm_server::routines::Routines>()
-                    .await?
-                    .delete(routine, within)
-                    .await,
-            )
-        })
-        .await
-        .expect("delete")
+        app.routines.delete(app, routine, within).await
     };
     use patterm_server::routines::{Problem, Within};
     match delete("routine_moved", Within::Project("project_b")).await {
@@ -8239,18 +8148,18 @@ async fn routines_round_trip() {
     let pending: String = (0..19)
         .map(|n| routine_row(&format!("routine_once_{n}"), "project_a", Some(soon), true))
         .collect();
-    app.scope(async || {
-        run_sql(&format!(
+    run_sql(
+        &app.db,
+        &format!(
             "{pending}{}{}",
             routine_row("routine_paused_1", "project_a", Some(soon), false),
             routine_row("routine_paused_2", "project_a", Some(soon), false),
-        ))
-        .await
-    })
+        ),
+    )
     .await
     .expect("pending one-offs");
     let run_at =
-        (laravel::time::Timestamp::now() + std::time::Duration::from_secs(3600)).to_string();
+        (jiff::Timestamp::now() + std::time::Duration::from_secs(3600)).to_string();
     let one_off = || {
         send(
             "POST",
@@ -8259,7 +8168,7 @@ async fn routines_round_trip() {
         )
     };
     let (first, second) = tokio::join!(one_off(), one_off());
-    let mut statuses = [first.status().as_u16(), second.status().as_u16()];
+    let mut statuses = [first.status(), second.status()];
     statuses.sort_unstable();
     assert_eq!(statuses, [200, 422]);
     let created = if first.status() == 200 { first } else { second };
@@ -8276,24 +8185,18 @@ async fn routines_round_trip() {
         )
     };
     let (first, second) = tokio::join!(resume("routine_paused_1"), resume("routine_paused_2"));
-    let mut statuses = [first.status().as_u16(), second.status().as_u16()];
+    let mut statuses = [first.status(), second.status()];
     statuses.sort_unstable();
     assert_eq!(statuses, [200, 422]);
-    let waiting: i64 = app
-        .scope(async || {
-            laravel::db::connection(patterm_server::database::APP_READ)?
-                .query(
-                    "select count(*) from routines where project_id = 'project_a' and run_at is not null
-                     and enabled = 1 and next_run_at is not null",
-                )
-                .scalar::<i64>()
-                .await
-        })
-        .await
-        .expect("pending")
-        .unwrap_or(0);
+    let waiting: i64 = sqlx::query_scalar(
+        "select count(*) from routines where project_id = 'project_a' and run_at is not null
+         and enabled = 1 and next_run_at is not null",
+    )
+    .fetch_one(app.db.read())
+    .await
+    .expect("pending");
     assert_eq!(waiting, 20);
-    app.scope(async || run_sql("delete from routines where project_id = 'project_a'").await)
+    run_sql(&app.db, "delete from routines where project_id = 'project_a'")
         .await
         .expect("cleared");
 
@@ -8339,8 +8242,7 @@ async fn bots_round_trip() {
 
     let initial_revision = overview["revision"].clone();
     let initial_bots = overview["bots"].clone();
-    let raw = app
-        .scope(async || patterm_server::settings::read_raw("bots.v1").await)
+    let raw = patterm_server::settings::read_raw(&app.db, "bots.v1")
         .await
         .expect("read bot settings")
         .expect("migrated bot settings");
@@ -8425,164 +8327,187 @@ async fn focus_direct_hold_records_provenance_without_counting_or_timers() {
     use patterm_protocol::timers::{TimerKind, TimerStatus};
     use patterm_server::bots::inbox;
     use patterm_server::mcp::Caller;
-    use patterm_server::timers::{ReportWatch, Timers};
+    use patterm_server::timers::ReportWatch;
 
     let server = server(None).await;
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_sender', 'Sender', '/tmp/sender', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
-                   ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
-                 insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
-                   ('process_sender', 'project_sender', 'agent', 'Sender', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
-                   ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, mcp_identity) values
-                   ('session_sender', 'project_sender', 'process_sender', 'codex', 'child', null, '2026-12-01T00:00:00.000Z', 'identity_sender'),
-                   ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', 'identity_assistant')",
-            )
-            .await?;
-            let sender = Caller::resolve("identity_sender").await?;
-            assert_eq!(sender.project_id, "project_sender");
-
-            // Focus off and no backlog: the direct lane does not hold, so
-            // public send_message's ordinary path is unchanged.
-            assert!(inbox::hold_direct(&sender, "assistant", "ordinary").await?.is_none());
-            let rows: i64 = laravel::db::connection(database::APP_READ)?
-                .query("select count(*) from assistant_inbox")
-                .scalar()
-                .await?
-                .unwrap_or(0);
-            assert_eq!(rows, 0);
-
-            // A capability change with no backlog also does not hold.
-            set_assistant_focus_capability(false).await?;
-            inbox::set_focus("assistant", true).await?;
-            assert!(inbox::hold_direct(&sender, "assistant", "no capability").await?.is_none());
-            set_assistant_focus_capability(true).await?;
-            inbox::set_focus("assistant", true).await?;
-
-            let timers = server.app.resolve::<Timers>().await;
-            timers.activate();
-            let (any, _) = timers
-                .set_report(
-                    TimerKind::ReportAny,
-                    ReportWatch {
-                        project_id: "project_sender",
-                        processes: vec!["process_sender".to_owned()],
-                    },
-                    Some("process_assistant".to_owned()),
-                    "callback any".to_owned(),
-                    None,
-                    None,
-                )
-                .await?;
-            let (all, _) = timers
-                .set_report(
-                    TimerKind::ReportAll,
-                    ReportWatch {
-                        project_id: "project_sender",
-                        processes: vec!["process_sender".to_owned()],
-                    },
-                    Some("process_assistant".to_owned()),
-                    "callback all".to_owned(),
-                    None,
-                    None,
-                )
-                .await?;
-
-            let held = inbox::hold_direct(&sender, "assistant", "held body").await?.expect("held");
-            let row: (String, String, Option<String>, String) =
-                laravel::db::connection(database::APP_READ)?
-                    .query(
-                        "select source_scope, title, source_process_id, body from assistant_inbox
-                         where id = ?",
-                    )
-                    .bind(&held.item_id)
-                    .select_one_as()
-                    .await?
-                    .expect("held row");
-            assert_eq!(row.0, "project:project_sender");
-            assert_eq!(row.1, "Message from Sender / Sender");
-            assert_eq!(row.2.as_deref(), Some("process_sender"));
-            assert_eq!(row.3, "held body");
-
-            let event: (Option<String>, Option<String>, Option<String>, String) =
-                laravel::db::connection(database::APP_READ)?
-                    .query(
-                        "select project_id, session_id, process_id, metadata from timeline_events
-                         where id = ?",
-                    )
-                    .bind(&held.event_id)
-                    .select_one_as()
-                    .await?
-                    .expect("held event");
-            assert_eq!(event.0.as_deref(), Some("project_sender"));
-            assert_eq!(event.1.as_deref(), Some("session_sender"));
-            assert_eq!(event.2.as_deref(), Some("process_sender"));
-            let metadata: serde_json::Value = serde_json::from_str(&event.3)?;
-            assert_eq!(metadata["hold_id"], json!(held.item_id));
-            assert_eq!(metadata["to_process_id"], json!("process_assistant"));
-            assert_eq!(metadata["to_session_id"], json!("session_assistant"));
-            assert!(metadata.get("body").is_none(), "{metadata}");
-            assert!(!event.3.contains("held body"));
-
-            let sent: Option<String> = laravel::db::connection(database::APP_READ)?
-                .query(
-                    "select id from timeline_events
-                     where event_type = 'message.sent' and process_id = 'process_sender'
-                     limit 1",
-                )
-                .scalar()
-                .await?;
-            assert!(sent.is_none(), "a held message is not counted as sent");
-
-            // The active evaluator sees neither timer satisfied by the held
-            // mark, and both keep their pending ownership.
-            let taken = timers
-                .take_report_callbacks("process_assistant", None)
-                .await?;
-            assert!(taken.texts.is_empty(), "{:?}", taken.texts);
-            for timer in [&any, &all] {
-                let found = timers
-                    .list()
-                    .into_iter()
-                    .find(|held| held.id == timer.id)
-                    .expect("timer still pending");
-                assert_eq!(found.status, TimerStatus::Pending);
-                assert_eq!(found.owner_process_id.as_deref(), Some("process_assistant"));
-            }
-
-            // A backlog keeps holding after Focus ends, and binds the
-            // assistant route current at insert time.
-            inbox::set_focus("assistant", false).await?;
-            run_sql(
-                "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
-                   ('process_assistant_two', 'project_assistant', 'agent', 'Assistant Two', 'running', 'idle', '2026-12-01T00:01:00.000Z', '2026-12-01T00:01:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at) values
-                   ('session_assistant_two', 'project_assistant', 'process_assistant_two', 'codex', 'assistant', 'assistant', '2026-12-01T00:01:00.000Z')",
-            )
-            .await?;
-            let second = inbox::hold_direct(&sender, "assistant", "backlog body")
-                .await?
-                .expect("backlog hold");
-            let second_event: (String, String) = laravel::db::connection(database::APP_READ)?
-                .query(
-                    "select json_extract(metadata, '$.to_process_id'),
-                       json_extract(metadata, '$.to_session_id')
-                     from timeline_events where id = ?",
-                )
-                .bind(&second.event_id)
-                .select_one_as()
-                .await?
-                .expect("backlog event");
-            assert_eq!(second_event.0, "process_assistant_two");
-            assert_eq!(second_event.1, "session_assistant_two");
-            Ok::<_, laravel::Error>(())
-        })
+    let app = &server.app;
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_sender', 'Sender', '/tmp/sender', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+           ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+         insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_sender', 'project_sender', 'agent', 'Sender', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+           ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, mcp_identity) values
+           ('session_sender', 'project_sender', 'process_sender', 'codex', 'child', null, '2026-12-01T00:00:00.000Z', 'identity_sender'),
+           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', 'identity_assistant')",
+    )
+    .await
+    .expect("fixture");
+    let sender = Caller::resolve(&app.db, "identity_sender")
         .await
-        .expect("direct hold");
+        .expect("sender");
+    assert_eq!(sender.project_id, "project_sender");
+
+    // Focus off and no backlog: the direct lane does not hold, so
+    // public send_message's ordinary path is unchanged.
+    assert!(
+        inbox::hold_direct(app, &sender, "assistant", "ordinary")
+            .await
+            .expect("hold_direct")
+            .is_none()
+    );
+    let rows: i64 = sqlx::query_scalar("select count(*) from assistant_inbox")
+        .fetch_one(app.db.read())
+        .await
+        .expect("inbox count");
+    assert_eq!(rows, 0);
+
+    // A capability change with no backlog also does not hold.
+    set_assistant_focus_capability(app, false)
+        .await
+        .expect("disable focus");
+    inbox::set_focus(&app.db, "assistant", true)
+        .await
+        .expect("set_focus");
+    assert!(
+        inbox::hold_direct(app, &sender, "assistant", "no capability")
+            .await
+            .expect("hold_direct")
+            .is_none()
+    );
+    set_assistant_focus_capability(app, true)
+        .await
+        .expect("enable focus");
+    inbox::set_focus(&app.db, "assistant", true)
+        .await
+        .expect("set_focus");
+
+    let timers = &app.timers;
+    timers.activate();
+    let (any, _) = timers
+        .set_report(
+            app,
+            TimerKind::ReportAny,
+            ReportWatch {
+                project_id: "project_sender",
+                processes: vec!["process_sender".to_owned()],
+            },
+            Some("process_assistant".to_owned()),
+            "callback any".to_owned(),
+            None,
+            None,
+        )
+        .await
+        .expect("set_report any");
+    let (all, _) = timers
+        .set_report(
+            app,
+            TimerKind::ReportAll,
+            ReportWatch {
+                project_id: "project_sender",
+                processes: vec!["process_sender".to_owned()],
+            },
+            Some("process_assistant".to_owned()),
+            "callback all".to_owned(),
+            None,
+            None,
+        )
+        .await
+        .expect("set_report all");
+
+    let held = inbox::hold_direct(app, &sender, "assistant", "held body")
+        .await
+        .expect("hold_direct")
+        .expect("held");
+    let row: (String, String, Option<String>, String) = sqlx::query_as(
+        "select source_scope, title, source_process_id, body from assistant_inbox
+         where id = ?",
+    )
+    .bind(&held.item_id)
+    .fetch_one(app.db.read())
+    .await
+    .expect("held row");
+    assert_eq!(row.0, "project:project_sender");
+    assert_eq!(row.1, "Message from Sender / Sender");
+    assert_eq!(row.2.as_deref(), Some("process_sender"));
+    assert_eq!(row.3, "held body");
+
+    let event: (Option<String>, Option<String>, Option<String>, String) = sqlx::query_as(
+        "select project_id, session_id, process_id, metadata from timeline_events
+         where id = ?",
+    )
+    .bind(&held.event_id)
+    .fetch_one(app.db.read())
+    .await
+    .expect("held event");
+    assert_eq!(event.0.as_deref(), Some("project_sender"));
+    assert_eq!(event.1.as_deref(), Some("session_sender"));
+    assert_eq!(event.2.as_deref(), Some("process_sender"));
+    let metadata: serde_json::Value = serde_json::from_str(&event.3).expect("metadata JSON");
+    assert_eq!(metadata["hold_id"], json!(held.item_id));
+    assert_eq!(metadata["to_process_id"], json!("process_assistant"));
+    assert_eq!(metadata["to_session_id"], json!("session_assistant"));
+    assert!(metadata.get("body").is_none(), "{metadata}");
+    assert!(!event.3.contains("held body"));
+
+    let sent: Option<String> = sqlx::query_scalar(
+        "select id from timeline_events
+         where event_type = 'message.sent' and process_id = 'process_sender'
+         limit 1",
+    )
+    .fetch_optional(app.db.read())
+    .await
+    .expect("sent query");
+    assert!(sent.is_none(), "a held message is not counted as sent");
+
+    // The active evaluator sees neither timer satisfied by the held
+    // mark, and both keep their pending ownership.
+    let taken = timers
+        .take_report_callbacks(app, "process_assistant", None)
+        .await
+        .expect("take callbacks");
+    assert!(taken.texts.is_empty(), "{:?}", taken.texts);
+    for timer in [&any, &all] {
+        let found = timers
+            .list()
+            .into_iter()
+            .find(|held| held.id == timer.id)
+            .expect("timer still pending");
+        assert_eq!(found.status, TimerStatus::Pending);
+        assert_eq!(found.owner_process_id.as_deref(), Some("process_assistant"));
+    }
+
+    // A backlog keeps holding after Focus ends, and binds the
+    // assistant route current at insert time.
+    inbox::set_focus(&app.db, "assistant", false)
+        .await
+        .expect("clear focus");
+    run_sql(
+        &app.db,
+        "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_assistant_two', 'project_assistant', 'agent', 'Assistant Two', 'running', 'idle', '2026-12-01T00:01:00.000Z', '2026-12-01T00:01:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at) values
+           ('session_assistant_two', 'project_assistant', 'process_assistant_two', 'codex', 'assistant', 'assistant', '2026-12-01T00:01:00.000Z')",
+    )
+    .await
+    .expect("assistant two");
+    let second = inbox::hold_direct(app, &sender, "assistant", "backlog body")
+        .await
+        .expect("hold_direct")
+        .expect("backlog hold");
+    let second_event: (String, String) = sqlx::query_as(
+        "select json_extract(metadata, '$.to_process_id'),
+           json_extract(metadata, '$.to_session_id')
+         from timeline_events where id = ?",
+    )
+    .bind(&second.event_id)
+    .fetch_one(app.db.read())
+    .await
+    .expect("backlog event");
+    assert_eq!(second_event.0, "process_assistant_two");
+    assert_eq!(second_event.1, "session_assistant_two");
 }
 
 /// A failed mark insert rolls the held row back; invalid, moved and revoked
@@ -8593,73 +8518,101 @@ async fn focus_direct_hold_rolls_back_and_rejects_stale_provenance() {
     use patterm_server::mcp::Caller;
 
     let server = server(None).await;
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_sender', 'Sender', '/tmp/sender', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
-                   ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
-                 insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
-                   ('process_sender', 'project_sender', 'agent', 'Sender', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
-                   ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, mcp_identity) values
-                   ('session_sender', 'project_sender', 'process_sender', 'codex', 'child', null, '2026-12-01T00:00:00.000Z', 'identity_sender'),
-                   ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', 'identity_assistant')",
-            )
-            .await?;
-            inbox::set_focus("assistant", true).await?;
-            let sender = Caller::resolve("identity_sender").await?;
-            laravel::db::connection(database::APP)?
-                .query(
-                    "create trigger fail_message_held before insert on timeline_events
-                     when new.event_type = 'message.held'
-                     begin select raise(abort, 'held mark refused'); end",
-                )
-                .statement()
-                .await?;
-            assert!(inbox::hold_direct(&sender, "assistant", "rolled back").await.is_err());
-            let rows: i64 = laravel::db::connection(database::APP_READ)?
-                .query("select count(*) from assistant_inbox")
-                .scalar()
-                .await?
-                .unwrap_or(0);
-            assert_eq!(rows, 0, "the row and mark roll back together");
-            laravel::db::connection(database::APP)?
-                .query("drop trigger fail_message_held")
-                .statement()
-                .await?;
-
-            let mut wrong_project = sender.clone();
-            wrong_project.project_id = "project_missing".to_owned();
-            assert!(inbox::hold_direct(&wrong_project, "assistant", "wrong project").await.is_err());
-            let mut moved = sender.clone();
-            moved.process_id = Some("process_old".to_owned());
-            assert!(inbox::hold_direct(&moved, "assistant", "moved process").await.is_err());
-            let mut processless = sender.clone();
-            processless.process_id = None;
-            assert!(inbox::hold_direct(&processless, "assistant", "no process").await.is_err());
-            let mut remote = sender.clone();
-            remote.process_id = Some("workstation:process_9".to_owned());
-            assert!(inbox::hold_direct(&remote, "assistant", "remote").await.is_err());
-            let mut self_message = sender.clone();
-            self_message.session_id = "session_assistant".to_owned();
-            self_message.process_id = Some("process_assistant".to_owned());
-            self_message.project_id = "project_assistant".to_owned();
-            assert!(inbox::hold_direct(&self_message, "assistant", "self").await.is_err());
-
-            run_sql("delete from projects where id = 'project_sender'").await?;
-            assert!(inbox::hold_direct(&sender, "assistant", "revoked").await.is_err());
-            let rows: i64 = laravel::db::connection(database::APP_READ)?
-                .query("select count(*) from assistant_inbox")
-                .scalar()
-                .await?
-                .unwrap_or(0);
-            assert_eq!(rows, 0);
-            Ok::<_, laravel::Error>(())
-        })
+    let app = &server.app;
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_sender', 'Sender', '/tmp/sender', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+           ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+         insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_sender', 'project_sender', 'agent', 'Sender', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+           ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, mcp_identity) values
+           ('session_sender', 'project_sender', 'process_sender', 'codex', 'child', null, '2026-12-01T00:00:00.000Z', 'identity_sender'),
+           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', 'identity_assistant')",
+    )
+    .await
+    .expect("fixture");
+    inbox::set_focus(&app.db, "assistant", true)
         .await
-        .expect("rollback and provenance");
+        .expect("set_focus");
+    let sender = Caller::resolve(&app.db, "identity_sender")
+        .await
+        .expect("sender");
+    sqlx::query(
+        "create trigger fail_message_held before insert on timeline_events
+         when new.event_type = 'message.held'
+         begin select raise(abort, 'held mark refused'); end",
+    )
+    .execute(app.db.write())
+    .await
+    .expect("trigger");
+    assert!(
+        inbox::hold_direct(app, &sender, "assistant", "rolled back")
+            .await
+            .is_err()
+    );
+    let rows: i64 = sqlx::query_scalar("select count(*) from assistant_inbox")
+        .fetch_one(app.db.read())
+        .await
+        .expect("inbox count");
+    assert_eq!(rows, 0, "the row and mark roll back together");
+    sqlx::query("drop trigger fail_message_held")
+        .execute(app.db.write())
+        .await
+        .expect("drop trigger");
+
+    let mut wrong_project = sender.clone();
+    wrong_project.project_id = "project_missing".to_owned();
+    assert!(
+        inbox::hold_direct(app, &wrong_project, "assistant", "wrong project")
+            .await
+            .is_err()
+    );
+    let mut moved = sender.clone();
+    moved.process_id = Some("process_old".to_owned());
+    assert!(
+        inbox::hold_direct(app, &moved, "assistant", "moved process")
+            .await
+            .is_err()
+    );
+    let mut processless = sender.clone();
+    processless.process_id = None;
+    assert!(
+        inbox::hold_direct(app, &processless, "assistant", "no process")
+            .await
+            .is_err()
+    );
+    let mut remote = sender.clone();
+    remote.process_id = Some("workstation:process_9".to_owned());
+    assert!(
+        inbox::hold_direct(app, &remote, "assistant", "remote")
+            .await
+            .is_err()
+    );
+    let mut self_message = sender.clone();
+    self_message.session_id = "session_assistant".to_owned();
+    self_message.process_id = Some("process_assistant".to_owned());
+    self_message.project_id = "project_assistant".to_owned();
+    assert!(
+        inbox::hold_direct(app, &self_message, "assistant", "self")
+            .await
+            .is_err()
+    );
+
+    run_sql(&app.db, "delete from projects where id = 'project_sender'")
+        .await
+        .expect("delete project");
+    assert!(
+        inbox::hold_direct(app, &sender, "assistant", "revoked")
+            .await
+            .is_err()
+    );
+    let rows: i64 = sqlx::query_scalar("select count(*) from assistant_inbox")
+        .fetch_one(app.db.read())
+        .await
+        .expect("inbox count");
+    assert_eq!(rows, 0);
 }
 
 /// The assistant's message path refuses before any native work while Focus
@@ -8671,29 +8624,25 @@ async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
     let root = server._data.path().join("fixture");
     let root = root.to_str().expect("UTF-8 path").to_owned();
     let socket = server._data.path().join("mcp-assistant.sock");
-    let tools = server.app.resolve::<patterm_server::mcp::Tools>().await;
-    let _mcp = server
-        .app
-        .scope(async || {
-            run_sql(&mcp_fixture(&root)).await?;
-            run_sql(&format!(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_assistant', 'Assistant', '{root}/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
-                 insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, created_at, updated_at) values
-                   ('process_assistant', 'project_assistant', null, 'agent', 'Assistant', 'running', '{root}/assistant', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, display_name) values
-                   ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T01:00:00.000Z', '{root}/assistant', 'identity-assistant', 'Assistant');
-                 insert into settings (key, value, updated_at) values
-                   ('bot.focus.v1:assistant', '{{\"enabled\":true}}', '2026-12-01T01:00:00.000Z');"
-            ))
-            .await?;
-            Ok::<_, laravel::Error>(patterm_server::mcp::McpSocket::start(
-                &socket,
-                patterm_server::mcp::Tools::clone(&tools),
-            ))
-        })
+    run_sql(&server.app.db, &mcp_fixture(&root))
         .await
-        .expect("fixture")
+        .expect("fixture");
+    run_sql(
+        &server.app.db,
+        &format!(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('project_assistant', 'Assistant', '{root}/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+             insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, created_at, updated_at) values
+               ('process_assistant', 'project_assistant', null, 'agent', 'Assistant', 'running', '{root}/assistant', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z');
+             insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, display_name) values
+               ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T01:00:00.000Z', '{root}/assistant', 'identity-assistant', 'Assistant');
+             insert into settings (key, value, updated_at) values
+               ('bot.focus.v1:assistant', '{{\"enabled\":true}}', '2026-12-01T01:00:00.000Z');"
+        ),
+    )
+    .await
+    .expect("assistant fixture");
+    let _mcp = patterm_server::mcp::McpSocket::start(&socket, server.app.0.clone())
         .expect("MCP socket");
 
     let send = |message: &str, identity: &'static str| {
@@ -8720,9 +8669,7 @@ async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
 
     // A local process written with this host's own prefix is normalised
     // before the assistant/bot lookup, so it reaches the same hold.
-    let host = server
-        .app
-        .scope(async || patterm_server::pairing::hosts::identity().await)
+    let host = patterm_server::pairing::hosts::identity(&server.app.db)
         .await
         .expect("host identity")
         .name;
@@ -8739,27 +8686,20 @@ async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
     )
     .await;
     assert_eq!(held["result"]["delivery"], json!("queued"));
-    let queued: i64 = server
-        .app
-        .scope(async || {
-            laravel::db::connection(database::APP_READ)?
-                .query("select count(*) from assistant_inbox where bot_id = 'assistant' and delivered_at is null")
-                .scalar()
-                .await
-        })
-        .await
-        .expect("inbox count")
-        .unwrap_or(0);
+    let queued: i64 = sqlx::query_scalar(
+        "select count(*) from assistant_inbox where bot_id = 'assistant' and delivered_at is null",
+    )
+    .fetch_one(server.app.db.read())
+    .await
+    .expect("inbox count");
     assert_eq!(queued, 2);
 
-    server
-        .app
-        .scope(async || {
-            run_sql("delete from settings where key = 'bot.focus.v1:assistant'").await?;
-            Ok::<_, laravel::Error>(())
-        })
-        .await
-        .expect("clear focus");
+    run_sql(
+        &server.app.db,
+        "delete from settings where key = 'bot.focus.v1:assistant'",
+    )
+    .await
+    .expect("clear focus");
     let too_long = "x".repeat(8 * 1024 + 1);
     let refused = send(&too_long, "identity-orch").await;
     assert_eq!(
@@ -8776,25 +8716,20 @@ async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
         json!("send_message: the assistant cannot message itself")
     );
 
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "update processes set turn_started_at = '2026-12-01T01:30:00.000Z' where id = 'process_10';
-                 insert into notifications
-                   (id, project_id, process_id, source, kind, urgency, delivery, audience, title,
-                    body, created_at, updated_at, dedupe_key)
-                 values
-                   ('notification_quiet', 'project_alpha', 'process_10', 'integrated', 'turn_finished',
-                    'normal', 'in_app', 'user', 'Finished its turn', '',
-                    '2026-12-01T01:40:00.000Z', '2026-12-01T01:40:00.000Z',
-                    'integrated:turn_finished')",
-            )
-            .await?;
-            Ok::<_, laravel::Error>(())
-        })
-        .await
-        .expect("notification");
+    run_sql(
+        &server.app.db,
+        "update processes set turn_started_at = '2026-12-01T01:30:00.000Z' where id = 'process_10';
+         insert into notifications
+           (id, project_id, process_id, source, kind, urgency, delivery, audience, title,
+            body, created_at, updated_at, dedupe_key)
+         values
+           ('notification_quiet', 'project_alpha', 'process_10', 'integrated', 'turn_finished',
+            'normal', 'in_app', 'user', 'Finished its turn', '',
+            '2026-12-01T01:40:00.000Z', '2026-12-01T01:40:00.000Z',
+            'integrated:turn_finished')",
+    )
+    .await
+    .expect("notification");
 
     let quiet = mcp_request(
         &socket,
@@ -8802,21 +8737,17 @@ async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
     )
     .await;
     assert_eq!(quiet["result"], json!({ "ok": true, "quiet": true }));
-    let (resolved, marked): (Option<String>, Option<String>) = server
-        .app
-        .scope(async || {
-            let resolved = laravel::db::connection(database::APP)?
-                .query("select resolved_at from notifications where id = 'notification_quiet'")
-                .scalar()
-                .await?;
-            let marked = laravel::db::connection(database::APP)?
-                .query("select metadata from timeline_events where event_type = 'bot.stayed_quiet' and process_id = 'process_10' order by created_at desc limit 1")
-                .scalar()
-                .await?;
-            Ok::<_, laravel::Error>((resolved, marked))
-        })
-        .await
-        .expect("quiet effects");
+    let resolved: Option<String> =
+        sqlx::query_scalar("select resolved_at from notifications where id = 'notification_quiet'")
+            .fetch_one(server.app.db.read())
+            .await
+            .expect("resolved_at");
+    let marked: Option<String> = sqlx::query_scalar(
+        "select metadata from timeline_events where event_type = 'bot.stayed_quiet' and process_id = 'process_10' order by created_at desc limit 1",
+    )
+    .fetch_optional(server.app.db.read())
+    .await
+    .expect("marked");
     assert!(resolved.is_some(), "the turn's notice was resolved");
     assert_eq!(marked.as_deref(), Some(r#"{"reason":"nothing to add"}"#));
 }
@@ -8829,67 +8760,60 @@ async fn held_prompts_follow_only_the_acknowledged_same_thread() {
     let server = server(None).await;
     let root = server._data.path().join("held");
     let root = root.to_str().expect("UTF-8 path").to_owned();
+    run_sql(
+        &server.app.db,
+        &format!(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('project_held', 'Held', '{root}', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+             insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, created_at, updated_at) values
+               ('p_old', 'project_held', null, 'agent', 'Old', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z'),
+               ('p_new', 'project_held', null, 'agent', 'New', 'running', '{root}', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z'),
+               ('p_dist', 'project_held', null, 'agent', 'Distinct', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z'),
+               ('p_pre', 'project_held', null, 'agent', 'Prestart', 'running', '{root}', '2026-12-01T03:00:00.000Z', '2026-12-01T03:00:00.000Z'),
+               ('p_old_pre', 'project_held', null, 'agent', 'Old prestart', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z');
+             insert into sessions (id, project_id, process_id, harness, interface_mode, session_role, bot_id,
+               started_at, cwd, resume_id, exited_at, runtime_state) values
+               ('s_old', 'project_held', 'p_old', 'codex', 'integrated', 'assistant', 'assistant',
+                '2026-12-01T01:00:00.000Z', '{root}', 'thread_a', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}'),
+               ('s_new', 'project_held', 'p_new', 'codex', 'integrated', 'assistant', 'assistant',
+                '2026-12-01T02:00:00.000Z', '{root}', 'thread_a', null, '{{\"hostKind\":\"harness\"}}'),
+               ('s_dist', 'project_held', 'p_dist', 'codex', 'integrated', 'assistant', 'assistant',
+                '2026-12-01T01:00:00.000Z', '{root}', 'thread_b', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}'),
+               ('s_pre', 'project_held', 'p_pre', 'codex', 'integrated', 'assistant', 'assistant',
+                '2026-12-01T03:00:00.000Z', '{root}', 'thread_c', null, '{{}}'),
+               ('s_old_pre', 'project_held', 'p_old_pre', 'codex', 'integrated', 'assistant', 'assistant',
+                '2026-12-01T01:00:00.000Z', '{root}', 'thread_c', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}');
+             insert into integrated_held_prompts
+               (process_id, message_id, payload, payload_hash, turn_kind, state, created_at) values
+               ('p_old', 'msg_held', '{{\"text\":\"held\"}}', 'h1', 'review', 'held', '2026-12-01T01:05:00.000Z'),
+               ('p_dist', 'msg_dist', '{{\"text\":\"distinct\"}}', 'h2', 'review', 'held', '2026-12-01T01:05:00.000Z'),
+               ('p_old_pre', 'msg_pre', '{{\"text\":\"prestart\"}}', 'h3', 'review', 'held', '2026-12-01T01:05:00.000Z');
+             insert into integrated_submissions
+               (process_id, message_id, payload_hash, state, created_at) values
+               ('p_old', 'msg_held', 'h1', 'accepted', '2026-12-01T01:05:00.000Z');"
+        ),
+    )
+    .await
+    .expect("fixture");
     server
         .app
-        .scope(async || {
-            run_sql(&format!(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_held', 'Held', '{root}', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
-                 insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, created_at, updated_at) values
-                   ('p_old', 'project_held', null, 'agent', 'Old', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z'),
-                   ('p_new', 'project_held', null, 'agent', 'New', 'running', '{root}', '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z'),
-                   ('p_dist', 'project_held', null, 'agent', 'Distinct', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z'),
-                   ('p_pre', 'project_held', null, 'agent', 'Prestart', 'running', '{root}', '2026-12-01T03:00:00.000Z', '2026-12-01T03:00:00.000Z'),
-                   ('p_old_pre', 'project_held', null, 'agent', 'Old prestart', 'exited', '{root}', '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, interface_mode, session_role, bot_id,
-                   started_at, cwd, resume_id, exited_at, runtime_state) values
-                   ('s_old', 'project_held', 'p_old', 'codex', 'integrated', 'assistant', 'assistant',
-                    '2026-12-01T01:00:00.000Z', '{root}', 'thread_a', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}'),
-                   ('s_new', 'project_held', 'p_new', 'codex', 'integrated', 'assistant', 'assistant',
-                    '2026-12-01T02:00:00.000Z', '{root}', 'thread_a', null, '{{\"hostKind\":\"harness\"}}'),
-                   ('s_dist', 'project_held', 'p_dist', 'codex', 'integrated', 'assistant', 'assistant',
-                    '2026-12-01T01:00:00.000Z', '{root}', 'thread_b', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}'),
-                   ('s_pre', 'project_held', 'p_pre', 'codex', 'integrated', 'assistant', 'assistant',
-                    '2026-12-01T03:00:00.000Z', '{root}', 'thread_c', null, '{{}}'),
-                   ('s_old_pre', 'project_held', 'p_old_pre', 'codex', 'integrated', 'assistant', 'assistant',
-                    '2026-12-01T01:00:00.000Z', '{root}', 'thread_c', '2026-12-01T01:10:00.000Z', '{{\"hostKind\":\"harness\"}}');
-                 insert into integrated_held_prompts
-                   (process_id, message_id, payload, payload_hash, turn_kind, state, created_at) values
-                   ('p_old', 'msg_held', '{{\"text\":\"held\"}}', 'h1', 'review', 'held', '2026-12-01T01:05:00.000Z'),
-                   ('p_dist', 'msg_dist', '{{\"text\":\"distinct\"}}', 'h2', 'review', 'held', '2026-12-01T01:05:00.000Z'),
-                   ('p_old_pre', 'msg_pre', '{{\"text\":\"prestart\"}}', 'h3', 'review', 'held', '2026-12-01T01:05:00.000Z');
-                 insert into integrated_submissions
-                   (process_id, message_id, payload_hash, state, created_at) values
-                   ('p_old', 'msg_held', 'h1', 'accepted', '2026-12-01T01:05:00.000Z');"
-            ))
-            .await?;
-            Ok::<_, laravel::Error>(())
-        })
-        .await
-        .expect("fixture");
-    let agents = server.app.resolve::<patterm_server::agents::Agents>().await;
-    server
-        .app
-        .scope(async || {
-            agents.adopt_held("s_new", "p_new").await?;
-            agents.adopt_held("s_pre", "p_pre").await?;
-            Ok::<_, laravel::Error>(())
-        })
+        .agents
+        .adopt_held(&server.app, "s_new", "p_new")
         .await
         .expect("adopt");
-    let owners: Vec<(String, String)> = server
+    server
         .app
-        .scope(async || {
-            laravel::db::connection(database::APP_READ)?
-                .query(
-                    "select message_id, process_id from integrated_held_prompts
-                     where message_id in ('msg_held', 'msg_dist', 'msg_pre') order by message_id",
-                )
-                .select_as()
-                .await
-        })
+        .agents
+        .adopt_held(&server.app, "s_pre", "p_pre")
         .await
-        .expect("held owners");
+        .expect("adopt");
+    let owners: Vec<(String, String)> = sqlx::query_as(
+        "select message_id, process_id from integrated_held_prompts
+         where message_id in ('msg_held', 'msg_dist', 'msg_pre') order by message_id",
+    )
+    .fetch_all(server.app.db.read())
+    .await
+    .expect("held owners");
     assert_eq!(
         owners,
         vec![
@@ -8898,26 +8822,20 @@ async fn held_prompts_follow_only_the_acknowledged_same_thread() {
             ("msg_pre".to_owned(), "p_old_pre".to_owned()),
         ]
     );
-    let submission_owner: Option<String> = server
-        .app
-        .scope(async || {
-            laravel::db::connection(database::APP_READ)?
-                .query(
-                    "select process_id from integrated_submissions where message_id = 'msg_held'",
-                )
-                .scalar()
-                .await
-        })
-        .await
-        .expect("submission owner");
+    let submission_owner: Option<String> = sqlx::query_scalar(
+        "select process_id from integrated_submissions where message_id = 'msg_held'",
+    )
+    .fetch_optional(server.app.db.read())
+    .await
+    .expect("submission owner");
     assert_eq!(submission_owner.as_deref(), Some("p_new"));
 }
 
-async fn save_helper_purview(project_ids: &[&str]) -> laravel::Result<()> {
+async fn save_helper_purview(app: &App, project_ids: &[&str]) -> AppResult<()> {
     use patterm_protocol::bots::BotPurview;
     use patterm_server::bots::settings;
 
-    let current = settings::read().await?;
+    let current = settings::read(&app.db).await?;
     let assistant = current
         .bots
         .iter()
@@ -8946,13 +8864,13 @@ async fn save_helper_purview(project_ids: &[&str]) -> laravel::Result<()> {
     } else {
         bots.push(helper);
     }
-    settings::update(&json!({ "bots": bots })).await?;
+    settings::update(app, &json!({ "bots": bots })).await?;
     Ok(())
 }
 
-async fn set_assistant_focus_capability(enabled: bool) -> laravel::Result<()> {
+async fn set_assistant_focus_capability(app: &App, enabled: bool) -> AppResult<()> {
     use patterm_server::bots::settings;
-    let current = settings::read().await?;
+    let current = settings::read(&app.db).await?;
     let mut value = serde_json::to_value(&current)?;
     if let Some(bots) = value["bots"].as_array_mut() {
         for bot in bots {
@@ -8961,7 +8879,7 @@ async fn set_assistant_focus_capability(enabled: bool) -> laravel::Result<()> {
             }
         }
     }
-    settings::update(&value).await?;
+    settings::update(app, &value).await?;
     Ok(())
 }
 
@@ -8972,65 +8890,89 @@ async fn focus_dispatch_rechecks_bot_purview_after_claim() {
     use patterm_server::bots::inbox::{self, Input, Kind};
 
     let server = server(None).await;
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
-                   ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
-                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
-                   ('process_helper', 'project_a', 'agent', 'Helper', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
-                   ('session_helper', 'project_a', 'process_helper', 'codex', 'bot', 'helper', '2026-12-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
-            )
-            .await?;
-            save_helper_purview(&["project_a", "project_b"]).await?;
-            inbox::set_focus("helper", true).await?;
-            let item = |scope: &str, body: &str| Input {
-                kind: Kind::AgentMessage,
-                source_process_id: None,
-                source_scope: scope.to_owned(),
-                source_scopes: Vec::new(),
-                title: String::new(),
-                body: body.to_owned(),
-                dedupe_key: Some(body.to_owned()),
-            };
-            assert!(
-                inbox::hold_for("helper", item("project:project_a", "project A body")).await?
-            );
-            assert!(
-                inbox::hold_for("helper", item("project:project_b", "project B body")).await?
-            );
-            let claim = inbox::claim("helper").await?.expect("claim");
-            let target = inbox::Target {
-                process_id: "process_helper".to_owned(),
-                session_id: "session_helper".to_owned(),
-            };
-            save_helper_purview(&["project_a"]).await?;
-            inbox::set_focus("helper", false).await?;
-
-            let listed = inbox::list("helper", None, 20, 0).await?;
-            assert_eq!(listed.total, 1);
-            assert_eq!(listed.items[0].source_scope.as_deref(), Some("project:project_a"));
-            let paged = inbox::list("helper", None, 1, 1).await?;
-            assert_eq!(paged.total, 1);
-            assert!(paged.items.is_empty());
-            let count_only = inbox::list("helper", None, 0, 0).await?;
-            assert_eq!(count_only.total, 1);
-            assert!(count_only.items.is_empty());
-
-            let payload = inbox::begin_dispatch("helper", &target, &claim.digest_id)
-                .await?
-                .expect("dispatch payload");
-            assert_eq!(payload.session_id, "session_helper");
-            assert_eq!(payload.items.len(), 1);
-            assert_eq!(payload.items[0].source_scope.as_deref(), Some("project:project_a"));
-            assert_eq!(payload.items[0].body, "project A body");
-            Ok::<_, laravel::Error>(())
-        })
+    let app = &server.app;
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+           ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+         insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+           ('process_helper', 'project_a', 'agent', 'Helper', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
+           ('session_helper', 'project_a', 'process_helper', 'codex', 'bot', 'helper', '2026-12-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
+    )
+    .await
+    .expect("fixture");
+    save_helper_purview(app, &["project_a", "project_b"])
         .await
-        .expect("purview narrowing");
+        .expect("purview");
+    inbox::set_focus(&app.db, "helper", true)
+        .await
+        .expect("set_focus");
+    let item = |scope: &str, body: &str| Input {
+        kind: Kind::AgentMessage,
+        source_process_id: None,
+        source_scope: scope.to_owned(),
+        source_scopes: Vec::new(),
+        title: String::new(),
+        body: body.to_owned(),
+        dedupe_key: Some(body.to_owned()),
+    };
+    assert!(
+        inbox::hold_for(&app.db, "helper", item("project:project_a", "project A body"))
+            .await
+            .expect("hold A")
+    );
+    assert!(
+        inbox::hold_for(&app.db, "helper", item("project:project_b", "project B body"))
+            .await
+            .expect("hold B")
+    );
+    let claim = inbox::claim(&app.db, "helper")
+        .await
+        .expect("claim")
+        .expect("claim");
+    let target = inbox::Target {
+        process_id: "process_helper".to_owned(),
+        session_id: "session_helper".to_owned(),
+    };
+    save_helper_purview(app, &["project_a"])
+        .await
+        .expect("narrow purview");
+    inbox::set_focus(&app.db, "helper", false)
+        .await
+        .expect("clear focus");
+
+    let listed = inbox::list(&app.db, "helper", None, 20, 0)
+        .await
+        .expect("list");
+    assert_eq!(listed.total, 1);
+    assert_eq!(
+        listed.items[0].source_scope.as_deref(),
+        Some("project:project_a")
+    );
+    let paged = inbox::list(&app.db, "helper", None, 1, 1)
+        .await
+        .expect("paged");
+    assert_eq!(paged.total, 1);
+    assert!(paged.items.is_empty());
+    let count_only = inbox::list(&app.db, "helper", None, 0, 0)
+        .await
+        .expect("count_only");
+    assert_eq!(count_only.total, 1);
+    assert!(count_only.items.is_empty());
+
+    let payload = inbox::begin_dispatch(&app.db, "helper", &target, &claim.digest_id)
+        .await
+        .expect("dispatch")
+        .expect("dispatch payload");
+    assert_eq!(payload.session_id, "session_helper");
+    assert_eq!(payload.items.len(), 1);
+    assert_eq!(
+        payload.items[0].source_scope.as_deref(),
+        Some("project:project_a")
+    );
+    assert_eq!(payload.items[0].body, "project A body");
 }
 
 /// A capability revocation after the consent read cannot admit an empty
@@ -9041,42 +8983,66 @@ async fn focus_hold_rechecks_capability_in_the_writer() {
     use patterm_server::bots::inbox::{self, Input, Kind};
 
     let server = server(None).await;
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
-            )
-            .await?;
-            let item = |body: &str, key: &str| Input {
-                kind: Kind::AgentMessage,
-                source_process_id: None,
-                source_scope: "project:project_a".to_owned(),
-                source_scopes: Vec::new(),
-                title: String::new(),
-                body: body.to_owned(),
-                dedupe_key: Some(key.to_owned()),
-            };
-            inbox::set_focus("assistant", true).await?;
-            assert!(inbox::hold_for("assistant", item("first", "first")).await?);
-            set_assistant_focus_capability(false).await?;
-            assert!(
-                inbox::hold_for("assistant", item("backlog", "backlog")).await?,
-                "an existing backlog is the intentional exception"
-            );
-            let claim = inbox::claim("assistant").await?.expect("claim");
-            inbox::confirm("assistant", &claim.digest_id, inbox::Delivery::Delivered).await?;
-            assert!(
-                !inbox::hold_for("assistant", item("empty", "empty")).await?,
-                "an empty backlog with capability revoked does not admit"
-            );
-            set_assistant_focus_capability(true).await?;
-            assert!(inbox::hold_for("assistant", item("allowed", "allowed")).await?);
-            Ok::<_, laravel::Error>(())
-        })
+    let app = &server.app;
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+    )
+    .await
+    .expect("project");
+    let item = |body: &str, key: &str| Input {
+        kind: Kind::AgentMessage,
+        source_process_id: None,
+        source_scope: "project:project_a".to_owned(),
+        source_scopes: Vec::new(),
+        title: String::new(),
+        body: body.to_owned(),
+        dedupe_key: Some(key.to_owned()),
+    };
+    inbox::set_focus(&app.db, "assistant", true)
         .await
-        .expect("capability guard");
+        .expect("set_focus");
+    assert!(
+        inbox::hold_for(&app.db, "assistant", item("first", "first"))
+            .await
+            .expect("hold first")
+    );
+    set_assistant_focus_capability(app, false)
+        .await
+        .expect("disable capability");
+    assert!(
+        inbox::hold_for(&app.db, "assistant", item("backlog", "backlog"))
+            .await
+            .expect("hold backlog"),
+        "an existing backlog is the intentional exception"
+    );
+    let claim = inbox::claim(&app.db, "assistant")
+        .await
+        .expect("claim")
+        .expect("claim");
+    inbox::confirm(
+        &app.db,
+        "assistant",
+        &claim.digest_id,
+        inbox::Delivery::Delivered,
+    )
+    .await
+    .expect("confirm");
+    assert!(
+        !inbox::hold_for(&app.db, "assistant", item("empty", "empty"))
+            .await
+            .expect("hold empty"),
+        "an empty backlog with capability revoked does not admit"
+    );
+    set_assistant_focus_capability(app, true)
+        .await
+        .expect("enable capability");
+    assert!(
+        inbox::hold_for(&app.db, "assistant", item("allowed", "allowed"))
+            .await
+            .expect("hold allowed")
+    );
 }
 
 /// Focus controls are limited to the owner and the bot itself, require the
@@ -9087,66 +9053,90 @@ async fn focus_control_requires_owner_or_self_and_capability() {
     use patterm_server::bots::inbox::{self, FocusAuthority};
 
     let server = server(None).await;
-    server
-        .app
-        .scope(async || {
-            set_assistant_focus_capability(false).await?;
-            assert!(
-                inbox::set_focus_as("assistant", true, FocusAuthority::Owner)
-                    .await
-                    .is_err(),
-                "enabling needs the bot's Focus capability"
-            );
-            assert!(!inbox::focus("assistant").await?.enabled);
-
-            set_assistant_focus_capability(true).await?;
-            assert!(
-                inbox::set_focus_as("assistant", true, FocusAuthority::Owner)
-                    .await?
-                    .enabled
-            );
-            assert!(
-                !inbox::set_focus_as("assistant", false, FocusAuthority::Assistant("assistant"))
-                    .await?
-                    .enabled
-            );
-            assert!(
-                inbox::set_focus_as("assistant", true, FocusAuthority::Bot("helper"))
-                    .await
-                    .is_err(),
-                "a different bot cannot change the assistant"
-            );
-
-            save_helper_purview(&["project_a"]).await?;
-            assert!(
-                inbox::set_focus_as("helper", true, FocusAuthority::Assistant("assistant"))
-                    .await
-                    .is_err(),
-                "the assistant is not the owner of another bot"
-            );
-            assert!(
-                inbox::set_focus_as("helper", true, FocusAuthority::Bot("helper"))
-                    .await?
-                    .enabled
-            );
-            assert!(
-                !inbox::set_focus_as("helper", false, FocusAuthority::Owner)
-                    .await?
-                    .enabled
-            );
-
-            inbox::set_focus_as("assistant", true, FocusAuthority::Owner).await?;
-            set_assistant_focus_capability(false).await?;
-            assert!(
-                !inbox::set_focus_as("assistant", false, FocusAuthority::Owner)
-                    .await?
-                    .enabled,
-                "turning off is allowed after capability is revoked"
-            );
-            Ok::<_, laravel::Error>(())
-        })
+    let app = &server.app;
+    set_assistant_focus_capability(app, false)
         .await
-        .expect("Focus controls");
+        .expect("disable capability");
+    assert!(
+        inbox::set_focus_as(&app.db, "assistant", true, FocusAuthority::Owner)
+            .await
+            .is_err(),
+        "enabling needs the bot's Focus capability"
+    );
+    assert!(
+        !inbox::focus(&app.db, "assistant")
+            .await
+            .expect("focus")
+            .enabled
+    );
+
+    set_assistant_focus_capability(app, true)
+        .await
+        .expect("enable capability");
+    assert!(
+        inbox::set_focus_as(&app.db, "assistant", true, FocusAuthority::Owner)
+            .await
+            .expect("enable by owner")
+            .enabled
+    );
+    assert!(
+        !inbox::set_focus_as(
+            &app.db,
+            "assistant",
+            false,
+            FocusAuthority::Assistant("assistant"),
+        )
+        .await
+        .expect("disable by assistant")
+        .enabled
+    );
+    assert!(
+        inbox::set_focus_as(&app.db, "assistant", true, FocusAuthority::Bot("helper"))
+            .await
+            .is_err(),
+        "a different bot cannot change the assistant"
+    );
+
+    save_helper_purview(app, &["project_a"])
+        .await
+        .expect("save helper");
+    assert!(
+        inbox::set_focus_as(
+            &app.db,
+            "helper",
+            true,
+            FocusAuthority::Assistant("assistant"),
+        )
+        .await
+        .is_err(),
+        "the assistant is not the owner of another bot"
+    );
+    assert!(
+        inbox::set_focus_as(&app.db, "helper", true, FocusAuthority::Bot("helper"))
+            .await
+            .expect("enable by helper")
+            .enabled
+    );
+    assert!(
+        !inbox::set_focus_as(&app.db, "helper", false, FocusAuthority::Owner)
+            .await
+            .expect("disable by owner")
+            .enabled
+    );
+
+    inbox::set_focus_as(&app.db, "assistant", true, FocusAuthority::Owner)
+        .await
+        .expect("enable");
+    set_assistant_focus_capability(app, false)
+        .await
+        .expect("disable capability");
+    assert!(
+        !inbox::set_focus_as(&app.db, "assistant", false, FocusAuthority::Owner)
+            .await
+            .expect("disable after capability revoked")
+            .enabled,
+        "turning off is allowed after capability is revoked"
+    );
 }
 
 /// An empty string is a valid pending dedupe key, so recovery must fold a
@@ -9156,38 +9146,49 @@ async fn focus_inbox_empty_dedupe_key_recovers() {
     use patterm_server::bots::inbox::{self, Input, Kind};
 
     let server = server(None).await;
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
-            )
-            .await?;
-            inbox::set_focus("assistant", true).await?;
-            let item = |body: &str| Input {
-                kind: Kind::AgentMessage,
-                source_process_id: None,
-                source_scope: "project:project_a".to_owned(),
-                source_scopes: Vec::new(),
-                title: String::new(),
-                body: body.to_owned(),
-                dedupe_key: Some(String::new()),
-            };
-            assert!(inbox::hold_for("assistant", item("old")).await?);
-            inbox::claim("assistant").await?.expect("claim");
-            assert!(inbox::hold_for("assistant", item("newer")).await?);
-            let recovered = inbox::recover().await?;
-            assert_eq!(recovered.released, 1);
-            let waiting = inbox::list("assistant", None, 20, 0).await?;
-            assert_eq!(waiting.total, 1);
-            assert_eq!(waiting.items[0].occurrences, 2);
-            assert_eq!(waiting.items[0].body, "newer");
-            assert!(waiting.items[0].digest_id.is_none());
-            Ok::<_, laravel::Error>(())
-        })
+    let app = &server.app;
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+    )
+    .await
+    .expect("project");
+    inbox::set_focus(&app.db, "assistant", true)
         .await
-        .expect("empty dedupe recovery");
+        .expect("set_focus");
+    let item = |body: &str| Input {
+        kind: Kind::AgentMessage,
+        source_process_id: None,
+        source_scope: "project:project_a".to_owned(),
+        source_scopes: Vec::new(),
+        title: String::new(),
+        body: body.to_owned(),
+        dedupe_key: Some(String::new()),
+    };
+    assert!(
+        inbox::hold_for(&app.db, "assistant", item("old"))
+            .await
+            .expect("hold old")
+    );
+    inbox::claim(&app.db, "assistant")
+        .await
+        .expect("claim")
+        .expect("claim");
+    assert!(
+        inbox::hold_for(&app.db, "assistant", item("newer"))
+            .await
+            .expect("hold newer")
+    );
+    let recovered = inbox::recover(&app.db).await.expect("recover");
+    assert_eq!(recovered.released, 1);
+    let waiting = inbox::list(&app.db, "assistant", None, 20, 0)
+        .await
+        .expect("list");
+    assert_eq!(waiting.total, 1);
+    assert_eq!(waiting.items[0].occurrences, 2);
+    assert_eq!(waiting.items[0].body, "newer");
+    assert!(waiting.items[0].digest_id.is_none());
 }
 
 /// The Focus inbox keeps scope with each item, dedupes only within one
@@ -9198,275 +9199,409 @@ async fn focus_inbox_state_claims_and_recovery() {
     use patterm_server::bots::inbox::{self, Delivery, Input, Kind};
 
     let server = server(None).await;
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
-                   ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
-                   ('project_c', 'C', '/tmp/c', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
-                   ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
-                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
-                   ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
-                   ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
-            )
-            .await?;
-            let target = inbox::Target {
-                process_id: "process_assistant".to_owned(),
-                session_id: "session_assistant".to_owned(),
-            };
-            let raw = || async {
-                let count: Option<i64> = laravel::db::connection(database::APP_READ)?
-                    .query(
-                        "select count(*) from assistant_inbox
-                         where bot_id = 'assistant' and delivered_at is null",
-                    )
-                    .scalar()
-                    .await?;
-                Ok::<_, laravel::Error>(count.unwrap_or(0))
-            };
-            assert!(!inbox::focus("assistant").await?.enabled);
-            inbox::set_focus("assistant", true).await?;
-            assert!(inbox::focus("assistant").await?.enabled);
-
-            let item = |scope: &str, body: &str, key: &str| Input {
-                kind: Kind::AgentMessage,
-                source_process_id: Some("process_sender".to_owned()),
-                source_scope: scope.to_owned(),
-                source_scopes: Vec::new(),
-                title: "Message".to_owned(),
-                body: body.to_owned(),
-                dedupe_key: Some(key.to_owned()),
-            };
-            assert!(
-                inbox::hold_for("assistant", item("project:project_a", "first", "shared")).await?
-            );
-            assert!(
-                inbox::hold_for("assistant", item("project:project_a", "second", "shared")).await?
-            );
-            assert!(
-                inbox::hold_for("assistant", item("project:project_b", "other", "shared")).await?
-            );
-            assert!(
-                inbox::hold_for("assistant", item("project:project_c", "third", "third")).await?
-            );
-            assert!(
-                inbox::hold_for("assistant", item("project:missing", "gone", "missing"))
-                    .await
-                    .is_err(),
-                "a missing project scope fails closed"
-            );
-            assert_eq!(raw().await?, 3);
-
-            // Revocation before claim drops C from the scoped count/page.
-            run_sql("delete from projects where id = 'project_c'").await?;
-            let listed = inbox::list("assistant", None, 20, 0).await?;
-            assert_eq!(listed.total, 2);
-            assert_eq!(
-                listed.items[0].source_scope.as_deref(),
-                Some("project:project_a")
-            );
-            assert_eq!(listed.items[0].occurrences, 2, "same-scope repeats coalesce");
-            assert_eq!(
-                listed.items[1].source_scope.as_deref(),
-                Some("project:project_b")
-            );
-            assert_ne!(listed.items[0].id, listed.items[1].id, "scopes dedupe apart");
-
-            let paged = inbox::list("assistant", None, 1, 1).await?;
-            assert_eq!(paged.total, 2);
-            assert_eq!(paged.items.len(), 1, "the page is bounded after filtering");
-            assert_eq!(raw().await?, 3, "raw rows remain");
-
-            let claim = inbox::claim("assistant").await?.expect("claim");
-            assert!(!claim.digest_id.is_empty());
-            // Revocation after claim: the digest page hides B, and dispatch
-            // later deletes it from the same claim.
-            run_sql("delete from projects where id = 'project_b'").await?;
-            let revoked = inbox::list("assistant", None, 20, 0).await?;
-            assert_eq!(revoked.total, 1, "only A remains in purview");
-            let digest_page = inbox::list("assistant", Some(&claim.digest_id), 20, 0).await?;
-            assert_eq!(digest_page.total, 1);
-            assert!(
-                inbox::claim("assistant").await?.is_none(),
-                "one in-flight digest at a time"
-            );
-            // The fence is bound to this exact live session. An arbitrary
-            // process, an older session, a session without the host's
-            // acknowledgement, and a newer session that is not running are
-            // all refused without starting the digest.
-            let wrong_process = inbox::Target {
-                process_id: "process_other".to_owned(),
-                session_id: "session_assistant".to_owned(),
-            };
-            assert!(
-                inbox::begin_dispatch("assistant", &wrong_process, &claim.digest_id)
-                    .await?
-                    .is_none()
-            );
-            let wrong_session = inbox::Target {
-                process_id: "process_assistant".to_owned(),
-                session_id: "session_other".to_owned(),
-            };
-            assert!(
-                inbox::begin_dispatch("assistant", &wrong_session, &claim.digest_id)
-                    .await?
-                    .is_none()
-            );
-            run_sql(
-                "insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
-                   ('process_older', 'project_assistant', 'agent', 'Older', 'running', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z'),
-                   ('process_newer', 'project_assistant', 'agent', 'Newer', 'exited', '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
-                   ('session_older', 'project_assistant', 'process_older', 'codex', 'assistant', 'assistant', '2026-11-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}'),
-                   ('session_newer', 'project_assistant', 'process_newer', 'codex', 'assistant', 'assistant', '2026-12-02T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
-            )
-            .await?;
-            let older = inbox::Target {
-                process_id: "process_older".to_owned(),
-                session_id: "session_older".to_owned(),
-            };
-            assert!(
-                inbox::begin_dispatch("assistant", &older, &claim.digest_id)
-                    .await?
-                    .is_none(),
-                "an older live session is not the current route"
-            );
-            run_sql(
-                "update sessions set runtime_state = '{}' where id = 'session_assistant'",
-            )
-            .await?;
-            assert!(
-                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
-                    .await?
-                    .is_none(),
-                "a session without the host acknowledgement is not admitted"
-            );
-            run_sql(
-                "update sessions set runtime_state = '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-02T00:00:00.000Z\"}' where id = 'session_assistant'",
-            )
-            .await?;
-            assert!(
-                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
-                    .await?
-                    .is_none(),
-                "a still-hibernated session is not admitted"
-            );
-            run_sql(
-                "update sessions set runtime_state = '{\"hostKind\":\"harness\"}' where id = 'session_assistant'",
-            )
-            .await?;
-            // Focus turning on between claim and dispatch blocks admission
-            // without starting the digest.
-            assert!(
-                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
-                    .await?
-                    .is_none()
-            );
-            inbox::set_focus("assistant", false).await?;
-            let digest = inbox::list("assistant", Some(&claim.digest_id), 20, 0).await?;
-            assert_eq!(digest.total, 1, "the revoked row is absent from the digest page");
-            assert_eq!(
-                digest.items[0].source_scope.as_deref(),
-                Some("project:project_a")
-            );
-
-            // A scoped repeat arrives while the old item is claimed. Recovery
-            // folds it through release, and the backlog exception still
-            // admits it with Focus off.
-            assert!(
-                inbox::hold_for("assistant", item("project:project_a", "newer", "shared")).await?
-            );
-            let recovered = inbox::recover().await?;
-            assert_eq!(recovered.released, 3);
-            assert_eq!(raw().await?, 3);
-            let waiting = inbox::list("assistant", None, 20, 0).await?;
-            assert_eq!(waiting.total, 1);
-            assert_eq!(waiting.items[0].occurrences, 3);
-            assert_eq!(waiting.items[0].body, "newer");
-            assert!(waiting.items[0].digest_id.is_none());
-            assert!(waiting.items[0].dispatch_started_at.is_none());
-            assert!(waiting.items[0].delivery.is_none());
-
-            let claim = inbox::claim("assistant").await?.expect("claim");
-            let payload = inbox::begin_dispatch("assistant", &target, &claim.digest_id)
-                .await?
-                .expect("dispatch payload");
-            assert_eq!(payload.session_id, "session_assistant");
-            assert_eq!(payload.items.len(), 1);
-            assert_eq!(
-                payload.items[0].source_scope.as_deref(),
-                Some("project:project_a")
-            );
-            assert!(payload.items[0].dispatch_started_at.is_some());
-            assert!(payload.items[0].delivery.is_none());
-            assert!(
-                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
-                    .await?
-                    .is_none(),
-                "a second start marker is refused"
-            );
-            let recovered = inbox::recover().await?;
-            assert_eq!(recovered.uncertain, 1);
-            assert!(
-                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
-                    .await?
-                    .is_none(),
-                "a settled uncertain digest is not dispatchable"
-            );
-
-            // An explicit uncertain is settled too.
-            inbox::set_focus("assistant", true).await?;
-            assert!(
-                inbox::hold_for("assistant", item("project:project_a", "explicit", "explicit"))
-                    .await?
-            );
-            inbox::set_focus("assistant", false).await?;
-            let claim = inbox::claim("assistant").await?.expect("claim");
-            assert!(
-                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
-                    .await?
-                    .is_some()
-            );
-            inbox::confirm("assistant", &claim.digest_id, Delivery::Uncertain).await?;
-            let recovered = inbox::recover().await?;
-            assert_eq!(recovered.uncertain, 0);
-            assert!(
-                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
-                    .await?
-                    .is_none()
-            );
-
-            // A definitive refusal releases the claim and clears its marker.
-            inbox::set_focus("assistant", true).await?;
-            assert!(
-                inbox::hold_for("assistant", item("project:project_a", "retry", "retry")).await?
-            );
-            inbox::set_focus("assistant", false).await?;
-            let claim = inbox::claim("assistant").await?.expect("claim");
-            assert!(
-                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
-                    .await?
-                    .is_some()
-            );
-            assert_eq!(inbox::release("assistant", &claim.digest_id).await?, 1);
-            let claim = inbox::claim("assistant").await?.expect("reclaim");
-            assert!(
-                inbox::begin_dispatch("assistant", &target, &claim.digest_id)
-                    .await?
-                    .is_some(),
-                "release cleared the dispatch marker"
-            );
-            inbox::release("assistant", &claim.digest_id).await?;
-
-            inbox::set_focus("assistant", false).await?;
-            assert!(!inbox::focus("assistant").await?.enabled);
-            Ok::<_, laravel::Error>(())
-        })
+    let app = &server.app;
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+           ('project_b', 'B', '/tmp/b', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+           ('project_c', 'C', '/tmp/c', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace'),
+           ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+         insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+           ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
+           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
+    )
+    .await
+    .expect("fixture");
+    let target = inbox::Target {
+        process_id: "process_assistant".to_owned(),
+        session_id: "session_assistant".to_owned(),
+    };
+    let raw = || async {
+        let count: i64 = sqlx::query_scalar(
+            "select count(*) from assistant_inbox
+             where bot_id = 'assistant' and delivered_at is null",
+        )
+        .fetch_one(app.db.read())
         .await
-        .expect("Focus inbox");
+        .expect("count");
+        count
+    };
+    assert!(
+        !inbox::focus(&app.db, "assistant")
+            .await
+            .expect("focus")
+            .enabled
+    );
+    inbox::set_focus(&app.db, "assistant", true)
+        .await
+        .expect("set_focus");
+    assert!(
+        inbox::focus(&app.db, "assistant")
+            .await
+            .expect("focus")
+            .enabled
+    );
+
+    let item = |scope: &str, body: &str, key: &str| Input {
+        kind: Kind::AgentMessage,
+        source_process_id: Some("process_sender".to_owned()),
+        source_scope: scope.to_owned(),
+        source_scopes: Vec::new(),
+        title: "Message".to_owned(),
+        body: body.to_owned(),
+        dedupe_key: Some(key.to_owned()),
+    };
+    assert!(
+        inbox::hold_for(
+            &app.db,
+            "assistant",
+            item("project:project_a", "first", "shared"),
+        )
+        .await
+        .expect("hold")
+    );
+    assert!(
+        inbox::hold_for(
+            &app.db,
+            "assistant",
+            item("project:project_a", "second", "shared"),
+        )
+        .await
+        .expect("hold")
+    );
+    assert!(
+        inbox::hold_for(
+            &app.db,
+            "assistant",
+            item("project:project_b", "other", "shared"),
+        )
+        .await
+        .expect("hold")
+    );
+    assert!(
+        inbox::hold_for(
+            &app.db,
+            "assistant",
+            item("project:project_c", "third", "third"),
+        )
+        .await
+        .expect("hold")
+    );
+    assert!(
+        inbox::hold_for(
+            &app.db,
+            "assistant",
+            item("project:missing", "gone", "missing"),
+        )
+        .await
+        .is_err(),
+        "a missing project scope fails closed"
+    );
+    assert_eq!(raw().await, 3);
+
+    // Revocation before claim drops C from the scoped count/page.
+    run_sql(&app.db, "delete from projects where id = 'project_c'")
+        .await
+        .expect("delete project_c");
+    let listed = inbox::list(&app.db, "assistant", None, 20, 0)
+        .await
+        .expect("list");
+    assert_eq!(listed.total, 2);
+    assert_eq!(
+        listed.items[0].source_scope.as_deref(),
+        Some("project:project_a")
+    );
+    assert_eq!(listed.items[0].occurrences, 2, "same-scope repeats coalesce");
+    assert_eq!(
+        listed.items[1].source_scope.as_deref(),
+        Some("project:project_b")
+    );
+    assert_ne!(listed.items[0].id, listed.items[1].id, "scopes dedupe apart");
+
+    let paged = inbox::list(&app.db, "assistant", None, 1, 1)
+        .await
+        .expect("paged");
+    assert_eq!(paged.total, 2);
+    assert_eq!(paged.items.len(), 1, "the page is bounded after filtering");
+    assert_eq!(raw().await, 3, "raw rows remain");
+
+    let claim = inbox::claim(&app.db, "assistant")
+        .await
+        .expect("claim")
+        .expect("claim");
+    assert!(!claim.digest_id.is_empty());
+    // Revocation after claim: the digest page hides B, and dispatch
+    // later deletes it from the same claim.
+    run_sql(&app.db, "delete from projects where id = 'project_b'")
+        .await
+        .expect("delete project_b");
+    let revoked = inbox::list(&app.db, "assistant", None, 20, 0)
+        .await
+        .expect("revoked");
+    assert_eq!(revoked.total, 1, "only A remains in purview");
+    let digest_page = inbox::list(&app.db, "assistant", Some(&claim.digest_id), 20, 0)
+        .await
+        .expect("digest_page");
+    assert_eq!(digest_page.total, 1);
+    assert!(
+        inbox::claim(&app.db, "assistant")
+            .await
+            .expect("claim")
+            .is_none(),
+        "one in-flight digest at a time"
+    );
+    // The fence is bound to this exact live session. An arbitrary
+    // process, an older session, a session without the host's
+    // acknowledgement, and a newer session that is not running are
+    // all refused without starting the digest.
+    let wrong_process = inbox::Target {
+        process_id: "process_other".to_owned(),
+        session_id: "session_assistant".to_owned(),
+    };
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &wrong_process, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_none()
+    );
+    let wrong_session = inbox::Target {
+        process_id: "process_assistant".to_owned(),
+        session_id: "session_other".to_owned(),
+    };
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &wrong_session, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_none()
+    );
+    run_sql(
+        &app.db,
+        "insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+           ('process_older', 'project_assistant', 'agent', 'Older', 'running', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z'),
+           ('process_newer', 'project_assistant', 'agent', 'Newer', 'exited', '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, runtime_state) values
+           ('session_older', 'project_assistant', 'process_older', 'codex', 'assistant', 'assistant', '2026-11-01T00:00:00.000Z', '{\"hostKind\":\"harness\"}'),
+           ('session_newer', 'project_assistant', 'process_newer', 'codex', 'assistant', 'assistant', '2026-12-02T00:00:00.000Z', '{\"hostKind\":\"harness\"}')",
+    )
+    .await
+    .expect("sessions");
+    let older = inbox::Target {
+        process_id: "process_older".to_owned(),
+        session_id: "session_older".to_owned(),
+    };
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &older, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_none(),
+        "an older live session is not the current route"
+    );
+    run_sql(
+        &app.db,
+        "update sessions set runtime_state = '{}' where id = 'session_assistant'",
+    )
+    .await
+    .expect("clear hostKind");
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &target, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_none(),
+        "a session without the host acknowledgement is not admitted"
+    );
+    run_sql(
+        &app.db,
+        "update sessions set runtime_state = '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-02T00:00:00.000Z\"}' where id = 'session_assistant'",
+    )
+    .await
+    .expect("hibernate");
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &target, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_none(),
+        "a still-hibernated session is not admitted"
+    );
+    run_sql(
+        &app.db,
+        "update sessions set runtime_state = '{\"hostKind\":\"harness\"}' where id = 'session_assistant'",
+    )
+    .await
+    .expect("wake");
+    // Focus turning on between claim and dispatch blocks admission
+    // without starting the digest.
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &target, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_none()
+    );
+    inbox::set_focus(&app.db, "assistant", false)
+        .await
+        .expect("clear focus");
+    let digest = inbox::list(&app.db, "assistant", Some(&claim.digest_id), 20, 0)
+        .await
+        .expect("digest");
+    assert_eq!(digest.total, 1, "the revoked row is absent from the digest page");
+    assert_eq!(
+        digest.items[0].source_scope.as_deref(),
+        Some("project:project_a")
+    );
+
+    // A scoped repeat arrives while the old item is claimed. Recovery
+    // folds it through release, and the backlog exception still
+    // admits it with Focus off.
+    assert!(
+        inbox::hold_for(
+            &app.db,
+            "assistant",
+            item("project:project_a", "newer", "shared"),
+        )
+        .await
+        .expect("hold newer")
+    );
+    let recovered = inbox::recover(&app.db).await.expect("recover");
+    assert_eq!(recovered.released, 3);
+    assert_eq!(raw().await, 3);
+    let waiting = inbox::list(&app.db, "assistant", None, 20, 0)
+        .await
+        .expect("list");
+    assert_eq!(waiting.total, 1);
+    assert_eq!(waiting.items[0].occurrences, 3);
+    assert_eq!(waiting.items[0].body, "newer");
+    assert!(waiting.items[0].digest_id.is_none());
+    assert!(waiting.items[0].dispatch_started_at.is_none());
+    assert!(waiting.items[0].delivery.is_none());
+
+    let claim = inbox::claim(&app.db, "assistant")
+        .await
+        .expect("claim")
+        .expect("claim");
+    let payload = inbox::begin_dispatch(&app.db, "assistant", &target, &claim.digest_id)
+        .await
+        .expect("begin_dispatch")
+        .expect("dispatch payload");
+    assert_eq!(payload.session_id, "session_assistant");
+    assert_eq!(payload.items.len(), 1);
+    assert_eq!(
+        payload.items[0].source_scope.as_deref(),
+        Some("project:project_a")
+    );
+    assert!(payload.items[0].dispatch_started_at.is_some());
+    assert!(payload.items[0].delivery.is_none());
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &target, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_none(),
+        "a second start marker is refused"
+    );
+    let recovered = inbox::recover(&app.db).await.expect("recover");
+    assert_eq!(recovered.uncertain, 1);
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &target, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_none(),
+        "a settled uncertain digest is not dispatchable"
+    );
+
+    // An explicit uncertain is settled too.
+    inbox::set_focus(&app.db, "assistant", true)
+        .await
+        .expect("set_focus");
+    assert!(
+        inbox::hold_for(
+            &app.db,
+            "assistant",
+            item("project:project_a", "explicit", "explicit"),
+        )
+        .await
+        .expect("hold explicit")
+    );
+    inbox::set_focus(&app.db, "assistant", false)
+        .await
+        .expect("clear focus");
+    let claim = inbox::claim(&app.db, "assistant")
+        .await
+        .expect("claim")
+        .expect("claim");
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &target, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_some()
+    );
+    inbox::confirm(&app.db, "assistant", &claim.digest_id, Delivery::Uncertain)
+        .await
+        .expect("confirm");
+    let recovered = inbox::recover(&app.db).await.expect("recover");
+    assert_eq!(recovered.uncertain, 0);
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &target, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_none()
+    );
+
+    // A definitive refusal releases the claim and clears its marker.
+    inbox::set_focus(&app.db, "assistant", true)
+        .await
+        .expect("set_focus");
+    assert!(
+        inbox::hold_for(
+            &app.db,
+            "assistant",
+            item("project:project_a", "retry", "retry"),
+        )
+        .await
+        .expect("hold retry")
+    );
+    inbox::set_focus(&app.db, "assistant", false)
+        .await
+        .expect("clear focus");
+    let claim = inbox::claim(&app.db, "assistant")
+        .await
+        .expect("claim")
+        .expect("claim");
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &target, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_some()
+    );
+    assert_eq!(
+        inbox::release(&app.db, "assistant", &claim.digest_id)
+            .await
+            .expect("release"),
+        1
+    );
+    let claim = inbox::claim(&app.db, "assistant")
+        .await
+        .expect("reclaim")
+        .expect("reclaim");
+    assert!(
+        inbox::begin_dispatch(&app.db, "assistant", &target, &claim.digest_id)
+            .await
+            .expect("begin_dispatch")
+            .is_some(),
+        "release cleared the dispatch marker"
+    );
+    inbox::release(&app.db, "assistant", &claim.digest_id)
+        .await
+        .expect("release");
+
+    inbox::set_focus(&app.db, "assistant", false)
+        .await
+        .expect("clear focus");
+    assert!(
+        !inbox::focus(&app.db, "assistant")
+            .await
+            .expect("focus")
+            .enabled
+    );
 }
 
 /// The server's OpenCode pending-prompt table keeps ordinary tracked text
@@ -9477,67 +9612,74 @@ async fn opencode_pending_prompts_keep_only_ordinary_mirrors() {
     use patterm_server::agents::opencode;
 
     let server = server(None).await;
-    server
-        .app
-        .scope(async || {
-            run_sql(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_opencode', 'OpenCode', '/tmp/opencode', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
-                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
-                   ('process_opencode', 'project_opencode', 'agent', 'OpenCode', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, started_at, resume_id) values
-                   ('session_opencode', 'project_opencode', 'process_opencode', 'opencode', 'child', '2026-12-01T00:00:00.000Z', 'native_opencode')",
-            )
-            .await?;
-            let ordinary = json!([
-                {
-                    "message_id": "msg_pending",
-                    "text": "ordinary pending body",
-                    "files": 0,
-                    "state": "pending",
-                    "created_at": "2026-12-01T00:00:00.000Z",
-                },
-                {
-                    "message_id": "msg_uncertain",
-                    "text": "ordinary uncertain body",
-                    "files": 1,
-                    "state": "uncertain",
-                    "created_at": "2026-12-01T00:00:01.000Z",
-                },
-            ]);
-            opencode::save("session_opencode", ordinary.clone()).await?;
-            let restored = opencode::tracked("native_opencode").await?;
-            assert_eq!(restored.len(), 2);
-            assert_eq!(restored[0].message_id, "msg_pending");
-            assert_eq!(restored[0].text, "ordinary pending body");
-            assert_eq!(restored[1].message_id, "msg_uncertain");
-            assert_eq!(restored[1].text, "ordinary uncertain body");
-
-            // A Focus prompt reports no tracked entry of its own, so the
-            // host's saved list is the same ordinary set, not an empty
-            // replacement. Saving it must keep both ordinary mirrors and
-            // drop a historical leaked Focus body.
-            run_sql(
-                "insert into opencode_pending_prompts
-                   (session_id, message_id, process_id, text, files, state, created_at)
-                 values ('native_opencode', 'msg_leaked', 'process_opencode',
-                   'scoped focus body', 0, 'pending', '2026-12-01T00:00:02.000Z')",
-            )
-            .await?;
-            opencode::save("session_opencode", ordinary).await?;
-            let restored = opencode::tracked("native_opencode").await?;
-            assert_eq!(restored.len(), 2);
-            assert_eq!(restored[0].message_id, "msg_pending");
-            assert_eq!(restored[1].message_id, "msg_uncertain");
-            let leaked: Option<String> = laravel::db::connection(database::APP_READ)?
-                .query("select text from opencode_pending_prompts where text like '%focus%'")
-                .scalar()
-                .await?;
-            assert!(leaked.is_none());
-            Ok::<_, laravel::Error>(())
-        })
+    let app = &server.app;
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_opencode', 'OpenCode', '/tmp/opencode', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+         insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+           ('process_opencode', 'project_opencode', 'agent', 'OpenCode', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, started_at, resume_id) values
+           ('session_opencode', 'project_opencode', 'process_opencode', 'opencode', 'child', '2026-12-01T00:00:00.000Z', 'native_opencode')",
+    )
+    .await
+    .expect("fixture");
+    let ordinary = json!([
+        {
+            "message_id": "msg_pending",
+            "text": "ordinary pending body",
+            "files": 0,
+            "state": "pending",
+            "created_at": "2026-12-01T00:00:00.000Z",
+        },
+        {
+            "message_id": "msg_uncertain",
+            "text": "ordinary uncertain body",
+            "files": 1,
+            "state": "uncertain",
+            "created_at": "2026-12-01T00:00:01.000Z",
+        },
+    ]);
+    opencode::save(&app.db, "session_opencode", ordinary.clone())
         .await
-        .expect("OpenCode mirrors");
+        .expect("save");
+    let restored = opencode::tracked(&app.db, "native_opencode")
+        .await
+        .expect("tracked");
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[0].message_id, "msg_pending");
+    assert_eq!(restored[0].text, "ordinary pending body");
+    assert_eq!(restored[1].message_id, "msg_uncertain");
+    assert_eq!(restored[1].text, "ordinary uncertain body");
+
+    // A Focus prompt reports no tracked entry of its own, so the
+    // host's saved list is the same ordinary set, not an empty
+    // replacement. Saving it must keep both ordinary mirrors and
+    // drop a historical leaked Focus body.
+    run_sql(
+        &app.db,
+        "insert into opencode_pending_prompts
+           (session_id, message_id, process_id, text, files, state, created_at)
+         values ('native_opencode', 'msg_leaked', 'process_opencode',
+           'scoped focus body', 0, 'pending', '2026-12-01T00:00:02.000Z')",
+    )
+    .await
+    .expect("leak");
+    opencode::save(&app.db, "session_opencode", ordinary)
+        .await
+        .expect("save");
+    let restored = opencode::tracked(&app.db, "native_opencode")
+        .await
+        .expect("tracked");
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[0].message_id, "msg_pending");
+    assert_eq!(restored[1].message_id, "msg_uncertain");
+    let leaked: Option<String> =
+        sqlx::query_scalar("select text from opencode_pending_prompts where text like '%focus%'")
+            .fetch_optional(app.db.read())
+            .await
+            .expect("leaked query");
+    assert!(leaked.is_none());
 }
 
 /// Status labels as Settings and an agent's menu use them, and keyword
@@ -9548,7 +9690,7 @@ async fn status_labels_and_search_round_trip() {
     use patterm_server::status_labels::{self, Source};
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
+    {
         let get = |path: String| app.get(&path).header("host", HOST);
         let post = |path: &'static str, body: serde_json::Value| {
             app.post(path).header("host", HOST).header("origin", ORIGIN).json(body)
@@ -9591,21 +9733,18 @@ async fn status_labels_and_search_round_trip() {
             .await
             .assert_ok();
 
-        laravel::db::connection(database::APP)
-            .expect("writer")
-            .query(laravel::db::sqlx::AssertSqlSafe(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
-                 insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
-                   ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
-                   ('process_2', 'project_alpha', 'command', 'shell', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-                 insert into sessions (id, project_id, process_id, harness, session_role, started_at, last_title) values
-                   ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z', 'Refactoring the frobnicator')"
-                    .to_owned(),
-            ))
-            .statement()
-            .await
-            .expect("fixture");
+        run_sql(
+            &app.db,
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+             insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+               ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+               ('process_2', 'project_alpha', 'command', 'shell', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+             insert into sessions (id, project_id, process_id, harness, session_role, started_at, last_title) values
+               ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z', 'Refactoring the frobnicator')",
+        )
+        .await
+        .expect("fixture");
         let put = |path: &'static str, body: serde_json::Value| {
             app.put(path).header("host", HOST).header("origin", ORIGIN).json(body)
         };
@@ -9618,21 +9757,26 @@ async fn status_labels_and_search_round_trip() {
             .assert_status(422)
             .assert_exact_json(json!({ "message": "Only an agent can have a status label" }));
         let pin = async || {
-            laravel::db::connection(database::APP_READ)
-                .expect("reader")
-                .query("select status_label_id, status_label_set_by from processes where id = 'process_1'")
-                .select_one_as::<(Option<String>, Option<String>)>()
-                .await
-                .expect("pin")
-                .expect("row")
+            sqlx::query_as::<_, (Option<String>, Option<String>)>(
+                "select status_label_id, status_label_set_by from processes where id = 'process_1'",
+            )
+            .fetch_one(app.db.read())
+            .await
+            .expect("pin")
         };
         assert_eq!(pin().await, (Some("deploying".to_owned()), Some("user".to_owned())));
 
         // The owner's message clears only an agent's own label.
-        status_labels::user_input("process_1").await.expect("user input");
+        status_labels::user_input(app, "process_1")
+            .await
+            .expect("user input");
         assert_eq!(pin().await.0.as_deref(), Some("deploying"));
-        status_labels::set("process_1", Some("Blocked"), Source::Agent).await.expect("set");
-        status_labels::user_input("process_1").await.expect("user input");
+        status_labels::set(app, "process_1", Some("Blocked"), Source::Agent)
+            .await
+            .expect("set");
+        status_labels::user_input(app, "process_1")
+            .await
+            .expect("user input");
         assert_eq!(pin().await, (None, None));
 
         // Timeline events are indexed as they're written.
@@ -9645,11 +9789,18 @@ async fn status_labels_and_search_round_trip() {
         // Sessions written before the index existed join on a rebuild.
         let before = get("/api/search?query=frobnicator".into()).await.assert_ok().json();
         assert_eq!(before["results"], json!([]));
-        patterm_server::search::rebuild_index().await.expect("rebuild");
+        patterm_server::search::rebuild_index(&app.db)
+            .await
+            .expect("rebuild");
         let after = get("/api/search?query=frobnicator&project_id=project_alpha".into()).await.assert_ok().json();
         assert_eq!(after["results"][0]["owner_id"], json!("session_1"));
         assert_eq!(after["results"][0]["target"]["terminal_process_id"], json!("process_1"));
-        assert!(!patterm_server::search::ensure_index().await.expect("ensure"), "the version is current");
+        assert!(
+            !patterm_server::search::ensure_index(&app.db)
+                .await
+                .expect("ensure"),
+            "the version is current"
+        );
 
         // Deleting a label unpins it.
         put("/api/processes/process_1/status-label", json!({ "label": "deploying" })).await.assert_ok();
@@ -9662,26 +9813,29 @@ async fn status_labels_and_search_round_trip() {
             .json();
         assert_eq!(ids(&deleted), ids(&defaults));
         assert_eq!(pin().await, (None, None));
-    })
-    .await;
+    }
 }
 
 #[tokio::test]
 async fn agent_browsers_answer_before_they_start_and_unpack_chrome_safely() {
     let server = server(None).await;
     let app = &server.app;
-    app.scope(async || {
-        run_sql(
-            "insert into projects (id, name, path, created_at, updated_at, kind) values
-               ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
-             insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
-               ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-             insert into sessions (id, project_id, process_id, harness, session_role, started_at) values
-               ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z')",
-        )
-        .await?;
-        let get = |path: &'static str| app.get(path).header("host", HOST);
-        get("/api/browser/process_1/state").await.assert_ok().assert_exact_json(json!({
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+         insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+           ('process_1', 'project_alpha', 'agent', 'Agent', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, started_at) values
+           ('session_1', 'project_alpha', 'process_1', 'codex', 'orchestrator', '2026-12-01T00:00:00.000Z')",
+    )
+    .await
+    .expect("fixture");
+    let get = |path: &'static str| app.get(path).header("host", HOST);
+    get("/api/browser/process_1/state")
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({
             "running": false,
             "headed": false,
             "version": null,
@@ -9690,21 +9844,17 @@ async fn agent_browsers_answer_before_they_start_and_unpack_chrome_safely() {
             "activeTargetId": null,
             "help": null
         }));
-        get("/api/browser/process_1/frame?after=7&wait_ms=0")
-            .await
-            .assert_ok()
-            .assert_exact_json(json!({ "seq": 7, "data": null }));
-        get("/api/browser/process_1/frame?wait_ms=25001")
-            .await
-            .assert_status(422);
-        get("/api/browser/process_9/state")
-            .await
-            .assert_status(422)
-            .assert_exact_json(json!({ "message": "That agent is not running" }));
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .expect("browser routes");
+    get("/api/browser/process_1/frame?after=7&wait_ms=0")
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "seq": 7, "data": null }));
+    get("/api/browser/process_1/frame?wait_ms=25001")
+        .await
+        .assert_status(422);
+    get("/api/browser/process_9/state")
+        .await
+        .assert_status(422)
+        .assert_exact_json(json!({ "message": "That agent is not running" }));
 
     // An archive entry may not climb out of the folder Chrome unpacks into.
     use std::io::Write as _;
@@ -9742,24 +9892,21 @@ async fn agent_browsers_answer_before_they_start_and_unpack_chrome_safely() {
 async fn semantic_search_routes_admit_the_owner_and_do_not_start_on_boot() {
     use patterm_history::semantic::{MODEL_BYTES, MODEL_ID, MODEL_SHA256, model_path};
     use patterm_server::history::model_installer::InstallState;
-    use patterm_server::history::{HistoryHome, HistoryService};
+    use patterm_server::history::HistoryHome;
 
     let server = server(Some(node_access())).await;
     let app = &server.app;
     let home = tempfile::tempdir().expect("history home");
     let data_dir = server._data.path().to_path_buf();
-    let history = app.resolve::<HistoryService>().await;
-    app.scope(async || {
-        history
-            .start(
-                &data_dir,
-                &HistoryHome::Isolated(home.path().to_path_buf()),
-                false,
-            )
-            .await
-    })
-    .await
-    .expect("history");
+    app.history
+        .start(
+            app,
+            &data_dir,
+            &HistoryHome::Isolated(home.path().to_path_buf()),
+            false,
+        )
+        .await
+        .expect("history");
 
     // Without a cookie, the status, install and cancel routes are refused.
     app.get("/api/settings/semantic-search")
@@ -9832,18 +9979,15 @@ async fn semantic_search_routes_admit_the_owner_and_do_not_start_on_boot() {
         .assert_ok()
         .assert_json_path("model.install.status", "absent");
     assert!(!model_dir.exists());
-    app.scope(async || -> laravel::Result<()> {
-        let running = laravel::resolve::<HistoryService>().await?.get()?;
+    {
+        let running = app.history.get().expect("history running");
         assert_eq!(
             running.semantic.installer().state(),
             InstallState::Absent,
             "boot and GET must not start an install"
         );
         assert!(!running.semantic.installed());
-        Ok(())
-    })
-    .await
-    .expect("installer state");
+    }
 
     // Enabling needs a verified model; turning off is always allowed.
     app.put("/api/settings/semantic-search")
@@ -9992,7 +10136,7 @@ async fn semantic_search_routes_admit_the_owner_and_do_not_start_on_boot() {
 }
 
 /// Signs the owner in for the semantic-search route tests.
-async fn semantic_owner_cookie(app: &Application) -> String {
+async fn semantic_owner_cookie(app: &TestApp) -> String {
     let response = app
         .post("/api/login")
         .header("host", HOST)
@@ -10017,8 +10161,8 @@ async fn semantic_owner_cookie(app: &Application) -> String {
 #[tokio::test]
 async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
     use patterm_history::semantic::{MODEL_BYTES, MODEL_ID, MODEL_SHA256, model_path};
+    use patterm_server::history::HistoryHome;
     use patterm_server::history::model_installer::InstallState;
-    use patterm_server::history::{HistoryHome, HistoryService};
 
     let server = server(Some(node_access())).await;
     let app = &server.app;
@@ -10043,17 +10187,14 @@ async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
     // Build history only after the files exist, so the installer's cached
     // state starts as Installed.
     let home = tempfile::tempdir().expect("history home");
-    let history = app.resolve::<HistoryService>().await;
     let running = app
-        .scope(async || {
-            history
-                .start(
-                    &data_dir,
-                    &HistoryHome::Isolated(home.path().to_path_buf()),
-                    false,
-                )
-                .await
-        })
+        .history
+        .start(
+            app,
+            &data_dir,
+            &HistoryHome::Isolated(home.path().to_path_buf()),
+            false,
+        )
         .await
         .expect("history");
     let cookie = semantic_owner_cookie(app).await;
@@ -10084,16 +10225,13 @@ async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
         .assert_json_path("model.install.status", "absent");
 
     // The cached state itself is still Installed; the route checks the disk.
-    app.scope(async || -> laravel::Result<()> {
-        let running = laravel::resolve::<HistoryService>().await?.get()?;
+    {
+        let running = app.history.get().expect("history running");
         assert_eq!(
             running.semantic.installer().state(),
             InstallState::Installed
         );
-        Ok(())
-    })
-    .await
-    .expect("cached state");
+    }
 
     // The global shutdown transition closes admission synchronously, before
     // any drain awaits. A delayed caller already holding this Running is
@@ -10102,7 +10240,7 @@ async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
     running.close_install();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(
-        !running.semantic.installer().start(),
+        !running.semantic.installer().start(&app.http),
         "the transition-closed installer refuses a delayed start"
     );
     assert_eq!(
@@ -10119,9 +10257,9 @@ async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
         .assert_ok()
         .assert_json_path("model.install.status", "absent");
     // The eventual stop still closes, cancels and settles.
-    app.scope(async || running.stop().await).await;
+    running.stop().await;
     assert!(
-        !running.semantic.installer().start(),
+        !running.semantic.installer().start(&app.http),
         "the stopped installer refuses a start"
     );
 

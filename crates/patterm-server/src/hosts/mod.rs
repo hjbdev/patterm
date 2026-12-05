@@ -21,12 +21,14 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
 pub use connection::{Frame, HostConnection};
+use crate::error::AppError;
 
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(35);
 /// A Unix socket path is at most 108 bytes, with its terminating NUL.
@@ -71,12 +73,12 @@ pub enum HostError {
 impl HostError {
     /// As an API error: a host's refusal is the request's fault; anything
     /// else means the host is unavailable.
-    pub fn into_http(self) -> laravel::Error {
+    pub fn into_http(self) -> AppError {
         let status = match self {
-            Self::Refused(_) | Self::StartRefused { .. } => laravel::http::StatusCode::CONFLICT,
-            _ => laravel::http::StatusCode::SERVICE_UNAVAILABLE,
+            Self::Refused(_) | Self::StartRefused { .. } => StatusCode::CONFLICT,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
         };
-        laravel::abort_with(status, self.to_string())
+        AppError::http(status, self.to_string())
     }
 }
 

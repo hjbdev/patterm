@@ -4,45 +4,34 @@
 
 use std::time::Duration;
 
-use laravel::container::Inject;
-use laravel::http::Json;
-use laravel::routing::Router;
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
 use patterm_protocol::remote::{
     RemoteAccess, RemoteAccessMode, RemoteAccessSaved, RemoteAccessView,
 };
 
 use super::ApiJson;
-use crate::access::ServerAccess;
-use crate::config::ServerConfig;
-use crate::lifecycle::Lifecycle;
+use crate::app::App;
+use crate::error::AppResult;
 use crate::mcp::refused;
-use crate::remote::{self, RemoteStatus, Tailscale};
+use crate::remote;
 
 /// Long enough for the reply to reach the browser first.
 const RESTART_AFTER: Duration = Duration::from_millis(250);
 
-pub fn routes(route: &mut Router) {
-    route.get("/access/remote", show);
-    route.post("/access/remote", update);
+pub fn routes() -> Router<App> {
+    Router::new().route("/api/access/remote", get(show).post(update))
 }
 
-async fn show(
-    access: Inject<ServerAccess>,
-    config: Inject<ServerConfig>,
-    status: Inject<RemoteStatus>,
-    tailscale: Inject<Tailscale>,
-) -> laravel::Result<Json<RemoteAccessView>> {
-    Ok(Json(view(&access, &config, &status, &tailscale).await))
+async fn show(State(app): State<App>) -> AppResult<Json<RemoteAccessView>> {
+    Ok(Json(view(&app).await))
 }
 
 async fn update(
-    access: Inject<ServerAccess>,
-    config: Inject<ServerConfig>,
-    status: Inject<RemoteStatus>,
-    tailscale: Inject<Tailscale>,
-    lifecycle: Inject<Lifecycle>,
+    State(app): State<App>,
     ApiJson(input): ApiJson<RemoteAccess>,
-) -> laravel::Result<Json<RemoteAccessSaved>> {
+) -> AppResult<Json<RemoteAccessSaved>> {
     if input.mode == RemoteAccessMode::Network {
         let ours = input.bind.as_deref().is_some_and(|bind| {
             remote::machine_addresses()
@@ -54,46 +43,41 @@ async fn update(
         }
     }
     if input.mode == RemoteAccessMode::Tailscale {
-        let state = tailscale.state().await.map_err(refused)?;
+        let state = app.tailscale.state().await.map_err(refused)?;
         if input.owner_login.is_some() && input.owner_login != state.owner_login {
             return Err(refused(
                 "Only this machine's own Tailscale login can be the owner",
             ));
         }
     }
-    access
+    app.access
         .set_remote_access(input)
         .map_err(|error| refused(error.to_string()))?;
     // The address and origin are fixed at startup.
-    let restarting = config.supervised;
+    let restarting = app.config.supervised;
     if restarting {
-        let lifecycle = Inject::clone(&lifecycle);
+        let lifecycle_app = app.clone();
         tokio::spawn(async move {
             tokio::time::sleep(RESTART_AFTER).await;
-            lifecycle.request_restart();
+            lifecycle_app.lifecycle.request_restart();
         });
     }
     Ok(Json(RemoteAccessSaved {
-        view: view(&access, &config, &status, &tailscale).await,
+        view: view(&app).await,
         restarting,
     }))
 }
 
-async fn view(
-    access: &ServerAccess,
-    config: &ServerConfig,
-    status: &RemoteStatus,
-    tailscale: &Tailscale,
-) -> RemoteAccessView {
+async fn view(app: &App) -> RemoteAccessView {
     RemoteAccessView {
-        saved: access.remote_access(),
-        running: status.running(),
-        password_set: access.password_set(),
+        saved: app.access.remote_access(),
+        running: app.remote_status.running(),
+        password_set: app.access.password_set(),
         addresses: remote::machine_addresses()
             .iter()
             .map(ToString::to_string)
             .collect(),
-        tailscale: remote::view(tailscale.state().await),
-        can_restart: config.supervised,
+        tailscale: remote::view(app.tailscale.state().await),
+        can_restart: app.config.supervised,
     }
 }

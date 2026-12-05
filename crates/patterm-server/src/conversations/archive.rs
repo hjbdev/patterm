@@ -6,13 +6,18 @@
 //! did, and every lookup is scoped to the session's project, provider and
 //! native resume ID.
 
-use laravel::time::Timestamp;
+use axum::http::StatusCode;
+use jiff::Timestamp;
 use patterm_history::History;
 use patterm_protocol::conversation::Snapshot;
 use serde_json::Value;
 
-use crate::mcp::refused;
+use crate::error::{AppError, AppResult};
 use crate::time::now_iso;
+
+fn refused(message: &str) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
 
 /// Archived rows come in pages this size, newest first.
 pub const PAGE: i64 = 80;
@@ -61,7 +66,7 @@ pub fn cursor(before: &str, end: i64, anchor: &str) -> String {
     )
 }
 
-pub fn decode(cursor: &str) -> laravel::Result<Position> {
+pub fn decode(cursor: &str) -> AppResult<Position> {
     let raw = cursor
         .strip_prefix(PREFIX)
         .ok_or_else(|| refused(INVALID))?;
@@ -113,7 +118,7 @@ pub async fn count(
     resume_id: &str,
     project_id: &str,
     before: &str,
-) -> laravel::Result<i64> {
+) -> AppResult<i64> {
     Ok(history
         .reader()
         .archive(&patterm_history::ArchiveQuery {
@@ -138,7 +143,7 @@ pub async fn read(
     before: &str,
     end: i64,
     anchor: Option<&str>,
-) -> laravel::Result<Page> {
+) -> AppResult<Page> {
     if let Some(anchor) = anchor {
         let row = first_at(history, provider, resume_id, project_id, before, end - PAGE).await?;
         if row.as_deref() != Some(anchor) {
@@ -204,7 +209,7 @@ async fn first_at(
     project_id: &str,
     before: &str,
     offset: i64,
-) -> laravel::Result<Option<String>> {
+) -> AppResult<Option<String>> {
     Ok(history
         .reader()
         .archive(&patterm_history::ArchiveQuery {
@@ -223,7 +228,7 @@ async fn first_at(
 
 /// Imported rows as the typed older page carries them, in the renderer's
 /// history shape.
-pub fn values(messages: &[patterm_history::Message]) -> laravel::Result<Vec<Value>> {
+pub fn values(messages: &[patterm_history::Message]) -> AppResult<Vec<Value>> {
     messages
         .iter()
         .map(|message| Ok(serde_json::to_value(message)?))

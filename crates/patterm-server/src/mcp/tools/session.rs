@@ -2,16 +2,15 @@
 //! pins on itself (`status_set`, `status_label_list`,
 //! `status_label_create`).
 
-use laravel::db;
+use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::status_labels::{StatusLabel, StatusLabelColor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::database::APP;
+use crate::error::{AppError, AppResult};
 use crate::mcp::{Call, Registry, refused};
-use crate::processes;
 use crate::status_labels::{self, Source};
 
 pub fn register(registry: &mut Registry) {
@@ -40,7 +39,7 @@ pub fn register(registry: &mut Registry) {
                     "status_set requires an authenticated agent session on this host",
                 ));
             };
-            status_labels::set(process_id, args.label.as_deref(), Source::Agent).await
+            status_labels::set(&call.app, process_id, args.label.as_deref(), Source::Agent).await
         });
     registry
         .tool(
@@ -49,8 +48,8 @@ pub fn register(registry: &mut Registry) {
             "List the status labels the user configured, with when to use each, for status_set.",
         )
         .reads()
-        .handle(async |_call: Call, _args: NoArgs| {
-            let labels = status_labels::settings().await?.labels;
+        .handle(async |call: Call, _args: NoArgs| {
+            let labels = status_labels::settings(&call.app.db).await?.labels;
             Ok(json!({ "labels": labels.iter().map(describe).collect::<Vec<_>>() }))
         });
     registry
@@ -61,8 +60,9 @@ pub fn register(registry: &mut Registry) {
         )
         .usage(&["A label with the same name is returned with created false instead of a duplicate. The user can edit or delete it in Settings."])
         .changes(&[ChangeTopic::Settings, ChangeTopic::Workbench])
-        .handle(async |_call: Call, args: StatusLabelCreate| {
+        .handle(async |call: Call, args: StatusLabelCreate| {
             let (label, created) = status_labels::create(
+                &call.app,
                 &args.name,
                 args.color.into(),
                 args.description.as_deref(),
@@ -81,35 +81,47 @@ struct Rename {
 
 /// An agent's rename gives way to the user's: once the user has named the
 /// session (`display_name`), the agent's title is kept aside.
-async fn rename(call: Call, args: Rename) -> laravel::Result<Value> {
+async fn rename(call: Call, args: Rename) -> AppResult<Value> {
+    let trimmed = args.name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 500 {
+        return Err(AppError::http(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "A name needs 1 to 500 characters",
+        ));
+    }
     let caller = &call.caller;
-    let renamed = db::transaction(async |_| {
-        let display_name: Option<String> = db::connection(APP)?
-            .query("select display_name from sessions where id = ?")
+    let mut tx = call.app.db.begin().await?;
+    let display_name: Option<String> =
+        sqlx::query_scalar::<_, Option<String>>("select display_name from sessions where id = ?")
             .bind(&caller.session_id)
-            .scalar::<Option<String>>()
+            .fetch_optional(&mut *tx)
             .await?
             .flatten();
-        if display_name.is_some() {
-            return Ok(false);
+    if display_name.is_some() {
+        return Ok(json!({ "renamed": false, "reason": "user_override" }));
+    }
+    sqlx::query("update sessions set auto_title = ? where id = ?")
+        .bind(trimmed)
+        .bind(&caller.session_id)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(process_id) = &caller.process_id {
+        let renamed = sqlx::query("update processes set name = ?, updated_at = ? where id = ?")
+            .bind(trimmed)
+            .bind(crate::time::now_iso())
+            .bind(process_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if renamed == 0 {
+            return Err(AppError::http(
+                StatusCode::NOT_FOUND,
+                format!("unknown process: {process_id}"),
+            ));
         }
-        db::connection(APP)?
-            .query("update sessions set auto_title = ? where id = ?")
-            .bind(args.name.trim())
-            .bind(&caller.session_id)
-            .statement()
-            .await?;
-        if let Some(process_id) = &caller.process_id {
-            processes::rename(process_id, &args.name).await?;
-        }
-        Ok(true)
-    })
-    .await?;
-    Ok(if renamed {
-        json!({ "renamed": true })
-    } else {
-        json!({ "renamed": false, "reason": "user_override" })
-    })
+    }
+    tx.commit().await?;
+    Ok(json!({ "renamed": true }))
 }
 
 #[derive(Deserialize, JsonSchema)]

@@ -29,21 +29,20 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use laravel::db;
-use laravel::event::Event;
-use laravel::http::StatusCode;
-use laravel::time::Timestamp;
+use axum::http::StatusCode;
+use jiff::Timestamp;
 use patterm_protocol::harness_host::Command;
 use patterm_protocol::settings::{
     IdleCompaction as Described, IdleCompactionMinutes, IdleCompactionSettings,
 };
 use tokio::task::AbortHandle;
 
-use super::Agents;
-use crate::database::{APP, APP_READ};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::events::ActivityChanged;
 use crate::time::iso;
 
@@ -141,10 +140,10 @@ fn enabled(settings: IdleCompactionSettings, harness: &str) -> bool {
 }
 
 /// The settings, with each harness's idle time in minutes.
-pub async fn describe() -> laravel::Result<Described> {
+pub async fn describe(db: &Database) -> AppResult<Described> {
     let minutes = |ms: i64| u32::try_from(ms / MINUTE_MS).unwrap_or(0);
     Ok(Described {
-        settings: crate::settings::read::<IdleCompactionSettings>().await?,
+        settings: crate::settings::read::<IdleCompactionSettings>(db).await?,
         after_minutes: IdleCompactionMinutes {
             claude: minutes(CLAUDE_AFTER_MS),
             codex: minutes(CODEX_AFTER_MS),
@@ -153,7 +152,7 @@ pub async fn describe() -> laravel::Result<Described> {
     })
 }
 
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 struct Row {
     harness: Option<String>,
     activity: Option<String>,
@@ -200,11 +199,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn now_ms() -> i64 {
-    laravel::now().timestamp().as_millisecond()
+    Timestamp::now().as_millisecond()
 }
 
 fn now_iso() -> String {
-    iso(laravel::now().timestamp())
+    iso(Timestamp::now())
 }
 
 fn parse_ms(value: &str) -> Option<i64> {
@@ -216,35 +215,28 @@ fn parse_ms(value: &str) -> Option<i64> {
 
 /// Tells idle compaction about a turn, compaction or model change. Failures
 /// are logged: compaction must never hold up the agent.
-pub async fn signal(process_id: &str, signal: Signal) {
-    let result = match laravel::resolve::<IdleCompaction>().await {
-        Ok(service) => service.signalled(process_id, signal).await,
-        Err(error) => Err(error),
-    };
-    if let Err(error) = result {
+pub async fn signal(app: &App, process_id: &str, signal: Signal) {
+    if let Err(error) = app.compaction.signalled(app, process_id, signal).await {
         tracing::warn!(process = process_id, ?signal, %error, "idle compaction could not follow a signal");
     }
 }
 
 /// Listens to `ActivityChanged`, after the activity notifications, so they
 /// see a compaction's turn end before its notice clears.
-pub async fn activity_changed(
-    event: Event<ActivityChanged>,
-    service: laravel::container::Inject<IdleCompaction>,
-) {
-    if let Err(error) = service.changed(&event).await {
+pub async fn activity_changed(app: &App, event: &ActivityChanged) {
+    if let Err(error) = app.compaction.changed(app, event).await {
         tracing::warn!(process = %event.process_id, %error, "idle compaction could not follow an activity change");
     }
 }
 
 /// Whether an automatic compaction's turn is running, so its end isn't
 /// announced. A /compact the user typed is announced as usual.
-pub async fn compacting(process_id: &str) -> laravel::Result<bool> {
-    let notice: Option<Option<String>> = db::connection(APP_READ)?
-        .query("select cache_compaction_notice from processes where id = ?")
-        .bind(process_id)
-        .scalar()
-        .await?;
+pub async fn compacting(db: &Database, process_id: &str) -> AppResult<bool> {
+    let notice: Option<Option<String>> =
+        sqlx::query_scalar("select cache_compaction_notice from processes where id = ?")
+            .bind(process_id)
+            .fetch_optional(db.read())
+            .await?;
     Ok(notice.flatten().is_some())
 }
 
@@ -253,23 +245,21 @@ impl IdleCompaction {
     /// keeps its deadline only if the native agent shows nothing ran since;
     /// that's checked when the deadline arrives. A compaction still running
     /// is announced when it ends. Runs before any activity event.
-    pub async fn start(&self) -> laravel::Result<()> {
-        db::connection(APP)?
-            .query(
-                "update processes set cache_compaction_notice = null
-                 where cache_compaction_notice is not null",
-            )
-            .statement()
-            .await?;
-        let saved: Vec<String> = db::connection(APP_READ)?
-            .query(
-                "select id from processes where status = 'running'
-                   and cache_compaction = 'armed' and cache_idle_since is not null",
-            )
-            .select_as()
-            .await?;
+    pub async fn start(&self, app: &App) -> AppResult<()> {
+        sqlx::query(
+            "update processes set cache_compaction_notice = null
+             where cache_compaction_notice is not null",
+        )
+        .execute(app.db.write())
+        .await?;
+        let saved: Vec<String> = sqlx::query_scalar(
+            "select id from processes where status = 'running'
+               and cache_compaction = 'armed' and cache_idle_since is not null",
+        )
+        .fetch_all(app.db.read())
+        .await?;
         for process_id in saved {
-            self.schedule(&process_id, None).await?;
+            self.schedule(app, &process_id, None).await?;
             if lock(&self.timers).contains_key(&process_id) {
                 lock(&self.restored).insert(process_id.clone());
                 tracing::info!(process = %process_id, "idle compaction restored a deadline");
@@ -278,9 +268,9 @@ impl IdleCompaction {
         Ok(())
     }
 
-    async fn changed(&self, change: &ActivityChanged) -> laravel::Result<()> {
+    async fn changed(&self, app: &App, change: &ActivityChanged) -> AppResult<()> {
         let process_id = change.process_id.as_str();
-        let Some(row) = read_row(process_id).await? else {
+        let Some(row) = read_row(&app.db, process_id).await? else {
             return Ok(());
         };
         if !row.eligible() {
@@ -293,7 +283,7 @@ impl IdleCompaction {
                 // compaction itself.
                 self.cancel(process_id);
                 if row.armed() && row.idle_since.is_some() {
-                    self.write(process_id, Some("armed"), None).await?;
+                    self.write(&app.db, process_id, Some("armed"), None).await?;
                 }
             }
             // A background task can ask between turns. That isn't a new
@@ -304,25 +294,25 @@ impl IdleCompaction {
                 // turn is the next to end, seen live or in a reconnect
                 // snapshot.
                 if row.notice.is_some() {
-                    set_notice(process_id, None).await?;
+                    set_notice(&app.db, process_id, None).await?;
                     tracing::info!(process = process_id, "idle compaction finished");
                 }
                 if row.armed() && activity == "idle" {
                     if row.idle_since.is_some() {
-                        self.schedule(process_id, None).await?;
+                        self.schedule(app, process_id, None).await?;
                     } else if change.snapshot {
                         // The turn ended while Patterm wasn't watching, so
                         // the cache's age is unknown.
-                        self.write(process_id, None, None).await?;
+                        self.write(&app.db, process_id, None, None).await?;
                         tracing::info!(
                             process = process_id,
                             reason = "unknown idle time",
                             "idle compaction skipped"
                         );
                     } else {
-                        self.write(process_id, Some("armed"), Some(now_iso()))
+                        self.write(&app.db, process_id, Some("armed"), Some(now_iso()))
                             .await?;
-                        self.schedule(process_id, None).await?;
+                        self.schedule(app, process_id, None).await?;
                     }
                 }
             }
@@ -331,8 +321,8 @@ impl IdleCompaction {
         Ok(())
     }
 
-    async fn signalled(&self, process_id: &str, signal: Signal) -> laravel::Result<()> {
-        let Some(row) = read_row(process_id).await? else {
+    async fn signalled(&self, app: &App, process_id: &str, signal: Signal) -> AppResult<()> {
+        let Some(row) = read_row(&app.db, process_id).await? else {
             return Ok(());
         };
         if !row.eligible() {
@@ -348,7 +338,7 @@ impl IdleCompaction {
             Signal::Disconnected => {
                 if row.armed() {
                     self.cancel(process_id);
-                    self.write(process_id, None, None).await?;
+                    self.write(&app.db, process_id, None, None).await?;
                     tracing::info!(
                         process = process_id,
                         reason = "disconnected",
@@ -362,17 +352,17 @@ impl IdleCompaction {
                 // starts idling now.
                 self.cancel(process_id);
                 let idle = row.activity() == "idle";
-                self.write(process_id, Some("armed"), idle.then(now_iso))
+                self.write(&app.db, process_id, Some("armed"), idle.then(now_iso))
                     .await?;
                 if idle {
-                    self.schedule(process_id, None).await?;
+                    self.schedule(app, process_id, None).await?;
                 }
             }
             // Any compaction counts as the idle period's; the cache belongs
             // to the previous model until a turn runs on the new one.
             Signal::Compact | Signal::Model => {
                 self.cancel(process_id);
-                self.write(process_id, None, None).await?;
+                self.write(&app.db, process_id, None, None).await?;
             }
         }
         Ok(())
@@ -380,9 +370,14 @@ impl IdleCompaction {
 
     /// Sets the agent's deadline from its idle time, `after` past it or its
     /// harness's first deadline.
-    async fn schedule(&self, process_id: &str, after: Option<i64>) -> laravel::Result<()> {
+    async fn schedule(
+        &self,
+        app: &App,
+        process_id: &str,
+        after: Option<i64>,
+    ) -> AppResult<()> {
         self.cancel(process_id);
-        let Some(row) = read_row(process_id).await? else {
+        let Some(row) = read_row(&app.db, process_id).await? else {
             return Ok(());
         };
         let Some(after) = after.or_else(|| first_delay(row.harness())) else {
@@ -392,32 +387,26 @@ impl IdleCompaction {
             return Ok(());
         };
         let delay = u64::try_from(idle_since + after - now_ms()).unwrap_or(0);
-        self.arm(process_id, Duration::from_millis(delay));
+        self.arm(app, process_id, Duration::from_millis(delay));
         Ok(())
     }
 
     /// Fires the deadline after `delay`. Synchronous, so a deadline's
     /// future, which can schedule again, doesn't contain itself.
-    fn arm(&self, process_id: &str, delay: Duration) {
+    fn arm(&self, app: &App, process_id: &str, delay: Duration) {
         let generation = self.generations.fetch_add(1, Ordering::Relaxed);
         let owned = process_id.to_owned();
-        let handle = laravel::task::spawn(async move {
+        let app = app.clone();
+        let handle = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            let service = match laravel::resolve::<IdleCompaction>().await {
-                Ok(service) => service,
-                Err(error) => {
-                    tracing::warn!(%error, "idle compaction is unavailable");
-                    return;
-                }
-            };
             {
-                let mut timers = lock(&service.timers);
+                let mut timers = lock(&app.compaction.timers);
                 if timers.get(&owned).map(|(current, _)| *current) != Some(generation) {
                     return;
                 }
                 timers.remove(&owned);
             }
-            if let Err(error) = service.fire(&owned).await {
+            if let Err(error) = app.compaction.fire(&app, &owned).await {
                 tracing::warn!(process = %owned, %error, "idle compaction failed");
             }
         })
@@ -431,21 +420,20 @@ impl IdleCompaction {
         }
     }
 
-    async fn fire(&self, process_id: &str) -> laravel::Result<()> {
-        let Some(row) = waiting(process_id).await? else {
+    async fn fire(&self, app: &App, process_id: &str) -> AppResult<()> {
+        let Some(row) = waiting(&app.db, process_id).await? else {
             return Ok(());
         };
         let harness = row.harness().to_owned();
-        let settings = crate::settings::read::<IdleCompactionSettings>().await?;
+        let settings = crate::settings::read::<IdleCompactionSettings>(&app.db).await?;
         if !enabled(settings, &harness) {
-            self.write(process_id, None, None).await?;
+            self.write(&app.db, process_id, None, None).await?;
             tracing::info!(process = process_id, %harness, reason = "disabled", "idle compaction skipped");
             return Ok(());
         }
-        let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
         if lock(&self.restored).contains(process_id) {
-            let last = last_activity(&agents, process_id).await.ok().flatten();
-            if !unchanged(process_id, &row).await? {
+            let last = last_activity(app, process_id).await.ok().flatten();
+            if !unchanged(&app.db, process_id, &row).await? {
                 return Ok(());
             }
             // Unknown, or work that ran while Patterm wasn't watching, leaves
@@ -453,7 +441,7 @@ impl IdleCompaction {
             let idle_since = row.idle_since.as_deref().and_then(parse_ms);
             if last.is_none() || idle_since.is_none_or(|idle| last > Some(idle + RESTORED_SLOP_MS))
             {
-                self.write(process_id, None, None).await?;
+                self.write(&app.db, process_id, None, None).await?;
                 tracing::info!(process = process_id, %harness, reason = "restart", last_activity = ?last, "idle compaction skipped");
                 return Ok(());
             }
@@ -462,24 +450,24 @@ impl IdleCompaction {
         let model = if harness == "claude" {
             None
         } else {
-            model(&agents, process_id).await?
+            model(app, process_id).await?
         };
-        if !unchanged(process_id, &row).await? {
+        if !unchanged(&app.db, process_id, &row).await? {
             return Ok(());
         }
         let Some(after) = idle_delay(&harness, model.as_deref()) else {
-            self.write(process_id, None, None).await?;
+            self.write(&app.db, process_id, None, None).await?;
             tracing::info!(process = process_id, %harness, ?model, reason = "model", "idle compaction skipped");
             return Ok(());
         };
         // A model with a longer cache waits on from the harness's first
         // deadline.
-        if !self.due(process_id, after).await? {
+        if !self.due(app, process_id, after).await? {
             return Ok(());
         }
         // A bot or the assistant compacts only with its voice call inactive.
-        if crate::bots::voice::voice_active(process_id).await {
-            self.write(process_id, None, None).await?;
+        if app.bots.voice_state(Some(process_id)).active {
+            self.write(&app.db, process_id, None, None).await?;
             tracing::info!(process = process_id, %harness, reason = "voice", "idle compaction skipped");
             return Ok(());
         }
@@ -489,8 +477,8 @@ impl IdleCompaction {
             now_ms(),
             self.attempts.fetch_add(1, Ordering::Relaxed) + 1
         );
-        set_notice(process_id, Some(&attempt)).await?;
-        let Err(error) = agents.turn_command(process_id, Command::Compact).await else {
+        set_notice(&app.db, process_id, Some(&attempt)).await?;
+        let Err(error) = app.agents.turn_command(app, process_id, Command::Compact).await else {
             return Ok(());
         };
         // Only this attempt's notice, and only if the attempt never started.
@@ -499,20 +487,20 @@ impl IdleCompaction {
         // idle has no turn whose end would clear the notice, so it goes; if
         // it did start, its end is announced rather than hiding the next
         // turn's. The next turn arms the agent again.
-        let uncertain = error.status() == StatusCode::BAD_GATEWAY;
-        if let Some(current) = read_row(process_id).await?
+        let uncertain = error.status_code() == StatusCode::BAD_GATEWAY;
+        if let Some(current) = read_row(&app.db, process_id).await?
             && current.notice.as_deref() == Some(attempt.as_str())
             && (!uncertain || current.activity() == "idle")
         {
-            set_notice(process_id, None).await?;
+            set_notice(&app.db, process_id, None).await?;
         }
         Err(error)
     }
 
     /// Whether a waiting agent has idled for `after`, and not so long that
     /// its cache has gone. Too soon, it waits on.
-    async fn due(&self, process_id: &str, after: i64) -> laravel::Result<bool> {
-        let Some(row) = waiting(process_id).await? else {
+    async fn due(&self, app: &App, process_id: &str, after: i64) -> AppResult<bool> {
+        let Some(row) = waiting(&app.db, process_id).await? else {
             return Ok(false);
         };
         let Some(idle_since) = row.idle_since.as_deref().and_then(parse_ms) else {
@@ -520,11 +508,11 @@ impl IdleCompaction {
         };
         let idle_for = now_ms() - idle_since;
         if idle_for < after {
-            self.schedule(process_id, Some(after)).await?;
+            self.schedule(app, process_id, Some(after)).await?;
             return Ok(false);
         }
         if idle_for > after + LATE_MS {
-            self.write(process_id, None, None).await?;
+            self.write(&app.db, process_id, None, None).await?;
             tracing::info!(
                 process = process_id,
                 reason = "late",
@@ -540,64 +528,62 @@ impl IdleCompaction {
     /// applies.
     async fn write(
         &self,
+        db: &Database,
         process_id: &str,
         state: Option<&str>,
         idle_since: Option<String>,
-    ) -> laravel::Result<()> {
+    ) -> AppResult<()> {
         lock(&self.restored).remove(process_id);
-        db::connection(APP)?
-            .query("update processes set cache_compaction = ?, cache_idle_since = ? where id = ?")
+        sqlx::query("update processes set cache_compaction = ?, cache_idle_since = ? where id = ?")
             .bind(state)
             .bind(idle_since)
             .bind(process_id)
-            .statement()
+            .execute(db.write())
             .await?;
         Ok(())
     }
 }
 
-async fn read_row(process_id: &str) -> laravel::Result<Option<Row>> {
-    db::connection(APP_READ)?
-        .query(
-            "select sessions.harness, processes.activity,
-               processes.cache_compaction as state, processes.cache_idle_since as idle_since,
-               processes.cache_compaction_notice as notice
-             from processes join sessions on sessions.process_id = processes.id
-             where processes.id = ? and processes.status = 'running' and sessions.exited_at is null
-             order by sessions.started_at desc limit 1",
-        )
-        .bind(process_id)
-        .select_one_as::<Row>()
-        .await
+async fn read_row(db: &Database, process_id: &str) -> AppResult<Option<Row>> {
+    Ok(sqlx::query_as::<_, Row>(
+        "select sessions.harness, processes.activity,
+           processes.cache_compaction as state, processes.cache_idle_since as idle_since,
+           processes.cache_compaction_notice as notice
+         from processes join sessions on sessions.process_id = processes.id
+         where processes.id = ? and processes.status = 'running' and sessions.exited_at is null
+         order by sessions.started_at desc limit 1",
+    )
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 /// An armed agent that's still idle.
-async fn waiting(process_id: &str) -> laravel::Result<Option<Row>> {
-    Ok(read_row(process_id).await?.filter(|row| {
+async fn waiting(db: &Database, process_id: &str) -> AppResult<Option<Row>> {
+    Ok(read_row(db, process_id).await?.filter(|row| {
         row.eligible() && row.armed() && row.idle_since.is_some() && row.activity() == "idle"
     }))
 }
 
 /// A turn, model change or compaction during a lookup owns the row now.
-async fn unchanged(process_id: &str, row: &Row) -> laravel::Result<bool> {
-    Ok(read_row(process_id)
+async fn unchanged(db: &Database, process_id: &str, row: &Row) -> AppResult<bool> {
+    Ok(read_row(db, process_id)
         .await?
         .is_some_and(|current| current.armed() && current.idle_since == row.idle_since))
 }
 
-async fn set_notice(process_id: &str, notice: Option<&str>) -> laravel::Result<()> {
-    db::connection(APP)?
-        .query("update processes set cache_compaction_notice = ? where id = ?")
+async fn set_notice(db: &Database, process_id: &str, notice: Option<&str>) -> AppResult<()> {
+    sqlx::query("update processes set cache_compaction_notice = ? where id = ?")
         .bind(notice)
         .bind(process_id)
-        .statement()
+        .execute(db.write())
         .await?;
     Ok(())
 }
 
 /// The agent's model, from its `model` selector.
-async fn model(agents: &Agents, process_id: &str) -> laravel::Result<Option<String>> {
-    let subscribed = agents.snapshot(process_id).await?;
+async fn model(app: &App, process_id: &str) -> AppResult<Option<String>> {
+    let subscribed = app.agents.snapshot(app, process_id).await?;
     Ok(subscribed
         .snapshot
         .controls
@@ -611,8 +597,8 @@ async fn model(agents: &Agents, process_id: &str) -> laravel::Result<Option<Stri
 /// When the native agent last did anything, in epoch milliseconds: the
 /// latest start or finish time of its conversation's live rows, which carry
 /// the native time where the harness has one.
-async fn last_activity(agents: &Agents, process_id: &str) -> laravel::Result<Option<i64>> {
-    let subscribed = agents.snapshot(process_id).await?;
+async fn last_activity(app: &App, process_id: &str) -> AppResult<Option<i64>> {
+    let subscribed = app.agents.snapshot(app, process_id).await?;
     Ok(subscribed
         .snapshot
         .messages

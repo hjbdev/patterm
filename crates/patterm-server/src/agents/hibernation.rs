@@ -20,15 +20,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use laravel::db;
-use laravel::time::Timestamp;
+use jiff::Timestamp;
 use patterm_protocol::conversation::{DeliveryStatus, OlderPage, Snapshot};
 use patterm_protocol::harness_host::Subscribed;
 use patterm_protocol::timers::TimerStatus;
 
 use super::{Agents, Followed, lock};
-use crate::database::{APP, APP_READ};
-use crate::harness::Harnesses;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 
 /// How long an agent idles before it hibernates, unless the environment
 /// says otherwise.
@@ -95,7 +95,7 @@ fn idle_limit() -> Option<Duration> {
 
 /// Sweeps for idle agents until the server stops. Run once, after the
 /// agents are reconciled.
-pub async fn run(agents: Arc<Agents>) {
+pub async fn run(app: App) {
     let Some(idle) = idle_limit() else {
         return;
     };
@@ -104,13 +104,13 @@ pub async fn run(agents: Arc<Agents>) {
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        if let Err(error) = agents.sweep_idle(idle).await {
+        if let Err(error) = app.agents.sweep_idle(&app, idle).await {
             tracing::warn!(%error, "the idle agent sweep failed");
         }
     }
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Candidate {
     process_id: String,
     session_id: String,
@@ -168,18 +168,17 @@ impl Agents {
     /// Whether something keeps the agent from hibernating however long it
     /// idles: a hold ([`keep_awake`](Self::keep_awake)), idle compaction,
     /// or a pending timer it owns (TS's `isBusy`).
-    pub async fn is_hibernation_exempt(&self, process_id: &str) -> laravel::Result<bool> {
+    pub async fn is_hibernation_exempt(&self, app: &App, process_id: &str) -> AppResult<bool> {
         if lock(&self.hibernation.holds).contains_key(process_id) {
             return Ok(true);
         }
-        if super::compaction::compacting(process_id).await? {
+        if super::compaction::compacting(&app.db, process_id).await? {
             return Ok(true);
         }
-        if crate::bots::voice::voice_active(process_id).await {
+        if app.bots.voice_state(Some(process_id)).active {
             return Ok(true);
         }
-        let timers = laravel::resolve::<crate::timers::Timers>().await?;
-        Ok(timers.list().iter().any(|timer| {
+        Ok(app.timers.list().iter().any(|timer| {
             timer.status == TimerStatus::Pending
                 && timer.owner_process_id.as_deref() == Some(process_id)
         }))
@@ -214,39 +213,38 @@ impl Agents {
 
     /// Wakes a hibernated agent, or waits for one waking or hibernating
     /// now. A failed wake leaves it hibernated, and the caller gets why.
-    pub async fn ensure_awake(&self, process_id: &str) -> laravel::Result<()> {
+    pub async fn ensure_awake(&self, app: &App, process_id: &str) -> AppResult<()> {
         self.touch(process_id);
         let transition = self.transition(process_id).lock_owned().await;
         let Some(asleep) = lock(&self.hibernation.asleep).get(process_id).cloned() else {
             return Ok(());
         };
-        let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
+        let app = app.clone();
         let process_id = process_id.to_owned();
         // Closing the caller can drop its MCP request during the wake.
         // Keep the lock until the CLI is tracked or stopped.
-        laravel::task::spawn(async move {
+        tokio::spawn(async move {
             let _transition = transition;
-            agents.wake(&process_id, &asleep).await
+            app.agents.wake(&app, &process_id, &asleep).await
         })
-        .await?
+        .await
+        .map_err(AppError::internal)?
     }
 
-    async fn wake(self: &Arc<Self>, process_id: &str, asleep: &Asleep) -> laravel::Result<()> {
-        let project_id: Option<String> = db::connection(APP_READ)?
-            .query("select project_id from sessions where id = ?")
-            .bind(&asleep.session_id)
-            .scalar()
-            .await?;
+    async fn wake(&self, app: &App, process_id: &str, asleep: &Asleep) -> AppResult<()> {
+        let project_id: Option<String> =
+            sqlx::query_scalar("select project_id from sessions where id = ?")
+                .bind(&asleep.session_id)
+                .fetch_optional(app.db.read())
+                .await?;
         let project_id = project_id.ok_or_else(|| super::not_found(&asleep.session_id))?;
         // Held until the agent is followed, as a launch is, so removing the
         // project waits for the wake or finds it hibernated.
-        let _entry = crate::processes::enter(&project_id).await?;
-        super::launch::wake(&asleep.session_id).await?;
-        if let Err(error) = self.track(&asleep.session_id).await {
+        let _entry = crate::processes::enter(app, &project_id)?;
+        super::launch::wake(app, &asleep.session_id).await?;
+        if let Err(error) = self.track(app, &asleep.session_id).await {
             // The CLI runs but can't be followed: stop it, and stay asleep.
-            if let Ok(harnesses) = laravel::resolve::<Harnesses>().await
-                && let Err(stop) = harnesses.stop(&asleep.session_id).await
-            {
+            if let Err(stop) = app.harnesses.stop(&asleep.session_id).await {
                 tracing::warn!(%stop, process = process_id, "a woken agent that could not be followed would not stop");
             }
             return Err(error);
@@ -254,7 +252,7 @@ impl Agents {
         lock(&self.hibernation.asleep).remove(process_id);
         // It's awake either way; a mark left behind only makes a restart
         // wake it on first use.
-        if let Err(error) = clear_hibernated(&asleep.session_id).await {
+        if let Err(error) = clear_hibernated(&app.db, &asleep.session_id).await {
             tracing::warn!(%error, process = process_id, "a woken agent's hibernated mark stayed");
         }
         self.touch(process_id);
@@ -267,14 +265,15 @@ impl Agents {
     /// hibernate or wake in flight, which the caller must not hold.
     pub(super) async fn end_hibernation(
         &self,
+        db: &Database,
         process_id: &str,
-    ) -> laravel::Result<Option<String>> {
+    ) -> AppResult<Option<String>> {
         let transition = self.transition(process_id);
         let _transition = transition.lock().await;
         let Some(asleep) = lock(&self.hibernation.asleep).remove(process_id) else {
             return Ok(None);
         };
-        clear_hibernated(&asleep.session_id).await?;
+        clear_hibernated(db, &asleep.session_id).await?;
         Ok(Some(asleep.session_id))
     }
 
@@ -310,28 +309,26 @@ impl Agents {
 
     /// One sweep: hibernates every agent idle for `idle` with nothing in
     /// flight.
-    async fn sweep_idle(&self, idle: Duration) -> laravel::Result<()> {
+    async fn sweep_idle(&self, app: &App, idle: Duration) -> AppResult<()> {
         if self.hibernation.sweeping.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let swept = self.sweep_candidates(idle).await;
+        let swept = self.sweep_candidates(app, idle).await;
         self.hibernation.sweeping.store(false, Ordering::Release);
         swept
     }
 
-    async fn sweep_candidates(&self, idle: Duration) -> laravel::Result<()> {
-        let rows = db::connection(APP_READ)?
-            .query(candidates!(""))
-            .select_as::<Candidate>()
+    async fn sweep_candidates(&self, app: &App, idle: Duration) -> AppResult<()> {
+        let rows = sqlx::query_as::<_, Candidate>(candidates!(""))
+            .fetch_all(app.db.read())
             .await?;
-        let sockets = laravel::resolve::<crate::socket::Sockets>().await?;
         let idle_ms = i64::try_from(idle.as_millis()).unwrap_or(i64::MAX);
         for row in rows {
             if !supported(&row.harness)
                 || self.is_hibernated(&row.process_id)
                 || self.session_of(&row.process_id).as_deref() != Some(row.session_id.as_str())
                 // Someone has its conversation open.
-                || sockets.subscribed(&row.process_id)
+                || app.sockets.subscribed(&row.process_id)
             {
                 continue;
             }
@@ -346,8 +343,8 @@ impl Agents {
             if Timestamp::now().as_millisecond() - touched.max(updated) < idle_ms {
                 continue;
             }
-            if self.is_hibernation_exempt(&row.process_id).await?
-                || self.prompt_pending(&row.process_id).await?
+            if self.is_hibernation_exempt(app, &row.process_id).await?
+                || self.prompt_pending(&app.db, &row.process_id).await?
             {
                 continue;
             }
@@ -368,7 +365,7 @@ impl Agents {
             let Ok(_transition) = transition.try_lock() else {
                 continue;
             };
-            if let Err(error) = self.hibernate(&row).await {
+            if let Err(error) = self.hibernate(app, &row).await {
                 tracing::warn!(%error, process = %row.process_id, "an idle agent could not hibernate");
             }
         }
@@ -377,18 +374,18 @@ impl Agents {
 
     /// Stops an idle agent's CLI and keeps its conversation as it is now.
     /// The caller holds its send chain and transition.
-    async fn hibernate(&self, row: &Candidate) -> laravel::Result<()> {
+    async fn hibernate(&self, app: &App, row: &Candidate) -> AppResult<()> {
         if self.session_of(&row.process_id).is_none() {
             return Ok(());
         }
-        let harnesses = laravel::resolve::<Harnesses>().await?;
-        let subscribed = harnesses
+        let subscribed = app
+            .harnesses
             .snapshot(&row.session_id)
             .await
             .map_err(super::host_error)?;
         // Decided by the write: only an agent still idle, with nothing
         // asked, running or set, is marked.
-        if !mark_hibernated(&row.session_id).await? {
+        if !mark_hibernated(&app.db, &row.session_id).await? {
             return Ok(());
         }
         lock(&self.hibernation.asleep).insert(
@@ -399,9 +396,9 @@ impl Agents {
                 snapshot: resting(subscribed.snapshot),
             },
         );
-        if let Err(error) = harnesses.stop(&row.session_id).await {
+        if let Err(error) = app.harnesses.stop(&row.session_id).await {
             lock(&self.hibernation.asleep).remove(&row.process_id);
-            clear_hibernated(&row.session_id).await?;
+            clear_hibernated(&app.db, &row.session_id).await?;
             return Err(super::host_error(error));
         }
         tracing::info!(process = %row.process_id, harness = %row.harness, "an idle agent hibernated");
@@ -411,36 +408,34 @@ impl Agents {
 
 /// Marks a session hibernated if its agent is still a candidate, in one
 /// guarded statement: `false` when it no longer is.
-async fn mark_hibernated(session_id: &str) -> laravel::Result<bool> {
-    let marked = db::connection(APP)?
-        .query(
-            "update sessions set runtime_state =
-               json_set(coalesce(runtime_state, '{}'), '$.hibernatedAt', ?)
-             where id = ? and exited_at is null and resume_id is not null
-               and json_extract(runtime_state, '$.hibernatedAt') is null
-               and exists (select 1 from processes where processes.id = sessions.process_id
-                 and processes.status = 'running' and processes.activity = 'idle'
-                 and processes.background_tasks = 0 and processes.goal_status is null
-                 and processes.asking is null)",
-        )
-        .bind(crate::time::now_iso())
-        .bind(session_id)
-        .statement()
-        .await?;
+async fn mark_hibernated(db: &Database, session_id: &str) -> AppResult<bool> {
+    let marked = sqlx::query(
+        "update sessions set runtime_state =
+           json_set(coalesce(runtime_state, '{}'), '$.hibernatedAt', ?)
+         where id = ? and exited_at is null and resume_id is not null
+           and json_extract(runtime_state, '$.hibernatedAt') is null
+           and exists (select 1 from processes where processes.id = sessions.process_id
+             and processes.status = 'running' and processes.activity = 'idle'
+             and processes.background_tasks = 0 and processes.goal_status is null
+             and processes.asking is null)",
+    )
+    .bind(crate::time::now_iso())
+    .bind(session_id)
+    .execute(db.write())
+    .await?;
     Ok(marked.rows_affected() > 0)
 }
 
 /// Clears a session's hibernated mark, so a restart doesn't keep it
 /// hibernated.
-pub(super) async fn clear_hibernated(session_id: &str) -> laravel::Result<()> {
-    db::connection(APP)?
-        .query(
-            "update sessions set runtime_state = json_remove(runtime_state, '$.hibernatedAt')
-             where id = ? and json_extract(runtime_state, '$.hibernatedAt') is not null",
-        )
-        .bind(session_id)
-        .statement()
-        .await?;
+pub(super) async fn clear_hibernated(db: &Database, session_id: &str) -> AppResult<()> {
+    sqlx::query(
+        "update sessions set runtime_state = json_remove(runtime_state, '$.hibernatedAt')
+         where id = ? and json_extract(runtime_state, '$.hibernatedAt') is not null",
+    )
+    .bind(session_id)
+    .execute(db.write())
+    .await?;
     Ok(())
 }
 

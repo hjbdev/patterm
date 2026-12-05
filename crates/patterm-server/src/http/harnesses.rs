@@ -8,75 +8,78 @@
 //! - `POST /api/harnesses/opencode/restart` (`opencode_service_restart`)
 //! - `GET /api/transcript-images/{sha256}`
 
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use laravel::container::Inject;
-use laravel::http::Json;
-use laravel::routing::{Params, Router};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use patterm_protocol::harnesses::{
     Discovery, HarnessList, HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted,
     TranscriptImage,
 };
 
 use super::ApiJson;
-use crate::config::ServerConfig;
-use crate::harnesses::models::{self, ModelCatalog};
+use crate::app::App;
+use crate::error::{AppError, AppResult};
+use crate::harnesses::models;
 use crate::harnesses::{self, presets};
 use crate::transcript_images;
 
-pub fn routes(route: &mut Router) {
-    route.get("/harnesses", list);
-    route.post("/harnesses/discover", discover);
-    route.get("/harnesses/models", models);
-    route.post("/harnesses/models/refresh", refresh_models);
-    route.post("/harnesses/opencode/restart", restart_opencode);
-    route.get("/settings/harness-presets", presets);
-    route.put("/settings/harness-presets", replace_presets);
-    route.get("/transcript-images/{sha256}", transcript_image);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/harnesses", get(list))
+        .route("/api/harnesses/discover", post(discover))
+        .route("/api/harnesses/models", get(models))
+        .route("/api/harnesses/models/refresh", post(refresh_models))
+        .route("/api/harnesses/opencode/restart", post(restart_opencode))
+        .route(
+            "/api/settings/harness-presets",
+            get(presets).put(replace_presets),
+        )
+        .route("/api/transcript-images/{sha256}", get(transcript_image))
 }
 
-async fn list() -> laravel::Result<Json<HarnessList>> {
+async fn list(State(app): State<App>) -> AppResult<Json<HarnessList>> {
     Ok(Json(HarnessList {
-        harnesses: harnesses::list().await?,
+        harnesses: harnesses::list(&app.db).await?,
     }))
 }
 
-async fn discover() -> laravel::Result<Json<Discovery>> {
+async fn discover(State(app): State<App>) -> AppResult<Json<Discovery>> {
     let environment = crate::shell_environment::resolved().await;
-    Ok(Json(harnesses::discover(&environment).await?))
+    Ok(Json(harnesses::discover(&app, &environment).await?))
 }
 
-async fn models() -> laravel::Result<Json<HarnessModelCatalog>> {
-    Ok(Json(models::read().await?))
+async fn models(State(app): State<App>) -> AppResult<Json<HarnessModelCatalog>> {
+    Ok(Json(models::read(&app.db).await?))
 }
 
-async fn refresh_models(
-    catalog: Inject<ModelCatalog>,
-) -> laravel::Result<Json<HarnessModelCatalog>> {
-    Ok(Json(catalog.refresh().await?))
+async fn refresh_models(State(app): State<App>) -> AppResult<Json<HarnessModelCatalog>> {
+    Ok(Json(app.model_catalog.refresh(&app).await?))
 }
 
 /// Interrupts every running OpenCode turn, including outside Patterm.
-async fn restart_opencode() -> laravel::Result<Json<OpenCodeServiceRestarted>> {
-    Ok(Json(crate::agents::opencode::restart_service().await?))
+async fn restart_opencode(State(app): State<App>) -> AppResult<Json<OpenCodeServiceRestarted>> {
+    Ok(Json(crate::agents::opencode::restart_service(&app).await?))
 }
 
-async fn presets() -> laravel::Result<Json<HarnessPresetSettings>> {
-    Ok(Json(presets::read().await?))
+async fn presets(State(app): State<App>) -> AppResult<Json<HarnessPresetSettings>> {
+    Ok(Json(presets::read(&app.db).await?))
 }
 
 async fn replace_presets(
+    State(app): State<App>,
     ApiJson(settings): ApiJson<HarnessPresetSettings>,
-) -> laravel::Result<Json<HarnessPresetSettings>> {
-    Ok(Json(presets::replace(settings).await?))
+) -> AppResult<Json<HarnessPresetSettings>> {
+    Ok(Json(presets::replace(&app, settings).await?))
 }
 
 async fn transcript_image(
-    config: Inject<ServerConfig>,
-    Params(sha256): Params<String>,
-) -> laravel::Result<Json<TranscriptImage>> {
-    let directory = transcript_images::directory(&config.data_dir);
+    State(app): State<App>,
+    Path(sha256): Path<String>,
+) -> AppResult<Json<TranscriptImage>> {
+    let directory = transcript_images::directory(&app.config.data_dir);
     transcript_images::read(&directory, &sha256)
         .await
         .map(Json)
-        .ok_or_else(|| laravel::abort_with(StatusCode::NOT_FOUND, "This image is no longer stored"))
+        .ok_or_else(|| AppError::http(StatusCode::NOT_FOUND, "This image is no longer stored"))
 }

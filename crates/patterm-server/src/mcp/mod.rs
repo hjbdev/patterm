@@ -27,6 +27,8 @@ pub use socket::McpSocket;
 /// One agent's call to a tool.
 #[derive(Clone)]
 pub struct Call {
+    /// Application state for DB, events, HTTP, and services.
+    pub app: crate::app::App,
     /// The agent session making it.
     pub caller: Arc<Caller>,
     /// Every tool, for tools that call or describe others.

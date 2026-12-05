@@ -6,7 +6,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::history::{HistoryService, Running, sources};
+use crate::app::App;
+use crate::error::{AppError, AppResult};
+use crate::history::{Running, sources};
 use crate::mcp::{Call, Registry, refused};
 
 pub fn register(registry: &mut Registry) {
@@ -64,8 +66,10 @@ impl From<HistoryProvider> for Provider {
     }
 }
 
-async fn running() -> laravel::Result<std::sync::Arc<Running>> {
-    laravel::resolve::<HistoryService>().await?.get()
+async fn running(app: &App) -> AppResult<std::sync::Arc<Running>> {
+    app.history
+        .get()
+        .map_err(|error| AppError::msg(error.to_string()))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -83,15 +87,15 @@ fn twenty() -> i64 {
     20
 }
 
-async fn search(call: Call, args: SearchArgs) -> laravel::Result<Value> {
-    let history = running().await?;
+async fn search(call: Call, args: SearchArgs) -> AppResult<Value> {
+    let history = running(&call.app).await?;
     let input = MessageSearch {
         query: args.query,
         project_id: call.caller.project_id.clone(),
         provider: args.provider.map(Provider::from),
         limit: args.limit,
     };
-    let semantic = history.semantic.query(&input.query).await;
+    let semantic = history.semantic.query(&call.app.db, &input.query).await;
     let found = history
         .history
         .reader()
@@ -102,7 +106,7 @@ async fn search(call: Call, args: SearchArgs) -> laravel::Result<Value> {
                 .map(|(vector, deadline)| history.semantic.semantic_query(vector, *deadline)),
         )
         .await
-        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+        .map_err(|error| AppError::msg(error.to_string()))?;
     Ok(serde_json::to_value(found)?)
 }
 
@@ -128,11 +132,14 @@ fn thirty() -> i64 {
     30
 }
 
-async fn list(call: Call, args: ListArgs) -> laravel::Result<Value> {
-    let history = running().await?;
-    let project_id = call.caller.project_for(args.project_id.as_deref()).await?;
+async fn list(call: Call, args: ListArgs) -> AppResult<Value> {
+    let history = running(&call.app).await?;
+    let project_id = call
+        .caller
+        .project_for(&call.app.db, args.project_id.as_deref())
+        .await?;
     let sessions = match (&project_id, args.resumable) {
-        (Some(project_id), true) => sources::session_states(project_id).await?,
+        (Some(project_id), true) => sources::session_states(&call.app.db, project_id).await?,
         _ => Vec::new(),
     };
     let found = history
@@ -150,7 +157,7 @@ async fn list(call: Call, args: ListArgs) -> laravel::Result<Value> {
             &sessions,
         )
         .await
-        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+        .map_err(|error| AppError::msg(error.to_string()))?;
     Ok(serde_json::to_value(found)?)
 }
 
@@ -173,8 +180,8 @@ fn eighty() -> i64 {
     80
 }
 
-async fn get(call: Call, args: GetArgs) -> laravel::Result<Value> {
-    let history = running().await?;
+async fn get(call: Call, args: GetArgs) -> AppResult<Value> {
+    let history = running(&call.app).await?;
     // One snapshot, so the project checked is the one the messages are read
     // under, even while an import moves the conversation.
     let page = history
@@ -187,7 +194,7 @@ async fn get(call: Call, args: GetArgs) -> laravel::Result<Value> {
             offset: args.offset,
         })
         .await
-        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+        .map_err(|error| AppError::msg(error.to_string()))?;
     let conversation = page
         .conversation
         .as_ref()
@@ -199,7 +206,7 @@ async fn get(call: Call, args: GetArgs) -> laravel::Result<Value> {
     let allowed = caller.has_workspace_scope()
         || match conversation.project_id.as_deref() {
             Some(project_id) if project_id == caller.project_id => true,
-            Some(project_id) => caller.is_bot() && caller.purview_allows(project_id).await?,
+            Some(project_id) => caller.is_bot() && caller.purview_allows(&call.app.db, project_id).await?,
             None => false,
         };
     if !allowed {

@@ -9,8 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use laravel::db::{self, AnyTransaction};
-use laravel::http::StatusCode;
+use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harness_host::{
     AgyLaunch, ClaudeLaunch, CodexInstructions, CodexLaunch, Launch, OpenCodeDaemon,
@@ -18,14 +17,15 @@ use patterm_protocol::harness_host::{
 };
 use serde::Serialize;
 use serde_json::json;
+use sqlx::SqliteConnection;
 
 use super::context;
 use super::delivery::{Helper, SessionFiles, uses_code_mode};
-use crate::bots::Bots;
+use crate::app::App;
 use crate::config::ServerConfig;
-use crate::database::{APP, APP_READ};
-use crate::harness::Harnesses;
-use crate::hosts::{Supervisor, child_environment};
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::hosts::child_environment;
 use crate::mcp::external::delivery::LaunchEntries;
 use crate::memory::{ASSISTANT_BOT_ID, MemoryCaller, Role};
 use crate::time::now_iso;
@@ -90,19 +90,20 @@ pub fn display_name(harness: &str) -> &'static str {
 }
 
 /// The context to send and, for a bot, the digest of its base instructions.
-async fn context_of(plan: &Plan, figures: bool) -> laravel::Result<(String, Option<String>)> {
+async fn context_of(
+    app: &App,
+    plan: &Plan,
+    figures: bool,
+) -> AppResult<(String, Option<String>)> {
     match plan.session_role.as_str() {
         "assistant" | "bot" => {
             let bot_id = plan.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
-            laravel::resolve::<Bots>()
-                .await?
-                .context(bot_id, &plan.harness)
-                .await
+            app.bots.context(&app.db, bot_id, &plan.harness).await
         }
         "routine" => Ok((context::routine(), None)),
         _ => {
             let text = context::project(&plan.project_id, figures, uses_code_mode(&plan.harness));
-            Ok((with_memory(plan, text).await?, None))
+            Ok((with_memory(&app.db, plan, text).await?, None))
         }
     }
 }
@@ -113,7 +114,7 @@ const CONTEXT_BYTES: usize = 7900;
 /// A project agent's context with as much of the shared-memory snapshot as
 /// fits (TypeScript `withMemory`). JSON escaping grows notes, so the limit
 /// shrinks until the whole text fits. Routines get theirs another way.
-async fn with_memory(plan: &Plan, text: String) -> laravel::Result<String> {
+async fn with_memory(db: &Database, plan: &Plan, text: String) -> AppResult<String> {
     let caller = MemoryCaller {
         role: Role::Agent,
         bot: None,
@@ -126,7 +127,7 @@ async fn with_memory(plan: &Plan, text: String) -> laravel::Result<String> {
     let room = CONTEXT_BYTES.saturating_sub(json_len(&text).saturating_add(2));
     let mut limit = room.min(4000);
     while limit >= 1000 {
-        let snapshot = crate::memory::snapshot(&caller, Some(limit)).await?;
+        let snapshot = crate::memory::snapshot(db, &caller, Some(limit)).await?;
         if snapshot.is_empty() {
             break;
         }
@@ -141,10 +142,10 @@ async fn with_memory(plan: &Plan, text: String) -> laravel::Result<String> {
 
 /// Registers the agent and starts it. Returns once the harness host holds
 /// the session; its first prompt is the caller's to send.
-pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
-    let config = laravel::resolve::<ServerConfig>().await?;
-    let harnesses = laravel::resolve::<Harnesses>().await?;
-    let supervisor = laravel::resolve::<Supervisor>().await?;
+pub async fn launch(app: &App, plan: Plan) -> AppResult<(Launched, SessionInfo)> {
+    let config = &app.config;
+    let harnesses = &app.harnesses;
+    let supervisor = &app.supervisor;
     let identity = format!("mcp_{}", uuid::Uuid::new_v4());
     let name = plan
         .name
@@ -152,10 +153,11 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map_or_else(|| display_name(&plan.harness).to_owned(), str::to_owned);
-    let registered = register(&plan, &identity, &name).await?;
+    let registered = register(app, &plan, &identity, &name).await?;
     // Off the launch's path, as the TypeScript launcher's setImmediate was.
     let indexed = registered.session_id.clone();
-    laravel::task::spawn(async move { crate::search::reindex_session(&indexed).await });
+    let indexed_app = app.clone();
+    tokio::spawn(async move { crate::search::reindex_session(&indexed_app.db, &indexed).await });
     let launched = Launched {
         session_id: registered.session_id.clone(),
         process_id: registered.process_id.clone(),
@@ -164,16 +166,17 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
     };
 
     let started = async {
-        let files = SessionFiles::create(&config, &launched.session_id)
+        let files = SessionFiles::create(config, &launched.session_id)
             .map_err(|error| failed(format!("the agent's files could not be written: {error}")))?;
-        let saved = saved_settings(&plan, &launched.session_id).await?;
+        let saved = saved_settings(&app.db, &plan, &launched.session_id).await?;
         // Agents hear about html_render only while figures are on.
-        let figures = crate::figures::enabled().await?;
-        let (context, mut instructions) = context_of(&plan, figures).await?;
+        let figures = crate::figures::enabled(&app.db).await?;
+        let (context, mut instructions) = context_of(app, &plan, figures).await?;
         // The user's MCP servers, in this harness's form behind Patterm's
         // shims.
-        let helper = Helper::of(&config);
+        let helper = Helper::of(config);
         let external = crate::mcp::external::delivery::launch_entries(
+            app,
             &plan.harness,
             &helper.binary,
             &helper.socket,
@@ -181,14 +184,15 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
             Path::new(&plan.cwd),
         )
         .await?;
-        let mut launch = assemble(&config, &plan, &files, &identity, &saved, context, external)?;
+        let mut launch = assemble(config, &plan, &files, &identity, &saved, context, external)?;
         if let Launch::Codex(codex) = &mut launch {
             codex.instructions =
-                codex_instructions(codex.resume_id.as_deref(), instructions.take()).await?;
+                codex_instructions(&app.db, codex.resume_id.as_deref(), instructions.take())
+                    .await?;
         }
         // A resumed OpenCode session goes on settling what it was tracking.
         if let (Launch::OpenCode(opencode), Some(resume)) = (&mut launch, &plan.resume) {
-            opencode.tracked = super::opencode::tracked(&resume.resume_id).await?;
+            opencode.tracked = super::opencode::tracked(&app.db, &resume.resume_id).await?;
         }
         let start = Start {
             session_id: launched.session_id.clone(),
@@ -197,18 +201,17 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
         };
         if let Some(instructions) = instructions {
             // A host can survive the server as soon as it accepts the launch.
-            db::connection(APP)?
-                .query(
-                    "update sessions set runtime_state = json_set(
-                       coalesce(runtime_state, '{}'), '$.botInstructions', ?) where id = ?",
-                )
-                .bind(instructions)
-                .bind(&launched.session_id)
-                .statement()
-                .await?;
+            sqlx::query(
+                "update sessions set runtime_state = json_set(
+                   coalesce(runtime_state, '{}'), '$.botInstructions', ?) where id = ?",
+            )
+            .bind(instructions)
+            .bind(&launched.session_id)
+            .execute(app.db.write())
+            .await?;
         }
         harnesses
-            .start(&supervisor, start)
+            .start(supervisor, start)
             .await
             .map_err(launch_failure)
     }
@@ -216,21 +219,20 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
     match started {
         Ok(info) => {
             if let Some(predecessor) = &registered.predecessor {
-                inherit(&launched.session_id, &plan.project_id, predecessor).await?;
+                inherit(&app.db, &launched.session_id, &plan.project_id, predecessor).await?;
             }
-            record_started(&plan, &launched, &info).await?;
+            record_started(app, &plan, &launched, &info).await?;
             Ok((launched, info))
         }
         Err(error) => {
-            ended(&launched, "failed", Some(&error.to_string())).await?;
+            ended(app, &launched, "failed", Some(&error.to_string())).await?;
             // It never held the conversation, so a later resume takes
             // context from the session that did.
-            db::connection(APP)?
-                .query("update sessions set resume_id = null where id = ?")
+            sqlx::query("update sessions set resume_id = null where id = ?")
                 .bind(&launched.session_id)
-                .statement()
+                .execute(app.db.write())
                 .await?;
-            SessionFiles::existing(&config, &launched.session_id).remove();
+            SessionFiles::existing(config, &launched.session_id).remove();
             Err(error)
         }
     }
@@ -241,8 +243,8 @@ pub async fn launch(plan: Plan) -> laravel::Result<(Launched, SessionInfo)> {
 /// `HarnessLauncher.wakeIntegrated`). It leaves `hibernatedAt` for the
 /// caller to clear once the agent is followed, so a failed wake, or a
 /// restart before it's followed, keeps it hibernated.
-pub async fn wake(session_id: &str) -> laravel::Result<()> {
-    #[derive(db::FromRow)]
+pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
+    #[derive(sqlx::FromRow)]
     struct Row {
         process_id: String,
         project_id: String,
@@ -261,32 +263,31 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
         parent_process_id: Option<String>,
         saved: Option<String>,
     }
-    let row = db::connection(APP_READ)?
-        .query(
-            "select sessions.process_id, sessions.project_id, sessions.harness, sessions.model,
-               sessions.reasoning, sessions.service_tier, sessions.cwd, processes.cwd as process_cwd,
-               sessions.worktree_id, sessions.resume_id, sessions.session_role, sessions.bot_id,
-               sessions.mcp_identity, sessions.display_name, processes.parent_process_id,
-               json_extract(sessions.runtime_state, '$.saved') as saved
-             from sessions join processes on processes.id = sessions.process_id
-             where sessions.id = ? and sessions.exited_at is null and processes.status = 'running'",
-        )
-        .bind(session_id)
-        .select_one_as::<Row>()
-        .await?
-        .ok_or_else(|| unwakeable("it has ended".to_owned()))?;
+    let row = sqlx::query_as::<_, Row>(
+        "select sessions.process_id, sessions.project_id, sessions.harness, sessions.model,
+           sessions.reasoning, sessions.service_tier, sessions.cwd, processes.cwd as process_cwd,
+           sessions.worktree_id, sessions.resume_id, sessions.session_role, sessions.bot_id,
+           sessions.mcp_identity, sessions.display_name, processes.parent_process_id,
+           json_extract(sessions.runtime_state, '$.saved') as saved
+         from sessions join processes on processes.id = sessions.process_id
+         where sessions.id = ? and sessions.exited_at is null and processes.status = 'running'",
+    )
+    .bind(session_id)
+    .fetch_optional(app.db.read())
+    .await?
+    .ok_or_else(|| unwakeable("it has ended".to_owned()))?;
     let (Some(resume_id), Some(identity)) = (row.resume_id.clone(), row.mcp_identity.clone())
     else {
         return Err(unwakeable("it has no conversation to resume".to_owned()));
     };
     let harness = patterm_protocol::harnesses::HarnessId::parse(&row.harness)
         .ok_or_else(|| unwakeable(format!("unknown harness: {}", row.harness)))?;
-    let executable = crate::harnesses::executable(harness)
+    let executable = crate::harnesses::executable(&app.db, harness)
         .await?
         .ok_or_else(|| unwakeable(format!("harness not available: {}", row.harness)))?;
-    let config = laravel::resolve::<ServerConfig>().await?;
-    let harnesses = laravel::resolve::<Harnesses>().await?;
-    let supervisor = laravel::resolve::<Supervisor>().await?;
+    let config = &app.config;
+    let harnesses = &app.harnesses;
+    let supervisor = &app.supervisor;
     let plan = Plan {
         harness: row.harness.clone(),
         executable,
@@ -318,12 +319,13 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
         .saved
         .and_then(|saved| serde_json::from_str(&saved).ok())
         .unwrap_or(serde_json::Value::Null);
-    let files = SessionFiles::create(&config, session_id)
+    let files = SessionFiles::create(config, session_id)
         .map_err(|error| unwakeable(format!("the agent's files could not be written: {error}")))?;
-    let figures = crate::figures::enabled().await?;
-    let (context, mut instructions) = context_of(&plan, figures).await?;
-    let helper = Helper::of(&config);
+    let figures = crate::figures::enabled(&app.db).await?;
+    let (context, mut instructions) = context_of(app, &plan, figures).await?;
+    let helper = Helper::of(config);
     let external = crate::mcp::external::delivery::launch_entries(
+        app,
         &plan.harness,
         &helper.binary,
         &helper.socket,
@@ -331,10 +333,10 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
         Path::new(&plan.cwd),
     )
     .await?;
-    let mut launch = assemble(&config, &plan, &files, &identity, &saved, context, external)?;
+    let mut launch = assemble(config, &plan, &files, &identity, &saved, context, external)?;
     if let Launch::Codex(codex) = &mut launch {
         codex.instructions =
-            codex_instructions(codex.resume_id.as_deref(), instructions.take()).await?;
+            codex_instructions(&app.db, codex.resume_id.as_deref(), instructions.take()).await?;
     }
     let start = Start {
         session_id: session_id.to_owned(),
@@ -343,7 +345,7 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
     };
     let retry_unmaterialised =
         plan.harness == "codex" && matches!(plan.session_role.as_str(), "assistant" | "bot");
-    let info = match harnesses.start(&supervisor, start.clone()).await {
+    let info = match harnesses.start(supervisor, start.clone()).await {
         Ok(info) => info,
         Err(crate::hosts::HostError::StartRefused { reason, .. })
             if retry_unmaterialised && reason == REFUSED_UNMATERIALISED_CODEX_THREAD =>
@@ -362,7 +364,7 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
                 }
             }
             harnesses
-                .start(&supervisor, fresh)
+                .start(supervisor, fresh)
                 .await
                 .map_err(|error| wake_failure(session_id, error))?
         }
@@ -370,24 +372,23 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
     };
     // Decided by the write: a session that ended while its CLI started
     // keeps its end, and the CLI stops again.
-    let woken = db::connection(APP)?
-        .query(
-            "update sessions set resume_id = ?, runtime_state = json_patch(json_set(
-               coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?), ?)
-             where id = ? and exited_at is null",
-        )
-        .bind(&info.native_id)
-        .bind(&info.epoch)
-        .bind(
-            json!({
-                "botInstructions": instructions,
-                "codexInstructions": info.codex_instructions,
-            })
-            .to_string(),
-        )
-        .bind(session_id)
-        .statement()
-        .await?;
+    let woken = sqlx::query(
+        "update sessions set resume_id = ?, runtime_state = json_patch(json_set(
+           coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?), ?)
+         where id = ? and exited_at is null",
+    )
+    .bind(&info.native_id)
+    .bind(&info.epoch)
+    .bind(
+        json!({
+            "botInstructions": instructions,
+            "codexInstructions": info.codex_instructions,
+        })
+        .to_string(),
+    )
+    .bind(session_id)
+    .execute(app.db.write())
+    .await?;
     if woken.rows_affected() == 0 {
         if let Err(error) = harnesses.stop(session_id).await {
             tracing::warn!(%error, session_id, "a woken agent whose session ended would not stop");
@@ -395,30 +396,30 @@ pub async fn wake(session_id: &str) -> laravel::Result<()> {
         return Err(unwakeable("it has ended".to_owned()));
     }
     if let Some(saved) = &info.saved {
-        save_settings(session_id, saved).await?;
+        save_settings(&app.db, session_id, saved).await?;
     }
     Ok(())
 }
 
 /// Compare with a digest the harness actually applied to this native thread.
 async fn codex_instructions(
+    db: &Database,
     thread_id: Option<&str>,
     digest: Option<String>,
-) -> laravel::Result<Option<CodexInstructions>> {
+) -> AppResult<Option<CodexInstructions>> {
     let Some(digest) = digest else {
         return Ok(None);
     };
     let refresh = if let Some(thread_id) = thread_id {
-        let applied: Option<String> = db::connection(APP_READ)?
-            .query(
-                "select coalesce(json_extract(runtime_state, '$.codexInstructions'),
-                                 json_extract(runtime_state, '$.adapterData.instructionsHash')) as applied
-                 from sessions where harness = 'codex' and resume_id = ? and applied is not null
-                 order by started_at desc, rowid desc limit 1",
-            )
-            .bind(thread_id)
-            .scalar()
-            .await?;
+        let applied: Option<String> = sqlx::query_scalar(
+            "select coalesce(json_extract(runtime_state, '$.codexInstructions'),
+                             json_extract(runtime_state, '$.adapterData.instructionsHash')) as applied
+             from sessions where harness = 'codex' and resume_id = ? and applied is not null
+             order by started_at desc, rowid desc limit 1",
+        )
+        .bind(thread_id)
+        .fetch_optional(db.read())
+        .await?;
         applied.as_deref() != Some(&digest)
     } else {
         false
@@ -430,25 +431,27 @@ async fn codex_instructions(
 /// before the previous server could record either. The host's answer is the
 /// authority for the live session, so its native ID is persisted even when
 /// no instruction digest exists.
-pub(super) async fn record_reattached_instructions(info: &SessionInfo) -> laravel::Result<()> {
+pub(super) async fn record_reattached_instructions(
+    db: &Database,
+    info: &SessionInfo,
+) -> AppResult<()> {
     let mut runtime = serde_json::Map::new();
     runtime.insert("hostKind".into(), json!("harness"));
     runtime.insert("epoch".into(), json!(info.epoch));
     if let Some(digest) = &info.codex_instructions {
         runtime.insert("codexInstructions".into(), json!(digest));
     }
-    db::connection(APP)?
-        .query(
-            "update sessions set resume_id = ?, runtime_state =
-               json_patch(coalesce(runtime_state, '{}'), ?)
-             where id = ? and exited_at is null and process_id is not null and harness = ?",
-        )
-        .bind(&info.native_id)
-        .bind(json!(runtime).to_string())
-        .bind(&info.session_id)
-        .bind(info.harness.as_str())
-        .statement()
-        .await?;
+    sqlx::query(
+        "update sessions set resume_id = ?, runtime_state =
+           json_patch(coalesce(runtime_state, '{}'), ?)
+         where id = ? and exited_at is null and process_id is not null and harness = ?",
+    )
+    .bind(&info.native_id)
+    .bind(json!(runtime).to_string())
+    .bind(&info.session_id)
+    .bind(info.harness.as_str())
+    .execute(db.write())
+    .await?;
     Ok(())
 }
 
@@ -461,7 +464,7 @@ fn assemble(
     saved: &serde_json::Value,
     context: String,
     external: LaunchEntries,
-) -> laravel::Result<Launch> {
+) -> AppResult<Launch> {
     let saved_text = |key: &str| {
         saved
             .get(key)
@@ -593,7 +596,7 @@ fn assemble(
             tracked: Vec::new(),
         }),
         other => {
-            return Err(laravel::abort_with(
+            return Err(AppError::http(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!("unknown harness: {other}"),
             ));
@@ -637,24 +640,23 @@ fn antigravity_brain() -> PathBuf {
 /// inside registration's write transaction, so two simultaneous resumes of
 /// one conversation can't both pass.
 async fn refuse_attached(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     harness: &str,
     resume_id: &str,
     replacing: Option<&Replacing>,
-) -> laravel::Result<()> {
-    let attached: Option<String> = tx
-        .query(
-            "select id from sessions where harness = ? and resume_id = ? and exited_at is null
-               and (? is null or process_id is not ?)",
-        )
-        .bind(harness)
-        .bind(resume_id)
-        .bind(replacing.map(|replacing| replacing.process_id.as_str()))
-        .bind(replacing.map(|replacing| replacing.process_id.as_str()))
-        .scalar()
-        .await?;
+) -> AppResult<()> {
+    let attached: Option<String> = sqlx::query_scalar(
+        "select id from sessions where harness = ? and resume_id = ? and exited_at is null
+           and (? is null or process_id is not ?)",
+    )
+    .bind(harness)
+    .bind(resume_id)
+    .bind(replacing.map(|replacing| replacing.process_id.as_str()))
+    .bind(replacing.map(|replacing| replacing.process_id.as_str()))
+    .fetch_optional(tx)
+    .await?;
     if attached.is_some() {
-        return Err(laravel::abort_with(
+        return Err(AppError::http(
             StatusCode::CONFLICT,
             format!(
                 "{} session is already attached to Patterm",
@@ -672,7 +674,12 @@ struct Registered {
     predecessor: Option<String>,
 }
 
-async fn register(plan: &Plan, identity: &str, name: &str) -> laravel::Result<Registered> {
+async fn register(
+    app: &App,
+    plan: &Plan,
+    identity: &str,
+    name: &str,
+) -> AppResult<Registered> {
     let session_id = format!("session_{}", uuid::Uuid::new_v4());
     let now = now_iso();
     let actor = plan.actor_id.clone().unwrap_or_else(|| "user".to_owned());
@@ -686,131 +693,134 @@ async fn register(plan: &Plan, identity: &str, name: &str) -> laravel::Result<Re
     } else {
         "unknown"
     };
-    let (process_id, predecessor) = db::connection(APP)?
-        .transaction(async |tx| {
-            if let Some(resume) = &plan.resume {
-                refuse_attached(tx, &plan.harness, &resume.resume_id, plan.replacing.as_ref())
-                    .await?;
-            }
-            let process_id = match &plan.replacing {
-                Some(replacing) => {
-                    tx.query(
-                        "update processes set status = 'running', name = ?, cwd = ?, exited_at = null,
-                           exit_code = null, activity = 'idle', asking = null, turn_started_at = null,
-                           background_tasks = 0, close_requested_at = null,
-                           close_request_summary = null, goal_status = null, updated_at = ?
-                         where id = ?",
-                    )
-                    .bind(name)
-                    .bind(&plan.cwd)
-                    .bind(&now)
-                    .bind(&replacing.process_id)
-                    .statement()
-                    .await?;
-                    replacing.process_id.clone()
-                }
-                None => {
-                    if let Some(parent) = plan.parent_process_id.as_deref() {
-                        crate::processes::refuse_closed_parent(tx, parent).await?;
-                    }
-                    let process_id = crate::processes::next_id(tx).await?;
-                    tx.query(
-                        "insert into processes (id, project_id, parent_process_id, kind, name, status,
-                           cwd, argv, created_at, updated_at)
-                         values (?, ?, ?, 'agent', ?, 'running', ?, '[]', ?, ?)",
-                    )
-                    .bind(&process_id)
-                    .bind(&plan.project_id)
-                    .bind(plan.parent_process_id.as_deref())
-                    .bind(name)
-                    .bind(&plan.cwd)
-                    .bind(&now)
-                    .bind(&now)
-                    .statement()
-                    .await?;
-                    process_id
-                }
-            };
-            tx.query(
-                "insert into sessions (id, project_id, process_id, mcp_identity, harness, interface_mode,
-                   session_role, resume_status, resume_id, started_at, cwd, worktree_id, last_title,
-                   display_name, model, reasoning, service_tier, created_by_actor, bot_id,
-                   resumed_from_session_id)
-                 values (?, ?, ?, ?, ?, 'integrated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    let mut tx = app.db.begin().await?;
+    if let Some(resume) = &plan.resume {
+        refuse_attached(&mut tx, &plan.harness, &resume.resume_id, plan.replacing.as_ref())
+            .await?;
+    }
+    let process_id = match &plan.replacing {
+        Some(replacing) => {
+            sqlx::query(
+                "update processes set status = 'running', name = ?, cwd = ?, exited_at = null,
+                   exit_code = null, activity = 'idle', asking = null, turn_started_at = null,
+                   background_tasks = 0, close_requested_at = null,
+                   close_request_summary = null, goal_status = null, updated_at = ?
+                 where id = ?",
             )
-            .bind(&session_id)
-            .bind(&plan.project_id)
-            .bind(&process_id)
-            .bind(identity)
-            .bind(&plan.harness)
-            .bind(&plan.session_role)
-            .bind(resume_status)
-            .bind(plan.resume.as_ref().map(|resume| resume.resume_id.as_str()))
-            .bind(&now)
-            .bind(&plan.cwd)
-            .bind(plan.worktree_id.as_deref())
             .bind(name)
-            .bind(display_name)
-            .bind(plan.model.as_deref())
-            .bind(plan.reasoning.as_deref())
-            .bind(plan.service_tier.as_deref())
-            .bind(&actor)
-            .bind(plan.bot_id.as_deref())
-            .bind(
-                plan.resume
-                    .as_ref()
-                    .and_then(|resume| resume.source_session_id.as_deref()),
+            .bind(&plan.cwd)
+            .bind(&now)
+            .bind(&replacing.process_id)
+            .execute(&mut *tx)
+            .await?;
+            replacing.process_id.clone()
+        }
+        None => {
+            if let Some(parent) = plan.parent_process_id.as_deref() {
+                crate::processes::refuse_closed_parent(&mut tx, parent).await?;
+            }
+            let process_id = crate::processes::next_id(&mut tx).await?;
+            sqlx::query(
+                "insert into processes (id, project_id, parent_process_id, kind, name, status,
+                   cwd, argv, created_at, updated_at)
+                 values (?, ?, ?, 'agent', ?, 'running', ?, '[]', ?, ?)",
             )
-            .statement()
+            .bind(&process_id)
+            .bind(&plan.project_id)
+            .bind(plan.parent_process_id.as_deref())
+            .bind(name)
+            .bind(&plan.cwd)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
             .await?;
-            let predecessor = match &plan.resume {
-                Some(resume) => {
-                    predecessor(tx, &session_id, plan, &resume.resume_id, resume.source_session_id.as_deref())
-                        .await?
-                }
-                None => None,
-            };
-            if plan.replacing.is_none() {
-                TimelineEvent {
-                    event_type: "process.started",
-                    project_id: Some(&plan.project_id),
-                    session_id: None,
-                    process_id: Some(&process_id),
-                    actor: &system(),
-                    metadata: json!({ "name": name, "kind": "agent", "auto_restart": false }),
-                }
-                .append()
-                .await?;
-            }
-            let mut metadata = json!({
-                "harness": plan.harness,
-                "session_role": plan.session_role,
-                "process_id": process_id,
-                "worktree_id": plan.worktree_id,
-            });
-            for (key, value) in [
-                ("model", &plan.model),
-                ("reasoning", &plan.reasoning),
-                ("service_tier", &plan.service_tier),
-            ] {
-                if let Some(value) = value {
-                    metadata[key] = json!(value);
-                }
-            }
-            TimelineEvent {
-                event_type: "session.started",
-                project_id: Some(&plan.project_id),
-                session_id: Some(&session_id),
-                process_id: None,
-                actor: &system(),
-                metadata,
-            }
-            .append()
-            .await?;
-            Ok((process_id, predecessor))
-        })
+            process_id
+        }
+    };
+    sqlx::query(
+        "insert into sessions (id, project_id, process_id, mcp_identity, harness, interface_mode,
+           session_role, resume_status, resume_id, started_at, cwd, worktree_id, last_title,
+           display_name, model, reasoning, service_tier, created_by_actor, bot_id,
+           resumed_from_session_id)
+         values (?, ?, ?, ?, ?, 'integrated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&session_id)
+    .bind(&plan.project_id)
+    .bind(&process_id)
+    .bind(identity)
+    .bind(&plan.harness)
+    .bind(&plan.session_role)
+    .bind(resume_status)
+    .bind(plan.resume.as_ref().map(|resume| resume.resume_id.as_str()))
+    .bind(&now)
+    .bind(&plan.cwd)
+    .bind(plan.worktree_id.as_deref())
+    .bind(name)
+    .bind(display_name)
+    .bind(plan.model.as_deref())
+    .bind(plan.reasoning.as_deref())
+    .bind(plan.service_tier.as_deref())
+    .bind(&actor)
+    .bind(plan.bot_id.as_deref())
+    .bind(
+        plan.resume
+            .as_ref()
+            .and_then(|resume| resume.source_session_id.as_deref()),
+    )
+    .execute(&mut *tx)
+    .await?;
+    let predecessor = match &plan.resume {
+        Some(resume) => {
+            predecessor(
+                &mut tx,
+                &session_id,
+                plan,
+                &resume.resume_id,
+                resume.source_session_id.as_deref(),
+            )
+            .await?
+        }
+        None => None,
+    };
+    if plan.replacing.is_none() {
+        TimelineEvent {
+            event_type: "process.started",
+            project_id: Some(&plan.project_id),
+            session_id: None,
+            process_id: Some(&process_id),
+            actor: &system(),
+            metadata: json!({ "name": name, "kind": "agent", "auto_restart": false }),
+        }
+        .append_in(&mut tx)
         .await?;
-    super::changed(&[ChangeTopic::Workbench]).await?;
+    }
+    let mut metadata = json!({
+        "harness": plan.harness,
+        "session_role": plan.session_role,
+        "process_id": process_id,
+        "worktree_id": plan.worktree_id,
+    });
+    for (key, value) in [
+        ("model", &plan.model),
+        ("reasoning", &plan.reasoning),
+        ("service_tier", &plan.service_tier),
+    ] {
+        if let Some(value) = value {
+            metadata[key] = json!(value);
+        }
+    }
+    TimelineEvent {
+        event_type: "session.started",
+        project_id: Some(&plan.project_id),
+        session_id: Some(&session_id),
+        process_id: None,
+        actor: &system(),
+        metadata,
+    }
+    .append_in(&mut tx)
+    .await?;
+    tx.commit().await?;
+    super::changed(app, &[ChangeTopic::Workbench]).await;
     Ok(Registered {
         process_id,
         session_id,
@@ -826,53 +836,52 @@ const SESSION_WORKTREE_LIMIT: &str = "10";
 /// the new row exists; its context moves only once the agent has started
 /// (`inherit`), so a failed launch leaves it where it was.
 async fn predecessor(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     session_id: &str,
     plan: &Plan,
     resume_id: &str,
     source: Option<&str>,
-) -> laravel::Result<Option<String>> {
+) -> AppResult<Option<String>> {
     let project_id = plan.project_id.as_str();
-    let predecessor: Option<String> = tx
-        .query(
-            "select id from sessions
-             where project_id = ? and harness = ? and resume_id = ? and id != ?
-               and (? is null or id = ?)
-             order by started_at desc, rowid desc limit 1",
-        )
-        .bind(project_id)
-        .bind(&plan.harness)
-        .bind(resume_id)
-        .bind(session_id)
-        .bind(source)
-        .bind(source)
-        .scalar()
-        .await?;
+    let predecessor: Option<String> = sqlx::query_scalar(
+        "select id from sessions
+         where project_id = ? and harness = ? and resume_id = ? and id != ?
+           and (? is null or id = ?)
+         order by started_at desc, rowid desc limit 1",
+    )
+    .bind(project_id)
+    .bind(&plan.harness)
+    .bind(resume_id)
+    .bind(session_id)
+    .bind(source)
+    .bind(source)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some(predecessor) = predecessor else {
         if source.is_some() {
-            return Err(laravel::abort_with(
+            return Err(AppError::http(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Resume source does not match this project and native conversation",
             ));
         }
         return Ok(None);
     };
-    tx.query("update sessions set resumed_from_session_id = ? where id = ?")
+    sqlx::query("update sessions set resumed_from_session_id = ? where id = ?")
         .bind(&predecessor)
         .bind(session_id)
-        .statement()
+        .execute(&mut *tx)
         .await?;
     // A resumed conversation keeps its generated title and last recap until
     // the next one replaces them.
-    tx.query(
+    sqlx::query(
         "update sessions set auto_title = (select auto_title from sessions where id = ?)
          where id = ? and auto_title is null",
     )
     .bind(&predecessor)
     .bind(session_id)
-    .statement()
+    .execute(&mut *tx)
     .await?;
-    tx.query(
+    sqlx::query(
         "update processes set (auto_summary, auto_status, auto_summary_at,
              auto_summary_provider, auto_summary_model, auto_summary_coverage) =
            (select p.auto_summary, p.auto_status, p.auto_summary_at,
@@ -885,7 +894,7 @@ async fn predecessor(
     .bind(&predecessor)
     .bind(session_id)
     .bind(&predecessor)
-    .statement()
+    .execute(tx)
     .await?;
     Ok(Some(predecessor))
 }
@@ -894,18 +903,24 @@ async fn predecessor(
 /// context (TypeScript `SessionContextService.inherit`): links, scratchpads,
 /// secrets, worktree links and open todo assignments, once the agent has
 /// started.
-async fn inherit(session_id: &str, project_id: &str, predecessor: &str) -> laravel::Result<()> {
-    db::connection(APP)?
-        .transaction(async |tx| move_context(tx, session_id, project_id, predecessor).await)
-        .await
-}
-
-async fn move_context(
-    tx: &mut AnyTransaction<'_>,
+async fn inherit(
+    db: &Database,
     session_id: &str,
     project_id: &str,
     predecessor: &str,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
+    let mut tx = db.begin().await?;
+    move_context(&mut tx, session_id, project_id, predecessor).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn move_context(
+    tx: &mut SqliteConnection,
+    session_id: &str,
+    project_id: &str,
+    predecessor: &str,
+) -> AppResult<()> {
     let statements: [(&str, Vec<&str>); 5] = [
         (
             "insert or ignore into session_references (session_id, reference_id)
@@ -960,27 +975,26 @@ async fn move_context(
         ),
     ];
     for (sql, binds) in statements {
-        let mut query = tx.query(sql);
+        let mut query = sqlx::query(sql);
         for bind in binds {
             query = query.bind(bind);
         }
-        query.statement().await?;
+        query.execute(&mut *tx).await?;
     }
-    #[derive(db::FromRow)]
+    #[derive(sqlx::FromRow)]
     struct Assignment {
         todo_id: String,
     }
-    let assignments = tx
-        .query(
-            "select a.todo_id from todo_assignments a join todos t on t.id = a.todo_id
-             where a.session_id = ? and t.project_id = ? and t.status != 'completed'",
-        )
-        .bind(predecessor)
-        .bind(project_id)
-        .select_as::<Assignment>()
-        .await?;
+    let assignments = sqlx::query_as::<_, Assignment>(
+        "select a.todo_id from todo_assignments a join todos t on t.id = a.todo_id
+         where a.session_id = ? and t.project_id = ? and t.status != 'completed'",
+    )
+    .bind(predecessor)
+    .bind(project_id)
+    .fetch_all(&mut *tx)
+    .await?;
     for assignment in assignments {
-        tx.query(
+        sqlx::query(
             "update todo_assignments set assignee_id = ?, session_id = ?
              where todo_id = ? and session_id = ?",
         )
@@ -988,12 +1002,12 @@ async fn move_context(
         .bind(session_id)
         .bind(&assignment.todo_id)
         .bind(predecessor)
-        .statement()
+        .execute(&mut *tx)
         .await?;
-        tx.query("update todos set revision = revision + 1, updated_at = ? where id = ?")
+        sqlx::query("update todos set revision = revision + 1, updated_at = ? where id = ?")
             .bind(now_iso())
             .bind(&assignment.todo_id)
-            .statement()
+            .execute(&mut *tx)
             .await?;
         TimelineEvent {
             event_type: "todo.assignment_transferred",
@@ -1007,7 +1021,7 @@ async fn move_context(
                 "to_session_id": session_id,
             }),
         }
-        .append()
+        .append_in(tx)
         .await?;
     }
     Ok(())
@@ -1015,94 +1029,100 @@ async fn move_context(
 
 /// Whether a launched agent's session ended while it started, as a close
 /// of its parent does.
-pub async fn ended_meanwhile(session_id: &str) -> laravel::Result<bool> {
-    let exited: Option<Option<String>> = db::connection(APP)?
-        .query("select exited_at from sessions where id = ?")
-        .bind(session_id)
-        .scalar()
-        .await?;
+pub async fn ended_meanwhile(db: &Database, session_id: &str) -> AppResult<bool> {
+    let exited: Option<Option<String>> =
+        sqlx::query_scalar("select exited_at from sessions where id = ?")
+            .bind(session_id)
+            .fetch_optional(db.write())
+            .await?;
     Ok(!matches!(exited, Some(None)))
 }
 
 /// The harness took the session: its native ID is the one to resume.
 async fn record_started(
+    app: &App,
     plan: &Plan,
     launched: &Launched,
     info: &SessionInfo,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
     let resume_status = if plan.resume.is_some() {
         "imported"
     } else {
         "found"
     };
-    db::connection(APP)?
-        .query(
-            "update sessions set resume_id = ?, resume_status = ?, runtime_state = json_patch(json_set(
-               coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?), ?) where id = ?",
-        )
-        .bind(&info.native_id)
-        .bind(resume_status)
-        .bind(&info.epoch)
-        .bind(json!({ "codexInstructions": info.codex_instructions }).to_string())
-        .bind(&launched.session_id)
-        .statement()
-        .await?;
+    sqlx::query(
+        "update sessions set resume_id = ?, resume_status = ?, runtime_state = json_patch(json_set(
+           coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?), ?) where id = ?",
+    )
+    .bind(&info.native_id)
+    .bind(resume_status)
+    .bind(&info.epoch)
+    .bind(json!({ "codexInstructions": info.codex_instructions }).to_string())
+    .bind(&launched.session_id)
+    .execute(app.db.write())
+    .await?;
     if let Some(saved) = &info.saved {
-        save_settings(&launched.session_id, saved).await?;
+        save_settings(&app.db, &launched.session_id, saved).await?;
     }
     // The resume ID and its status are indexed.
-    crate::search::reindex_session(&launched.session_id).await;
+    crate::search::reindex_session(&app.db, &launched.session_id).await;
     Ok(())
 }
 
 /// Keeps the launch fields a session changed (`SessionInfo::saved`) for
 /// its next launch, and the model, effort and tier the workbench shows.
-pub async fn save_settings(session_id: &str, saved: &serde_json::Value) -> laravel::Result<()> {
+pub async fn save_settings(
+    db: &Database,
+    session_id: &str,
+    saved: &serde_json::Value,
+) -> AppResult<()> {
     // OpenCode's tracked prompts keep their own table, by native session.
     let mut saved = saved.clone();
     if let Some(tracked) = saved
         .as_object_mut()
         .and_then(|saved| saved.remove("tracked"))
-        && let Err(error) = super::opencode::save(session_id, tracked).await
+        && let Err(error) = super::opencode::save(db, session_id, tracked).await
     {
         tracing::warn!(%error, session_id, "OpenCode's tracked prompts could not be saved");
     }
     let text = |key: &str| saved.get(key).and_then(serde_json::Value::as_str);
-    db::connection(APP)?
-        .query(
-            "update sessions set
-               runtime_state = json_set(coalesce(runtime_state, '{}'), '$.saved', json(?)),
-               model = coalesce(?, model), reasoning = coalesce(?, reasoning),
-               service_tier = coalesce(?, service_tier)
-             where id = ?",
-        )
-        .bind(saved.to_string())
-        .bind(text("model"))
-        .bind(text("effort").or_else(|| text("reasoning")))
-        .bind(text("service_tier"))
-        .bind(session_id)
-        .statement()
-        .await?;
+    sqlx::query(
+        "update sessions set
+           runtime_state = json_set(coalesce(runtime_state, '{}'), '$.saved', json(?)),
+           model = coalesce(?, model), reasoning = coalesce(?, reasoning),
+           service_tier = coalesce(?, service_tier)
+         where id = ?",
+    )
+    .bind(saved.to_string())
+    .bind(text("model"))
+    .bind(text("effort").or_else(|| text("reasoning")))
+    .bind(text("service_tier"))
+    .bind(session_id)
+    .execute(db.write())
+    .await?;
     Ok(())
 }
 
 /// What the conversation's last session saved for its next launch.
-async fn saved_settings(plan: &Plan, session_id: &str) -> laravel::Result<serde_json::Value> {
+async fn saved_settings(
+    db: &Database,
+    plan: &Plan,
+    session_id: &str,
+) -> AppResult<serde_json::Value> {
     let Some(resume) = &plan.resume else {
         return Ok(serde_json::Value::Null);
     };
-    let saved: Option<String> = db::connection(APP_READ)?
-        .query(
-            "select json_extract(runtime_state, '$.saved') from sessions
-             where harness = ? and resume_id = ? and id != ?
-               and json_extract(runtime_state, '$.saved') is not null
-             order by started_at desc, rowid desc limit 1",
-        )
-        .bind(&plan.harness)
-        .bind(&resume.resume_id)
-        .bind(session_id)
-        .scalar()
-        .await?;
+    let saved: Option<String> = sqlx::query_scalar(
+        "select json_extract(runtime_state, '$.saved') from sessions
+         where harness = ? and resume_id = ? and id != ?
+           and json_extract(runtime_state, '$.saved') is not null
+         order by started_at desc, rowid desc limit 1",
+    )
+    .bind(&plan.harness)
+    .bind(&resume.resume_id)
+    .bind(session_id)
+    .fetch_optional(db.read())
+    .await?;
     Ok(saved
         .and_then(|saved| serde_json::from_str(&saved).ok())
         .unwrap_or(serde_json::Value::Null))
@@ -1110,42 +1130,45 @@ async fn saved_settings(plan: &Plan, session_id: &str) -> laravel::Result<serde_
 
 /// Marks an agent's rows ended: `failed` when it never started, `exited`
 /// or `stopped` when it ended. A process already ended keeps its status.
-pub async fn ended(launched: &Launched, status: &str, error: Option<&str>) -> laravel::Result<()> {
+pub async fn ended(
+    app: &App,
+    launched: &Launched,
+    status: &str,
+    error: Option<&str>,
+) -> AppResult<()> {
     let now = now_iso();
-    db::connection(APP)?
-        .transaction(async |tx| {
-            tx.query(
-                "update processes set status = ?, activity = 'idle', asking = null,
-                   turn_started_at = null, exited_at = ?, updated_at = ?
-                 where id = ? and status = 'running'",
-            )
-            .bind(status)
-            .bind(&now)
-            .bind(&now)
-            .bind(&launched.process_id)
-            .statement()
-            .await?;
-            tx.query("update sessions set exited_at = coalesce(exited_at, ?) where id = ?")
-                .bind(&now)
-                .bind(&launched.session_id)
-                .statement()
-                .await?;
-            if let Some(error) = error {
-                TimelineEvent {
-                    event_type: "session.launch_failed",
-                    project_id: None,
-                    session_id: Some(&launched.session_id),
-                    process_id: Some(&launched.process_id),
-                    actor: &system(),
-                    metadata: json!({ "error": error }),
-                }
-                .append()
-                .await?;
-            }
-            Ok(())
-        })
+    let mut tx = app.db.begin().await?;
+    sqlx::query(
+        "update processes set status = ?, activity = 'idle', asking = null,
+           turn_started_at = null, exited_at = ?, updated_at = ?
+         where id = ? and status = 'running'",
+    )
+    .bind(status)
+    .bind(&now)
+    .bind(&now)
+    .bind(&launched.process_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("update sessions set exited_at = coalesce(exited_at, ?) where id = ?")
+        .bind(&now)
+        .bind(&launched.session_id)
+        .execute(&mut *tx)
         .await?;
-    super::changed(&[ChangeTopic::Workbench, ChangeTopic::Context]).await
+    if let Some(error) = error {
+        TimelineEvent {
+            event_type: "session.launch_failed",
+            project_id: None,
+            session_id: Some(&launched.session_id),
+            process_id: Some(&launched.process_id),
+            actor: &system(),
+            metadata: json!({ "error": error }),
+        }
+        .append_in(&mut tx)
+        .await?;
+    }
+    tx.commit().await?;
+    super::changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
+    Ok(())
 }
 
 fn system() -> Actor {
@@ -1157,8 +1180,8 @@ fn system() -> Actor {
 
 /// A wake that failed: the caller hears why, and the agent stays
 /// hibernated.
-fn unwakeable(reason: String) -> laravel::Error {
-    laravel::abort_with(
+fn unwakeable(reason: String) -> AppError {
+    AppError::http(
         StatusCode::CONFLICT,
         format!(
             "The agent was hibernating and could not wake: {reason}. Its conversation is saved; try again, or restart the agent."
@@ -1166,7 +1189,7 @@ fn unwakeable(reason: String) -> laravel::Error {
     )
 }
 
-fn wake_failure(session_id: &str, error: crate::hosts::HostError) -> laravel::Error {
+fn wake_failure(session_id: &str, error: crate::hosts::HostError) -> AppError {
     tracing::warn!(%error, session_id, "a hibernated agent's host would not start it");
     unwakeable(match error {
         crate::hosts::HostError::Refused(message)
@@ -1182,12 +1205,12 @@ fn wake_failure(session_id: &str, error: crate::hosts::HostError) -> laravel::Er
 #[error("{0}")]
 pub(crate) struct UnmaterialisedThread(String);
 
-fn launch_failure(error: crate::hosts::HostError) -> laravel::Error {
+fn launch_failure(error: crate::hosts::HostError) -> AppError {
     match error {
         crate::hosts::HostError::StartRefused { message, reason }
             if reason == REFUSED_UNMATERIALISED_CODEX_THREAD =>
         {
-            laravel::Error::new(StatusCode::BAD_GATEWAY, UnmaterialisedThread(message))
+            AppError::internal(UnmaterialisedThread(message))
         }
         crate::hosts::HostError::StartRefused { message, .. } => failed(message),
         crate::hosts::HostError::Refused(message) => failed(message),
@@ -1195,6 +1218,6 @@ fn launch_failure(error: crate::hosts::HostError) -> laravel::Error {
     }
 }
 
-fn failed(message: String) -> laravel::Error {
-    laravel::abort_with(StatusCode::BAD_GATEWAY, message)
+fn failed(message: String) -> AppError {
+    AppError::http(StatusCode::BAD_GATEWAY, message)
 }

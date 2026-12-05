@@ -62,7 +62,7 @@ impl FigureImages {
         if super::touch(&filename).await.is_err() {
             let temporary = self
                 .directory
-                .join(format!(".{}.part", laravel::str::uuid()));
+                .join(format!(".{}.part", uuid::Uuid::new_v4()));
             let written = async {
                 let mut file = tokio::fs::OpenOptions::new()
                     .write(true)

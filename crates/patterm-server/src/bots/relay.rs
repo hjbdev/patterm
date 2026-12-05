@@ -10,11 +10,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use laravel::db;
-use laravel::event::Event;
 use patterm_protocol::agents::DeliveryOutcome;
 use patterm_protocol::bots::{ASSISTANT_BOT_ID, Bot};
 use patterm_protocol::notifications::{
@@ -23,17 +21,19 @@ use patterm_protocol::notifications::{
 };
 use serde_json::json;
 
+use super::emit;
 use super::inbox::{self, FocusAuthority, Input, Kind};
-use super::{Bots, emit};
 use crate::agent_messages::{Typed, type_into};
-use crate::agents::{self, Agents};
-use crate::database::APP_READ;
+use crate::agents;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::mcp::Caller;
 use crate::mcp::refused;
 use crate::notifications::{Dedupe, NotificationsChanged, Raise};
 use crate::routines::launch::Fallback;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
-use crate::timers::{Message, Timers};
+use crate::timers::Message;
 
 /// Messages to a bot are bounded per sender.
 const BOT_MESSAGE_WINDOW: Duration = Duration::from_secs(60);
@@ -86,79 +86,80 @@ struct DigestBatch {
 
 impl Relay {
     /// Starts flush attempts for every bot whose held items can be delivered.
-    pub fn start() {
-        laravel::task::spawn(async {
-            let Ok(relay) = laravel::resolve::<Relay>().await else {
-                return;
-            };
-            let Ok(settings) = super::settings::read().await else {
+    pub fn start(app: &App) {
+        let start_app = app.clone();
+        tokio::spawn(async move {
+            let Ok(settings) = super::settings::read(&start_app.db).await else {
                 return;
             };
             for bot in settings.bots {
-                relay.schedule_flush(&bot.id);
+                start_app.bots_relay.schedule_flush(&start_app, &bot.id);
             }
         });
     }
 
     /// A bot session started: deliver what waited for it.
-    pub fn launched(&self, bot_id: &str) {
-        self.schedule_flush(bot_id);
+    pub fn launched(&self, app: &App, bot_id: &str) {
+        self.schedule_flush(app, bot_id);
     }
 
     /// Runs one flush now, for a caller that already knows the bot is ready.
     #[cfg(test)]
-    pub(crate) async fn flush_bot(&self, bot_id: &str) {
-        self.flush(bot_id.to_owned()).await;
+    pub(crate) async fn flush_bot(&self, app: &App, bot_id: &str) {
+        self.flush(app.clone(), bot_id.to_owned()).await;
     }
 
     /// Flushes the current notification batch without waiting for the test
     /// to sit through the production delay.
     #[cfg(test)]
-    pub(crate) async fn flush_pending_digest(&self, bot_id: &str) {
+    pub(crate) async fn flush_pending_digest(&self, app: &App, bot_id: &str) {
         let token = lock(&self.digests).get(bot_id).map(|batch| batch.token);
         if let Some(token) = token {
-            self.flush_digest(bot_id, token).await;
+            self.flush_digest(app, bot_id, token).await;
         }
     }
 
     /// After bots' settings change: end Focus a bot can no longer use, let
     /// its held items go, and refresh every client.
-    pub async fn settings_changed(&self) -> laravel::Result<()> {
-        for bot in super::settings::read().await?.bots {
-            if !bot.focus && inbox::focus(&bot.id).await?.enabled {
-                inbox::set_focus_as(&bot.id, false, FocusAuthority::Owner).await?;
-                self.schedule_flush(&bot.id);
+    pub async fn settings_changed(&self, app: &App) -> AppResult<()> {
+        for bot in super::settings::read(&app.db).await?.bots {
+            if !bot.focus && inbox::focus(&app.db, &bot.id).await?.enabled {
+                inbox::set_focus_as(&app.db, &bot.id, false, FocusAuthority::Owner).await?;
+                self.schedule_flush(app, &bot.id);
             } else if !bot.focus {
-                self.schedule_flush(&bot.id);
+                self.schedule_flush(app, &bot.id);
             }
-            emit(&bot.id).await;
+            emit(app, &bot.id).await;
         }
         Ok(())
     }
 
-    pub async fn set_focus_owner(&self, bot_id: &str, enabled: bool) -> laravel::Result<()> {
-        self.set_focus(bot_id, enabled, FocusAuthority::Owner).await
+    pub async fn set_focus_owner(&self, app: &App, bot_id: &str, enabled: bool) -> AppResult<()> {
+        self.set_focus(app, bot_id, enabled, FocusAuthority::Owner)
+            .await
     }
 
     pub async fn set_focus_caller(
         &self,
+        app: &App,
         bot_id: &str,
         enabled: bool,
         authority: FocusAuthority<'_>,
-    ) -> laravel::Result<()> {
-        self.set_focus(bot_id, enabled, authority).await
+    ) -> AppResult<()> {
+        self.set_focus(app, bot_id, enabled, authority).await
     }
 
     async fn set_focus(
         &self,
+        app: &App,
         bot_id: &str,
         enabled: bool,
         authority: FocusAuthority<'_>,
-    ) -> laravel::Result<()> {
-        inbox::set_focus_as(bot_id, enabled, authority).await?;
-        emit(bot_id).await;
+    ) -> AppResult<()> {
+        inbox::set_focus_as(&app.db, bot_id, enabled, authority).await?;
+        emit(app, bot_id).await;
         if !enabled {
-            self.schedule_flush(bot_id);
+            self.schedule_flush(app, bot_id);
         }
         Ok(())
     }
@@ -168,14 +169,15 @@ impl Relay {
     /// takes no timers and records `message.held`, never `message.sent`.
     pub async fn deliver_agent_message(
         &self,
+        app: &App,
         sender: &Caller,
         bot_id: &str,
         message: &str,
-    ) -> laravel::Result<Delivery> {
+    ) -> AppResult<Delivery> {
         let Some(from_process_id) = sender.process_id.clone() else {
             return Err(refused("send_message: only agents can message a bot"));
         };
-        let bot = super::settings::bot(bot_id)
+        let bot = super::settings::bot(&app.db, bot_id)
             .await?
             .ok_or_else(|| refused("send_message: the bot is unavailable"))?;
         if message.len() > BOT_MESSAGE_MAX_BYTES {
@@ -185,7 +187,7 @@ impl Relay {
             )));
         }
         let slot = self.reserve(bot_id, &from_process_id)?;
-        let held = match inbox::hold_direct(sender, bot_id, message).await {
+        let held = match inbox::hold_direct(app, sender, bot_id, message).await {
             Ok(held) => held,
             Err(error) => {
                 self.release(bot_id, &from_process_id, slot);
@@ -193,17 +195,13 @@ impl Relay {
             }
         };
         if let Some(held) = held {
-            self.schedule_flush(bot_id);
+            self.schedule_flush(app, bot_id);
             return Ok(Delivery {
                 event_id: held.event_id,
                 outcome: Outcome::Queued(focus_detail(bot_id)),
             });
         }
-        let process_id = match laravel::resolve::<Bots>()
-            .await?
-            .current_process(bot_id)
-            .await?
-        {
+        let process_id = match app.bots.current_process(&app.db, bot_id).await? {
             Some(process_id) => process_id,
             None => {
                 self.release(bot_id, &from_process_id, slot);
@@ -219,11 +217,12 @@ impl Relay {
         }
         // Built before the slot is taken, so a failed read has nothing to
         // refund.
-        let text = format!("{}\n{message}", heading(&from_process_id).await?);
-        let source_scope = inbox::scope_for_project(Some(&sender.project_id)).await?;
-        let timers = laravel::resolve::<Timers>().await?;
-        let taken = match timers
+        let text = format!("{}\n{message}", heading(&app.db, &from_process_id).await?);
+        let source_scope = inbox::scope_for_project(&app.db, Some(&sender.project_id)).await?;
+        let taken = match app
+            .timers
             .take_report_callbacks(
+                app,
                 &process_id,
                 Some(Message {
                     from_process_id: &from_process_id,
@@ -244,6 +243,7 @@ impl Relay {
             format!("{text}\n\n{}", taken.texts.join("\n\n"))
         };
         let outcome = match send_scoped_prompt(
+            app,
             &process_id,
             &body,
             source_scope.clone().into_iter().collect(),
@@ -254,11 +254,11 @@ impl Relay {
             Ok(Typed::Sent) => Outcome::Delivered,
             Ok(Typed::Queued(detail)) => Outcome::Queued(detail),
             Ok(Typed::Uncertain) => {
-                timers.restore_taken(taken).await?;
+                app.timers.restore_taken(app, taken).await?;
                 Outcome::Uncertain
             }
             Ok(Typed::Dropped) => {
-                timers.restore_taken(taken).await?;
+                app.timers.restore_taken(app, taken).await?;
                 self.release(bot_id, &from_process_id, slot);
                 return Err(refused(format!(
                     "send_message: {} is no longer accepting messages from this project",
@@ -266,12 +266,13 @@ impl Relay {
                 )));
             }
             Err(error) => {
-                timers.restore_taken(taken).await?;
+                app.timers.restore_taken(app, taken).await?;
                 self.release(bot_id, &from_process_id, slot);
                 return Err(error);
             }
         };
         let event_id = record_message_sent(
+            &app.db,
             sender,
             &process_id,
             message,
@@ -286,14 +287,17 @@ impl Relay {
     /// caller can fall back to the user.
     pub async fn deliver_routine_report(
         &self,
+        app: &App,
         bot_id: &str,
         run: &crate::routines::launch::Report,
         process_id: &str,
         text: &str,
-    ) -> laravel::Result<crate::routines::launch::Handoff> {
-        let source_scope = inbox::scope_for_project(run.project_id.as_deref()).await?;
+    ) -> AppResult<crate::routines::launch::Handoff> {
+        let source_scope =
+            inbox::scope_for_project(&app.db, run.project_id.as_deref()).await?;
         if let Some(scope) = source_scope.clone()
             && inbox::hold_for(
+                &app.db,
                 bot_id,
                 Input {
                     kind: Kind::Report,
@@ -307,14 +311,10 @@ impl Relay {
             )
             .await?
         {
-            self.schedule_flush(bot_id);
+            self.schedule_flush(app, bot_id);
             return Ok(crate::routines::launch::Handoff::Queued);
         }
-        let Some(bot_process) = laravel::resolve::<Bots>()
-            .await?
-            .current_process(bot_id)
-            .await?
-        else {
+        let Some(bot_process) = app.bots.current_process(&app.db, bot_id).await? else {
             return Err(refused("the target bot is not running"));
         };
         let fallback = Fallback {
@@ -324,12 +324,13 @@ impl Relay {
             body: run.report.clone(),
         };
         // A bot in Focus mode must not take an unscoped report directly.
-        if source_scope.is_none() && inbox::holds_now(bot_id).await? {
-            notify_fallback_run(&fallback).await?;
+        if source_scope.is_none() && inbox::holds_now(&app.db, bot_id).await? {
+            notify_fallback_run(app, &fallback).await?;
             return Ok(crate::routines::launch::Handoff::Delivered);
         }
-        let body = format!("{}\n{text}", heading(process_id).await?);
+        let body = format!("{}\n{text}", heading(&app.db, process_id).await?);
         match send_scoped_prompt(
+            app,
             &bot_process,
             &body,
             source_scope.clone().into_iter().collect(),
@@ -349,16 +350,18 @@ impl Relay {
     /// bot holds it before any native prompt; a revoked source project drops
     /// it rather than leaking into focus.
     pub async fn deliver_notice(
+        app: &App,
         target_process_id: &str,
         text: &str,
         from_process_id: &str,
-    ) -> laravel::Result<Typed> {
-        let scope = inbox::scope_for_process(from_process_id).await?;
-        let bot = inbox::bot_for(target_process_id).await?;
+    ) -> AppResult<Typed> {
+        let scope = inbox::scope_for_process(&app.db, from_process_id).await?;
+        let bot = inbox::bot_for(&app.db, target_process_id).await?;
         if let Some(bot_id) = &bot {
             if let Some(primary) = scope.clone() {
                 let (heading, body) = text.split_once('\n').unwrap_or((text, ""));
                 let held = inbox::hold_for(
+                    &app.db,
                     bot_id,
                     Input {
                         kind: Kind::AgentNotice,
@@ -372,38 +375,39 @@ impl Relay {
                 )
                 .await?;
                 if held {
-                    if let Ok(relay) = laravel::resolve::<Relay>().await {
-                        relay.launched(bot_id);
-                    }
+                    app.bots_relay.launched(app, bot_id);
                     return Ok(Typed::Queued(focus_detail(bot_id)));
                 }
-                if inbox::holds_now(bot_id).await? {
+                if inbox::holds_now(&app.db, bot_id).await? {
                     return Ok(Typed::Dropped);
                 }
-            } else if inbox::holds_now(bot_id).await? {
+            } else if inbox::holds_now(&app.db, bot_id).await? {
                 return Ok(Typed::Dropped);
             }
         }
         if bot.is_some()
             && let Some(scope) = scope
         {
-            return send_scoped_prompt(target_process_id, text, vec![scope], None).await;
+            return send_scoped_prompt(app, target_process_id, text, vec![scope], None).await;
         }
-        type_into(target_process_id, text, false).await
+        type_into(app, target_process_id, text, false).await
     }
 
     /// A timer callback for its owner. A focused bot holds it as a scoped
     /// item; other owners take it as ordinary Patterm input.
     pub(crate) async fn deliver_timer(
+        &self,
+        app: &App,
         owner_process_id: &str,
         text: &str,
         timer_id: &str,
         watched: &[String],
-    ) -> laravel::Result<Typed> {
-        if let Some(bot_id) = inbox::bot_for(owner_process_id).await? {
-            let scopes = timer_scopes(&bot_id, watched).await?;
+    ) -> AppResult<Typed> {
+        if let Some(bot_id) = inbox::bot_for(&app.db, owner_process_id).await? {
+            let scopes = timer_scopes(&app.db, &bot_id, watched).await?;
             if let Some(primary) = scopes.first().cloned() {
                 let held = inbox::hold_for(
+                    &app.db,
                     &bot_id,
                     Input {
                         kind: Kind::Timer,
@@ -417,58 +421,57 @@ impl Relay {
                 )
                 .await?;
                 if held {
-                    if let Ok(relay) = laravel::resolve::<Relay>().await {
-                        relay.launched(&bot_id);
-                    }
+                    self.launched(app, &bot_id);
                     return Ok(Typed::Queued(focus_detail(&bot_id)));
                 }
-                if inbox::holds_now(&bot_id).await? {
+                if inbox::holds_now(&app.db, &bot_id).await? {
                     return Ok(Typed::Dropped);
                 }
-                return send_scoped_prompt(owner_process_id, text, scopes, None).await;
-            } else if inbox::holds_now(&bot_id).await? {
+                return send_scoped_prompt(app, owner_process_id, text, scopes, None).await;
+            } else if inbox::holds_now(&app.db, &bot_id).await? {
                 return Ok(Typed::Dropped);
             }
         }
-        type_into(owner_process_id, text, false).await
+        type_into(app, owner_process_id, text, false).await
     }
 
     /// The latest admission check for a bot-bound prompt: the bot is still on
     /// and its project still exists in the bot's purview. A revoked routine
     /// report falls back to the user once, without re-sending to the bot.
     pub(crate) async fn allow_held_prompt(
+        app: &App,
         process_id: &str,
         resolved: &crate::agents::prompts::Resolved,
-    ) -> laravel::Result<bool> {
-        let Some(bot_id) = inbox::bot_for(process_id).await? else {
+    ) -> AppResult<bool> {
+        let Some(bot_id) = inbox::bot_for(&app.db, process_id).await? else {
             return Ok(true);
         };
         let scopes = resolved.scope_set();
         if scopes.is_empty() {
             return Ok(true);
         }
-        let Some(bot) = super::settings::bot(&bot_id).await? else {
+        let Some(bot) = super::settings::bot(&app.db, &bot_id).await? else {
             return Ok(false);
         };
-        if bot.enabled && inbox::scopes_allowed(&bot, &scopes).await? {
+        if bot.enabled && inbox::scopes_allowed(&app.db, &bot, &scopes).await? {
             return Ok(true);
         }
         if let Some(fallback) = &resolved.routine_fallback {
             let mut live = true;
             for scope in &scopes {
-                if !inbox::scope_is_live(scope).await? {
+                if !inbox::scope_is_live(&app.db, scope).await? {
                     live = false;
                     break;
                 }
             }
             if live {
-                notify_fallback_run(fallback).await?;
+                notify_fallback_run(app, fallback).await?;
             }
         }
         Ok(false)
     }
 
-    fn reserve(&self, bot_id: &str, from_process_id: &str) -> laravel::Result<u64> {
+    fn reserve(&self, bot_id: &str, from_process_id: &str) -> AppResult<u64> {
         let now = Instant::now();
         let mut recent = lock(&self.recent);
         let entries = recent
@@ -496,77 +499,69 @@ impl Relay {
         }
     }
 
-    fn schedule_flush(&self, bot_id: &str) {
+    fn schedule_flush(&self, app: &App, bot_id: &str) {
+        let flush_app = app.clone();
         let bot_id = bot_id.to_owned();
-        laravel::task::spawn(async move {
-            let Ok(relay) = laravel::resolve::<Relay>().await else {
-                return;
-            };
-            relay.flush(bot_id).await;
+        tokio::spawn(async move {
+            flush_app.bots_relay.flush(flush_app.clone(), bot_id).await;
         });
     }
 
-    async fn flush(&self, bot_id: String) {
+    async fn flush(&self, app: App, bot_id: String) {
         if !lock(&self.flushing).insert(bot_id.clone()) {
             lock(&self.flush_again).insert(bot_id);
             return;
         }
-        if let Err(error) = self.flush_once(&bot_id).await {
+        if let Err(error) = self.flush_once(&app, &bot_id).await {
             tracing::warn!(%error, bot = %bot_id, "a Focus flush failed");
         }
-        emit(&bot_id).await;
+        emit(&app, &bot_id).await;
         lock(&self.flushing).remove(&bot_id);
         if lock(&self.flush_again).remove(&bot_id) {
-            self.schedule_flush(&bot_id);
+            self.schedule_flush(&app, &bot_id);
         }
     }
 
-    async fn flush_once(&self, bot_id: &str) -> laravel::Result<()> {
-        let Some(bot) = super::settings::bot(bot_id).await? else {
+    async fn flush_once(&self, app: &App, bot_id: &str) -> AppResult<()> {
+        let Some(bot) = super::settings::bot(&app.db, bot_id).await? else {
             return Ok(());
         };
-        if !bot.enabled || inbox::focus(bot_id).await?.enabled {
+        if !bot.enabled || inbox::focus(&app.db, bot_id).await?.enabled {
             return Ok(());
         }
-        let Some(process_id) = laravel::resolve::<Bots>()
-            .await?
-            .current_process(bot_id)
-            .await?
-        else {
+        let Some(process_id) = app.bots.current_process(&app.db, bot_id).await? else {
             return Ok(());
         };
-        let Some(claim) = inbox::claim(bot_id).await? else {
+        let Some(claim) = inbox::claim(&app.db, bot_id).await? else {
             return Ok(());
         };
-        let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
-        match agents
-            .focus_dispatch(bot_id, &process_id, &claim.digest_id)
+        match app
+            .agents
+            .focus_dispatch(app, bot_id, &process_id, &claim.digest_id)
             .await?
         {
             agents::prompts::FocusOutcome::Accepted
             | agents::prompts::FocusOutcome::Uncertain(_)
             | agents::prompts::FocusOutcome::Rejected(_) => {}
             agents::prompts::FocusOutcome::Busy(_) | agents::prompts::FocusOutcome::Backlog => {
-                inbox::release(bot_id, &claim.digest_id).await?;
-                self.retry_flush(bot_id);
+                inbox::release(&app.db, bot_id, &claim.digest_id).await?;
+                self.retry_flush(app, bot_id);
             }
             // Focus came on, the bot or route went away, or the digest was
             // never dispatchable. Safety triggers will try again.
             agents::prompts::FocusOutcome::NotAdmitted => {
-                inbox::release(bot_id, &claim.digest_id).await?;
+                inbox::release(&app.db, bot_id, &claim.digest_id).await?;
             }
         }
         Ok(())
     }
 
-    fn retry_flush(&self, bot_id: &str) {
+    fn retry_flush(&self, app: &App, bot_id: &str) {
+        let retry_app = app.clone();
         let bot_id = bot_id.to_owned();
-        laravel::task::spawn(async move {
+        tokio::spawn(async move {
             tokio::time::sleep(FLUSH_RETRY).await;
-            let Ok(relay) = laravel::resolve::<Relay>().await else {
-                return;
-            };
-            relay.schedule_flush(&bot_id);
+            retry_app.bots_relay.schedule_flush(&retry_app, &bot_id);
         });
     }
 
@@ -575,8 +570,9 @@ impl Relay {
     /// sent as one `[Patterm notifications]` prompt.
     pub async fn handle_notification(
         &self,
+        app: &App,
         notification: NotificationRecord,
-    ) -> laravel::Result<()> {
+    ) -> AppResult<()> {
         if notification.audience != patterm_protocol::notifications::NotificationAudience::User {
             return Ok(());
         }
@@ -597,17 +593,18 @@ impl Relay {
         }
         if let Some(project_id) = notification.project_id.as_deref()
             && matches!(
-                inbox::project_kind(project_id).await?.as_deref(),
+                inbox::project_kind(&app.db, project_id).await?.as_deref(),
                 Some("assistant" | "bots")
             )
         {
             return Ok(());
         }
-        let scope = inbox::scope_for_project(notification.project_id.as_deref()).await?;
+        let scope =
+            inbox::scope_for_project(&app.db, notification.project_id.as_deref()).await?;
         let Some(scope) = scope else {
             return Ok(());
         };
-        let settings = super::settings::read().await?;
+        let settings = super::settings::read(&app.db).await?;
         for bot in settings.bots {
             let in_purview = match notification.project_id.as_deref() {
                 Some(project_id) => bot.purview.allows(project_id),
@@ -616,25 +613,25 @@ impl Relay {
             if !bot.enabled || !bot.digests || !in_purview {
                 continue;
             }
-            if laravel::resolve::<Bots>()
-                .await?
-                .current_process(&bot.id)
+            if app
+                .bots
+                .current_process(&app.db, &bot.id)
                 .await?
                 .is_none()
             {
                 continue;
             }
             let input = notification_input(&notification, &scope);
-            if inbox::hold_for(&bot.id, input).await? {
-                self.schedule_flush(&bot.id);
+            if inbox::hold_for(&app.db, &bot.id, input).await? {
+                self.schedule_flush(app, &bot.id);
                 continue;
             }
-            self.queue_digest(&bot.id, notification.clone());
+            self.queue_digest(app, &bot.id, notification.clone());
         }
         Ok(())
     }
 
-    fn queue_digest(&self, bot_id: &str, notification: NotificationRecord) {
+    fn queue_digest(&self, app: &App, bot_id: &str, notification: NotificationRecord) {
         let token = {
             let mut digests = lock(&self.digests);
             let batch = digests
@@ -646,17 +643,18 @@ impl Relay {
             batch.items.push(notification);
             batch.token
         };
+        let flush_app = app.clone();
         let bot_id = bot_id.to_owned();
-        laravel::task::spawn(async move {
+        tokio::spawn(async move {
             tokio::time::sleep(DIGEST_DELAY).await;
-            let Ok(relay) = laravel::resolve::<Relay>().await else {
-                return;
-            };
-            relay.flush_digest(&bot_id, token).await;
+            flush_app
+                .bots_relay
+                .flush_digest(&flush_app, &bot_id, token)
+                .await;
         });
     }
 
-    async fn flush_digest(&self, bot_id: &str, token: u64) {
+    async fn flush_digest(&self, app: &App, bot_id: &str, token: u64) {
         let items = {
             let mut digests = lock(&self.digests);
             let Some(batch) = digests.get(bot_id) else {
@@ -673,13 +671,16 @@ impl Relay {
         if items.is_empty() {
             return;
         }
-        let Some(bot) = super::settings::bot(bot_id).await.ok().flatten() else {
+        let Some(bot) = super::settings::bot(&app.db, bot_id).await.ok().flatten() else {
             return;
         };
-        let Ok(bots) = laravel::resolve::<Bots>().await else {
-            return;
-        };
-        let Some(process_id) = bots.current_process(bot_id).await.ok().flatten() else {
+        let Some(process_id) = app
+            .bots
+            .current_process(&app.db, bot_id)
+            .await
+            .ok()
+            .flatten()
+        else {
             return;
         };
         if !bot.enabled {
@@ -690,7 +691,7 @@ impl Relay {
         let mut allowed = Vec::new();
         let mut scopes: Vec<String> = Vec::new();
         for notification in items {
-            let scope = match notification_scope(&notification).await {
+            let scope = match notification_scope(&app.db, &notification).await {
                 Ok(scope) => scope,
                 Err(error) => {
                     tracing::warn!(%error, bot = bot_id, "a notification digest's scope could not be read");
@@ -711,22 +712,30 @@ impl Relay {
         }
         let items = allowed;
         if bot.focus
-            && (inbox::focus(bot_id)
+            && (inbox::focus(&app.db, bot_id)
                 .await
                 .ok()
                 .is_some_and(|focus| focus.enabled)
-                || inbox::list(bot_id, None, 0, 0)
+                || inbox::list(&app.db, bot_id, None, 0, 0)
                     .await
                     .ok()
                     .is_some_and(|listed| listed.total > 0))
         {
             for notification in items {
-                if let Some(scope) = notification_scope(&notification).await.ok().flatten() {
-                    let _ =
-                        inbox::hold_for(bot_id, notification_input(&notification, &scope)).await;
+                if let Some(scope) = notification_scope(&app.db, &notification)
+                    .await
+                    .ok()
+                    .flatten()
+                {
+                    let _ = inbox::hold_for(
+                        &app.db,
+                        bot_id,
+                        notification_input(&notification, &scope),
+                    )
+                    .await;
                 }
             }
-            self.schedule_flush(bot_id);
+            self.schedule_flush(app, bot_id);
             return;
         }
         let mut lines = digest_lines(&items);
@@ -741,7 +750,7 @@ impl Relay {
             });
         }
         let text = format!("[Patterm notifications]\n{lines}");
-        match send_scoped_prompt(&process_id, &text, scopes, None).await {
+        match send_scoped_prompt(app, &process_id, &text, scopes, None).await {
             Ok(Typed::Dropped) => {
                 tracing::info!(
                     bot = bot_id,
@@ -873,14 +882,15 @@ fn focus_detail(bot_id: &str) -> String {
 }
 
 /// Notification raised: give it to every bot with digests on.
-pub async fn notification_changed(event: Event<NotificationsChanged>) {
+pub async fn notification_changed(app: &App, event: &NotificationsChanged) {
     let NotificationChange::Raised { notification } = &event.change else {
         return;
     };
-    let Ok(relay) = laravel::resolve::<Relay>().await else {
-        return;
-    };
-    if let Err(error) = relay.handle_notification(notification.clone()).await {
+    if let Err(error) = app
+        .bots_relay
+        .handle_notification(app, notification.clone())
+        .await
+    {
         tracing::warn!(%error, "a bot notification digest failed");
     }
 }
@@ -888,14 +898,15 @@ pub async fn notification_changed(event: Event<NotificationsChanged>) {
 /// Sends a bot-bound prompt with its immutable scope, so a held one is
 /// rechecked after wake, memory or a compaction before native handoff.
 async fn send_scoped_prompt(
+    app: &App,
     process_id: &str,
     text: &str,
     source_scopes: Vec<String>,
     routine_fallback: Option<Fallback>,
-) -> laravel::Result<Typed> {
-    let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
-    let sent = agents
-        .send_scoped(process_id, text, source_scopes, routine_fallback)
+) -> AppResult<Typed> {
+    let sent = app
+        .agents
+        .send_scoped(app, process_id, text, source_scopes, routine_fallback)
         .await?;
     Ok(match sent.delivery {
         DeliveryOutcome::Accepted => Typed::Sent,
@@ -911,8 +922,12 @@ async fn send_scoped_prompt(
 /// A timer's source scopes: every project it watched, all of which must stay
 /// inside the bot's current purview. No watched process means an
 /// owner-level reminder.
-async fn timer_scopes(bot_id: &str, watched: &[String]) -> laravel::Result<Vec<String>> {
-    let Some(bot) = super::settings::bot(bot_id).await? else {
+async fn timer_scopes(
+    db: &Database,
+    bot_id: &str,
+    watched: &[String],
+) -> AppResult<Vec<String>> {
+    let Some(bot) = super::settings::bot(db, bot_id).await? else {
         return Ok(Vec::new());
     };
     if watched.is_empty() {
@@ -921,7 +936,7 @@ async fn timer_scopes(bot_id: &str, watched: &[String]) -> laravel::Result<Vec<S
             patterm_protocol::bots::BotPurview::Projects { project_ids } => {
                 for project_id in project_ids {
                     let scope = format!("project:{project_id}");
-                    if inbox::scope_allowed(&bot, &scope).await? {
+                    if inbox::scope_allowed(db, &bot, &scope).await? {
                         return Ok(vec![scope]);
                     }
                 }
@@ -936,10 +951,10 @@ async fn timer_scopes(bot_id: &str, watched: &[String]) -> laravel::Result<Vec<S
         if process_id.contains(':') {
             continue;
         }
-        let Some(scope) = inbox::scope_for_process(process_id).await? else {
+        let Some(scope) = inbox::scope_for_process(db, process_id).await? else {
             return Ok(Vec::new());
         };
-        if !inbox::scope_allowed(&bot, &scope).await? {
+        if !inbox::scope_allowed(db, &bot, &scope).await? {
             return Ok(Vec::new());
         }
         if !scopes.contains(&scope) {
@@ -951,8 +966,8 @@ async fn timer_scopes(bot_id: &str, watched: &[String]) -> laravel::Result<Vec<S
 
 /// A routine report that could not reach its bot reaches the user instead,
 /// once, unless the run later reported a problem or no findings.
-async fn notify_fallback_run(fallback: &Fallback) -> laravel::Result<()> {
-    #[derive(db::FromRow)]
+async fn notify_fallback_run(app: &App, fallback: &Fallback) -> AppResult<()> {
+    #[derive(sqlx::FromRow)]
     struct Run {
         process_id: Option<String>,
         report_status: Option<String>,
@@ -960,16 +975,15 @@ async fn notify_fallback_run(fallback: &Fallback) -> laravel::Result<()> {
         report: Option<String>,
         excerpt: Option<String>,
     }
-    let run: Option<Run> = db::connection(APP_READ)?
-        .query(
-            "select routine_runs.process_id, routine_runs.report_status, routines.name,
-               routine_runs.report, routine_runs.excerpt
-             from routine_runs join routines on routines.id = routine_runs.routine_id
-             where routine_runs.id = ?",
-        )
-        .bind(&fallback.run_id)
-        .select_one_as()
-        .await?;
+    let run: Option<Run> = sqlx::query_as(
+        "select routine_runs.process_id, routine_runs.report_status, routines.name,
+           routine_runs.report, routine_runs.excerpt
+         from routine_runs join routines on routines.id = routine_runs.routine_id
+         where routine_runs.id = ?",
+    )
+    .bind(&fallback.run_id)
+    .fetch_optional(app.db.read())
+    .await?;
     if run.as_ref().is_some_and(|run| {
         run.report_status
             .as_deref()
@@ -989,9 +1003,8 @@ async fn notify_fallback_run(fallback: &Fallback) -> laravel::Result<()> {
         .as_ref()
         .and_then(|run| run.report.clone().or_else(|| run.excerpt.clone()))
         .unwrap_or_else(|| fallback.body.clone());
-    let messages = laravel::resolve::<crate::agent_messages::AgentMessages>().await?;
     crate::notifications::raise(
-        &messages,
+        app,
         Raise {
             process_id: Some(&process_id),
             title: Some(&title),
@@ -1006,9 +1019,12 @@ async fn notify_fallback_run(fallback: &Fallback) -> laravel::Result<()> {
 
 /// A notification's immutable source scope, or none if its project is gone
 /// or not user-facing.
-async fn notification_scope(notification: &NotificationRecord) -> laravel::Result<Option<String>> {
+async fn notification_scope(
+    db: &Database,
+    notification: &NotificationRecord,
+) -> AppResult<Option<String>> {
     match notification.project_id.as_deref() {
-        Some(project_id) => inbox::scope_for_project(Some(project_id)).await,
+        Some(project_id) => inbox::scope_for_project(db, Some(project_id)).await,
         None => Ok(Some("workspace".to_owned())),
     }
 }
@@ -1026,23 +1042,22 @@ fn notification_allowed(bot: &Bot, scope: Option<&str>) -> bool {
 }
 
 /// The message's sender, as a bot reads it. Never phrased as the user.
-async fn heading(from_process_id: &str) -> laravel::Result<String> {
-    #[derive(db::FromRow)]
+async fn heading(db: &Database, from_process_id: &str) -> AppResult<String> {
+    #[derive(sqlx::FromRow)]
     struct Sender {
         name: Option<String>,
         project_name: Option<String>,
     }
-    let sender: Option<Sender> = db::connection(APP_READ)?
-        .query(
-            "select coalesce(sessions.title, processes.name) as name,
-               projects.name as project_name
-             from processes left join projects on projects.id = processes.project_id
-             left join sessions on sessions.process_id = processes.id
-             where processes.id = ? order by sessions.started_at desc limit 1",
-        )
-        .bind(from_process_id)
-        .select_one_as()
-        .await?;
+    let sender: Option<Sender> = sqlx::query_as(
+        "select coalesce(sessions.title, processes.name) as name,
+           projects.name as project_name
+         from processes left join projects on projects.id = processes.project_id
+         left join sessions on sessions.process_id = processes.id
+         where processes.id = ? order by sessions.started_at desc limit 1",
+    )
+    .bind(from_process_id)
+    .fetch_optional(db.read())
+    .await?;
     let where_text = [
         sender.as_ref().and_then(|row| row.project_name.clone()),
         sender.and_then(|row| row.name),
@@ -1064,11 +1079,12 @@ async fn heading(from_process_id: &str) -> laravel::Result<String> {
 /// Records a message an agent sent, including an uncertain delivery. Part of
 /// the delivery task so a disconnected caller can't lose it.
 pub async fn record_message_sent(
+    db: &Database,
     sender: &Caller,
     to_process_id: &str,
     body: &str,
     uncertain: bool,
-) -> laravel::Result<String> {
+) -> AppResult<String> {
     TimelineEvent {
         event_type: "message.sent",
         project_id: Some(&sender.project_id),
@@ -1084,7 +1100,7 @@ pub async fn record_message_sent(
             json!({ "to_process_id": to_process_id, "body": body })
         },
     }
-    .append()
+    .append(db)
     .await
 }
 

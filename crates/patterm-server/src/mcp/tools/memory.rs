@@ -6,8 +6,9 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 
+use crate::error::AppResult;
 use crate::mcp::{Availability, Call, Caller, Registry, refused};
-use crate::memory::review::{MemoryReview, Reviewer};
+use crate::memory::review::Reviewer;
 use crate::memory::{self, Line, MemoryCaller, SearchQuery, WriteInput, WriteMode};
 
 const DENIED: &str = "Only Patterm agent sessions on this host can access saved memory.";
@@ -26,7 +27,12 @@ pub fn register(registry: &mut Registry) {
         .reads()
         .unavailable(memory_unavailable)
         .handle(async |call: Call, args: Read| {
-            memory::read(&memory_caller(&call).await?, args.since_revision).await
+            memory::read(
+                &call.app.db,
+                &memory_caller(&call).await?,
+                args.since_revision,
+            )
+            .await
         });
     registry
         .tool(
@@ -68,9 +74,9 @@ pub fn register(registry: &mut Registry) {
         .reads()
         .unavailable(review_unavailable)
         .handle(async |call: Call, args: Activity| {
-            let review = laravel::resolve::<MemoryReview>().await?;
-            review
-                .activity(args.max_bytes as usize, &reviewer(&call.caller)?)
+            call.app
+                .memory_review
+                .activity(&call.app.db, args.max_bytes as usize, &reviewer(&call.caller)?)
                 .await
         });
     registry
@@ -82,8 +88,10 @@ pub fn register(registry: &mut Registry) {
         .changes(&[])
         .unavailable(review_unavailable)
         .handle(async |call: Call, _args: Checkpoint| {
-            let review = laravel::resolve::<MemoryReview>().await?;
-            review.checkpoint(&reviewer(&call.caller)?).await
+            call.app
+                .memory_review
+                .checkpoint(&call.app.db, &reviewer(&call.caller)?)
+                .await
         });
 }
 
@@ -97,13 +105,13 @@ fn review_unavailable(caller: Option<&Caller>, _availability: &Availability) -> 
     (!caller.is_some_and(Caller::has_workspace_scope)).then(|| REVIEW_DENIED.to_owned())
 }
 
-async fn memory_caller(call: &Call) -> laravel::Result<MemoryCaller> {
-    MemoryCaller::of(&call.caller)
+async fn memory_caller(call: &Call) -> AppResult<MemoryCaller> {
+    MemoryCaller::of(&call.app.db, &call.caller)
         .await?
         .ok_or_else(|| refused(DENIED))
 }
 
-fn reviewer(caller: &Caller) -> laravel::Result<Reviewer> {
+fn reviewer(caller: &Caller) -> AppResult<Reviewer> {
     if !caller.has_workspace_scope() {
         return Err(refused(REVIEW_DENIED));
     }
@@ -168,7 +176,7 @@ fn nullable_label_default(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
-async fn search(call: Call, args: Search) -> laravel::Result<memory::SearchResult> {
+async fn search(call: Call, args: Search) -> AppResult<memory::SearchResult> {
     let caller = memory_caller(&call).await?;
     // zod trims the query before checking its length.
     let query = match args.query {
@@ -189,6 +197,7 @@ async fn search(call: Call, args: Search) -> laravel::Result<memory::SearchResul
         ));
     }
     memory::search(
+        &call.app.db,
         &caller,
         SearchQuery {
             query,
@@ -251,7 +260,7 @@ impl Importance {
     }
 }
 
-async fn write(call: Call, args: Write) -> laravel::Result<memory::WriteResult> {
+async fn write(call: Call, args: Write) -> AppResult<memory::WriteResult> {
     let caller = memory_caller(&call).await?;
     let invalid = |problem: &str| {
         refused(format!(
@@ -294,6 +303,7 @@ async fn write(call: Call, args: Write) -> laravel::Result<memory::WriteResult> 
         return Err(invalid("Replacement IDs must be unique."));
     }
     memory::write(
+        &call.app.db,
         &caller,
         WriteInput {
             mode: args.mode,

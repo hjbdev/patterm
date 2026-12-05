@@ -9,8 +9,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use laravel::db::sqlx::{self, Connection as _};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{self, Connection as _};
 
 #[derive(Debug, thiserror::Error)]
 #[error("Patterm is already using {directory}, or its runtime lock is unavailable")]

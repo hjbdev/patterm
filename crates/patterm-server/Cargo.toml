@@ -35,8 +35,7 @@ md-5 = { workspace = true }
 # Figure templates' data schemas: drafts 7, 2019-09 and 2020-12, never
 # fetching remote references.
 jsonschema = { version = "0.64", default-features = false }
-laravel = { workspace = true }
-laravel_database = { workspace = true }
+jiff = { workspace = true }
 # The importer's search for plaintext in the staged database.
 memchr = "2.8"
 minisign-verify = { workspace = true }
@@ -49,7 +48,7 @@ uuid = { version = "1", features = ["v4"] }
 regex = { workspace = true }
 # The MCP proxy's upstream client streams. Pairing posts to and links with
 # another host over HTTPS. Neither follows redirects or the system proxy; TLS
-# goes through ring, the provider Laravel installs (`rustls` would add aws-lc).
+# goes through ring (`rustls` would add aws-lc).
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 ring = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -60,6 +59,7 @@ serde = { workspace = true }
 # Tool schemas list arguments in declaration order.
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 sha2 = { workspace = true }
+sqlx = { workspace = true, features = ["runtime-tokio", "migrate", "macros"] }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
@@ -69,6 +69,7 @@ tokio-tungstenite = { workspace = true }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 unicode-normalization = { workspace = true }
 unicode-segmentation = { workspace = true }
 url = "2.5"
@@ -76,8 +77,6 @@ zip = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }
-# Exercise the installed filter against tungstenite's payload targets.
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tempfile = { workspace = true }
 
 [lints]

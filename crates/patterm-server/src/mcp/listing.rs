@@ -6,10 +6,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use laravel::db;
 use serde::Serialize;
 
-use crate::database::APP_READ;
+use crate::database::Database;
+use crate::error::AppResult;
 
 /// How many ended agents, and separately ended processes, project status
 /// lists after the running ones.
@@ -55,7 +55,7 @@ fn waiting_for(activity: Option<&str>, asking: Option<&str>) -> Option<String> {
     }
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct SessionRow {
     process_id: String,
     title: Option<String>,
@@ -100,7 +100,7 @@ impl SessionRow {
     }
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct ProcessRow {
     id: String,
     parent_process_id: Option<String>,
@@ -140,9 +140,9 @@ pub fn label_name(
 }
 
 /// Label names, read only when some running agent has a label.
-pub async fn label_names(wanted: bool) -> laravel::Result<HashMap<String, String>> {
+pub async fn label_names(db: &Database, wanted: bool) -> AppResult<HashMap<String, String>> {
     if wanted {
-        crate::status_labels::names().await
+        crate::status_labels::names(db).await
     } else {
         Ok(HashMap::new())
     }
@@ -179,56 +179,52 @@ macro_rules! select_processes {
 /// then up to 25 recently ended agents and 25 ended processes. Agents come
 /// first.
 pub async fn project_status(
+    db: &Database,
     project_id: Option<&str>,
     current: Option<&str>,
-) -> laravel::Result<Vec<Listed>> {
-    let connection = db::connection(APP_READ)?;
-    let running_agents = connection
-        .query(select_sessions!(
-            "and (((processes.status is null or processes.status = 'running')
-                   and sessions.exited_at is null) or sessions.process_id = ?)
-             order by sessions.started_at desc"
-        ))
-        .bind(project_id)
-        .bind(project_id)
-        .bind(current)
-        .select_as::<SessionRow>()
-        .await?;
-    let running_others = connection
-        .query(select_processes!(
-            "and (status = 'running' or id = ?) order by created_at desc"
-        ))
-        .bind(project_id)
-        .bind(project_id)
-        .bind(current)
-        .select_as::<ProcessRow>()
-        .await?;
-    let ended_agents = connection
-        .query(select_sessions!(
-            "and not ((processes.status is null or processes.status = 'running')
-                      and sessions.exited_at is null)
-               and (? is null or sessions.process_id != ?)
-             order by sessions.started_at desc limit ?"
-        ))
-        .bind(project_id)
-        .bind(project_id)
-        .bind(current)
-        .bind(current)
-        .bind(RECENT_ENDED)
-        .select_as::<SessionRow>()
-        .await?;
-    let ended_others = connection
-        .query(select_processes!(
-            "and status != 'running' and (? is null or id != ?)
-             order by created_at desc limit ?"
-        ))
-        .bind(project_id)
-        .bind(project_id)
-        .bind(current)
-        .bind(current)
-        .bind(RECENT_ENDED)
-        .select_as::<ProcessRow>()
-        .await?;
+) -> AppResult<Vec<Listed>> {
+    let running_agents = sqlx::query_as::<_, SessionRow>(select_sessions!(
+        "and (((processes.status is null or processes.status = 'running')
+               and sessions.exited_at is null) or sessions.process_id = ?)
+         order by sessions.started_at desc"
+    ))
+    .bind(project_id)
+    .bind(project_id)
+    .bind(current)
+    .fetch_all(db.read())
+    .await?;
+    let running_others = sqlx::query_as::<_, ProcessRow>(select_processes!(
+        "and (status = 'running' or id = ?) order by created_at desc"
+    ))
+    .bind(project_id)
+    .bind(project_id)
+    .bind(current)
+    .fetch_all(db.read())
+    .await?;
+    let ended_agents = sqlx::query_as::<_, SessionRow>(select_sessions!(
+        "and not ((processes.status is null or processes.status = 'running')
+                  and sessions.exited_at is null)
+           and (? is null or sessions.process_id != ?)
+         order by sessions.started_at desc limit ?"
+    ))
+    .bind(project_id)
+    .bind(project_id)
+    .bind(current)
+    .bind(current)
+    .bind(RECENT_ENDED)
+    .fetch_all(db.read())
+    .await?;
+    let ended_others = sqlx::query_as::<_, ProcessRow>(select_processes!(
+        "and status != 'running' and (? is null or id != ?)
+         order by created_at desc limit ?"
+    ))
+    .bind(project_id)
+    .bind(project_id)
+    .bind(current)
+    .bind(current)
+    .bind(RECENT_ENDED)
+    .fetch_all(db.read())
+    .await?;
 
     let seen: HashSet<String> = running_agents
         .iter()
@@ -236,6 +232,7 @@ pub async fn project_status(
         .chain(running_others.iter().map(|row| row.id.clone()))
         .collect();
     let labels = label_names(
+        db,
         running_agents
             .iter()
             .chain(&ended_agents)
@@ -285,8 +282,8 @@ pub struct Active {
     pub parent_process_id: Option<String>,
 }
 
-pub async fn active(project_id: &str) -> laravel::Result<Vec<Active>> {
-    #[derive(db::FromRow)]
+pub async fn active(db: &Database, project_id: &str) -> AppResult<Vec<Active>> {
+    #[derive(sqlx::FromRow)]
     struct AgentRow {
         process_id: String,
         name: Option<String>,
@@ -298,31 +295,29 @@ pub async fn active(project_id: &str) -> laravel::Result<Vec<Active>> {
         updated_at: Option<String>,
         status_label_id: Option<String>,
     }
-    let connection = db::connection(APP_READ)?;
-    let agents = connection
-        .query(
-            "select sessions.process_id, coalesce(sessions.title, sessions.harness) as name,
-                    sessions.harness, processes.parent_process_id, processes.activity,
-                    processes.asking, processes.turn_started_at, processes.updated_at,
-                    processes.status_label_id
-             from sessions join processes on processes.id = sessions.process_id
-             where sessions.project_id = ? and sessions.exited_at is null
-               and processes.status = 'running' and processes.kind = 'agent'
-             order by sessions.started_at asc",
-        )
-        .bind(project_id)
-        .select_as::<AgentRow>()
-        .await?;
-    let others = connection
-        .query(
-            "select id, parent_process_id, kind, name, status from processes
-             where project_id = ? and kind != 'agent' and status = 'running'
-             order by created_at asc",
-        )
-        .bind(project_id)
-        .select_as::<ProcessRow>()
-        .await?;
-    let labels = label_names(agents.iter().any(|row| row.status_label_id.is_some())).await?;
+    let agents = sqlx::query_as::<_, AgentRow>(
+        "select sessions.process_id, coalesce(sessions.title, sessions.harness) as name,
+                sessions.harness, processes.parent_process_id, processes.activity,
+                processes.asking, processes.turn_started_at, processes.updated_at,
+                processes.status_label_id
+         from sessions join processes on processes.id = sessions.process_id
+         where sessions.project_id = ? and sessions.exited_at is null
+           and processes.status = 'running' and processes.kind = 'agent'
+         order by sessions.started_at asc",
+    )
+    .bind(project_id)
+    .fetch_all(db.read())
+    .await?;
+    let others = sqlx::query_as::<_, ProcessRow>(
+        "select id, parent_process_id, kind, name, status from processes
+         where project_id = ? and kind != 'agent' and status = 'running'
+         order by created_at asc",
+    )
+    .bind(project_id)
+    .fetch_all(db.read())
+    .await?;
+    let labels =
+        label_names(db, agents.iter().any(|row| row.status_label_id.is_some())).await?;
     Ok(agents
         .into_iter()
         .map(|row| Active {

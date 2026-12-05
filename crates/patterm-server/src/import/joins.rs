@@ -10,8 +10,8 @@
 use std::path::Path;
 
 use anyhow::{Context as _, anyhow};
-use laravel::db::sqlx::sqlite::SqliteConnection;
-use laravel::db::sqlx::{self, AssertSqlSafe};
+use sqlx::sqlite::SqliteConnection;
+use sqlx::{self, AssertSqlSafe};
 
 use super::app;
 use super::report::JoinAudit;

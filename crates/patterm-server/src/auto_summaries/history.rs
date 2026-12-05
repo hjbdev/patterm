@@ -6,7 +6,6 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use laravel::db;
 use patterm_harness::auto_summary::{
     SUMMARY_INPUT_BYTES, SUMMARY_SYSTEM_PROMPT, SummaryContext, SummaryCoverage, SummaryMemory,
     SummaryResult, input_envelope,
@@ -15,7 +14,8 @@ pub use patterm_history::SummaryIdentity;
 use patterm_history::{History, SummaryCursor, SummaryMask, SummarySeed, SummarySource};
 use patterm_protocol::auto_summaries::AutoSummarySettings;
 
-use crate::database::APP;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 
 /// The largest prose slice sent to a provider, before context overhead.
 const PAGE_BYTES: i64 = 8 * 1024;
@@ -77,7 +77,7 @@ impl Coverage {
     }
 }
 
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub struct SummaryState {
     pub project_id: String,
     pub provider: String,
@@ -390,7 +390,7 @@ impl<'a> AutoSummaryHistory<'a> {
         Self { history }
     }
 
-    pub async fn snapshot(&self) -> laravel::Result<SummarySnapshot<'_>> {
+    pub async fn snapshot(&self) -> AppResult<SummarySnapshot<'_>> {
         let reader = self.history.reader();
         Ok(SummarySnapshot {
             history: Some(reader.summary_snapshot().await?),
@@ -403,11 +403,15 @@ impl<'a> AutoSummaryHistory<'a> {
     /// cannot be read from a later snapshot using an earlier thread.
     pub async fn prepare(
         &self,
+        db: &Database,
         identity: &SummaryIdentity<'_>,
         context: SummaryContext,
         mask: &SummaryMask,
-    ) -> laravel::Result<Option<SummaryBatch>> {
-        Ok(self.prepare_with_coverage(identity, context, mask).await?.0)
+    ) -> AppResult<Option<SummaryBatch>> {
+        Ok(self
+            .prepare_with_coverage(db, identity, context, mask)
+            .await?
+            .0)
     }
 
     /// [`prepare`](Self::prepare) with the coverage observed in the same
@@ -415,12 +419,13 @@ impl<'a> AutoSummaryHistory<'a> {
     /// without a second history read.
     pub async fn prepare_with_coverage(
         &self,
+        db: &Database,
         identity: &SummaryIdentity<'_>,
         context: SummaryContext,
         mask: &SummaryMask,
-    ) -> laravel::Result<(Option<SummaryBatch>, Option<Coverage>)> {
+    ) -> AppResult<(Option<SummaryBatch>, Option<Coverage>)> {
         let mut snapshot = self.snapshot().await?;
-        let Some(thread) = snapshot.load(identity).await? else {
+        let Some(thread) = snapshot.load(db, identity).await? else {
             return Ok((None, None));
         };
         let coverage = thread.coverage();
@@ -438,10 +443,10 @@ impl<'a> AutoSummaryHistory<'a> {
         &self,
         result: &mut SummaryResult,
         mask: &SummaryMask,
-    ) -> laravel::Result<()> {
+    ) -> AppResult<()> {
         result.summary = mask.shape(&result.summary, 600);
         if result.summary.is_empty() {
-            return Err(laravel::Error::msg("Summary result was empty."));
+            return Err(AppError::msg("Summary result was empty."));
         }
         if let Some(title) = result.title.as_mut() {
             *title = mask.shape(title, 80);
@@ -466,64 +471,63 @@ impl<'a> AutoSummaryHistory<'a> {
 
     /// Resets coverage to the beginning, or resumes a previous rebuild from
     /// its bounded tail, then exposes the rebuild up to the current end.
-    pub async fn rebuild(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
+    pub async fn rebuild(&self, db: &Database, identity: &SummaryIdentity<'_>) -> AppResult<()> {
         let source = loop {
             let mut snapshot = self.snapshot().await?;
             let source = snapshot
                 .source(identity)
                 .await?
                 .ok_or_else(history_not_ready)?;
-            if snapshot.state(identity, &source).await?.is_some() {
+            if snapshot.state(db, identity, &source).await?.is_some() {
                 break source;
             }
         };
-        db::connection(APP)?
-            .query(
-                "update auto_summary_memory set position = 0, byte_offset = 0, prefix_hash = '',
-                  message_hash = '', recap = ?, origin = 'beginning', stale = 0, paused = 0,
-                  rebuild_end = ?, revision = revision + 1
-                 where project_id = ? and provider = ? and native_id = ?",
-            )
-            .bind(SUMMARY_MEMORY)
-            .bind((source.message_count > 0).then_some(source.message_count))
-            .bind(identity.project_id)
-            .bind(&source.provider)
-            .bind(&source.native_id)
-            .statement()
-            .await?;
+        sqlx::query(
+            "update auto_summary_memory set position = 0, byte_offset = 0, prefix_hash = '',
+              message_hash = '', recap = ?, origin = 'beginning', stale = 0, paused = 0,
+              rebuild_end = ?, revision = revision + 1
+             where project_id = ? and provider = ? and native_id = ?",
+        )
+        .bind(SUMMARY_MEMORY)
+        .bind((source.message_count > 0).then_some(source.message_count))
+        .bind(identity.project_id)
+        .bind(&source.provider)
+        .bind(&source.native_id)
+        .execute(db.write())
+        .await?;
         Ok(())
     }
 
-    pub async fn resume(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
-        self.set_paused(identity, false).await
+    pub async fn resume(&self, db: &Database, identity: &SummaryIdentity<'_>) -> AppResult<()> {
+        self.set_paused(db, identity, false).await
     }
 
-    pub async fn cancel(&self, identity: &SummaryIdentity<'_>) -> laravel::Result<()> {
-        self.set_paused(identity, true).await
+    pub async fn cancel(&self, db: &Database, identity: &SummaryIdentity<'_>) -> AppResult<()> {
+        self.set_paused(db, identity, true).await
     }
 
     async fn set_paused(
         &self,
+        db: &Database,
         identity: &SummaryIdentity<'_>,
         paused: bool,
-    ) -> laravel::Result<()> {
+    ) -> AppResult<()> {
         let mut snapshot = self.snapshot().await?;
         let source = snapshot
             .source(identity)
             .await?
             .ok_or_else(history_not_ready)?;
         drop(snapshot);
-        db::connection(APP)?
-            .query(
-                "update auto_summary_memory set paused = ?, revision = revision + 1
-                 where project_id = ? and provider = ? and native_id = ?",
-            )
-            .bind(paused)
-            .bind(identity.project_id)
-            .bind(&source.provider)
-            .bind(&source.native_id)
-            .statement()
-            .await?;
+        sqlx::query(
+            "update auto_summary_memory set paused = ?, revision = revision + 1
+             where project_id = ? and provider = ? and native_id = ?",
+        )
+        .bind(paused)
+        .bind(identity.project_id)
+        .bind(&source.provider)
+        .bind(&source.native_id)
+        .execute(db.write())
+        .await?;
         Ok(())
     }
 }
@@ -537,14 +541,14 @@ pub struct SummarySnapshot<'a> {
 }
 
 impl SummarySnapshot<'_> {
-    fn history(&mut self) -> laravel::Result<&mut patterm_history::SummarySnapshot> {
+    fn history(&mut self) -> AppResult<&mut patterm_history::SummarySnapshot> {
         self.history.as_mut().ok_or_else(snapshot_released)
     }
 
     pub async fn source(
         &mut self,
         identity: &SummaryIdentity<'_>,
-    ) -> laravel::Result<Option<SummarySource>> {
+    ) -> AppResult<Option<SummarySource>> {
         Ok(self.history()?.source(identity).await?)
     }
 
@@ -554,12 +558,13 @@ impl SummarySnapshot<'_> {
     /// cannot be reused against a different snapshot.
     pub async fn load(
         &mut self,
+        db: &Database,
         identity: &SummaryIdentity<'_>,
-    ) -> laravel::Result<Option<SummaryThread>> {
+    ) -> AppResult<Option<SummaryThread>> {
         let Some(source) = self.source(identity).await? else {
             return Ok(None);
         };
-        let Some(state) = self.state(identity, &source).await? else {
+        let Some(state) = self.state(db, identity, &source).await? else {
             return Ok(None);
         };
         Ok(Some(SummaryThread { source, state }))
@@ -570,16 +575,17 @@ impl SummarySnapshot<'_> {
     /// reopen one and resolve the source again before using it.
     pub async fn state(
         &mut self,
+        db: &Database,
         identity: &SummaryIdentity<'_>,
         source: &SummarySource,
-    ) -> laravel::Result<Option<SummaryState>> {
-        let state = match self.read_state(identity.project_id, source).await? {
+    ) -> AppResult<Option<SummaryState>> {
+        let state = match self.read_state(db, identity.project_id, source).await? {
             Some(state) => state,
             None => {
                 let seed = self.history()?.seed(source).await?;
-                self.insert_state(identity.project_id, source, &seed)
+                self.insert_state(db, identity.project_id, source, &seed)
                     .await?;
-                self.read_state(identity.project_id, source)
+                self.read_state(db, identity.project_id, source)
                     .await?
                     .ok_or_else(state_missing)?
             }
@@ -612,19 +618,18 @@ impl SummarySnapshot<'_> {
         // The fresh history genuinely invalidates the observed cursor. Mark
         // stale only against that exact app revision; a lost CAS is a writer
         // change this snapshot cannot judge, so the caller retries.
-        db::connection(APP)?
-            .query(
-                "update auto_summary_memory set stale = 1, rebuild_end = null,
-                  revision = revision + 1
-                 where project_id = ? and provider = ? and native_id = ?
-                  and revision = ? and stale = 0",
-            )
-            .bind(identity.project_id)
-            .bind(&source.provider)
-            .bind(&source.native_id)
-            .bind(state.revision)
-            .statement()
-            .await?;
+        sqlx::query(
+            "update auto_summary_memory set stale = 1, rebuild_end = null,
+              revision = revision + 1
+             where project_id = ? and provider = ? and native_id = ?
+              and revision = ? and stale = 0",
+        )
+        .bind(identity.project_id)
+        .bind(&source.provider)
+        .bind(&source.native_id)
+        .bind(state.revision)
+        .execute(db.write())
+        .await?;
         // The stale state, if the CAS won, is visible to the next snapshot.
         Ok(None)
     }
@@ -638,7 +643,7 @@ impl SummarySnapshot<'_> {
         &mut self,
         identity: &SummaryIdentity<'_>,
         batch: &SummaryBatch,
-    ) -> laravel::Result<Option<(SummarySource, Coverage)>> {
+    ) -> AppResult<Option<(SummarySource, Coverage)>> {
         self.revalidate_consumed(
             batch.thread.project_id(),
             identity,
@@ -658,7 +663,7 @@ impl SummarySnapshot<'_> {
         source: &SummarySource,
         cursor: &SummaryCursor,
         origin: &str,
-    ) -> laravel::Result<Option<(SummarySource, Coverage)>> {
+    ) -> AppResult<Option<(SummarySource, Coverage)>> {
         if identity.project_id != project_id {
             return Ok(None);
         }
@@ -686,7 +691,7 @@ impl SummarySnapshot<'_> {
         thread: &SummaryThread,
         mut context: SummaryContext,
         mask: &SummaryMask,
-    ) -> laravel::Result<Option<SummaryBatch>> {
+    ) -> AppResult<Option<SummaryBatch>> {
         let source = &thread.source;
         let state = &thread.state;
         if state.stale || state.paused {
@@ -728,7 +733,7 @@ impl SummarySnapshot<'_> {
             }
         }
         let mut memory = memory(&state.recap)
-            .map_err(|_| laravel::Error::msg("Stored summary memory is invalid."))?;
+            .map_err(|_| AppError::msg("Stored summary memory is invalid."))?;
         memory.goal = mask.shape(&memory.goal, MEMORY_FIELD_BYTES);
         memory.decisions = mask.shape(&memory.decisions, MEMORY_FIELD_BYTES);
         memory.completed = mask.shape(&memory.completed, MEMORY_FIELD_BYTES);
@@ -742,7 +747,7 @@ impl SummarySnapshot<'_> {
             SUMMARY_SYSTEM_PROMPT.len() as i64 + input_envelope(&context, "")?.len() as i64;
         let budget = PAGE_BYTES.min(SUMMARY_INPUT_BYTES as i64 - overhead - 64);
         if budget < 128 {
-            return Err(laravel::Error::msg("Summary context exceeded the limit."));
+            return Err(AppError::msg("Summary context exceeded the limit."));
         }
 
         // Masking can grow a page (a marker may be longer than the value it
@@ -768,7 +773,7 @@ impl SummarySnapshot<'_> {
             context.coverage = coverage.context();
             let text = mask.redact(&page.text);
             let escaped = serde_json::to_string(&text)
-                .map_err(|_| laravel::Error::msg("Summary text could not be encoded."))?
+                .map_err(|_| AppError::msg("Summary text could not be encoded."))?
                 .len() as i64
                 - 2;
             let input = input_envelope(&context, &text)?;
@@ -793,7 +798,7 @@ impl SummarySnapshot<'_> {
             }
             page_budget = (page_budget / 2).max(128);
         }
-        Err(laravel::Error::msg(if text_overflow {
+        Err(AppError::msg(if text_overflow {
             "Summary text exceeded the limit after redaction."
         } else {
             "Summary input exceeded the limit after redaction."
@@ -802,58 +807,58 @@ impl SummarySnapshot<'_> {
 
     async fn read_state(
         &self,
+        db: &Database,
         project_id: &str,
         source: &SummarySource,
-    ) -> laravel::Result<Option<SummaryState>> {
-        db::connection(APP)?
-            .query(
-                "select * from auto_summary_memory
-                 where project_id = ? and provider = ? and native_id = ?",
-            )
-            .bind(project_id)
-            .bind(&source.provider)
-            .bind(&source.native_id)
-            .select_one_as::<SummaryState>()
-            .await
+    ) -> AppResult<Option<SummaryState>> {
+        Ok(sqlx::query_as(
+            "select * from auto_summary_memory
+             where project_id = ? and provider = ? and native_id = ?",
+        )
+        .bind(project_id)
+        .bind(&source.provider)
+        .bind(&source.native_id)
+        .fetch_optional(db.write())
+        .await?)
     }
 
     async fn insert_state(
         &self,
+        db: &Database,
         project_id: &str,
         source: &SummarySource,
         seed: &SummarySeed,
-    ) -> laravel::Result<()> {
-        db::connection(APP)?
-            .query(
-                "insert or ignore into auto_summary_memory
-                  (project_id, provider, native_id, position, byte_offset, message_hash,
-                   prefix_hash, origin)
-                 values (?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(project_id)
-            .bind(&source.provider)
-            .bind(&source.native_id)
-            .bind(seed.position)
-            .bind(seed.byte_offset)
-            .bind(&seed.message_hash)
-            .bind(&seed.prefix_hash)
-            .bind(seed.origin)
-            .statement()
-            .await?;
+    ) -> AppResult<()> {
+        sqlx::query(
+            "insert or ignore into auto_summary_memory
+              (project_id, provider, native_id, position, byte_offset, message_hash,
+               prefix_hash, origin)
+             values (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(project_id)
+        .bind(&source.provider)
+        .bind(&source.native_id)
+        .bind(seed.position)
+        .bind(seed.byte_offset)
+        .bind(&seed.message_hash)
+        .bind(&seed.prefix_hash)
+        .bind(seed.origin)
+        .execute(db.write())
+        .await?;
         Ok(())
     }
 }
 
-fn state_missing() -> laravel::Error {
-    laravel::Error::msg("automatic summary state was not stored")
+fn state_missing() -> AppError {
+    AppError::msg("automatic summary state was not stored")
 }
 
-fn snapshot_released() -> laravel::Error {
-    laravel::Error::msg("summary snapshot was superseded; reopen it")
+fn snapshot_released() -> AppError {
+    AppError::msg("summary snapshot was superseded; reopen it")
 }
 
-fn history_not_ready() -> laravel::Error {
-    laravel::Error::msg("imported conversation history is not ready")
+fn history_not_ready() -> AppError {
+    AppError::msg("imported conversation history is not ready")
 }
 
 fn memory(recap: &str) -> serde_json::Result<SummaryMemory> {

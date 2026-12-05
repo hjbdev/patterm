@@ -4,7 +4,6 @@
 //! so a todo created with an assignee, or a scratchpad with a session,
 //! isn't kept when the link fails.
 
-use laravel::db;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::context::{
     Page, Reference, ScratchpadStatus, SessionContext, SessionWorktree, TodoPriority, TodoStatus,
@@ -18,7 +17,9 @@ use super::references::{NewReference, ReferenceChanges, TargetType};
 use super::scratchpads::{ReadMode, ScratchpadChanges};
 use super::todos::{LeaseOperation, NewTodo, TodoChanges};
 use super::{ContextActor, Paging, decisions, invalid, references, scratchpads, todos, trimmed};
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 use crate::mcp::{Call, Registry, refused};
 use crate::session_worktrees;
 
@@ -57,25 +58,30 @@ macro_rules! operations {
                     .changes(changes($name).unwrap_or(&[]));
                 $builder.handle(async |call: Call, args: $args| {
                     // Agents usually leave the project to their identity.
-                    let actor = ContextActor::of(&call.caller, args.project_id.as_deref()).await?;
-                    within($name, async || $handler(&actor, args).await).await
+                    let actor = ContextActor::of(&call.app.db, &call.caller, args.project_id.as_deref()).await?;
+                    $handler(&call.app, &actor, args).await
                 });
             })+
         }
 
         /// Runs `operation` as the owner. `args` have been checked against
         /// its schema.
-        pub async fn run_as_user(operation: &str, actor: &ContextActor, args: Value) -> laravel::Result<Value> {
+        pub async fn run_as_user(
+            app: &App,
+            operation: &str,
+            actor: &ContextActor,
+            args: Value,
+        ) -> AppResult<Value> {
             match operation {
                 $($name => {
                     let args: $args = parse($name, args)?;
-                    let result = within($name, async || $handler(actor, args).await).await?;
+                    let result = $handler(app, actor, args).await?;
                     if let Some(topics) = changes($name) {
-                        DataChanged { topics: topics.to_vec() }.dispatch().await?;
+                        events::dispatch(app, DataChanged { topics: topics.to_vec() }).await;
                     }
                     Ok(serde_json::to_value(result)?)
                 })+
-                _ => Err(laravel::abort_with(
+                _ => Err(AppError::http(
                     axum::http::StatusCode::NOT_FOUND,
                     format!("unknown context operation: {operation}"),
                 )),
@@ -177,26 +183,27 @@ fn changes(operation: &str) -> Option<&'static [ChangeTopic]> {
     }
 }
 
-/// Runs a write in a transaction; reads as they are.
-async fn within<T>(
-    operation: &str,
-    run: impl AsyncFnOnce() -> laravel::Result<T>,
-) -> laravel::Result<T> {
-    if changes(operation).is_none() {
-        run().await
-    } else {
-        db::transaction(async |_| run().await).await
-    }
+/// Runs a write operation inside a transaction and serialises its result.
+macro_rules! tx_json {
+    ($app:expr, $tx:ident, $body:expr) => {{
+        let mut tx = $app.db.begin().await?;
+        let value = {
+            let $tx = &mut *tx;
+            $body
+        };
+        tx.commit().await?;
+        Ok(serde_json::to_value(value)?)
+    }};
 }
 
-fn parse<T: DeserializeOwned>(operation: &str, args: Value) -> laravel::Result<T> {
+fn parse<T: DeserializeOwned>(operation: &str, args: Value) -> AppResult<T> {
     serde_json::from_value(args)
         .map_err(|error| refused(format!("invalid arguments for {operation}: {error}")))
 }
 
 /// The session a session-scoped call is about: the one named, else the
 /// calling agent's.
-fn session(actor: &ContextActor, session_id: Option<String>) -> laravel::Result<String> {
+fn session(actor: &ContextActor, session_id: Option<String>) -> AppResult<String> {
     session_id
         .or_else(|| actor.session_id.clone())
         .ok_or_else(|| refused("session_id is required for owner requests"))
@@ -682,12 +689,12 @@ fn trimmed_option(
     operation: &str,
     field: &str,
     text: Option<String>,
-) -> laravel::Result<Option<String>> {
+) -> AppResult<Option<String>> {
     text.map(|text| trimmed(operation, field, text)).transpose()
 }
 
 /// A lease token is a UUID, as TypeScript's schema required.
-fn token<'a>(operation: &str, token: &'a str) -> laravel::Result<&'a str> {
+fn token<'a>(operation: &str, token: &'a str) -> AppResult<&'a str> {
     let groups: Vec<&str> = token.split('-').collect();
     let fits = groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12])
         && groups
@@ -700,22 +707,18 @@ fn token<'a>(operation: &str, token: &'a str) -> laravel::Result<&'a str> {
     }
 }
 
-async fn todo_create(actor: &ContextActor, args: TodoCreate) -> laravel::Result<Value> {
-    let todo = todos::create(
-        actor,
-        NewTodo {
-            title: trimmed("todo_create", "title", args.title)?,
-            notes: args.notes,
-            status: args.status.into(),
-            priority: args.priority.into(),
-            assignee_id: args.assignee_id,
-        },
-    )
-    .await?;
-    Ok(serde_json::to_value(todo)?)
+async fn todo_create(app: &App, actor: &ContextActor, args: TodoCreate) -> AppResult<Value> {
+    let new_todo = NewTodo {
+        title: trimmed("todo_create", "title", args.title)?,
+        notes: args.notes,
+        status: args.status.into(),
+        priority: args.priority.into(),
+        assignee_id: args.assignee_id,
+    };
+    tx_json!(app, tx, todos::create(tx, actor, new_todo).await?)
 }
 
-async fn todo_list(actor: &ContextActor, args: TodoList) -> laravel::Result<Value> {
+async fn todo_list(app: &App, actor: &ContextActor, args: TodoList) -> AppResult<Value> {
     let filter = todos::ListFilter {
         status: args.status.map(Into::into),
         priority: args.priority.map(Into::into),
@@ -724,17 +727,17 @@ async fn todo_list(actor: &ContextActor, args: TodoList) -> laravel::Result<Valu
         query: args.query.filter(|query| !query.is_empty()),
     };
     Ok(serde_json::to_value(
-        todos::list(actor, &filter, paging(args.limit, args.offset)).await?,
+        todos::list(&app.db, actor, &filter, paging(args.limit, args.offset)).await?,
     )?)
 }
 
-async fn todo_get(actor: &ContextActor, args: TodoGet) -> laravel::Result<Value> {
+async fn todo_get(app: &App, actor: &ContextActor, args: TodoGet) -> AppResult<Value> {
     Ok(serde_json::to_value(
-        todos::get(actor, &args.todo_id).await?,
+        todos::get(&app.db, actor, &args.todo_id).await?,
     )?)
 }
 
-async fn todo_update(actor: &ContextActor, args: TodoUpdate) -> laravel::Result<Value> {
+async fn todo_update(app: &App, actor: &ContextActor, args: TodoUpdate) -> AppResult<Value> {
     let changes = TodoChanges {
         revision: args.revision,
         title: trimmed_option("todo_update", "title", args.title)?,
@@ -742,112 +745,142 @@ async fn todo_update(actor: &ContextActor, args: TodoUpdate) -> laravel::Result<
         status: args.status.map(Into::into),
         priority: args.priority.map(Into::into),
     };
-    Ok(serde_json::to_value(
-        todos::update(actor, &args.todo_id, changes).await?,
-    )?)
+    tx_json!(app, tx, todos::update(tx, actor, &args.todo_id, changes).await?)
 }
 
-async fn todo_delete(actor: &ContextActor, args: TodoDelete) -> laravel::Result<Value> {
-    Ok(serde_json::to_value(
-        todos::delete(actor, &args.todo_id, args.revision).await?,
-    )?)
+async fn todo_delete(app: &App, actor: &ContextActor, args: TodoDelete) -> AppResult<Value> {
+    tx_json!(app, tx, todos::delete(tx, actor, &args.todo_id, args.revision).await?)
 }
 
-async fn todo_assign(actor: &ContextActor, args: TodoAssign) -> laravel::Result<Value> {
+async fn todo_assign(app: &App, actor: &ContextActor, args: TodoAssign) -> AppResult<Value> {
     let assignee = args.assignee_id.unwrap_or_else(|| actor.actor_id.clone());
-    Ok(serde_json::to_value(
-        todos::assign(actor, &args.todo_id, &assignee, false).await?,
-    )?)
+    tx_json!(app, tx, todos::assign(tx, actor, &args.todo_id, &assignee, false).await?)
 }
 
-async fn todo_unassign(actor: &ContextActor, args: TodoAssign) -> laravel::Result<Value> {
+async fn todo_unassign(app: &App, actor: &ContextActor, args: TodoAssign) -> AppResult<Value> {
     let assignee = args.assignee_id.unwrap_or_else(|| actor.actor_id.clone());
-    Ok(serde_json::to_value(
-        todos::assign(actor, &args.todo_id, &assignee, true).await?,
-    )?)
+    tx_json!(app, tx, todos::assign(tx, actor, &args.todo_id, &assignee, true).await?)
 }
 
-async fn todo_dependency_add(actor: &ContextActor, args: TodoDependency) -> laravel::Result<Value> {
-    Ok(serde_json::to_value(
-        todos::dependency(actor, &args.todo_id, &args.blocker_id, false).await?,
-    )?)
+async fn todo_dependency_add(
+    app: &App,
+    actor: &ContextActor,
+    args: TodoDependency,
+) -> AppResult<Value> {
+    tx_json!(
+        app,
+        tx,
+        todos::dependency(tx, actor, &args.todo_id, &args.blocker_id, false).await?
+    )
 }
 
 async fn todo_dependency_remove(
+    app: &App,
     actor: &ContextActor,
     args: TodoDependency,
-) -> laravel::Result<Value> {
-    Ok(serde_json::to_value(
-        todos::dependency(actor, &args.todo_id, &args.blocker_id, true).await?,
-    )?)
+) -> AppResult<Value> {
+    tx_json!(
+        app,
+        tx,
+        todos::dependency(tx, actor, &args.todo_id, &args.blocker_id, true).await?
+    )
 }
 
-async fn todo_lease_acquire(actor: &ContextActor, args: LeaseAcquire) -> laravel::Result<Value> {
-    Ok(serde_json::to_value(
+async fn todo_lease_acquire(
+    app: &App,
+    actor: &ContextActor,
+    args: LeaseAcquire,
+) -> AppResult<Value> {
+    tx_json!(
+        app,
+        tx,
         todos::lease(
+            tx,
             actor,
             &args.todo_id,
             LeaseOperation::Acquire,
             args.ttl_seconds,
             None,
         )
-        .await?,
-    )?)
+        .await?
+    )
 }
 
-async fn todo_lease_renew(actor: &ContextActor, args: LeaseRenew) -> laravel::Result<Value> {
+async fn todo_lease_renew(app: &App, actor: &ContextActor, args: LeaseRenew) -> AppResult<Value> {
     let token = token("todo_lease_renew", &args.token)?;
-    Ok(serde_json::to_value(
+    tx_json!(
+        app,
+        tx,
         todos::lease(
+            tx,
             actor,
             &args.todo_id,
             LeaseOperation::Renew,
             args.ttl_seconds,
             Some(token),
         )
-        .await?,
-    )?)
+        .await?
+    )
 }
 
-async fn todo_lease_release(actor: &ContextActor, args: LeaseRelease) -> laravel::Result<Value> {
+async fn todo_lease_release(
+    app: &App,
+    actor: &ContextActor,
+    args: LeaseRelease,
+) -> AppResult<Value> {
     let token = token("todo_lease_release", &args.token)?;
-    Ok(serde_json::to_value(
+    tx_json!(
+        app,
+        tx,
         todos::lease(
+            tx,
             actor,
             &args.todo_id,
             LeaseOperation::Release,
             300,
             Some(token),
         )
-        .await?,
-    )?)
+        .await?
+    )
 }
 
-async fn todo_lease_revoke(actor: &ContextActor, args: TodoGet) -> laravel::Result<Value> {
-    Ok(serde_json::to_value(
-        todos::lease(actor, &args.todo_id, LeaseOperation::Revoke, 300, None).await?,
-    )?)
+async fn todo_lease_revoke(app: &App, actor: &ContextActor, args: TodoGet) -> AppResult<Value> {
+    tx_json!(
+        app,
+        tx,
+        todos::lease(tx, actor, &args.todo_id, LeaseOperation::Revoke, 300, None).await?
+    )
 }
 
-async fn scratchpad_create(actor: &ContextActor, args: ScratchpadCreate) -> laravel::Result<Value> {
+async fn scratchpad_create(
+    app: &App,
+    actor: &ContextActor,
+    args: ScratchpadCreate,
+) -> AppResult<Value> {
     let title = trimmed("scratchpad_create", "title", args.title)?;
-    Ok(serde_json::to_value(
-        scratchpads::create(actor, &title, &args.body, args.session_id.as_deref()).await?,
-    )?)
+    tx_json!(
+        app,
+        tx,
+        scratchpads::create(tx, actor, &title, &args.body, args.session_id.as_deref()).await?
+    )
 }
 
-async fn scratchpad_list(actor: &ContextActor, args: ScratchpadList) -> laravel::Result<Value> {
+async fn scratchpad_list(
+    app: &App,
+    actor: &ContextActor,
+    args: ScratchpadList,
+) -> AppResult<Value> {
     let filter = scratchpads::ListFilter {
         status: args.status.map(Into::into),
         query: args.query.filter(|query| !query.is_empty()),
         session_id: None,
     };
     Ok(serde_json::to_value(
-        scratchpads::list(actor, &filter, paging(args.limit, args.offset)).await?,
+        scratchpads::list(&app.db, actor, &filter, paging(args.limit, args.offset)).await?,
     )?)
 }
 
-async fn scratchpad_get(actor: &ContextActor, args: ScratchpadGet) -> laravel::Result<Value> {
+async fn scratchpad_get(app: &App, actor: &ContextActor, args: ScratchpadGet) -> AppResult<Value> {
     let mode = match args.mode {
         Mode::Full => ReadMode::Full,
         Mode::Content => ReadMode::Content,
@@ -855,6 +888,7 @@ async fn scratchpad_get(actor: &ContextActor, args: ScratchpadGet) -> laravel::R
     };
     Ok(serde_json::to_value(
         scratchpads::get(
+            &app.db,
             actor,
             &args.scratchpad_id,
             mode,
@@ -864,48 +898,78 @@ async fn scratchpad_get(actor: &ContextActor, args: ScratchpadGet) -> laravel::R
     )?)
 }
 
-async fn scratchpad_update(actor: &ContextActor, args: ScratchpadUpdate) -> laravel::Result<Value> {
+async fn scratchpad_update(
+    app: &App,
+    actor: &ContextActor,
+    args: ScratchpadUpdate,
+) -> AppResult<Value> {
     let changes = ScratchpadChanges {
         revision: Some(args.revision),
         title: trimmed_option("scratchpad_update", "title", args.title)?,
         body: args.body,
         status: args.status.map(Into::into),
     };
-    Ok(serde_json::to_value(
-        scratchpads::update(actor, &args.scratchpad_id, changes, false).await?,
-    )?)
+    tx_json!(
+        app,
+        tx,
+        scratchpads::update(tx, actor, &args.scratchpad_id, changes, false).await?
+    )
 }
 
-async fn scratchpad_append(actor: &ContextActor, args: ScratchpadAppend) -> laravel::Result<Value> {
+async fn scratchpad_append(
+    app: &App,
+    actor: &ContextActor,
+    args: ScratchpadAppend,
+) -> AppResult<Value> {
     let changes = ScratchpadChanges {
         revision: args.revision,
         title: None,
         body: Some(args.body),
         status: None,
     };
-    Ok(serde_json::to_value(
-        scratchpads::update(actor, &args.scratchpad_id, changes, true).await?,
-    )?)
+    tx_json!(
+        app,
+        tx,
+        scratchpads::update(tx, actor, &args.scratchpad_id, changes, true).await?
+    )
 }
 
-async fn scratchpad_delete(actor: &ContextActor, args: ScratchpadDelete) -> laravel::Result<Value> {
-    Ok(serde_json::to_value(
-        scratchpads::delete(actor, &args.scratchpad_id, args.revision).await?,
-    )?)
+async fn scratchpad_delete(
+    app: &App,
+    actor: &ContextActor,
+    args: ScratchpadDelete,
+) -> AppResult<Value> {
+    tx_json!(
+        app,
+        tx,
+        scratchpads::delete(tx, actor, &args.scratchpad_id, args.revision).await?
+    )
 }
 
-async fn scratchpad_attach(actor: &ContextActor, args: ScratchpadAttach) -> laravel::Result<Value> {
+async fn scratchpad_attach(
+    app: &App,
+    actor: &ContextActor,
+    args: ScratchpadAttach,
+) -> AppResult<Value> {
     let session_id = session(actor, args.session_id)?;
-    Ok(serde_json::to_value(
-        scratchpads::attach(actor, &args.scratchpad_id, &session_id, false).await?,
-    )?)
+    tx_json!(
+        app,
+        tx,
+        scratchpads::attach(tx, actor, &args.scratchpad_id, &session_id, false).await?
+    )
 }
 
-async fn scratchpad_detach(actor: &ContextActor, args: ScratchpadAttach) -> laravel::Result<Value> {
+async fn scratchpad_detach(
+    app: &App,
+    actor: &ContextActor,
+    args: ScratchpadAttach,
+) -> AppResult<Value> {
     let session_id = session(actor, args.session_id)?;
-    Ok(serde_json::to_value(
-        scratchpads::attach(actor, &args.scratchpad_id, &session_id, true).await?,
-    )?)
+    tx_json!(
+        app,
+        tx,
+        scratchpads::attach(tx, actor, &args.scratchpad_id, &session_id, true).await?
+    )
 }
 
 /// The target a reference call names. Agents may leave out their own
@@ -914,7 +978,7 @@ fn target(
     actor: &ContextActor,
     target_type: TargetType,
     target_id: Option<String>,
-) -> laravel::Result<String> {
+) -> AppResult<String> {
     let session = (target_type == TargetType::Session)
         .then(|| actor.session_id.clone())
         .flatten();
@@ -927,13 +991,17 @@ fn target(
 }
 
 /// TypeScript's schema refused a URL it couldn't parse.
-fn parses(operation: &str, url: &str) -> laravel::Result<()> {
+fn parses(operation: &str, url: &str) -> AppResult<()> {
     url::Url::parse(url)
         .map(drop)
         .map_err(|_| invalid(operation, "url", "must be a valid URL"))
 }
 
-async fn reference_attach(actor: &ContextActor, args: ReferenceAttach) -> laravel::Result<Value> {
+async fn reference_attach(
+    app: &App,
+    actor: &ContextActor,
+    args: ReferenceAttach,
+) -> AppResult<Value> {
     parses("reference_attach", &args.url)?;
     let target_id = target(actor, args.target_type, args.target_id)?;
     let reference = NewReference {
@@ -944,14 +1012,17 @@ async fn reference_attach(actor: &ContextActor, args: ReferenceAttach) -> larave
         identifier: args.identifier,
         title: trimmed_option("reference_attach", "title", args.title)?,
     };
-    Ok(serde_json::to_value(
-        references::attach(actor, args.target_type, &target_id, reference).await?,
-    )?)
+    tx_json!(
+        app,
+        tx,
+        references::attach(tx, actor, args.target_type, &target_id, reference).await?
+    )
 }
 
-async fn reference_list(actor: &ContextActor, args: ReferenceList) -> laravel::Result<Value> {
+async fn reference_list(app: &App, actor: &ContextActor, args: ReferenceList) -> AppResult<Value> {
     let target_id = target(actor, args.target_type, args.target_id)?;
     let page: Page<Reference> = references::list(
+        &app.db,
         actor,
         args.target_type,
         &target_id,
@@ -961,7 +1032,11 @@ async fn reference_list(actor: &ContextActor, args: ReferenceList) -> laravel::R
     Ok(serde_json::to_value(page)?)
 }
 
-async fn reference_update(actor: &ContextActor, args: ReferenceUpdate) -> laravel::Result<Value> {
+async fn reference_update(
+    app: &App,
+    actor: &ContextActor,
+    args: ReferenceUpdate,
+) -> AppResult<Value> {
     if let Some(url) = &args.url {
         parses("reference_update", url)?;
     }
@@ -973,37 +1048,58 @@ async fn reference_update(actor: &ContextActor, args: ReferenceUpdate) -> larave
         identifier: args.identifier,
         external_id: args.external_id,
     };
-    Ok(serde_json::to_value(
-        references::update(actor, &args.reference_id, changes).await?,
-    )?)
+    tx_json!(
+        app,
+        tx,
+        references::update(tx, actor, &args.reference_id, changes).await?
+    )
 }
 
-async fn reference_detach(actor: &ContextActor, args: ReferenceDetach) -> laravel::Result<Value> {
+async fn reference_detach(
+    app: &App,
+    actor: &ContextActor,
+    args: ReferenceDetach,
+) -> AppResult<Value> {
     let target_id = target(actor, args.target_type, args.target_id)?;
+    tx_json!(
+        app,
+        tx,
+        references::detach(tx, actor, args.target_type, &target_id, &args.reference_id).await?
+    )
+}
+
+async fn worktree_attach(
+    app: &App,
+    actor: &ContextActor,
+    args: WorktreeAttach,
+) -> AppResult<Value> {
+    let session_id = session(actor, args.session_id)?;
     Ok(serde_json::to_value(
-        references::detach(actor, args.target_type, &target_id, &args.reference_id).await?,
+        session_worktrees::attach(&app.db, actor, &args.worktree_id, &session_id).await?,
     )?)
 }
 
-async fn worktree_attach(actor: &ContextActor, args: WorktreeAttach) -> laravel::Result<Value> {
+async fn worktree_detach(
+    app: &App,
+    actor: &ContextActor,
+    args: WorktreeAttach,
+) -> AppResult<Value> {
     let session_id = session(actor, args.session_id)?;
     Ok(serde_json::to_value(
-        session_worktrees::attach(actor, &args.worktree_id, &session_id).await?,
+        session_worktrees::detach(&app.db, actor, &args.worktree_id, &session_id).await?,
     )?)
 }
 
-async fn worktree_detach(actor: &ContextActor, args: WorktreeAttach) -> laravel::Result<Value> {
+async fn session_context(
+    app: &App,
+    actor: &ContextActor,
+    args: SessionContextArgs,
+) -> AppResult<Value> {
     let session_id = session(actor, args.session_id)?;
-    Ok(serde_json::to_value(
-        session_worktrees::detach(actor, &args.worktree_id, &session_id).await?,
-    )?)
-}
-
-async fn session_context(actor: &ContextActor, args: SessionContextArgs) -> laravel::Result<Value> {
-    let session_id = session(actor, args.session_id)?;
-    super::require(super::Table::Sessions, &session_id, actor).await?;
+    super::require(&app.db, super::Table::Sessions, &session_id, actor).await?;
     let page = paging(args.limit, args.offset);
     let todos = todos::list(
+        &app.db,
         actor,
         &todos::ListFilter {
             assignee_id: Some(session_id.clone()),
@@ -1013,6 +1109,7 @@ async fn session_context(actor: &ContextActor, args: SessionContextArgs) -> lara
     )
     .await?;
     let scratchpads = scratchpads::list(
+        &app.db,
         actor,
         &scratchpads::ListFilter {
             status: None,
@@ -1022,8 +1119,9 @@ async fn session_context(actor: &ContextActor, args: SessionContextArgs) -> lara
         page,
     )
     .await?;
-    let references = references::list(actor, TargetType::Session, &session_id, page).await?;
-    let worktrees: Vec<SessionWorktree> = session_worktrees::list(&session_id)
+    let references =
+        references::list(&app.db, actor, TargetType::Session, &session_id, page).await?;
+    let worktrees: Vec<SessionWorktree> = session_worktrees::list(&app.db, &session_id)
         .await?
         .into_iter()
         .map(Into::into)
@@ -1040,7 +1138,7 @@ async fn session_context(actor: &ContextActor, args: SessionContextArgs) -> lara
     })?)
 }
 
-async fn store_decision(actor: &ContextActor, args: StoreDecision) -> laravel::Result<Value> {
+async fn store_decision(app: &App, actor: &ContextActor, args: StoreDecision) -> AppResult<Value> {
     let entry = decisions::NewDecision {
         phase: trimmed("store_decision", "phase", args.phase)?,
         decision: trimmed("store_decision", "decision", args.decision)?,
@@ -1050,10 +1148,10 @@ async fn store_decision(actor: &ContextActor, args: StoreDecision) -> laravel::R
         supersedes_id: args.supersedes_id,
         session_id: args.session_id,
     };
-    Ok(serde_json::to_value(decisions::store(actor, entry).await?)?)
+    tx_json!(app, tx, decisions::store(tx, actor, entry).await?)
 }
 
-async fn list_decisions(actor: &ContextActor, args: ListDecisions) -> laravel::Result<Value> {
+async fn list_decisions(app: &App, actor: &ContextActor, args: ListDecisions) -> AppResult<Value> {
     // A named project lists its whole trail; otherwise the caller's
     // session's.
     let session_id = args.session_id.or(if args.project_id.is_some() {
@@ -1063,6 +1161,7 @@ async fn list_decisions(actor: &ContextActor, args: ListDecisions) -> laravel::R
     });
     Ok(serde_json::to_value(
         decisions::list(
+            &app.db,
             actor,
             session_id.as_deref(),
             paging(args.limit, args.offset),

@@ -9,6 +9,8 @@
 use std::collections::HashSet;
 
 use crate::bots::settings;
+use crate::database::Database;
+use crate::error::AppResult;
 
 /// The settings a catalogue needs beyond the caller.
 #[derive(Clone, Debug, Default)]
@@ -19,8 +21,8 @@ pub struct Availability {
 
 impl Availability {
     /// Reads the settings tool availability depends on.
-    pub async fn read() -> laravel::Result<Self> {
-        let settings = settings::read().await?;
+    pub async fn read(db: &Database) -> AppResult<Self> {
+        let settings = settings::read(db).await?;
         Ok(Self {
             discord_bots: settings
                 .bots

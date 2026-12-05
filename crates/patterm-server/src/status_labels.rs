@@ -9,16 +9,19 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::http::StatusCode;
-use laravel::db;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::status_labels::{
     PinnedStatusLabel, SaveStatusLabel, StatusLabel, StatusLabelBadge, StatusLabelColor,
     StatusLabelCreator, StatusLabelSettings,
 };
 use serde_json::json;
+use sqlx::SqliteConnection;
 
-use crate::database::{APP, APP_READ};
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
+use crate::settings;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
 const KEY: &str = "status_labels.v1";
@@ -100,27 +103,25 @@ pub fn defaults() -> StatusLabelSettings {
 
 /// The configured labels. Missing reads as [`defaults`]; a stored list
 /// that no longer reads, or breaks the rules, reads as none.
-pub async fn settings() -> laravel::Result<StatusLabelSettings> {
-    read(APP_READ).await
+pub async fn settings(db: &Database) -> AppResult<StatusLabelSettings> {
+    Ok(parse_stored(settings::read_raw(db, KEY).await?))
 }
 
-async fn read(connection: &str) -> laravel::Result<StatusLabelSettings> {
-    let stored: Option<String> = db::query!(
-        db::connection(connection)?,
-        "select value from settings where key = {KEY}",
-    )
-    .scalar()
-    .await?;
+async fn read_in(tx: &mut SqliteConnection) -> AppResult<StatusLabelSettings> {
+    Ok(parse_stored(settings::read_raw_in(tx, KEY).await?))
+}
+
+fn parse_stored(stored: Option<String>) -> StatusLabelSettings {
     let Some(json) = stored else {
-        return Ok(defaults());
+        return defaults();
     };
     let parsed = serde_json::from_str::<StatusLabelSettings>(&json)
         .map_err(|error| error.to_string())
         .and_then(normalised);
-    Ok(parsed.unwrap_or_else(|error| {
+    parsed.unwrap_or_else(|error| {
         tracing::warn!(key = KEY, %error, "the stored status labels no longer read; showing none");
         StatusLabelSettings::default()
-    }))
+    })
 }
 
 /// The list with names and descriptions trimmed, or why it breaks the
@@ -173,35 +174,28 @@ fn check_description(description: &str) -> Result<(), String> {
     }
 }
 
-fn invalid(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.into())
+fn invalid(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }
 
-async fn write(settings: &StatusLabelSettings) -> laravel::Result<()> {
-    db::connection(APP)?
-        .query(
-            "insert into settings (key, value, updated_at) values (?, ?, ?)
-             on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
-        )
-        .bind(KEY)
-        .bind(serde_json::to_string(settings)?)
-        .bind(crate::time::now_iso())
-        .statement()
-        .await?;
+async fn write_in(tx: &mut SqliteConnection, value: &StatusLabelSettings) -> AppResult<()> {
+    settings::write_raw_in(tx, KEY, &serde_json::to_string(value)?).await?;
     Ok(())
 }
 
-async fn changed(topics: &[ChangeTopic]) -> laravel::Result<()> {
-    DataChanged {
-        topics: topics.to_vec(),
-    }
-    .dispatch()
-    .await
+async fn changed(app: &App, topics: &[ChangeTopic]) {
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: topics.to_vec(),
+        },
+    )
+    .await;
 }
 
 /// Label names by ID, for listings.
-pub async fn names() -> laravel::Result<HashMap<String, String>> {
-    Ok(settings()
+pub async fn names(db: &Database) -> AppResult<HashMap<String, String>> {
+    Ok(settings(db)
         .await?
         .labels
         .into_iter()
@@ -246,7 +240,7 @@ pub fn label_id<'a>(name: &str, taken: impl IntoIterator<Item = &'a str>) -> Str
 /// The owner's edit of one label from Settings: an ID edits that label,
 /// none adds one. Each edit reads and writes the list in one transaction,
 /// so a label an agent adds meanwhile is never overwritten.
-pub async fn save(input: SaveStatusLabel) -> laravel::Result<StatusLabelSettings> {
+pub async fn save(app: &App, input: SaveStatusLabel) -> AppResult<StatusLabelSettings> {
     let id = input
         .id
         .as_deref()
@@ -260,88 +254,85 @@ pub async fn save(input: SaveStatusLabel) -> laravel::Result<StatusLabelSettings
     let description = input.description.unwrap_or_default().trim().to_owned();
     check_name(&name).map_err(invalid)?;
     check_description(&description).map_err(invalid)?;
-    let saved = db::transaction(async |_| {
-        let mut labels = read(APP).await?.labels;
-        let lower = name.to_lowercase();
-        if labels
-            .iter()
-            .any(|label| Some(&label.id) != id.as_ref() && label.name.to_lowercase() == lower)
-        {
-            return Err(invalid(format!("There is already a label called {name}.")));
+    let mut tx = app.db.begin().await?;
+    let mut labels = read_in(&mut tx).await?.labels;
+    let lower = name.to_lowercase();
+    if labels
+        .iter()
+        .any(|label| Some(&label.id) != id.as_ref() && label.name.to_lowercase() == lower)
+    {
+        return Err(invalid(format!("There is already a label called {name}.")));
+    }
+    match &id {
+        Some(id) => {
+            let Some(label) = labels.iter_mut().find(|label| &label.id == id) else {
+                return Err(invalid("This label was deleted."));
+            };
+            label.name.clone_from(&name);
+            label.color = input.color;
+            label.description.clone_from(&description);
         }
-        match &id {
-            Some(id) => {
-                let Some(label) = labels.iter_mut().find(|label| &label.id == id) else {
-                    return Err(invalid("This label was deleted."));
-                };
-                label.name.clone_from(&name);
-                label.color = input.color;
-                label.description.clone_from(&description);
+        None => {
+            if labels.len() >= LIMIT {
+                return Err(invalid(format!("There are already {LIMIT} status labels.")));
             }
-            None => {
-                if labels.len() >= LIMIT {
-                    return Err(invalid(format!("There are already {LIMIT} status labels.")));
-                }
-                let id = label_id(&name, labels.iter().map(|label| label.id.as_str()));
-                labels.push(StatusLabel {
-                    id,
-                    name: name.clone(),
-                    color: input.color,
-                    description: description.clone(),
-                    created_by: StatusLabelCreator::User,
-                });
-            }
+            let id = label_id(&name, labels.iter().map(|label| label.id.as_str()));
+            labels.push(StatusLabel {
+                id,
+                name: name.clone(),
+                color: input.color,
+                description: description.clone(),
+                created_by: StatusLabelCreator::User,
+            });
         }
-        let settings = StatusLabelSettings { labels };
-        write(&settings).await?;
-        Ok(settings)
-    })
-    .await?;
-    changed(&[ChangeTopic::Settings, ChangeTopic::Workbench]).await?;
+    }
+    let saved = StatusLabelSettings { labels };
+    write_in(&mut tx, &saved).await?;
+    tx.commit().await?;
+    changed(app, &[ChangeTopic::Settings, ChangeTopic::Workbench]).await;
     Ok(saved)
 }
 
 /// Deletes a label and unpins it from every agent, so a later label that
 /// reuses its ID never revives the old pin.
-pub async fn delete(id: &str) -> laravel::Result<StatusLabelSettings> {
+pub async fn delete(app: &App, id: &str) -> AppResult<StatusLabelSettings> {
     let id = id.trim().to_owned();
     if !(1..=ID_MAX).contains(&length(&id)) {
         return Err(invalid("id must be 1 to 80 characters"));
     }
-    let saved = db::transaction(async |_| {
-        let mut settings = read(APP).await?;
-        settings.labels.retain(|label| label.id != id);
-        write(&settings).await?;
-        db::query!(
-            db::connection(APP)?,
-            "update processes set status_label_id = null, status_label_set_at = null,
-             status_label_set_by = null where status_label_id = {id}",
-        )
-        .statement()
-        .await?;
-        Ok(settings)
-    })
+    let mut tx = app.db.begin().await?;
+    let mut saved = read_in(&mut tx).await?;
+    saved.labels.retain(|label| label.id != id);
+    write_in(&mut tx, &saved).await?;
+    sqlx::query(
+        "update processes set status_label_id = null, status_label_set_at = null,
+         status_label_set_by = null where status_label_id = ?",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
     .await?;
-    changed(&[ChangeTopic::Settings, ChangeTopic::Workbench]).await?;
+    tx.commit().await?;
+    changed(app, &[ChangeTopic::Settings, ChangeTopic::Workbench]).await;
     Ok(saved)
 }
 
 /// An agent adds a label, only when the owner asks. A label already named
 /// so is returned instead of a duplicate, with `false`.
 pub async fn create(
+    app: &App,
     name: &str,
     color: StatusLabelColor,
     description: Option<&str>,
-) -> laravel::Result<(StatusLabel, bool)> {
+) -> AppResult<(StatusLabel, bool)> {
     let name = name.trim().to_owned();
     let description = description.unwrap_or_default().trim().to_owned();
     check_name(&name).map_err(invalid)?;
     check_description(&description).map_err(invalid)?;
-    let result = db::transaction(async |_| {
-        let mut labels = read(APP).await?.labels;
-        if let Some(existing) = find(&labels, &name) {
-            return Ok((existing.clone(), false));
-        }
+    let mut tx = app.db.begin().await?;
+    let mut labels = read_in(&mut tx).await?.labels;
+    let result = if let Some(existing) = find(&labels, &name) {
+        (existing.clone(), false)
+    } else {
         if labels.len() >= LIMIT {
             return Err(invalid(format!(
                 "There are already {LIMIT} status labels. Ask the user to remove one in Settings › Status labels."
@@ -355,17 +346,17 @@ pub async fn create(
             created_by: StatusLabelCreator::Agent,
         };
         labels.push(label.clone());
-        write(&StatusLabelSettings { labels }).await?;
-        Ok((label, true))
-    })
-    .await?;
+        write_in(&mut tx, &StatusLabelSettings { labels }).await?;
+        (label, true)
+    };
+    tx.commit().await?;
     if result.1 {
-        changed(&[ChangeTopic::Settings, ChangeTopic::Workbench]).await?;
+        changed(app, &[ChangeTopic::Settings, ChangeTopic::Workbench]).await;
     }
     Ok(result)
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct AgentProcess {
     id: String,
     project_id: String,
@@ -375,129 +366,128 @@ struct AgentProcess {
     session_id: Option<String>,
 }
 
-async fn agent_process(process_id: &str) -> laravel::Result<Option<AgentProcess>> {
-    db::query!(
-        db::connection(APP)?,
+async fn agent_process(
+    tx: &mut SqliteConnection,
+    process_id: &str,
+) -> AppResult<Option<AgentProcess>> {
+    Ok(sqlx::query_as(
         "select processes.id, processes.project_id, processes.status,
                 processes.status_label_id, processes.status_label_set_by,
                 sessions.id as session_id
          from processes
          left join sessions on sessions.process_id = processes.id
-         where processes.id = {process_id}
+         where processes.id = ?
          order by processes.status = 'running' desc, sessions.started_at desc limit 1",
     )
-    .select_one_as()
-    .await
+    .bind(process_id)
+    .fetch_optional(tx)
+    .await?)
 }
 
 /// Pins a label, by ID or name, on a running agent, or clears it with
 /// `None`. An unknown label fails and lists the configured ones.
 pub async fn set(
+    app: &App,
     process_id: &str,
     wanted: Option<&str>,
     source: Source,
-) -> laravel::Result<PinnedStatusLabel> {
+) -> AppResult<PinnedStatusLabel> {
     let wanted = wanted.map(str::trim);
-    let pinned = db::transaction(async |_| {
-        let process = agent_process(process_id).await?;
-        let Some((process, session_id)) =
-            process.and_then(|process| process.session_id.clone().map(|id| (process, id)))
-        else {
-            return Err(invalid("Only an agent can have a status label"));
-        };
-        if process.status != "running" {
-            return Err(invalid("Only a running agent can have a status label"));
-        }
-        let labels = read(APP).await?.labels;
-        let label = match wanted {
-            None => None,
-            Some(wanted) => Some(find(&labels, wanted).cloned().ok_or_else(|| {
-                let names: Vec<&str> = labels.iter().map(|label| label.name.as_str()).collect();
-                let names = if names.is_empty() {
-                    "none".to_owned()
-                } else {
-                    names.join(", ")
-                };
-                invalid(format!(
-                    "Unknown status label \"{wanted}\". Configured labels: {names}. Status labels are configured in Settings › Status labels."
-                ))
-            })?),
-        };
-        let label_id = label.as_ref().map(|label| label.id.as_str());
-        let label_source = label.as_ref().map(|_| source.as_str());
-        let set_at = label.as_ref().map(|_| crate::time::now_iso());
-        let set_at = set_at.as_deref();
-        db::query!(
-            db::connection(APP)?,
-            "update processes set status_label_id = {label_id}, status_label_set_at = {set_at},
-             status_label_set_by = {label_source} where id = {process.id}",
-        )
-        .statement()
-        .await?;
-        TimelineEvent {
-            event_type: if label.is_some() {
-                "agent.status_set"
+    let mut tx = app.db.begin().await?;
+    let process = agent_process(&mut tx, process_id).await?;
+    let Some((process, session_id)) =
+        process.and_then(|process| process.session_id.clone().map(|id| (process, id)))
+    else {
+        return Err(invalid("Only an agent can have a status label"));
+    };
+    if process.status != "running" {
+        return Err(invalid("Only a running agent can have a status label"));
+    }
+    let labels = read_in(&mut tx).await?.labels;
+    let label = match wanted {
+        None => None,
+        Some(wanted) => Some(find(&labels, wanted).cloned().ok_or_else(|| {
+            let names: Vec<&str> = labels.iter().map(|label| label.name.as_str()).collect();
+            let names = if names.is_empty() {
+                "none".to_owned()
             } else {
-                "agent.status_cleared"
-            },
-            project_id: Some(&process.project_id),
-            session_id: Some(&session_id),
-            process_id: Some(&process.id),
-            actor: &source.actor(),
-            metadata: label.as_ref().map_or_else(
-                || json!({}),
-                |label| json!({ "label_id": label.id, "name": label.name }),
-            ),
-        }
-        .append()
-        .await?;
-        Ok(PinnedStatusLabel {
-            label: label.map(|label| StatusLabelBadge {
-                id: label.id,
-                name: label.name,
-                color: label.color,
-            }),
-        })
-    })
+                names.join(", ")
+            };
+            invalid(format!(
+                "Unknown status label \"{wanted}\". Configured labels: {names}. Status labels are configured in Settings › Status labels."
+            ))
+        })?),
+    };
+    let label_id = label.as_ref().map(|label| label.id.as_str());
+    let label_source = label.as_ref().map(|_| source.as_str());
+    let set_at = label.as_ref().map(|_| crate::time::now_iso());
+    let set_at = set_at.as_deref();
+    sqlx::query(
+        "update processes set status_label_id = ?, status_label_set_at = ?,
+         status_label_set_by = ? where id = ?",
+    )
+    .bind(label_id)
+    .bind(set_at)
+    .bind(label_source)
+    .bind(&process.id)
+    .execute(&mut *tx)
     .await?;
-    changed(&[ChangeTopic::Workbench]).await?;
-    Ok(pinned)
+    TimelineEvent {
+        event_type: if label.is_some() {
+            "agent.status_set"
+        } else {
+            "agent.status_cleared"
+        },
+        project_id: Some(&process.project_id),
+        session_id: Some(&session_id),
+        process_id: Some(&process.id),
+        actor: &source.actor(),
+        metadata: label.as_ref().map_or_else(
+            || json!({}),
+            |label| json!({ "label_id": label.id, "name": label.name }),
+        ),
+    }
+    .append_in(&mut tx)
+    .await?;
+    tx.commit().await?;
+    changed(app, &[ChangeTopic::Workbench]).await;
+    Ok(PinnedStatusLabel {
+        label: label.map(|label| StatusLabelBadge {
+            id: label.id,
+            name: label.name,
+            color: label.color,
+        }),
+    })
 }
 
 /// The owner typed or sent a message to the agent: an agent's own label
 /// clears. Labels the owner pinned stay.
-pub async fn user_input(process_id: &str) -> laravel::Result<()> {
-    let cleared = db::transaction(async |_| {
-        let Some(process) = agent_process(process_id).await? else {
-            return Ok(false);
-        };
-        if process.status_label_id.is_none()
-            || process.status_label_set_by.as_deref() != Some("agent")
-        {
-            return Ok(false);
-        }
-        db::query!(
-            db::connection(APP)?,
-            "update processes set status_label_id = null, status_label_set_at = null,
-             status_label_set_by = null where id = {process.id}",
-        )
-        .statement()
-        .await?;
-        TimelineEvent {
-            event_type: "agent.status_cleared",
-            project_id: Some(&process.project_id),
-            session_id: process.session_id.as_deref(),
-            process_id: Some(&process.id),
-            actor: &Actor::user(),
-            metadata: json!({ "reason": "user_input" }),
-        }
-        .append()
-        .await?;
-        Ok(true)
-    })
-    .await?;
-    if cleared {
-        changed(&[ChangeTopic::Workbench]).await?;
+pub async fn user_input(app: &App, process_id: &str) -> AppResult<()> {
+    let mut tx = app.db.begin().await?;
+    let Some(process) = agent_process(&mut tx, process_id).await? else {
+        return Ok(());
+    };
+    if process.status_label_id.is_none() || process.status_label_set_by.as_deref() != Some("agent") {
+        return Ok(());
     }
+    sqlx::query(
+        "update processes set status_label_id = null, status_label_set_at = null,
+         status_label_set_by = null where id = ?",
+    )
+    .bind(&process.id)
+    .execute(&mut *tx)
+    .await?;
+    TimelineEvent {
+        event_type: "agent.status_cleared",
+        project_id: Some(&process.project_id),
+        session_id: process.session_id.as_deref(),
+        process_id: Some(&process.id),
+        actor: &Actor::user(),
+        metadata: json!({ "reason": "user_input" }),
+    }
+    .append_in(&mut tx)
+    .await?;
+    tx.commit().await?;
+    changed(app, &[ChangeTopic::Workbench]).await;
     Ok(())
 }

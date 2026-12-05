@@ -13,12 +13,13 @@ pub mod references;
 pub mod scratchpads;
 pub mod todos;
 
-use laravel::db;
-use laravel::time::Timestamp;
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
+use sqlx::SqliteConnection;
 
-use crate::database::APP;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::mcp::callers::is_user_project;
 use crate::mcp::{Caller, refused};
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
@@ -39,7 +40,11 @@ impl ContextActor {
     /// project the assistant or a workspace routine names, or a user
     /// project in a bot's purview. Only in its own does it act as its
     /// session.
-    pub async fn of(caller: &Caller, project_id: Option<&str>) -> laravel::Result<Self> {
+    pub async fn of(
+        db: &Database,
+        caller: &Caller,
+        project_id: Option<&str>,
+    ) -> AppResult<Self> {
         let unlinked = |project_id: &str| Self {
             project_id: project_id.to_owned(),
             session_id: None,
@@ -52,13 +57,15 @@ impl ContextActor {
                 "The assistant"
             };
             return match project_id {
-                Some(project_id) if is_user_project(project_id).await? => Ok(unlinked(project_id)),
+                Some(project_id) if is_user_project(db, project_id).await? => {
+                    Ok(unlinked(project_id))
+                }
                 _ => Err(refused(format!("{who} must pass a workspace project_id"))),
             };
         }
         match project_id {
             Some(project_id) if project_id != caller.project_id && caller.is_bot() => {
-                if caller.purview_allows(project_id).await? {
+                if caller.purview_allows(db, project_id).await? {
                     Ok(unlinked(project_id))
                 } else {
                     Err(refused("Project is outside this bot's projects"))
@@ -76,11 +83,10 @@ impl ContextActor {
     }
 
     /// The owner, working in `project_id`.
-    pub async fn user(project_id: &str) -> laravel::Result<Self> {
-        let found: Option<i64> = db::connection(APP)?
-            .query("select 1 from projects where id = ?")
+    pub async fn user(db: &Database, project_id: &str) -> AppResult<Self> {
+        let found: Option<i64> = sqlx::query_scalar("select 1 from projects where id = ?")
             .bind(project_id)
-            .scalar()
+            .fetch_optional(db.read())
             .await?;
         if found.is_none() {
             return Err(refused("A valid project_id is required"));
@@ -97,7 +103,12 @@ impl ContextActor {
     }
 
     /// Records `event_type` on the timeline as this actor.
-    pub async fn event(&self, event_type: &str, metadata: Value) -> laravel::Result<()> {
+    pub async fn event_in(
+        &self,
+        tx: &mut SqliteConnection,
+        event_type: &str,
+        metadata: Value,
+    ) -> AppResult<()> {
         let actor = if self.is_user() {
             Actor::user()
         } else {
@@ -114,7 +125,7 @@ impl ContextActor {
             actor: &actor,
             metadata,
         }
-        .append()
+        .append_in(tx)
         .await?;
         Ok(())
     }
@@ -153,12 +164,27 @@ impl Table {
 }
 
 /// Refuses unless record `id` of `table` is in the actor's project.
-pub async fn require(table: Table, id: &str, actor: &ContextActor) -> laravel::Result<()> {
-    let found: Option<i64> = db::connection(APP)?
-        .query(table.exists_sql())
+pub async fn require(
+    db: &Database,
+    table: Table,
+    id: &str,
+    actor: &ContextActor,
+) -> AppResult<()> {
+    let mut conn = db.read().acquire().await?;
+    require_in(&mut conn, table, id, actor).await
+}
+
+/// Refuses unless record `id` of `table` is in the actor's project on `conn`.
+pub async fn require_in(
+    conn: &mut SqliteConnection,
+    table: Table,
+    id: &str,
+    actor: &ContextActor,
+) -> AppResult<()> {
+    let found: Option<i64> = sqlx::query_scalar(table.exists_sql())
         .bind(id)
         .bind(&actor.project_id)
-        .scalar()
+        .fetch_optional(&mut *conn)
         .await?;
     match found {
         Some(_) => Ok(()),
@@ -166,12 +192,12 @@ pub async fn require(table: Table, id: &str, actor: &ContextActor) -> laravel::R
     }
 }
 
-fn not_found(table: Table) -> laravel::Error {
+fn not_found(table: Table) -> AppError {
     refused(format!("{} record not found in this project", table.name()))
 }
 
 /// Refuses an edit made from a stale read.
-fn check_revision(actual: i64, expected: i64) -> laravel::Result<()> {
+fn check_revision(actual: i64, expected: i64) -> AppResult<()> {
     if actual == expected {
         Ok(())
     } else {
@@ -202,12 +228,12 @@ fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
 }
 
-fn text_enum<T: serde::de::DeserializeOwned>(text: &str) -> laravel::Result<T> {
+fn text_enum<T: serde::de::DeserializeOwned>(text: &str) -> AppResult<T> {
     Ok(serde_json::from_value(Value::String(text.to_owned()))?)
 }
 
 /// A text field as TypeScript's schema trimmed it, refused when blank.
-fn trimmed(operation: &str, field: &str, text: String) -> laravel::Result<String> {
+fn trimmed(operation: &str, field: &str, text: String) -> AppResult<String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(invalid(operation, field, "must be at least 1 character"));
@@ -216,7 +242,7 @@ fn trimmed(operation: &str, field: &str, text: String) -> laravel::Result<String
 }
 
 /// An argument the schema can't check, refused as the schema's checks are.
-fn invalid(operation: &str, field: &str, problem: &str) -> laravel::Error {
+fn invalid(operation: &str, field: &str, problem: &str) -> AppError {
     refused(format!(
         "invalid arguments for {operation}: {field} {problem}"
     ))

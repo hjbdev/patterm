@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::agent_messages::AgentMessages;
+use crate::error::AppResult;
 use crate::mcp::{Call, Registry, refused};
 use crate::notifications::{self, Dedupe, Raise, Raised, close_requests};
 use patterm_protocol::notifications::{
@@ -88,7 +88,7 @@ struct NotifyUser {
 }
 
 /// Agents notify only as themselves.
-async fn notify_user(call: Call, args: NotifyUser) -> laravel::Result<Value> {
+async fn notify_user(call: Call, args: NotifyUser) -> AppResult<Value> {
     let process_id = call
         .caller
         .process_id
@@ -100,9 +100,8 @@ async fn notify_user(call: Call, args: NotifyUser) -> laravel::Result<Value> {
             "invalid arguments for notify_user: title must not be blank",
         ));
     }
-    let messages = laravel::resolve::<AgentMessages>().await?;
     let raised = notifications::raise(
-        &messages,
+        &call.app,
         Raise {
             process_id: Some(process_id),
             urgency: Some(args.urgency.into()),
@@ -137,7 +136,7 @@ struct RequestClose {
 async fn request_close(
     call: Call,
     args: RequestClose,
-) -> laravel::Result<close_requests::RequestClose> {
+) -> AppResult<close_requests::RequestClose> {
     let process_id = call
         .caller
         .process_id
@@ -148,8 +147,7 @@ async fn request_close(
             "invalid arguments for request_close: summary must not be blank",
         ));
     }
-    let messages = laravel::resolve::<AgentMessages>().await?;
-    close_requests::request(&messages, process_id, &args.summary).await
+    close_requests::request(&call.app, process_id, &args.summary).await
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -181,16 +179,22 @@ fn fifty() -> u32 {
 async fn notification_list(
     call: Call,
     args: NotificationList,
-) -> laravel::Result<patterm_protocol::notifications::NotificationPage> {
-    let project_id = call.caller.project_for(args.project_id.as_deref()).await?;
-    notifications::list(&NotificationListQuery {
-        project_id,
-        process_id: args.process_id,
-        include_resolved: Some(args.include_resolved),
-        unread_only: Some(args.unread_only),
-        limit: Some(args.limit),
-        offset: Some(args.offset),
-        cursor: args.cursor,
-    })
+) -> AppResult<patterm_protocol::notifications::NotificationPage> {
+    let project_id = call
+        .caller
+        .project_for(&call.app.db, args.project_id.as_deref())
+        .await?;
+    notifications::list(
+        &call.app.db,
+        &NotificationListQuery {
+            project_id,
+            process_id: args.process_id,
+            include_resolved: Some(args.include_resolved),
+            unread_only: Some(args.unread_only),
+            limit: Some(args.limit),
+            offset: Some(args.offset),
+            cursor: args.cursor,
+        },
+    )
     .await
 }

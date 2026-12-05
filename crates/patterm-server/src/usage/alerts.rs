@@ -4,18 +4,17 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
-use laravel::db;
 use patterm_history::History;
 use patterm_protocol::notifications::{NotificationKind, NotificationSource, NotificationUrgency};
 use patterm_protocol::usage::{QuotaThread, UsageLimit, UsagePlanSettings};
+use sqlx::SqliteConnection;
 
 use super::time::{now_ms, parse_ms};
-use crate::agent_messages::AgentMessages;
-use crate::database::APP;
-use crate::history::{Action, AlertAdmission, HistoryService, ImportQueue};
-use crate::notifications::{self, Dedupe, Raise, Raised};
-use crate::settings;
+use crate::app::App;
+use crate::error::AppResult;
+use crate::history::{Action, AlertAdmission, ImportQueue};
+use crate::notifications::{self, Dedupe, Raised, Raise};
+use crate::settings::{self, Setting as _};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Weekly windows only: a 5-hour window is meant to be used up quickly.
@@ -39,43 +38,46 @@ enum Reason {
 /// Checks every ten minutes, as the TypeScript service did. The first check
 /// waits one interval; an owner opening Usage in the meantime sees its own
 /// figures.
-pub async fn run() {
+pub async fn run(app: &App) {
     let mut ticker = tokio::time::interval(CHECK_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
     loop {
         ticker.tick().await;
-        if let Err(error) = check().await {
+        if let Err(error) = check(app).await {
             tracing::debug!(%error, "checking runaway usage failed");
         }
     }
 }
 
-async fn check() -> laravel::Result<usize> {
+async fn check(app: &App) -> AppResult<usize> {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Ok(0);
     }
-    let result = check_once().await;
+    let result = check_once(app).await;
     RUNNING.store(false, Ordering::SeqCst);
     result
 }
 
-async fn check_once() -> laravel::Result<usize> {
-    if !settings::read::<UsagePlanSettings>().await?.runaway_alerts {
+async fn check_once(app: &App) -> AppResult<usize> {
+    if !settings::read::<UsagePlanSettings>(&app.db)
+        .await?
+        .runaway_alerts
+    {
         return Ok(0);
     }
-    let queue = match laravel::resolve::<HistoryService>().await {
-        Ok(service) => service.get().ok().map(|running| running.queue.clone()),
-        Err(_) => None,
-    };
+    let queue = app
+        .history
+        .get()
+        .ok()
+        .map(|running| running.queue.clone());
     // Attribution lives in history; without its queue there is nothing to
     // qualify or admit in order.
     let Some(queue) = queue else {
         return Ok(0);
     };
-    let usage = laravel::resolve::<crate::usage::Usage>().await?;
     let now = now_ms();
-    let limits = usage.current_limits(now).await?;
+    let limits = app.usage.current_limits(app, now).await?;
     check_limits(&limits, now, queue).await
 }
 
@@ -83,7 +85,7 @@ async fn check_limits(
     limits: &[UsageLimit],
     now: i64,
     queue: ImportQueue,
-) -> laravel::Result<usize> {
+) -> AppResult<usize> {
     let mut raised = 0;
     for limit in limits {
         let Some(history_window) = limit.history.as_ref() else {
@@ -125,7 +127,11 @@ async fn check_limits(
 
 /// Runs inside the history queue, so a relink or deletion cannot interleave
 /// between the fresh project read and the notification insert.
-pub(crate) async fn admit(history: &History, admission: &AlertAdmission) -> laravel::Result<bool> {
+pub(crate) async fn admit(
+    app: &App,
+    history: &History,
+    admission: &AlertAdmission,
+) -> AppResult<bool> {
     // Compare fresh history with the attribution computed outside the queue.
     // A later import can link an unlinked thread, or move it, without changing
     // its usage rows or the cache marker.
@@ -144,7 +150,6 @@ pub(crate) async fn admit(history: &History, admission: &AlertAdmission) -> lara
     if identity.project_id.as_deref() != admission.project_id.as_deref() {
         return Ok(false);
     }
-    let messages = laravel::resolve::<AgentMessages>().await?;
     let title = title(&admission.harness, identity.title.as_deref());
     let mut input = Raise::new(NotificationSource::System, NotificationKind::Attention);
     input.project_id = identity.project_id.as_deref();
@@ -152,10 +157,13 @@ pub(crate) async fn admit(history: &History, admission: &AlertAdmission) -> lara
     input.title = Some(&title);
     input.body = Some(&admission.body);
     input.dedupe = Dedupe::Key(admission.dedupe_key.clone());
-    let guard = admission_guard(identity.project_id.clone(), admission.dedupe_key.clone());
-    let admit = move || Box::pin(guard) as BoxFuture<'static, laravel::Result<bool>>;
+    let project = identity.project_id.clone();
+    let key = admission.dedupe_key.clone();
     Ok(!matches!(
-        notifications::raise_admitted(&messages, input, admit).await?,
+        notifications::raise_admitted(app, input, move |tx| {
+            Box::pin(admission_guard(tx, project, key))
+        })
+        .await?,
         Raised::Suppressed | Raised::RoutedToParent { .. }
     ))
 }
@@ -164,28 +172,41 @@ pub(crate) async fn admit(history: &History, admission: &AlertAdmission) -> lara
 /// that inserts it. Fresh history has already confirmed the project; a
 /// scoped project deleted since is skipped rather than becoming a global
 /// notice.
-async fn admission_guard(project: Option<String>, key: String) -> laravel::Result<bool> {
-    if !settings::read_on::<UsagePlanSettings>(APP)
+async fn admission_guard(
+    tx: &mut SqliteConnection,
+    project: Option<String>,
+    key: String,
+) -> AppResult<bool> {
+    let runaway_alerts = settings::read_raw_in(&mut *tx, UsagePlanSettings::KEY)
         .await?
-        .runaway_alerts
-    {
+        .map_or_else(UsagePlanSettings::default, |json| {
+            serde_json::from_str(&json).unwrap_or_else(|error| {
+                tracing::warn!(
+                    key = UsagePlanSettings::KEY,
+                    %error,
+                    "a stored setting no longer reads; using its defaults"
+                );
+                UsagePlanSettings::default()
+            })
+        })
+        .runaway_alerts;
+    if !runaway_alerts {
         return Ok(false);
     }
     if let Some(project) = project.as_deref() {
-        let found: Option<i64> = db::connection(APP)?
-            .query("select 1 from projects where id = ?")
+        let found: Option<i64> = sqlx::query_scalar("select 1 from projects where id = ?")
             .bind(project)
-            .scalar()
+            .fetch_optional(&mut *tx)
             .await?;
         if found.is_none() {
             return Ok(false);
         }
     }
-    let found: Option<i64> = db::connection(APP)?
-        .query("select 1 from notifications where dedupe_key = ? limit 1")
-        .bind(&key)
-        .scalar()
-        .await?;
+    let found: Option<i64> =
+        sqlx::query_scalar("select 1 from notifications where dedupe_key = ? limit 1")
+            .bind(&key)
+            .fetch_optional(&mut *tx)
+            .await?;
     Ok(found.is_none())
 }
 

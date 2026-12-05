@@ -5,6 +5,9 @@
 use patterm_protocol::harnesses::HarnessId;
 
 use crate::agents;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::harnesses::presets;
 use crate::mcp::refused;
 
@@ -39,27 +42,30 @@ pub struct Started {
 /// Starts a run's agent with its first prompt, with no actor and no parent:
 /// the scheduler is its parent, and its `report_to_parent` comes to
 /// [`super::Routines::report`].
-pub async fn start(launch: Launch) -> laravel::Result<Started> {
+pub async fn start(app: &App, launch: Launch) -> AppResult<Started> {
     let harness = HarnessId::parse(&launch.harness)
         .ok_or_else(|| refused(format!("unknown harness: {}", launch.harness)))?;
-    let launched = agents::start::start(agents::start::Request {
-        harness: Some(harness),
-        preset: launch.preset,
-        model: launch.model,
-        reasoning: launch.reasoning,
-        service_tier: launch.service_tier,
-        project_id: launch.project_id,
-        worktree_id: launch.worktree_id,
-        cwd: launch.cwd,
-        actor_id: None,
-        parent_process_id: None,
-        session_role: launch.session_role.to_owned(),
-        bot_id: None,
-        name: Some(launch.name),
-        initial_prompt: Some(launch.initial_prompt),
-        initial_attachments: Vec::new(),
-        resume: None,
-    })
+    let launched = agents::start::start(
+        app,
+        agents::start::Request {
+            harness: Some(harness),
+            preset: launch.preset,
+            model: launch.model,
+            reasoning: launch.reasoning,
+            service_tier: launch.service_tier,
+            project_id: launch.project_id,
+            worktree_id: launch.worktree_id,
+            cwd: launch.cwd,
+            actor_id: None,
+            parent_process_id: None,
+            session_role: launch.session_role.to_owned(),
+            bot_id: None,
+            name: Some(launch.name),
+            initial_prompt: Some(launch.initial_prompt),
+            initial_attachments: Vec::new(),
+            resume: None,
+        },
+    )
     .await?;
     Ok(Started {
         process_id: launched.process_id,
@@ -68,17 +74,14 @@ pub async fn start(launch: Launch) -> laravel::Result<Started> {
 }
 
 /// Stops a run's agent once it has reported and stayed idle.
-pub async fn stop(process_id: &str) -> laravel::Result<()> {
-    laravel::resolve::<agents::Agents>()
-        .await?
-        .stop(process_id)
-        .await
+pub async fn stop(app: &App, process_id: &str) -> AppResult<()> {
+    app.agents.stop(app, process_id).await
 }
 
 /// Whether `reference`, a preset's ID or name in any case, names one of
 /// `harness`'s presets.
-pub async fn preset_exists(harness: &str, reference: &str) -> laravel::Result<bool> {
-    let settings = presets::read().await?;
+pub async fn preset_exists(db: &Database, harness: &str, reference: &str) -> AppResult<bool> {
+    let settings = presets::read(db).await?;
     Ok(presets::find_by_ref(&settings, reference, HarnessId::parse(harness)).is_some())
 }
 
@@ -117,13 +120,13 @@ pub struct Fallback {
 /// from the run's agent. A Focus hold returns [`Handoff::Queued`]; a bot
 /// that isn't running errs so the caller falls back to the user.
 pub async fn hand_to_bot(
+    app: &App,
     bot_id: &str,
     process_id: &str,
     text: &str,
     report: Report,
-) -> laravel::Result<Handoff> {
-    laravel::resolve::<crate::bots::relay::Relay>()
-        .await?
-        .deliver_routine_report(bot_id, &report, process_id, text)
+) -> AppResult<Handoff> {
+    app.bots_relay
+        .deliver_routine_report(app, bot_id, &report, process_id, text)
         .await
 }

@@ -145,6 +145,9 @@ pub const TABLES: &[(&str, Table)] = &[
 /// seam: empty (null, or its declared default) everywhere is fine.
 pub const SEAM_COLUMNS: &[(&str, &[&str], &str)] = &[];
 
+/// Legacy source columns intentionally removed from the Rust schema.
+pub const DROPPED_COLUMNS: &[(&str, &[&str])] = &[("mcp_servers", &["harnesses"])];
+
 /// Rows a rebuild rewrites, by table, key column and key: they are left out
 /// of both sides of the table's digest and count.
 pub const DERIVED_ROWS: &[(&str, &str, &str)] =
@@ -162,6 +165,12 @@ pub fn seam_column(table: &str, column: &str) -> Option<&'static str> {
         .iter()
         .find(|(name, columns, _)| *name == table && columns.contains(&column))
         .map(|(_, _, owner)| *owner)
+}
+
+pub fn dropped_column(table: &str, column: &str) -> bool {
+    DROPPED_COLUMNS
+        .iter()
+        .any(|(name, columns)| *name == table && columns.contains(&column))
 }
 
 /// What happens to one entry of the data directory, by path relative to it.

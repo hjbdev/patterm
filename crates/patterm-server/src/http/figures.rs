@@ -7,68 +7,79 @@
 //! (`GET /api/transcript-images/{sha256}`).
 
 use axum::body::Body;
+use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use axum::routing::get;
+use axum::{Json, Router};
 use futures_util::StreamExt as _;
-use laravel::container::Inject;
-use laravel::http::{Json, Response};
-use laravel::routing::{Params, Router};
 use patterm_protocol::figures::{
     FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery,
 };
 use tokio::io::AsyncReadExt as _;
 
 use super::{ApiJson, ApiQuery};
-use crate::figures::{self, Figures, TEMPLATE_NAME, templates};
+use crate::app::App;
+use crate::error::{AppError, AppResult};
+use crate::figures::{self, TEMPLATE_NAME, templates};
 
-pub fn routes(route: &mut Router) {
-    route.get("/settings/figures", settings);
-    route.put("/settings/figures", update_settings);
-    route.get("/settings/figure-templates", history);
-    route.get("/figures/{sha256}", stored);
-    route.get("/figure-templates/page", template_page);
-    route.get("/figure-video/{sha256}", video);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/settings/figures", get(settings).put(update_settings))
+        .route("/api/settings/figure-templates", get(history))
+        .route("/api/figures/{sha256}", get(stored))
+        .route("/api/figure-templates/page", get(template_page))
+        .route("/api/figure-video/{sha256}", get(video))
 }
 
-async fn settings() -> laravel::Result<Json<FigureSettings>> {
+async fn settings(State(app): State<App>) -> AppResult<Json<FigureSettings>> {
     Ok(Json(FigureSettings {
-        enabled: figures::enabled().await?,
+        enabled: figures::enabled(&app.db).await?,
     }))
 }
 
 async fn update_settings(
+    State(app): State<App>,
     ApiJson(input): ApiJson<FigureSettings>,
-) -> laravel::Result<Json<FigureSettings>> {
+) -> AppResult<Json<FigureSettings>> {
     Ok(Json(FigureSettings {
-        enabled: figures::set_enabled(input.enabled).await?,
+        enabled: figures::set_enabled(&app, input.enabled).await?,
     }))
 }
 
-async fn history() -> laravel::Result<Json<TemplateHistory>> {
+async fn history(State(app): State<App>) -> AppResult<Json<TemplateHistory>> {
     Ok(Json(TemplateHistory {
-        versions: templates::history().await?,
+        versions: templates::history(&app.db).await?,
     }))
 }
 
-async fn stored(Params(sha256): Params<String>) -> laravel::Result<Json<StoredFigure>> {
-    figures::stored(&sha256).await?.map(Json).ok_or_else(|| {
-        laravel::abort_with(StatusCode::NOT_FOUND, "This page is not saved on this host")
-    })
+async fn stored(
+    State(app): State<App>,
+    Path(sha256): Path<String>,
+) -> AppResult<Json<StoredFigure>> {
+    figures::stored(&app.db, &sha256)
+        .await?
+        .map(Json)
+        .ok_or_else(|| {
+            AppError::http(StatusCode::NOT_FOUND, "This page is not saved on this host")
+        })
 }
 
 async fn template_page(
+    State(app): State<App>,
     ApiQuery(query): ApiQuery<TemplatePageQuery>,
-) -> laravel::Result<Json<TemplatePage>> {
+) -> AppResult<Json<TemplatePage>> {
     if !TEMPLATE_NAME.is_match(&query.name) || query.version < 1 {
-        return Err(laravel::abort_with(
+        return Err(AppError::http(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Name a saved template and a version from 1",
         ));
     }
-    templates::page(&query.name, query.version)
+    templates::page(&app.db, &query.name, query.version)
         .await?
         .map(Json)
         .ok_or_else(|| {
-            laravel::abort_with(
+            AppError::http(
                 StatusCode::NOT_FOUND,
                 format!(
                     "Template {} version {} is not saved on this host",
@@ -83,13 +94,13 @@ const CHUNK: usize = 256 * 1024;
 /// A figure's local video, as bytes for the client to hand to the figure's
 /// frame. The frame itself never asks: its opaque origin carries no
 /// sign-in. A client that stops reading, or leaves, ends the copy.
-async fn video(
-    figures: Inject<Figures>,
-    Params(sha256): Params<String>,
-) -> laravel::Result<Response> {
-    let (file, mime, size) = figures.videos.locate(&sha256).await.ok_or_else(|| {
-        laravel::abort_with(StatusCode::NOT_FOUND, "This video is no longer stored")
-    })?;
+async fn video(State(app): State<App>, Path(sha256): Path<String>) -> AppResult<Response> {
+    let (file, mime, size) = app
+        .figures
+        .videos
+        .locate(&sha256)
+        .await
+        .ok_or_else(|| AppError::http(StatusCode::NOT_FOUND, "This video is no longer stored"))?;
     // A read error ends the copy, and the stream stays ended however often
     // the server polls it after that.
     let chunks = futures_util::stream::unfold(Some(file), async |file| {

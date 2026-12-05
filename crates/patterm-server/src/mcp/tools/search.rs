@@ -16,13 +16,19 @@ pub fn register(registry: &mut Registry) {
         )
         .reads()
         .handle(async |call: Call, args: SearchArgs| {
-            let project_id = call.caller.project_for(args.project_id.as_deref()).await?;
-            search::search(Search {
-                query: args.query,
-                project_id,
-                kinds: args.kinds.unwrap_or_default(),
-                limit: args.limit,
-            })
+            let project_id = call
+                .caller
+                .project_for(&call.app.db, args.project_id.as_deref())
+                .await?;
+            search::search(
+                &call.app,
+                Search {
+                    query: args.query,
+                    project_id,
+                    kinds: args.kinds.unwrap_or_default(),
+                    limit: args.limit,
+                },
+            )
             .await
         });
 }

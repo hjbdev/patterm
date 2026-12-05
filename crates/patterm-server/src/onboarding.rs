@@ -3,17 +3,17 @@
 //! Once it has been hidden or finished it reads nothing and runs no checks.
 //! A port of `OnboardingActions.ts`.
 
-use laravel::db;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{HarnessId, HarnessSignIn, HarnessStatus};
 use patterm_protocol::onboarding::{
     OnboardingHarness, OnboardingSettings, OnboardingStatus, OnboardingSteps, OnboardingUpdated,
 };
 
-use crate::database::{APP, APP_READ};
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
+use crate::events::{self, DataChanged};
 use crate::harnesses::providers::provider;
-use crate::harnesses::sign_in::SignInChecks;
 use crate::settings::{self, Setting};
 
 impl Setting for OnboardingSettings {
@@ -24,8 +24,8 @@ impl Setting for OnboardingSettings {
 /// The checklist. `refresh` reads the shell's environment again and scans
 /// for agent CLIs first, since an installer may have just added to PATH; a
 /// newly found agent also appears in the launch menus.
-pub async fn status(refresh: bool) -> laravel::Result<OnboardingStatus> {
-    let saved: OnboardingSettings = settings::read().await?;
+pub async fn status(app: &App, refresh: bool) -> AppResult<OnboardingStatus> {
+    let saved: OnboardingSettings = settings::read(&app.db).await?;
     if saved.dismissed || saved.completed {
         return Ok(OnboardingStatus {
             show: false,
@@ -44,12 +44,12 @@ pub async fn status(refresh: bool) -> laravel::Result<OnboardingStatus> {
     let environment = if refresh {
         let environment = crate::shell_environment::fresh().await;
         // Discovery tells clients itself when it changed the workbench.
-        crate::harnesses::discover(&environment).await?;
+        crate::harnesses::discover(app, &environment).await?;
         environment
     } else {
         crate::shell_environment::resolved().await
     };
-    let harnesses = harnesses(&environment).await?;
+    let harnesses = harnesses(app, &environment).await?;
     let installed: Vec<&OnboardingHarness> = harnesses
         .iter()
         .filter(|harness| harness.installed)
@@ -61,13 +61,13 @@ pub async fn status(refresh: bool) -> laravel::Result<OnboardingStatus> {
             matches!(harness.sign_in, Some(HarnessSignIn::SignedIn) | None)
                 || harness.sign_in_optional
         }),
-        project: has_project_folder().await?,
-        start: has_started_agent().await?,
+        project: has_project_folder(&app.db).await?,
+        start: has_started_agent(&app.db).await?,
     };
     let completed = steps.install && steps.sign_in && steps.project && steps.start;
     if completed {
         // Reading the checklist changes nothing clients show.
-        merge(|saved| saved.completed = true).await?;
+        merge(&app.db, |saved| saved.completed = true).await?;
     }
     Ok(OnboardingStatus {
         show: !completed,
@@ -79,13 +79,15 @@ pub async fn status(refresh: bool) -> laravel::Result<OnboardingStatus> {
 }
 
 /// Hides or restores the checklist.
-pub async fn update(dismissed: bool) -> laravel::Result<OnboardingUpdated> {
-    let saved = merge(|saved| saved.dismissed = dismissed).await?;
-    DataChanged {
-        topics: OnboardingSettings::CHANGES.to_vec(),
-    }
-    .dispatch()
-    .await?;
+pub async fn update(app: &App, dismissed: bool) -> AppResult<OnboardingUpdated> {
+    let saved = merge(&app.db, |saved| saved.dismissed = dismissed).await?;
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: OnboardingSettings::CHANGES.to_vec(),
+        },
+    )
+    .await;
     Ok(OnboardingUpdated {
         dismissed: saved.dismissed,
     })
@@ -97,45 +99,37 @@ pub async fn update(dismissed: bool) -> laravel::Result<OnboardingUpdated> {
 /// than saving what an earlier read saw. A stored value that no longer reads
 /// counts as the defaults, as [`settings::read`] has it.
 async fn merge(
+    db: &Database,
     change: impl FnOnce(&mut OnboardingSettings),
-) -> laravel::Result<OnboardingSettings> {
-    db::connection(APP)?
-        .transaction(async |tx| {
-            let stored: Option<String> = tx
-                .query("select value from settings where key = ?")
-                .bind(OnboardingSettings::KEY)
-                .scalar()
-                .await?;
-            let mut saved: OnboardingSettings = stored
-                .and_then(|json| serde_json::from_str(&json).ok())
-                .unwrap_or_default();
-            change(&mut saved);
-            tx.query(
-                "insert into settings (key, value, updated_at) values (?, ?, ?)
-                 on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
-            )
-            .bind(OnboardingSettings::KEY)
-            .bind(serde_json::to_string(&saved)?)
-            .bind(crate::time::now_iso())
-            .statement()
-            .await?;
-            Ok(saved)
-        })
-        .await
+) -> AppResult<OnboardingSettings> {
+    let mut tx = db.begin().await?;
+    let stored = settings::read_raw_in(&mut tx, OnboardingSettings::KEY).await?;
+    let mut saved: OnboardingSettings = stored
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    change(&mut saved);
+    settings::write_raw_in(
+        &mut tx,
+        OnboardingSettings::KEY,
+        &serde_json::to_string(&saved)?,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(saved)
 }
 
 /// Every harness in the providers' order, with its sign-in checked when
 /// it is installed. The checks run together.
 async fn harnesses(
+    app: &App,
     environment: &std::collections::HashMap<String, String>,
-) -> laravel::Result<Vec<OnboardingHarness>> {
-    let recorded = crate::harnesses::list().await?;
-    let checks = laravel::resolve::<SignInChecks>().await?;
+) -> AppResult<Vec<OnboardingHarness>> {
+    let recorded = crate::harnesses::list(&app.db).await?;
+    let checks = &app.sign_in_checks;
     let rows = HarnessId::ALL.iter().map(|&id| {
         let found = recorded.iter().find(|row| row.harness == id).filter(|row| {
             row.status == HarnessStatus::Available && !row.executable_path.is_empty()
         });
-        let checks = &checks;
         async move {
             let provider = provider(id);
             let sign_in = match found {
@@ -165,27 +159,26 @@ async fn harnesses(
 }
 
 /// A repository folder: the built-in Personal project doesn't count.
-async fn has_project_folder() -> laravel::Result<bool> {
-    let found: Option<i64> = db::connection(APP_READ)?
-        .query("select 1 from projects where kind = 'workspace' limit 1")
-        .scalar()
-        .await?;
+async fn has_project_folder(db: &Database) -> AppResult<bool> {
+    let found: Option<i64> =
+        sqlx::query_scalar("select 1 from projects where kind = 'workspace' limit 1")
+            .fetch_optional(db.read())
+            .await?;
     Ok(found.is_some())
 }
 
 /// An agent the owner started, not a bot, the assistant or a routine.
-async fn has_started_agent() -> laravel::Result<bool> {
-    let found: Option<i64> = db::connection(APP_READ)?
-        .query(
-            "select 1 from sessions
-             join projects on projects.id = sessions.project_id
-             where projects.kind in ('workspace', 'personal')
-               and sessions.session_role not in ('assistant', 'bot', 'routine')
-               and sessions.bot_id is null
-               and sessions.id not in (select session_id from routine_runs where session_id is not null)
-             limit 1",
-        )
-        .scalar()
-        .await?;
+async fn has_started_agent(db: &Database) -> AppResult<bool> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "select 1 from sessions
+         join projects on projects.id = sessions.project_id
+         where projects.kind in ('workspace', 'personal')
+           and sessions.session_role not in ('assistant', 'bot', 'routine')
+           and sessions.bot_id is null
+           and sessions.id not in (select session_id from routine_runs where session_id is not null)
+         limit 1",
+    )
+    .fetch_optional(db.read())
+    .await?;
     Ok(found.is_some())
 }

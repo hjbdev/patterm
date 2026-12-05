@@ -12,7 +12,10 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::app::App;
 use crate::browser::preview;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::figures::{self, MAX_HTML_CHARS, TEMPLATE_NAME, TEMPLATE_NAME_MESSAGE, page, templates};
 use crate::mcp::{Availability, Call, Caller, Registry, refused};
 
@@ -39,8 +42,8 @@ pub fn register(registry: &mut Registry) {
         .changes(&[])
         .unavailable(|caller, availability| off(caller, availability, "html_render"))
         .handle(async |call: Call, args: RenderArgs| {
-            switched_on("html_render").await?;
-            figures::render(&call.caller, &args.0).await
+            switched_on(&call.app.db, "html_render").await?;
+            figures::render(&call.app, &call.caller, &args.0).await
         });
     registry
         .tool(
@@ -52,8 +55,8 @@ pub fn register(registry: &mut Registry) {
         .changes(&[])
         .unavailable(|caller, availability| off(caller, availability, "html_preview"))
         .handle(async |call: Call, args: PreviewArgs| {
-            switched_on("html_preview").await?;
-            preview(&call.caller, &args.0).await
+            switched_on(&call.app.db, "html_preview").await?;
+            preview(&call.app, &call.caller, &args.0).await
         });
     registry
         .tool(
@@ -64,9 +67,9 @@ pub fn register(registry: &mut Registry) {
         .usage(&["Read one with template_get, then call html_render with template and data instead of html."])
         .reads()
         .unavailable(|caller, availability| off(caller, availability, "template_list"))
-        .handle(async |_call: Call, ListArgs(_ignored): ListArgs| {
-            switched_on("template_list").await?;
-            Ok(json!({ "templates": templates::list().await? }))
+        .handle(async |call: Call, ListArgs(_ignored): ListArgs| {
+            switched_on(&call.app.db, "template_list").await?;
+            Ok(json!({ "templates": templates::list(&call.app.db).await? }))
         });
     registry
         .tool(
@@ -76,12 +79,12 @@ pub fn register(registry: &mut Registry) {
         )
         .reads()
         .unavailable(|caller, availability| off(caller, availability, "template_get"))
-        .handle(async |_call: Call, args: GetArgs| {
-            switched_on("template_get").await?;
+        .handle(async |call: Call, args: GetArgs| {
+            switched_on(&call.app.db, "template_get").await?;
             let args = Fields::new("template_get", args.0, &["name", "version"])?;
             let name = args.template_name("name")?;
             let version = args.version("version")?;
-            templates::get(&name, version).await
+            templates::get(&call.app.db, &name, version).await
         });
     registry
         .tool(
@@ -107,7 +110,7 @@ pub fn register(registry: &mut Registry) {
                 schema: args.args.get("schema").and_then(Value::as_object).cloned().unwrap_or_default(),
                 example: args.args.get("example").cloned(),
             };
-            templates::publish(input, &call.caller).await
+            templates::publish(&call.app.db, input, &call.caller).await
         });
 }
 
@@ -124,8 +127,8 @@ fn turned_off(tool: &str) -> String {
 
 /// Reads the switch before a figure tool runs, so a change made elsewhere
 /// is seen by the next call.
-async fn switched_on(tool: &str) -> laravel::Result<()> {
-    if figures::enabled().await? {
+async fn switched_on(db: &Database, tool: &str) -> AppResult<()> {
+    if figures::enabled(db).await? {
         Ok(())
     } else {
         Err(refused(turned_off(tool)))
@@ -143,7 +146,7 @@ impl Fields {
         tool: &'static str,
         args: Map<String, Value>,
         accepted: &[&str],
-    ) -> laravel::Result<Self> {
+    ) -> AppResult<Self> {
         if let Some(unknown) = args.keys().find(|key| !accepted.contains(&key.as_str())) {
             return Err(refused(format!(
                 "invalid arguments for {tool}: {unknown} is not an accepted argument"
@@ -152,7 +155,7 @@ impl Fields {
         Ok(Self { tool, args })
     }
 
-    fn invalid(&self, field: &str, problem: &str) -> laravel::Error {
+    fn invalid(&self, field: &str, problem: &str) -> AppError {
         refused(format!(
             "invalid arguments for {}: {field} {problem}",
             self.tool
@@ -166,7 +169,7 @@ impl Fields {
             .unwrap_or_default()
     }
 
-    fn template_name(&self, field: &str) -> laravel::Result<String> {
+    fn template_name(&self, field: &str) -> AppResult<String> {
         let name = self.text(field);
         if name.encode_utf16().count() > 120 {
             return Err(self.invalid(field, "must be at most 120 characters"));
@@ -177,7 +180,7 @@ impl Fields {
         Ok(name.to_owned())
     }
 
-    fn version(&self, field: &str) -> laravel::Result<Option<i64>> {
+    fn version(&self, field: &str) -> AppResult<Option<i64>> {
         let Some(version) = self.args.get(field).and_then(Value::as_f64) else {
             return Ok(None);
         };
@@ -187,7 +190,7 @@ impl Fields {
         Ok(Some(version as i64))
     }
 
-    fn description(&self) -> laravel::Result<String> {
+    fn description(&self) -> AppResult<String> {
         let description = figures::js_trim(self.text("description"));
         if description.encode_utf16().count() > MAX_DESCRIPTION_CHARS {
             return Err(self.invalid(
@@ -198,7 +201,7 @@ impl Fields {
         Ok(description.to_owned())
     }
 
-    fn html(&self) -> laravel::Result<String> {
+    fn html(&self) -> AppResult<String> {
         let html = self.text("html");
         if html.is_empty() {
             return Err(self.invalid("html", "is empty: send the page as html"));
@@ -291,7 +294,7 @@ loose_arguments!(PublishArgs, {
 /// before it renders it. Local images and videos are stored as
 /// `html_render` would store them; nothing else is kept, and the user never
 /// sees it.
-async fn preview(caller: &Caller, args: &Map<String, Value>) -> laravel::Result<Value> {
+async fn preview(app: &App, caller: &Caller, args: &Map<String, Value>) -> AppResult<Value> {
     let (min, max, initial) = preview::WIDTH;
     let mut issues = Vec::new();
     let html = args.get("html").and_then(Value::as_str).unwrap_or_default();
@@ -336,10 +339,9 @@ async fn preview(caller: &Caller, args: &Map<String, Value>) -> laravel::Result<
         reason = "checked to be in range"
     )]
     let width = width.map_or(initial, |width| width as u32);
-    let local = figures::store_local(caller, html).await?;
-    let config = laravel::resolve::<crate::config::ServerConfig>().await?;
+    let local = figures::store_local(&app.figures, caller, html).await?;
     // Figure images live in the transcript image store.
-    let directory = crate::transcript_images::directory(&config.data_dir);
+    let directory = crate::transcript_images::directory(&app.config.data_dir);
     let mut urls = Vec::new();
     for (requested, sha256) in &local.images {
         if let Some(image) =
@@ -352,10 +354,16 @@ async fn preview(caller: &Caller, args: &Map<String, Value>) -> laravel::Result<
         }
     }
     let appearance =
-        crate::settings::read::<patterm_protocol::settings::AppearanceSettings>().await?;
-    let fonts = page::font_css(&appearance, &config.renderer_dir.join("figure-fonts")).await;
+        crate::settings::read::<patterm_protocol::settings::AppearanceSettings>(&app.db).await?;
+    let fonts = page::font_css(
+        &appearance,
+        &app.config.renderer_dir.join("figure-fonts"),
+    )
+    .await;
     let prepared = page::prepare(&page::replace_images(html, &urls), &fonts);
-    let drawn = preview::capture(prepared, width).await.map_err(refused)?;
+    let drawn = preview::capture(app, prepared, width)
+        .await
+        .map_err(refused)?;
     let mut reply = Map::new();
     reply.insert("width".into(), json!(drawn.width));
     reply.insert("contentHeight".into(), json!(drawn.content_height));

@@ -26,7 +26,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
 
-use super::{Call, Caller, Tools, refused};
+use super::{Call, Caller, refused};
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 
 /// The longest request line: a large `execute` program or scratchpad body
 /// fits well within it. A longer line closes the connection.
@@ -57,9 +59,8 @@ pub struct McpSocket {
 
 impl McpSocket {
     /// Listens on `path`, replacing a socket left by an earlier run (the
-    /// runtime lock means none is live), readable only by this user. Must
-    /// run in the application's context, which calls inherit.
-    pub fn start(path: &Path, tools: Tools) -> std::io::Result<Self> {
+    /// runtime lock means none is live), readable only by this user.
+    pub fn start(path: &Path, app: App) -> std::io::Result<Self> {
         remove_stale(path)?;
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -70,7 +71,7 @@ impl McpSocket {
             stop,
             catalog: catalog.clone(),
         };
-        laravel::task::spawn(accept(listener, tools, catalog, stopped));
+        tokio::spawn(accept(listener, app, catalog, stopped));
         Ok(socket)
     }
 
@@ -109,7 +110,7 @@ fn remove_stale(path: &Path) -> std::io::Result<()> {
 
 async fn accept(
     listener: UnixListener,
-    tools: Tools,
+    app: App,
     catalog: broadcast::Sender<()>,
     mut stopped: watch::Receiver<bool>,
 ) {
@@ -120,15 +121,15 @@ async fn accept(
                 Err(error) => {
                     // Such as running out of file descriptors; don't spin.
                     tracing::warn!(%error, "accepting an MCP connection failed");
-                    laravel::task::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     continue;
                 }
             },
             () = stopping(&mut stopped) => return,
         };
-        laravel::task::spawn(serve(
+        tokio::spawn(serve(
             stream,
-            tools.clone(),
+            app.clone(),
             catalog.subscribe(),
             stopped.clone(),
         ));
@@ -190,7 +191,7 @@ type Calls = Arc<Mutex<HashMap<String, Running>>>;
 
 async fn serve(
     stream: UnixStream,
-    tools: Tools,
+    app: App,
     mut catalog: broadcast::Receiver<()>,
     mut stopped: watch::Receiver<bool>,
 ) {
@@ -268,11 +269,11 @@ async fn serve(
             }
             Some("catalog") => {
                 let replies = replies.clone();
-                let tools = tools.clone();
-                laravel::task::spawn(async move {
+                let app = app.clone();
+                tokio::spawn(async move {
                     let listed = match request.opencode_bridge.as_ref() {
-                        Some(token) => bridge_catalogue(&tools, token).await,
-                        None => catalogue(&tools, request.identity()).await,
+                        Some(token) => bridge_catalogue(&app, token),
+                        None => catalogue(&app, request.identity()).await,
                     };
                     let reply = match listed {
                         Ok(result) => {
@@ -285,9 +286,7 @@ async fn serve(
             }
             Some("catalog-subscribe") => {
                 if request.opencode_bridge.is_some()
-                    && !super::opencode::is_bridge(request.opencode_bridge.as_ref())
-                        .await
-                        .unwrap_or(false)
+                    && !super::opencode::is_bridge(&app.config, request.opencode_bridge.as_ref())
                 {
                     let _ = replies
                         .send(failed(&id, "Invalid OpenCode bridge identity"))
@@ -301,9 +300,10 @@ async fn serve(
             }
             Some(op) if MCP_SERVER_OPS.contains(&op) => {
                 let replies = replies.clone();
+                let app = app.clone();
                 let op = op.to_owned();
-                laravel::task::spawn(async move {
-                    let reply = match helper_op(&op, &request).await {
+                tokio::spawn(async move {
+                    let reply = match helper_op(&app, &op, &request).await {
                         Ok(result) => json!({ "id": id, "result": result }).to_string(),
                         Err(error) => failed(&id, &shown(error)),
                     };
@@ -315,7 +315,7 @@ async fn serve(
                     .send(failed(&id, &format!("unknown MCP op {op}")))
                     .await;
             }
-            None => start_call(request, &tools, &calls, &replies),
+            None => start_call(request, &app, &calls, &replies),
         }
     }
     // Closing drops the connection's calls.
@@ -327,12 +327,12 @@ async fn serve(
 }
 
 /// Starts a tool call, replying when it ends unless a cancel answered first.
-fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Sender<String>) {
+fn start_call(request: Request, app: &App, calls: &Calls, replies: &mpsc::Sender<String>) {
     let id = request.id.clone();
     let refuse = |message: &str| {
         let reply = failed(&id, message);
         let replies = replies.clone();
-        laravel::task::spawn(async move { replies.send(reply).await });
+        tokio::spawn(async move { replies.send(reply).await });
     };
     let Some(tool) = request.tool.clone() else {
         return refuse("request is missing a \"tool\" name");
@@ -353,20 +353,24 @@ fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Se
         drop(running);
         return refuse("too many MCP calls are running on this connection");
     }
-    let tools = tools.clone();
+    let app = app.clone();
     let replies = replies.clone();
     let finished = Arc::clone(calls);
     let finished_key = key.clone();
     let settled = Arc::new(AtomicBool::new(false));
     let mine = Arc::clone(&settled);
-    let task = laravel::task::spawn(async move {
+    let task = tokio::spawn(async move {
         let result = async {
             let identity = match identity.filter(|_| !bridged) {
                 Some(identity) => identity,
-                None => super::opencode::identity(bridge.0.as_ref(), bridge.1.as_ref()).await?,
+                None => {
+                    super::opencode::identity(&app, bridge.0.as_ref(), bridge.1.as_ref()).await?
+                }
             };
-            let caller = Arc::new(Caller::resolve(&identity).await?);
+            let caller = Arc::new(Caller::resolve(&app.db, &identity).await?);
+            let tools = app.mcp_tools.clone();
             let call = Call {
+                app: app.clone(),
                 caller,
                 tools: tools.clone(),
             };
@@ -405,13 +409,14 @@ fn start_call(request: Request, tools: &Tools, calls: &Calls, replies: &mpsc::Se
     }
 }
 
-async fn catalogue(tools: &Tools, identity: Option<&str>) -> laravel::Result<Value> {
+async fn catalogue(app: &App, identity: Option<&str>) -> AppResult<Value> {
     // An identity that no longer resolves lists the tools on for no caller.
     let caller = match identity {
-        Some(identity) => Caller::resolve(identity).await.ok(),
+        Some(identity) => Caller::resolve(&app.db, identity).await.ok(),
         None => None,
     };
-    let listed: Vec<_> = tools
+    let listed: Vec<_> = app
+        .mcp_tools
         .listed(caller.as_ref())
         .map(|tool| tool.descriptor(caller.as_ref()))
         .collect();
@@ -420,12 +425,13 @@ async fn catalogue(tools: &Tools, identity: Option<&str>) -> laravel::Result<Val
 
 /// The tools OpenCode's shared bridge lists: every tool a local OpenCode
 /// agent may call, whatever its role.
-async fn bridge_catalogue(tools: &Tools, token: &Value) -> laravel::Result<Value> {
-    if !super::opencode::is_bridge(Some(token)).await? {
+fn bridge_catalogue(app: &App, token: &Value) -> AppResult<Value> {
+    if !super::opencode::is_bridge(&app.config, Some(token)) {
         return Err(refused("Invalid OpenCode bridge identity"));
     }
     let caller = Caller::opencode_bridge();
-    let listed: Vec<_> = tools
+    let listed: Vec<_> = app
+        .mcp_tools
         .listed(Some(&caller))
         .map(|tool| tool.descriptor(Some(&caller)))
         .collect();
@@ -449,11 +455,11 @@ fn failed(id: &Value, message: &str) -> String {
 
 /// What the agent sees of a failed request: the message of one it caused,
 /// or "Server Error" for a fault, which is reported.
-fn shown(error: laravel::Error) -> String {
-    if error.status().is_client_error() {
-        error.to_string()
+fn shown(error: AppError) -> String {
+    if error.status_code().is_client_error() {
+        error.client_message()
     } else {
-        laravel::report(error);
+        tracing::error!(%error, "MCP socket request failed");
         "Server Error".to_owned()
     }
 }
@@ -504,7 +510,7 @@ async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(
 
 /// An external MCP server's headers, endpoint or command, for a helper
 /// running inside an agent's harness.
-async fn helper_op(op: &str, request: &Request) -> laravel::Result<Value> {
+async fn helper_op(app: &App, op: &str, request: &Request) -> AppResult<Value> {
     use super::external::service::{self, HelperCaller};
     let server = request
         .server
@@ -520,5 +526,5 @@ async fn helper_op(op: &str, request: &Request) -> laravel::Result<Value> {
             ));
         }
     };
-    service::helper_op(op, server, request.rejected.as_deref(), caller).await
+    service::helper_op(app, op, server, request.rejected.as_deref(), caller).await
 }

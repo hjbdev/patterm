@@ -5,57 +5,64 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::{PeerCaller, Peers, actions, hosts};
+use super::{PeerCaller, actions, hosts};
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 use crate::time::now_iso;
 
 /// Runs one request from `caller`, a host authenticated by its link.
 pub async fn dispatch(
-    peers: &Peers,
+    app: &App,
     caller: &PeerCaller,
     method: &str,
     params: Value,
-) -> laravel::Result<Value> {
+) -> AppResult<Value> {
     match method {
         // Management plane.
         "peer.ping" => {
-            let me = hosts::identity().await?;
+            let me = hosts::identity(&app.db).await?;
             Ok(json!({ "host_id": me.host_id, "name": me.name, "at": now_iso() }))
         }
-        "projects.list" => Ok(serde_json::to_value(super::projects::projects().await?)?),
-        "projects.link" => actions::serve_link(peers, caller, params).await,
-        "projects.unlink" => actions::serve_unlink(peers, caller, params).await,
+        "projects.list" => Ok(serde_json::to_value(
+            super::projects::projects(&app.db).await?,
+        )?),
+        "projects.link" => actions::serve_link(app, caller, params).await,
+        "projects.unlink" => actions::serve_unlink(app, caller, params).await,
         // Agent plane.
-        "agents.read" => crate::cross_host::serve_read(caller, params).await,
-        "agents.routine" => crate::cross_host::serve_routine(caller, params).await,
-        "agents.message" => crate::cross_host::receive(caller, params).await,
+        "agents.read" => crate::cross_host::serve_read(app, caller, params).await,
+        "agents.routine" => crate::cross_host::serve_routine(app, caller, params).await,
+        "agents.message" => crate::cross_host::receive(app, caller, params).await,
         // Owner UI plane (Part B).
-        "client.api" => crate::relay::serve::api(peers, caller, params).await,
-        "client.socket" => crate::relay::serve::socket(peers, caller, params).await,
-        "client.upload" => crate::relay::serve::upload(params).await,
-        "client.conversation" => crate::relay::serve::conversation(peers, caller, params).await,
-        "workbench.read" => crate::relay::workbench::serve_read(params).await,
-        "bots.read" => crate::relay::serve::bots().await,
+        "client.api" => crate::relay::serve::api(app, caller, params).await,
+        "client.socket" => crate::relay::serve::socket(app, caller, params).await,
+        "client.upload" => crate::relay::serve::upload(app, params).await,
+        "client.conversation" => crate::relay::serve::conversation(app, caller, params).await,
+        "workbench.read" => crate::relay::workbench::serve_read(app, params).await,
+        "bots.read" => crate::relay::serve::bots(app).await,
         "notifications.state" => Ok(serde_json::to_value(
             patterm_protocol::notifications::NotificationState {
-                unread: crate::notifications::unread().await?,
+                unread: crate::notifications::unread(&app.db).await?,
             },
         )?),
         "notifications.list" => {
             let query = read::<patterm_protocol::notifications::NotificationListQuery>(params)?;
             Ok(serde_json::to_value(
-                crate::notifications::list(&query).await?,
+                crate::notifications::list(&app.db, &query).await?,
             )?)
         }
         "notifications.read" => {
             let input = read::<patterm_protocol::notifications::NotificationRead>(params)?;
             let ids = crate::notifications::checked_ids(input.ids.as_deref())?;
-            let updated = crate::notifications::mark_read(crate::notifications::Selection {
-                ids,
-                process_id: input.process_id.as_deref(),
-                session_id: input.session_id.as_deref(),
-                all: input.all.unwrap_or(false),
-                ..crate::notifications::Selection::default()
-            })
+            let updated = crate::notifications::mark_read(
+                app,
+                crate::notifications::Selection {
+                    ids,
+                    process_id: input.process_id.as_deref(),
+                    session_id: input.session_id.as_deref(),
+                    all: input.all.unwrap_or(false),
+                    ..crate::notifications::Selection::default()
+                },
+            )
             .await?;
             Ok(serde_json::to_value(
                 patterm_protocol::notifications::NotificationsUpdated { updated },
@@ -64,45 +71,48 @@ pub async fn dispatch(
         "notifications.resolve" => {
             let input = read::<patterm_protocol::notifications::NotificationResolve>(params)?;
             let ids = crate::notifications::checked_ids(input.ids.as_deref())?;
-            let updated = crate::notifications::resolve(crate::notifications::Selection {
-                ids,
-                process_id: input.process_id.as_deref(),
-                ..crate::notifications::Selection::default()
-            })
+            let updated = crate::notifications::resolve(
+                app,
+                crate::notifications::Selection {
+                    ids,
+                    process_id: input.process_id.as_deref(),
+                    ..crate::notifications::Selection::default()
+                },
+            )
             .await?;
             Ok(serde_json::to_value(
                 patterm_protocol::notifications::NotificationsUpdated { updated },
             )?)
         }
-        _ => Err(laravel::abort_with(
+        _ => Err(AppError::http(
             StatusCode::FORBIDDEN,
             format!("Unknown peer method: {method}"),
         )),
     }
 }
 
-fn read<T: serde::de::DeserializeOwned>(params: Value) -> laravel::Result<T> {
+fn read<T: serde::de::DeserializeOwned>(params: Value) -> AppResult<T> {
     serde_json::from_value(params).map_err(|error| {
-        laravel::abort_with(StatusCode::BAD_REQUEST, format!("Invalid request: {error}"))
+        AppError::http(StatusCode::BAD_REQUEST, format!("Invalid request: {error}"))
     })
 }
 
 /// Handles one event from an installed link's `generation`; it takes
 /// effect only while that generation is current.
 pub async fn event(
-    peers: &Peers,
+    app: &App,
     host_id: &str,
     generation: u64,
     event: &str,
     payload: Option<Value>,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
     match event {
         "peer.unpaired" | "peer.renamed" => {
-            actions::event(peers, host_id, generation, event, payload).await
+            actions::event(app, host_id, generation, event, payload).await
         }
         "notifications.changed" => {
-            crate::relay::notifications::changed(peers, host_id, generation, payload).await
+            crate::relay::notifications::changed(app, host_id, generation, payload).await
         }
-        _ => crate::relay::event(peers, host_id, generation, event, payload).await,
+        _ => crate::relay::event(app, host_id, generation, event, payload).await,
     }
 }

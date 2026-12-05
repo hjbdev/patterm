@@ -6,10 +6,8 @@
 //! that asked, through `spawn_agent`.
 
 use std::path::Path;
-use std::sync::Arc;
 
-use laravel::db;
-use laravel::http::StatusCode;
+use axum::http::StatusCode;
 use patterm_protocol::conversation::DeliveryStatus;
 use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::history::HistoryResumed;
@@ -17,9 +15,9 @@ use patterm_protocol::history::HistoryResumed;
 use super::Agents;
 use super::launch::Resume;
 use super::start::{self, Request};
-use crate::database::APP_READ;
-use crate::history::HistoryService;
-use crate::terminals::Terminals;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 
 /// What a caller asked to resume.
 #[derive(Clone, Debug)]
@@ -36,15 +34,15 @@ pub struct Conversation {
     pub replace_process_id: Option<String>,
 }
 
-pub async fn resume(input: Conversation) -> laravel::Result<HistoryResumed> {
-    let conversation = laravel::resolve::<HistoryService>()
-        .await?
+pub async fn resume(app: &App, input: Conversation) -> AppResult<HistoryResumed> {
+    let conversation = app
+        .history
         .get()?
         .history
         .reader()
         .find_conversation(&input.conversation_id)
         .await
-        .map_err(|error| laravel::Error::msg(error.to_string()))?
+        .map_err(|error| AppError::msg(error.to_string()))?
         .ok_or_else(|| refused(format!("unknown conversation: {}", input.conversation_id)))?;
     if conversation.project_id.as_deref() != Some(input.project_id.as_str()) {
         return Err(refused(
@@ -64,7 +62,7 @@ pub async fn resume(input: Conversation) -> laravel::Result<HistoryResumed> {
         .filter(|resume_id| !resume_id.is_empty())
         .ok_or_else(|| refused("conversation has no provider resume ID"))?
         .to_owned();
-    if let Some(running) = running(&conversation.provider, &resume_id).await? {
+    if let Some(running) = running(&app.db, &conversation.provider, &resume_id).await? {
         return Err(refused(format!(
             "conversation already has a running Patterm agent: {running}"
         )));
@@ -75,15 +73,19 @@ pub async fn resume(input: Conversation) -> laravel::Result<HistoryResumed> {
     // final check, which refuses to close a tab that gained work.
     let decided_at = crate::time::now_iso();
     let replace = match input.replace_process_id.as_deref() {
-        Some(process_id) if replaceable(process_id, &input.project_id, &decided_at).await? => {
+        Some(process_id) if replaceable(app, process_id, &input.project_id, &decided_at).await? => {
             Some(process_id.to_owned())
         }
         _ => None,
     };
-    let recorded =
-        super::restart::live_worktree(conversation.worktree_id.as_deref(), &input.project_id)
-            .await?;
+    let recorded = super::restart::live_worktree(
+        &app.db,
+        conversation.worktree_id.as_deref(),
+        &input.project_id,
+    )
+    .await?;
     let cwd = resolve_cwd(
+        &app.db,
         conversation.cwd.as_deref(),
         recorded.as_deref(),
         &input.project_id,
@@ -92,6 +94,7 @@ pub async fn resume(input: Conversation) -> laravel::Result<HistoryResumed> {
     // A session that moved after it was linked (OpenCode's `session_move`)
     // is linked to the registered worktree it is in now, or to none.
     let worktree_id = super::restart::worktree_for_directory(
+        &app.db,
         &input.project_id,
         conversation.worktree_id.as_deref(),
         Path::new(&cwd),
@@ -110,39 +113,43 @@ pub async fn resume(input: Conversation) -> laravel::Result<HistoryResumed> {
                 .filter(|title| !title.is_empty())
         })
         .map(str::to_owned);
-    let launched = start::start(Request {
-        harness: Some(harness),
-        project_id: input.project_id.clone(),
-        worktree_id,
-        cwd: Some(cwd),
-        actor_id: input.actor_id,
-        parent_process_id: input.parent_process_id.clone(),
-        session_role: if input.parent_process_id.is_some() {
-            "child"
-        } else {
-            "orchestrator"
-        }
-        .to_owned(),
-        name,
-        initial_prompt: input.initial_prompt,
-        resume: Some(Resume {
-            resume_id,
-            source_session_id: None,
-            reconnect_mcp: false,
-            restore_saved_settings: false,
-        }),
-        ..Request::default()
-    })
+    let launched = start::start(
+        app,
+        Request {
+            harness: Some(harness),
+            project_id: input.project_id.clone(),
+            worktree_id,
+            cwd: Some(cwd),
+            actor_id: input.actor_id,
+            parent_process_id: input.parent_process_id.clone(),
+            session_role: if input.parent_process_id.is_some() {
+                "child"
+            } else {
+                "orchestrator"
+            }
+            .to_owned(),
+            name,
+            initial_prompt: input.initial_prompt,
+            resume: Some(Resume {
+                resume_id,
+                source_session_id: None,
+                reconnect_mcp: false,
+                restore_saved_settings: false,
+            }),
+            ..Request::default()
+        },
+    )
     .await?;
     let replaced_process_id = match &replace {
         Some(process_id) => {
+            let app = app.clone();
             let process_id = process_id.clone();
             let since = decided_at.clone();
             // Service-owned: a browser disconnect must not strand the old tab
             // between the host's stop and its rows. Dropping the await
             // detaches the task, which keeps the admission chain to the end.
-            match laravel::task::spawn(
-                async move { close_if_still_empty(&process_id, &since).await },
+            match tokio::spawn(
+                async move { close_if_still_empty(&app, &process_id, &since).await },
             )
             .await
             {
@@ -168,27 +175,13 @@ pub async fn resume(input: Conversation) -> laravel::Result<HistoryResumed> {
 /// prompt admission takes. A prompt that starts during the new CLI's launch
 /// either finishes admission before this check, so the tab stays, or waits
 /// until the close and is refused rather than stopped mid-turn.
-async fn close_if_still_empty(process_id: &str, since: &str) -> Option<String> {
-    let agents: Arc<Agents> = match laravel::resolve::<Agents>().await {
-        Ok(agents) => agents.into(),
-        Err(error) => {
-            tracing::warn!(%error, process = process_id, "the replaced agent could not be checked");
-            return None;
-        }
-    };
-    let chain = agents.send_chain(process_id);
+async fn close_if_still_empty(app: &App, process_id: &str, since: &str) -> Option<String> {
+    let chain = app.agents.send_chain(process_id);
     let _admission = chain.lock().await;
-    if !still_empty(&agents, process_id, since).await {
+    if !still_empty(&app.agents, Some(app), process_id, since).await {
         return None;
     }
-    let terminals = match laravel::resolve::<Terminals>().await {
-        Ok(terminals) => terminals,
-        Err(error) => {
-            tracing::warn!(%error, process = process_id, "the replaced agent could not be closed");
-            return None;
-        }
-    };
-    match crate::processes::close(&terminals, process_id).await {
+    match crate::processes::close(app, process_id).await {
         Ok(_) => Some(process_id.to_owned()),
         Err(error) => {
             // The new conversation is open; leaving the old tab beside it is
@@ -200,27 +193,27 @@ async fn close_if_still_empty(process_id: &str, since: &str) -> Option<String> {
 }
 
 /// The running process already holding a native conversation, if any.
-async fn running(harness: &str, resume_id: &str) -> laravel::Result<Option<String>> {
-    db::connection(APP_READ)?
-        .query(
-            "select processes.id
-             from sessions join processes on processes.id = sessions.process_id
-             where sessions.harness = ? and sessions.resume_id = ? and processes.status = 'running'
-             order by sessions.started_at desc limit 1",
-        )
-        .bind(harness)
-        .bind(resume_id)
-        .scalar()
-        .await
+async fn running(db: &Database, harness: &str, resume_id: &str) -> AppResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "select processes.id
+         from sessions join processes on processes.id = sessions.process_id
+         where sessions.harness = ? and sessions.resume_id = ? and processes.status = 'running'
+         order by sessions.started_at desc limit 1",
+    )
+    .bind(harness)
+    .bind(resume_id)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 /// The conversation's recorded directory, else its worktree's, else the
 /// project's.
 async fn resolve_cwd(
+    db: &Database,
     recorded_cwd: Option<&str>,
     worktree_path: Option<&str>,
     project_id: &str,
-) -> laravel::Result<String> {
+) -> AppResult<String> {
     if let Some(cwd) = recorded_cwd.filter(|cwd| !cwd.trim().is_empty()) {
         let cwd = cwd.trim();
         if !Path::new(cwd).is_dir() {
@@ -233,10 +226,9 @@ async fn resolve_cwd(
     if let Some(path) = worktree_path.filter(|path| Path::new(path).is_dir()) {
         return Ok(path.to_owned());
     }
-    let path: Option<String> = db::connection(APP_READ)?
-        .query("select path from projects where id = ?")
+    let path: Option<String> = sqlx::query_scalar("select path from projects where id = ?")
         .bind(project_id)
-        .scalar()
+        .fetch_optional(db.read())
         .await?;
     let unavailable = path.clone().unwrap_or_else(|| project_id.to_owned());
     match path.filter(|path| Path::new(path).is_dir()) {
@@ -249,52 +241,60 @@ async fn resolve_cwd(
 
 /// Only a running, empty agent session in the same project is replaced.
 /// Anything else stays open beside the resumed conversation.
-async fn replaceable(process_id: &str, project_id: &str, since: &str) -> laravel::Result<bool> {
-    let row: Option<i64> = db::connection(APP_READ)?
-        .query(
-            "select 1 from sessions
-             join processes on processes.id = sessions.process_id
-             where sessions.process_id = ? and sessions.project_id = ? and processes.status = 'running'",
-        )
-        .bind(process_id)
-        .bind(project_id)
-        .scalar()
-        .await?;
+async fn replaceable(
+    app: &App,
+    process_id: &str,
+    project_id: &str,
+    since: &str,
+) -> AppResult<bool> {
+    let row: Option<i64> = sqlx::query_scalar(
+        "select 1 from sessions
+         join processes on processes.id = sessions.process_id
+         where sessions.process_id = ? and sessions.project_id = ? and processes.status = 'running'",
+    )
+    .bind(process_id)
+    .bind(project_id)
+    .fetch_optional(app.db.read())
+    .await?;
     if row.is_none() {
         return Ok(false);
     }
-    let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
     // Decided with prompt admission held, so a send already in flight is
     // visible rather than racing the launch.
-    let chain = agents.send_chain(process_id);
+    let chain = app.agents.send_chain(process_id);
     let _admission = chain.lock().await;
-    Ok(still_empty(&agents, process_id, since).await)
+    Ok(still_empty(&app.agents, Some(app), process_id, since).await)
 }
 
 /// Whether the tab has gained work since `since`, or can't be verified as
 /// empty. Any doubt keeps both tabs.
-async fn still_empty(agents: &Agents, process_id: &str, since: &str) -> bool {
+async fn still_empty(
+    agents: &Agents,
+    app: Option<&App>,
+    process_id: &str,
+    since: &str,
+) -> bool {
     // A hibernated tab's snapshot may be a restored placeholder with no
     // transcript; waking it is not something a replacement may decide.
     if agents.is_hibernated(process_id) {
         return false;
     }
-    if !matches!(agents.prompt_pending(process_id).await, Ok(false)) {
+    let Some(app) = app else {
+        return false;
+    };
+    if !matches!(agents.prompt_pending(&app.db, process_id).await, Ok(false)) {
         return false;
     }
-    let activity: Option<String> = match db::connection(APP_READ) {
-        Ok(connection) => connection
-            .query("select activity from processes where id = ?")
-            .bind(process_id)
-            .scalar()
-            .await
-            .unwrap_or(None),
-        Err(_) => return false,
-    };
+    let activity: Option<String> = sqlx::query_scalar("select activity from processes where id = ?")
+        .bind(process_id)
+        .fetch_optional(app.db.read())
+        .await
+        .ok()
+        .flatten();
     if !matches!(activity.as_deref(), Some("idle" | "error")) {
         return false;
     }
-    let Ok(conversation) = agents.conversation(process_id).await else {
+    let Ok(conversation) = agents.conversation(app, process_id).await else {
         return false;
     };
     let snapshot = conversation.snapshot;
@@ -309,24 +309,20 @@ async fn still_empty(agents: &Agents, process_id: &str, since: &str) -> bool {
     }
     // A prompt admitted while the new CLI started may not have reached the
     // snapshot yet; its reservation is the earlier signal.
-    let submitted: Option<i64> = match db::connection(APP_READ) {
-        Ok(connection) => connection
-            .query(
-                "select 1 from integrated_submissions
-                 where process_id = ? and created_at >= ? limit 1",
-            )
-            .bind(process_id)
-            .bind(since)
-            .scalar()
-            .await
-            .unwrap_or(Some(1)),
-        Err(_) => return false,
-    };
+    let submitted: Option<i64> = sqlx::query_scalar(
+        "select 1 from integrated_submissions
+         where process_id = ? and created_at >= ? limit 1",
+    )
+    .bind(process_id)
+    .bind(since)
+    .fetch_optional(app.db.read())
+    .await
+    .unwrap_or(Some(1));
     submitted.is_none()
 }
 
-fn refused(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::CONFLICT, message.into())
+fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::CONFLICT, message.into())
 }
 
 #[cfg(test)]
@@ -338,6 +334,6 @@ mod tests {
         let agents = Agents::default();
         agents.restore_hibernated("session_old", "process_old", "codex");
         assert!(agents.is_hibernated("process_old"));
-        assert!(!still_empty(&agents, "process_old", "2099-01-01T00:00:00.000Z").await);
+        assert!(!still_empty(&agents, None, "process_old", "2099-01-01T00:00:00.000Z").await);
     }
 }

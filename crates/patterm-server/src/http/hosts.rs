@@ -2,106 +2,112 @@
 //! each paired host. They replace the TypeScript server's hidden `hosts_*`
 //! tools, and never relay to another host's owner plane.
 
-use laravel::container::Inject;
-use laravel::http::Json;
-use laravel::routing::{Params, Router};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
 use patterm_protocol::hosts::{
     HostOverview, HostProjects, LinkProject, PairHost, PairingCode, ProjectLink, RenameHost,
     ShowAgents,
 };
 
 use super::ApiJson;
-use crate::pairing::{Peers, actions, hosts};
+use crate::app::App;
+use crate::error::{AppError, AppResult};
+use crate::pairing::{actions, hosts};
 
-pub fn routes(route: &mut Router) {
-    route.get("/hosts", overview);
-    route.put("/hosts/name", rename);
-    route.post("/hosts/pair", pair);
-    route.post("/hosts/pairing-code", create_code);
-    route.delete("/hosts/pairing-code", cancel_code);
-    route.delete("/hosts/peers/{host}", unpair);
-    route.put("/hosts/peers/{host}/show-agents", show_agents);
-    route.get("/hosts/peers/{host}/projects", projects);
-    route.post("/hosts/peers/{host}/links", link);
-    route.delete("/hosts/peers/{host}/links/{project}", unlink);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/hosts", get(overview))
+        .route("/api/hosts/name", put(rename))
+        .route("/api/hosts/pair", post(pair))
+        .route(
+            "/api/hosts/pairing-code",
+            post(create_code).delete(cancel_code),
+        )
+        .route("/api/hosts/peers/{host}", delete(unpair))
+        .route("/api/hosts/peers/{host}/show-agents", put(show_agents))
+        .route("/api/hosts/peers/{host}/projects", get(projects))
+        .route("/api/hosts/peers/{host}/links", post(link))
+        .route("/api/hosts/peers/{host}/links/{project}", delete(unlink))
 }
 
 /// A host ID from the path, which must look like one.
-fn host_id(value: &str) -> laravel::Result<&str> {
+fn host_id(value: &str) -> AppResult<&str> {
     if hosts::valid_host_id(value) {
         Ok(value)
     } else {
-        Err(laravel::abort_with(
-            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        Err(AppError::http(
+            StatusCode::UNPROCESSABLE_ENTITY,
             "Invalid host ID",
         ))
     }
 }
 
-async fn overview(peers: Inject<Peers>) -> laravel::Result<Json<HostOverview>> {
-    Ok(Json(actions::overview(&peers).await?))
+async fn overview(State(app): State<App>) -> AppResult<Json<HostOverview>> {
+    Ok(Json(actions::overview(&app).await?))
 }
 
 async fn rename(
-    peers: Inject<Peers>,
+    State(app): State<App>,
     ApiJson(input): ApiJson<RenameHost>,
-) -> laravel::Result<Json<HostOverview>> {
-    Ok(Json(actions::rename(&peers, &input.name).await?))
+) -> AppResult<Json<HostOverview>> {
+    Ok(Json(actions::rename(&app, &input.name).await?))
 }
 
 async fn pair(
-    peers: Inject<Peers>,
+    State(app): State<App>,
     ApiJson(input): ApiJson<PairHost>,
-) -> laravel::Result<Json<HostOverview>> {
-    Ok(Json(actions::pair(&peers, input).await?))
+) -> AppResult<Json<HostOverview>> {
+    Ok(Json(actions::pair(&app, input).await?))
 }
 
-async fn create_code(peers: Inject<Peers>) -> laravel::Result<Json<PairingCode>> {
-    Ok(Json(actions::create_pairing_code(&peers).await?))
+async fn create_code(State(app): State<App>) -> AppResult<Json<PairingCode>> {
+    Ok(Json(actions::create_pairing_code(&app).await?))
 }
 
-async fn cancel_code(peers: Inject<Peers>) -> laravel::Result<Json<serde_json::Value>> {
-    actions::cancel_pairing_code(&peers);
+async fn cancel_code(State(app): State<App>) -> AppResult<Json<serde_json::Value>> {
+    actions::cancel_pairing_code(&app.peers);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn unpair(
-    peers: Inject<Peers>,
-    Params(host): Params<String>,
-) -> laravel::Result<Json<HostOverview>> {
-    Ok(Json(actions::unpair(&peers, host_id(&host)?).await?))
+    State(app): State<App>,
+    Path(host): Path<String>,
+) -> AppResult<Json<HostOverview>> {
+    Ok(Json(actions::unpair(&app, host_id(&host)?).await?))
 }
 
 async fn show_agents(
-    peers: Inject<Peers>,
-    Params(host): Params<String>,
+    State(app): State<App>,
+    Path(host): Path<String>,
     ApiJson(input): ApiJson<ShowAgents>,
-) -> laravel::Result<Json<HostOverview>> {
+) -> AppResult<Json<HostOverview>> {
     Ok(Json(
-        actions::set_show_agents(&peers, host_id(&host)?, input.show_agents).await?,
+        actions::set_show_agents(&app, host_id(&host)?, input.show_agents).await?,
     ))
 }
 
 async fn projects(
-    peers: Inject<Peers>,
-    Params(host): Params<String>,
-) -> laravel::Result<Json<HostProjects>> {
-    Ok(Json(actions::host_projects(&peers, host_id(&host)?).await?))
+    State(app): State<App>,
+    Path(host): Path<String>,
+) -> AppResult<Json<HostProjects>> {
+    Ok(Json(actions::host_projects(&app, host_id(&host)?).await?))
 }
 
 async fn link(
-    peers: Inject<Peers>,
-    Params(host): Params<String>,
+    State(app): State<App>,
+    Path(host): Path<String>,
     ApiJson(input): ApiJson<LinkProject>,
-) -> laravel::Result<Json<Vec<ProjectLink>>> {
-    Ok(Json(actions::link(&peers, host_id(&host)?, input).await?))
+) -> AppResult<Json<Vec<ProjectLink>>> {
+    Ok(Json(actions::link(&app, host_id(&host)?, input).await?))
 }
 
 async fn unlink(
-    peers: Inject<Peers>,
-    Params((host, project)): Params<(String, String)>,
-) -> laravel::Result<Json<Vec<ProjectLink>>> {
+    State(app): State<App>,
+    Path((host, project)): Path<(String, String)>,
+) -> AppResult<Json<Vec<ProjectLink>>> {
     Ok(Json(
-        actions::unlink(&peers, host_id(&host)?, &project).await?,
+        actions::unlink(&app, host_id(&host)?, &project).await?,
     ))
 }

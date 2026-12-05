@@ -4,8 +4,11 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
+
+use crate::error::AppError;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_OUTPUT: usize = 32 * 1024 * 1024;
@@ -25,12 +28,12 @@ pub enum GitError {
 
 impl GitError {
     /// As an API error: Git's refusal is the request's fault.
-    pub fn into_http(self) -> laravel::Error {
+    pub fn into_http(self) -> AppError {
         let status = match self {
-            Self::Failed { .. } => laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
-            _ => laravel::http::StatusCode::SERVICE_UNAVAILABLE,
+            Self::Failed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
         };
-        laravel::abort_with(status, self.to_string())
+        AppError::http(status, self.to_string())
     }
 }
 

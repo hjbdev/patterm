@@ -17,16 +17,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context as _, bail, ensure};
-use laravel::db::sqlx::sqlite::SqliteConnection;
-use laravel::db::sqlx::{self, Connection as _};
+use sqlx::sqlite::SqliteConnection;
+use sqlx::{self, Connection as _};
 use patterm_staging::{phase_path, read_phase, rename_no_replace, sidecar, write_phase};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use snapshot::{Identity, Snapshot, directory, metadata};
 use swap::{LOCK_NAME, SourceLock, Swap};
 
-use crate::access::ServerAccess;
-use crate::config::ServerConfig;
 use crate::secrets::vault::Vault;
 use report::Report;
 
@@ -655,14 +653,10 @@ async fn stage(
         .with_context(|| format!("opening {} read-only", source_db.display()))?;
 
     // The Rust schema, by the server's own migrations.
-    let application = staging_application(partial)?;
-    application
-        .boot()
+    let db = crate::database::Database::open(&partial.join("app.db"))
         .await
-        .map_err(|error| anyhow::anyhow!("booting the staging application: {error:#}"))?;
-    let migrations = crate::database::migrations();
-    application
-        .scope(async || crate::database::migrate(&migrations).await)
+        .map_err(|error| anyhow::anyhow!("opening the staged app.db: {error:#}"))?;
+    db.migrate()
         .await
         .map_err(|error| anyhow::anyhow!("migrating the staged app.db: {error:#}"))?;
 
@@ -696,15 +690,10 @@ async fn stage(
     import
         .seal_discord_tokens(&source.join("discord-tokens.json"))
         .await?;
-    let artifacts = application
-        .scope(async || crate::search::rebuild_index_in_batches(SEARCH_BATCH).await)
+    let artifacts = crate::search::rebuild_index_in_batches(&db, SEARCH_BATCH)
         .await
         .map_err(|error| anyhow::anyhow!("rebuilding app search: {error:#}"))?;
-    application
-        .resolve::<laravel::db::DatabaseManager>()
-        .await
-        .shutdown()
-        .await;
+    db.close().await;
     import.verify(plan).await?;
     if import.report.checks.search_artifacts != artifacts as u64 {
         bail!(
@@ -775,31 +764,6 @@ async fn staged_known_values(partial: &Path, vault: &Vault) -> anyhow::Result<Ve
     .await?;
     connection.close().await?;
     Ok(crate::secrets::known_values_from(vault, rows))
-}
-
-/// A Laravel application on the staging directory: its migrations and its
-/// search rebuild are the server's own. Nothing listens.
-fn staging_application(partial: &Path) -> anyhow::Result<laravel::Application> {
-    let config = ServerConfig {
-        data_dir: partial.to_owned(),
-        port: 1,
-        public_origin: "http://127.0.0.1:1".into(),
-        owner_login: None,
-        renderer_dir: partial.join("renderer"),
-        listen: Vec::new(),
-        host_binary: std::env::current_exe()?.with_file_name("patterm-host"),
-        origin_from_env: false,
-        supervised: false,
-        app_root: partial.to_owned(),
-        browser_idle_retire: None,
-        // The staging app never runs a server, so never touches Serve.
-        service_data_dir: false,
-        mcp_binary: std::env::current_exe()?.with_file_name("patterm-mcp"),
-        // The staging app never starts history; keep it away from the owner's.
-        history_home: crate::history::HistoryHome::Isolated(partial.join("history-home")),
-    };
-    let access = ServerAccess::load(partial)?;
-    Ok(crate::configure(config, access).create())
 }
 
 /// `YYYYMMDD-HHMMSS` in UTC, from the server's ISO time.

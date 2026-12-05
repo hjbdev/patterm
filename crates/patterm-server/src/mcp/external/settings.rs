@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
-use laravel::time::Timestamp;
+use jiff::Timestamp;
 use patterm_mcp_client::{ConnectOptions, Error, SignInStatus, Via, probe};
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::mcp_servers::{
@@ -15,29 +15,32 @@ use patterm_protocol::mcp_servers::{
 
 use super::import::{self, Sources};
 use super::servers;
-use super::service::External;
-use crate::events::DataChanged;
-use crate::mcp::Tools;
+use crate::app::App;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 use crate::mcp::permissions::PATTERM_SERVER;
 
 /// A client error as the API shows it: an unknown server is a 404, the
 /// rest are the person's to fix.
-fn shown(error: Error) -> laravel::Error {
+fn shown(error: Error) -> AppError {
     let status = match error {
         Error::UnknownServer(_) => StatusCode::NOT_FOUND,
         Error::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::UNPROCESSABLE_ENTITY,
     };
-    laravel::abort_with(status, error.to_string())
+    AppError::http(status, error.to_string())
 }
 
-async fn changed() -> laravel::Result<()> {
-    crate::mcp::code_mode::refresh_execute_description().await?;
-    DataChanged {
-        topics: vec![ChangeTopic::McpServers],
-    }
-    .dispatch()
-    .await
+async fn changed(app: &App) -> AppResult<()> {
+    crate::mcp::code_mode::refresh_execute_description(app).await?;
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: vec![ChangeTopic::McpServers],
+        },
+    )
+    .await;
+    Ok(())
 }
 
 fn sign_in_state(status: SignInStatus) -> McpSignInState {
@@ -56,10 +59,11 @@ fn sign_in_state(status: SignInStatus) -> McpSignInState {
 }
 
 async fn view(
+    app: &App,
     row: &servers::Row,
     counts: &BTreeMap<String, u32>,
-) -> laravel::Result<McpServerView> {
-    let external = External::resolve().await?;
+) -> AppResult<McpServerView> {
+    let external = app.external.get()?;
     let sign_in = if row.signs_in() {
         Some(sign_in_state(
             external.oauth.status(&row.id).await.map_err(shown)?,
@@ -70,11 +74,11 @@ async fn view(
     Ok(row.view(sign_in, counts.get(&row.id).copied().unwrap_or(0)))
 }
 
-pub async fn list() -> laravel::Result<McpServerList> {
-    let counts = servers::policy_counts().await?;
+pub async fn list(app: &App) -> AppResult<McpServerList> {
+    let counts = servers::policy_counts(&app.db).await?;
     let mut views = Vec::new();
-    for row in servers::list().await? {
-        views.push(view(&row, &counts).await?);
+    for row in servers::list(app).await? {
+        views.push(view(app, &row, &counts).await?);
     }
     Ok(McpServerList {
         servers: views,
@@ -84,13 +88,13 @@ pub async fn list() -> laravel::Result<McpServerList> {
     })
 }
 
-pub async fn save(input: SaveMcpServer) -> laravel::Result<McpServerView> {
-    let external = External::resolve().await?;
+pub async fn save(app: &App, input: SaveMcpServer) -> AppResult<McpServerView> {
+    let external = app.external.get()?;
     // An edit can drop the server's credentials; doing it between token
     // writes keeps an old endpoint's refresh from landing afterwards.
     let (row, reset) = match input.id.clone() {
-        Some(id) => external.tokens.exclusive(&id, servers::save(input)).await?,
-        None => servers::save(input).await?,
+        Some(id) => external.tokens.exclusive(&id, servers::save(app, input)).await?,
+        None => servers::save(app, input).await?,
     };
     // A changed endpoint drops its credentials; drop a sign-in in progress
     // too.
@@ -98,37 +102,37 @@ pub async fn save(input: SaveMcpServer) -> laravel::Result<McpServerView> {
         external.oauth.cancel(&row.id);
     }
     external.hub.invalidate(&row.id);
-    changed().await?;
-    view(&row, &servers::policy_counts().await?).await
+    changed(app).await?;
+    view(app, &row, &servers::policy_counts(&app.db).await?).await
 }
 
-pub async fn delete(id: &str) -> laravel::Result<McpServerDeleted> {
-    let external = External::resolve().await?;
+pub async fn delete(app: &App, id: &str) -> AppResult<McpServerDeleted> {
+    let external = app.external.get()?;
     external.oauth.cancel(id);
     external.hub.invalidate(id);
-    let deleted = servers::delete(id).await?;
-    changed().await?;
+    let deleted = servers::delete(&app.db, id).await?;
+    changed(app).await?;
     Ok(McpServerDeleted { deleted })
 }
 
-pub async fn import_all() -> laravel::Result<McpImportResult> {
+pub async fn import_all(app: &App) -> AppResult<McpImportResult> {
     let sources = Sources::current().ok_or_else(|| {
-        laravel::abort_with(
+        AppError::http(
             StatusCode::UNPROCESSABLE_ENTITY,
             "No home directory to import from",
         )
     })?;
-    let result = import::import(&sources).await?;
+    let result = import::import(app, &sources).await?;
     if !result.added.is_empty() {
-        changed().await?;
+        changed(app).await?;
     }
     Ok(result)
 }
 
 /// Connects on its own, enabled or not, and lists the tools.
-pub async fn test(id: &str) -> laravel::Result<McpTestResult> {
-    let external = External::resolve().await?;
-    let row = servers::get(id).await?;
+pub async fn test(app: &App, id: &str) -> AppResult<McpTestResult> {
+    let external = app.external.get()?;
+    let row = servers::get(app, id).await?;
     Ok(
         match probe(&row.config(), &external.tokens, &ConnectOptions::default()).await {
             Ok(tools) => McpTestResult {
@@ -145,14 +149,14 @@ pub async fn test(id: &str) -> laravel::Result<McpTestResult> {
     )
 }
 
-pub async fn start_sign_in(id: &str, via: McpSignInVia) -> laravel::Result<McpSignInStart> {
-    let external = External::resolve().await?;
+pub async fn start_sign_in(app: &App, id: &str, via: McpSignInVia) -> AppResult<McpSignInStart> {
+    let external = app.external.get()?;
     let via = match via {
         McpSignInVia::Auto => Via::Auto,
         McpSignInVia::Loopback => Via::Loopback,
     };
     let started = external.oauth.start(id, via).await.map_err(shown)?;
-    changed().await?;
+    changed(app).await?;
     Ok(McpSignInStart {
         server_id: started.server_id,
         authorization_url: Some(started.authorization_url),
@@ -162,21 +166,21 @@ pub async fn start_sign_in(id: &str, via: McpSignInVia) -> laravel::Result<McpSi
     })
 }
 
-pub async fn cancel_sign_in(id: &str) -> laravel::Result<()> {
-    External::resolve().await?.oauth.cancel(id);
-    changed().await
+pub async fn cancel_sign_in(app: &App, id: &str) -> AppResult<()> {
+    app.external.get()?.oauth.cancel(id);
+    changed(app).await
 }
 
-pub async fn sign_out(id: &str) -> laravel::Result<()> {
-    let external = External::resolve().await?;
+pub async fn sign_out(app: &App, id: &str) -> AppResult<()> {
+    let external = app.external.get()?;
     external.hub.invalidate(id);
     external.oauth.sign_out(id).await.map_err(shown)?;
-    changed().await
+    changed(app).await
 }
 
 /// Finishes a sign-in from the address its redirect landed on.
-pub async fn complete_sign_in(url: &str) -> laravel::Result<McpSignedIn> {
-    let external = External::resolve().await?;
+pub async fn complete_sign_in(app: &App, url: &str) -> AppResult<McpSignedIn> {
+    let external = app.external.get()?;
     let signed_in = external.oauth.complete(url).await.map_err(shown)?;
     external.hub.invalidate(&signed_in.server_id);
     Ok(McpSignedIn {
@@ -186,15 +190,15 @@ pub async fn complete_sign_in(url: &str) -> laravel::Result<McpSignedIn> {
 }
 
 /// A pasted address: completed when it's a Patterm sign-in's redirect.
-pub async fn paste_callback(url: &str) -> laravel::Result<McpCallbackPaste> {
-    let external = External::resolve().await?;
+pub async fn paste_callback(app: &App, url: &str) -> AppResult<McpCallbackPaste> {
+    let external = app.external.get()?;
     if !external.oauth.matches(url) {
         return Ok(McpCallbackPaste {
             handled: false,
             name: None,
         });
     }
-    let signed_in = complete_sign_in(url).await?;
+    let signed_in = complete_sign_in(app, url).await?;
     Ok(McpCallbackPaste {
         handled: true,
         name: Some(signed_in.name),
@@ -233,16 +237,17 @@ fn entry(
 
 /// A server's tools with their policies; `patterm` is Patterm's own.
 pub async fn tool_permissions(
-    tools: &Tools,
+    app: &App,
     server_key: &str,
     refresh: bool,
-) -> laravel::Result<McpToolPermissions> {
-    let mut overrides = servers::tool_policies(server_key).await?;
+) -> AppResult<McpToolPermissions> {
+    let mut overrides = servers::tool_policies(&app.db, server_key).await?;
     if server_key == PATTERM_SERVER {
-        let entries = tools
+        let entries = app
+            .mcp_tools
             .offered()
             .filter(|name| *name != "execute")
-            .filter_map(|name| tools.get(name))
+            .filter_map(|name| app.mcp_tools.get(name))
             .map(|tool| {
                 let descriptor = tool.descriptor(None);
                 let default = if descriptor.annotations.destructive_hint {
@@ -271,8 +276,8 @@ pub async fn tool_permissions(
             error: None,
         });
     }
-    let external = External::resolve().await?;
-    let row = servers::get(server_key).await?;
+    let external = app.external.get()?;
+    let row = servers::get(app, server_key).await?;
     let mut error = None;
     let discovered = if row.config().enabled {
         match external.hub.list_tools(&row.id, refresh).await {
@@ -329,13 +334,14 @@ pub async fn tool_permissions(
 }
 
 pub async fn set_tool_permission(
+    app: &App,
     server_key: &str,
     tool_name: &str,
     policy: Option<McpToolPolicy>,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
     if server_key != PATTERM_SERVER {
-        servers::get(server_key).await?;
+        servers::get(app, server_key).await?;
     }
-    servers::set_tool_policy(server_key, tool_name, policy).await?;
-    changed().await
+    servers::set_tool_policy(&app.db, server_key, tool_name, policy).await?;
+    changed(app).await
 }

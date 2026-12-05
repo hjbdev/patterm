@@ -8,14 +8,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use laravel::db;
-use laravel::time::{SignedDuration, Timestamp};
+use axum::http::StatusCode;
+use jiff::{SignedDuration, Timestamp};
 use patterm_history::{History, ProseQuery};
 use serde::Serialize;
 
-use crate::database::{APP, APP_READ};
-use crate::mcp::refused;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::settings;
 use crate::time::iso;
+
+fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
 
 /// When the review last covered everything imported. Conversations imported
 /// before it have nothing new unless their mark says otherwise.
@@ -105,7 +110,12 @@ impl MemoryReview {
     }
 
     /// `memory_review_activity`: a page of new activity, at most `max_bytes`.
-    pub async fn activity(&self, max_bytes: usize, caller: &Reviewer) -> laravel::Result<Activity> {
+    pub async fn activity(
+        &self,
+        db: &Database,
+        max_bytes: usize,
+        caller: &Reviewer,
+    ) -> AppResult<Activity> {
         let unavailable = || {
             refused(
                 "Conversation history is unavailable, so activity cannot be reviewed. Report the review as failed.",
@@ -114,22 +124,19 @@ impl MemoryReview {
         let now = Timestamp::now();
         let started_at = iso(now);
         let lookback = iso(now - SignedDuration::from_millis(FIRST_LOOKBACK_MS));
-        let covered: Option<String> = db::connection(APP_READ)?
-            .query("select value from settings where key = ?")
-            .bind(COVERED_KEY)
-            .scalar()
-            .await?;
-        let covered = covered.unwrap_or_else(|| lookback.clone());
+        let covered = settings::read_raw(db, COVERED_KEY)
+            .await?
+            .unwrap_or_else(|| lookback.clone());
         let imported_since = covered
             .parse::<Timestamp>()
             .map(|at| iso(at - SignedDuration::from_millis(IMPORT_OVERLAP_MS)))
             .map_err(|_| refused("Invalid time value"))?;
-        let marks: HashMap<String, i64> = db::connection(APP_READ)?
-            .query("select conversation_id, seq from memory_review_marks")
-            .select_as::<(String, i64)>()
-            .await?
-            .into_iter()
-            .collect();
+        let marks: HashMap<String, i64> =
+            sqlx::query_as::<_, (String, i64)>("select conversation_id, seq from memory_review_marks")
+                .fetch_all(db.read())
+                .await?
+                .into_iter()
+                .collect();
         let history = self.history().ok_or_else(unavailable)?;
         let found = history
             .reader()
@@ -137,7 +144,7 @@ impl MemoryReview {
                 imported_since,
                 first_since: lookback,
                 marks,
-                exclude_sessions: own_sessions(caller).await?,
+                exclude_sessions: own_sessions(db, caller).await?,
                 limit: MESSAGES_PER_CONVERSATION,
             })
             .await
@@ -145,13 +152,14 @@ impl MemoryReview {
                 tracing::warn!(%error, "the memory review could not read history");
                 unavailable()
             })?;
-        let projects: HashMap<String, String> = db::connection(APP_READ)?
-            .query("select id, name from projects")
-            .select_as::<(String, String)>()
-            .await?
-            .into_iter()
-            .collect();
-        let roles = session_roles(found.iter().filter_map(|row| row.session_id.clone())).await?;
+        let projects: HashMap<String, String> =
+            sqlx::query_as::<_, (String, String)>("select id, name from projects")
+                .fetch_all(db.read())
+                .await?
+                .into_iter()
+                .collect();
+        let roles =
+            session_roles(db, found.iter().filter_map(|row| row.session_id.clone())).await?;
 
         let mut conversations = Vec::new();
         let mut reviewed = Vec::new();
@@ -262,7 +270,7 @@ impl MemoryReview {
 
     /// `memory_review_checkpoint`: marks the caller's last page as reviewed.
     /// Without one, the next review reads the same activity again.
-    pub async fn checkpoint(&self, caller: &Reviewer) -> laravel::Result<Checkpoint> {
+    pub async fn checkpoint(&self, db: &Database, caller: &Reviewer) -> AppResult<Checkpoint> {
         let page = self
             .pending
             .lock()
@@ -272,36 +280,24 @@ impl MemoryReview {
             .ok_or_else(|| {
                 refused("No activity page to checkpoint. Call memory_review_activity first.")
             })?;
-        db::transaction(async |_| {
-            for (conversation_id, seq) in &page.marks {
-                db::connection(APP)?
-                    .query(
-                        "insert into memory_review_marks (conversation_id, seq, reviewed_at) values (?, ?, ?)
-                         on conflict(conversation_id) do update set seq = max(seq, excluded.seq), reviewed_at = excluded.reviewed_at",
-                    )
-                    .bind(conversation_id.clone())
-                    .bind(*seq)
-                    .bind(page.started_at.clone())
-                    .statement()
-                    .await?;
-            }
-            // Imports still running at started_at are caught by the next
-            // review's overlap.
-            if page.complete {
-                db::connection(APP)?
-                    .query(
-                        "insert into settings (key, value, updated_at) values (?, ?, ?)
-                         on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
-                    )
-                    .bind(COVERED_KEY)
-                    .bind(page.started_at.clone())
-                    .bind(page.started_at.clone())
-                    .statement()
-                    .await?;
-            }
-            Ok(())
-        })
-        .await?;
+        let mut tx = db.begin().await?;
+        for (conversation_id, seq) in &page.marks {
+            sqlx::query(
+                "insert into memory_review_marks (conversation_id, seq, reviewed_at) values (?, ?, ?)
+                 on conflict(conversation_id) do update set seq = max(seq, excluded.seq), reviewed_at = excluded.reviewed_at",
+            )
+            .bind(conversation_id)
+            .bind(*seq)
+            .bind(&page.started_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // Imports still running at started_at are caught by the next
+        // review's overlap.
+        if page.complete {
+            settings::write_raw_in(&mut tx, COVERED_KEY, &page.started_at).await?;
+        }
+        tx.commit().await?;
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -316,45 +312,47 @@ impl MemoryReview {
 
 /// A review never reads its own conversations, or earlier runs of the same
 /// routine. Routine runs arrive in M7; until then only its own session.
-async fn own_sessions(caller: &Reviewer) -> laravel::Result<HashSet<String>> {
+async fn own_sessions(db: &Database, caller: &Reviewer) -> AppResult<HashSet<String>> {
     let mut sessions = HashSet::from([caller.session_id.clone()]);
     let Some(process_id) = &caller.process_id else {
         return Ok(sessions);
     };
-    let routines: Option<i64> = db::connection(APP_READ)?
-        .query("select 1 from sqlite_master where type = 'table' and name = 'routine_runs'")
-        .scalar()
-        .await?;
+    let routines: Option<i64> = sqlx::query_scalar(
+        "select 1 from sqlite_master where type = 'table' and name = 'routine_runs'",
+    )
+    .fetch_optional(db.read())
+    .await?;
     if routines.is_some() {
-        let rows = db::connection(APP_READ)?
-            .query(
-                "select sessions.id from routine_runs mine
-                 join routine_runs runs on runs.routine_id = mine.routine_id
-                 join sessions on sessions.process_id = runs.process_id
-                 where mine.process_id = ?",
-            )
-            .bind(process_id.clone())
-            .select_as::<String>()
-            .await?;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "select sessions.id from routine_runs mine
+             join routine_runs runs on runs.routine_id = mine.routine_id
+             join sessions on sessions.process_id = runs.process_id
+             where mine.process_id = ?",
+        )
+        .bind(process_id)
+        .fetch_all(db.read())
+        .await?;
         sessions.extend(rows);
     }
     Ok(sessions)
 }
 
 async fn session_roles(
+    db: &Database,
     ids: impl Iterator<Item = String>,
-) -> laravel::Result<HashMap<String, String>> {
+) -> AppResult<HashMap<String, String>> {
     let ids: Vec<String> = ids.collect::<HashSet<_>>().into_iter().collect();
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    Ok(db::connection(APP_READ)?
-        .query("select id, session_role from sessions where id in (select value from json_each(?))")
-        .bind(serde_json::to_string(&ids)?)
-        .select_as::<(String, String)>()
-        .await?
-        .into_iter()
-        .collect())
+    Ok(sqlx::query_as::<_, (String, String)>(
+        "select id, session_role from sessions where id in (select value from json_each(?))",
+    )
+    .bind(serde_json::to_string(&ids)?)
+    .fetch_all(db.read())
+    .await?
+    .into_iter()
+    .collect())
 }
 
 /// At most `bytes` of `text`, ending on a character boundary, as

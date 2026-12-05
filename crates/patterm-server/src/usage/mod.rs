@@ -12,7 +12,6 @@ pub mod time;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use laravel::db;
 use patterm_history::{Reader, UsageGroup};
 use patterm_protocol::usage::{
     QuotaWindowHistory, UsageDay, UsageLimit, UsageModel, UsagePlanSettings, UsageProject,
@@ -21,8 +20,9 @@ use patterm_protocol::usage::{
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::database::{APP, APP_READ};
-use crate::history::HistoryService;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use attribution::WindowKey;
 use prices::PricedTokens;
 use time::{DayRange, day_range, iso_ms, now_ms, parse_ms};
@@ -121,7 +121,7 @@ impl Default for Usage {
 }
 
 /// A quota window as last observed.
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 struct Observation {
     harness: String,
     label: String,
@@ -130,7 +130,7 @@ struct Observation {
     observed_at: String,
 }
 
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 struct Reading {
     harness: String,
     label: String,
@@ -138,7 +138,7 @@ struct Reading {
     observed_at: String,
 }
 
-#[derive(Debug, db::FromRow)]
+#[derive(Debug, sqlx::FromRow)]
 struct SummaryGroup {
     day: String,
     provider: String,
@@ -173,8 +173,8 @@ impl From<SummaryGroup> for UsageGroup {
     }
 }
 
-fn failed(error: patterm_history::Error) -> laravel::Error {
-    laravel::Error::msg(error.to_string())
+fn failed(error: patterm_history::Error) -> AppError {
+    AppError::msg(error.to_string())
 }
 
 /// A window's fields as the usage store reads them. Hosts started before
@@ -190,17 +190,9 @@ fn parse_window(window: &Value) -> Option<Window> {
     })
 }
 
-/// The open history, if any.
-async fn history() -> Option<Arc<crate::history::Running>> {
-    laravel::resolve::<HistoryService>()
-        .await
-        .ok()
-        .and_then(|service| service.get().ok())
-}
-
 /// Bots' names by ID, the assistant's included.
-pub async fn bot_names() -> laravel::Result<HashMap<String, String>> {
-    crate::bots::settings::names().await
+pub async fn bot_names(db: &Database) -> AppResult<HashMap<String, String>> {
+    crate::bots::settings::names(db).await
 }
 
 impl Usage {
@@ -216,7 +208,7 @@ impl Usage {
     /// replaces the stored one. A changed figure is also kept as a reading.
     /// The critical paths only parse and filter here; a full queue drops
     /// optional observations and the next snapshot repeats them.
-    pub async fn record_limits(&self, harness: &str, limits: &Value) -> laravel::Result<()> {
+    pub async fn record_limits(&self, harness: &str, limits: &Value) -> AppResult<()> {
         let Some(limits) = limits.as_array() else {
             return Ok(());
         };
@@ -242,7 +234,7 @@ impl Usage {
 
     /// Writes queued windows until the server stops. One worker keeps quota
     /// I/O off the agent event and conversation response paths.
-    pub async fn drain_limits(&self) {
+    pub async fn drain_limits(&self, db: &Database) {
         let Some(mut limits) = self
             .received
             .lock()
@@ -252,7 +244,7 @@ impl Usage {
             return;
         };
         while let Some(batch) = limits.recv().await {
-            if let Err(error) = self.store_limits(&batch.harness, &batch.windows).await {
+            if let Err(error) = self.store_limits(db, &batch.harness, &batch.windows).await {
                 tracing::debug!(%error, harness = %batch.harness, "live quota windows were not recorded");
             }
         }
@@ -268,7 +260,7 @@ impl Usage {
     /// Writes one snapshot's windows and their history points in one writer
     /// transaction. `seen` changes only after the commit, so a transient
     /// failure leaves the observation eligible for the next identical replay.
-    async fn store_limits(&self, harness: &str, windows: &[Window]) -> laravel::Result<()> {
+    async fn store_limits(&self, db: &Database, harness: &str, windows: &[Window]) -> AppResult<()> {
         let pending: Vec<&Window> = windows
             .iter()
             .filter(|window| !self.completed(harness, window))
@@ -276,48 +268,42 @@ impl Usage {
         if pending.is_empty() {
             return Ok(());
         }
-        let connection = db::connection(APP)?;
-        db::transaction(async |_| {
-            for window in &pending {
-                connection
-                    .query(
-                        "insert into harness_rate_limits (harness, label, used_percent, resets_at, observed_at)
-                         values (?, ?, ?, ?, ?)
-                         on conflict(harness, label) do update set used_percent = excluded.used_percent,
-                           resets_at = excluded.resets_at, observed_at = excluded.observed_at
-                         where excluded.observed_at > harness_rate_limits.observed_at",
-                    )
-                    .bind(harness)
-                    .bind(&window.label)
-                    .bind(window.used_percent)
-                    .bind(window.resets_at.as_deref())
-                    .bind(&window.observed_at)
-                    .statement()
-                    .await?;
-                // Sessions report independently and out of order, so a late
-                // observation is still kept when it differs from the one before.
-                connection
-                    .query(
-                        "insert or ignore into harness_rate_limit_readings (harness, label, used_percent, observed_at)
-                         select ?1, ?2, ?3, ?4 where (select used_percent from harness_rate_limit_readings
-                           where harness = ?1 and label = ?2 and observed_at <= ?4
-                           order by observed_at desc limit 1) is not ?3",
-                    )
-                    .bind(harness)
-                    .bind(&window.label)
-                    .bind(window.used_percent)
-                    .bind(&window.observed_at)
-                    .statement()
-                    .await?;
-            }
-            connection
-                .query("delete from harness_rate_limit_readings where observed_at < ?")
-                .bind(iso_ms(now_ms() - READING_RETENTION_MS))
-                .statement()
-                .await?;
-            Ok(())
-        })
-        .await?;
+        let mut tx = db.begin().await?;
+        for window in &pending {
+            sqlx::query(
+                "insert into harness_rate_limits (harness, label, used_percent, resets_at, observed_at)
+                 values (?, ?, ?, ?, ?)
+                 on conflict(harness, label) do update set used_percent = excluded.used_percent,
+                   resets_at = excluded.resets_at, observed_at = excluded.observed_at
+                 where excluded.observed_at > harness_rate_limits.observed_at",
+            )
+            .bind(harness)
+            .bind(&window.label)
+            .bind(window.used_percent)
+            .bind(window.resets_at.as_deref())
+            .bind(&window.observed_at)
+            .execute(&mut *tx)
+            .await?;
+            // Sessions report independently and out of order, so a late
+            // observation is still kept when it differs from the one before.
+            sqlx::query(
+                "insert or ignore into harness_rate_limit_readings (harness, label, used_percent, observed_at)
+                 select ?1, ?2, ?3, ?4 where (select used_percent from harness_rate_limit_readings
+                   where harness = ?1 and label = ?2 and observed_at <= ?4
+                   order by observed_at desc limit 1) is not ?3",
+            )
+            .bind(harness)
+            .bind(&window.label)
+            .bind(window.used_percent)
+            .bind(&window.observed_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("delete from harness_rate_limit_readings where observed_at < ?")
+            .bind(iso_ms(now_ms() - READING_RETENTION_MS))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         let mut state = self.state();
         for window in pending {
             let seen = state
@@ -336,18 +322,19 @@ impl Usage {
     /// history for the dashboard's charts.
     pub async fn summary(
         &self,
+        app: &App,
         days: u32,
         now: i64,
         detail: bool,
-    ) -> laravel::Result<UsageSummary> {
+    ) -> AppResult<UsageSummary> {
         let range = day_range(days, now);
-        let history = history().await;
+        let history = app.history.get().ok();
         let reader = history.as_ref().map(|running| running.history.reader());
         let groups = match reader {
             Some(reader) => reader.usage_groups(&range.since).await.map_err(failed)?,
             None => Vec::new(),
         };
-        self.build(range, reader, groups, now, detail).await
+        self.build(app, range, reader, groups, now, detail).await
     }
 
     /// The dashboard's read. Transcript usage comes from one cached set of
@@ -356,20 +343,19 @@ impl Usage {
     /// background; quota windows, skills and summary usage are read fresh.
     pub async fn cached_summary(
         &self,
+        app: &App,
         days: u32,
         now: i64,
         detail: bool,
-    ) -> laravel::Result<UsageSummary> {
+    ) -> AppResult<UsageSummary> {
         // The native quota command takes seconds; a page read starts it in the
         // background and returns the last stored windows.
-        if let Ok(quota) = laravel::resolve::<antigravity::AntigravityQuota>().await {
-            let _ = quota.refresh().await;
-        }
-        let Some(history) = history().await else {
-            return self.summary(days, now, detail).await;
+        let _ = app.antigravity_quota.refresh(app).await;
+        let Ok(history) = app.history.get() else {
+            return self.summary(app, days, now, detail).await;
         };
         if days > CACHED_DAYS {
-            return self.summary(days, now, detail).await;
+            return self.summary(app, days, now, detail).await;
         }
         let reader = history.history.reader();
         let range = day_range(days, now);
@@ -378,7 +364,7 @@ impl Usage {
         let cache = match cached {
             Some(cache) => {
                 if self.is_stale(&cache, reader, &longest, now).await? {
-                    self.schedule_refresh();
+                    self.schedule_refresh(app);
                 }
                 cache
             }
@@ -396,7 +382,7 @@ impl Usage {
             .filter(|group| group.day >= first)
             .cloned()
             .collect();
-        self.build(range, Some(reader), groups, now, detail).await
+        self.build(app, range, Some(reader), groups, now, detail).await
     }
 
     /// Forgets cached history-derived figures after a deletion changes rows
@@ -425,9 +411,10 @@ impl Usage {
 
     /// Every quota window with its history and threads, for background
     /// checks.
-    pub async fn current_limits(&self, now: i64) -> laravel::Result<Vec<UsageLimit>> {
-        let history = history().await;
+    pub async fn current_limits(&self, app: &App, now: i64) -> AppResult<Vec<UsageLimit>> {
+        let history = app.history.get().ok();
         self.limits(
+            &app.db,
             history.as_ref().map(|running| running.history.reader()),
             now,
             false,
@@ -436,11 +423,11 @@ impl Usage {
     }
 
     /// Fills the cache ahead of the first visit to the dashboard.
-    pub async fn warm(&self) -> laravel::Result<()> {
+    pub async fn warm(&self, app: &App) -> AppResult<()> {
         if self.state().cache.is_some() {
             return Ok(());
         }
-        let Some(history) = history().await else {
+        let Ok(history) = app.history.get() else {
             return Ok(());
         };
         let now = now_ms();
@@ -461,7 +448,7 @@ impl Usage {
         reader: &Reader,
         since: &str,
         now: i64,
-    ) -> laravel::Result<bool> {
+    ) -> AppResult<bool> {
         let age = now - cache.computed_at;
         if age < MIN_REFRESH_MS {
             return Ok(false);
@@ -473,7 +460,7 @@ impl Usage {
 
     /// Recomputes the cache after the current response; reads keep the
     /// previous figures until it's done, and a failure leaves them.
-    fn schedule_refresh(&self) {
+    fn schedule_refresh(&self, app: &App) {
         {
             let mut state = self.state();
             if state.refreshing {
@@ -481,13 +468,11 @@ impl Usage {
             }
             state.refreshing = true;
         }
-        laravel::task::spawn(async {
-            let Ok(usage) = laravel::resolve::<Self>().await else {
-                return;
-            };
-            if let Some(history) = history().await {
+        let app = app.clone();
+        tokio::spawn(async move {
+            if let Ok(history) = app.history.get() {
                 let now = now_ms();
-                let generation = usage.state().generation;
+                let generation = app.usage.state().generation;
                 match collect(
                     history.history.reader(),
                     &day_range(CACHED_DAYS, now).since,
@@ -495,39 +480,39 @@ impl Usage {
                 )
                 .await
                 {
-                    Ok(cache) => usage.publish_cache(generation, Arc::new(cache)),
+                    Ok(cache) => app.usage.publish_cache(generation, Arc::new(cache)),
                     Err(error) => tracing::debug!(%error, "refreshing usage failed"),
                 }
             }
-            usage.state().refreshing = false;
+            app.usage.state().refreshing = false;
         });
     }
 
     async fn build(
         &self,
+        app: &App,
         range: DayRange,
         reader: Option<&Reader>,
         rows: Vec<UsageGroup>,
         now: i64,
         detail: bool,
-    ) -> laravel::Result<UsageSummary> {
+    ) -> AppResult<UsageSummary> {
         let DayRange {
             since,
             days,
             day_keys,
         } = range;
-        let summary_rows: Vec<SummaryGroup> = db::connection(APP_READ)?
-            .query(
-                "select date(occurred_at, 'localtime') as day, provider, model, project_id,
-                   sum(input_tokens) as input_tokens, sum(cache_read_tokens) as cache_read_tokens,
-                   sum(cache_write_tokens) as cache_write_tokens, sum(cache_write_1h_tokens) as cache_write_1h_tokens,
-                   sum(output_tokens) as output_tokens, sum(reasoning_tokens) as reasoning_tokens,
-                   count(*) as responses, sum(cost_usd) as reported_cost
-                 from auto_summary_usage where occurred_at >= ? group by day, provider, model, project_id",
-            )
-            .bind(&since)
-            .select_as::<SummaryGroup>()
-            .await?;
+        let summary_rows: Vec<SummaryGroup> = sqlx::query_as(
+            "select date(occurred_at, 'localtime') as day, provider, model, project_id,
+               sum(input_tokens) as input_tokens, sum(cache_read_tokens) as cache_read_tokens,
+               sum(cache_write_tokens) as cache_write_tokens, sum(cache_write_1h_tokens) as cache_write_1h_tokens,
+               sum(output_tokens) as output_tokens, sum(reasoning_tokens) as reasoning_tokens,
+               count(*) as responses, sum(cost_usd) as reported_cost
+             from auto_summary_usage where occurred_at >= ? group by day, provider, model, project_id",
+        )
+        .bind(&since)
+        .fetch_all(app.db.read())
+        .await?;
         let summary_groups: Vec<Group> = summary_rows
             .into_iter()
             .map(|group| price_group(group.into()))
@@ -586,15 +571,15 @@ impl Usage {
             .filter_map(|project| project.project_id.clone())
             .filter(|id| !id.is_empty())
             .collect();
-        let names = project_names(&ids).await?;
+        let names = project_names(&app.db, &ids).await?;
         for project in &mut projects {
             project.name = project
                 .project_id
                 .as_ref()
                 .and_then(|id| names.get(id).cloned());
         }
-        let limits = self.limits(reader, now, detail).await?;
-        let settings = crate::settings::read::<UsagePlanSettings>().await?;
+        let limits = self.limits(&app.db, reader, now, detail).await?;
+        let settings = crate::settings::read::<UsagePlanSettings>(&app.db).await?;
         let plans = plans::plan_values(&limits, &settings);
         let skills = match reader {
             Some(reader) => reader
@@ -635,25 +620,25 @@ impl Usage {
 
     async fn limits(
         &self,
+        db: &Database,
         reader: Option<&Reader>,
         now: i64,
         detail: bool,
-    ) -> laravel::Result<Vec<UsageLimit>> {
+    ) -> AppResult<Vec<UsageLimit>> {
         let generation = self.state().generation;
-        let connection = db::connection(APP_READ)?;
-        let mut observations: Vec<Observation> = connection
-            .query("select harness, label, used_percent, resets_at, observed_at from harness_rate_limits")
-            .select_as::<Observation>()
-            .await?;
+        let mut observations: Vec<Observation> = sqlx::query_as(
+            "select harness, label, used_percent, resets_at, observed_at from harness_rate_limits",
+        )
+        .fetch_all(db.read())
+        .await?;
         let since = iso_ms(now - READING_RETENTION_MS);
-        let mut readings: Vec<Reading> = connection
-            .query(
-                "select harness, label, used_percent, observed_at from harness_rate_limit_readings
-                 where observed_at >= ?",
-            )
-            .bind(&since)
-            .select_as::<Reading>()
-            .await?;
+        let mut readings: Vec<Reading> = sqlx::query_as(
+            "select harness, label, used_percent, observed_at from harness_rate_limit_readings
+             where observed_at >= ?",
+        )
+        .bind(&since)
+        .fetch_all(db.read())
+        .await?;
         let mut marker = 0;
         if let Some(reader) = reader {
             observations.extend(reader.rate_limits().await.map_err(failed)?.into_iter().map(
@@ -731,6 +716,7 @@ impl Usage {
             };
             let history = self
                 .window_history(
+                    db,
                     reader,
                     &limit,
                     expired,
@@ -768,6 +754,7 @@ impl Usage {
     )]
     async fn window_history(
         &self,
+        db: &Database,
         reader: Option<&Reader>,
         limit: &Observation,
         expired: bool,
@@ -776,7 +763,7 @@ impl Usage {
         now: i64,
         detail: bool,
         generation: u64,
-    ) -> laravel::Result<Option<QuotaWindowHistory>> {
+    ) -> AppResult<Option<QuotaWindowHistory>> {
         let key = (limit.harness.clone(), limit.label.clone(), detail);
         let latest = readings
             .iter()
@@ -801,6 +788,7 @@ impl Usage {
         }
         readings.push((limit.used_percent, limit.observed_at.clone()));
         let value = attribution::window_history(
+            db,
             reader,
             &WindowKey {
                 harness: &limit.harness,
@@ -821,34 +809,24 @@ impl Usage {
 
 /// Keeps model prices current, and sums transcript usage once, shortly
 /// after startup, so the first visit to the Usage page needn't wait for it.
-pub async fn run() {
-    let writer = async {
-        match laravel::resolve::<Usage>().await {
-            Ok(usage) => usage.drain_limits().await,
-            Err(error) => tracing::debug!(%error, "usage is not available"),
-        }
-    };
+pub async fn run(app: App) {
+    let writer = app.usage.drain_limits(&app.db);
     let warm = async {
         tokio::time::sleep(WARM_AFTER).await;
-        match laravel::resolve::<Usage>().await {
-            Ok(usage) => {
-                if let Err(error) = usage.warm().await {
-                    tracing::debug!(%error, "warming usage failed");
-                }
-            }
-            Err(error) => tracing::debug!(%error, "usage is not available"),
+        if let Err(error) = app.usage.warm(&app).await {
+            tracing::debug!(%error, "warming usage failed");
         }
     };
     tokio::join!(
-        prices::run(),
-        alerts::run(),
-        antigravity::run(),
+        prices::run(&app),
+        alerts::run(&app),
+        antigravity::run(&app),
         writer,
         warm
     );
 }
 
-async fn collect(reader: &Reader, since: &str, now: i64) -> laravel::Result<Cache> {
+async fn collect(reader: &Reader, since: &str, now: i64) -> AppResult<Cache> {
     // The marker first, so rows imported during the query mark it stale.
     let marker = reader.usage_marker().await.map_err(failed)?;
     let groups = reader.usage_groups(since).await.map_err(failed)?;
@@ -860,15 +838,16 @@ async fn collect(reader: &Reader, since: &str, now: i64) -> laravel::Result<Cach
     })
 }
 
-async fn project_names(ids: &[String]) -> laravel::Result<HashMap<String, String>> {
+async fn project_names(db: &Database, ids: &[String]) -> AppResult<HashMap<String, String>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(String, String)> = db::connection(APP_READ)?
-        .query("select id, name from projects where id in (select value from json_each(?))")
-        .bind(serde_json::to_string(ids)?)
-        .select_as::<(String, String)>()
-        .await?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "select id, name from projects where id in (select value from json_each(?))",
+    )
+    .bind(serde_json::to_string(ids)?)
+    .fetch_all(db.read())
+    .await?;
     Ok(rows.into_iter().collect())
 }
 

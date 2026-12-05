@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use laravel::container::Inject;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{
     CatalogSource, HarnessId, HarnessModel, HarnessModelCatalog, HarnessProviderCatalog,
@@ -28,6 +27,9 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::Mutex;
 
 use super::run::{self, Run};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::settings;
 
 pub const KEY: &str = "harness.models.v1";
@@ -73,8 +75,8 @@ pub struct ModelCatalog {
 }
 
 /// The cached catalogue; an unreadable one reads as empty.
-pub async fn read() -> laravel::Result<HarnessModelCatalog> {
-    Ok(settings::read_raw(KEY)
+pub async fn read(db: &Database) -> AppResult<HarnessModelCatalog> {
+    Ok(settings::read_raw(db, KEY)
         .await?
         .map(|json| {
             serde_json::from_str(&json).unwrap_or_else(|error| {
@@ -98,42 +100,42 @@ impl ModelCatalog {
     }
 
     /// Asks every harness again.
-    pub async fn refresh(&self) -> laravel::Result<HarnessModelCatalog> {
+    pub async fn refresh(&self, app: &App) -> AppResult<HarnessModelCatalog> {
         let seen = self.refreshed.load(Ordering::Acquire);
         let _refreshing = self.refreshing.lock().await;
         if self.refreshed.load(Ordering::Acquire) != seen {
-            return read().await;
+            return read(&app.db).await;
         }
-        let catalog = self.run(&HarnessId::ALL).await?;
+        let catalog = self.run(app, &HarnessId::ALL).await?;
         self.refreshed.fetch_add(1, Ordering::AcqRel);
         Ok(catalog)
     }
 
     /// Asks only the harnesses whose lists are missing, failed, empty or an
     /// hour old, and Claude's when its aliases stand in for an installed CLI.
-    pub async fn refresh_if_stale(&self) -> laravel::Result<HarnessModelCatalog> {
+    pub async fn refresh_if_stale(&self, app: &App) -> AppResult<HarnessModelCatalog> {
         let _refreshing = self.refreshing.lock().await;
-        let current = read().await?;
-        let now = laravel::time::Timestamp::now();
+        let current = read(&app.db).await?;
+        let now = jiff::Timestamp::now();
         let mut stale = Vec::new();
         for harness in HarnessId::ALL {
-            if is_stale(harness, current.providers.get(harness), now).await? {
+            if is_stale(&app.db, harness, current.providers.get(harness), now).await? {
                 stale.push(harness);
             }
         }
         if stale.is_empty() {
             return Ok(current);
         }
-        self.run(&stale).await
+        self.run(app, &stale).await
     }
 
-    async fn run(&self, targets: &[HarnessId]) -> laravel::Result<HarnessModelCatalog> {
-        let mut catalog = read().await?;
+    async fn run(&self, app: &App, targets: &[HarnessId]) -> AppResult<HarnessModelCatalog> {
+        let mut catalog = read(&app.db).await?;
         let environment = crate::shell_environment::resolved().await;
         let source = self.source();
         let mut runs = Vec::new();
         for &harness in targets {
-            let executable = super::executable(harness).await?;
+            let executable = super::executable(&app.db, harness).await?;
             let environment = Arc::clone(&environment);
             let source = source.clone();
             runs.push((
@@ -179,6 +181,7 @@ impl ModelCatalog {
             catalog.providers.set(harness, Some(entry));
         }
         settings::write_raw(
+            app,
             KEY,
             &serde_json::to_string(&catalog)?,
             &[ChangeTopic::Settings],
@@ -188,9 +191,10 @@ impl ModelCatalog {
     }
 
     /// Refreshes stale lists now, then every hour.
-    pub fn start(catalog: Inject<Self>) {
-        laravel::task::spawn(async move {
-            if let Err(error) = catalog.refresh_if_stale().await {
+    pub fn start(app: &App) {
+        let app = Arc::clone(app);
+        tokio::spawn(async move {
+            if let Err(error) = app.model_catalog.refresh_if_stale(&app).await {
                 tracing::warn!(%error, "the harness model catalogue could not refresh");
             }
             let mut every = tokio::time::interval(REFRESH_INTERVAL);
@@ -198,7 +202,7 @@ impl ModelCatalog {
             every.tick().await;
             loop {
                 every.tick().await;
-                if let Err(error) = catalog.refresh().await {
+                if let Err(error) = app.model_catalog.refresh(&app).await {
                     tracing::warn!(%error, "the harness model catalogue could not refresh");
                 }
             }
@@ -207,10 +211,11 @@ impl ModelCatalog {
 }
 
 async fn is_stale(
+    db: &Database,
     harness: HarnessId,
     previous: Option<&HarnessProviderCatalog>,
-    now: laravel::time::Timestamp,
-) -> laravel::Result<bool> {
+    now: jiff::Timestamp,
+) -> AppResult<bool> {
     let Some(previous) = previous else {
         return Ok(true);
     };
@@ -222,11 +227,11 @@ async fn is_stale(
     }
     if harness == HarnessId::Claude
         && previous.source == CatalogSource::Builtin
-        && super::executable(harness).await?.is_some()
+        && super::executable(db, harness).await?.is_some()
     {
         return Ok(true);
     }
-    let Ok(refreshed_at) = refreshed_at.parse::<laravel::time::Timestamp>() else {
+    let Ok(refreshed_at) = refreshed_at.parse::<jiff::Timestamp>() else {
         return Ok(true);
     };
     let age = now.duration_since(refreshed_at);

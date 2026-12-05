@@ -3,7 +3,7 @@
 //! controls it; reads and Stop, which any of the owner's clients may do over
 //! HTTP too, are for any subscriber.
 
-use laravel::container::Inject;
+use axum::http::StatusCode;
 use patterm_protocol::processes::StoppedProcess;
 use patterm_protocol::terminals::{
     TerminalConfigure, TerminalRequest, TerminalResize, TerminalSize, TerminalSubscribe,
@@ -12,6 +12,8 @@ use patterm_protocol::terminals::{
 use serde_json::{Value, json};
 
 use super::Terminals;
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 use crate::processes;
 use crate::socket::{Access, Caller, Lane, Operations, Sockets};
 
@@ -59,34 +61,33 @@ pub fn register(operations: &mut Operations) {
         "patterm:terminal:stop",
         Lane::Ordered,
         Access::Any,
-        async |_caller: Caller, request: TerminalRequest| -> laravel::Result<StoppedProcess> {
-            let terminals = laravel::resolve::<Terminals>().await?;
-            processes::stop(&terminals, &request.process_id).await
+        async |caller: Caller, request: TerminalRequest| -> AppResult<StoppedProcess> {
+            processes::stop(&caller.app, &request.process_id).await
         },
     );
     operations.add(
         "patterm:terminal:resize",
         Lane::Ordered,
         Access::Controller,
-        async |_caller: Caller, request: TerminalResize| {
-            let terminals = laravel::resolve::<Terminals>().await?;
-            resize(&terminals, &request.process_id, &request.size).await
+        async |caller: Caller, request: TerminalResize| {
+            resize(&caller.app.terminals, &request.process_id, &request.size).await
         },
     );
     operations.add(
         "patterm:terminal:configure",
         Lane::Ordered,
         Access::Controller,
-        async |_caller: Caller, request: TerminalConfigure| {
+        async |caller: Caller, request: TerminalConfigure| {
             let interval = request.target_frame_interval_ms;
             if !(interval > 0.0 && interval <= 1000.0) {
-                return Err(laravel::abort_with(
-                    laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
+                return Err(AppError::http(
+                    StatusCode::UNPROCESSABLE_ENTITY,
                     "The frame interval must be over 0 and at most 1000 ms",
                 ));
             }
-            let terminals = laravel::resolve::<Terminals>().await?;
-            terminals
+            caller
+                .app
+                .terminals
                 .request(
                     "terminal.process.configure",
                     &request.process_id,
@@ -101,15 +102,16 @@ pub fn register(operations: &mut Operations) {
             channel,
             Lane::Ordered,
             access,
-            move |_caller: Caller, request: TerminalRequest| pass(method, request),
+            move |caller: Caller, request: TerminalRequest| pass(caller, method, request),
         );
     }
 }
 
-async fn pass(method: &'static str, request: TerminalRequest) -> laravel::Result<Value> {
-    let terminals = laravel::resolve::<Terminals>().await?;
+async fn pass(caller: Caller, method: &'static str, request: TerminalRequest) -> AppResult<Value> {
     let params = Value::Object(request.params);
-    terminals
+    caller
+        .app
+        .terminals
         .request(
             &format!("terminal.process.{method}"),
             &request.process_id,
@@ -122,15 +124,12 @@ async fn pass(method: &'static str, request: TerminalRequest) -> laravel::Result
 /// Subscribes or unsubscribes the caller. The first subscriber of a terminal
 /// nobody controls takes control and sizes it before the host sends its
 /// first snapshot.
-async fn subscribe(
-    caller: Caller,
-    request: TerminalSubscribe,
-) -> laravel::Result<TerminalSubscribed> {
-    let terminals = laravel::resolve::<Terminals>().await?;
+async fn subscribe(caller: Caller, request: TerminalSubscribe) -> AppResult<TerminalSubscribed> {
+    let terminals = &caller.app.terminals;
     let process_id = request.process_id;
     if !request.subscribed {
         caller.sockets.unsubscribe(caller.client, &process_id);
-        sync(&terminals, &caller.sockets, &process_id).await?;
+        sync(terminals, &caller.sockets, &process_id).await?;
         return Ok(TerminalSubscribed {
             ok: true,
             process_id,
@@ -147,12 +146,12 @@ async fn subscribe(
     let sized = request.size.filter(|_| controlling);
     let subscribed = async {
         let applied = match &sized {
-            Some(size) => Some(resize(&terminals, &process_id, size).await?),
+            Some(size) => Some(resize(terminals, &process_id, size).await?),
             None => None,
         };
         // The host refuses an unknown terminal, which also checks the ID.
-        sync(&terminals, &caller.sockets, &process_id).await?;
-        Ok::<_, laravel::Error>(applied)
+        sync(terminals, &caller.sockets, &process_id).await?;
+        Ok::<_, AppError>(applied)
     }
     .await;
     let applied = match subscribed {
@@ -187,15 +186,15 @@ async fn resize(
     terminals: &Terminals,
     process_id: &str,
     size: &TerminalSize,
-) -> laravel::Result<Value> {
+) -> AppResult<Value> {
     if [size.cols, size.rows]
         .into_iter()
         .chain(size.cell_width)
         .chain(size.cell_height)
         .any(|dimension| dimension == 0 || dimension > MAX_DIMENSION)
     {
-        return Err(laravel::abort_with(
-            laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
+        return Err(AppError::http(
+            StatusCode::UNPROCESSABLE_ENTITY,
             "Terminal dimensions must be between 1 and 1000",
         ));
     }
@@ -214,11 +213,7 @@ async fn resize(
 }
 
 /// The host streams a terminal's damage while any client subscribes to it.
-pub async fn sync(
-    terminals: &Terminals,
-    sockets: &Sockets,
-    process_id: &str,
-) -> laravel::Result<()> {
+pub async fn sync(terminals: &Terminals, sockets: &Sockets, process_id: &str) -> AppResult<()> {
     let subscribed = sockets.subscribed(process_id);
     terminals
         .request(
@@ -233,21 +228,17 @@ pub async fn sync(
 
 /// Stops the host streaming terminals no client watches any more. A paired
 /// host's terminal (a qualified ID) is released there (`relay`).
-pub fn release_on_leave(
-    terminals: Inject<Terminals>,
-    sockets: &Sockets,
-    peers: crate::pairing::Peers,
-) {
-    let watcher = sockets.clone();
-    sockets.on_released(move |released| {
+pub fn release_on_leave(app: &App) {
+    let closure_app = app.clone();
+    app.sockets.on_released(move |released| {
         let (remote, released): (Vec<String>, Vec<String>) =
             released.into_iter().partition(|id| id.contains(':'));
-        crate::relay::released(&peers, remote);
-        let terminals = terminals.clone();
-        let sockets = watcher.clone();
+        crate::relay::released(&closure_app.peers, remote);
+        let task_app = closure_app.clone();
         tokio::spawn(async move {
             for process_id in released {
-                if let Err(error) = sync(&terminals, &sockets, &process_id).await {
+                if let Err(error) = sync(&task_app.terminals, &task_app.sockets, &process_id).await
+                {
                     tracing::debug!(process_id, %error, "a terminal's subscription could not be released");
                 }
             }

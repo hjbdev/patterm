@@ -13,6 +13,8 @@ use patterm_protocol::agents::ConversationEvents;
 use patterm_protocol::socket::ServerEvent;
 
 use super::{RELAY_TIMEOUT, current_name};
+use crate::app::App;
+use crate::error::AppResult;
 use crate::pairing::Peers;
 use crate::socket::RemoteGrant;
 
@@ -164,7 +166,7 @@ pub fn released(peers: &Peers, released: Vec<String>) -> Vec<String> {
     };
     if !targets.is_empty() {
         let peers = peers.clone();
-        laravel::task::spawn(async move {
+        tokio::spawn(async move {
             for (host_id, generation, process_id) in targets {
                 let reply = peers
                     .request_via(
@@ -240,11 +242,12 @@ pub fn control(peers: &Peers, host_id: &str, generation: u64, payload: Option<&V
 
 /// One batch from the paired host, with its IDs qualified for this host.
 pub async fn event(
-    peers: &Peers,
+    app: &App,
     host_id: &str,
     generation: u64,
     payload: Option<Value>,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
+    let peers = &app.peers;
     let (Some(sockets), Some(payload)) = (peers.relay().sockets().cloned(), payload) else {
         return Ok(());
     };
@@ -263,8 +266,8 @@ pub async fn event(
     if !is(peers, &process_id) {
         return Ok(());
     }
-    let names = super::names(peers).await?;
-    let view = super::view(&name, host_id, &names.me).await?;
+    let names = super::names(app).await?;
+    let view = super::view(&app.db, &name, host_id, &names.me).await?;
     let Ok(events) = serde_json::from_value::<ConversationEvents>(view.qualify(payload)) else {
         return Ok(());
     };

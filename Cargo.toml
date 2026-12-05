@@ -26,16 +26,11 @@ rust-version = "1.100"
 license = "MIT"
 publish = false
 
-# Pinned exactly where the M0 spikes proved a version: laravel-rust is a beta.
 # Cargo.lock holds SQLx 0.9.1 and its bundled SQLite (libsqlite3-sys 0.40,
-# SQLite 3.54.1), which patterm-server reaches as `laravel::db::sqlx`.
+# SQLite 3.54.1).
 [workspace.dependencies]
-laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-sqlite"] }
-# Laravel's migrator, which `laravel` doesn't re-export.
-laravel_database = { package = "laravel-rust-database", version = "=0.1.5", default-features = false, features = ["database-sqlite"] }
-# Plain SQLx for history.db; pins the bundled SQLite (libsqlite3-sys 0.40,
-# SQLite 3.54.1) that Laravel's layer also links.
 sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite"] }
+jiff = "1.1.0"
 tokio = { version = "1.54", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
 axum = { version = "0.8.9", features = ["ws"] }

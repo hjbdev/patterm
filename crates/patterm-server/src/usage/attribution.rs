@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use laravel::db;
 use patterm_history::{Reader, ThreadRow, UsageRow};
 use patterm_protocol::usage::{
     PreviousWindow, QuotaAttribution, QuotaPoint, QuotaThread, QuotaThreadKind, QuotaWindowHistory,
@@ -11,7 +10,8 @@ use patterm_protocol::usage::{
 
 use super::prices::{self, ModelPrice, PricedTokens};
 use super::time::{iso_ms, parse_ms};
-use crate::database::APP_READ;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 
 const TOP_THREADS: usize = 6;
 /// Sessions report quota out of order, and a session can repeat a figure
@@ -301,8 +301,8 @@ fn usage_weight(tokens: &PricedTokens, price: Option<&ModelPrice>) -> f64 {
     }
 }
 
-fn failed(error: patterm_history::Error) -> laravel::Error {
-    laravel::Error::msg(error.to_string())
+fn failed(error: patterm_history::Error) -> AppError {
+    AppError::msg(error.to_string())
 }
 
 /// The window a history is for.
@@ -315,13 +315,14 @@ pub struct WindowKey<'a> {
 
 /// History for a live window whose length is known.
 pub async fn window_history(
+    db: &Database,
     reader: Option<&Reader>,
     limit: &WindowKey<'_>,
     readings: &[(f64, String)],
     length_minutes: Option<i64>,
     now: i64,
     detail: bool,
-) -> laravel::Result<Option<QuotaWindowHistory>> {
+) -> AppResult<Option<QuotaWindowHistory>> {
     let (Some(length_minutes), Some(resets_at), false) =
         (length_minutes, limit.resets_at, limit.expired)
     else {
@@ -370,7 +371,7 @@ pub async fn window_history(
     let mut attribution = None;
     let mut value_per_point_usd = None;
     if let (Some(reader), Some(pool)) = (reader, pool) {
-        let found = attribute(reader, &pool, &points, now, detail).await?;
+        let found = attribute(db, reader, &pool, &points, now, detail).await?;
         let before = if earlier.len() > 1 {
             Some(value(reader, &pool, &earlier, start).await?)
         } else {
@@ -401,7 +402,7 @@ async fn buckets(
     pool: &Pool,
     from: i64,
     to: i64,
-) -> laravel::Result<Vec<UsageRow>> {
+) -> AppResult<Vec<UsageRow>> {
     Ok(reader
         .usage_rows(pool.providers, &iso_ms(from), &iso_ms(to))
         .await
@@ -418,7 +419,7 @@ async fn value(
     pool: &Pool,
     points: &[Reading],
     end: i64,
-) -> laravel::Result<(f64, f64)> {
+) -> AppResult<(f64, f64)> {
     let last_rise = points.last().map_or(end, |point| point.at);
     let first = points.first().map_or(end, |point| point.at);
     let mut value_usd = 0.0;
@@ -460,12 +461,13 @@ struct Stat {
 }
 
 async fn attribute(
+    db: &Database,
     reader: &Reader,
     pool: &Pool,
     points: &[Reading],
     now: i64,
     detail: bool,
-) -> laravel::Result<QuotaAttribution> {
+) -> AppResult<QuotaAttribution> {
     let first = points.first().map_or(now, |point| point.at);
     let last_rise = points.last().map_or(now, |point| point.at);
     let buckets = buckets(reader, pool, first, now).await?;
@@ -552,7 +554,7 @@ async fn attribute(
                             .is_some_and(|last| last >= hour_ago))
             });
     let top_ids: Vec<String> = top.iter().map(|(_, (id, _))| id.clone()).collect();
-    let labels = labels(reader, &top_ids, &roots).await?;
+    let labels = labels(db, reader, &top_ids, &roots).await?;
     let threads: Vec<QuotaThread> = top
         .iter()
         .map(|(_, (id, percent))| {
@@ -621,7 +623,7 @@ async fn attribute(
 /// Each conversation's root: Codex subagents and reviews name their parent
 /// thread, OpenCode subagents their parent session, and Claude sessions run
 /// through OpenCode count with the OpenCode conversation.
-async fn roots(reader: &Reader, ids: &[String]) -> laravel::Result<HashMap<String, ThreadRow>> {
+async fn roots(reader: &Reader, ids: &[String]) -> AppResult<HashMap<String, ThreadRow>> {
     let mut by_id: HashMap<String, ThreadRow> = HashMap::new();
     let mut native: HashMap<(String, String), Option<String>> = HashMap::new();
     let remember = |row: ThreadRow,
@@ -711,7 +713,7 @@ struct Label {
     kind_name: Option<String>,
 }
 
-#[derive(laravel::db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct SessionLabel {
     id: String,
     title: Option<String>,
@@ -721,10 +723,11 @@ struct SessionLabel {
 }
 
 async fn labels(
+    db: &Database,
     reader: &Reader,
     ids: &[String],
     roots: &HashMap<String, ThreadRow>,
-) -> laravel::Result<HashMap<String, Label>> {
+) -> AppResult<HashMap<String, Label>> {
     let mut rows: HashMap<String, ThreadRow> = roots
         .values()
         .map(|root| (root.id.clone(), root.clone()))
@@ -743,11 +746,11 @@ async fn labels(
         .collect();
     session_ids.sort();
     session_ids.dedup();
-    let sessions = session_labels(&session_ids).await?;
+    let sessions = session_labels(db, &session_ids).await?;
     let bots = if sessions.is_empty() {
         HashMap::new()
     } else {
-        super::bot_names().await?
+        super::bot_names(db).await?
     };
     Ok(ids
         .iter()
@@ -801,15 +804,18 @@ async fn labels(
 
 /// Sessions' titles and roles, with the routine each ran for once routines
 /// exist in app.db.
-async fn session_labels(ids: &[String]) -> laravel::Result<HashMap<String, SessionLabel>> {
+async fn session_labels(
+    db: &Database,
+    ids: &[String],
+) -> AppResult<HashMap<String, SessionLabel>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let connection = db::connection(APP_READ)?;
-    let routines: Option<i64> = connection
-        .query("select 1 from sqlite_master where type = 'table' and name = 'routine_runs'")
-        .scalar()
-        .await?;
+    let routines: Option<i64> = sqlx::query_scalar(
+        "select 1 from sqlite_master where type = 'table' and name = 'routine_runs'",
+    )
+    .fetch_optional(db.read())
+    .await?;
     let routine = if routines.is_some() {
         "(select routines.name from routine_runs join routines on routines.id = routine_runs.routine_id
           where routine_runs.session_id = sessions.id limit 1)"
@@ -820,10 +826,9 @@ async fn session_labels(ids: &[String]) -> laravel::Result<HashMap<String, Sessi
         "select id, title, session_role as role, bot_id, {routine} as routine
          from sessions where id in (select value from json_each(?))"
     );
-    let found: Vec<SessionLabel> = connection
-        .query(db::sqlx::AssertSqlSafe(sql))
+    let found: Vec<SessionLabel> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(serde_json::to_string(ids)?)
-        .select_as::<SessionLabel>()
+        .fetch_all(db.read())
         .await?;
     Ok(found
         .into_iter()

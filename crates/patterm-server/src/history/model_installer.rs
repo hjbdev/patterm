@@ -4,11 +4,10 @@
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
-use laravel::http::client;
 use nix::libc;
 use patterm_history::semantic::{
     MODEL_BYTES, MODEL_FILE, MODEL_ID, MODEL_SHA256, MODEL_URL, model_path,
@@ -17,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
+
+use crate::outbound_http::OutboundHttp;
 
 const MARKER: &str = "installed.json";
 /// A marker is a few hundred bytes; anything larger is not ours.
@@ -27,6 +28,7 @@ const READ_CHUNK: usize = 64 * 1024;
 #[cfg(test)]
 type InstalledProbe = Arc<dyn Fn() + Send + Sync>;
 pub(crate) type InstallResult = Result<(), InstallError>;
+pub(crate) type OnChange = Arc<dyn Fn() + Send + Sync>;
 
 /// What the installer is doing. Only `Installed` means the bytes were checked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -139,6 +141,7 @@ struct Inner {
     manifest: Manifest,
     current: Mutex<InstallState>,
     operation: Mutex<Slot>,
+    on_change: OnceLock<OnChange>,
     /// A test pause inside the bounded installed probe, so the ordering
     /// between a probe and the guarded slot transition can be observed.
     #[cfg(test)]
@@ -172,10 +175,15 @@ impl Installer {
                 manifest,
                 current: Mutex::new(current),
                 operation: Mutex::new(Slot::default()),
+                on_change: OnceLock::new(),
                 #[cfg(test)]
                 probe: Mutex::new(None),
             }),
         }
+    }
+
+    pub(crate) fn on_change(&self, notify: OnChange) {
+        let _ = self.inner.on_change.set(notify);
     }
 
     pub fn state(&self) -> InstallState {
@@ -199,14 +207,14 @@ impl Installer {
     }
 
     /// Starts an install without waiting for it, for the owner's route. A
-    /// valid install is left alone, and the work is owned by a Laravel task.
+    /// valid install is left alone, and the work is owned by a Tokio task.
     /// Returns whether an operation was begun (or joined); a closed installer
     /// refuses even when the caller already holds this instance.
-    pub fn start(&self) -> bool {
+    pub fn start(&self, http: &OutboundHttp) -> bool {
         if self.installed() {
             return false;
         }
-        self.begin().is_some()
+        self.begin(http).is_some()
     }
 
     /// Waits until the install that is running now settles. Used when
@@ -301,7 +309,7 @@ impl Installer {
         }
     }
 
-    fn begin(&self) -> Option<Arc<Operation>> {
+    fn begin(&self, http: &OutboundHttp) -> Option<Arc<Operation>> {
         let mut slot = self
             .inner
             .operation
@@ -332,8 +340,9 @@ impl Installer {
         };
         let inner = Arc::clone(&self.inner);
         let worker = Arc::clone(&operation);
-        drop(laravel::task::spawn(async move {
-            inner.run(worker, guard).await;
+        let http = http.clone();
+        drop(tokio::spawn(async move {
+            inner.run(http, worker, guard).await;
         }));
         Some(operation)
     }
@@ -353,9 +362,14 @@ impl Inner {
         installed_on_disk(&self.directory, &self.path, &self.manifest)
     }
 
-    async fn run(self: Arc<Self>, operation: Arc<Operation>, guard: OperationGuard) {
+    async fn run(
+        self: Arc<Self>,
+        http: OutboundHttp,
+        operation: Arc<Operation>,
+        guard: OperationGuard,
+    ) {
         let mut cancelled = operation.cancel.subscribe();
-        let result = self.perform(&mut cancelled).await;
+        let result = self.perform(&http, &mut cancelled).await;
         let state = match &result {
             Ok(()) => InstallState::Installed,
             Err(InstallError::Cancelled) => InstallState::Absent,
@@ -370,7 +384,11 @@ impl Inner {
         guard.disarm();
     }
 
-    async fn perform(self: &Arc<Self>, cancelled: &mut watch::Receiver<bool>) -> InstallResult {
+    async fn perform(
+        self: &Arc<Self>,
+        http: &OutboundHttp,
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> InstallResult {
         if self.installed() {
             return Ok(());
         }
@@ -384,7 +402,7 @@ impl Inner {
         if self.adopt_existing(cancelled).await? {
             return Ok(());
         }
-        self.download(cancelled).await
+        self.download(http, cancelled).await
     }
 
     async fn private_directory(&self) -> std::io::Result<()> {
@@ -457,7 +475,11 @@ impl Inner {
         Ok(true)
     }
 
-    async fn download(self: &Arc<Self>, cancelled: &mut watch::Receiver<bool>) -> InstallResult {
+    async fn download(
+        self: &Arc<Self>,
+        http: &OutboundHttp,
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> InstallResult {
         let _ = tokio::fs::remove_file(self.directory.join(MARKER)).await;
         let partial = self.directory.join(format!(
             ".{}.{}.partial",
@@ -469,7 +491,7 @@ impl Inner {
             inner: Arc::clone(self),
             armed: true,
         };
-        let result = self.fetch(&partial, cancelled).await;
+        let result = self.fetch(http, &partial, cancelled).await;
         if result.is_ok() {
             guard.disarm();
         }
@@ -479,6 +501,7 @@ impl Inner {
 
     async fn fetch(
         self: &Arc<Self>,
+        http: &OutboundHttp,
         partial: &Path,
         cancelled: &mut watch::Receiver<bool>,
     ) -> InstallResult {
@@ -488,7 +511,7 @@ impl Inner {
         });
         let response = tokio::select! {
             _ = wait_cancelled(cancelled) => return Err(InstallError::Cancelled),
-            response = client::get(&self.manifest.url).stream() => {
+            response = http.get(&self.manifest.url).stream() => {
                 response.map_err(|error| InstallError::Http(error.to_string()))?
             }
         };
@@ -620,8 +643,8 @@ impl Inner {
             *current = state;
             changed
         };
-        if changed {
-            crate::history::announce_semantic_search();
+        if changed && let Some(notify) = self.on_change.get() {
+            notify();
         }
     }
 
@@ -860,11 +883,11 @@ mod tests {
     use tokio::task::JoinHandle;
 
     impl Installer {
-        async fn install(&self) -> InstallResult {
+        async fn install(&self, http: &OutboundHttp) -> InstallResult {
             if self.installed() {
                 return Ok(());
             }
-            let operation = self.begin().ok_or(InstallError::Closed)?;
+            let operation = self.begin(http).ok_or(InstallError::Closed)?;
             Self::follow(operation.done.subscribe()).await
         }
 
@@ -1015,16 +1038,8 @@ mod tests {
         Arc::new(Operation { cancel, done })
     }
 
-    /// The HTTP client needs the application it belongs to, as the server
-    /// runs it. Tests build a bare application rather than serving one.
-    fn application() -> laravel::Application {
-        laravel::Application::configure().create()
-    }
-
     async fn install(installer: &Installer) -> InstallResult {
-        application()
-            .scope(async || installer.install().await)
-            .await
+        installer.install(&OutboundHttp::default()).await
     }
 
     async fn wait_hits(hits: &Arc<AtomicUsize>, expected: usize) {
@@ -1108,13 +1123,9 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let (url, task) = stalled_server(hits.clone()).await;
         let installer = installer(directory.path(), manifest(url, b"pinned-model-bytes"));
-        application()
-            .scope(async || {
-                assert!(installer.start());
-                wait_hits(&hits, 1).await;
-                installer.remove().await.expect("remove");
-            })
-            .await;
+        assert!(installer.start(&OutboundHttp::default()));
+        wait_hits(&hits, 1).await;
+        installer.remove().await.expect("remove");
         task.abort();
         assert!(!installer.installed());
         assert_eq!(installer.state(), InstallState::Absent);
@@ -1256,8 +1267,8 @@ mod tests {
         )
         .await;
         let installer = installer(directory.path(), manifest(url, &body));
-        let app = application();
-        let install = app.scope(async || installer.install().await);
+        let http = OutboundHttp::default();
+        let install = installer.install(&http);
         let cancel = async {
             // Cancel while the server holds the stream open after its first
             // chunk, so the installer is genuinely mid-download.
@@ -1288,8 +1299,8 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let (url, task) = stalled_server(hits.clone()).await;
         let installer = installer(directory.path(), manifest(url, &body));
-        let app = application();
-        let install = app.scope(async || installer.install().await);
+        let http = OutboundHttp::default();
+        let install = installer.install(&http);
         let cancel = async {
             wait_hits(&hits, 1).await;
             installer.cancel();
@@ -1338,10 +1349,8 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let (url, task) = server(body.clone(), None, None, hits.clone()).await;
         let installer = installer(directory.path(), manifest(url, &body));
-        let app = application();
-        let (first, second) = app
-            .scope(async || tokio::join!(installer.install(), installer.install()))
-            .await;
+        let http = OutboundHttp::default();
+        let (first, second) = tokio::join!(installer.install(&http), installer.install(&http));
         task.await.expect("server");
         first.expect("first");
         second.expect("second");
@@ -1358,10 +1367,8 @@ mod tests {
         let mut expected = manifest(url, &body);
         expected.sha256 = "0".repeat(64);
         let installer = installer(directory.path(), expected);
-        let app = application();
-        let (first, second) = app
-            .scope(async || tokio::join!(installer.install(), installer.install()))
-            .await;
+        let http = OutboundHttp::default();
+        let (first, second) = tokio::join!(installer.install(&http), installer.install(&http));
         task.await.expect("server");
         assert!(matches!(first, Err(InstallError::Digest)), "{first:?}");
         assert!(matches!(second, Err(InstallError::Digest)), "{second:?}");
@@ -1376,13 +1383,13 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let (url, task) = stalled_server(hits.clone()).await;
         let installer = installer(directory.path(), manifest(url, &body));
-        let app = application();
-        let installs = app.scope(async || tokio::join!(installer.install(), installer.install()));
+        let http = OutboundHttp::default();
         let cancel = async {
             wait_hits(&hits, 1).await;
             installer.cancel();
         };
-        let ((first, second), ()) = tokio::join!(installs, cancel);
+        let (first, second, ()) =
+            tokio::join!(installer.install(&http), installer.install(&http), cancel);
         task.abort();
         assert!(matches!(first, Err(InstallError::Cancelled)), "{first:?}");
         assert!(matches!(second, Err(InstallError::Cancelled)), "{second:?}");
@@ -1434,9 +1441,9 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let (url, task) = stalled_server(hits.clone()).await;
         let installer = installer(directory.path(), manifest(url, &body));
-        let app = application();
+        let http = OutboundHttp::default();
         {
-            let mut install = Box::pin(app.scope(async || installer.install().await));
+            let mut install = Box::pin(installer.install(&http));
             tokio::select! {
                 result = &mut install => panic!("the install returned early: {result:?}"),
                 () = wait_hits(&hits, 1) => {}
@@ -1463,20 +1470,18 @@ mod tests {
             directory.path(),
             manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"never-fetched"),
         );
-        let result = application()
-            .scope(async || {
-                // The worker is spawned but cannot run until this task
-                // yields, so the cancel lands with no receiver yet.
-                let operation = installer.begin().expect("operation");
-                installer.cancel();
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    Installer::follow(operation.done.subscribe()),
-                )
-                .await
-                .expect("the stored cancel is observed")
-            })
-            .await;
+        // The worker is spawned but cannot run until this task
+        // yields, so the cancel lands with no receiver yet.
+        let operation = installer
+            .begin(&OutboundHttp::default())
+            .expect("operation");
+        installer.cancel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            Installer::follow(operation.done.subscribe()),
+        )
+        .await
+        .expect("the stored cancel is observed");
         assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
         assert_eq!(installer.state(), InstallState::Absent);
         assert!(!installer.path().exists());
@@ -1492,21 +1497,19 @@ mod tests {
             directory.path(),
             manifest("http://127.0.0.1:9/model.gguf".to_owned(), &body),
         );
-        application()
-            .scope(async || {
-                let operation = installer.begin().expect("operation");
-                wait_state(&installer, InstallState::Installed).await;
-                // The worker has finished and left its result in the watch;
-                // subscribing now must still receive it.
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    Installer::follow(operation.done.subscribe()),
-                )
-                .await
-                .expect("the stored result is observed")
-                .expect("adopted");
-            })
-            .await;
+        let operation = installer
+            .begin(&OutboundHttp::default())
+            .expect("operation");
+        wait_state(&installer, InstallState::Installed).await;
+        // The worker has finished and left its result in the watch;
+        // subscribing now must still receive it.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            Installer::follow(operation.done.subscribe()),
+        )
+        .await
+        .expect("the stored result is observed")
+        .expect("adopted");
         assert!(installer.installed());
     }
 
@@ -1580,13 +1583,13 @@ mod tests {
             directory.path(),
             manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"never-fetched"),
         );
-        let app = application();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime");
+        let http = OutboundHttp::default();
         let operation = runtime
-            .block_on(app.scope(async || installer.begin()))
+            .block_on(async { installer.begin(&http) })
             .expect("operation");
         // The worker was spawned but never polled; dropping the runtime drops
         // the future and its operation guard.
@@ -1617,9 +1620,9 @@ mod tests {
         assert!(matches!(result, Err(InstallError::Aborted)), "{result:?}");
         // No implicit retry: the abort released the slot, so a new explicit
         // request starts its own attempt.
-        let retry = runtime.block_on(app.scope(async || {
-            tokio::time::timeout(Duration::from_secs(2), installer.install()).await
-        }));
+        let retry = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), installer.install(&http)).await
+        });
         assert!(matches!(retry, Ok(Err(InstallError::Http(_)))), "{retry:?}");
     }
 
@@ -1630,25 +1633,22 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let (url, task) = stalled_then_full_server(body.clone(), hits.clone()).await;
         let installer = installer(directory.path(), manifest(url, &body));
-        let app = application();
         let operation = operation();
-        let handle = app
-            .scope(async || {
-                installer.inner.operation.lock().expect("slot").operation =
-                    Some(Arc::clone(&operation));
-                let guard = OperationGuard {
-                    inner: Arc::clone(&installer.inner),
-                    operation: Arc::clone(&operation),
-                    armed: true,
-                };
-                let inner = Arc::clone(&installer.inner);
-                let worker = Arc::clone(&operation);
-                Some(laravel::task::spawn(async move {
-                    inner.run(worker, guard).await;
-                }))
+        let handle = {
+            installer.inner.operation.lock().expect("slot").operation =
+                Some(Arc::clone(&operation));
+            let guard = OperationGuard {
+                inner: Arc::clone(&installer.inner),
+                operation: Arc::clone(&operation),
+                armed: true,
+            };
+            let inner = Arc::clone(&installer.inner);
+            let worker = Arc::clone(&operation);
+            let http = OutboundHttp::default();
+            tokio::spawn(async move {
+                inner.run(http, worker, guard).await;
             })
-            .await
-            .expect("worker");
+        };
         wait_for_partial(directory.path()).await;
         handle.abort();
         let _ = handle.await;
@@ -1675,7 +1675,7 @@ mod tests {
         assert!(matches!(result, Err(InstallError::Aborted)), "{result:?}");
         tokio::time::timeout(
             Duration::from_secs(5),
-            app.scope(async || installer.install().await),
+            installer.install(&OutboundHttp::default()),
         )
         .await
         .expect("the retry starts")
@@ -1694,68 +1694,65 @@ mod tests {
             directory.path(),
             manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
         );
-        let app = application();
-        app.scope(async || {
-            let aborted = operation();
-            installer.inner.operation.lock().expect("slot").operation = Some(Arc::clone(&aborted));
-            *installer.inner.current.lock().expect("state") = InstallState::Downloading {
-                received_bytes: 1,
-                total_bytes: 2,
-            };
-            let (reached, reached_rx) = mpsc::channel();
-            let (release, release_rx) = mpsc::channel();
-            let release_rx = Mutex::new(release_rx);
-            *installer.inner.probe.lock().expect("probe") = Some(Arc::new(move || {
-                let _ = reached.send(());
-                let _ = release_rx.lock().expect("release").recv();
-            }));
-            let inner = Arc::clone(&installer.inner);
-            let operation = Arc::clone(&aborted);
-            let abort = std::thread::spawn(move || inner.abort(&operation));
-            reached_rx.recv().expect("the abort reached its probe");
-            // The slot must still name the aborting operation, so a request
-            // arriving during the probe joins it instead of creating a retry
-            // that the old ordering could overwrite after releasing the slot.
-            let shared = installer.begin().expect("joined");
-            assert!(
-                Arc::ptr_eq(&shared, &aborted),
-                "a retry must not start before the aborted state settles"
-            );
-            let _ = release.send(());
-            abort.join().expect("abort");
-            assert!(
-                installer
-                    .inner
-                    .operation
-                    .lock()
-                    .expect("slot")
-                    .operation
-                    .is_none()
-            );
-            assert_eq!(installer.state(), InstallState::Absent);
-            let receiver = aborted.done.subscribe();
-            assert!(
-                matches!(
-                    receiver.borrow().as_ref().cloned(),
-                    Some(Err(InstallError::Aborted))
-                ),
-                "the abort is stored"
-            );
-            *installer.inner.probe.lock().expect("probe") = None;
-            // With the slot settled, a new explicit request starts its own
-            // operation rather than reusing the abort.
-            let retry = installer.begin().expect("retry");
-            assert!(!Arc::ptr_eq(&retry, &aborted));
-            retry.cancel.send_replace(true);
-            let result = tokio::time::timeout(
-                Duration::from_secs(2),
-                Installer::follow(retry.done.subscribe()),
-            )
-            .await
-            .expect("the retry settles");
-            assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
-        })
-        .await;
+        let aborted = operation();
+        installer.inner.operation.lock().expect("slot").operation = Some(Arc::clone(&aborted));
+        *installer.inner.current.lock().expect("state") = InstallState::Downloading {
+            received_bytes: 1,
+            total_bytes: 2,
+        };
+        let (reached, reached_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        *installer.inner.probe.lock().expect("probe") = Some(Arc::new(move || {
+            let _ = reached.send(());
+            let _ = release_rx.lock().expect("release").recv();
+        }));
+        let inner = Arc::clone(&installer.inner);
+        let operation = Arc::clone(&aborted);
+        let abort = std::thread::spawn(move || inner.abort(&operation));
+        reached_rx.recv().expect("the abort reached its probe");
+        // The slot must still name the aborting operation, so a request
+        // arriving during the probe joins it instead of creating a retry
+        // that the old ordering could overwrite after releasing the slot.
+        let http = OutboundHttp::default();
+        let shared = installer.begin(&http).expect("joined");
+        assert!(
+            Arc::ptr_eq(&shared, &aborted),
+            "a retry must not start before the aborted state settles"
+        );
+        let _ = release.send(());
+        abort.join().expect("abort");
+        assert!(
+            installer
+                .inner
+                .operation
+                .lock()
+                .expect("slot")
+                .operation
+                .is_none()
+        );
+        assert_eq!(installer.state(), InstallState::Absent);
+        let receiver = aborted.done.subscribe();
+        assert!(
+            matches!(
+                receiver.borrow().as_ref().cloned(),
+                Some(Err(InstallError::Aborted))
+            ),
+            "the abort is stored"
+        );
+        *installer.inner.probe.lock().expect("probe") = None;
+        // With the slot settled, a new explicit request starts its own
+        // operation rather than reusing the abort.
+        let retry = installer.begin(&http).expect("retry");
+        assert!(!Arc::ptr_eq(&retry, &aborted));
+        retry.cancel.send_replace(true);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            Installer::follow(retry.done.subscribe()),
+        )
+        .await
+        .expect("the retry settles");
+        assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
     }
     #[tokio::test(flavor = "current_thread")]
     async fn a_closed_installer_refuses_a_start_before_any_worker() {
@@ -1768,7 +1765,7 @@ mod tests {
         installer.close();
         // A caller delayed past the close still holds this instance.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!installer.start());
+        assert!(!installer.start(&OutboundHttp::default()));
         assert_eq!(hits.load(Ordering::SeqCst), 0, "no request may start");
         assert_eq!(installer.state(), InstallState::Absent);
         assert!(
@@ -1799,8 +1796,8 @@ mod tests {
         )
         .await;
         let installer = installer(directory.path(), manifest(url, &body));
-        let app = application();
-        let install = app.scope(async || installer.install().await);
+        let http = OutboundHttp::default();
+        let install = installer.install(&http);
         tokio::pin!(install);
         tokio::select! {
             result = &mut install => panic!("the install returned early: {result:?}"),
@@ -1821,27 +1818,23 @@ mod tests {
             directory.path(),
             manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"never-fetched"),
         );
-        application()
-            .scope(async || {
-                installer.start();
-                assert!(
-                    matches!(
-                        installer.state(),
-                        InstallState::Downloading {
-                            received_bytes: 0,
-                            total_bytes: 13
-                        }
-                    ),
-                    "{:?}",
-                    installer.state()
-                );
-                installer.cancel();
-                tokio::time::timeout(Duration::from_secs(2), installer.settled())
-                    .await
-                    .expect("the cancelled install settles");
-                assert_eq!(installer.state(), InstallState::Absent);
-            })
-            .await;
+        installer.start(&OutboundHttp::default());
+        assert!(
+            matches!(
+                installer.state(),
+                InstallState::Downloading {
+                    received_bytes: 0,
+                    total_bytes: 13
+                }
+            ),
+            "{:?}",
+            installer.state()
+        );
+        installer.cancel();
+        tokio::time::timeout(Duration::from_secs(2), installer.settled())
+            .await
+            .expect("the cancelled install settles");
+        assert_eq!(installer.state(), InstallState::Absent);
     }
     #[tokio::test]
     async fn install_status_changes_announce_once_without_progress_spam() {
@@ -1850,38 +1843,40 @@ mod tests {
             directory.path(),
             manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
         );
-        let app = application();
-        app.scope(async || {
-            let events = laravel::event::fake();
-            const TOPIC: usize = 1;
-            installer.inner.set(InstallState::Downloading {
-                received_bytes: 0,
-                total_bytes: 2,
+        let bus = crate::events::Events::default();
+        let events = bus.fake();
+        installer.on_change(Arc::new(move || {
+            bus.record_if_faked(&crate::events::DataChanged {
+                topics: vec![patterm_protocol::changes::ChangeTopic::SemanticSearch],
             });
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while events.dispatched::<crate::events::DataChanged>().len() < TOPIC {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the install announced");
-            installer.inner.set(InstallState::Downloading {
-                received_bytes: 1,
-                total_bytes: 2,
-            });
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            events.assert_dispatched_times::<crate::events::DataChanged>(TOPIC);
-
-            installer.inner.set(InstallState::Verifying);
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while events.dispatched::<crate::events::DataChanged>().len() < TOPIC + 1 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("verifying announced");
-            events.assert_dispatched_times::<crate::events::DataChanged>(TOPIC + 1);
+        }));
+        const TOPIC: usize = 1;
+        installer.inner.set(InstallState::Downloading {
+            received_bytes: 0,
+            total_bytes: 2,
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while events.dispatched::<crate::events::DataChanged>().len() < TOPIC {
+                tokio::task::yield_now().await;
+            }
         })
-        .await;
+        .await
+        .expect("the install announced");
+        installer.inner.set(InstallState::Downloading {
+            received_bytes: 1,
+            total_bytes: 2,
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        events.assert_dispatched_times::<crate::events::DataChanged>(TOPIC);
+
+        installer.inner.set(InstallState::Verifying);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while events.dispatched::<crate::events::DataChanged>().len() < TOPIC + 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("verifying announced");
+        events.assert_dispatched_times::<crate::events::DataChanged>(TOPIC + 1);
     }
 }

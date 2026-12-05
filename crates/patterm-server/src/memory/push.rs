@@ -16,10 +16,8 @@ use std::fmt::Display;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use laravel::db;
-
 use super::{MemoryCaller, Role, pushed};
-use crate::database::APP_READ;
+use crate::database::Database;
 
 /// What a harness adds to an agent's context before a prompt.
 #[derive(Clone, Debug)]
@@ -53,7 +51,7 @@ impl MemoryPush {
     /// else `send` isn't called. Updates for one process run in call order.
     /// A failed update is logged and the next prompt sends the whole current
     /// state; it never holds the prompt back, so this returns nothing.
-    pub async fn deliver<F, Fut, E>(&self, process_id: &str, send: F)
+    pub async fn deliver<F, Fut, E>(&self, db: &Database, process_id: &str, send: F)
     where
         F: FnOnce(MemoryUpdate) -> Fut,
         Fut: Future<Output = Result<(), E>>,
@@ -67,7 +65,7 @@ impl MemoryPush {
                 .or_default(),
         );
         let turn = chain.lock().await;
-        if let Err(error) = self.update(process_id, send).await {
+        if let Err(error) = self.update(db, process_id, send).await {
             // A failed update may have changed the agent's context partly,
             // so what it holds is unknown: send the whole state next time.
             self.delivered
@@ -93,13 +91,13 @@ impl MemoryPush {
             .remove(process_id);
     }
 
-    async fn update<F, Fut, E>(&self, process_id: &str, send: F) -> Result<(), String>
+    async fn update<F, Fut, E>(&self, db: &Database, process_id: &str, send: F) -> Result<(), String>
     where
         F: FnOnce(MemoryUpdate) -> Fut,
         Fut: Future<Output = Result<(), E>>,
         E: Display,
     {
-        let Some(caller) = push_caller(process_id).await.map_err(|e| e.to_string())? else {
+        let Some(caller) = push_caller(db, process_id).await.map_err(|e| e.to_string())? else {
             return Ok(());
         };
         let last = self
@@ -110,7 +108,7 @@ impl MemoryPush {
             .copied();
         // A switch change, either way, sends the whole new state.
         let since = last.filter(|last| last.enabled).map(|last| last.revision);
-        let current = pushed(&caller, since).await.map_err(|e| e.to_string())?;
+        let current = pushed(db, &caller, since).await.map_err(|e| e.to_string())?;
         let changes = if last.is_some_and(|last| !last.enabled) && !current.enabled {
             None
         } else {
@@ -119,7 +117,7 @@ impl MemoryPush {
         let full = changes.is_some() && current.full;
         let snapshot = match &changes {
             Some(changes) if full => changes.clone(),
-            _ => pushed(&caller, None).await.map_err(|e| e.to_string())?.text,
+            _ => pushed(db, &caller, None).await.map_err(|e| e.to_string())?.text,
         };
         send(MemoryUpdate {
             changes,
@@ -143,16 +141,18 @@ impl MemoryPush {
 }
 
 /// The assistant or bot session running in `process_id`, if any.
-async fn push_caller(process_id: &str) -> laravel::Result<Option<MemoryCaller>> {
-    let row = db::connection(APP_READ)?
-        .query(
-            "select id, session_role, bot_id, harness from sessions
-             where process_id = ? and session_role in ('assistant', 'bot') and exited_at is null
-             order by started_at desc limit 1",
-        )
-        .bind(process_id.to_owned())
-        .select_one_as::<(String, String, Option<String>, Option<String>)>()
-        .await?;
+async fn push_caller(
+    db: &Database,
+    process_id: &str,
+) -> crate::error::AppResult<Option<MemoryCaller>> {
+    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "select id, session_role, bot_id, harness from sessions
+         where process_id = ? and session_role in ('assistant', 'bot') and exited_at is null
+         order by started_at desc limit 1",
+    )
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?;
     let Some((session_id, role, bot_id, harness)) = row else {
         return Ok(None);
     };

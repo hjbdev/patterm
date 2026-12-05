@@ -17,8 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use laravel::db;
-use laravel::http::StatusCode;
+use axum::http::StatusCode;
 use patterm_protocol::agents::{AgentSent, DeliveryOutcome, DeliveryState};
 use patterm_protocol::conversation::{QueueDelivery, QueuedMessage};
 use patterm_protocol::harness_host::{
@@ -30,8 +29,10 @@ use sha2::{Digest as _, Sha256};
 
 use super::compaction::{self, Signal};
 use super::{Agents, host_error, lock};
+use crate::app::App;
 use crate::bots::inbox::{self, Delivery, Dispatch, Target};
-use crate::database::{APP, APP_READ};
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::hosts::HostError;
 use crate::time::now_iso;
 
@@ -186,7 +187,7 @@ impl Resolved {
 enum Failed {
     Uncertain(String),
     Busy(String),
-    Rejected(laravel::Error),
+    Rejected(AppError),
     /// The source scope or bot purview was revoked before native handoff.
     Dropped,
 }
@@ -225,7 +226,7 @@ impl Ledger {
     }
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Submission {
     payload_hash: String,
     state: String,
@@ -233,7 +234,7 @@ struct Submission {
     error: Option<String>,
 }
 
-#[derive(db::FromRow, Clone)]
+#[derive(sqlx::FromRow, Clone)]
 struct Held {
     seq: i64,
     message_id: String,
@@ -266,11 +267,11 @@ impl Agents {
     }
 
     /// Whether a prompt waits to go to the agent: held, or being flushed.
-    pub(super) async fn prompt_pending(&self, process_id: &str) -> laravel::Result<bool> {
+    pub(super) async fn prompt_pending(&self, db: &Database, process_id: &str) -> AppResult<bool> {
         if lock(&self.ledger.flushing).contains_key(process_id) {
             return Ok(true);
         }
-        Ok(next_held(process_id).await?.is_some())
+        Ok(next_held(db, process_id).await?.is_some())
     }
 
     /// A new prompt ID: a bare UUID, the key Patterm stores, as the
@@ -282,10 +283,11 @@ impl Agents {
 
     /// Sends a prompt, or answers a retry of one already sent.
     pub async fn send(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         process_id: &str,
         resolved: Resolved,
-    ) -> laravel::Result<AgentSent> {
+    ) -> AppResult<AgentSent> {
         if resolved.text.trim().is_empty() && resolved.files() == 0 {
             return Err(unprocessable("Message is empty"));
         }
@@ -297,16 +299,16 @@ impl Agents {
             // Patterm's own IDs take the harness's native form: Claude and
             // Antigravity want a bare UUID, OpenCode `msg_…`.
             let message_id = Self::new_message_id();
-            if next_held(process_id).await?.is_some() {
+            if next_held(&app.db, process_id).await?.is_some() {
                 return self
-                    .hold(process_id, &message_id, &resolved, &hash, None)
+                    .hold(app, process_id, &message_id, &resolved, &hash, None)
                     .await;
             }
             return self
-                .dispatch(process_id, &message_id, &resolved, None)
+                .dispatch(app, process_id, &message_id, &resolved, None)
                 .await;
         };
-        if let Some(held) = held(process_id, &message_id).await? {
+        if let Some(held) = held(&app.db, process_id, &message_id).await? {
             if held.payload_hash.as_deref() != Some(hash.as_str()) {
                 return Err(conflict(
                     "This message id was already used with a different payload",
@@ -325,7 +327,7 @@ impl Agents {
                 held_result(&message_id, &held.turn_kind)
             });
         }
-        if let Some(known) = submission(process_id, &message_id).await? {
+        if let Some(known) = submission(&app.db, process_id, &message_id).await? {
             if known.payload_hash != hash && known.payload_hash != resolved.legacy_hash() {
                 return Err(conflict(
                     "This message id was already used with a different payload",
@@ -343,9 +345,11 @@ impl Agents {
                     }));
             }
             // Uncertain or forgotten: only the agent's own record settles it.
-            if self.confirm_delivery(process_id, &message_id).await == DeliveryState::Accepted {
+            if self.confirm_delivery(app, process_id, &message_id).await == DeliveryState::Accepted
+            {
                 let sent = accepted(&message_id);
                 record(
+                    &app.db,
                     process_id,
                     &message_id,
                     &hash,
@@ -369,9 +373,10 @@ impl Agents {
                 })),
             });
         }
-        if let Some(backlog) = next_held(process_id).await? {
+        if let Some(backlog) = next_held(&app.db, process_id).await? {
             return self
                 .hold(
+                    app,
                     process_id,
                     &message_id,
                     &resolved,
@@ -380,27 +385,45 @@ impl Agents {
                 )
                 .await;
         }
-        record(process_id, &message_id, &hash, "uncertain", None, None).await?;
-        self.dispatch(process_id, &message_id, &resolved, Some(&hash))
+        record(
+            &app.db,
+            process_id,
+            &message_id,
+            &hash,
+            "uncertain",
+            None,
+            None,
+        )
+        .await?;
+        self.dispatch(app, process_id, &message_id, &resolved, Some(&hash))
             .await
     }
 
     /// One native send, with its outcome recorded when `hash` names a
     /// reservation.
     async fn dispatch(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         process_id: &str,
         message_id: &str,
         resolved: &Resolved,
         hash: Option<&str>,
-    ) -> laravel::Result<AgentSent> {
-        match self.native_send(process_id, message_id, resolved).await {
+    ) -> AppResult<AgentSent> {
+        match self.native_send(app, process_id, message_id, resolved).await {
             Ok(()) => {
                 let sent = accepted(message_id);
-                self.admitted(process_id, resolved).await;
+                self.admitted(app, process_id, resolved).await;
                 if let Some(hash) = hash
-                    && let Err(error) =
-                        record(process_id, message_id, hash, "accepted", Some(&sent), None).await
+                    && let Err(error) = record(
+                        &app.db,
+                        process_id,
+                        message_id,
+                        hash,
+                        "accepted",
+                        Some(&sent),
+                        None,
+                    )
+                    .await
                 {
                     // The agent has it; a later check confirms it.
                     tracing::warn!(%error, "a prompt's outcome could not be recorded");
@@ -410,6 +433,7 @@ impl Agents {
             Err(Failed::Uncertain(error)) => {
                 if let Some(hash) = hash {
                     record(
+                        &app.db,
                         process_id,
                         message_id,
                         hash,
@@ -427,21 +451,21 @@ impl Agents {
             }
             Err(Failed::Busy(turn_kind)) => {
                 if hash.is_some() {
-                    remove_submission(process_id, message_id).await?;
+                    remove_submission(&app.db, process_id, message_id).await?;
                 }
                 let hash = resolved.hash();
-                self.hold(process_id, message_id, resolved, &hash, Some(&turn_kind))
+                self.hold(app, process_id, message_id, resolved, &hash, Some(&turn_kind))
                     .await
             }
             Err(Failed::Rejected(error)) => {
                 if hash.is_some() {
-                    remove_submission(process_id, message_id).await?;
+                    remove_submission(&app.db, process_id, message_id).await?;
                 }
                 Err(error)
             }
             Err(Failed::Dropped) => {
                 if hash.is_some() {
-                    remove_submission(process_id, message_id).await?;
+                    remove_submission(&app.db, process_id, message_id).await?;
                 }
                 Ok(AgentSent {
                     delivery: DeliveryOutcome::Dropped,
@@ -456,6 +480,7 @@ impl Agents {
 
     async fn native_send(
         &self,
+        app: &App,
         process_id: &str,
         message_id: &str,
         resolved: &Resolved,
@@ -471,26 +496,23 @@ impl Agents {
         }
         // A hibernated agent wakes first; one that can't never got the
         // prompt, and the caller hears why.
-        if let Err(error) = self.ensure_awake(process_id).await {
+        if let Err(error) = self.ensure_awake(app, process_id).await {
             lock(&self.preserved_attention).remove(process_id);
             return Err(Failed::Rejected(error));
         }
         let result = match self.session_of(process_id) {
             Some(session_id) => {
-                let harnesses = laravel::resolve::<crate::harness::Harnesses>()
-                    .await
-                    .map_err(Failed::Rejected)?;
-                self.push_memory(&harnesses, process_id, &session_id).await;
+                self.push_memory(app, process_id, &session_id).await;
                 // The source scope is checked again after waking and memory,
                 // immediately before the native handoff.
                 if !resolved.scope_set().is_empty()
-                    && !crate::bots::relay::Relay::allow_held_prompt(process_id, resolved)
+                    && !crate::bots::relay::Relay::allow_held_prompt(app, process_id, resolved)
                         .await
                         .map_err(Failed::Rejected)?
                 {
                     return Err(Failed::Dropped);
                 }
-                harnesses
+                app.harnesses
                     .command(&session_id, Command::Prompt(resolved.prompt(message_id)))
                     .await
             }
@@ -516,43 +538,38 @@ impl Agents {
 
     /// Brings an assistant's or bot's memory up to date before its prompt.
     /// A failed update never holds the prompt back; the next one is whole.
-    async fn push_memory(
-        &self,
-        harnesses: &crate::harness::Harnesses,
-        process_id: &str,
-        session_id: &str,
-    ) {
+    async fn push_memory(&self, app: &App, process_id: &str, session_id: &str) {
         if !crate::memory::push::supported(self.harness_of(process_id).as_deref()) {
             return;
         }
-        let Ok(push) = laravel::resolve::<crate::memory::push::MemoryPush>().await else {
-            return;
-        };
-        push.deliver(process_id, async |update| {
-            harnesses
-                .command(
-                    session_id,
-                    Command::Memory {
-                        changes: update.changes.unwrap_or_default(),
-                        snapshot: update.snapshot,
-                        full: update.full,
-                    },
-                )
-                .await
-                .map(drop)
-        })
-        .await;
+        app.memory_push
+            .deliver(&app.db, process_id, async |update| {
+                app.harnesses
+                    .command(
+                        session_id,
+                        Command::Memory {
+                            changes: update.changes.unwrap_or_default(),
+                            snapshot: update.snapshot,
+                            full: update.full,
+                        },
+                    )
+                    .await
+                    .map(drop)
+            })
+            .await;
     }
 
     /// Text typed to an agent by Patterm on someone's behalf: a message,
     /// a timer's callback, a parent's reply.
     pub async fn input(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         process_id: &str,
         text: &str,
         preserve_attention: bool,
-    ) -> laravel::Result<AgentSent> {
+    ) -> AppResult<AgentSent> {
         self.send(
+            app,
             process_id,
             Resolved {
                 text: text.to_owned(),
@@ -566,13 +583,15 @@ impl Agents {
     /// A bot-bound prompt with its immutable source scopes and, for a routine
     /// report, the user fallback a revoked project needs.
     pub async fn send_scoped(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         process_id: &str,
         text: &str,
         source_scopes: Vec<String>,
         routine_fallback: Option<crate::routines::launch::Fallback>,
-    ) -> laravel::Result<AgentSent> {
+    ) -> AppResult<AgentSent> {
         self.send(
+            app,
             process_id,
             Resolved {
                 text: text.to_owned(),
@@ -587,22 +606,21 @@ impl Agents {
     /// A parent's review of a child's request. Offers expire, so one is
     /// never held: it goes now, or the request moves on.
     pub async fn review_prompt(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         process_id: &str,
         text: &str,
         offer_id: &str,
-    ) -> laravel::Result<()> {
+    ) -> AppResult<()> {
         self.live(process_id)?;
         let chain = self.ledger.chain(process_id);
         let _sending = chain.lock().await;
-        let requests = laravel::resolve::<super::requests::ParentRequests>().await?;
-        let activity: Option<String> = db::connection(APP_READ)?
-            .query("select activity from processes where id = ?")
+        let activity: Option<String> = sqlx::query_scalar("select activity from processes where id = ?")
             .bind(process_id)
-            .scalar()
+            .fetch_optional(app.db.read())
             .await?;
-        if !requests.is_current(offer_id).await?
-            || next_held(process_id).await?.is_some()
+        if !app.parent_requests.is_current(&app.db, offer_id).await?
+            || next_held(&app.db, process_id).await?.is_some()
             || matches!(activity.as_deref(), Some("permission" | "question"))
         {
             return Err(conflict("Parent cannot review this offer now"));
@@ -613,9 +631,9 @@ impl Agents {
         };
         // Offer IDs are UUIDs, so one offer always sends the same prompt ID.
         let message_id = offer_id.to_owned();
-        match self.native_send(process_id, &message_id, &resolved).await {
+        match self.native_send(app, process_id, &message_id, &resolved).await {
             Ok(()) => {
-                self.admitted(process_id, &resolved).await;
+                self.admitted(app, process_id, &resolved).await;
                 Ok(())
             }
             // The parent may have it: keep the offer's deadline rather than
@@ -633,15 +651,15 @@ impl Agents {
     /// compaction. It waits its place behind prompts, and a busy agent or
     /// an uncertain send is reported rather than retried.
     pub async fn turn_command(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         process_id: &str,
         command: Command,
-    ) -> laravel::Result<serde_json::Value> {
+    ) -> AppResult<serde_json::Value> {
         let session_id = self.live(process_id)?;
         let chain = self.ledger.chain(process_id);
         let _sending = chain.lock().await;
-        self.ensure_awake(process_id).await?;
-        let harnesses = laravel::resolve::<crate::harness::Harnesses>().await?;
+        self.ensure_awake(app, process_id).await?;
         let compacting = matches!(&command, Command::Compact)
             || matches!(&command, Command::Command { name, .. } if name == "compact");
         // A goal that starts work counts as a turn, as a prompt does.
@@ -654,16 +672,16 @@ impl Agents {
                 }
             );
         if compacting {
-            compaction::signal(process_id, Signal::Compact).await;
+            compaction::signal(app, process_id, Signal::Compact).await;
         }
         let slash = matches!(&command, Command::Command { .. });
-        let result = match harnesses.command(&session_id, command).await {
+        let result = match app.harnesses.command(&session_id, command).await {
             Ok(value) => outcome(value),
             Err(HostError::Refused(message)) => Err(Failed::Rejected(conflict(message))),
             Err(error) => Err(Failed::Uncertain(error.to_string())),
         };
         if compacting && result.is_err() {
-            compaction::signal(process_id, Signal::CompactRejected).await;
+            compaction::signal(app, process_id, Signal::CompactRejected).await;
         }
         // Some slash commands start no turn, such as a rename or a local
         // setting, so their activity comes from the native state.
@@ -671,25 +689,25 @@ impl Agents {
         match result {
             Ok(value) => {
                 let marked = if reread {
-                    match harnesses.snapshot(&session_id).await {
+                    match app.harnesses.snapshot(&session_id).await {
                         Ok(subscribed) => {
-                            self.mark_snapshot(process_id, &session_id, &subscribed.snapshot)
+                            self.mark_snapshot(app, process_id, &session_id, &subscribed.snapshot)
                                 .await
                         }
                         Err(error) => Err(host_error(error)),
                     }
                 } else {
-                    self.mark_activity(process_id, "working", false).await
+                    self.mark_activity(app, process_id, "working", false).await
                 };
                 if let Err(error) = marked {
                     tracing::debug!(%error, "an agent's activity could not be marked");
                 }
                 if turn && !compacting {
-                    compaction::signal(process_id, Signal::Turn).await;
+                    compaction::signal(app, process_id, Signal::Turn).await;
                 }
                 Ok(value)
             }
-            Err(Failed::Uncertain(error)) => Err(laravel::abort_with(
+            Err(Failed::Uncertain(error)) => Err(AppError::http(
                 StatusCode::BAD_GATEWAY,
                 format!(
                     "The agent may have received this; check the conversation before trying again. {error}"
@@ -705,8 +723,9 @@ impl Agents {
 
     /// The agent took a prompt: it's working unless a prompt still waits on
     /// the user, and its title may follow.
-    async fn admitted(self: &Arc<Self>, process_id: &str, resolved: &Resolved) {
+    async fn admitted(&self, app: &App, process_id: &str, resolved: &Resolved) {
         self.admitted_inner(
+            app,
             process_id,
             Some(&resolved.text),
             resolved.preserve_attention,
@@ -718,53 +737,55 @@ impl Agents {
     /// prompt, but never schedules a title refresh with rendered digest
     /// text: that would outlive the admission and could carry revoked
     /// content into a later native command.
-    async fn focus_admitted(self: &Arc<Self>, process_id: &str) {
-        self.admitted_inner(process_id, None, false).await;
+    async fn focus_admitted(&self, app: &App, process_id: &str) {
+        self.admitted_inner(app, process_id, None, false).await;
     }
 
     async fn admitted_inner(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         process_id: &str,
         title_prompt: Option<&str>,
         preserve_attention: bool,
     ) {
         // New work starts a new failure episode.
-        if let Err(error) = crate::notifications::activity::prompt_dispatched(process_id).await {
+        if let Err(error) = crate::notifications::activity::prompt_dispatched(app, process_id).await
+        {
             tracing::debug!(%error, "an agent's failure notice could not be resolved");
         }
-        let waiting: Option<String> = match db::connection(APP_READ) {
-            Ok(connection) => connection
-                .query("select activity from processes where id = ?")
+        let waiting: Option<String> =
+            sqlx::query_scalar("select activity from processes where id = ?")
                 .bind(process_id)
-                .scalar()
+                .fetch_optional(app.db.read())
                 .await
-                .unwrap_or(None),
-            Err(_) => None,
-        };
+                .ok()
+                .flatten();
         if !matches!(waiting.as_deref(), Some("permission" | "question"))
             && let Err(error) = self
-                .set_activity(process_id, "working", false, preserve_attention)
+                .set_activity(app, process_id, "working", false, preserve_attention)
                 .await
         {
             tracing::debug!(%error, "an agent's activity could not be marked");
         }
-        compaction::signal(process_id, Signal::Turn).await;
+        compaction::signal(app, process_id, Signal::Turn).await;
         if let Some(prompt) = title_prompt {
-            self.refresh_title(process_id, prompt);
+            self.refresh_title(app, process_id, prompt);
         }
     }
 
     /// Asks the agent for its conversation's title a few times after a
     /// prompt, until it has one.
-    fn refresh_title(self: &Arc<Self>, process_id: &str, prompt: &str) {
-        let agents = Arc::clone(self);
+    fn refresh_title(&self, app: &App, process_id: &str, prompt: &str) {
+        let app = app.clone();
         let process_id = process_id.to_owned();
         let prompt = prompt.to_owned();
-        laravel::task::spawn(async move {
+        tokio::spawn(async move {
             for delay in TITLE_RETRY_DELAYS {
                 tokio::time::sleep(delay).await;
-                let Ok(title) = agents
+                let Ok(title) = app
+                    .agents
                     .command(
+                        &app,
                         &process_id,
                         Command::Title {
                             prompt: prompt.clone(),
@@ -782,27 +803,23 @@ impl Agents {
                     continue;
                 };
                 let title: String = title.chars().take(500).collect();
-                let updated = async {
-                    db::connection(APP)?
-                        .query(
-                            "update sessions set last_title = ? where process_id = ? and exited_at is null
-                               and coalesce(last_title, '') != ?",
-                        )
-                        .bind(&title)
-                        .bind(&process_id)
-                        .bind(&title)
-                        .statement()
-                        .await
-                }
+                let updated = sqlx::query(
+                    "update sessions set last_title = ? where process_id = ? and exited_at is null
+                       and coalesce(last_title, '') != ?",
+                )
+                .bind(&title)
+                .bind(&process_id)
+                .bind(&title)
+                .execute(app.db.write())
                 .await;
                 if let Ok(updated) = updated
                     && updated.rows_affected() > 0
                 {
-                    if let Some(session_id) = agents.session_of(&process_id) {
-                        crate::search::reindex_session(&session_id).await;
+                    if let Some(session_id) = app.agents.session_of(&process_id) {
+                        crate::search::reindex_session(&app.db, &session_id).await;
                     }
-                    let _ =
-                        super::changed(&[patterm_protocol::changes::ChangeTopic::Workbench]).await;
+                    super::changed(&app, &[patterm_protocol::changes::ChangeTopic::Workbench])
+                        .await;
                 }
                 return;
             }
@@ -812,37 +829,38 @@ impl Agents {
     /// Stores a prompt the agent can't take yet. It was definitively not
     /// sent, so sending it later can't run it twice.
     async fn hold(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         process_id: &str,
         message_id: &str,
         resolved: &Resolved,
         hash: &str,
         turn_kind: Option<&str>,
-    ) -> laravel::Result<AgentSent> {
+    ) -> AppResult<AgentSent> {
         let turn_kind = turn_kind.unwrap_or("turn");
         let mut payload = resolved.clone();
         payload.message_id = None;
-        db::connection(APP)?
-            .query(
-                "insert into integrated_held_prompts (process_id, message_id, payload, payload_hash, turn_kind, created_at)
-                 values (?, ?, ?, ?, ?, ?) on conflict (process_id, message_id) do nothing",
-            )
-            .bind(process_id)
-            .bind(message_id)
-            .bind(serde_json::to_string(&payload)?)
-            .bind(hash)
-            .bind(turn_kind)
-            .bind(now_iso())
-            .statement()
-            .await?;
-        self.queue_changed(process_id).await;
-        self.flush_held(process_id, false);
+        let payload = serde_json::to_string(&payload).map_err(AppError::internal)?;
+        sqlx::query(
+            "insert into integrated_held_prompts (process_id, message_id, payload, payload_hash, turn_kind, created_at)
+             values (?, ?, ?, ?, ?, ?) on conflict (process_id, message_id) do nothing",
+        )
+        .bind(process_id)
+        .bind(message_id)
+        .bind(payload)
+        .bind(hash)
+        .bind(turn_kind)
+        .bind(now_iso())
+        .execute(app.db.write())
+        .await?;
+        self.queue_changed(app, process_id).await;
+        self.flush_held(app, process_id, false);
         Ok(held_result(message_id, turn_kind))
     }
 
     /// Sends held prompts, oldest first, once the agent can take input. A
     /// call while a pass runs joins it.
-    pub fn flush_held(&self, process_id: &str, retry_rejected: bool) {
+    pub fn flush_held(&self, app: &App, process_id: &str, retry_rejected: bool) {
         {
             let mut flushing = lock(&self.ledger.flushing);
             if let Some(again) = flushing.get_mut(process_id) {
@@ -851,22 +869,16 @@ impl Agents {
             }
             flushing.insert(process_id.to_owned(), false);
         }
+        let app = app.clone();
         let process_id = process_id.to_owned();
-        laravel::task::spawn(async move {
-            let agents: Arc<Agents> = match laravel::resolve::<Agents>().await {
-                Ok(agents) => agents.into(),
-                Err(error) => {
-                    tracing::warn!(%error, "held prompts could not be sent");
-                    return;
-                }
-            };
+        tokio::spawn(async move {
             let mut retry = retry_rejected;
             loop {
-                if let Err(error) = agents.deliver_held(&process_id, retry).await {
+                if let Err(error) = app.agents.deliver_held(&app, &process_id, retry).await {
                     tracing::debug!(%error, process = %process_id, "held prompts could not be sent");
                 }
                 retry = false;
-                let mut flushing = lock(&agents.ledger.flushing);
+                let mut flushing = lock(&app.agents.ledger.flushing);
                 if flushing.get(&process_id).copied() == Some(true) {
                     flushing.insert(process_id.clone(), false);
                     continue;
@@ -878,37 +890,40 @@ impl Agents {
     }
 
     async fn deliver_held(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         process_id: &str,
         mut retry_rejected: bool,
-    ) -> laravel::Result<()> {
+    ) -> AppResult<()> {
         if self.session_of(process_id).is_none() {
             return Ok(());
         }
         let chain = self.ledger.chain(process_id);
         let _sending = chain.lock().await;
-        while let Some(row) = next_held(process_id).await? {
-            let activity: Option<String> = db::connection(APP_READ)?
-                .query("select activity from processes where id = ?")
-                .bind(process_id)
-                .scalar()
-                .await?;
+        while let Some(row) = next_held(&app.db, process_id).await? {
+            let activity: Option<String> =
+                sqlx::query_scalar("select activity from processes where id = ?")
+                    .bind(process_id)
+                    .fetch_optional(app.db.read())
+                    .await?;
             if row.error.is_some() && !retry_rejected && activity.as_deref() != Some("idle") {
                 return Ok(());
             }
             retry_rejected = false;
-            let resolved: Resolved = serde_json::from_str(&row.payload)?;
+            let resolved: Resolved =
+                serde_json::from_str(&row.payload).map_err(AppError::internal)?;
             let hash = row.payload_hash.clone().unwrap_or_else(|| resolved.hash());
             // Claimed before the call, as a first send reserves its id.
-            claim_held(process_id, &row, &hash).await?;
-            self.queue_changed(process_id).await;
+            claim_held(&app.db, process_id, &row, &hash).await?;
+            self.queue_changed(app, process_id).await;
             match self
-                .native_send(process_id, &row.message_id, &resolved)
+                .native_send(app, process_id, &row.message_id, &resolved)
                 .await
             {
                 Ok(()) => {
                     let sent = accepted(&row.message_id);
                     record(
+                        &app.db,
                         process_id,
                         &row.message_id,
                         &hash,
@@ -917,26 +932,43 @@ impl Agents {
                         None,
                     )
                     .await?;
-                    self.admitted(process_id, &resolved).await;
+                    self.admitted(app, process_id, &resolved).await;
                 }
                 Err(Failed::Uncertain(error)) => {
                     // It may be running: never sent again, shown unconfirmed.
-                    release_held(process_id, &row, &hash, Some(&error), "unconfirmed").await?;
-                    self.queue_changed(process_id).await;
+                    release_held(&app.db, process_id, &row, &hash, Some(&error), "unconfirmed")
+                        .await?;
+                    self.queue_changed(app, process_id).await;
                 }
                 Err(Failed::Busy(_)) => {
-                    release_held(process_id, &row, &hash, row.error.as_deref(), "held").await?;
-                    self.queue_changed(process_id).await;
+                    release_held(
+                        &app.db,
+                        process_id,
+                        &row,
+                        &hash,
+                        row.error.as_deref(),
+                        "held",
+                    )
+                    .await?;
+                    self.queue_changed(app, process_id).await;
                     return Ok(());
                 }
                 Err(Failed::Rejected(error)) => {
-                    release_held(process_id, &row, &hash, Some(&error.to_string()), "held").await?;
-                    self.queue_changed(process_id).await;
+                    release_held(
+                        &app.db,
+                        process_id,
+                        &row,
+                        &hash,
+                        Some(&error.to_string()),
+                        "held",
+                    )
+                    .await?;
+                    self.queue_changed(app, process_id).await;
                     return Ok(());
                 }
                 Err(Failed::Dropped) => {
-                    remove_submission(process_id, &row.message_id).await?;
-                    self.queue_changed(process_id).await;
+                    remove_submission(&app.db, process_id, &row.message_id).await?;
+                    self.queue_changed(app, process_id).await;
                 }
             }
         }
@@ -949,16 +981,17 @@ impl Agents {
     /// fresh bounded rendering and one native prompt. Only the digest ID is
     /// durable; no rendered text is stored anywhere.
     pub(crate) async fn focus_dispatch(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         bot_id: &str,
         process_id: &str,
         digest_id: &str,
-    ) -> laravel::Result<FocusOutcome> {
+    ) -> AppResult<FocusOutcome> {
         // The wake-to-fence interval stays out of hibernation.
         let _awake = self.keep_awake(process_id);
         let chain = self.ledger.chain(process_id);
         let _sending = chain.lock().await;
-        if next_held(process_id).await?.is_some() {
+        if next_held(&app.db, process_id).await?.is_some() {
             return Ok(FocusOutcome::Backlog);
         }
         // Fail closed on a digest ID that cannot give a bare native UUID.
@@ -967,10 +1000,10 @@ impl Agents {
         };
         // Before waking or pushing memory, make sure the bot is still on
         // with Focus off. The writer repeats this at the fence.
-        let Some(bot) = crate::bots::settings::bot(bot_id).await? else {
+        let Some(bot) = crate::bots::settings::bot(&app.db, bot_id).await? else {
             return Ok(FocusOutcome::NotAdmitted);
         };
-        if !bot.enabled || inbox::focus(bot_id).await?.enabled {
+        if !bot.enabled || inbox::focus(&app.db, bot_id).await?.enabled {
             return Ok(FocusOutcome::NotAdmitted);
         }
         // Before waking or pushing memory, make sure this process is both
@@ -981,32 +1014,32 @@ impl Agents {
         let Some(tracked_before) = self.session_of(process_id) else {
             return Ok(FocusOutcome::NotAdmitted);
         };
-        let Some(before) = inbox::current_route(bot_id, process_id).await? else {
+        let Some(before) = inbox::current_route(&app.db, bot_id, process_id).await? else {
             return Ok(FocusOutcome::NotAdmitted);
         };
         if before != tracked_before {
             return Ok(FocusOutcome::NotAdmitted);
         }
-        if self.ensure_awake(process_id).await.is_err() {
+        if self.ensure_awake(app, process_id).await.is_err() {
             return Ok(FocusOutcome::NotAdmitted);
         }
-        let Some(session_id) = inbox::current_route(bot_id, process_id).await? else {
+        let Some(session_id) = inbox::current_route(&app.db, bot_id, process_id).await? else {
             return Ok(FocusOutcome::NotAdmitted);
         };
         if session_id != before || self.session_of(process_id).as_deref() != Some(&session_id) {
             return Ok(FocusOutcome::NotAdmitted);
         }
-        let harnesses = laravel::resolve::<crate::harness::Harnesses>().await?;
-        self.push_memory(&harnesses, process_id, &session_id).await;
+        self.push_memory(app, process_id, &session_id).await;
         // A prompt held while waking or pushing memory still goes first.
-        if next_held(process_id).await?.is_some() {
+        if next_held(&app.db, process_id).await?.is_some() {
             return Ok(FocusOutcome::Backlog);
         }
         let target = Target {
             process_id: process_id.to_owned(),
             session_id,
         };
-        let Some(dispatch) = inbox::begin_dispatch(bot_id, &target, digest_id).await? else {
+        let Some(dispatch) = inbox::begin_dispatch(&app.db, bot_id, &target, digest_id).await?
+        else {
             return Ok(FocusOutcome::NotAdmitted);
         };
         let prompt = Prompt {
@@ -1027,8 +1060,8 @@ impl Agents {
         } else {
             Command::Prompt(prompt)
         };
-        let result = harnesses.command(&dispatch.session_id, command).await;
-        self.settle_focus(bot_id, process_id, &dispatch, result)
+        let result = app.harnesses.command(&dispatch.session_id, command).await;
+        self.settle_focus(app, bot_id, process_id, &dispatch, result)
             .await
     }
 
@@ -1037,41 +1070,42 @@ impl Agents {
     /// success. A host refusal is definitive and frees the digest for a
     /// later attempt; every other send error may have arrived.
     async fn settle_focus(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         bot_id: &str,
         process_id: &str,
         dispatch: &Dispatch,
         result: Result<serde_json::Value, HostError>,
-    ) -> laravel::Result<FocusOutcome> {
+    ) -> AppResult<FocusOutcome> {
         let digest_id = &dispatch.digest_id;
         match result {
             Ok(value) => match serde_json::from_value::<PromptOutcome>(value) {
                 Ok(PromptOutcome::Accepted { .. }) => {
-                    inbox::confirm(bot_id, digest_id, Delivery::Delivered).await?;
-                    self.focus_admitted(process_id).await;
+                    inbox::confirm(&app.db, bot_id, digest_id, Delivery::Delivered).await?;
+                    self.focus_admitted(app, process_id).await;
                     Ok(FocusOutcome::Accepted)
                 }
                 Ok(PromptOutcome::Uncertain { error }) => {
-                    inbox::confirm(bot_id, digest_id, Delivery::Uncertain).await?;
+                    inbox::confirm(&app.db, bot_id, digest_id, Delivery::Uncertain).await?;
                     Ok(FocusOutcome::Uncertain(error))
                 }
                 Ok(PromptOutcome::Busy { turn_kind, error }) => {
-                    inbox::release(bot_id, digest_id).await?;
+                    inbox::release(&app.db, bot_id, digest_id).await?;
                     Ok(FocusOutcome::Busy(format!("{turn_kind}: {error}")))
                 }
                 Err(error) => {
-                    inbox::confirm(bot_id, digest_id, Delivery::Uncertain).await?;
+                    inbox::confirm(&app.db, bot_id, digest_id, Delivery::Uncertain).await?;
                     Ok(FocusOutcome::Uncertain(format!(
                         "unrecognised native acknowledgement: {error}"
                     )))
                 }
             },
             Err(HostError::Refused(message)) => {
-                inbox::release(bot_id, digest_id).await?;
+                inbox::release(&app.db, bot_id, digest_id).await?;
                 Ok(FocusOutcome::Rejected(message))
             }
             Err(error) => {
-                inbox::confirm(bot_id, digest_id, Delivery::Uncertain).await?;
+                inbox::confirm(&app.db, bot_id, digest_id, Delivery::Uncertain).await?;
                 Ok(FocusOutcome::Uncertain(error.to_string()))
             }
         }
@@ -1080,30 +1114,31 @@ impl Agents {
     /// Steers a queued prompt into the turn or withdraws it. Held prompts
     /// are Patterm's; the rest are the harness's own queue.
     pub async fn update_queued(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         process_id: &str,
         message_id: &str,
         steer: bool,
-    ) -> laravel::Result<()> {
-        if let Some(row) = held(process_id, message_id).await? {
+    ) -> AppResult<()> {
+        if let Some(row) = held(&app.db, process_id, message_id).await? {
             if steer {
                 if row.state == "held" {
-                    self.flush_held(process_id, true);
+                    self.flush_held(app, process_id, true);
                 }
                 return Ok(());
             }
-            db::connection(APP)?
-                .query(
-                    "delete from integrated_held_prompts where process_id = ? and message_id = ?",
-                )
-                .bind(process_id)
-                .bind(message_id)
-                .statement()
-                .await?;
-            self.queue_changed(process_id).await;
+            sqlx::query(
+                "delete from integrated_held_prompts where process_id = ? and message_id = ?",
+            )
+            .bind(process_id)
+            .bind(message_id)
+            .execute(app.db.write())
+            .await?;
+            self.queue_changed(app, process_id).await;
             return Ok(());
         }
         self.command(
+            app,
             process_id,
             Command::UpdateQueued {
                 message_id: message_id.to_owned(),
@@ -1117,21 +1152,28 @@ impl Agents {
     /// Native evidence that a prompt arrived. Absence from one read is
     /// unknown, never proof that nothing arrived.
     pub async fn delivery(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         process_id: &str,
         message_id: &str,
-    ) -> laravel::Result<DeliveryState> {
+    ) -> AppResult<DeliveryState> {
         self.live(process_id)?;
-        let state = self.confirm_delivery(process_id, message_id).await;
+        let state = self.confirm_delivery(app, process_id, message_id).await;
         if state == DeliveryState::Accepted {
-            self.settle_unconfirmed(process_id, message_id).await?;
+            self.settle_unconfirmed(app, process_id, message_id).await?;
         }
         Ok(state)
     }
 
-    async fn confirm_delivery(&self, process_id: &str, message_id: &str) -> DeliveryState {
+    async fn confirm_delivery(
+        &self,
+        app: &App,
+        process_id: &str,
+        message_id: &str,
+    ) -> DeliveryState {
         match self
             .command(
+                app,
                 process_id,
                 Command::Delivery {
                     client_message_id: message_id.to_owned(),
@@ -1146,33 +1188,34 @@ impl Agents {
         }
     }
 
-    async fn settle_unconfirmed(&self, process_id: &str, message_id: &str) -> laravel::Result<()> {
-        let settled = db::connection(APP)?
-            .transaction(async |tx| {
-                let removed = tx
-                    .query(
-                        "delete from integrated_held_prompts
-                         where process_id = ? and message_id = ? and state = 'unconfirmed'",
-                    )
-                    .bind(process_id)
-                    .bind(message_id)
-                    .statement()
-                    .await?;
-                if removed.rows_affected() > 0 {
-                    tx.query(
-                        "update integrated_submissions set state = 'accepted', error = null
-                         where process_id = ? and message_id = ?",
-                    )
-                    .bind(process_id)
-                    .bind(message_id)
-                    .statement()
-                    .await?;
-                }
-                Ok(removed.rows_affected() > 0)
-            })
+    async fn settle_unconfirmed(
+        &self,
+        app: &App,
+        process_id: &str,
+        message_id: &str,
+    ) -> AppResult<()> {
+        let mut tx = app.db.begin().await?;
+        let removed = sqlx::query(
+            "delete from integrated_held_prompts
+             where process_id = ? and message_id = ? and state = 'unconfirmed'",
+        )
+        .bind(process_id)
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await?;
+        if removed.rows_affected() > 0 {
+            sqlx::query(
+                "update integrated_submissions set state = 'accepted', error = null
+                 where process_id = ? and message_id = ?",
+            )
+            .bind(process_id)
+            .bind(message_id)
+            .execute(&mut *tx)
             .await?;
-        if settled {
-            self.queue_changed(process_id).await;
+        }
+        tx.commit().await?;
+        if removed.rows_affected() > 0 {
+            self.queue_changed(app, process_id).await;
         }
         Ok(())
     }
@@ -1182,7 +1225,12 @@ impl Agents {
     /// with it, so it can never be sent again there. The target must be the
     /// same live, acknowledged session, and the earlier rows must share its
     /// bot, role and project, all checked in the writer transaction.
-    pub async fn adopt_held(&self, session_id: &str, process_id: &str) -> laravel::Result<()> {
+    pub async fn adopt_held(
+        &self,
+        app: &App,
+        session_id: &str,
+        process_id: &str,
+    ) -> AppResult<()> {
         const EARLIER: &str = "select earlier.process_id from sessions earlier
              join sessions latest on latest.id = ? and latest.process_id = ?
              where earlier.harness = latest.harness and earlier.resume_id = latest.resume_id
@@ -1190,64 +1238,60 @@ impl Agents {
                and earlier.session_role = latest.session_role
                and earlier.bot_id is latest.bot_id
                and earlier.process_id != latest.process_id and earlier.exited_at is not null";
-        db::connection(APP)?
-            .transaction(async |tx| {
-                let target: Option<i64> = tx
-                    .query(
-                        "select 1 from sessions join processes on processes.id = sessions.process_id
-                         where sessions.id = ? and sessions.process_id = ? and sessions.exited_at is null
-                           and processes.status = 'running'
-                           and json_extract(sessions.runtime_state, '$.hostKind') = 'harness'",
-                    )
-                    .bind(session_id)
-                    .bind(process_id)
-                    .scalar()
-                    .await?;
-                if target.is_none() {
-                    return Ok(());
-                }
-                tx.query(db::sqlx::AssertSqlSafe(format!(
-                    "insert or ignore into integrated_submissions
-                       (process_id, message_id, payload_hash, state, result, error, created_at)
-                     select ?, submission.message_id, submission.payload_hash, submission.state,
-                       submission.result, submission.error, submission.created_at
-                     from integrated_submissions submission join integrated_held_prompts held
-                       on held.process_id = submission.process_id and held.message_id = submission.message_id
-                     where held.process_id in ({EARLIER})"
-                )))
-                .bind(process_id)
-                .bind(session_id)
-                .bind(process_id)
-                .statement()
-                .await?;
-                tx.query(db::sqlx::AssertSqlSafe(format!(
-                    "update or ignore integrated_held_prompts set process_id = ? where process_id in ({EARLIER})"
-                )))
-                .bind(process_id)
-                .bind(session_id)
-                .bind(process_id)
-                .statement()
-                .await?;
-                Ok(())
-            })
-            .await
+        let mut tx = app.db.begin().await?;
+        let target: Option<i64> = sqlx::query_scalar(
+            "select 1 from sessions join processes on processes.id = sessions.process_id
+             where sessions.id = ? and sessions.process_id = ? and sessions.exited_at is null
+               and processes.status = 'running'
+               and json_extract(sessions.runtime_state, '$.hostKind') = 'harness'",
+        )
+        .bind(session_id)
+        .bind(process_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if target.is_none() {
+            return Ok(());
+        }
+        let insert_sql = format!(
+            "insert or ignore into integrated_submissions
+               (process_id, message_id, payload_hash, state, result, error, created_at)
+             select ?, submission.message_id, submission.payload_hash, submission.state,
+               submission.result, submission.error, submission.created_at
+             from integrated_submissions submission join integrated_held_prompts held
+               on held.process_id = submission.process_id and held.message_id = submission.message_id
+             where held.process_id in ({EARLIER})"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(insert_sql))
+            .bind(process_id)
+            .bind(session_id)
+            .bind(process_id)
+            .execute(&mut *tx)
+            .await?;
+        let update_sql = format!(
+            "update or ignore integrated_held_prompts set process_id = ? where process_id in ({EARLIER})"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(update_sql))
+            .bind(process_id)
+            .bind(session_id)
+            .bind(process_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
-    async fn queue_changed(&self, process_id: &str) {
-        self.resync(process_id).await;
+    async fn queue_changed(&self, app: &App, process_id: &str) {
+        self.resync(app, process_id).await;
     }
 
     /// Something the conversation shows besides the host's events changed,
     /// such as held prompts or approvals: subscribers read it again.
-    pub(crate) async fn resync(&self, process_id: &str) {
-        let Ok(sockets) = laravel::resolve::<crate::socket::Sockets>().await else {
-            return;
-        };
-        if !sockets.subscribed(process_id) {
+    pub(crate) async fn resync(&self, app: &App, process_id: &str) {
+        if !app.sockets.subscribed(process_id) {
             return;
         }
         let epoch = self.epoch_of(process_id).unwrap_or_default();
-        sockets.send_to_subscribers(
+        app.sockets.send_to_subscribers(
             process_id,
             &patterm_protocol::socket::ServerEvent::ConversationEvents(
                 patterm_protocol::agents::ConversationEvents {
@@ -1261,13 +1305,15 @@ impl Agents {
     }
 
     /// Patterm's held prompts, as the conversation's queue shows them.
-    pub async fn held_queue(&self, process_id: &str) -> laravel::Result<Vec<QueuedMessage>> {
-        let rows = db::connection(APP_READ)?
-            .query(db::sqlx::AssertSqlSafe(format!(
-                "{HELD_SELECT} where process_id = ? order by seq"
-            )))
+    pub async fn held_queue(
+        &self,
+        db: &Database,
+        process_id: &str,
+    ) -> AppResult<Vec<QueuedMessage>> {
+        let sql = format!("{HELD_SELECT} where process_id = ? order by seq");
+        let rows: Vec<Held> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(process_id)
-            .select_as::<Held>()
+            .fetch_all(db.read())
             .await?;
         Ok(rows
             .into_iter()
@@ -1396,133 +1442,131 @@ fn focus_message(dispatch: &Dispatch) -> String {
     lines.join("\n")
 }
 
-async fn next_held(process_id: &str) -> laravel::Result<Option<Held>> {
-    db::connection(APP_READ)?
-        .query(db::sqlx::AssertSqlSafe(format!(
-            "{HELD_SELECT} where process_id = ? and state = 'held' order by seq limit 1"
-        )))
+async fn next_held(db: &Database, process_id: &str) -> AppResult<Option<Held>> {
+    let sql = format!("{HELD_SELECT} where process_id = ? and state = 'held' order by seq limit 1");
+    Ok(sqlx::query_as::<_, Held>(sqlx::AssertSqlSafe(sql))
         .bind(process_id)
-        .select_one_as::<Held>()
-        .await
+        .fetch_optional(db.read())
+        .await?)
 }
 
-async fn held(process_id: &str, message_id: &str) -> laravel::Result<Option<Held>> {
-    db::connection(APP_READ)?
-        .query(db::sqlx::AssertSqlSafe(format!(
-            "{HELD_SELECT} where process_id = ? and message_id = ?"
-        )))
+async fn held(db: &Database, process_id: &str, message_id: &str) -> AppResult<Option<Held>> {
+    let sql = format!("{HELD_SELECT} where process_id = ? and message_id = ?");
+    Ok(sqlx::query_as::<_, Held>(sqlx::AssertSqlSafe(sql))
         .bind(process_id)
         .bind(message_id)
-        .select_one_as::<Held>()
-        .await
+        .fetch_optional(db.read())
+        .await?)
 }
 
-async fn submission(process_id: &str, message_id: &str) -> laravel::Result<Option<Submission>> {
-    db::connection(APP_READ)?
-        .query(
-            "select payload_hash, state, result, error from integrated_submissions
-             where process_id = ? and message_id = ?",
-        )
-        .bind(process_id)
-        .bind(message_id)
-        .select_one_as::<Submission>()
-        .await
+async fn submission(
+    db: &Database,
+    process_id: &str,
+    message_id: &str,
+) -> AppResult<Option<Submission>> {
+    Ok(sqlx::query_as::<_, Submission>(
+        "select payload_hash, state, result, error from integrated_submissions
+         where process_id = ? and message_id = ?",
+    )
+    .bind(process_id)
+    .bind(message_id)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 async fn record(
+    db: &Database,
     process_id: &str,
     message_id: &str,
     hash: &str,
     state: &str,
     result: Option<&AgentSent>,
     error: Option<&str>,
-) -> laravel::Result<()> {
-    let result = result.map(serde_json::to_string).transpose()?;
-    let connection = db::connection(APP)?;
-    connection
-        .query(
-            "insert into integrated_submissions (process_id, message_id, payload_hash, state, result, error, created_at)
-             values (?, ?, ?, ?, ?, ?, ?)
-             on conflict (process_id, message_id) do update set
-               payload_hash = excluded.payload_hash, state = excluded.state, result = excluded.result,
-               error = excluded.error, created_at = excluded.created_at",
-        )
-        .bind(process_id)
-        .bind(message_id)
-        .bind(hash)
-        .bind(state)
-        .bind(result)
-        .bind(error)
-        .bind(now_iso())
-        .statement()
-        .await?;
+) -> AppResult<()> {
+    let result = result
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(AppError::internal)?;
+    sqlx::query(
+        "insert into integrated_submissions (process_id, message_id, payload_hash, state, result, error, created_at)
+         values (?, ?, ?, ?, ?, ?, ?)
+         on conflict (process_id, message_id) do update set
+           payload_hash = excluded.payload_hash, state = excluded.state, result = excluded.result,
+           error = excluded.error, created_at = excluded.created_at",
+    )
+    .bind(process_id)
+    .bind(message_id)
+    .bind(hash)
+    .bind(state)
+    .bind(result)
+    .bind(error)
+    .bind(now_iso())
+    .execute(db.write())
+    .await?;
     // Compacted, never deleted: a repeated id stays known for good.
-    connection
-        .query(
-            "update integrated_submissions set state = 'forgotten', result = null, error = null
-             where process_id = ? and state != 'forgotten' and message_id not in (
-               select message_id from integrated_submissions where process_id = ?
-               order by created_at desc, rowid desc limit ?)",
-        )
-        .bind(process_id)
-        .bind(process_id)
-        .bind(SUBMISSION_WINDOW)
-        .statement()
-        .await?;
+    sqlx::query(
+        "update integrated_submissions set state = 'forgotten', result = null, error = null
+         where process_id = ? and state != 'forgotten' and message_id not in (
+           select message_id from integrated_submissions where process_id = ?
+           order by created_at desc, rowid desc limit ?)",
+    )
+    .bind(process_id)
+    .bind(process_id)
+    .bind(SUBMISSION_WINDOW)
+    .execute(db.write())
+    .await?;
     Ok(())
 }
 
-async fn remove_submission(process_id: &str, message_id: &str) -> laravel::Result<()> {
-    db::connection(APP)?
-        .query("delete from integrated_submissions where process_id = ? and message_id = ?")
+async fn remove_submission(db: &Database, process_id: &str, message_id: &str) -> AppResult<()> {
+    sqlx::query("delete from integrated_submissions where process_id = ? and message_id = ?")
         .bind(process_id)
         .bind(message_id)
-        .statement()
+        .execute(db.write())
         .await?;
     Ok(())
 }
 
-async fn claim_held(process_id: &str, row: &Held, hash: &str) -> laravel::Result<()> {
-    db::connection(APP)?
-        .query("delete from integrated_held_prompts where process_id = ? and message_id = ?")
+async fn claim_held(db: &Database, process_id: &str, row: &Held, hash: &str) -> AppResult<()> {
+    sqlx::query("delete from integrated_held_prompts where process_id = ? and message_id = ?")
         .bind(process_id)
         .bind(&row.message_id)
-        .statement()
+        .execute(db.write())
         .await?;
-    record(process_id, &row.message_id, hash, "uncertain", None, None).await
+    record(db, process_id, &row.message_id, hash, "uncertain", None, None).await
 }
 
 /// Puts a claimed prompt back in its place: held when it definitively
 /// wasn't sent, unconfirmed when it may have been.
 async fn release_held(
+    db: &Database,
     process_id: &str,
     row: &Held,
     hash: &str,
     error: Option<&str>,
     state: &str,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
     if state == "held" {
-        remove_submission(process_id, &row.message_id).await?;
+        remove_submission(db, process_id, &row.message_id).await?;
     } else {
-        record(process_id, &row.message_id, hash, "uncertain", None, error).await?;
+        record(db, process_id, &row.message_id, hash, "uncertain", None, error).await?;
     }
-    db::connection(APP)?
-        .query(
-            "insert into integrated_held_prompts
-               (seq, process_id, message_id, payload, payload_hash, turn_kind, error, state, created_at)
-             values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(row.seq)
-        .bind(process_id)
-        .bind(&row.message_id)
-        .bind(&row.payload)
-        .bind(row.payload_hash.as_deref())
-        .bind(&row.turn_kind)
-        .bind(error)
-        .bind(state)
-        .bind(&row.created_at)
-        .statement()
-        .await?;
+    sqlx::query(
+        "insert into integrated_held_prompts
+           (seq, process_id, message_id, payload, payload_hash, turn_kind, error, state, created_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(row.seq)
+    .bind(process_id)
+    .bind(&row.message_id)
+    .bind(&row.payload)
+    .bind(row.payload_hash.as_deref())
+    .bind(&row.turn_kind)
+    .bind(error)
+    .bind(state)
+    .bind(&row.created_at)
+    .execute(db.write())
+    .await?;
     Ok(())
 }
 
@@ -1530,12 +1574,12 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn unprocessable(message: &str) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message)
+fn unprocessable(message: &str) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }
 
-fn conflict(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::CONFLICT, message.into())
+fn conflict(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::CONFLICT, message.into())
 }
 
 #[cfg(test)]
@@ -1545,7 +1589,6 @@ mod focus_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use laravel::db;
     use patterm_protocol::conversation::{DeliveryStatus, Snapshot};
     use patterm_protocol::harness_host::{Harness, SessionInfo};
     use serde_json::{Value, json};
@@ -1555,8 +1598,10 @@ mod focus_tests {
 
     use super::*;
     use crate::access::ServerAccess;
+    use crate::app::{App, AppOverrides, AppState};
     use crate::config::ServerConfig;
-    use crate::database::APP;
+    use crate::database::Database;
+    use crate::error::AppResult;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum PromptReply {
@@ -1751,7 +1796,7 @@ mod focus_tests {
     }
 
     async fn attach_host(
-        app: &laravel::Application,
+        app: &App,
         path: &Path,
         generation: &str,
         session_id: &str,
@@ -1761,13 +1806,12 @@ mod focus_tests {
         let (connection, _frames) = crate::hosts::HostConnection::connect(path)
             .await
             .expect("connect fake host");
-        app.resolve::<crate::harness::Harnesses>()
-            .await
+        app.harnesses
             .attach_test_host(generation, session_id, connection)
             .await;
     }
 
-    async fn test_app() -> (laravel::Application, tempfile::TempDir, Arc<Script>) {
+    async fn test_app() -> (App, tempfile::TempDir, Arc<Script>) {
         let data = tempfile::tempdir().expect("data directory");
         let config = ServerConfig {
             data_dir: data.path().to_path_buf(),
@@ -1786,12 +1830,11 @@ mod focus_tests {
             history_home: crate::history::HistoryHome::Isolated(data.path().join("history-home")),
         };
         let access = ServerAccess::load(data.path()).expect("access");
-        let app = crate::configure(config, access).create();
-        app.boot().await.expect("boot");
-        app.scope(async || crate::database::migrate(&crate::database::migrations()).await)
+        let app = AppState::build(config, access, AppOverrides::default())
             .await
-            .expect("migrate");
-        app.scope(async || crate::projects::ensure_personal_project(data.path()).await)
+            .expect("app");
+        app.db.migrate().await.expect("migrate");
+        crate::projects::ensure_personal_project(&app.db, data.path())
             .await
             .expect("personal project");
         let script = Arc::new(Script::default());
@@ -1806,46 +1849,43 @@ mod focus_tests {
         (app, data, script)
     }
 
-    async fn seed_wake(app: &laravel::Application) -> laravel::Result<()> {
-        db::connection(APP)?
-            .query(
-                "insert into projects (id, name, path, created_at, updated_at, kind) values
-                   ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant'),
-                   ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
-            )
-            .statement()
-            .await?;
-        db::connection(APP)?
-            .query(
-                "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
-                   ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
-            )
-            .statement()
-            .await?;
-        db::connection(APP)?
-            .query(
-                "insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, resume_id, runtime_state) values
-                   ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', '/tmp/assistant', 'identity-assistant', 'thread', '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-01T00:00:00.000Z\"}')",
-            )
-            .statement()
-            .await?;
-        db::connection(APP)?
-            .query(
-                "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at) values
-                   ('codex', 'codex', '/bin/true', '1', 'available', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
-            )
-            .statement()
-            .await?;
-        let agents: Arc<Agents> = app.resolve::<Agents>().await.into();
-        agents.restore_hibernated("session_assistant", "process_assistant", "codex");
+    async fn seed_wake(app: &App) -> AppResult<()> {
+        sqlx::query(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+               ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant'),
+               ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+        )
+        .execute(app.db.write())
+        .await?;
+        sqlx::query(
+            "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+               ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+        )
+        .execute(app.db.write())
+        .await?;
+        sqlx::query(
+            "insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, resume_id, runtime_state) values
+               ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', '/tmp/assistant', 'identity-assistant', 'thread', '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-01T00:00:00.000Z\"}')",
+        )
+        .execute(app.db.write())
+        .await?;
+        sqlx::query(
+            "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at) values
+               ('codex', 'codex', '/bin/true', '1', 'available', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+        )
+        .execute(app.db.write())
+        .await?;
+        app.agents
+            .restore_hibernated("session_assistant", "process_assistant", "codex");
         Ok(())
     }
 
-    async fn hold_claim(scope: &str, body: &str) -> laravel::Result<String> {
+    async fn hold_claim(db: &Database, scope: &str, body: &str) -> AppResult<String> {
         use crate::bots::inbox::{self, Input, Kind};
-        inbox::set_focus("assistant", true).await?;
+        inbox::set_focus(db, "assistant", true).await?;
         assert!(
             inbox::hold_for(
+                db,
                 "assistant",
                 Input {
                     kind: Kind::AgentMessage,
@@ -1859,8 +1899,8 @@ mod focus_tests {
             )
             .await?
         );
-        inbox::set_focus("assistant", false).await?;
-        Ok(inbox::claim("assistant").await?.expect("claim").digest_id)
+        inbox::set_focus(db, "assistant", false).await?;
+        Ok(inbox::claim(db, "assistant").await?.expect("claim").digest_id)
     }
 
     #[tokio::test]
@@ -1870,36 +1910,37 @@ mod focus_tests {
         let key = "bot.discord.v1:assistant";
         let old = "a".repeat(50);
         let new = "b".repeat(50);
-        app.scope(async || {
+        async {
             crate::settings::write_raw(
+                &app,
                 key,
                 r#"{"recent":[{"id":"1","channel_id":"c","author_id":"u"}]}"#,
                 &[],
             )
             .await?;
-            crate::bots::discord::tokens::rotate(&vault, "assistant", Some(&old), key).await?;
-            crate::bots::discord::tokens::rotate(&vault, "assistant", Some(&new), key).await?;
+            crate::bots::discord::tokens::rotate(&app.db, &vault, "assistant", Some(&old), key)
+                .await?;
+            crate::bots::discord::tokens::rotate(&app.db, &vault, "assistant", Some(&new), key)
+                .await?;
             assert!(
-                crate::settings::read_raw(key).await?.is_none(),
+                crate::settings::read_raw(&app.db, key).await?.is_none(),
                 "rotation clears the old target"
             );
-            let current_old = db::connection(APP)?
-                .transaction(async |tx| {
-                    crate::bots::discord::tokens::current_in(tx, &vault, "assistant", &old).await
-                })
-                .await?;
+            let mut tx = app.db.begin().await?;
+            let current_old =
+                crate::bots::discord::tokens::current_in(&mut tx, &vault, "assistant", &old)
+                    .await?;
             assert!(
                 !current_old,
                 "an old connection cannot write after rotation"
             );
-            let current_new = db::connection(APP)?
-                .transaction(async |tx| {
-                    crate::bots::discord::tokens::current_in(tx, &vault, "assistant", &new).await
-                })
-                .await?;
+            let current_new =
+                crate::bots::discord::tokens::current_in(&mut tx, &vault, "assistant", &new)
+                    .await?;
+            tx.commit().await?;
             assert!(current_new, "the replacement token owns the target");
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("rotation");
     }
@@ -1907,27 +1948,33 @@ mod focus_tests {
     #[tokio::test]
     async fn routine_report_holds_for_focus_before_any_native_delivery() {
         let (app, _data, script) = test_app().await;
-        app.scope(async || {
-            inbox::set_focus("assistant", true).await?;
-            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+        async {
+            inbox::set_focus(&app.db, "assistant", true).await?;
             let report = crate::routines::launch::Report {
                 run_id: "run_1".to_owned(),
                 routine_name: "Nightly".to_owned(),
                 project_id: None,
                 report: "done".to_owned(),
             };
-            let outcome = relay
-                .deliver_routine_report("assistant", &report, "process_sender", "[Routine report]")
+            let outcome = app
+                .bots_relay
+                .deliver_routine_report(
+                    &app,
+                    "assistant",
+                    &report,
+                    "process_sender",
+                    "[Routine report]",
+                )
                 .await?;
             assert_eq!(outcome, crate::routines::launch::Handoff::Queued);
-            let listed = inbox::list("assistant", None, 100, 0).await?;
+            let listed = inbox::list(&app.db, "assistant", None, 100, 0).await?;
             assert_eq!(listed.total, 1);
             assert_eq!(
                 listed.items[0].dedupe_key.as_deref(),
                 Some("routine-report:run_1")
             );
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("routine hold");
         assert!(
@@ -1939,10 +1986,9 @@ mod focus_tests {
     #[tokio::test]
     async fn notification_with_focus_on_is_held_not_prompted() {
         let (app, _data, script) = test_app().await;
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            inbox::set_focus("assistant", true).await?;
-            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+            inbox::set_focus(&app.db, "assistant", true).await?;
             let notification = patterm_protocol::notifications::NotificationRecord {
                 id: "notification_1".to_owned(),
                 host: None,
@@ -1967,12 +2013,14 @@ mod focus_tests {
                 project_name: None,
                 process_name: None,
             };
-            relay.handle_notification(notification).await?;
-            let listed = inbox::list("assistant", None, 100, 0).await?;
+            app.bots_relay
+                .handle_notification(&app, notification)
+                .await?;
+            let listed = inbox::list(&app.db, "assistant", None, 100, 0).await?;
             assert_eq!(listed.total, 1);
             assert_eq!(listed.items[0].kind, inbox::Kind::Notification);
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("notification hold");
         assert!(
@@ -1984,25 +2032,25 @@ mod focus_tests {
     #[tokio::test]
     async fn timer_callback_to_focused_bot_holds_before_native_delivery() {
         let (app, _data, script) = test_app().await;
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            inbox::set_focus("assistant", true).await?;
-            let timers = laravel::resolve::<crate::timers::Timers>().await?;
-            timers.activate();
-            timers
+            inbox::set_focus(&app.db, "assistant", true).await?;
+            app.timers.activate();
+            app.timers
                 .set_delay(
+                    &app,
                     0.0,
                     Some("process_assistant".to_owned()),
                     "timer body".to_owned(),
                     None,
                 )
                 .await?;
-            timers.fire_due_now().await?;
-            let listed = inbox::list("assistant", None, 100, 0).await?;
+            app.timers.fire_due_now(&app).await?;
+            let listed = inbox::list(&app.db, "assistant", None, 100, 0).await?;
             assert_eq!(listed.total, 1);
             assert_eq!(listed.items[0].kind, inbox::Kind::Timer);
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("timer hold");
         assert!(
@@ -2014,33 +2062,34 @@ mod focus_tests {
     #[tokio::test]
     async fn child_notice_to_focused_bot_holds_before_native_delivery() {
         let (app, _data, script) = test_app().await;
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            db::connection(APP)?
-                .query(
-                    "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
-                       ('process_child', 'project_a', 'agent', 'Child', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
-                )
-                .statement()
-                .await?;
-            inbox::set_focus("assistant", true).await?;
-            let messages = laravel::resolve::<crate::agent_messages::AgentMessages>().await?;
-            let typed = messages
+            sqlx::query(
+                "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                   ('process_child', 'project_a', 'agent', 'Child', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+            )
+            .execute(app.db.write())
+            .await?;
+            inbox::set_focus(&app.db, "assistant", true).await?;
+            let typed = app
+                .agent_messages
                 .deliver(
+                    &app,
                     "process_assistant",
                     "[report from process_child: completed]\nfound it",
                     "process_child",
                 )
-                .await?;
+                .await
+                .map_err(crate::agent_messages::DeliveryError::into_http)?;
             assert!(matches!(
                 typed,
                 crate::agent_messages::Typed::Queued(_)
             ));
-            let listed = inbox::list("assistant", None, 100, 0).await?;
+            let listed = inbox::list(&app.db, "assistant", None, 100, 0).await?;
             assert_eq!(listed.total, 1);
             assert_eq!(listed.items[0].kind, inbox::Kind::AgentNotice);
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("notice hold");
         assert!(
@@ -2052,23 +2101,22 @@ mod focus_tests {
     #[tokio::test]
     async fn timer_holds_every_watched_project_and_withholds_after_revoke() {
         let (app, _data, script) = test_app().await;
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            db::connection(APP)?
-                .query(
-                    "insert into projects (id, name, path, kind, created_at, updated_at) values
-                       ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-                     insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
-                       ('process_a', 'project_a', 'agent', 'A', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z'),
-                       ('process_b', 'project_b', 'agent', 'B', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z');",
-                )
-                .statement()
-                .await?;
-            inbox::set_focus("assistant", true).await?;
-            let timers = laravel::resolve::<crate::timers::Timers>().await?;
-            timers.activate();
-            timers
+            sqlx::query(
+                "insert into projects (id, name, path, kind, created_at, updated_at) values
+                   ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                 insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                   ('process_a', 'project_a', 'agent', 'A', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z'),
+                   ('process_b', 'project_b', 'agent', 'B', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z');",
+            )
+            .execute(app.db.write())
+            .await?;
+            inbox::set_focus(&app.db, "assistant", true).await?;
+            app.timers.activate();
+            app.timers
                 .set_idle(
+                    &app,
                     patterm_protocol::timers::TimerKind::IdleAny,
                     vec!["process_a".to_owned(), "process_b".to_owned()],
                     Some("process_assistant".to_owned()),
@@ -2077,25 +2125,24 @@ mod focus_tests {
                     None,
                 )
                 .await?;
-            timers.fire_due_now().await?;
+            app.timers.fire_due_now(&app).await?;
             // Controls: a legacy unscoped notice TS really stored, and a
             // legacy row whose single tagged scope must still work.
-            db::connection(APP)?
-                .query(
-                    "insert into assistant_inbox
-                       (id, bot_id, kind, source_process_id, source_scope, source_scopes, title, body,
-                        created_at, updated_at)
-                     values
-                       ('legacy_null', 'assistant', 'agent_notice', null, null, null,
-                        'Legacy null', 'legacy null body',
-                        '2026-12-01T00:00:02.000Z', '2026-12-01T00:00:02.000Z'),
-                       ('legacy_tagged', 'assistant', 'agent_notice', null, 'project:project_a', null,
-                        'Legacy tagged', 'legacy tagged body',
-                        '2026-12-01T00:00:03.000Z', '2026-12-01T00:00:03.000Z')",
-                )
-                .statement()
-                .await?;
-            let held = inbox::list("assistant", None, 100, 0).await?;
+            sqlx::query(
+                "insert into assistant_inbox
+                   (id, bot_id, kind, source_process_id, source_scope, source_scopes, title, body,
+                    created_at, updated_at)
+                 values
+                   ('legacy_null', 'assistant', 'agent_notice', null, null, null,
+                    'Legacy null', 'legacy null body',
+                    '2026-12-01T00:00:02.000Z', '2026-12-01T00:00:02.000Z'),
+                   ('legacy_tagged', 'assistant', 'agent_notice', null, 'project:project_a', null,
+                    'Legacy tagged', 'legacy tagged body',
+                    '2026-12-01T00:00:03.000Z', '2026-12-01T00:00:03.000Z')",
+            )
+            .execute(app.db.write())
+            .await?;
+            let held = inbox::list(&app.db, "assistant", None, 100, 0).await?;
             assert_eq!(held.total, 2);
             assert!(
                 held.items
@@ -2117,23 +2164,21 @@ mod focus_tests {
 
             // B leaves the bot's accessible projects: the held digest must
             // not show either excerpt, because it carries both sources.
-            db::connection(APP)?
-                .query("delete from processes where id = 'process_b'")
-                .statement()
+            sqlx::query("delete from processes where id = 'process_b'")
+                .execute(app.db.write())
                 .await?;
-            db::connection(APP)?
-                .query("delete from projects where id = 'project_b'")
-                .statement()
+            sqlx::query("delete from projects where id = 'project_b'")
+                .execute(app.db.write())
                 .await?;
-            let held = inbox::list("assistant", None, 100, 0).await?;
+            let held = inbox::list(&app.db, "assistant", None, 100, 0).await?;
             assert_eq!(held.total, 1);
             assert_eq!(held.items[0].body, "legacy tagged body");
-            let claim = inbox::claim("assistant").await?.expect("claim");
-            let digest = inbox::list("assistant", Some(&claim.digest_id), 100, 0).await?;
+            let claim = inbox::claim(&app.db, "assistant").await?.expect("claim");
+            let digest = inbox::list(&app.db, "assistant", Some(&claim.digest_id), 100, 0).await?;
             assert_eq!(digest.total, 1);
             assert_eq!(digest.items[0].body, "legacy tagged body");
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("timer scopes");
         assert!(
@@ -2150,58 +2195,54 @@ mod focus_tests {
             .lock()
             .expect("replies")
             .push_back(PromptReply::Busy);
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            db::connection(APP)?
-                .query(
-                    "insert into projects (id, name, path, kind, created_at, updated_at) values
-                       ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
-                )
-                .statement()
+            sqlx::query(
+                "insert into projects (id, name, path, kind, created_at, updated_at) values
+                   ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+            )
+            .execute(app.db.write())
+            .await?;
+            app.bots_relay
+                .handle_notification(&app, notification(Some("project_a"), "A notice"))
                 .await?;
-            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
-            relay
-                .handle_notification(notification(Some("project_a"), "A notice"))
+            app.bots_relay
+                .handle_notification(&app, notification(Some("project_b"), "B notice"))
                 .await?;
-            relay
-                .handle_notification(notification(Some("project_b"), "B notice"))
-                .await?;
-            relay.flush_pending_digest("assistant").await;
+            app.bots_relay.flush_pending_digest(&app, "assistant").await;
             assert_eq!(count_op(&script, "prompt"), 1);
-            let payload: String = db::connection(APP)?
-                .query(
-                    "select payload from integrated_held_prompts where process_id = 'process_assistant'",
-                )
-                .scalar()
-                .await?
-                .expect("held notification digest");
-            let held: Resolved = serde_json::from_str(&payload)?;
+            let payload: String = sqlx::query_scalar(
+                "select payload from integrated_held_prompts where process_id = 'process_assistant'",
+            )
+            .fetch_optional(app.db.write())
+            .await?
+            .expect("held notification digest");
+            let held: Resolved = serde_json::from_str(&payload).map_err(AppError::internal)?;
             assert_eq!(
                 held.scope_set(),
                 ["project:project_a", "project:project_b"]
             );
 
-            db::connection(APP)?
-                .query("delete from projects where id = 'project_b'")
-                .statement()
+            sqlx::query("delete from projects where id = 'project_b'")
+                .execute(app.db.write())
                 .await?;
-            let agents: Arc<Agents> = app.resolve::<Agents>().await.into();
-            agents.deliver_held("process_assistant", false).await?;
-            let remaining: i64 = db::connection(APP)?
-                .query(
-                    "select count(*) from integrated_held_prompts where process_id = 'process_assistant'",
-                )
-                .scalar()
-                .await?
-                .unwrap_or(0);
+            app.agents
+                .deliver_held(&app, "process_assistant", false)
+                .await?;
+            let remaining: i64 = sqlx::query_scalar(
+                "select count(*) from integrated_held_prompts where process_id = 'process_assistant'",
+            )
+            .fetch_optional(app.db.write())
+            .await?
+            .unwrap_or(0);
             assert_eq!(remaining, 0);
             assert_eq!(
                 count_op(&script, "prompt"),
                 1,
                 "a revoked held notification must not reach the native host"
             );
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("notification replay guard");
     }
@@ -2209,30 +2250,27 @@ mod focus_tests {
     #[tokio::test]
     async fn direct_assistant_message_holds_without_timers_or_prompt() {
         let (app, _data, script) = test_app().await;
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            db::connection(APP)?
-                .query(
-                    "insert into projects (id, name, path, kind, created_at, updated_at) values
-                       ('project_sender', 'Sender', '/tmp/sender', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
-                )
-                .statement()
-                .await?;
-            db::connection(APP)?
-                .query(
-                    "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
-                       ('process_sender', 'project_sender', 'agent', 'Sender', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
-                )
-                .statement()
-                .await?;
-            db::connection(APP)?
-                .query(
-                    "insert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity, runtime_state) values
-                       ('session_sender', 'project_sender', 'process_sender', 'codex', 'agent', '2026-12-01T00:00:00.000Z', '/tmp/sender', 'identity-sender', '{}')",
-                )
-                .statement()
-                .await?;
-            inbox::set_focus("assistant", true).await?;
+            sqlx::query(
+                "insert into projects (id, name, path, kind, created_at, updated_at) values
+                   ('project_sender', 'Sender', '/tmp/sender', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+            )
+            .execute(app.db.write())
+            .await?;
+            sqlx::query(
+                "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                   ('process_sender', 'project_sender', 'agent', 'Sender', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+            )
+            .execute(app.db.write())
+            .await?;
+            sqlx::query(
+                "insert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity, runtime_state) values
+                   ('session_sender', 'project_sender', 'process_sender', 'codex', 'agent', '2026-12-01T00:00:00.000Z', '/tmp/sender', 'identity-sender', '{}')",
+            )
+            .execute(app.db.write())
+            .await?;
+            inbox::set_focus(&app.db, "assistant", true).await?;
             let caller = crate::mcp::Caller {
                 session_id: "session_sender".to_owned(),
                 project_id: "project_sender".to_owned(),
@@ -2246,17 +2284,17 @@ mod focus_tests {
                 parent_process_id: None,
                 project_path: Some("/tmp/sender".to_owned()),
             };
-            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
-            let delivered = relay
-                .deliver_agent_message(&caller, "assistant", "hello")
+            let delivered = app
+                .bots_relay
+                .deliver_agent_message(&app, &caller, "assistant", "hello")
                 .await?;
             assert!(matches!(
                 delivered.outcome,
                 crate::bots::relay::Outcome::Queued(_)
             ));
-            assert_eq!(inbox::list("assistant", None, 0, 0).await?.total, 1);
-            Ok::<_, laravel::Error>(())
-        })
+            assert_eq!(inbox::list(&app.db, "assistant", None, 0, 0).await?.total, 1);
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("direct hold");
         assert!(
@@ -2273,11 +2311,12 @@ mod focus_tests {
             .lock()
             .expect("replies")
             .push_back(PromptReply::Accepted);
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            inbox::set_focus("assistant", true).await?;
+            inbox::set_focus(&app.db, "assistant", true).await?;
             assert!(
                 inbox::hold_for(
+                    &app.db,
                     "assistant",
                     inbox::Input {
                         kind: inbox::Kind::Notification,
@@ -2291,12 +2330,11 @@ mod focus_tests {
                 )
                 .await?
             );
-            inbox::set_focus("assistant", false).await?;
-            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
-            relay.flush_bot("assistant").await;
-            assert_eq!(inbox::list("assistant", None, 0, 0).await?.total, 0);
-            Ok::<_, laravel::Error>(())
-        })
+            inbox::set_focus(&app.db, "assistant", false).await?;
+            app.bots_relay.flush_bot(&app, "assistant").await;
+            assert_eq!(inbox::list(&app.db, "assistant", None, 0, 0).await?.total, 0);
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("focus flush");
         assert_eq!(count_op(&script, "prompt"), 1);
@@ -2320,36 +2358,37 @@ mod focus_tests {
             .lock()
             .expect("replies")
             .push_back(PromptReply::Accepted);
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            let agents: Arc<Agents> = app.resolve::<Agents>().await.into();
             let process = "process_assistant";
 
             // A generic held prompt wins over the digest, with no wake,
             // Memory or Prompt.
-            db::connection(APP)?
-                .query(
-                    "insert into integrated_held_prompts
-                       (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
-                     values ('process_assistant', 'held', '{}', 'hash', 'turn', 'held', '2026-12-01T00:00:00.000Z')",
-                )
-                .statement()
-                .await?;
-            let digest = hold_claim("workspace", "backlog body").await?;
+            sqlx::query(
+                "insert into integrated_held_prompts
+                   (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
+                 values ('process_assistant', 'held', '{}', 'hash', 'turn', 'held', '2026-12-01T00:00:00.000Z')",
+            )
+            .execute(app.db.write())
+            .await?;
+            let digest = hold_claim(&app.db, "workspace", "backlog body").await?;
             assert_eq!(
-                agents.focus_dispatch("assistant", process, &digest).await?,
+                app.agents
+                    .focus_dispatch(&app, "assistant", process, &digest)
+                    .await?,
                 FocusOutcome::Backlog
             );
             assert_eq!(count_op(&script, "prompt"), 0);
-            db::connection(APP)?
-                .query("delete from integrated_held_prompts where process_id = 'process_assistant'")
-                .statement()
+            sqlx::query("delete from integrated_held_prompts where process_id = 'process_assistant'")
+                .execute(app.db.write())
                 .await?;
-            crate::bots::inbox::release("assistant", &digest).await?;
+            crate::bots::inbox::release(&app.db, "assistant", &digest).await?;
 
-            let digest = hold_claim("workspace", "accepted body").await?;
+            let digest = hold_claim(&app.db, "workspace", "accepted body").await?;
             assert_eq!(
-                agents.focus_dispatch("assistant", process, &digest).await?,
+                app.agents
+                    .focus_dispatch(&app, "assistant", process, &digest)
+                    .await?,
                 FocusOutcome::Accepted
             );
             let log = script.log.lock().expect("log").clone();
@@ -2366,19 +2405,21 @@ mod focus_tests {
             assert!(uuid::Uuid::parse_str(native).is_ok(), "{native}");
             assert!(log.iter().any(|line| line.contains("held body") || line.contains("accepted body")), "{log:?}");
 
-            let digest = hold_claim("workspace", "busy body").await?;
+            let digest = hold_claim(&app.db, "workspace", "busy body").await?;
             script
                 .replies
                 .lock()
                 .expect("replies")
                 .push_back(PromptReply::Busy);
             assert!(matches!(
-                agents.focus_dispatch("assistant", process, &digest).await?,
+                app.agents
+                    .focus_dispatch(&app, "assistant", process, &digest)
+                    .await?,
                 FocusOutcome::Busy(_)
             ));
             // Busy is definitively not sent: the digest is released and a
             // later attempt sends it.
-            let retry = crate::bots::inbox::claim("assistant")
+            let retry = crate::bots::inbox::claim(&app.db, "assistant")
                 .await?
                 .expect("busy retry claim");
             script
@@ -2387,23 +2428,25 @@ mod focus_tests {
                 .expect("replies")
                 .push_back(PromptReply::Accepted);
             assert_eq!(
-                agents
-                    .focus_dispatch("assistant", process, &retry.digest_id)
+                app.agents
+                    .focus_dispatch(&app, "assistant", process, &retry.digest_id)
                     .await?,
                 FocusOutcome::Accepted
             );
 
-            let digest = hold_claim("workspace", "refused body").await?;
+            let digest = hold_claim(&app.db, "workspace", "refused body").await?;
             script
                 .replies
                 .lock()
                 .expect("replies")
                 .push_back(PromptReply::Refused);
             assert!(matches!(
-                agents.focus_dispatch("assistant", process, &digest).await?,
+                app.agents
+                    .focus_dispatch(&app, "assistant", process, &digest)
+                    .await?,
                 FocusOutcome::Rejected(_)
             ));
-            let retry = crate::bots::inbox::claim("assistant")
+            let retry = crate::bots::inbox::claim(&app.db, "assistant")
                 .await?
                 .expect("refusal retry claim");
             script
@@ -2412,42 +2455,50 @@ mod focus_tests {
                 .expect("replies")
                 .push_back(PromptReply::Accepted);
             assert_eq!(
-                agents
-                    .focus_dispatch("assistant", process, &retry.digest_id)
+                app.agents
+                    .focus_dispatch(&app, "assistant", process, &retry.digest_id)
                     .await?,
                 FocusOutcome::Accepted
             );
 
-            let digest = hold_claim("workspace", "uncertain body").await?;
+            let digest = hold_claim(&app.db, "workspace", "uncertain body").await?;
             script
                 .replies
                 .lock()
                 .expect("replies")
                 .push_back(PromptReply::Uncertain);
             assert!(matches!(
-                agents.focus_dispatch("assistant", process, &digest).await?,
+                app.agents
+                    .focus_dispatch(&app, "assistant", process, &digest)
+                    .await?,
                 FocusOutcome::Uncertain(_)
             ));
             assert!(
-                crate::bots::inbox::claim("assistant").await?.is_none(),
+                crate::bots::inbox::claim(&app.db, "assistant")
+                    .await?
+                    .is_none(),
                 "an uncertain digest is terminal"
             );
-            crate::bots::inbox::recover().await?;
+            crate::bots::inbox::recover(&app.db).await?;
             let prompts = count_op(&script, "prompt");
             assert_eq!(
-                agents.focus_dispatch("assistant", process, &digest).await?,
+                app.agents
+                    .focus_dispatch(&app, "assistant", process, &digest)
+                    .await?,
                 FocusOutcome::NotAdmitted
             );
             assert_eq!(count_op(&script, "prompt"), prompts, "no replay");
 
-            let digest = hold_claim("workspace", "malformed body").await?;
+            let digest = hold_claim(&app.db, "workspace", "malformed body").await?;
             script
                 .replies
                 .lock()
                 .expect("replies")
                 .push_back(PromptReply::Malformed);
             assert!(matches!(
-                agents.focus_dispatch("assistant", process, &digest).await?,
+                app.agents
+                    .focus_dispatch(&app, "assistant", process, &digest)
+                    .await?,
                 FocusOutcome::Uncertain(_)
             ));
 
@@ -2455,8 +2506,9 @@ mod focus_tests {
             // or Prompt.
             let before = count_op(&script, "prompt");
             assert_eq!(
-                agents
+                app.agents
                     .focus_dispatch(
+                        &app,
                         "assistant",
                         "process_other",
                         &format!("digest_{}", uuid::Uuid::new_v4())
@@ -2469,16 +2521,18 @@ mod focus_tests {
             // A persisted running row with no tracked route is refused
             // before wake and memory, even though a host registration may
             // still exist.
-            let digest = hold_claim("workspace", "untracked body").await?;
-            agents.forget("session_assistant");
+            let digest = hold_claim(&app.db, "workspace", "untracked body").await?;
+            app.agents.forget("session_assistant");
             let prompts = count_op(&script, "prompt");
             assert_eq!(
-                agents.focus_dispatch("assistant", process, &digest).await?,
+                app.agents
+                    .focus_dispatch(&app, "assistant", process, &digest)
+                    .await?,
                 FocusOutcome::NotAdmitted
             );
             assert_eq!(count_op(&script, "prompt"), prompts);
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("focus outcomes");
     }
@@ -2486,27 +2540,27 @@ mod focus_tests {
     #[tokio::test]
     async fn focus_dispatch_revokes_project_during_memory_barrier() {
         let (app, _data, script) = test_app().await;
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            let agents: Arc<Agents> = app.resolve::<Agents>().await.into();
-            let digest = hold_claim("project:project_a", "revoked body").await?;
+            let digest = hold_claim(&app.db, "project:project_a", "revoked body").await?;
             let (memory_seen, memory_seen_rx) = oneshot::channel();
             let (release, release_rx) = oneshot::channel();
             *script.memory_seen.lock().expect("memory") = Some(memory_seen);
             *script.memory_release.lock().expect("memory") = Some(release_rx);
 
-            let dispatch = agents.focus_dispatch("assistant", "process_assistant", &digest);
+            let dispatch = app
+                .agents
+                .focus_dispatch(&app, "assistant", "process_assistant", &digest);
             let revoke = async {
                 tokio::time::timeout(Duration::from_secs(2), memory_seen_rx)
                     .await
                     .expect("memory barrier")
                     .expect("memory sender");
-                db::connection(APP)?
-                    .query("delete from projects where id = 'project_a'")
-                    .statement()
+                sqlx::query("delete from projects where id = 'project_a'")
+                    .execute(app.db.write())
                     .await?;
                 release.send(()).expect("release memory");
-                Ok::<_, laravel::Error>(())
+                Ok::<_, AppError>(())
             };
             let (outcome, revoked) = tokio::join!(dispatch, revoke);
             revoked?;
@@ -2517,13 +2571,13 @@ mod focus_tests {
                 "revocation stops the prompt"
             );
             assert!(
-                crate::bots::inbox::list("assistant", None, 20, 0)
+                crate::bots::inbox::list(&app.db, "assistant", None, 20, 0)
                     .await?
                     .total
                     == 0
             );
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("revocation barrier");
     }
@@ -2531,41 +2585,41 @@ mod focus_tests {
     #[tokio::test]
     async fn focus_dispatch_held_prompt_during_memory_still_goes_first() {
         let (app, _data, script) = test_app().await;
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            let agents: Arc<Agents> = app.resolve::<Agents>().await.into();
-            let digest = hold_claim("workspace", "behind held body").await?;
+            let digest = hold_claim(&app.db, "workspace", "behind held body").await?;
             let (memory_seen, memory_seen_rx) = oneshot::channel();
             let (release, release_rx) = oneshot::channel();
             *script.memory_seen.lock().expect("memory") = Some(memory_seen);
             *script.memory_release.lock().expect("memory") = Some(release_rx);
 
-            let dispatch = agents.focus_dispatch("assistant", "process_assistant", &digest);
+            let dispatch = app
+                .agents
+                .focus_dispatch(&app, "assistant", "process_assistant", &digest);
             let hold = async {
                 tokio::time::timeout(Duration::from_secs(2), memory_seen_rx)
                     .await
                     .expect("memory barrier")
                     .expect("memory sender");
-                db::connection(APP)?
-                    .query(
-                        "insert into integrated_held_prompts
-                           (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
-                         values ('process_assistant', 'late', '{}', 'hash', 'turn', 'held', '2026-12-01T00:00:00.000Z')",
-                    )
-                    .statement()
-                    .await?;
+                sqlx::query(
+                    "insert into integrated_held_prompts
+                       (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
+                     values ('process_assistant', 'late', '{}', 'hash', 'turn', 'held', '2026-12-01T00:00:00.000Z')",
+                )
+                .execute(app.db.write())
+                .await?;
                 release.send(()).expect("release memory");
-                Ok::<_, laravel::Error>(())
+                Ok::<_, AppError>(())
             };
             let (outcome, held) = tokio::join!(dispatch, hold);
             held?;
             assert_eq!(outcome?, FocusOutcome::Backlog);
             assert_eq!(count_op(&script, "prompt"), 0);
-            let waiting = crate::bots::inbox::list("assistant", None, 20, 0).await?;
+            let waiting = crate::bots::inbox::list(&app.db, "assistant", None, 20, 0).await?;
             assert_eq!(waiting.total, 1);
             assert!(waiting.items[0].dispatch_started_at.is_none());
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("late held prompt");
     }
@@ -2578,33 +2632,31 @@ mod focus_tests {
             .lock()
             .expect("replies")
             .push_back(PromptReply::Accepted);
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            db::connection(APP)?
-                .query("update sessions set harness = 'opencode' where id = 'session_assistant'")
-                .statement()
+            sqlx::query("update sessions set harness = 'opencode' where id = 'session_assistant'")
+                .execute(app.db.write())
                 .await?;
-            db::connection(APP)?
-                .query(
-                    "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at) values
-                       ('opencode', 'opencode', '/bin/true', '1', 'available', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
-                )
-                .statement()
-                .await?;
-            let agents: Arc<Agents> = app.resolve::<Agents>().await.into();
-            agents.forget("session_assistant");
-            agents.restore_hibernated("session_assistant", "process_assistant", "opencode");
-            let digest = hold_claim("workspace", "opencode focus body").await?;
+            sqlx::query(
+                "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at) values
+                   ('opencode', 'opencode', '/bin/true', '1', 'available', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+            )
+            .execute(app.db.write())
+            .await?;
+            app.agents.forget("session_assistant");
+            app.agents
+                .restore_hibernated("session_assistant", "process_assistant", "opencode");
+            let digest = hold_claim(&app.db, "workspace", "opencode focus body").await?;
             assert_eq!(
-                agents
-                    .focus_dispatch("assistant", "process_assistant", &digest)
+                app.agents
+                    .focus_dispatch(&app, "assistant", "process_assistant", &digest)
                     .await?,
                 FocusOutcome::Accepted
             );
             assert_eq!(count_op(&script, "focus_prompt"), 1);
             assert_eq!(count_op(&script, "prompt"), 0);
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("OpenCode Focus op");
     }
@@ -2612,16 +2664,16 @@ mod focus_tests {
     #[tokio::test]
     async fn focus_dispatch_crash_after_fence_is_terminal_uncertain() {
         let (app, data, script) = test_app().await;
-        app.scope(async || {
+        async {
             seed_wake(&app).await?;
-            let agents: Arc<Agents> = app.resolve::<Agents>().await.into();
-            let digest = hold_claim("workspace", "crash body").await?;
+            let digest = hold_claim(&app.db, "workspace", "crash body").await?;
             let (prompt_seen, prompt_seen_rx) = oneshot::channel();
             let (_release, release_rx) = oneshot::channel();
             *script.prompt_seen.lock().expect("prompt") = Some(prompt_seen);
             *script.prompt_release.lock().expect("prompt") = Some(release_rx);
 
-            let mut dispatch = Box::pin(agents.focus_dispatch(
+            let mut dispatch = Box::pin(app.agents.focus_dispatch(
+                &app,
                 "assistant",
                 "process_assistant",
                 &digest,
@@ -2637,7 +2689,7 @@ mod focus_tests {
             drop(dispatch);
             assert_eq!(count_op(&script, "prompt"), 1);
 
-            let recovered = crate::bots::inbox::recover().await?;
+            let recovered = crate::bots::inbox::recover(&app.db).await?;
             assert_eq!(recovered.uncertain, 1);
             let second = Arc::new(Script::default());
             attach_host(
@@ -2649,20 +2701,20 @@ mod focus_tests {
             )
             .await;
             assert_eq!(
-                agents
-                    .focus_dispatch("assistant", "process_assistant", &digest)
+                app.agents
+                    .focus_dispatch(&app, "assistant", "process_assistant", &digest)
                     .await?,
                 FocusOutcome::NotAdmitted
             );
             assert_eq!(count_op(&second, "prompt"), 0, "no replay after restart");
             assert_eq!(
-                crate::bots::inbox::list("assistant", None, 20, 0)
+                crate::bots::inbox::list(&app.db, "assistant", None, 20, 0)
                     .await?
                     .total,
                 0
             );
-            Ok::<_, laravel::Error>(())
-        })
+            Ok::<_, AppError>(())
+        }
         .await
         .expect("crash recovery");
     }

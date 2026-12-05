@@ -4,25 +4,30 @@
 //! The body holds the operation's arguments, as the MCP tool takes them;
 //! the reply is the tool's.
 
-use laravel::http::Json;
-use laravel::routing::{Params, Router};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::post;
+use axum::{Json, Router};
 use serde_json::Value;
 
 use super::ApiJson;
+use crate::app::App;
 use crate::context::{ContextActor, operations};
+use crate::error::{AppError, AppResult};
 use crate::mcp::{refused, schema};
 
-pub fn routes(route: &mut Router) {
-    route.post("/projects/{project}/context/{operation}", run);
+pub fn routes() -> Router<App> {
+    Router::new().route("/api/projects/{project}/context/{operation}", post(run))
 }
 
 async fn run(
-    Params((project_id, operation)): Params<(String, String)>,
+    State(app): State<App>,
+    Path((project_id, operation)): Path<(String, String)>,
     ApiJson(args): ApiJson<Value>,
-) -> laravel::Result<Json<Value>> {
+) -> AppResult<Json<Value>> {
     let Some(input_schema) = operations::schema(&operation) else {
-        return Err(laravel::abort_with(
-            axum::http::StatusCode::NOT_FOUND,
+        return Err(AppError::http(
+            StatusCode::NOT_FOUND,
             format!("unknown context operation: {operation}"),
         ));
     };
@@ -35,8 +40,8 @@ async fn run(
     }
     schema::validate(&input_schema, &args)
         .map_err(|problem| refused(format!("invalid arguments for {operation}: {problem}")))?;
-    let actor = ContextActor::user(&project_id).await?;
+    let actor = ContextActor::user(&app.db, &project_id).await?;
     Ok(Json(
-        operations::run_as_user(&operation, &actor, args).await?,
+        operations::run_as_user(&app, &operation, &actor, args).await?,
     ))
 }

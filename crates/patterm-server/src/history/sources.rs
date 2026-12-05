@@ -1,16 +1,16 @@
 //! History sources, kept in app.db's `conversation_import_sources`, and the
 //! rest of what an import needs from app.db.
 
-use laravel::db;
 use patterm_history::{
     ImportInputs, LinkContext, LinkProject, LinkSession, LinkWorktree, Provider, SessionState,
     Source, SourceKind,
 };
 use serde::Serialize;
 
-use crate::database::{APP, APP_READ};
+use crate::database::Database;
+use crate::error::AppResult;
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Row {
     id: String,
     provider: String,
@@ -55,43 +55,41 @@ fn kind(name: &str) -> Option<SourceKind> {
 /// Saves every CLI's default location as an imported, watched source,
 /// including one the owner turned off before history became automatic. A
 /// location that doesn't exist yet is watched from its nearest parent.
-pub async fn enable_defaults(sources: &[Source]) -> laravel::Result<()> {
+pub async fn enable_defaults(db: &Database, sources: &[Source]) -> AppResult<()> {
     let now = crate::time::now_iso();
     for source in sources {
-        db::connection(APP)?
-            .query(
-                "insert into conversation_import_sources
-                   (id, provider, source_kind, path, enabled, watch_enabled, created_at, updated_at)
-                 values (?, ?, ?, ?, 1, 1, ?, ?)
-                 on conflict (provider, path) do update set source_kind = excluded.source_kind,
-                   enabled = 1, watch_enabled = 1, updated_at = excluded.updated_at",
-            )
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(source.provider.as_str())
-            .bind(source.kind.as_str())
-            .bind(&source.path)
-            .bind(&now)
-            .bind(&now)
-            .statement()
-            .await?;
+        sqlx::query(
+            "insert into conversation_import_sources
+               (id, provider, source_kind, path, enabled, watch_enabled, created_at, updated_at)
+             values (?, ?, ?, ?, 1, 1, ?, ?)
+             on conflict (provider, path) do update set source_kind = excluded.source_kind,
+               enabled = 1, watch_enabled = 1, updated_at = excluded.updated_at",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(source.provider.as_str())
+        .bind(source.kind.as_str())
+        .bind(&source.path)
+        .bind(&now)
+        .bind(&now)
+        .execute(db.write())
+        .await?;
     }
     Ok(())
 }
 
-async fn rows(filter: &str) -> laravel::Result<Vec<Row>> {
-    let rows = db::connection(APP_READ)?
-        .query(db::sqlx::AssertSqlSafe(format!(
-            "select id, provider, source_kind, path, enabled, watch_enabled
-             from conversation_import_sources {filter} order by provider, path"
-        )))
-        .select_as::<Row>()
-        .await?;
+async fn rows(db: &Database, filter: &str) -> AppResult<Vec<Row>> {
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select id, provider, source_kind, path, enabled, watch_enabled
+         from conversation_import_sources {filter} order by provider, path"
+    )))
+    .fetch_all(db.read())
+    .await?;
     Ok(rows)
 }
 
 /// Sources enabled for import.
-pub async fn enabled() -> laravel::Result<Vec<Source>> {
-    Ok(rows("where enabled = 1")
+pub async fn enabled(db: &Database) -> AppResult<Vec<Source>> {
+    Ok(rows(db, "where enabled = 1")
         .await?
         .iter()
         .filter_map(Row::source)
@@ -99,8 +97,8 @@ pub async fn enabled() -> laravel::Result<Vec<Source>> {
 }
 
 /// Sources enabled for import and watching.
-pub async fn watched() -> laravel::Result<Vec<Source>> {
-    Ok(rows("where enabled = 1 and watch_enabled = 1")
+pub async fn watched(db: &Database) -> AppResult<Vec<Source>> {
+    Ok(rows(db, "where enabled = 1 and watch_enabled = 1")
         .await?
         .iter()
         .filter_map(Row::source)
@@ -108,8 +106,8 @@ pub async fn watched() -> laravel::Result<Vec<Source>> {
 }
 
 /// Every configured source, for the history settings.
-pub async fn list() -> laravel::Result<Vec<Listed>> {
-    Ok(rows("")
+pub async fn list(db: &Database) -> AppResult<Vec<Listed>> {
+    Ok(rows(db, "")
         .await?
         .into_iter()
         .filter_map(|row| {
@@ -126,7 +124,7 @@ pub async fn list() -> laravel::Result<Vec<Listed>> {
         .collect())
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct SessionRow {
     id: String,
     project_id: String,
@@ -139,7 +137,7 @@ struct SessionRow {
     exited_at: Option<String>,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct WorktreeRow {
     id: String,
     project_id: String,
@@ -151,25 +149,22 @@ struct WorktreeRow {
 /// What an import reads from app.db. The link context carries the native
 /// resume ID and worktrees each session recorded, and `secrets` the vault's
 /// known values, which every import path masks in transcript text.
-pub async fn import_inputs(secrets: &[String]) -> laravel::Result<ImportInputs> {
-    let connection = db::connection(APP_READ)?;
-    let sessions = connection
-        .query(
-            "select id, project_id, process_id, worktree_id, harness, resume_id, cwd, started_at, exited_at
-             from sessions order by started_at",
-        )
-        .select_as::<SessionRow>()
-        .await?;
-    let worktrees = connection
-        .query("select id, project_id, worktree_path, repo_path, created_at from worktrees")
-        .select_as::<WorktreeRow>()
-        .await?;
-    let projects: Vec<(String, String)> = connection
-        .query("select id, path from projects")
-        .select_as()
+pub async fn import_inputs(db: &Database, secrets: &[String]) -> AppResult<ImportInputs> {
+    let sessions: Vec<SessionRow> = sqlx::query_as(
+        "select id, project_id, process_id, worktree_id, harness, resume_id, cwd, started_at, exited_at
+         from sessions order by started_at",
+    )
+    .fetch_all(db.read())
+    .await?;
+    let worktrees: Vec<WorktreeRow> =
+        sqlx::query_as("select id, project_id, worktree_path, repo_path, created_at from worktrees")
+            .fetch_all(db.read())
+            .await?;
+    let projects: Vec<(String, String)> = sqlx::query_as("select id, path from projects")
+        .fetch_all(db.read())
         .await?;
     Ok(ImportInputs {
-        sources: enabled().await?,
+        sources: enabled(db).await?,
         link: LinkContext {
             sessions: sessions
                 .into_iter()
@@ -205,12 +200,12 @@ pub async fn import_inputs(secrets: &[String]) -> laravel::Result<ImportInputs> 
 }
 
 /// A project's sessions, for the resumable overlay.
-pub async fn session_states(project_id: &str) -> laravel::Result<Vec<SessionState>> {
-    let rows: Vec<(String, String, Option<String>)> = db::connection(APP_READ)?
-        .query("select id, session_role, exited_at from sessions where project_id = ?")
-        .bind(project_id)
-        .select_as()
-        .await?;
+pub async fn session_states(db: &Database, project_id: &str) -> AppResult<Vec<SessionState>> {
+    let rows: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("select id, session_role, exited_at from sessions where project_id = ?")
+            .bind(project_id)
+            .fetch_all(db.read())
+            .await?;
     Ok(rows
         .into_iter()
         .map(|(id, role, exited_at)| SessionState {
@@ -223,14 +218,15 @@ pub async fn session_states(project_id: &str) -> laravel::Result<Vec<SessionStat
 
 /// The CLI a project's session runs, for its images.
 pub async fn session_harness(
+    db: &Database,
     project_id: &str,
     session_id: &str,
-) -> laravel::Result<Option<String>> {
-    let harness: Option<Option<String>> = db::connection(APP_READ)?
-        .query("select harness from sessions where id = ? and project_id = ?")
-        .bind(session_id)
-        .bind(project_id)
-        .scalar()
-        .await?;
+) -> AppResult<Option<String>> {
+    let harness: Option<Option<String>> =
+        sqlx::query_scalar("select harness from sessions where id = ? and project_id = ?")
+            .bind(session_id)
+            .bind(project_id)
+            .fetch_optional(db.read())
+            .await?;
     Ok(harness.flatten())
 }

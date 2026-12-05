@@ -5,14 +5,14 @@
 
 use std::collections::HashMap;
 
-use laravel::db;
 use patterm_protocol::snooze::AgentSnooze;
 use patterm_protocol::status_labels::StatusLabel;
 use patterm_protocol::workbench::{
     CloseRequestDto, SessionDto, SessionStatusLabel, StatusLabelSetter,
 };
 
-use crate::database::APP_READ;
+use crate::database::Database;
+use crate::error::AppResult;
 
 /// A session with its process's columns. The process is joined only when it
 /// sits in the session's project, as the TypeScript snapshot read them.
@@ -42,7 +42,7 @@ macro_rules! select_sessions {
     };
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Row {
     id: String,
     process_id: Option<String>,
@@ -84,65 +84,66 @@ struct Row {
 
 /// A project's sessions: running, ended since `since`, or the agent behind
 /// a running process, oldest first.
-pub async fn for_workbench(project_id: &str, since: &str) -> laravel::Result<Vec<SessionDto>> {
-    let rows = db::connection(APP_READ)?
-        .query(concat!(
-            "with recursive ancestors(id) as (
-               select parent_process_id from processes
-                 where project_id = ? and status = 'running' and parent_process_id is not null
-               union
-               select p.parent_process_id from processes p join ancestors a on a.id = p.id
-                 where p.project_id = ? and p.parent_process_id is not null
-             ) ",
-            select_sessions!(
-                "where sessions.project_id = ? and (sessions.exited_at is null or sessions.exited_at >= ?
-                   or sessions.process_id in (select id from ancestors))
-                 order by sessions.started_at asc"
-            )
-        ))
-        .bind(project_id)
-        .bind(project_id)
-        .bind(project_id)
-        .bind(since)
-        .select_as::<Row>()
-        .await?;
-    Ok(map(rows, &labels().await?))
+pub async fn for_workbench(
+    db: &Database,
+    project_id: &str,
+    since: &str,
+) -> AppResult<Vec<SessionDto>> {
+    let rows = sqlx::query_as::<_, Row>(concat!(
+        "with recursive ancestors(id) as (
+           select parent_process_id from processes
+             where project_id = ? and status = 'running' and parent_process_id is not null
+           union
+           select p.parent_process_id from processes p join ancestors a on a.id = p.id
+             where p.project_id = ? and p.parent_process_id is not null
+         ) ",
+        select_sessions!(
+            "where sessions.project_id = ? and (sessions.exited_at is null or sessions.exited_at >= ?
+               or sessions.process_id in (select id from ancestors))
+             order by sessions.started_at asc"
+        )
+    ))
+    .bind(project_id)
+    .bind(project_id)
+    .bind(project_id)
+    .bind(since)
+    .fetch_all(db.read())
+    .await?;
+    Ok(map(rows, &labels(db).await?))
 }
 
 /// One session, whether or not the snapshot still lists it. An agent's
 /// process ID alone reads its latest session.
 pub async fn record(
+    db: &Database,
     project_id: &str,
     session_id: Option<&str>,
     process_id: Option<&str>,
-) -> laravel::Result<Option<SessionDto>> {
-    let connection = db::connection(APP_READ)?;
+) -> AppResult<Option<SessionDto>> {
     let row = match (session_id, process_id) {
         (Some(session_id), _) => {
-            connection
-                .query(select_sessions!(
-                    "where sessions.project_id = ? and sessions.id = ?"
-                ))
-                .bind(project_id)
-                .bind(session_id)
-                .select_one_as::<Row>()
-                .await?
+            sqlx::query_as::<_, Row>(select_sessions!(
+                "where sessions.project_id = ? and sessions.id = ?"
+            ))
+            .bind(project_id)
+            .bind(session_id)
+            .fetch_optional(db.read())
+            .await?
         }
         (None, Some(process_id)) => {
-            connection
-                .query(select_sessions!(
-                    "where sessions.project_id = ? and sessions.process_id = ?
-                       and processes.kind = 'agent'
-                     order by sessions.started_at desc limit 1"
-                ))
-                .bind(project_id)
-                .bind(process_id)
-                .select_one_as::<Row>()
-                .await?
+            sqlx::query_as::<_, Row>(select_sessions!(
+                "where sessions.project_id = ? and sessions.process_id = ?
+                   and processes.kind = 'agent'
+                 order by sessions.started_at desc limit 1"
+            ))
+            .bind(project_id)
+            .bind(process_id)
+            .fetch_optional(db.read())
+            .await?
         }
         (None, None) => None,
     };
-    let labels = labels().await?;
+    let labels = labels(db).await?;
     Ok(row
         .map(|row| map(vec![row], &labels))
         .and_then(|mut sessions| sessions.pop()))
@@ -215,8 +216,8 @@ fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>) -> Vec<SessionDto>
         .collect()
 }
 
-async fn labels() -> laravel::Result<HashMap<String, StatusLabel>> {
-    Ok(crate::status_labels::settings()
+async fn labels(db: &Database) -> AppResult<HashMap<String, StatusLabel>> {
+    Ok(crate::status_labels::settings(db)
         .await?
         .labels
         .into_iter()

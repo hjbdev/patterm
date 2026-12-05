@@ -3,13 +3,15 @@
 
 use std::sync::LazyLock;
 
-use laravel::db;
 use patterm_protocol::context::{Decision, Page, StoredDecision};
 use regex::Regex;
 use serde_json::json;
+use sqlx::SqliteConnection;
+use uuid::Uuid;
 
-use super::{ContextActor, Paging, Table, require};
-use crate::database::APP;
+use super::{ContextActor, Paging, Table, require, require_in};
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::mcp::refused;
 use crate::time::now_iso;
 
@@ -25,7 +27,11 @@ pub struct NewDecision {
 
 /// Appends a decision, for the caller's session unless another in the
 /// project is named.
-pub async fn store(actor: &ContextActor, entry: NewDecision) -> laravel::Result<StoredDecision> {
+pub async fn store(
+    tx: &mut SqliteConnection,
+    actor: &ContextActor,
+    entry: NewDecision,
+) -> AppResult<StoredDecision> {
     if !has_concrete_evidence(&entry.evidence) {
         return Err(refused(
             "evidence must include a concrete pointer (commit SHA, URL, file:line, path, or command/exit summary)",
@@ -33,34 +39,34 @@ pub async fn store(actor: &ContextActor, entry: NewDecision) -> laravel::Result<
     }
     let session_id = entry.session_id.or_else(|| actor.session_id.clone());
     if let Some(session_id) = &session_id {
-        require(Table::Sessions, session_id, actor).await?;
+        require_in(tx, Table::Sessions, session_id, actor).await?;
     }
     if let Some(supersedes_id) = &entry.supersedes_id {
-        require(Table::Decisions, supersedes_id, actor).await?;
+        require_in(tx, Table::Decisions, supersedes_id, actor).await?;
     }
-    let id = format!("decision_{}", laravel::str::uuid());
+    let id = format!("decision_{}", Uuid::new_v4());
     let created_at = now_iso();
-    db::connection(APP)?
-        .query(
-            "insert into decisions (id, project_id, session_id, created_by_actor, phase, decision,
-               why, evidence, result, supersedes_id, created_at)
-             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&id)
-        .bind(&actor.project_id)
-        .bind(&session_id)
-        .bind(&actor.actor_id)
-        .bind(&entry.phase)
-        .bind(&entry.decision)
-        .bind(&entry.why)
-        .bind(&entry.evidence)
-        .bind(&entry.result)
-        .bind(&entry.supersedes_id)
-        .bind(&created_at)
-        .statement()
-        .await?;
+    sqlx::query(
+        "insert into decisions (id, project_id, session_id, created_by_actor, phase, decision,
+           why, evidence, result, supersedes_id, created_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&actor.project_id)
+    .bind(&session_id)
+    .bind(&actor.actor_id)
+    .bind(&entry.phase)
+    .bind(&entry.decision)
+    .bind(&entry.why)
+    .bind(&entry.evidence)
+    .bind(&entry.result)
+    .bind(&entry.supersedes_id)
+    .bind(&created_at)
+    .execute(&mut *tx)
+    .await?;
     actor
-        .event(
+        .event_in(
+            tx,
             "decision.stored",
             json!({
                 "decision_id": id,
@@ -77,44 +83,42 @@ pub async fn store(actor: &ContextActor, entry: NewDecision) -> laravel::Result<
 /// The trail in the order it was written: one session's, or the whole
 /// project's when `session_id` is `None`.
 pub async fn list(
+    db: &Database,
     actor: &ContextActor,
     session_id: Option<&str>,
     page: Paging,
-) -> laravel::Result<Page<Decision>> {
+) -> AppResult<Page<Decision>> {
     if let Some(session_id) = session_id {
-        require(Table::Sessions, session_id, actor).await?;
+        require(db, Table::Sessions, session_id, actor).await?;
     }
     macro_rules! matching {
         () => {
             "from decisions where project_id = ?1 and (?2 is null or session_id = ?2)"
         };
     }
-    let total: i64 = db::connection(APP)?
-        .query(concat!("select count(*) ", matching!()))
+    let total: i64 = sqlx::query_scalar(concat!("select count(*) ", matching!()))
         .bind(&actor.project_id)
         .bind(session_id)
-        .scalar()
-        .await?
-        .unwrap_or(0);
-    let items = db::connection(APP)?
-        .query(concat!(
-            "select * ",
-            matching!(),
-            " order by created_at asc, rowid asc limit ?3 offset ?4"
-        ))
-        .bind(&actor.project_id)
-        .bind(session_id)
-        .bind(page.limit)
-        .bind(page.offset)
-        .select_as::<Row>()
-        .await?
-        .into_iter()
-        .map(Into::into)
-        .collect();
+        .fetch_one(db.read())
+        .await?;
+    let items = sqlx::query_as::<_, Row>(concat!(
+        "select * ",
+        matching!(),
+        " order by created_at asc, rowid asc limit ?3 offset ?4"
+    ))
+    .bind(&actor.project_id)
+    .bind(session_id)
+    .bind(page.limit)
+    .bind(page.offset)
+    .fetch_all(db.read())
+    .await?
+    .into_iter()
+    .map(Into::into)
+    .collect();
     Ok(Page { items, total })
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Row {
     id: String,
     project_id: String,

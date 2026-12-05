@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use laravel::db;
+use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::figures::StoredFigure;
 use regex::Regex;
@@ -26,9 +26,12 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::database::{APP, APP_READ};
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 use crate::mcp::Caller;
+use crate::settings;
 use images::FigureImages;
 use videos::{FigureVideos, MAX_VIDEO_BYTES};
 
@@ -75,34 +78,23 @@ impl Figures {
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Whether agents may show pages in their replies.
-pub async fn enabled() -> laravel::Result<bool> {
-    let stored: Option<String> = db::connection(APP_READ)?
-        .query("select value from settings where key = ?")
-        .bind(SETTING)
-        .scalar()
-        .await?;
+pub async fn enabled(db: &Database) -> AppResult<bool> {
+    let stored = settings::read_raw(db, SETTING).await?;
     let enabled = stored.as_deref() != Some("off");
     ENABLED.store(enabled, Ordering::Relaxed);
     Ok(enabled)
 }
 
-pub async fn set_enabled(enabled: bool) -> laravel::Result<bool> {
-    db::connection(APP)?
-        .query(
-            "insert into settings (key, value, updated_at) values (?, ?, ?)
-             on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
-        )
-        .bind(SETTING)
-        .bind(if enabled { "on" } else { "off" })
-        .bind(crate::time::now_iso())
-        .statement()
-        .await?;
+pub async fn set_enabled(app: &App, enabled: bool) -> AppResult<bool> {
+    settings::store(&app.db, SETTING, if enabled { "on" } else { "off" }).await?;
     ENABLED.store(enabled, Ordering::Relaxed);
-    DataChanged {
-        topics: vec![ChangeTopic::Settings],
-    }
-    .dispatch()
-    .await?;
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: vec![ChangeTopic::Settings],
+        },
+    )
+    .await;
     Ok(enabled)
 }
 
@@ -113,7 +105,7 @@ pub fn switched_off() -> bool {
 
 /// `html_render`: checks the page, stores the local files it shows and the
 /// page itself, and returns the reference the reply places.
-pub async fn render(caller: &Caller, args: &Map<String, Value>) -> laravel::Result<Value> {
+pub async fn render(app: &App, caller: &Caller, args: &Map<String, Value>) -> AppResult<Value> {
     let input = RenderInput::read(args).map_err(|errors| rejected(&errors))?;
     let id = input
         .id
@@ -137,19 +129,19 @@ pub async fn render(caller: &Caller, args: &Map<String, Value>) -> laravel::Resu
     reply.insert("shown".into(), json!(shown));
     if let Some(template) = input.template {
         let data = args.get("data").cloned().unwrap_or(Value::Null);
-        let (name, version) = templates::check(&template, input.version, &data)
+        let (name, version) = templates::check(&app.db, &template, input.version, &data)
             .await?
             .map_err(|errors| rejected(&errors))?;
         page.insert("template".into(), json!(template));
         page.insert("data".into(), data);
         let drawn = json!({ "name": name, "version": version });
-        let sha256 = save(json!({ "page": page, "template": drawn })).await?;
+        let sha256 = save(&app.db, json!({ "page": page, "template": drawn })).await?;
         reply.insert("template".into(), drawn);
         reply.insert("sha256".into(), json!(sha256));
         return Ok(Value::Object(reply));
     }
     let html = input.html.unwrap_or_default();
-    let local = store_local(caller, &html).await?;
+    let local = store_local(&app.figures, caller, &html).await?;
     let (images, videos) = (local.images, local.videos);
     let errors = [local.image_errors, local.video_errors].concat();
     if !errors.is_empty() {
@@ -166,7 +158,7 @@ pub async fn render(caller: &Caller, args: &Map<String, Value>) -> laravel::Resu
         stored.insert("videos".into(), Value::Object(videos.clone()));
         reply.insert("videos".into(), Value::Object(videos));
     }
-    let sha256 = save(Value::Object(stored)).await?;
+    let sha256 = save(&app.db, Value::Object(stored)).await?;
     reply.insert("sha256".into(), json!(sha256));
     Ok(Value::Object(reply))
 }
@@ -181,8 +173,7 @@ pub struct StoredLocal {
     pub video_errors: Vec<String>,
 }
 
-pub async fn store_local(caller: &Caller, html: &str) -> laravel::Result<StoredLocal> {
-    let figures = laravel::resolve::<Figures>().await?;
+pub async fn store_local(figures: &Figures, caller: &Caller, html: &str) -> AppResult<StoredLocal> {
     let roots = Roots::of(caller).await;
     let mut image_errors = Vec::new();
     let mut images = Map::new();
@@ -233,11 +224,14 @@ fn outside(requested: &str) -> String {
     format!("\"{requested}\" must be an existing file inside your working directory or the project")
 }
 
-fn rejected(errors: &[String]) -> laravel::Error {
-    crate::mcp::refused(format!(
-        "html_render: nothing was rendered. Fix these and call again:\n{}",
-        templates::bullets(errors)
-    ))
+fn rejected(errors: &[String]) -> AppError {
+    AppError::http(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!(
+            "html_render: nothing was rendered. Fix these and call again:\n{}",
+            templates::bullets(errors)
+        ),
+    )
 }
 
 /// `html_render`'s arguments, checked as the TypeScript server's zod
@@ -339,30 +333,31 @@ impl RenderInput {
 }
 
 /// Stores a validated page by the hash of its JSON and returns the hash.
-async fn save(figure: Value) -> laravel::Result<String> {
+async fn save(db: &Database, figure: Value) -> AppResult<String> {
     let payload = js_json(&figure);
     let sha256 = hex(&Sha256::digest(&payload));
-    db::connection(APP)?
-        .query("insert or ignore into rendered_figures (sha256, payload_json, created_at) values (?, ?, ?)")
-        .bind(&sha256)
-        .bind(&payload)
-        .bind(crate::time::now_iso())
-        .statement()
-        .await?;
+    sqlx::query(
+        "insert or ignore into rendered_figures (sha256, payload_json, created_at) values (?, ?, ?)",
+    )
+    .bind(&sha256)
+    .bind(&payload)
+    .bind(crate::time::now_iso())
+    .execute(db.write())
+    .await?;
     Ok(sha256)
 }
 
 /// A stored page by its hash, or `None` when it isn't saved or no longer
 /// reads.
-pub async fn stored(sha256: &str) -> laravel::Result<Option<StoredFigure>> {
+pub async fn stored(db: &Database, sha256: &str) -> AppResult<Option<StoredFigure>> {
     if !is_sha256(sha256) {
         return Ok(None);
     }
-    let payload: Option<String> = db::connection(APP_READ)?
-        .query("select payload_json from rendered_figures where sha256 = ?")
-        .bind(sha256)
-        .scalar()
-        .await?;
+    let payload: Option<String> =
+        sqlx::query_scalar("select payload_json from rendered_figures where sha256 = ?")
+            .bind(sha256)
+            .fetch_optional(db.read())
+            .await?;
     let Some(mut figure) =
         payload.and_then(|json| serde_json::from_str::<StoredFigure>(&json).ok())
     else {

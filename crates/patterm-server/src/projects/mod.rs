@@ -8,23 +8,24 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
-use laravel::container::Inject;
-use laravel::db;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::projects::{CreatedProject, NewProject, Project, ProjectKind, ProjectName};
 use patterm_protocol::settings::AppearanceSettings;
 use serde_json::json;
+use sqlx::SqliteConnection;
 
 pub use fence::{Closed, Entry, LaunchFence};
 
-use crate::database::{APP, APP_READ};
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 use crate::paths::{self, utf8};
 use crate::timeline::{Actor, TimelineEvent};
 
 pub const PERSONAL_PROJECT_ID: &str = "project_personal";
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Row {
     id: String,
     name: String,
@@ -55,67 +56,65 @@ impl From<Row> for Project {
 /// Creates the Personal project, or points it at this data directory. Its
 /// folder is `<data>/personal`, and Claude finds sessions to resume by
 /// folder, so it moves only with the data directory.
-pub async fn ensure_personal_project(data_dir: &Path) -> laravel::Result<()> {
+pub async fn ensure_personal_project(db: &Database, data_dir: &Path) -> AppResult<()> {
     let folder = data_dir.join("personal");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&folder)?;
     let now = crate::time::now_iso();
-    db::connection(APP)?
-        .query(
-            "insert into projects (id, name, path, kind, created_at, updated_at)
-             values (?, 'Personal', ?, 'personal', ?, ?)
-             on conflict(id) do update set path = excluded.path, kind = 'personal'",
-        )
-        .bind(PERSONAL_PROJECT_ID)
-        .bind(utf8(&folder)?)
-        .bind(&now)
-        .bind(&now)
-        .statement()
-        .await?;
+    sqlx::query(
+        "insert into projects (id, name, path, kind, created_at, updated_at)
+         values (?, 'Personal', ?, 'personal', ?, ?)
+         on conflict(id) do update set path = excluded.path, kind = 'personal'",
+    )
+    .bind(PERSONAL_PROJECT_ID)
+    .bind(utf8(&folder)?)
+    .bind(&now)
+    .bind(&now)
+    .execute(db.write())
+    .await?;
     Ok(())
 }
 
 /// The owner's projects, Personal first, then oldest first. Personal is
 /// listed when the owner turned it on, when it's the only project, or while
 /// a process runs there.
-pub async fn list() -> laravel::Result<Vec<Project>> {
-    let show_personal = crate::settings::read::<AppearanceSettings>()
+pub async fn list(db: &Database) -> AppResult<Vec<Project>> {
+    let show_personal = crate::settings::read::<AppearanceSettings>(db)
         .await?
         .personal_project;
-    let rows = db::query!(
-        db::connection(APP_READ)?,
+    let rows = sqlx::query_as::<_, Row>(
         "select id, name, path, logo, kind, snoozed_until from projects
          where kind in ('workspace', 'personal')
-           and (kind <> 'personal' or {show_personal}
+           and (kind <> 'personal' or ?
                 or not exists (select 1 from projects workspaces where workspaces.kind = 'workspace')
                 or exists (select 1 from processes where processes.project_id = projects.id
                              and processes.status = 'running'))
          order by kind = 'personal' desc, created_at asc",
     )
-    .select_as::<Row>()
+    .bind(show_personal)
+    .fetch_all(db.read())
     .await?;
     Ok(rows.into_iter().map(Project::from).collect())
 }
 
 /// Each project's context revision, by ID.
-pub async fn context_revisions() -> laravel::Result<std::collections::HashMap<String, i64>> {
-    let rows: Vec<(String, i64)> = db::connection(APP_READ)?
-        .query("select id, context_revision from projects")
-        .select_as()
+pub async fn context_revisions(db: &Database) -> AppResult<std::collections::HashMap<String, i64>> {
+    let rows: Vec<(String, i64)> = sqlx::query_as("select id, context_revision from projects")
+        .fetch_all(db.read())
         .await?;
     Ok(rows.into_iter().collect())
 }
 
 /// One of the owner's projects, or 404.
-pub async fn find(project_id: &str) -> laravel::Result<Project> {
-    db::query!(
-        db::connection(APP_READ)?,
+pub async fn find(db: &Database, project_id: &str) -> AppResult<Project> {
+    sqlx::query_as::<_, Row>(
         "select id, name, path, logo, kind, snoozed_until from projects
-         where id = {project_id} and kind in ('workspace', 'personal')",
+         where id = ? and kind in ('workspace', 'personal')",
     )
-    .select_one_as::<Row>()
+    .bind(project_id)
+    .fetch_optional(db.read())
     .await?
     .map(Project::from)
     .ok_or_else(|| unknown(project_id))
@@ -123,7 +122,7 @@ pub async fn find(project_id: &str) -> laravel::Result<Project> {
 
 /// Adds a folder as a project. A folder that is already a project returns
 /// that project.
-pub async fn create(input: NewProject, actor: &Actor) -> laravel::Result<CreatedProject> {
+pub async fn create(app: &App, input: NewProject, actor: &Actor) -> AppResult<CreatedProject> {
     let folder = resolve(&input.path)?;
     let created_directory = input.create_directory && create_directory(&folder)?;
     match std::fs::metadata(&folder) {
@@ -151,103 +150,106 @@ pub async fn create(input: NewProject, actor: &Actor) -> laravel::Result<Created
         name => name.to_owned(),
     };
 
-    let created = db::transaction(async |_| {
-        let connection = db::connection(APP)?;
-        let existing = db::query!(
-            connection,
-            "select id, name, path, logo, kind, snoozed_until from projects where path = {path}",
-        )
-        .select_one_as::<Row>()
-        .await?;
-        let internal = match &existing {
-            Some(row) => !matches!(row.kind.as_str(), "workspace" | "personal"),
-            None => is_internal_folder(&folder).await?,
-        };
-        if internal {
-            return Err(refused(format!(
-                "path belongs to Patterm's internal project: {path}"
-            )));
-        }
-        if let Some(row) = existing {
-            return Ok(CreatedProject {
-                project: row.into(),
-                existed: true,
-                created_directory,
-            });
-        }
-        let id = format!("project_{}", laravel::str::uuid());
-        let now = crate::time::now_iso();
-        db::query!(
-            connection,
-            "insert into projects (id, name, path, created_at, updated_at)
-             values ({id}, {name}, {path}, {now}, {now})",
-        )
-        .statement()
-        .await?;
-        TimelineEvent {
-            event_type: "project.created",
-            project_id: Some(&id),
-            session_id: None,
-            process_id: None,
-            actor,
-            metadata: json!({ "name": name, "path": path, "created_directory": created_directory }),
-        }
-        .append()
-        .await?;
-        changed().await?;
-        Ok(CreatedProject {
-            project: Project {
-                id,
-                name: name.clone(),
-                path: path.clone(),
-                logo: None,
-                kind: ProjectKind::Workspace,
-                snoozed_until: None,
-                host: None,
-            },
-            existed: false,
-            created_directory,
-        })
-    })
+    let mut tx = app.db.begin().await?;
+    let existing = sqlx::query_as::<_, Row>(
+        "select id, name, path, logo, kind, snoozed_until from projects where path = ?",
+    )
+    .bind(&path)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(created)
+    let internal = match &existing {
+        Some(row) => !matches!(row.kind.as_str(), "workspace" | "personal"),
+        None => is_internal_folder(&mut tx, &folder).await?,
+    };
+    if internal {
+        return Err(refused(format!(
+            "path belongs to Patterm's internal project: {path}"
+        )));
+    }
+    if let Some(row) = existing {
+        return Ok(CreatedProject {
+            project: row.into(),
+            existed: true,
+            created_directory,
+        });
+    }
+    let id = format!("project_{}", uuid::Uuid::new_v4());
+    let now = crate::time::now_iso();
+    sqlx::query(
+        "insert into projects (id, name, path, created_at, updated_at)
+         values (?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&name)
+    .bind(&path)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    TimelineEvent {
+        event_type: "project.created",
+        project_id: Some(&id),
+        session_id: None,
+        process_id: None,
+        actor,
+        metadata: json!({ "name": name, "path": path, "created_directory": created_directory }),
+    }
+    .append_in(&mut tx)
+    .await?;
+    tx.commit().await?;
+    changed(app).await;
+    Ok(CreatedProject {
+        project: Project {
+            id,
+            name,
+            path,
+            logo: None,
+            kind: ProjectKind::Workspace,
+            snoozed_until: None,
+            host: None,
+        },
+        existed: false,
+        created_directory,
+    })
 }
 
 /// Changes the name Patterm shows. The folder keeps its name.
 pub async fn rename(
+    app: &App,
     project_id: &str,
     name: &ProjectName,
     actor: &Actor,
-) -> laravel::Result<Project> {
-    db::transaction(async |_| {
-        let mut project = find_for_update(project_id).await?;
-        if project.name == name.as_str() {
-            return Ok(project);
-        }
-        let new_name = name.as_str();
-        let updated_at = crate::time::now_iso();
-        db::query!(
-            db::connection(APP)?,
-            "update projects set name = {new_name}, updated_at = {updated_at}
-             where id = {project_id}",
-        )
-        .statement()
-        .await?;
-        TimelineEvent {
-            event_type: "project.renamed",
-            project_id: Some(project_id),
-            session_id: None,
-            process_id: None,
-            actor,
-            metadata: json!({ "from": project.name, "to": name.as_str() }),
-        }
-        .append()
-        .await?;
-        changed().await?;
-        project.name = name.as_str().to_owned();
-        Ok(project)
-    })
-    .await
+) -> AppResult<Project> {
+    let mut tx = app.db.begin().await?;
+    let mut project = find_for_update_in(&mut tx, project_id).await?;
+    if project.name == name.as_str() {
+        return Ok(project);
+    }
+    let new_name = name.as_str();
+    let updated_at = crate::time::now_iso();
+    sqlx::query(
+        "update projects set name = ?, updated_at = ?
+         where id = ?",
+    )
+    .bind(new_name)
+    .bind(&updated_at)
+    .bind(project_id)
+    .execute(&mut *tx)
+    .await?;
+    TimelineEvent {
+        event_type: "project.renamed",
+        project_id: Some(project_id),
+        session_id: None,
+        process_id: None,
+        actor,
+        metadata: json!({ "from": project.name, "to": name.as_str() }),
+    }
+    .append_in(&mut tx)
+    .await?;
+    tx.commit().await?;
+    changed(app).await;
+    project.name = name.as_str().to_owned();
+    Ok(project)
 }
 
 /// Deletes everything Patterm holds for a project. Its folder, worktrees,
@@ -257,26 +259,20 @@ pub async fn rename(
 /// what removal must do first, such as stopping the project's agents, it
 /// goes after the fence closes and before the delete, so a failure leaves the
 /// project in place to try again.
-pub async fn remove(
-    fence: &LaunchFence,
-    terminals: &crate::terminals::Terminals,
-    project_id: &str,
-    actor: &Actor,
-) -> laravel::Result<()> {
-    let project = find(project_id).await?;
+pub async fn remove(app: &App, project_id: &str, actor: &Actor) -> AppResult<()> {
+    let project = find(&app.db, project_id).await?;
     if project.kind == ProjectKind::Personal {
         return Err(refused(
             "The Personal project cannot be removed. Turn it off in Settings › Appearance to hide it."
                 .to_owned(),
         ));
     }
-    let _closed = fence.close(project_id).await?;
-    crate::processes::stop_project(terminals, project_id).await?;
+    let _closed = app.launch_fence.close(project_id).await?;
+    crate::processes::stop_project(app, project_id).await?;
     // The queue purges history and then deletes the app records in one job,
     // so an import cannot start between the two. A failure before the app
     // delete leaves the project in place to try again.
-    let history = laravel::resolve::<crate::history::HistoryService>().await?;
-    match history.get() {
+    match app.history.get() {
         Ok(running) => {
             running
                 .queue
@@ -286,9 +282,9 @@ pub async fn remove(
                     actor: actor.clone(),
                 })
                 .await
-                .map_err(laravel::Error::msg)?;
+                .map_err(AppError::msg)?;
         }
-        Err(_) => delete_records(project_id, &project.name, actor).await?,
+        Err(_) => delete_records(app, project_id, &project.name, actor).await?,
     }
     Ok(())
 }
@@ -296,83 +292,80 @@ pub async fn remove(
 /// Deletes the project's app records after the history queue has purged its
 /// conversations. The queue runs it in the same job as the purge.
 pub(crate) async fn delete_records(
+    app: &App,
     project_id: &str,
     project_name: &str,
     actor: &Actor,
-) -> laravel::Result<()> {
-    let timers = laravel::resolve::<crate::timers::Timers>().await?;
-    let removal = timers.lock_removal().await;
-    db::transaction(async move |tx| {
-        // The process rows still exist here, so their durable timers can be
-        // deleted in the same commit as the project and processes.
-        let process_ids: Vec<String> = db::connection(APP)?
-            .query(
-                "select id from processes where project_id = ?
-                 union
-                 select pty_process_id from processes
-                 where project_id = ? and pty_process_id is not null",
-            )
-            .bind(project_id)
-            .bind(project_id)
-            .select_as()
-            .await?;
-        let timer_ids = timers.delete_owned(&process_ids).await?;
-        crate::processes::record_id_high_water().await?;
-        // Search rows don't cascade with the project.
-        crate::search::forget_project(project_id).await?;
-        db::connection(APP)?
-            .query("delete from projects where id = ?")
-            .bind(project_id)
-            .statement()
-            .await?;
-        // The timeline cascaded with the project, so this entry has none.
-        TimelineEvent {
-            event_type: "project.removed",
-            project_id: None,
-            session_id: None,
-            process_id: None,
-            actor,
-            metadata: json!({ "project_id": project_id, "name": project_name }),
-        }
-        .append()
+) -> AppResult<()> {
+    let removal = app.timers.lock_removal().await;
+    let mut tx = app.db.begin().await?;
+    // The process rows still exist here, so their durable timers can be
+    // deleted in the same commit as the project and processes.
+    let process_ids: Vec<String> = sqlx::query_scalar(
+        "select id from processes where project_id = ?
+         union
+         select pty_process_id from processes
+         where project_id = ? and pty_process_id is not null",
+    )
+    .bind(project_id)
+    .bind(project_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let timer_ids = app.timers.delete_owned_in(&mut tx, &process_ids).await?;
+    crate::processes::record_id_high_water(&mut tx).await?;
+    // Search rows don't cascade with the project.
+    crate::search::forget_project_in(&mut tx, project_id).await?;
+    sqlx::query("delete from projects where id = ?")
+        .bind(project_id)
+        .execute(&mut *tx)
         .await?;
-        // The commit task owns both the write guard and the memory transition
-        // if the caller drops while the independent APP commit is finishing.
-        let cleanup = Inject::clone(&timers);
-        tx.after_commit(move || async move {
-            let _removal = removal;
-            cleanup.finish_removal(&timer_ids, &process_ids).await
-        })
-        .await?;
-        changed().await
-    })
-    .await
+    // The timeline cascaded with the project, so this entry has none.
+    TimelineEvent {
+        event_type: "project.removed",
+        project_id: None,
+        session_id: None,
+        process_id: None,
+        actor,
+        metadata: json!({ "project_id": project_id, "name": project_name }),
+    }
+    .append_in(&mut tx)
+    .await?;
+    tx.commit().await?;
+    let _removal = removal;
+    app.timers.finish_removal(&timer_ids, &process_ids).await?;
+    changed(app).await;
+    Ok(())
 }
 
 /// The project inside a write transaction, so what's read can't change
 /// before the write.
-async fn find_for_update(project_id: &str) -> laravel::Result<Project> {
-    db::query!(
-        db::connection(APP)?,
+async fn find_for_update_in(
+    tx: &mut SqliteConnection,
+    project_id: &str,
+) -> AppResult<Project> {
+    sqlx::query_as::<_, Row>(
         "select id, name, path, logo, kind, snoozed_until from projects
-         where id = {project_id} and kind in ('workspace', 'personal')",
+         where id = ? and kind in ('workspace', 'personal')",
     )
-    .select_one_as::<Row>()
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
     .await?
     .map(Project::from)
     .ok_or_else(|| unknown(project_id))
 }
 
-async fn changed() -> laravel::Result<()> {
-    DataChanged {
-        topics: vec![ChangeTopic::Workbench],
-    }
-    .dispatch()
-    .await
+async fn changed(app: &App) {
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: vec![ChangeTopic::Workbench],
+        },
+    )
+    .await;
 }
 
 /// An absolute path, with `~/` expanded and `.` and `..` resolved.
-fn resolve(requested: &str) -> laravel::Result<PathBuf> {
+fn resolve(requested: &str) -> AppResult<PathBuf> {
     let expanded = paths::expand_home(requested, &paths::home()?);
     // A relative path would resolve against the server's working directory.
     if !expanded.is_absolute() {
@@ -385,7 +378,7 @@ fn resolve(requested: &str) -> laravel::Result<PathBuf> {
 
 /// Creates the folder when it's missing. Its parent must exist, so a
 /// mistyped parent fails instead of creating a stray tree.
-fn create_directory(folder: &Path) -> laravel::Result<bool> {
+fn create_directory(folder: &Path) -> AppResult<bool> {
     match std::fs::create_dir(folder) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -401,26 +394,27 @@ fn create_directory(folder: &Path) -> laravel::Result<bool> {
 }
 
 /// Compares real paths, so a symlink can't alias a hidden project's folder.
-async fn is_internal_folder(folder: &Path) -> laravel::Result<bool> {
+async fn is_internal_folder(tx: &mut SqliteConnection, folder: &Path) -> AppResult<bool> {
     let Ok(target) = std::fs::canonicalize(folder) else {
         return Ok(false);
     };
-    let internal = db::connection(APP)?
-        .query("select path from projects where kind not in ('workspace', 'personal')")
-        .select_as::<String>()
-        .await?;
+    let internal: Vec<String> = sqlx::query_scalar(
+        "select path from projects where kind not in ('workspace', 'personal')",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     Ok(internal
         .iter()
         .any(|path| std::fs::canonicalize(path).is_ok_and(|real| real == target)))
 }
 
-fn unknown(project_id: &str) -> laravel::Error {
-    laravel::abort_with(
+fn unknown(project_id: &str) -> AppError {
+    AppError::http(
         StatusCode::NOT_FOUND,
         format!("unknown project {project_id}"),
     )
 }
 
-fn refused(message: String) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message)
+fn refused(message: String) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }

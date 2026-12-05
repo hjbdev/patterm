@@ -15,9 +15,7 @@ pub mod text;
 pub mod triage;
 
 use futures_util::future::BoxFuture;
-use laravel::db::{self, AnyTransaction};
-use laravel::event::Event;
-use laravel::time::{SignedDuration, Timestamp};
+use jiff::{SignedDuration, Timestamp};
 use patterm_protocol::notifications::{
     DeliveryLevel, NotificationAudience, NotificationChange, NotificationDelivery,
     NotificationKind, NotificationListQuery, NotificationPage, NotificationRecord,
@@ -26,9 +24,12 @@ use patterm_protocol::notifications::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use sqlx::SqliteConnection;
 
-use crate::agent_messages::AgentMessages;
-use crate::database::{APP, APP_READ};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events;
 use crate::settings::{self, Setting};
 use crate::time::{iso, now_iso};
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
@@ -51,7 +52,7 @@ impl Setting for NotificationSettings {
 
 /// Notification records changed. `notifications_changed` sends it to
 /// clients.
-#[derive(Clone, Debug, Event)]
+#[derive(Clone, Debug)]
 pub struct NotificationsChanged {
     pub change: NotificationChange,
 }
@@ -137,7 +138,7 @@ enum ProcessLookup {
 }
 
 /// The process a notice or close request is about.
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 struct ProcessContext {
     id: String,
     project_id: String,
@@ -159,9 +160,10 @@ impl ProcessContext {
 }
 
 async fn process_context(
+    db: &Database,
     process_id: &str,
     lookup: ProcessLookup,
-) -> laravel::Result<Option<ProcessContext>> {
+) -> AppResult<Option<ProcessContext>> {
     let scope = match lookup {
         ProcessLookup::IdOrPty => "processes.id = ? or processes.pty_process_id = ?",
         ProcessLookup::Id => "processes.id = ?",
@@ -181,33 +183,31 @@ async fn process_context(
          where {scope}
          order by processes.status = 'running' desc, sessions.started_at desc limit 1"
     );
-    let mut query = db::connection(APP)?
-        .query(db::sqlx::AssertSqlSafe(sql))
-        .bind(process_id);
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(process_id);
     if matches!(lookup, ProcessLookup::IdOrPty) {
         query = query.bind(process_id);
     }
-    query.select_one_as::<ProcessContext>().await
+    Ok(query.fetch_optional(db.read()).await?)
 }
 
 /// Raises a notice: records it for the user, folds it into an open one, or
 /// routes a child agent's request to its parent.
-pub async fn raise(messages: &AgentMessages, input: Raise<'_>) -> laravel::Result<Raised> {
-    raise_admitted(messages, input, || Box::pin(async { Ok(true) })).await
+pub async fn raise(app: &App, input: Raise<'_>) -> AppResult<Raised> {
+    raise_admitted(app, input, |_| Box::pin(async { Ok(true) })).await
 }
 
 /// [`raise`] with a guard evaluated in its writer transaction. A retry,
 /// project or setting check here cannot race the insert it admits.
 pub(crate) async fn raise_admitted<F>(
-    messages: &AgentMessages,
+    app: &App,
     input: Raise<'_>,
     admit: F,
-) -> laravel::Result<Raised>
+) -> AppResult<Raised>
 where
-    F: FnOnce() -> BoxFuture<'static, laravel::Result<bool>> + Send,
+    F: for<'c> FnOnce(&'c mut SqliteConnection) -> BoxFuture<'c, AppResult<bool>> + Send,
 {
     let process = match input.process_id {
-        Some(id) => match process_context(id, ProcessLookup::IdOrPty).await? {
+        Some(id) => match process_context(&app.db, id, ProcessLookup::IdOrPty).await? {
             Some(process) => Some(process),
             None => return Ok(Raised::Suppressed),
         },
@@ -282,10 +282,11 @@ where
             actor: &agent(),
             metadata: json!({ "parent_process_id": parent, "title": title, "body": body }),
         }
-        .append()
+        .append(&app.db)
         .await?;
-        messages
+        app.agent_messages
             .deliver(
+                app,
                 &parent,
                 &parent_message(process, "Attention requested by", &title, &body),
                 &process.id,
@@ -297,7 +298,7 @@ where
         });
     }
 
-    let settings = settings::read::<NotificationSettings>().await?;
+    let settings = settings::read::<NotificationSettings>(&app.db).await?;
     // This preference controls notices for the user. Parent routing and the
     // records parents use remain, including bot children's failures.
     let muted_subagent = !input.escalated_request
@@ -357,14 +358,13 @@ where
     let now = Timestamp::now();
     let at = iso(now);
 
-    let outcome = db::transaction(async |_| {
-        if !admit().await? {
-            return Ok(Outcome::Suppressed);
-        }
-        let connection = db::connection(APP)?;
+    let mut tx = app.db.begin().await?;
+    let outcome = if !admit(&mut tx).await? {
+        Outcome::Suppressed
+    } else {
         let held = may_hold
             && match project_id.as_deref() {
-                Some(project_id) => project_snoozed(project_id).await?,
+                Some(project_id) => project_snoozed(&mut tx, project_id).await?,
                 None => false,
             };
         let delivery = if delivers && !held {
@@ -372,135 +372,141 @@ where
         } else {
             NotificationDelivery::InApp
         };
-        if let (Some(process), Some(key)) = (&process, &dedupe_key) {
-            let existing = connection
-                .query(
-                    "select id, title, body from notifications
-                     where process_id = ? and dedupe_key = ? and resolved_at is null
-                     order by created_at desc limit 1",
-                )
-                .bind(&process.id)
-                .bind(key)
-                .select_one_as::<Existing>()
-                .await?;
-            if let Some(existing) = existing {
-                touch(&existing.id, &title, &text, &at, held, muted_subagent).await?;
-                // Repeats in one episode stay silent.
-                let changed = existing.title != title || existing.body != text;
-                return Ok(Outcome::Updated {
-                    id: existing.id,
-                    changed,
-                });
+        let existing = if let (Some(process), Some(key)) = (&process, &dedupe_key) {
+            sqlx::query_as::<_, Existing>(
+                "select id, title, body from notifications
+                 where process_id = ? and dedupe_key = ? and resolved_at is null
+                 order by created_at desc limit 1",
+            )
+            .bind(&process.id)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+        if let Some(existing) = existing {
+            touch(&mut tx, &existing.id, &title, &text, &at, held, muted_subagent).await?;
+            // Repeats in one episode stay silent.
+            let changed = existing.title != title || existing.body != text;
+            Outcome::Updated {
+                id: existing.id,
+                changed,
             }
-        }
-        if let Some(process) = process
-            .as_ref()
-            .filter(|_| input.source == NotificationSource::Mcp)
-        {
-            let recent: Vec<Id> = connection
-                .query(
+        } else {
+            let rate_limited = if let Some(process) = process
+                .as_ref()
+                .filter(|_| input.source == NotificationSource::Mcp)
+            {
+                let recent: Vec<String> = sqlx::query_scalar(
                     "select id from notifications
                      where process_id = ? and source = 'mcp' and created_at >= ?
                      order by created_at desc",
                 )
                 .bind(&process.id)
                 .bind(iso(now - RATE_WINDOW))
-                .select_as::<Id>()
+                .fetch_all(&mut *tx)
                 .await?;
-            if recent.len() >= RATE_LIMIT {
-                let newest = recent[0].id.clone();
-                // The reused notice now shows this one, so it resolves like
-                // this one.
-                connection
-                    .query("update notifications set kind = ?, dedupe_key = ? where id = ?")
-                    .bind(kind_name(kind))
-                    .bind(dedupe_key.as_deref())
-                    .bind(&newest)
-                    .statement()
-                    .await?;
-                touch(&newest, &title, &text, &at, held, muted_subagent).await?;
-                return Ok(Outcome::RateLimited { id: newest });
+                if recent.len() >= RATE_LIMIT {
+                    let newest = recent[0].clone();
+                    // The reused notice now shows this one, so it resolves like
+                    // this one.
+                    sqlx::query("update notifications set kind = ?, dedupe_key = ? where id = ?")
+                        .bind(kind_name(kind))
+                        .bind(dedupe_key.as_deref())
+                        .bind(&newest)
+                        .execute(&mut *tx)
+                        .await?;
+                    touch(&mut tx, &newest, &title, &text, &at, held, muted_subagent).await?;
+                    Some(newest)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(id) = rate_limited {
+                Outcome::RateLimited { id }
+            } else {
+                let id = format!("notification_{}", uuid::Uuid::new_v4());
+                let routed_to = process
+                    .as_ref()
+                    .filter(|_| child && (blocking || bot_child))
+                    .and_then(|process| process.parent_process_id.clone());
+                sqlx::query(
+                    "insert into notifications
+                       (id, project_id, process_id, session_id, source, kind, urgency, delivery, held,
+                        audience, routed_to_process_id, title, body, dedupe_key, created_at, updated_at, read_at)
+                     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&id)
+                .bind(project_id.as_deref())
+                .bind(process.as_ref().map(|process| process.id.as_str()))
+                .bind(process.as_ref().and_then(|process| process.session_id.as_deref()))
+                .bind(name_of(&input.source)?)
+                .bind(kind_name(kind))
+                .bind(name_of(&urgency)?)
+                .bind(name_of(&delivery)?)
+                .bind(held)
+                .bind(if child { "parent" } else { "user" })
+                .bind(routed_to.as_deref())
+                .bind(&title)
+                .bind(&text)
+                .bind(dedupe_key.as_deref())
+                .bind(&at)
+                .bind(&at)
+                .bind(muted_subagent.then_some(at.as_str()))
+                .execute(&mut *tx)
+                .await?;
+                TimelineEvent {
+                    event_type: "notification.raised",
+                    project_id: project_id.as_deref(),
+                    session_id: process.as_ref().and_then(|process| process.session_id.as_deref()),
+                    process_id: process.as_ref().map(|process| process.id.as_str()),
+                    actor: &if input.source == NotificationSource::Mcp {
+                        agent()
+                    } else {
+                        Actor {
+                            kind: ActorKind::System,
+                            id: None,
+                        }
+                    },
+                    metadata: json!({
+                        "notification_id": id,
+                        "source": input.source,
+                        "kind": kind,
+                        "urgency": urgency,
+                        "title": title,
+                    }),
+                }
+                .append_in(&mut tx)
+                .await?;
+                Outcome::Raised { id, routed_to }
             }
         }
-
-        let id = format!("notification_{}", laravel::str::uuid());
-        let routed_to = process
-            .as_ref()
-            .filter(|_| child && (blocking || bot_child))
-            .and_then(|process| process.parent_process_id.clone());
-        connection
-            .query(
-                "insert into notifications
-                   (id, project_id, process_id, session_id, source, kind, urgency, delivery, held,
-                    audience, routed_to_process_id, title, body, dedupe_key, created_at, updated_at, read_at)
-                 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&id)
-            .bind(project_id.as_deref())
-            .bind(process.as_ref().map(|process| process.id.as_str()))
-            .bind(process.as_ref().and_then(|process| process.session_id.as_deref()))
-            .bind(name_of(&input.source)?)
-            .bind(kind_name(kind))
-            .bind(name_of(&urgency)?)
-            .bind(name_of(&delivery)?)
-            .bind(held)
-            .bind(if child { "parent" } else { "user" })
-            .bind(routed_to.as_deref())
-            .bind(&title)
-            .bind(&text)
-            .bind(dedupe_key.as_deref())
-            .bind(&at)
-            .bind(&at)
-            .bind(muted_subagent.then_some(at.as_str()))
-            .statement()
-            .await?;
-        TimelineEvent {
-            event_type: "notification.raised",
-            project_id: project_id.as_deref(),
-            session_id: process.as_ref().and_then(|process| process.session_id.as_deref()),
-            process_id: process.as_ref().map(|process| process.id.as_str()),
-            actor: &if input.source == NotificationSource::Mcp {
-                agent()
-            } else {
-                Actor {
-                    kind: ActorKind::System,
-                    id: None,
-                }
-            },
-            metadata: json!({
-                "notification_id": id,
-                "source": input.source,
-                "kind": kind,
-                "urgency": urgency,
-                "title": title,
-            }),
-        }
-        .append()
-        .await?;
-        Ok(Outcome::Raised { id, routed_to })
-    })
-    .await?;
+    };
+    tx.commit().await?;
 
     match outcome {
         Outcome::Suppressed => Ok(Raised::Suppressed),
         Outcome::Updated { id, changed } => {
-            let notification = changed_record(&id, false).await?;
+            let notification = changed_record(app, &id, false).await?;
             if let Some(process) = process.as_ref().filter(|_| child)
                 && (bot_child || blocking)
                 && changed
             {
-                deliver_to_parent(messages, process, kind, &title, routed_body).await?;
+                deliver_to_parent(app, process, kind, &title, routed_body).await?;
             }
             Ok(Raised::Updated { notification })
         }
         Outcome::RateLimited { id } => Ok(Raised::RateLimited {
-            notification: changed_record(&id, false).await?,
+            notification: changed_record(app, &id, false).await?,
         }),
         Outcome::Raised { id, routed_to } => {
-            let notification = changed_record(&id, true).await?;
+            let notification = changed_record(app, &id, true).await?;
             // Bots hear all child notices; other parents hear blocking ones.
             if let (Some(process), Some(_)) = (&process, routed_to) {
-                deliver_to_parent(messages, process, kind, &title, routed_body).await?;
+                deliver_to_parent(app, process, kind, &title, routed_body).await?;
             }
             Ok(Raised::Raised { notification })
         }
@@ -522,23 +528,18 @@ enum Outcome {
     },
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Existing {
     id: String,
     title: String,
     body: String,
 }
 
-#[derive(db::FromRow)]
-struct Id {
-    id: String,
-}
-
 /// Reads a record back and tells clients it was raised or updated.
-async fn changed_record(id: &str, raised: bool) -> laravel::Result<NotificationRecord> {
-    let notification = get(id)
+async fn changed_record(app: &App, id: &str, raised: bool) -> AppResult<NotificationRecord> {
+    let notification = get(&app.db, id)
         .await?
-        .ok_or_else(|| laravel::Error::msg(format!("notification {id} vanished")))?;
+        .ok_or_else(|| AppError::msg(format!("notification {id} vanished")))?;
     let change = if raised {
         NotificationChange::Raised {
             notification: notification.clone(),
@@ -548,22 +549,23 @@ async fn changed_record(id: &str, raised: bool) -> laravel::Result<NotificationR
             notification: notification.clone(),
         }
     };
-    NotificationsChanged { change }.dispatch().await?;
+    events::dispatch(app, NotificationsChanged { change }).await;
     Ok(notification)
 }
 
 async fn deliver_to_parent(
-    messages: &AgentMessages,
+    app: &App,
     process: &ProcessContext,
     kind: NotificationKind,
     title: &str,
     body: &str,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
     let Some(parent) = process.parent_process_id.as_deref() else {
         return Ok(());
     };
-    messages
+    app.agent_messages
         .deliver(
+            app,
             parent,
             &parent_message(process, parent_heading(kind), title, body),
             &process.id,
@@ -576,31 +578,29 @@ async fn deliver_to_parent(
 /// A repeat: shows the newest text and counts it. A repeat while its
 /// project is snoozed is held like a new notice.
 async fn touch(
+    tx: &mut SqliteConnection,
     id: &str,
     title: &str,
     body: &str,
     at: &str,
     held: bool,
     read: bool,
-) -> laravel::Result<()> {
-    let connection = db::connection(APP)?;
-    connection
-        .query(
-            "update notifications set title = ?, body = ?, updated_at = ?, read_at = ?,
-               occurrences = occurrences + 1 where id = ?",
-        )
-        .bind(title)
-        .bind(body)
-        .bind(at)
-        .bind(read.then_some(at))
-        .bind(id)
-        .statement()
-        .await?;
+) -> AppResult<()> {
+    sqlx::query(
+        "update notifications set title = ?, body = ?, updated_at = ?, read_at = ?,
+           occurrences = occurrences + 1 where id = ?",
+    )
+    .bind(title)
+    .bind(body)
+    .bind(at)
+    .bind(read.then_some(at))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     if held {
-        connection
-            .query("update notifications set held = 1, delivery = 'in_app' where id = ?")
+        sqlx::query("update notifications set held = 1, delivery = 'in_app' where id = ?")
             .bind(id)
-            .statement()
+            .execute(tx)
             .await?;
     }
     Ok(())
@@ -678,14 +678,14 @@ fn parent_message(process: &ProcessContext, heading: &str, title: &str, body: &s
 }
 
 /// An enum's stored name: its serde name.
-fn name_of<T: Serialize>(value: &T) -> laravel::Result<String> {
+fn name_of<T: Serialize>(value: &T) -> AppResult<String> {
     match serde_json::to_value(value)? {
         serde_json::Value::String(name) => Ok(name),
-        other => Err(laravel::Error::msg(format!("{other} has no stored name"))),
+        other => Err(AppError::msg(format!("{other} has no stored name"))),
     }
 }
 
-fn parse<T: DeserializeOwned>(name: &str) -> laravel::Result<T> {
+fn parse<T: DeserializeOwned>(name: &str) -> AppResult<T> {
     Ok(serde_json::from_value(serde_json::Value::String(
         name.to_owned(),
     ))?)
@@ -693,7 +693,7 @@ fn parse<T: DeserializeOwned>(name: &str) -> laravel::Result<T> {
 
 /// A notifications row with what the record shows about its project and
 /// process.
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct RecordRow {
     id: String,
     project_id: Option<String>,
@@ -734,7 +734,7 @@ const RECORD_SELECT: &str =
   left join sessions on sessions.id = notifications.session_id";
 
 impl RecordRow {
-    fn into_record(self) -> laravel::Result<NotificationRecord> {
+    fn into_record(self) -> AppResult<NotificationRecord> {
         let url = notification_url(
             self.project_id.as_deref(),
             self.process_id.as_deref(),
@@ -773,7 +773,7 @@ impl RecordRow {
 pub const MAX_IDS: usize = 200;
 
 /// Checks a read or resolve's `ids` the way the protocol route does.
-pub fn checked_ids(ids: Option<&[String]>) -> laravel::Result<&[String]> {
+pub fn checked_ids(ids: Option<&[String]>) -> AppResult<&[String]> {
     let ids = ids.unwrap_or_default();
     if ids.len() > MAX_IDS {
         return Err(crate::mcp::refused(format!(
@@ -786,20 +786,18 @@ pub fn checked_ids(ids: Option<&[String]>) -> laravel::Result<&[String]> {
     Ok(ids)
 }
 
-pub async fn get(id: &str) -> laravel::Result<Option<NotificationRecord>> {
-    db::connection(APP)?
-        .query(db::sqlx::AssertSqlSafe(format!(
-            "{RECORD_SELECT} where notifications.id = ?"
-        )))
+pub async fn get(db: &Database, id: &str) -> AppResult<Option<NotificationRecord>> {
+    let sql = format!("{RECORD_SELECT} where notifications.id = ?");
+    sqlx::query_as::<_, RecordRow>(sqlx::AssertSqlSafe(sql))
         .bind(id)
-        .select_one_as::<RecordRow>()
+        .fetch_optional(db.read())
         .await?
         .map(RecordRow::into_record)
         .transpose()
 }
 
 /// Newest activity first, open ones unless `include_resolved`.
-pub async fn list(query: &NotificationListQuery) -> laravel::Result<NotificationPage> {
+pub async fn list(db: &Database, query: &NotificationListQuery) -> AppResult<NotificationPage> {
     let mut filter: Vec<&str> = Vec::new();
     let mut params: Vec<String> = Vec::new();
     if let Some(project_id) = query.project_id.as_deref().filter(|id| !id.is_empty()) {
@@ -832,33 +830,31 @@ pub async fn list(query: &NotificationListQuery) -> laravel::Result<Notification
     } else {
         i64::from(query.offset.unwrap_or(0))
     };
-    let connection = db::connection(APP_READ)?;
-    let mut rows = connection.query(db::sqlx::AssertSqlSafe(format!(
+    let rows_sql = format!(
         "{RECORD_SELECT} {} order by notifications.updated_at desc, notifications.id desc limit ? offset ?",
         where_clause(&page)
-    )));
+    );
+    let mut rows = sqlx::query_as::<_, RecordRow>(sqlx::AssertSqlSafe(rows_sql));
     for param in &page_params {
         rows = rows.bind(param.as_str());
     }
     let rows = rows
         .bind(limit + 1)
         .bind(offset)
-        .select_as::<RecordRow>()
+        .fetch_all(db.read())
         .await?;
-    let mut total = connection.query(db::sqlx::AssertSqlSafe(format!(
-        "select count(*) from notifications {}",
-        where_clause(&filter)
-    )));
+    let count_sql = format!("select count(*) from notifications {}", where_clause(&filter));
+    let mut total = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql));
     for param in &params {
         total = total.bind(param.as_str());
     }
-    let total: i64 = total.scalar().await?.unwrap_or(0);
+    let total = total.fetch_one(db.read()).await?;
     let more = rows.len() as i64 > limit;
     let items = rows
         .into_iter()
         .take(usize::try_from(limit).unwrap_or(usize::MAX))
         .map(RecordRow::into_record)
-        .collect::<laravel::Result<Vec<_>>>()?;
+        .collect::<AppResult<Vec<_>>>()?;
     let next_cursor = items
         .last()
         .filter(|_| more)
@@ -884,7 +880,7 @@ fn decode_cursor(cursor: &str) -> Option<(&str, &str)> {
         .filter(|(updated_at, _)| !updated_at.is_empty())
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct UnreadRow {
     process_id: Option<String>,
     project_id: Option<String>,
@@ -897,12 +893,12 @@ struct UnreadRow {
 /// Whether `project_id` is snoozed now. A deadline that has passed but not
 /// yet woken counts as awake.
 /// On the writer, inside `raise`'s transaction.
-async fn project_snoozed(project_id: &str) -> laravel::Result<bool> {
-    let until: Option<Option<String>> = db::connection(APP)?
-        .query("select snoozed_until from projects where id = ?")
-        .bind(project_id)
-        .scalar()
-        .await?;
+async fn project_snoozed(tx: &mut SqliteConnection, project_id: &str) -> AppResult<bool> {
+    let until: Option<Option<String>> =
+        sqlx::query_scalar("select snoozed_until from projects where id = ?")
+            .bind(project_id)
+            .fetch_optional(tx)
+            .await?;
     Ok(until
         .flatten()
         .is_some_and(|until| until > crate::time::now_iso()))
@@ -913,43 +909,38 @@ async fn project_snoozed(project_id: &str) -> laravel::Result<bool> {
 /// are for its parent. Call it in the writer transaction that clears the
 /// project's deadline, so a notice raised meanwhile is either released
 /// here or sees the project awake.
-pub async fn release_held(project_id: &str) -> laravel::Result<u64> {
-    let connection = db::connection(APP)?;
-    let count: i64 = connection
-        .query(
-            "select count(*) from notifications
-             where project_id = ? and held = 1 and audience = 'user'",
-        )
+pub async fn release_held(tx: &mut SqliteConnection, project_id: &str) -> AppResult<u64> {
+    let count: i64 = sqlx::query_scalar(
+        "select count(*) from notifications
+         where project_id = ? and held = 1 and audience = 'user'",
+    )
+    .bind(project_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("update notifications set held = 0 where project_id = ? and held = 1")
         .bind(project_id)
-        .scalar()
-        .await?
-        .unwrap_or_default();
-    connection
-        .query("update notifications set held = 0 where project_id = ? and held = 1")
-        .bind(project_id)
-        .statement()
+        .execute(tx)
         .await?;
     Ok(u64::try_from(count).unwrap_or_default())
 }
 
 /// Unread, unresolved counts per process for tab and project indicators.
-pub async fn unread() -> laravel::Result<Vec<NotificationUnread>> {
-    let rows = db::connection(APP_READ)?
-        .query(
-            "select notifications.process_id, notifications.project_id, count(*) as count,
-                max(case notifications.urgency when 'high' then 2 when 'normal' then 1 else 0 end) as rank,
-                coalesce(projects.snoozed_until > ?, 0) as snoozed,
-                (select newest.body from notifications newest
-                  where newest.process_id = notifications.process_id and newest.resolved_at is null
-                    and newest.read_at is null
-                  order by newest.updated_at desc, newest.id desc limit 1) as preview
-             from notifications left join projects on projects.id = notifications.project_id
-             where notifications.resolved_at is null and notifications.read_at is null
-             group by notifications.process_id, notifications.project_id",
-        )
-        .bind(crate::time::now_iso())
-        .select_as::<UnreadRow>()
-        .await?;
+pub async fn unread(db: &Database) -> AppResult<Vec<NotificationUnread>> {
+    let rows: Vec<UnreadRow> = sqlx::query_as(
+        "select notifications.process_id, notifications.project_id, count(*) as count,
+            max(case notifications.urgency when 'high' then 2 when 'normal' then 1 else 0 end) as rank,
+            coalesce(projects.snoozed_until > ?, 0) as snoozed,
+            (select newest.body from notifications newest
+              where newest.process_id = notifications.process_id and newest.resolved_at is null
+                and newest.read_at is null
+              order by newest.updated_at desc, newest.id desc limit 1) as preview
+         from notifications left join projects on projects.id = notifications.project_id
+         where notifications.resolved_at is null and notifications.read_at is null
+         group by notifications.process_id, notifications.project_id",
+    )
+    .bind(crate::time::now_iso())
+    .fetch_all(db.read())
+    .await?;
     Ok(rows
         .into_iter()
         .map(|row| NotificationUnread {
@@ -981,16 +972,16 @@ pub struct Selection<'a> {
 }
 
 /// Marks notifications read. Returns how many changed.
-pub async fn mark_read(selection: Selection<'_>) -> laravel::Result<u64> {
-    update(selection, false).await
+pub async fn mark_read(app: &App, selection: Selection<'_>) -> AppResult<u64> {
+    update(app, selection, false).await
 }
 
 /// Resolves notifications, which also reads them. Returns how many changed.
-pub async fn resolve(selection: Selection<'_>) -> laravel::Result<u64> {
-    update(selection, true).await
+pub async fn resolve(app: &App, selection: Selection<'_>) -> AppResult<u64> {
+    update(app, selection, true).await
 }
 
-async fn update(selection: Selection<'_>, resolve: bool) -> laravel::Result<u64> {
+async fn update(app: &App, selection: Selection<'_>, resolve: bool) -> AppResult<u64> {
     let column = if resolve { "resolved_at" } else { "read_at" };
     let mut conditions = vec![format!("{column} is null")];
     let mut params: Vec<&str> = Vec::new();
@@ -1020,23 +1011,18 @@ async fn update(selection: Selection<'_>, resolve: bool) -> laravel::Result<u64>
         "read_at = ?"
     };
     let at = now_iso();
-    let mut query = db::connection(APP)?.query(db::sqlx::AssertSqlSafe(format!(
+    let sql = format!(
         "update notifications set {set} where {} returning id",
         conditions.join(" and ")
-    )));
-    query = query.bind(at.as_str());
+    );
+    let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql)).bind(at.as_str());
     if resolve {
         query = query.bind(at.as_str());
     }
     for param in params {
         query = query.bind(param);
     }
-    let ids: Vec<String> = query
-        .update_returning_all_as::<Id>()
-        .await?
-        .into_iter()
-        .map(|row| row.id)
-        .collect();
+    let ids = query.fetch_all(app.db.write()).await?;
     if ids.is_empty() {
         return Ok(0);
     }
@@ -1046,51 +1032,55 @@ async fn update(selection: Selection<'_>, resolve: bool) -> laravel::Result<u64>
     } else {
         NotificationChange::Read { ids }
     };
-    NotificationsChanged { change }.dispatch().await?;
+    events::dispatch(app, NotificationsChanged { change }).await;
     Ok(updated)
 }
 
-async fn mark_subagents_read() -> laravel::Result<Vec<String>> {
-    let rows = db::connection(APP)?
-        .query(
-            "update notifications set read_at = ?
-             where read_at is null and resolved_at is null
-               and process_id in (select id from processes
-                 where kind = 'agent' and parent_process_id is not null)
-             returning id",
-        )
-        .bind(now_iso())
-        .update_returning_all_as::<Id>()
-        .await?;
-    Ok(rows.into_iter().map(|row| row.id).collect())
+async fn mark_subagents_read_in(tx: &mut SqliteConnection) -> AppResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "update notifications set read_at = ?
+         where read_at is null and resolved_at is null
+           and process_id in (select id from processes
+             where kind = 'agent' and parent_process_id is not null)
+         returning id",
+    )
+    .bind(now_iso())
+    .fetch_all(tx)
+    .await?)
 }
 
 /// Saves the owner's notification settings whole, as Settings sends them.
 /// Turning subagent notifications off also reads what they raised.
 pub async fn update_settings(
+    app: &App,
     settings: NotificationSettings,
-) -> laravel::Result<NotificationSettings> {
+) -> AppResult<NotificationSettings> {
     if !valid_time_of_day(&settings.workday_start) {
         return Err(crate::mcp::refused("workdayStart must be HH:MM, 24-hour"));
     }
-    let (saved, ids) = db::transaction(async |_| {
-        let saved = settings::update(settings).await?;
-        let ids = if saved.subagent_notifications {
-            Vec::new()
-        } else {
-            mark_subagents_read().await?
-        };
-        Ok((saved, ids))
-    })
+    let mut tx = app.db.begin().await?;
+    settings::write_raw_in(
+        &mut tx,
+        NotificationSettings::KEY,
+        &serde_json::to_string(&settings)?,
+    )
     .await?;
+    let ids = if settings.subagent_notifications {
+        Vec::new()
+    } else {
+        mark_subagents_read_in(&mut tx).await?
+    };
+    tx.commit().await?;
     if !ids.is_empty() {
-        NotificationsChanged {
-            change: NotificationChange::Read { ids },
-        }
-        .dispatch()
-        .await?;
+        events::dispatch(
+            app,
+            NotificationsChanged {
+                change: NotificationChange::Read { ids },
+            },
+        )
+        .await;
     }
-    Ok(saved)
+    Ok(settings)
 }
 
 fn valid_time_of_day(value: &str) -> bool {
@@ -1106,9 +1096,9 @@ fn valid_time_of_day(value: &str) -> bool {
 
 /// A system notice that shows the owner what notifications look like,
 /// even with the highest urgency filter. Push gives them time to switch away.
-pub async fn test(messages: &AgentMessages) -> laravel::Result<bool> {
+pub async fn test(app: &App) -> AppResult<bool> {
     let raised = raise(
-        messages,
+        app,
         Raise {
             urgency: Some(NotificationUrgency::High),
             title: Some(TEST_TITLE),
@@ -1127,42 +1117,48 @@ fn placeholders(count: usize) -> String {
 /// The user or parent answered the process, so its open requests are
 /// handled. Failures stay until read or the process is closed. Accepts a
 /// Patterm or PTY process ID.
-pub async fn resolve_handled(process_id: &str) -> laravel::Result<u64> {
-    let Some(process) = process_context(process_id, ProcessLookup::IdOrPty).await? else {
+pub async fn resolve_handled(app: &App, process_id: &str) -> AppResult<u64> {
+    let Some(process) = process_context(&app.db, process_id, ProcessLookup::IdOrPty).await? else {
         return Ok(0);
     };
-    resolve(Selection {
-        process_id: Some(&process.id),
-        kinds: &[
-            NotificationKind::Attention,
-            NotificationKind::Permission,
-            NotificationKind::TurnFinished,
-            NotificationKind::Bell,
-            NotificationKind::Message,
-        ],
-        ..Selection::default()
-    })
+    resolve(
+        app,
+        Selection {
+            process_id: Some(&process.id),
+            kinds: &[
+                NotificationKind::Attention,
+                NotificationKind::Permission,
+                NotificationKind::TurnFinished,
+                NotificationKind::Bell,
+                NotificationKind::Message,
+            ],
+            ..Selection::default()
+        },
+    )
     .await
 }
 
 /// Input from the user answers any open request on that process, withdraws
 /// its close request and wakes it from a snooze. The Integrated session
 /// service calls it when the user sends an agent a message.
-pub async fn user_input(process_id: &str) -> laravel::Result<()> {
-    resolve_handled(process_id).await?;
-    close_requests::clear(process_id).await?;
-    crate::snooze::user_input(process_id).await?;
+pub async fn user_input(app: &App, process_id: &str) -> AppResult<()> {
+    resolve_handled(app, process_id).await?;
+    close_requests::clear(app, process_id).await?;
+    crate::snooze::user_input(app, process_id).await?;
     Ok(())
 }
 
 /// A report says how the turn ended, so it replaces the bare turn-ended
 /// notice. Permissions and failures stay open.
-pub async fn reported(process_id: &str) -> laravel::Result<u64> {
-    resolve(Selection {
-        process_id: Some(process_id),
-        kinds: &[NotificationKind::TurnFinished],
-        ..Selection::default()
-    })
+pub async fn reported(app: &App, process_id: &str) -> AppResult<u64> {
+    resolve(
+        app,
+        Selection {
+            process_id: Some(process_id),
+            kinds: &[NotificationKind::TurnFinished],
+            ..Selection::default()
+        },
+    )
     .await
 }
 
@@ -1170,36 +1166,34 @@ pub async fn reported(process_id: &str) -> laravel::Result<u64> {
 /// to every open one when no turn is tracked. It never touches another
 /// process's notices or another kind. The cutoff is part of the guarded
 /// update, and its IDs reach clients only after the write commits.
-pub async fn quiet(process_id: &str) -> laravel::Result<u64> {
+pub async fn quiet(app: &App, process_id: &str) -> AppResult<u64> {
     let at = now_iso();
-    let ids: Vec<String> = db::connection(APP)?
-        .query(
-            "update notifications
-             set resolved_at = ?, read_at = coalesce(read_at, ?)
-             where process_id = ? and kind = 'turn_finished' and resolved_at is null
-               and updated_at >= coalesce(
-                 (select turn_started_at from processes where id = ?), ''
-               )
-             returning id",
-        )
-        .bind(&at)
-        .bind(&at)
-        .bind(process_id)
-        .bind(process_id)
-        .update_returning_all_as::<Id>()
-        .await?
-        .into_iter()
-        .map(|row| row.id)
-        .collect();
+    let ids: Vec<String> = sqlx::query_scalar(
+        "update notifications
+         set resolved_at = ?, read_at = coalesce(read_at, ?)
+         where process_id = ? and kind = 'turn_finished' and resolved_at is null
+           and updated_at >= coalesce(
+             (select turn_started_at from processes where id = ?), ''
+           )
+         returning id",
+    )
+    .bind(&at)
+    .bind(&at)
+    .bind(process_id)
+    .bind(process_id)
+    .fetch_all(app.db.write())
+    .await?;
     if ids.is_empty() {
         return Ok(0);
     }
     let updated = ids.len() as u64;
-    NotificationsChanged {
-        change: NotificationChange::Resolved { ids },
-    }
-    .dispatch()
-    .await?;
+    events::dispatch(
+        app,
+        NotificationsChanged {
+            change: NotificationChange::Resolved { ids },
+        },
+    )
+    .await;
     Ok(updated)
 }
 
@@ -1208,11 +1202,11 @@ pub async fn quiet(process_id: &str) -> laravel::Result<u64> {
 /// transaction; `to`'s session is resolved by the update itself. The
 /// caller sends [`counts_changed`] after the commit when any moved.
 pub async fn transfer_unread_replies_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     from: &[String],
     to: &str,
     session_id: &str,
-) -> laravel::Result<u64> {
+) -> AppResult<u64> {
     if from.is_empty() {
         return Ok(0);
     }
@@ -1220,25 +1214,27 @@ pub async fn transfer_unread_replies_in(
         "update notifications set process_id = ?1, session_id = ?2
          where process_id in ({}) and kind = 'turn_finished' and read_at is null and resolved_at is null
            and exists (select 1 from processes where processes.id = ?1)",
-        (0..from.len()).map(|index| format!("?{}", index + 3)).collect::<Vec<_>>().join(", ")
+        (0..from.len())
+            .map(|index| format!("?{}", index + 3))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
-    let mut query = tx
-        .query(db::sqlx::AssertSqlSafe(sql))
-        .bind(to)
-        .bind(session_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(to).bind(session_id);
     for process_id in from {
         query = query.bind(process_id);
     }
-    Ok(query.statement().await?.rows_affected())
+    Ok(query.execute(tx).await?.rows_affected())
 }
 
 /// Tells clients notification counts changed.
-pub async fn counts_changed() -> laravel::Result<()> {
-    NotificationsChanged {
-        change: NotificationChange::Counts,
-    }
-    .dispatch()
-    .await
+pub async fn counts_changed(app: &App) {
+    events::dispatch(
+        app,
+        NotificationsChanged {
+            change: NotificationChange::Counts,
+        },
+    )
+    .await;
 }
 
 /// Why an Integrated agent waits on the user.
@@ -1252,11 +1248,11 @@ pub enum Waiting {
 /// permission notices; one whose reason changed replaces the earlier one.
 /// `previous` is the activity it had before.
 pub async fn waiting(
-    messages: &AgentMessages,
+    app: &App,
     process_id: &str,
     previous: Option<&str>,
     waiting: Waiting,
-) -> laravel::Result<Raised> {
+) -> AppResult<Raised> {
     let (now, body, key) = match waiting {
         Waiting::Permission => (
             "permission",
@@ -1266,15 +1262,18 @@ pub async fn waiting(
         Waiting::Question => ("question", "Has a question for you", "integrated:question"),
     };
     if matches!(previous, Some("permission" | "question")) && previous != Some(now) {
-        resolve(Selection {
-            process_id: Some(process_id),
-            kinds: &[NotificationKind::Permission],
-            ..Selection::default()
-        })
+        resolve(
+            app,
+            Selection {
+                process_id: Some(process_id),
+                kinds: &[NotificationKind::Permission],
+                ..Selection::default()
+            },
+        )
         .await?;
     }
     raise(
-        messages,
+        app,
         Raise {
             process_id: Some(process_id),
             body: Some(body),
@@ -1286,22 +1285,18 @@ pub async fn waiting(
 }
 
 /// Forgets notifications read or resolved over 30 days ago. Run at start-up.
-pub async fn prune() -> laravel::Result<u64> {
+pub async fn prune(db: &Database) -> AppResult<u64> {
     let cutoff = iso(Timestamp::now() - RETENTION);
-    let result = db::connection(APP)?
-        .query("delete from notifications where coalesce(resolved_at, read_at) < ?")
+    let result = sqlx::query("delete from notifications where coalesce(resolved_at, read_at) < ?")
         .bind(cutoff)
-        .statement()
+        .execute(db.write())
         .await?;
     Ok(result.rows_affected())
 }
 
 /// Sends each change to every client.
-pub async fn notifications_changed(
-    event: laravel::event::Event<NotificationsChanged>,
-    sockets: laravel::container::Inject<crate::socket::Sockets>,
-) {
-    sockets.broadcast(
+pub async fn notifications_changed(app: &App, event: &NotificationsChanged) {
+    app.sockets.broadcast(
         &patterm_protocol::socket::ServerEvent::NotificationsChanged(Box::new(
             event.change.clone(),
         )),
@@ -1311,12 +1306,9 @@ pub async fn notifications_changed(
 /// A message from a local agent couldn't be delivered to another host's
 /// agent, as the TypeScript server's `deliveryFailed`: the user decides
 /// what to do next.
-pub async fn peer_message_bounced(
-    event: Event<crate::cross_host::PeerMessageBounced>,
-    messages: laravel::container::Inject<AgentMessages>,
-) {
+pub async fn peer_message_bounced(app: &App, event: &crate::cross_host::PeerMessageBounced) {
     let raised = raise(
-        &messages,
+        app,
         Raise {
             process_id: Some(&event.process_id),
             urgency: Some(NotificationUrgency::Normal),
@@ -1328,20 +1320,17 @@ pub async fn peer_message_bounced(
     )
     .await;
     if let Err(error) = raised {
-        laravel::report(error);
+        tracing::warn!(process = %event.process_id, %error, "raising a peer bounce notification failed");
     }
 }
 
 /// A paired host refused this one, as the TypeScript server's
 /// `hostRefused`: the user pairs again or updates a host. One open notice
 /// per host.
-pub async fn peer_refused(
-    event: Event<crate::pairing::PeerRefused>,
-    messages: laravel::container::Inject<AgentMessages>,
-) {
+pub async fn peer_refused(app: &App, event: &crate::pairing::PeerRefused) {
     let title = format!("Cannot connect to {}", event.name);
     let raised = raise(
-        &messages,
+        app,
         Raise {
             urgency: Some(NotificationUrgency::Normal),
             title: Some(&title),
@@ -1352,6 +1341,6 @@ pub async fn peer_refused(
     )
     .await;
     if let Err(error) = raised {
-        laravel::report(error);
+        tracing::warn!(peer = %event.name, %error, "raising a peer refused notification failed");
     }
 }

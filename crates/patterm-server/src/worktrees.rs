@@ -5,22 +5,23 @@
 use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
-use laravel::db;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::worktrees::{
     AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, Worktree,
 };
 use serde_json::json;
 
-use crate::database::{APP, APP_READ};
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 use crate::git::{self, GitError};
 use crate::paths::utf8;
 use crate::projects;
 use crate::time::now_iso;
 use crate::timeline::{Actor, TimelineEvent};
 
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Row {
     pub id: String,
     pub project_id: String,
@@ -54,10 +55,11 @@ macro_rules! select_rows {
 /// `<repository>/.worktrees/<slug>` unless placed, and keeps `.worktrees/`
 /// out of the repository's status.
 pub async fn create(
+    app: &App,
     project_id: &str,
     input: CreateWorktree,
     actor: &Actor,
-) -> laravel::Result<CreatedWorktree> {
+) -> AppResult<CreatedWorktree> {
     let name = input.name.trim();
     if name.is_empty() {
         return Err(refused("A worktree needs a name".to_owned()));
@@ -75,7 +77,7 @@ pub async fn create(
     if branch.is_some_and(|branch| branch.starts_with('-')) {
         return Err(refused("branch cannot start with \"-\"".to_owned()));
     }
-    let project = projects::find(project_id).await?;
+    let project = projects::find(&app.db, project_id).await?;
     let requested = input.repo_path.unwrap_or(project.path);
     let repo_path = git::root(&absolute(&requested)?)
         .await
@@ -109,8 +111,9 @@ pub async fn create(
     .map_err(GitError::into_http)?;
     ignore_worktrees(Path::new(&repo_path)).await?;
     insert(
+        app,
         Row {
-            id: format!("worktree_{}", laravel::str::uuid()),
+            id: format!("worktree_{}", uuid::Uuid::new_v4()),
             project_id: project_id.to_owned(),
             repo_path,
             worktree_path,
@@ -125,11 +128,12 @@ pub async fn create(
 /// Registers a worktree directory. One the project already registers,
 /// directly or through a symlink, returns that registration.
 pub async fn link(
+    app: &App,
     project_id: &str,
     input: LinkWorktree,
     actor: &Actor,
-) -> laravel::Result<CreatedWorktree> {
-    projects::find(project_id).await?;
+) -> AppResult<CreatedWorktree> {
+    projects::find(&app.db, project_id).await?;
     let path = absolute(&input.worktree_path)?;
     if !tokio::fs::metadata(&path)
         .await
@@ -144,7 +148,7 @@ pub async fn link(
     // One link at a time, so two for one checkout share its registration.
     static LINKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _linking = LINKING.lock().await;
-    for row in list(project_id).await? {
+    for row in list(&app.db, project_id).await? {
         let registered = Path::new(&row.worktree_path);
         if registered == path
             || tokio::fs::canonicalize(registered).await.ok().as_ref() == Some(&real)
@@ -164,8 +168,9 @@ pub async fn link(
         None => git::branch(&path).await.map_err(GitError::into_http)?,
     };
     insert(
+        app,
         Row {
-            id: format!("worktree_{}", laravel::str::uuid()),
+            id: format!("worktree_{}", uuid::Uuid::new_v4()),
             project_id: project_id.to_owned(),
             repo_path,
             worktree_path: utf8(&path)?.to_owned(),
@@ -178,70 +183,61 @@ pub async fn link(
 }
 
 /// A project's worktrees, oldest first.
-pub async fn list(project_id: &str) -> laravel::Result<Vec<Row>> {
-    db::connection(APP_READ)?
-        .query(select_rows!("where project_id = ? order by created_at"))
-        .bind(project_id)
-        .select_as::<Row>()
-        .await
+pub async fn list(db: &Database, project_id: &str) -> AppResult<Vec<Row>> {
+    Ok(
+        sqlx::query_as::<_, Row>(select_rows!("where project_id = ? order by created_at"))
+            .bind(project_id)
+            .fetch_all(db.read())
+            .await?,
+    )
 }
 
 /// Every project's worktrees, oldest first.
-pub async fn list_all() -> laravel::Result<Vec<Row>> {
-    db::connection(APP_READ)?
-        .query(select_rows!("order by created_at"))
-        .select_as::<Row>()
-        .await
+pub async fn list_all(db: &Database) -> AppResult<Vec<Row>> {
+    Ok(sqlx::query_as::<_, Row>(select_rows!("order by created_at"))
+        .fetch_all(db.read())
+        .await?)
 }
 
-pub async fn find(worktree_id: &str) -> laravel::Result<Row> {
-    db::connection(APP_READ)?
-        .query(select_rows!("where id = ?"))
+pub async fn find(db: &Database, worktree_id: &str) -> AppResult<Row> {
+    sqlx::query_as::<_, Row>(select_rows!("where id = ?"))
         .bind(worktree_id)
-        .select_one_as::<Row>()
+        .fetch_optional(db.read())
         .await?
-        .ok_or_else(|| {
-            laravel::abort_with(
-                StatusCode::NOT_FOUND,
-                format!("unknown worktree: {worktree_id}"),
-            )
-        })
+        .ok_or_else(|| AppError::http(StatusCode::NOT_FOUND, format!("unknown worktree: {worktree_id}")))
 }
 
 /// Forgets a worktree. Sessions and processes that worked in it lose the
 /// link; the directory and branch stay.
-pub async fn abandon(worktree_id: &str, actor: &Actor) -> laravel::Result<AbandonedWorktree> {
-    let row = find(worktree_id).await?;
-    db::transaction(async |_| {
-        // `sessions.worktree_id` has no foreign key; process links and
-        // session links clear with the row.
-        db::connection(APP)?
-            .query("update sessions set worktree_id = null where worktree_id = ?")
-            .bind(&row.id)
-            .statement()
-            .await?;
-        db::connection(APP)?
-            .query("delete from worktrees where id = ?")
-            .bind(&row.id)
-            .statement()
-            .await?;
-        TimelineEvent {
-            event_type: "worktree.abandoned",
-            project_id: Some(&row.project_id),
-            session_id: None,
-            process_id: None,
-            actor,
-            metadata: json!({
-                "worktree_id": row.id,
-                "worktree_path": row.worktree_path,
-                "branch": row.branch,
-            }),
-        }
-        .append()
+pub async fn abandon(app: &App, worktree_id: &str, actor: &Actor) -> AppResult<AbandonedWorktree> {
+    let row = find(&app.db, worktree_id).await?;
+    let mut tx = app.db.begin().await?;
+    // `sessions.worktree_id` has no foreign key; process links and
+    // session links clear with the row.
+    sqlx::query("update sessions set worktree_id = null where worktree_id = ?")
+        .bind(&row.id)
+        .execute(&mut *tx)
         .await?;
-        changed().await
-    })
+    sqlx::query("delete from worktrees where id = ?")
+        .bind(&row.id)
+        .execute(&mut *tx)
+        .await?;
+    TimelineEvent {
+        event_type: "worktree.abandoned",
+        project_id: Some(&row.project_id),
+        session_id: None,
+        process_id: None,
+        actor,
+        metadata: json!({
+            "worktree_id": row.id,
+            "worktree_path": row.worktree_path,
+            "branch": row.branch,
+        }),
+    }
+    .append_in(&mut tx)
     .await?;
+    tx.commit().await?;
+    changed(app).await;
     Ok(AbandonedWorktree {
         worktree_id: row.id,
         abandoned: true,
@@ -249,44 +245,47 @@ pub async fn abandon(worktree_id: &str, actor: &Actor) -> laravel::Result<Abando
     })
 }
 
-async fn insert(row: Row, event_type: &str, actor: &Actor) -> laravel::Result<CreatedWorktree> {
+async fn insert(
+    app: &App,
+    row: Row,
+    event_type: &str,
+    actor: &Actor,
+) -> AppResult<CreatedWorktree> {
     let created_by = actor
         .id
         .clone()
         .unwrap_or_else(|| actor.kind.as_str().to_owned());
-    db::transaction(async |_| {
-        db::connection(APP)?
-            .query(
-                "insert into worktrees (id, project_id, repo_path, worktree_path, branch, created_by, created_at)
-                 values (?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&row.id)
-            .bind(&row.project_id)
-            .bind(&row.repo_path)
-            .bind(&row.worktree_path)
-            .bind(&row.branch)
-            .bind(&created_by)
-            .bind(now_iso())
-            .statement()
-            .await?;
-        TimelineEvent {
-            event_type,
-            project_id: Some(&row.project_id),
-            session_id: None,
-            process_id: None,
-            actor,
-            metadata: json!({
-                "worktree_id": row.id,
-                "repo_path": row.repo_path,
-                "worktree_path": row.worktree_path,
-                "branch": row.branch,
-            }),
-        }
-        .append()
-        .await?;
-        changed().await
-    })
+    let mut tx = app.db.begin().await?;
+    sqlx::query(
+        "insert into worktrees (id, project_id, repo_path, worktree_path, branch, created_by, created_at)
+         values (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&row.id)
+    .bind(&row.project_id)
+    .bind(&row.repo_path)
+    .bind(&row.worktree_path)
+    .bind(&row.branch)
+    .bind(&created_by)
+    .bind(now_iso())
+    .execute(&mut *tx)
     .await?;
+    TimelineEvent {
+        event_type,
+        project_id: Some(&row.project_id),
+        session_id: None,
+        process_id: None,
+        actor,
+        metadata: json!({
+            "worktree_id": row.id,
+            "repo_path": row.repo_path,
+            "worktree_path": row.worktree_path,
+            "branch": row.branch,
+        }),
+    }
+    .append_in(&mut tx)
+    .await?;
+    tx.commit().await?;
+    changed(app).await;
     Ok(CreatedWorktree {
         worktree: row.into(),
     })
@@ -294,7 +293,7 @@ async fn insert(row: Row, event_type: &str, actor: &Actor) -> laravel::Result<Cr
 
 /// Adds `/.worktrees/` to the repository's `info/exclude`, shared by every
 /// worktree of it.
-async fn ignore_worktrees(repo: &Path) -> laravel::Result<()> {
+async fn ignore_worktrees(repo: &Path) -> AppResult<()> {
     let common = git::run(repo, &["rev-parse", "--git-common-dir"])
         .await
         .map_err(GitError::into_http)?;
@@ -321,7 +320,7 @@ async fn ignore_worktrees(repo: &Path) -> laravel::Result<()> {
 
 /// A path as Node's `path.resolve` gives it: against the server's working
 /// directory, with `.` and `..` resolved by name.
-fn absolute(path: &str) -> laravel::Result<PathBuf> {
+fn absolute(path: &str) -> AppResult<PathBuf> {
     Ok(crate::paths::normalise(
         &std::env::current_dir()?.join(path),
     ))
@@ -345,14 +344,16 @@ fn slug(name: &str) -> String {
     }
 }
 
-async fn changed() -> laravel::Result<()> {
-    DataChanged {
-        topics: vec![ChangeTopic::Workbench, ChangeTopic::Context],
-    }
-    .dispatch()
-    .await
+async fn changed(app: &App) {
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: vec![ChangeTopic::Workbench, ChangeTopic::Context],
+        },
+    )
+    .await;
 }
 
-fn refused(message: String) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message)
+fn refused(message: String) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }

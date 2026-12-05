@@ -5,20 +5,20 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use laravel::db;
+use axum::http::StatusCode;
 use patterm_protocol::processes::CreateProcess;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::database::{APP, APP_READ};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::hosts::HostError;
 use crate::mcp::listing::{label_name, label_names};
 use crate::mcp::{Call, Registry, refused};
 use crate::processes;
-use crate::terminals::Terminals;
 use crate::time::now_iso;
-use crate::timers::Timers;
 
 pub fn register(registry: &mut Registry) {
     registry
@@ -94,23 +94,23 @@ pub fn register(registry: &mut Registry) {
         )
         .destructive()
         .handle(async |call: Call, args: ProcessId| {
-            let process_id = call.caller.process_for(&args.process_id).await?;
-            processes::restart(&process_id).await
+            let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+            processes::restart(&call.app, &process_id).await
         });
     registry
         .tool("stop_process", "cli.process", "Stop a process.")
         .destructive()
         .handle(async |call: Call, args: ProcessId| {
-            let process_id = call.caller.process_for(&args.process_id).await?;
-            processes::stop(&*terminals().await?, &process_id).await
+            let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+            processes::stop(&call.app, &process_id).await
         });
     registry
         .tool("close_process", "cli.process", "Close a process entry.")
         .usage(&["Keep a reported child such as a reviewer open while its review loop may still need follow-ups; close it once the work is settled."])
         .destructive()
         .handle(async |call: Call, args: ProcessId| {
-            let process_id = call.caller.process_for(&args.process_id).await?;
-            processes::close(&*terminals().await?, &process_id).await
+            let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+            processes::close(&call.app, &process_id).await
         });
     registry
         .tool("rename_process", "cli.process", "Rename a process.")
@@ -297,7 +297,7 @@ pub struct CliProcess {
 }
 
 /// An agent's session and its process, newest session first.
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct SessionRow {
     process_id: String,
     title: Option<String>,
@@ -311,7 +311,7 @@ struct SessionRow {
     status_label_id: Option<String>,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct ProcessRow {
     id: String,
     parent_process_id: Option<String>,
@@ -387,26 +387,24 @@ fn process_row(row: ProcessRow, current: Option<&str>) -> CliProcess {
 }
 
 /// One process, agent or not; `unknown` when neither.
-pub async fn find(process_id: &str) -> laravel::Result<CliProcess> {
-    let session = db::connection(APP_READ)?
-        .query(session_rows!(
-            "and sessions.process_id = ? order by sessions.started_at desc limit 1"
-        ))
-        .bind(process_id)
-        .select_one_as::<SessionRow>()
-        .await?;
+pub async fn find(db: &Database, process_id: &str) -> AppResult<CliProcess> {
+    let session = sqlx::query_as::<_, SessionRow>(session_rows!(
+        "and sessions.process_id = ? order by sessions.started_at desc limit 1"
+    ))
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?;
     if let Some(session) = session {
-        let labels = label_names(session.status_label_id.is_some()).await?;
+        let labels = label_names(db, session.status_label_id.is_some()).await?;
         return Ok(agent_row(session, None, &labels));
     }
-    let process = db::connection(APP_READ)?
-        .query(
-            "select id, parent_process_id, kind, name, status from processes
-             where id = ? and kind != 'agent' limit 1",
-        )
-        .bind(process_id)
-        .select_one_as::<ProcessRow>()
-        .await?;
+    let process = sqlx::query_as::<_, ProcessRow>(
+        "select id, parent_process_id, kind, name, status from processes
+         where id = ? and kind != 'agent' limit 1",
+    )
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?;
     Ok(match process {
         Some(process) => process_row(process, None),
         None => CliProcess {
@@ -429,33 +427,37 @@ pub async fn find(process_id: &str) -> laravel::Result<CliProcess> {
 /// first, and how many there are in all. `running` keeps the running ones
 /// and the caller.
 async fn page(
+    db: &Database,
     project_id: &str,
     kind: Option<&str>,
     running: bool,
     current: Option<&str>,
     limit: i64,
-) -> laravel::Result<(Vec<CliProcess>, i64)> {
+) -> AppResult<(Vec<CliProcess>, i64)> {
     let agents = kind.is_none_or(|kind| kind == "agent");
     let others = kind.is_none_or(|kind| kind != "agent");
     let other_kind = kind.filter(|kind| *kind != "agent");
     let running = if running { 1 } else { 0 };
     let mut rows = Vec::new();
     if agents {
-        let sessions = db::connection(APP_READ)?
-            .query(session_rows!(
-                "and sessions.project_id = ?
-                 and (? = 0 or ((processes.status is null or processes.status = 'running')
-                                and sessions.exited_at is null)
-                      or sessions.process_id = ?)
-                 order by sessions.started_at desc limit ?"
-            ))
-            .bind(project_id)
-            .bind(running)
-            .bind(current)
-            .bind(limit)
-            .select_as::<SessionRow>()
-            .await?;
-        let labels = label_names(sessions.iter().any(|row| row.status_label_id.is_some())).await?;
+        let sessions = sqlx::query_as::<_, SessionRow>(session_rows!(
+            "and sessions.project_id = ?
+             and (? = 0 or ((processes.status is null or processes.status = 'running')
+                            and sessions.exited_at is null)
+                  or sessions.process_id = ?)
+             order by sessions.started_at desc limit ?"
+        ))
+        .bind(project_id)
+        .bind(running)
+        .bind(current)
+        .bind(limit)
+        .fetch_all(db.read())
+        .await?;
+        let labels = label_names(
+            db,
+            sessions.iter().any(|row| row.status_label_id.is_some()),
+        )
+        .await?;
         rows.extend(
             sessions
                 .into_iter()
@@ -464,88 +466,78 @@ async fn page(
     }
     let remaining = limit - rows.len() as i64;
     if others && remaining > 0 {
-        let processes = db::connection(APP_READ)?
-            .query(
-                "select id, parent_process_id, kind, name, status from processes
-                 where kind != 'agent' and project_id = ? and (? is null or kind = ?)
-                   and (? = 0 or status = 'running' or id = ?)
-                 order by created_at desc limit ?",
-            )
-            .bind(project_id)
-            .bind(other_kind)
-            .bind(other_kind)
-            .bind(running)
-            .bind(current)
-            .bind(remaining)
-            .select_as::<ProcessRow>()
-            .await?;
+        let processes = sqlx::query_as::<_, ProcessRow>(
+            "select id, parent_process_id, kind, name, status from processes
+             where kind != 'agent' and project_id = ? and (? is null or kind = ?)
+               and (? = 0 or status = 'running' or id = ?)
+             order by created_at desc limit ?",
+        )
+        .bind(project_id)
+        .bind(other_kind)
+        .bind(other_kind)
+        .bind(running)
+        .bind(current)
+        .bind(remaining)
+        .fetch_all(db.read())
+        .await?;
         rows.extend(processes.into_iter().map(|row| process_row(row, current)));
     }
     let mut total = rows.len() as i64;
     if total >= limit {
         let mut counted = 0;
         if agents {
-            counted += db::connection(APP_READ)?
-                .query(
-                    "select count(*) from sessions
-                     left join processes on processes.id = sessions.process_id
-                     where sessions.process_id is not null and sessions.project_id = ?
-                       and (? = 0 or ((processes.status is null or processes.status = 'running')
-                                      and sessions.exited_at is null)
-                            or sessions.process_id = ?)",
-                )
-                .bind(project_id)
-                .bind(running)
-                .bind(current)
-                .scalar::<i64>()
-                .await?
-                .unwrap_or(0);
+            counted += sqlx::query_scalar::<_, i64>(
+                "select count(*) from sessions
+                 left join processes on processes.id = sessions.process_id
+                 where sessions.process_id is not null and sessions.project_id = ?
+                   and (? = 0 or ((processes.status is null or processes.status = 'running')
+                                  and sessions.exited_at is null)
+                        or sessions.process_id = ?)",
+            )
+            .bind(project_id)
+            .bind(running)
+            .bind(current)
+            .fetch_one(db.read())
+            .await?;
         }
         if others {
-            counted += db::connection(APP_READ)?
-                .query(
-                    "select count(*) from processes
-                     where kind != 'agent' and project_id = ? and (? is null or kind = ?)
-                       and (? = 0 or status = 'running' or id = ?)",
-                )
-                .bind(project_id)
-                .bind(other_kind)
-                .bind(other_kind)
-                .bind(running)
-                .bind(current)
-                .scalar::<i64>()
-                .await?
-                .unwrap_or(0);
+            counted += sqlx::query_scalar::<_, i64>(
+                "select count(*) from processes
+                 where kind != 'agent' and project_id = ? and (? is null or kind = ?)
+                   and (? = 0 or status = 'running' or id = ?)",
+            )
+            .bind(project_id)
+            .bind(other_kind)
+            .bind(other_kind)
+            .bind(running)
+            .bind(current)
+            .fetch_one(db.read())
+            .await?;
         }
         total = counted;
     }
     Ok((rows, total))
 }
 
-async fn terminals() -> laravel::Result<laravel::container::Inject<Terminals>> {
-    laravel::resolve::<Terminals>().await
-}
-
 /// A request to the process's terminal.
-async fn request(method: &str, process_id: &str, params: Value) -> laravel::Result<Value> {
-    terminals()
-        .await?
-        .request(method, &processes::pty_for(process_id).await?, params)
+async fn request(app: &App, method: &str, process_id: &str, params: Value) -> AppResult<Value> {
+    app.terminals
+        .request(method, &processes::pty_for(&app.db, process_id).await?, params)
         .await
         .map_err(HostError::into_http)
 }
 
-async fn refuse_integrated(process_id: &str) -> laravel::Result<()> {
-    if processes::is_integrated(process_id).await? {
-        return Err(laravel::abort_with(
-            laravel::http::StatusCode::CONFLICT,
+async fn refuse_integrated(db: &Database, process_id: &str) -> AppResult<()> {
+    if processes::is_integrated(db, process_id).await? {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
             "Integrated conversations are unavailable",
         ));
     }
     Ok(())
 }
 
-async fn spawn(call: Call, args: Spawn) -> laravel::Result<Value> {
+async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
     let caller = &call.caller;
     if caller.is_bot()
         && args
@@ -557,7 +549,10 @@ async fn spawn(call: Call, args: Spawn) -> laravel::Result<Value> {
             "spawn_process: pass the project_id of one of this bot's projects. A bot's helpers run there; a bot without projects can't start them.",
         ));
     }
-    let Some(project_id) = caller.project_for(args.project_id.as_deref()).await? else {
+    let Some(project_id) = caller
+        .project_for(&call.app.db, args.project_id.as_deref())
+        .await?
+    else {
         return Err(refused("spawn_process: no project is available"));
     };
     let command = match args.kind {
@@ -565,7 +560,7 @@ async fn spawn(call: Call, args: Spawn) -> laravel::Result<Value> {
         SpawnKind::Command => command_from_argv(&args.argv, args.shell),
     };
     let worktree_id = match args.worktree_id.as_deref() {
-        Some(worktree_id) => Some(caller.worktree_for(worktree_id).await?),
+        Some(worktree_id) => Some(caller.worktree_for(&call.app.db, worktree_id).await?),
         None => None,
     };
     let parent_process_id = if args.detached {
@@ -573,15 +568,18 @@ async fn spawn(call: Call, args: Spawn) -> laravel::Result<Value> {
     } else {
         caller.process_id.clone()
     };
-    let created = processes::create(CreateProcess {
-        project_id,
-        parent_process_id: parent_process_id.clone(),
-        name: args.name.clone(),
-        command: command.clone(),
-        cwd: args.working_dir,
-        worktree_id,
-        auto_restart: None,
-    })
+    let created = processes::create(
+        &call.app,
+        CreateProcess {
+            project_id,
+            parent_process_id: parent_process_id.clone(),
+            name: args.name.clone(),
+            command: command.clone(),
+            cwd: args.working_dir,
+            worktree_id,
+            auto_restart: None,
+        },
+    )
     .await?;
     let mut info = json!({
         "process_id": created.process_id,
@@ -624,10 +622,12 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
-async fn list(call: Call, args: List) -> laravel::Result<Value> {
+async fn list(call: Call, args: List) -> AppResult<Value> {
     let caller = &call.caller;
     let project_id = if caller.picks_project() {
-        caller.project_for(args.project_id.as_deref()).await?
+        caller
+            .project_for(&call.app.db, args.project_id.as_deref())
+            .await?
     } else {
         Some(caller.project_id.clone())
     };
@@ -637,6 +637,7 @@ async fn list(call: Call, args: List) -> laravel::Result<Value> {
         ));
     };
     let (local, total) = page(
+        &call.app.db,
         &project_id,
         args.kind.as_deref(),
         args.status == ListStatus::Running,
@@ -649,7 +650,7 @@ async fn list(call: Call, args: List) -> laravel::Result<Value> {
         arguments["kind"] = json!(kind);
     }
     let (remote, unavailable) =
-        super::hosts::remote_rows(caller, Some(&project_id), arguments).await?;
+        super::hosts::remote_rows(&call.app, caller, Some(&project_id), arguments).await?;
     let total = total + remote.len() as i64;
     let mut processes = local
         .into_iter()
@@ -673,13 +674,13 @@ async fn list(call: Call, args: List) -> laravel::Result<Value> {
     Ok(reply)
 }
 
-async fn status(call: Call, args: ProcessId) -> laravel::Result<Value> {
-    let process_id = call.caller.process_for(&args.process_id).await?;
-    let mut status = serde_json::to_value(find(&process_id).await?)?;
-    if !processes::is_integrated(&process_id).await?
+async fn status(call: Call, args: ProcessId) -> AppResult<Value> {
+    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    let mut status = serde_json::to_value(find(&call.app.db, &process_id).await?)?;
+    if !processes::is_integrated(&call.app.db, &process_id).await?
         && let (Value::Object(fields), Value::Object(terminal)) = (
             &mut status,
-            request("terminal.process.status", &process_id, json!({})).await?,
+            request(&call.app, "terminal.process.status", &process_id, json!({})).await?,
         )
     {
         fields.extend(terminal);
@@ -769,15 +770,17 @@ const CONVERSATION_OUTPUT_HINT: &str = "Use get_conversation_output for the late
 /// What a process shows: an Integrated agent's conversation as
 /// `[user]`, `[assistant]`, `[tool]` and `[notice]` lines in mode
 /// `conversation`, or its terminal's output in `mode`.
-async fn read_output(process_id: &str, mode: &str) -> laravel::Result<Map<String, Value>> {
-    if processes::is_integrated(process_id).await? {
-        let (status, activity) = db::connection(APP_READ)?
-            .query("select status, activity from processes where id = ?")
+async fn read_output(app: &App, process_id: &str, mode: &str) -> AppResult<Map<String, Value>> {
+    if processes::is_integrated(&app.db, process_id).await? {
+        let (status, activity) =
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "select status, activity from processes where id = ?",
+            )
             .bind(process_id)
-            .select_one_as::<(String, Option<String>)>()
+            .fetch_optional(app.db.read())
             .await?
             .unwrap_or_else(|| ("unknown".to_owned(), None));
-        let content = crate::conversations::conversation_text(process_id).await?;
+        let content = crate::conversations::conversation_text(app, process_id).await?;
         let mut fields = normalize(
             &json!({ "content": content, "status": status }),
             "conversation",
@@ -790,6 +793,7 @@ async fn read_output(process_id: &str, mode: &str) -> laravel::Result<Map<String
         return Ok(fields);
     }
     let output = request(
+        app,
         "terminal.process.output",
         process_id,
         json!({ "mode": mode }),
@@ -798,17 +802,17 @@ async fn read_output(process_id: &str, mode: &str) -> laravel::Result<Map<String
     Ok(normalize(&output, mode))
 }
 
-async fn output(call: Call, args: Output) -> laravel::Result<Map<String, Value>> {
-    let process_id = call.caller.process_for(&args.process_id).await?;
-    let fields = read_output(&process_id, args.mode.as_str()).await?;
+async fn output(call: Call, args: Output) -> AppResult<Map<String, Value>> {
+    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    let fields = read_output(&call.app, &process_id, args.mode.as_str()).await?;
     Ok(limit(fields, args.max_bytes, args.max_lines))
 }
 
-async fn search(call: Call, args: Search) -> laravel::Result<Value> {
-    let process_id = call.caller.process_for(&args.process_id).await?;
+async fn search(call: Call, args: Search) -> AppResult<Value> {
+    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
     let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
-    if processes::is_integrated(&process_id).await? {
-        let content = crate::conversations::conversation_text(&process_id).await?;
+    if processes::is_integrated(&call.app.db, &process_id).await? {
+        let content = crate::conversations::conversation_text(&call.app, &process_id).await?;
         let pattern = args.pattern.to_lowercase();
         let all: Vec<&str> = content
             .split('\n')
@@ -821,6 +825,7 @@ async fn search(call: Call, args: Search) -> laravel::Result<Value> {
         }));
     }
     let result = request(
+        &call.app,
         "terminal.process.search",
         &process_id,
         json!({ "query": args.pattern, "case_sensitive": false }),
@@ -833,15 +838,16 @@ async fn search(call: Call, args: Search) -> laravel::Result<Value> {
     }))
 }
 
-async fn ports(call: Call, args: ProcessId) -> laravel::Result<Value> {
-    let process_id = call.caller.process_for(&args.process_id).await?;
-    if processes::is_integrated(&process_id).await? {
+async fn ports(call: Call, args: ProcessId) -> AppResult<Value> {
+    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    if processes::is_integrated(&call.app.db, &process_id).await? {
         return Ok(json!({
             "ports": [],
             "unsupported": "Integrated conversations do not expose a terminal viewport",
         }));
     }
     let output = request(
+        &call.app,
         "terminal.process.output",
         &process_id,
         json!({ "mode": "grid" }),
@@ -929,27 +935,26 @@ fn key_text(key: &str) -> String {
     .to_owned()
 }
 
-async fn send_input(call: Call, args: SendInput) -> laravel::Result<Value> {
-    let process_id = call.caller.process_for(&args.process_id).await?;
+async fn send_input(call: Call, args: SendInput) -> AppResult<Value> {
+    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
     let submit = args.submit.unwrap_or(false);
-    let terminals = terminals().await?;
     // User input, or a parent answering its child, ends the waiting
     // episode. Other agents typing into a process leave its notices open.
-    let parent: Option<Option<String>> = db::connection(APP_READ)?
-        .query("select parent_process_id from processes where id = ?")
-        .bind(&process_id)
-        .select_one_as::<(Option<String>,)>()
-        .await?
-        .map(|(parent,)| parent);
+    let parent: Option<Option<String>> =
+        sqlx::query_scalar("select parent_process_id from processes where id = ?")
+            .bind(&process_id)
+            .fetch_optional(call.app.db.read())
+            .await?;
     let clears_notice =
         call.caller.process_id.is_none() || parent.flatten() == call.caller.process_id;
     let mut uncertain = false;
     if args.kind == InputKind::Key {
-        refuse_integrated(&process_id)
+        refuse_integrated(&call.app.db, &process_id)
             .await
             .map_err(|_| refused("Key input is not supported for Integrated conversations"))?;
         let text = key_text(args.key.as_deref().unwrap_or_default());
         request(
+            &call.app,
             "terminal.process.input",
             &process_id,
             json!({ "kind": "text", "text": text, "submit": submit }),
@@ -958,9 +963,7 @@ async fn send_input(call: Call, args: SendInput) -> laravel::Result<Value> {
     } else {
         // Noted before sending, as send_message does.
         if let Some(sender) = &call.caller.process_id {
-            laravel::resolve::<Timers>()
-                .await?
-                .note_instruction(sender, &process_id);
+            call.app.timers.note_instruction(sender, &process_id);
         }
         let kind = if args.kind == InputKind::Paste {
             "paste"
@@ -968,17 +971,19 @@ async fn send_input(call: Call, args: SendInput) -> laravel::Result<Value> {
             "text"
         };
         let text = args.text.as_deref().unwrap_or_default();
-        if refuse_integrated(&process_id).await.is_err() {
+        if refuse_integrated(&call.app.db, &process_id).await.is_err() {
             // An agent takes it as a prompt; another agent's input leaves
             // the user's open requests alone.
-            uncertain = crate::agent_messages::type_into(&process_id, text, !clears_notice).await?
-                == crate::agent_messages::Typed::Uncertain;
+            uncertain =
+                crate::agent_messages::type_into(&call.app, &process_id, text, !clears_notice)
+                    .await?
+                    == crate::agent_messages::Typed::Uncertain;
         } else {
-            processes::send_input(&terminals, &process_id, kind, text, submit).await?;
+            processes::send_input(&call.app, &process_id, kind, text, submit).await?;
         }
     }
     if !uncertain && clears_notice {
-        crate::notifications::user_input(&process_id).await?;
+        crate::notifications::user_input(&call.app, &process_id).await?;
     }
     if args.wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(args.wait_ms)).await;
@@ -989,7 +994,7 @@ async fn send_input(call: Call, args: SendInput) -> laravel::Result<Value> {
         TailMode::Stream => "stream",
     };
     let tail = limit(
-        read_output(&process_id, mode).await?,
+        read_output(&call.app, &process_id, mode).await?,
         Some(args.tail_max_bytes),
         None,
     );
@@ -998,36 +1003,47 @@ async fn send_input(call: Call, args: SendInput) -> laravel::Result<Value> {
 
 /// An agent's rename gives way to the user's: once the user has named an
 /// agent, it keeps that name.
-async fn rename(call: Call, args: Rename) -> laravel::Result<Value> {
-    let process_id = call.caller.process_for(&args.process_id).await?;
-    let renamed = db::transaction(async |_| {
-        let session: Option<(String, Option<String>)> = db::connection(APP)?
-            .query(
-                "select id, display_name from sessions where process_id = ? or id = ?
-                 order by started_at desc limit 1",
-            )
-            .bind(&process_id)
-            .bind(&process_id)
-            .select_one_as()
-            .await?;
-        if let Some((session_id, display_name)) = session {
-            if display_name.is_some() {
-                return Ok(false);
-            }
-            db::connection(APP)?
-                .query("update sessions set auto_title = ? where id = ?")
-                .bind(&args.name)
-                .bind(&session_id)
-                .statement()
-                .await?;
-        }
-        processes::rename(&process_id, &args.name).await?;
-        Ok(true)
-    })
+async fn rename(call: Call, args: Rename) -> AppResult<Value> {
+    let trimmed = args.name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 500 {
+        return Err(AppError::http(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "A name needs 1 to 500 characters",
+        ));
+    }
+    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    let mut tx = call.app.db.begin().await?;
+    let session: Option<(String, Option<String>)> = sqlx::query_as(
+        "select id, display_name from sessions where process_id = ? or id = ?
+         order by started_at desc limit 1",
+    )
+    .bind(&process_id)
+    .bind(&process_id)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(if renamed {
-        json!("ok")
-    } else {
-        json!({ "renamed": false, "reason": "user_override" })
-    })
+    if let Some((session_id, display_name)) = session {
+        if display_name.is_some() {
+            return Ok(json!({ "renamed": false, "reason": "user_override" }));
+        }
+        sqlx::query("update sessions set auto_title = ? where id = ?")
+            .bind(trimmed)
+            .bind(&session_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let renamed = sqlx::query("update processes set name = ?, updated_at = ? where id = ?")
+        .bind(trimmed)
+        .bind(now_iso())
+        .bind(&process_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if renamed == 0 {
+        return Err(AppError::http(
+            StatusCode::NOT_FOUND,
+            format!("unknown process: {process_id}"),
+        ));
+    }
+    tx.commit().await?;
+    Ok(json!("ok"))
 }

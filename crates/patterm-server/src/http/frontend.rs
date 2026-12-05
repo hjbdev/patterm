@@ -3,16 +3,16 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
-use laravel::container::Inject;
-use laravel::http::{Json, Request, Response};
+use axum::response::{IntoResponse as _, Response};
 use regex::Regex;
 use serde::Serialize;
 
 use super::session::session_state;
-use crate::access::ServerAccess;
-use crate::config::ServerConfig;
-use crate::lifecycle::Lifecycle;
+use crate::app::App;
 
 pub const FIGURE_FRAME_PATH: &str = "/figure-frame";
 
@@ -37,21 +37,22 @@ pub struct Health {
     ready: bool,
 }
 
-pub async fn health(lifecycle: Inject<Lifecycle>) -> Response {
-    let ready = !lifecycle.stopping();
+pub async fn health(State(app): State<App>) -> Response {
+    let ready = !app.lifecycle.stopping();
     let status = if ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    no_store(Response::new(Json(Health { ready })).with_status(status))
+    no_store((status, Json(Health { ready })).into_response())
 }
 
 pub async fn figure_frame() -> Response {
-    let mut response = Response::new((
+    let mut response = (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         FIGURE_FRAME_HTML,
-    ));
+    )
+        .into_response();
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(FIGURE_FRAME_CSP),
@@ -61,27 +62,23 @@ pub async fn figure_frame() -> Response {
 
 /// A file from the client's build. Client routes load `index.html`, which
 /// carries this browser's sign-in state so the page starts without asking.
-pub async fn file(
-    access: Inject<ServerAccess>,
-    config: Inject<ServerConfig>,
-    request: Request,
-) -> Response {
-    let path = request.path();
+pub async fn file(State(app): State<App>, request: Request<Body>) -> Response {
+    let path = request.uri().path();
     if !matches!(*request.method(), Method::GET | Method::HEAD) || path.starts_with("/api/") {
         return super::error(StatusCode::NOT_FOUND, "Not found");
     }
     let Some(relative) = relative_path(path) else {
         return super::error(StatusCode::NOT_FOUND, "Not found");
     };
-    let Ok(body) = tokio::fs::read(config.renderer_dir.join(&relative)).await else {
+    let Ok(body) = tokio::fs::read(app.config.renderer_dir.join(&relative)).await else {
         return super::error(StatusCode::NOT_FOUND, "Not found");
     };
     let body = if relative == Path::new("index.html") {
-        let session = session_state(
-            &access,
-            &config,
-            request.extension::<laravel::session::Session>(),
-        );
+        let cookies = request
+            .headers()
+            .get(header::COOKIE)
+            .and_then(|value| value.to_str().ok());
+        let session = session_state(&app.access, &app.config, cookies);
         with_session(
             &String::from_utf8_lossy(&body),
             &serde_json::to_string(&session).unwrap_or_default(),
@@ -95,18 +92,14 @@ pub async fn file(
     } else {
         "no-cache"
     };
-    Response::new((
+    (
         [
             (header::CONTENT_TYPE, content_type(&relative)),
             (header::CACHE_CONTROL, cache),
         ],
         body,
-    ))
-}
-
-/// Whether a URL path loads the client's page, which carries the session meta.
-pub(crate) fn is_page(path: &str) -> bool {
-    relative_path(path).is_some_and(|relative| relative == Path::new("index.html"))
+    )
+        .into_response()
 }
 
 /// The file a URL path names inside the build, or `None` for a path that

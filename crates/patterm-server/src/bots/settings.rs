@@ -11,8 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use laravel::db::{self, AnyTransaction};
-use laravel::http::StatusCode;
+use axum::http::StatusCode;
 use patterm_protocol::bots::{
     ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, BotSettings, BotVoice,
     BotVoiceAcknowledgements, BotVoiceName, BotVoiceProfile, default_assistant_look,
@@ -21,12 +20,15 @@ use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{AgentCapabilities, HarnessId, HarnessPresetSettings};
 use regex::Regex;
 use serde_json::{Map, Value};
+use sqlx::SqliteConnection;
 use unicode_segmentation::UnicodeSegmentation;
 
 use sha2::{Digest, Sha256};
 
-use crate::database::APP;
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 use crate::harnesses::presets;
 use crate::secrets::js_trim;
 use crate::settings;
@@ -75,25 +77,25 @@ impl Invalid {
         self
     }
 
-    pub fn into_error(self) -> laravel::Error {
+    pub fn into_error(self) -> AppError {
         let message = if self.path.is_empty() {
             self.message
         } else {
             format!("{}: {}", self.path, self.message)
         };
-        laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message)
+        AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
     }
 }
 
 /// Every bot, the assistant first.
-pub async fn read() -> laravel::Result<BotSettings> {
-    Ok(snapshot().await?.0)
+pub async fn read(db: &Database) -> AppResult<BotSettings> {
+    Ok(snapshot(db).await?.0)
 }
 
 /// Bot names by ID for display, resolved through the same legacy and
 /// assistant handling as [`read`], without migrating the stored value.
-pub async fn names() -> laravel::Result<HashMap<String, String>> {
-    let stored = Stored::read().await?;
+pub async fn names(db: &Database) -> AppResult<HashMap<String, String>> {
+    let stored = Stored::read(db).await?;
     Ok(load(&stored)
         .settings
         .bots
@@ -103,38 +105,36 @@ pub async fn names() -> laravel::Result<HashMap<String, String>> {
 }
 
 /// The decoded settings and the revision of the same stored value.
-pub async fn snapshot() -> laravel::Result<(BotSettings, String)> {
-    let stored = Stored::read().await?;
+pub async fn snapshot(db: &Database) -> AppResult<(BotSettings, String)> {
+    let stored = Stored::read(db).await?;
     let loaded = load(&stored);
     if !loaded.stale {
         return Ok((loaded.settings, revision_of(stored.bots.as_deref())));
     }
     // Decide in the writer transaction so migration can't replace a concurrent save.
-    db::connection(APP)?
-        .transaction(async |tx| {
-            let mut stored = Stored::read_in(tx).await?;
-            let loaded = load(&stored);
-            if loaded.stale {
-                let json = serde_json::to_string(&loaded.settings)?;
-                settings::write_raw_in(tx, KEY, &json).await?;
-                stored.bots = Some(json);
-            }
-            Ok((loaded.settings, revision_of(stored.bots.as_deref())))
-        })
-        .await
+    let mut tx = db.begin().await?;
+    let mut stored = Stored::read_in(&mut tx).await?;
+    let loaded = load(&stored);
+    if loaded.stale {
+        let json = serde_json::to_string(&loaded.settings)?;
+        settings::write_raw_in(&mut tx, KEY, &json).await?;
+        stored.bots = Some(json);
+    }
+    tx.commit().await?;
+    Ok((loaded.settings, revision_of(stored.bots.as_deref())))
 }
 
 /// One bot's settings, if it is configured.
-pub async fn bot(bot_id: &str) -> laravel::Result<Option<Bot>> {
-    Ok(read().await?.bot(bot_id).cloned())
+pub async fn bot(db: &Database, bot_id: &str) -> AppResult<Option<Bot>> {
+    Ok(read(db).await?.bot(bot_id).cloned())
 }
 
 /// The bot as stored now, read on the writer transaction that decides
 /// whether a Focus item may be admitted.
 pub(crate) async fn bot_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     bot_id: &str,
-) -> laravel::Result<Option<Bot>> {
+) -> AppResult<Option<Bot>> {
     let stored = Stored::read_in(tx).await?;
     Ok(load(&stored).settings.bot(bot_id).cloned())
 }
@@ -161,7 +161,7 @@ pub struct Saved {
 /// can't be deleted. A `revision` from an earlier read refuses the save if
 /// the settings changed since. Read, merge, check and write happen in one
 /// writer transaction; clients hear of it only when something changed.
-pub async fn update(input: &Value) -> laravel::Result<Saved> {
+pub async fn update(app: &App, input: &Value) -> AppResult<Saved> {
     let record = input
         .as_object()
         .ok_or_else(|| Invalid::at("", "expected an object").into_error())?;
@@ -170,36 +170,36 @@ pub async fn update(input: &Value) -> laravel::Result<Saved> {
         Some(Value::String(revision)) => Some(revision.clone()),
         Some(_) => return Err(Invalid::at("revision", "expected a string").into_error()),
     };
-    let saved = db::connection(APP)?
-        .transaction(async |tx| {
-            let stored = Stored::read_in(tx).await?;
-            let latest = revision_of(stored.bots.as_deref());
-            if expected.as_ref().is_some_and(|expected| *expected != latest) {
-                return Err(laravel::abort_with(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "Revision conflict: latest revision is {latest}; reload and preserve your draft before retrying"
-                    ),
-                ));
-            }
-            let presets = presets::parse(stored.presets.clone());
-            let current = load(&stored).settings;
-            let settings = merged(record, current, &presets).map_err(Invalid::into_error)?;
-            let json = serde_json::to_string(&settings)?;
-            let changed = settings::write_raw_in(tx, KEY, &json).await?;
-            Ok(Saved {
-                settings,
-                revision: revision_of(Some(&json)),
-                changed,
-            })
-        })
-        .await?;
+    let mut tx = app.db.begin().await?;
+    let stored = Stored::read_in(&mut tx).await?;
+    let latest = revision_of(stored.bots.as_deref());
+    if expected.as_ref().is_some_and(|expected| *expected != latest) {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            format!(
+                "Revision conflict: latest revision is {latest}; reload and preserve your draft before retrying"
+            ),
+        ));
+    }
+    let presets = presets::parse(stored.presets.clone());
+    let current = load(&stored).settings;
+    let settings = merged(record, current, &presets).map_err(Invalid::into_error)?;
+    let json = serde_json::to_string(&settings)?;
+    let changed = settings::write_raw_in(&mut tx, KEY, &json).await?;
+    tx.commit().await?;
+    let saved = Saved {
+        settings,
+        revision: revision_of(Some(&json)),
+        changed,
+    };
     if saved.changed {
-        DataChanged {
-            topics: vec![ChangeTopic::Settings],
-        }
-        .dispatch()
-        .await?;
+        events::dispatch(
+            app,
+            DataChanged {
+                topics: vec![ChangeTopic::Settings],
+            },
+        )
+        .await;
     }
     Ok(saved)
 }
@@ -212,15 +212,15 @@ struct Stored {
 }
 
 impl Stored {
-    async fn read() -> laravel::Result<Self> {
+    async fn read(db: &Database) -> AppResult<Self> {
         Ok(Self {
-            bots: settings::read_raw(KEY).await?,
-            legacy: settings::read_raw(LEGACY_KEY).await?,
-            presets: settings::read_raw(presets::KEY).await?,
+            bots: settings::read_raw(db, KEY).await?,
+            legacy: settings::read_raw(db, LEGACY_KEY).await?,
+            presets: settings::read_raw(db, presets::KEY).await?,
         })
     }
 
-    async fn read_in(tx: &mut AnyTransaction<'_>) -> laravel::Result<Self> {
+    async fn read_in(tx: &mut SqliteConnection) -> AppResult<Self> {
         Ok(Self {
             bots: settings::read_raw_in(tx, KEY).await?,
             legacy: settings::read_raw_in(tx, LEGACY_KEY).await?,

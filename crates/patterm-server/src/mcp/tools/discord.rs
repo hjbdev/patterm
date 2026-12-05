@@ -8,7 +8,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::bots::{discord, settings};
+use crate::bots::settings;
+use crate::error::AppResult;
 use crate::mcp::{Availability, Call, Caller, Registry, refused};
 
 pub fn register(registry: &mut Registry) {
@@ -57,7 +58,7 @@ struct ReplyArgs {
     message_id: String,
 }
 
-async fn reply(call: Call, args: ReplyArgs) -> laravel::Result<Value> {
+async fn reply(call: Call, args: ReplyArgs) -> AppResult<Value> {
     let bot_id = if call.caller.is_assistant() {
         Some(
             call.caller
@@ -75,7 +76,7 @@ async fn reply(call: Call, args: ReplyArgs) -> laravel::Result<Value> {
             "discord_reply: only bots with Discord turned on can call this",
         ));
     };
-    if !settings::bot(&bot_id)
+    if !settings::bot(&call.app.db, &bot_id)
         .await?
         .is_some_and(|bot| bot.discord.enabled)
     {
@@ -89,9 +90,9 @@ async fn reply(call: Call, args: ReplyArgs) -> laravel::Result<Value> {
             "discord_reply: use the message ID from the [Discord message …] line",
         ));
     }
-    laravel::resolve::<discord::Discord>()
-        .await?
-        .reply(&bot_id, &args.text, message_id)
+    call.app
+        .discord
+        .reply(&call.app.db, &bot_id, &args.text, message_id)
         .await
 }
 

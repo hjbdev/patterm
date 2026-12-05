@@ -1,30 +1,34 @@
 //! `GET /api/workbench`, with the `epoch` and `version` a client holds, and
 //! `GET /api/workbench/record` for a process the snapshot no longer lists.
 
-use laravel::container::Inject;
-use laravel::http::Json;
-use laravel::routing::Router;
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
 use patterm_protocol::workbench::{
     WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince,
 };
 
 use super::ApiQuery;
-use crate::workbench::{self, Workbench};
+use crate::app::App;
+use crate::error::AppResult;
+use crate::workbench;
 
-pub fn routes(route: &mut Router) {
-    route.get("/workbench", read);
-    route.get("/workbench/record", record);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/workbench", get(read))
+        .route("/api/workbench/record", get(record))
 }
 
 async fn read(
-    workbench: Inject<Workbench>,
+    State(app): State<App>,
     ApiQuery(since): ApiQuery<WorkbenchSince>,
-) -> laravel::Result<Json<WorkbenchRead>> {
-    Ok(Json(workbench.read(since).await?))
+) -> AppResult<Json<WorkbenchRead>> {
+    Ok(Json(app.workbench.read(&app, since).await?))
 }
 
 async fn record(
+    State(app): State<App>,
     ApiQuery(query): ApiQuery<WorkbenchRecordQuery>,
-) -> laravel::Result<Json<WorkbenchRecord>> {
-    Ok(Json(workbench::record(query).await?))
+) -> AppResult<Json<WorkbenchRecord>> {
+    Ok(Json(workbench::record(&app.db, query).await?))
 }

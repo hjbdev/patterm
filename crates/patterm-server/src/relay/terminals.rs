@@ -522,7 +522,7 @@ fn release_on(peers: &Peers, targets: Vec<(String, u64, String)>) {
         return;
     };
     let peers = peers.clone();
-    laravel::task::spawn(async move {
+    tokio::spawn(async move {
         'target: for (host_id, generation, id) in targets {
             let gate = subscription_gate(&peers, &host_id, &id);
             let _turn = gate.lock().await;

@@ -15,6 +15,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::settings;
 
 pub const KEY: &str = "harness.presets.v1";
@@ -27,8 +30,8 @@ static WRITING: Mutex<()> = Mutex::const_new(());
 /// The saved presets. A fresh install has one "Default" per harness; a
 /// stored value that no longer reads has none. Presets for harnesses this
 /// version doesn't know are dropped first, so one doesn't lose the rest.
-pub async fn read() -> laravel::Result<HarnessPresetSettings> {
-    Ok(parse(settings::read_raw(KEY).await?))
+pub async fn read(db: &Database) -> AppResult<HarnessPresetSettings> {
+    Ok(parse(settings::read_raw(db, KEY).await?))
 }
 
 /// The presets in `KEY`'s stored text, as [`read`] reads them, for a
@@ -59,19 +62,22 @@ pub fn parse(json: Option<String>) -> HarnessPresetSettings {
 }
 
 /// Replaces every preset, as the settings page saves them.
-pub async fn replace(settings: HarnessPresetSettings) -> laravel::Result<HarnessPresetSettings> {
+pub async fn replace(
+    app: &App,
+    settings: HarnessPresetSettings,
+) -> AppResult<HarnessPresetSettings> {
     let _writing = WRITING.lock().await;
-    save(settings).await
+    save(app, settings).await
 }
 
-async fn save(settings: HarnessPresetSettings) -> laravel::Result<HarnessPresetSettings> {
+async fn save(app: &App, settings: HarnessPresetSettings) -> AppResult<HarnessPresetSettings> {
     settings.validate().map_err(invalid)?;
-    settings::write_raw(KEY, &serde_json::to_string(&settings)?, CHANGES).await?;
+    settings::write_raw(app, KEY, &serde_json::to_string(&settings)?, CHANGES).await?;
     Ok(settings)
 }
 
-fn invalid(message: String) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message)
+fn invalid(message: String) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }
 
 /// The agent-facing view: each preset says whether it's its harness's
@@ -190,7 +196,7 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Change, D::Erro
 }
 
 /// Trimmed text of 1 to `max` characters, as zod's `.trim().min(1).max(..)`.
-fn text(value: &str, field: &str, max: usize) -> laravel::Result<String> {
+fn text(value: &str, field: &str, max: usize) -> AppResult<String> {
     let trimmed = value.trim();
     let length = trimmed.encode_utf16().count();
     if !(1..=max).contains(&length) {
@@ -201,11 +207,11 @@ fn text(value: &str, field: &str, max: usize) -> laravel::Result<String> {
     Ok(trimmed.to_owned())
 }
 
-fn optional_text(value: Option<&str>, field: &str, max: usize) -> laravel::Result<Option<String>> {
+fn optional_text(value: Option<&str>, field: &str, max: usize) -> AppResult<Option<String>> {
     value.map(|value| text(value, field, max)).transpose()
 }
 
-pub async fn create(input: CreatePreset) -> laravel::Result<HarnessPresetSettings> {
+pub async fn create(app: &App, input: CreatePreset) -> AppResult<HarnessPresetSettings> {
     let harness = HarnessId::from(input.harness);
     let name = text(&input.name, "name", 60)?;
     let model = optional_text(input.model.as_deref(), "model", 160)?;
@@ -215,10 +221,10 @@ pub async fn create(input: CreatePreset) -> laravel::Result<HarnessPresetSetting
         return Err(invalid("reasoning requires a model".to_owned()));
     }
     let _writing = WRITING.lock().await;
-    let mut current = read().await?;
+    let mut current = read(&app.db).await?;
     name_available(&current, harness, &name, None)?;
     let preset = HarnessPreset {
-        id: format!("preset_{}", laravel::str::uuid()),
+        id: format!("preset_{}", uuid::Uuid::new_v4()),
         harness,
         name,
         model,
@@ -231,10 +237,10 @@ pub async fn create(input: CreatePreset) -> laravel::Result<HarnessPresetSetting
         defaults.set(harness, Some(preset.id.clone()));
     }
     current.presets.push(preset);
-    save(current).await
+    save(app, current).await
 }
 
-pub async fn update(input: UpdatePreset) -> laravel::Result<HarnessPresetSettings> {
+pub async fn update(app: &App, input: UpdatePreset) -> AppResult<HarnessPresetSettings> {
     if input.name.is_none()
         && input.model.is_none()
         && input.reasoning.is_none()
@@ -259,7 +265,7 @@ pub async fn update(input: UpdatePreset) -> laravel::Result<HarnessPresetSetting
         .transpose()?;
 
     let _writing = WRITING.lock().await;
-    let mut current = read().await?;
+    let mut current = read(&app.db).await?;
     let preset = require(&current, &reference, input.harness.map(HarnessId::from))?.clone();
     let name = name.unwrap_or_else(|| preset.name.clone());
     name_available(&current, preset.harness, &name, Some(&preset.id))?;
@@ -290,15 +296,15 @@ pub async fn update(input: UpdatePreset) -> laravel::Result<HarnessPresetSetting
             *candidate = updated.clone();
         }
     }
-    save(current).await
+    save(app, current).await
 }
 
 /// Deletes a preset. When it was its harness's default, the next preset for
 /// that harness becomes the default.
-pub async fn remove(input: RemovePreset) -> laravel::Result<HarnessPresetSettings> {
+pub async fn remove(app: &App, input: RemovePreset) -> AppResult<HarnessPresetSettings> {
     let reference = text(&input.reference, "ref", 160)?;
     let _writing = WRITING.lock().await;
-    let mut current = read().await?;
+    let mut current = read(&app.db).await?;
     let preset = require(&current, &reference, input.harness.map(HarnessId::from))?.clone();
     current
         .presets
@@ -313,14 +319,14 @@ pub async fn remove(input: RemovePreset) -> laravel::Result<HarnessPresetSetting
             .default_preset_id_by_harness
             .set(preset.harness, next);
     }
-    save(current).await
+    save(app, current).await
 }
 
 fn require<'a>(
     settings: &'a HarnessPresetSettings,
     reference: &str,
     harness: Option<HarnessId>,
-) -> laravel::Result<&'a HarnessPreset> {
+) -> AppResult<&'a HarnessPreset> {
     find_by_ref(settings, reference, harness).ok_or_else(|| {
         invalid(format!(
             "unknown preset '{reference}'. Available presets: {}",
@@ -334,7 +340,7 @@ fn name_available(
     harness: HarnessId,
     name: &str,
     except: Option<&str>,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
     let clash = settings.presets.iter().any(|candidate| {
         candidate.harness == harness
             && Some(candidate.id.as_str()) != except
@@ -414,8 +420,11 @@ pub struct LaunchSelection {
 
 /// Resolves a launch against the saved presets. A failure is the
 /// caller's, and its message says what to pass instead.
-pub async fn launch_selection(request: &LaunchRequest) -> laravel::Result<LaunchSelection> {
-    resolve_launch(&read().await?, request).map_err(invalid)
+pub async fn launch_selection(
+    db: &Database,
+    request: &LaunchRequest,
+) -> AppResult<LaunchSelection> {
+    resolve_launch(&read(db).await?, request).map_err(invalid)
 }
 
 /// Explicit model and reasoning, else the named or ID preset, else the

@@ -14,10 +14,12 @@
 //! again (`ids`). Failures follow PEER-V3's status mapping.
 
 use axum::body::Body;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use laravel::container::Inject;
-use laravel::http::{Next, Request, Response, middleware};
+use patterm_protocol::agents::{AgentSubscribe, AgentSubscribed};
 use serde_json::{Map, Value, json};
 
 use super::allowlist;
@@ -26,9 +28,10 @@ use super::serve::percent_decode;
 use super::{
     NOT_RELAYED, Names, RELAY_TIMEOUT, UPLOAD_TIMEOUT, conversations, names, terminals, view,
 };
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 use crate::pairing::{PeerError, Peers};
 use crate::socket::{Caller, RemoteGrant};
-use patterm_protocol::agents::{AgentSubscribe, AgentSubscribed};
 
 /// A request body the typed API reads: at most 1 MiB, as `ApiJson`.
 const MAX_BODY: usize = 1024 * 1024;
@@ -39,9 +42,9 @@ fn target<'n>(
     names: &'n Names,
     found: &[String],
     host: Option<&str>,
-) -> laravel::Result<Option<(&'n str, &'n str)>> {
+) -> AppResult<Option<(&'n str, &'n str)>> {
     let mut chosen: Option<(&str, &str)> = None;
-    let mut pick = |name: &str| -> laravel::Result<()> {
+    let mut pick = |name: &str| -> AppResult<()> {
         if name == names.me {
             return Ok(());
         }
@@ -49,7 +52,7 @@ fn target<'n>(
             return Ok(());
         };
         match chosen {
-            Some((current, _)) if current != peer.0 => Err(laravel::abort_with(
+            Some((current, _)) if current != peer.0 => Err(AppError::http(
                 StatusCode::BAD_REQUEST,
                 "A request cannot name records on two hosts.",
             )),
@@ -61,7 +64,7 @@ fn target<'n>(
     };
     if let Some(host) = host.map(str::trim).filter(|host| !host.is_empty()) {
         if host != names.me && names.host_named(host).is_none() {
-            return Err(laravel::abort_with(
+            return Err(AppError::http(
                 StatusCode::BAD_REQUEST,
                 format!("No paired host is called {host}."),
             ));
@@ -75,19 +78,18 @@ fn target<'n>(
 }
 
 /// Runs an allowed typed route on the paired host it names. Others pass.
-#[middleware]
 pub async fn routes(
-    peers: Inject<Peers>,
+    State(app): State<App>,
     request: Request,
     next: Next,
-) -> laravel::Result<Response> {
+) -> AppResult<Response> {
     // A request `client.api` already relayed terminates at this host's owner
     // router. It must never choose another destination.
-    if request.extension::<super::serve::Relayed>().is_some() {
+    if request.extensions().get::<super::serve::Relayed>().is_some() {
         return Ok(next.run(request).await);
     }
     let method = request.method().as_str().to_owned();
-    let path = request.path().to_owned();
+    let path = request.uri().path().to_owned();
     let Some((route, segments)) = allowlist::route_for(&method, &path) else {
         return Ok(next.run(request).await);
     };
@@ -112,11 +114,11 @@ pub async fn routes(
     ids::prefixes(&Value::Object(query.clone()), &mut found);
     let host = query.get("host").and_then(Value::as_str).map(str::to_owned);
     // Only a request that names a paired host needs its body here.
-    let mut http = request.into_http();
-    let bytes = axum::body::to_bytes(std::mem::take(http.body_mut()), MAX_BODY)
+    let (mut parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_BODY)
         .await
         .map_err(|_| {
-            laravel::abort_with(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large")
+            AppError::http(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large")
         })?;
     let body: Option<Value> = if bytes.is_empty() {
         None
@@ -126,16 +128,16 @@ pub async fn routes(
     if let Some(body) = &body {
         ids::prefixes(body, &mut found);
     }
-    let names = names(&peers).await?;
+    let names = names(&app).await?;
     let Some((name, host_id)) = target(&names, &found, host.as_deref())? else {
-        *http.body_mut() = Body::from(bytes);
         if host.as_deref() == Some(names.me.as_str()) {
             // `host` naming this host is this host.
-            strip_host(&mut http);
+            strip_host(&mut parts.uri);
         }
-        return Ok(next.run(Request::from_http(http)).await);
+        let request = Request::from_parts(parts, Body::from(bytes));
+        return Ok(next.run(request).await);
     };
-    let view = view(name, host_id, &names.me).await?;
+    let view = view(&app.db, name, host_id, &names.me).await?;
     let remote_path = allowlist::fill(route.path, |param| {
         let value = segments
             .iter()
@@ -147,7 +149,7 @@ pub async fn routes(
             _ => value.to_owned(),
         })
     })
-    .ok_or_else(|| laravel::abort_with(StatusCode::NOT_FOUND, "Not Found"))?;
+    .ok_or_else(|| AppError::http(StatusCode::NOT_FOUND, "Not Found"))?;
     query.remove("host");
     let mut params = json!({
         "method": method,
@@ -157,11 +159,12 @@ pub async fn routes(
     if let Some(body) = body {
         params["body"] = view.unqualify(body);
     }
-    let reply = peers
+    let reply = app
+        .peers
         .request(host_id, "client.api", Some(params), RELAY_TIMEOUT)
         .await
         .map_err(|error| error.for_owner(name))?;
-    let mut response = Response::new(laravel::http::Json(view.qualify(reply)));
+    let mut response = axum::Json(view.qualify(reply)).into_response();
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
@@ -173,12 +176,11 @@ pub async fn routes(
 fn is_record_segment(name: &str) -> bool {
     matches!(
         name,
-        "process" | "project" | "worktree" | "conversation" | "sha256" | "bot"
+        "project" | "process" | "worktree" | "conversation" | "sha256" | "bot"
     )
 }
 
-fn strip_host(http: &mut axum::http::Request<Body>) {
-    let uri = http.uri().clone();
+fn strip_host(uri: &mut axum::http::Uri) {
     let Some(query) = uri.query() else {
         return;
     };
@@ -198,7 +200,7 @@ fn strip_host(http: &mut axum::http::Request<Body>) {
         format!("{path}?{query}")
     };
     if let Ok(rebuilt) = rebuilt.parse() {
-        *http.uri_mut() = rebuilt;
+        *uri = rebuilt;
     }
 }
 
@@ -211,13 +213,11 @@ pub async fn socket(caller: &Caller, channel: &str, args: &Value) -> Option<Resu
     if found.is_empty() {
         return None;
     }
-    let peers = match laravel::resolve::<Peers>().await {
-        Ok(peers) => Peers::clone(&peers),
-        Err(error) => return Some(Err(fault(error))),
-    };
-    let names = match names(&peers).await {
+    let app = &caller.app;
+    let peers = &app.peers;
+    let names = match names(app).await {
         Ok(names) => names,
-        Err(error) => return Some(Err(fault(error))),
+        Err(error) => return Some(Err(fault(&error))),
     };
     let (name, host_id) = match target(&names, &found, None) {
         Ok(Some(found)) => found,
@@ -237,12 +237,12 @@ pub async fn socket(caller: &Caller, channel: &str, args: &Value) -> Option<Resu
             return Some(Err(error.to_string()));
         }
     }
-    let view = match view(name, host_id, &names.me).await {
+    let view = match view(&app.db, name, host_id, &names.me).await {
         Ok(view) => view,
-        Err(error) => return Some(Err(fault(error))),
+        Err(error) => return Some(Err(fault(&error))),
     };
     let relay = Relay {
-        peers: &peers,
+        peers,
         host_id,
         name,
         view: &view,
@@ -513,8 +513,8 @@ fn socket_message(error: PeerError, name: &str) -> String {
     }
 }
 
-fn fault(error: laravel::Error) -> String {
-    laravel::report(error);
+fn fault(error: &AppError) -> String {
+    tracing::error!(?error, "relayed socket command failed");
     "Server Error".to_owned()
 }
 
@@ -522,20 +522,21 @@ fn fault(error: laravel::Error) -> String {
 /// so the path the agent gets is on its own machine. `None` when the
 /// process is this host's.
 pub async fn upload(
-    peers: &Peers,
+    app: &App,
     process_id: &str,
     name: &str,
     bytes: &[u8],
-) -> laravel::Result<Option<String>> {
+) -> AppResult<Option<String>> {
     let Some((host, _)) = process_id.split_once(':') else {
         return Ok(None);
     };
-    let names = names(peers).await?;
+    let names = names(app).await?;
     let Some((host_name, host_id)) = target(&names, &[host.to_owned()], None)? else {
         return Ok(None);
     };
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let reply = peers
+    let reply = app
+        .peers
         .request(
             host_id,
             "client.upload",
@@ -546,7 +547,7 @@ pub async fn upload(
         .map_err(|error| error.for_owner(host_name))?;
     match reply {
         Value::String(path) => Ok(Some(path)),
-        _ => Err(laravel::abort_with(
+        _ => Err(AppError::http(
             StatusCode::BAD_GATEWAY,
             format!("The request failed on {host_name}."),
         )),

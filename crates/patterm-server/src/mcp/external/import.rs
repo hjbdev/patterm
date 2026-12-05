@@ -104,7 +104,7 @@ impl Sources {
 }
 
 /// Adds servers Patterm doesn't have yet.
-pub async fn import(sources: &Sources) -> laravel::Result<McpImportResult> {
+pub async fn import(app: &crate::app::App, sources: &Sources) -> crate::error::AppResult<McpImportResult> {
     let (candidates, mut skipped) = sources.discover();
     let mut groups: Vec<(String, Vec<Candidate>)> = Vec::new();
     for candidate in candidates {
@@ -124,7 +124,7 @@ pub async fn import(sources: &Sources) -> laravel::Result<McpImportResult> {
         let mut group = group.into_iter();
         let Some(chosen) = group.next() else { continue };
         let name = chosen.input.name.clone();
-        if servers::find_by_name(&name).await?.is_some() {
+        if servers::find_by_name(app, &name).await?.is_some() {
             skipped.push(McpImportSkipped {
                 harness: None,
                 name,
@@ -149,7 +149,7 @@ pub async fn import(sources: &Sources) -> laravel::Result<McpImportResult> {
                 });
             }
         }
-        match servers::save(chosen.input).await {
+        match servers::save(app, chosen.input).await {
             Ok(_) => added.push(McpImportAdded { name, from }),
             Err(error) => skipped.push(McpImportSkipped {
                 harness: Some(chosen.harness.into()),

@@ -6,20 +6,23 @@ use std::path::Path;
 use axum::http::StatusCode;
 use patterm_protocol::directories::{DirectoryEntry, DirectoryListing, DirectoryQuery};
 
+use crate::error::{AppError, AppResult};
 use crate::paths;
 
 const MAX_ENTRIES: usize = 500;
 
 /// A relative path is taken from the home folder, the listing's start.
-pub async fn list(query: DirectoryQuery) -> laravel::Result<DirectoryListing> {
+pub async fn list(query: DirectoryQuery) -> AppResult<DirectoryListing> {
     let home = paths::home()?;
-    tokio::task::spawn_blocking(move || read(&query, &home)).await?
+    tokio::task::spawn_blocking(move || read(&query, &home))
+        .await
+        .map_err(AppError::internal)?
 }
 
-fn read(query: &DirectoryQuery, home: &Path) -> laravel::Result<DirectoryListing> {
+fn read(query: &DirectoryQuery, home: &Path) -> AppResult<DirectoryListing> {
     let requested = paths::expand_home(query.path.trim(), home);
     let folder = paths::normalise(&home.join(requested));
-    let refused = |message: String| laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message);
+    let refused = |message: String| AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message);
     match std::fs::metadata(&folder) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {

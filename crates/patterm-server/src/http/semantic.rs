@@ -2,11 +2,10 @@
 //! These are owner-local: semantic search and its model stay on this host,
 //! so the routes are registered outside the relay group.
 
-use std::sync::Arc;
-
+use axum::extract::State;
 use axum::http::StatusCode;
-use laravel::http::Json;
-use laravel::routing::Router;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use patterm_history::semantic::{
     EmbeddingCounts, MODEL_BYTES, MODEL_CARD_URL, MODEL_DIMENSIONS, MODEL_LABEL, MODEL_LICENSE,
     MODEL_QUANTIZATION,
@@ -18,99 +17,101 @@ use patterm_protocol::semantic::{
 };
 
 use super::ApiJson;
+use crate::app::App;
+use crate::error::{AppError, AppResult};
+use crate::history::Running;
 use crate::history::model_installer::{InstallState, Installer};
 use crate::history::semantic::{IndexState, SemanticSearchSettings};
-use crate::history::{HistoryService, Running};
 
-pub fn routes(route: &mut Router) {
-    route.get("/settings/semantic-search", show);
-    route.put("/settings/semantic-search", update);
-    route.post("/settings/semantic-search/install", install);
-    route.post("/settings/semantic-search/cancel", cancel);
-    route.post("/settings/semantic-search/rebuild", rebuild);
-    route.post("/settings/semantic-search/remove", remove);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/settings/semantic-search", get(show).put(update))
+        .route("/api/settings/semantic-search/install", post(install))
+        .route("/api/settings/semantic-search/cancel", post(cancel))
+        .route("/api/settings/semantic-search/rebuild", post(rebuild))
+        .route("/api/settings/semantic-search/remove", post(remove))
 }
 
-async fn running() -> laravel::Result<Arc<Running>> {
-    laravel::resolve::<HistoryService>().await?.get()
-}
-
-async fn show() -> laravel::Result<Json<SemanticSearchStatus>> {
-    let running = running().await?;
-    Ok(Json(status(&running).await?))
+async fn show(State(app): State<App>) -> AppResult<Json<SemanticSearchStatus>> {
+    let running = app.history.get()?;
+    Ok(Json(status(&app, &running).await?))
 }
 
 /// Starts the download only because the owner asked. The installer owns the
-/// work in a Laravel task, so the response does not wait for it.
+/// work in a Tokio task, so the response does not wait for it.
 async fn install(
+    State(app): State<App>,
     ApiJson(_): ApiJson<SemanticModelRequest>,
-) -> laravel::Result<Json<SemanticSearchStatus>> {
-    let running = running().await?;
-    let _ = running.semantic.installer().start();
-    Ok(Json(status(&running).await?))
+) -> AppResult<Json<SemanticSearchStatus>> {
+    let running = app.history.get()?;
+    let _ = running.semantic.installer().start(&app.http);
+    Ok(Json(status(&app, &running).await?))
 }
 
 async fn cancel(
+    State(app): State<App>,
     ApiJson(_): ApiJson<SemanticModelRequest>,
-) -> laravel::Result<Json<SemanticSearchStatus>> {
-    let running = running().await?;
+) -> AppResult<Json<SemanticSearchStatus>> {
+    let running = app.history.get()?;
     running.semantic.installer().cancel();
-    Ok(Json(status(&running).await?))
+    Ok(Json(status(&app, &running).await?))
 }
 
 async fn rebuild(
+    State(app): State<App>,
     ApiJson(_): ApiJson<SemanticModelRequest>,
-) -> laravel::Result<Json<SemanticSearchStatus>> {
-    let running = running().await?;
+) -> AppResult<Json<SemanticSearchStatus>> {
+    let running = app.history.get()?;
     running
         .semantic
-        .rebuild()
+        .rebuild(&app.db)
         .await
-        .map_err(|error| laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, error))?;
-    Ok(Json(status(&running).await?))
+        .map_err(|error| AppError::http(StatusCode::UNPROCESSABLE_ENTITY, error))?;
+    Ok(Json(status(&app, &running).await?))
 }
 
 async fn remove(
+    State(app): State<App>,
     ApiJson(input): ApiJson<SemanticRemoveRequest>,
-) -> laravel::Result<Json<SemanticSearchStatus>> {
+) -> AppResult<Json<SemanticSearchStatus>> {
     if !input.confirmed {
-        return Err(laravel::abort_with(
+        return Err(AppError::http(
             StatusCode::UNPROCESSABLE_ENTITY,
             "confirmed must be true",
         ));
     }
-    let running = running().await?;
-    running
-        .semantic
-        .remove()
-        .await
-        .map_err(laravel::Error::msg)?;
-    Ok(Json(status(&running).await?))
+    let running = app.history.get()?;
+    running.semantic.remove(&app).await.map_err(AppError::msg)?;
+    Ok(Json(status(&app, &running).await?))
 }
 
 /// Turns semantic search on only with a verified model; turning it off is
 /// always allowed. The existing settings writer announces the change after
 /// its write, and the running worker is woken without downloading anything.
 async fn update(
+    State(app): State<App>,
     ApiJson(input): ApiJson<SemanticSearchUpdate>,
-) -> laravel::Result<Json<SemanticSearchStatus>> {
-    let running = running().await?;
+) -> AppResult<Json<SemanticSearchStatus>> {
+    let running = app.history.get()?;
     if input.enabled && !running.semantic.installer().installed() {
-        return Err(laravel::abort_with(
+        return Err(AppError::http(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Install the embedding model before turning on semantic search",
         ));
     }
-    crate::settings::update(SemanticSearchSettings {
-        enabled: input.enabled,
-    })
+    crate::settings::update(
+        &app,
+        SemanticSearchSettings {
+            enabled: input.enabled,
+        },
+    )
     .await?;
     running.semantic.wake();
-    Ok(Json(status(&running).await?))
+    Ok(Json(status(&app, &running).await?))
 }
 
-async fn status(running: &Running) -> laravel::Result<SemanticSearchStatus> {
-    let enabled = crate::settings::read::<SemanticSearchSettings>()
+async fn status(app: &App, running: &Running) -> AppResult<SemanticSearchStatus> {
+    let enabled = crate::settings::read::<SemanticSearchSettings>(&app.db)
         .await?
         .enabled;
     let (index, error) = running.semantic.index_state();

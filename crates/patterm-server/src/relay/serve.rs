@@ -21,6 +21,8 @@ use tower::ServiceExt as _;
 
 use super::allowlist;
 use super::{NOT_AVAILABLE, NOT_RELAYED, ONWARD, ids};
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 use crate::pairing::{PeerCaller, Peers};
 use crate::socket::{ClientId, Inbox, Sockets};
 
@@ -72,20 +74,20 @@ struct ConversationRequest {
     snapshot: Option<bool>,
 }
 
-fn bad_request(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::BAD_REQUEST, message.into())
+fn bad_request(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::BAD_REQUEST, message.into())
 }
 
-fn forbidden(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::FORBIDDEN, message.into())
+fn forbidden(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::FORBIDDEN, message.into())
 }
 
-fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> laravel::Result<T> {
+fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> AppResult<T> {
     serde_json::from_value(params).map_err(|error| bad_request(error.to_string()))
 }
 
 /// `client.api {method, path, query?, body?}`.
-pub async fn api(peers: &Peers, caller: &PeerCaller, params: Value) -> laravel::Result<Value> {
+pub async fn api(app: &App, caller: &PeerCaller, params: Value) -> AppResult<Value> {
     let request: ApiRequest = parse(params)?;
     let (path, raw_query) = match request.path.split_once('?') {
         Some((path, query)) => (path.to_owned(), Some(query.to_owned())),
@@ -108,25 +110,25 @@ pub async fn api(peers: &Peers, caller: &PeerCaller, params: Value) -> laravel::
     if ids::routes_onward(&query_value) || request.body.as_ref().is_some_and(ids::routes_onward) {
         return Err(bad_request(ONWARD));
     }
-    run_route(peers, caller, &method, &path, &query, request.body).await
+    run_route(app, caller, &method, &path, &query, request.body).await
 }
 
 /// Runs an allowed route through this server's router, as the owner.
 async fn run_route(
-    peers: &Peers,
+    app: &App,
     caller: &PeerCaller,
     method: &str,
     path: &str,
     query: &Map<String, Value>,
     body: Option<Value>,
-) -> laravel::Result<Value> {
-    let Some(router) = peers.relay().router.get().cloned() else {
-        return Err(laravel::abort_with(
+) -> AppResult<Value> {
+    let Some(router) = app.peers.relay().router.get().cloned() else {
+        return Err(AppError::http(
             StatusCode::SERVICE_UNAVAILABLE,
             NOT_AVAILABLE,
         ));
     };
-    let config = laravel::resolve::<crate::config::ServerConfig>().await?;
+    let config = &app.config;
     let mut uri = path.to_owned();
     if !query.is_empty() {
         let mut encoded = url::form_urlencoded::Serializer::new(String::new());
@@ -166,15 +168,12 @@ async fn run_route(
     request.extensions_mut().insert(Relayed {
         host_id: caller.host_id.clone(),
     });
-    let response = router
-        .oneshot(request)
-        .await
-        .map_err(|never| match never {})?;
+    let Ok(response) = router.oneshot(request).await;
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), crate::pairing::MAX_FRAME_BYTES)
         .await
         .map_err(|_| {
-            laravel::abort_with(
+            AppError::http(
                 StatusCode::INSUFFICIENT_STORAGE,
                 "The reply is too large to relay",
             )
@@ -195,25 +194,25 @@ async fn run_route(
                 || format!("Request failed ({})", status.as_u16()),
                 str::to_owned,
             );
-        return Err(laravel::abort_with(status, message));
+        return Err(AppError::http(status, message));
     }
     // A fault here was reported where it happened, by the route; the other
     // host shows only that the request failed.
-    Err(laravel::abort_with(status, "Server Error"))
+    Err(AppError::http(status, "Server Error"))
 }
 
 /// `client.socket {op, args}`.
-pub async fn socket(peers: &Peers, caller: &PeerCaller, params: Value) -> laravel::Result<Value> {
+pub async fn socket(app: &App, caller: &PeerCaller, params: Value) -> AppResult<Value> {
     let request: SocketRequest = parse(params)?;
-    run_socket(peers, caller, &request.op, request.args).await
+    run_socket(app, caller, &request.op, request.args).await
 }
 
 async fn run_socket(
-    peers: &Peers,
+    app: &App,
     caller: &PeerCaller,
     op: &str,
     args: Value,
-) -> laravel::Result<Value> {
+) -> AppResult<Value> {
     if !allowlist::operation_allowed(op) {
         return Err(forbidden(NOT_RELAYED));
     }
@@ -223,24 +222,20 @@ async fn run_socket(
     if ids::routes_onward(&args) {
         return Err(bad_request(ONWARD));
     }
-    let Some(sockets) = peers.relay().sockets().cloned() else {
-        return Err(laravel::abort_with(
+    let Some(sockets) = app.peers.relay().sockets().cloned() else {
+        return Err(AppError::http(
             StatusCode::SERVICE_UNAVAILABLE,
             NOT_AVAILABLE,
         ));
     };
-    let client = peer_client(peers, &sockets, caller)?;
-    sockets.run(client, op, args).await
+    let client = peer_client(&app.peers, &sockets, caller)?;
+    sockets.run(app, client, op, args).await
 }
 
 /// `client.conversation {process_id, subscribed, snapshot?}`: subscribes this
 /// host's peer client to the agent, so its conversation events cross the
 /// link. The same subscribe operation runs here as for a local browser.
-pub async fn conversation(
-    peers: &Peers,
-    caller: &PeerCaller,
-    params: Value,
-) -> laravel::Result<Value> {
+pub async fn conversation(app: &App, caller: &PeerCaller, params: Value) -> AppResult<Value> {
     let request: ConversationRequest = parse(params)?;
     let mut args = json!({
         "process_id": request.process_id,
@@ -252,20 +247,22 @@ pub async fn conversation(
     if ids::routes_onward(&args) {
         return Err(bad_request(ONWARD));
     }
-    let Some(sockets) = peers.relay().sockets().cloned() else {
-        return Err(laravel::abort_with(
+    let Some(sockets) = app.peers.relay().sockets().cloned() else {
+        return Err(AppError::http(
             StatusCode::SERVICE_UNAVAILABLE,
             NOT_AVAILABLE,
         ));
     };
-    let client = peer_client(peers, &sockets, caller)?;
-    sockets.run(client, "patterm:agent:subscribe", args).await
+    let client = peer_client(&app.peers, &sockets, caller)?;
+    sockets
+        .run(app, client, "patterm:agent:subscribe", args)
+        .await
 }
 
 /// This host's socket client for the caller's link generation, connected
 /// only while that generation is current. Closing it releases the control
 /// and subscriptions it held.
-fn peer_client(peers: &Peers, sockets: &Sockets, caller: &PeerCaller) -> laravel::Result<ClientId> {
+fn peer_client(peers: &Peers, sockets: &Sockets, caller: &PeerCaller) -> AppResult<ClientId> {
     let state = peers.relay();
     let existing = |inner: &super::Inner| {
         inner
@@ -296,13 +293,13 @@ fn peer_client(peers: &Peers, sockets: &Sockets, caller: &PeerCaller) -> laravel
     if selected != Some(client) {
         sockets.disconnect_peer(client);
         return selected
-            .ok_or_else(|| laravel::abort_with(StatusCode::CONFLICT, "The link closed."));
+            .ok_or_else(|| AppError::http(StatusCode::CONFLICT, "The link closed."));
     }
     let peers = peers.clone();
     let sockets = sockets.clone();
     let host_id = caller.host_id.clone();
     let generation = caller.generation;
-    laravel::task::spawn(forward(peers, sockets, host_id, generation, client, inbox));
+    tokio::spawn(forward(peers, sockets, host_id, generation, client, inbox));
     Ok(client)
 }
 
@@ -387,14 +384,14 @@ fn encode_frame(damage: &Bytes) -> Option<Bytes> {
 
 /// `client.upload {name, data}`: saves a file a paired host's browser
 /// attached for one of this host's agents, and returns its path here.
-pub async fn upload(params: Value) -> laravel::Result<Value> {
+pub async fn upload(app: &App, params: Value) -> AppResult<Value> {
     let request: UploadRequest = parse(params)?;
     if request.name.is_empty() || request.name.encode_utf16().count() > 255 {
         return Err(bad_request("name must be 1 to 255 characters"));
     }
     // Base64 of the largest upload, with room for padding.
     if request.data.len() > (crate::uploads::MAX_UPLOAD_BYTES / 3 + 1) * 4 {
-        return Err(laravel::abort_with(
+        return Err(AppError::http(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Request body is too large",
         ));
@@ -403,29 +400,29 @@ pub async fn upload(params: Value) -> laravel::Result<Value> {
         .decode(request.data.as_bytes())
         .map_err(|_| bad_request("data must be base64"))?;
     if bytes.len() > crate::uploads::MAX_UPLOAD_BYTES {
-        return Err(laravel::abort_with(
+        return Err(AppError::http(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Request body is too large",
         ));
     }
-    let uploads = laravel::resolve::<crate::uploads::Uploads>().await?;
-    let path = uploads
+    let path = app
+        .uploads
         .save(&request.name, &bytes)
         .await
         .map_err(|error| match error {
-            crate::uploads::UploadError::Io(error) => laravel::Error::from(error),
-            refused => laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, refused.to_string()),
+            crate::uploads::UploadError::Io(error) => AppError::from(error),
+            refused => AppError::http(StatusCode::UNPROCESSABLE_ENTITY, refused.to_string()),
         })?;
     Ok(Value::String(path.to_string_lossy().into_owned()))
 }
 
 /// `bots.read`: who this host's turned-on bots are and where they work.
 /// Their instructions stay here.
-pub async fn bots() -> laravel::Result<Value> {
-    let stored: Option<String> = laravel::db::connection(crate::database::APP_READ)?
-        .query("select value from settings where key = 'bots.v1'")
-        .scalar()
-        .await?;
+pub async fn bots(app: &App) -> AppResult<Value> {
+    let stored: Option<String> =
+        sqlx::query_scalar("select value from settings where key = 'bots.v1'")
+            .fetch_optional(app.db.read())
+            .await?;
     let Some(stored) = stored else {
         return Ok(json!([]));
     };
@@ -465,11 +462,36 @@ mod tests {
         }
     }
 
+    async fn test_app() -> (tempfile::TempDir, App) {
+        let data = tempfile::tempdir().expect("data directory");
+        let config = crate::config::ServerConfig {
+            data_dir: data.path().to_path_buf(),
+            port: 45999,
+            public_origin: "http://127.0.0.1:45999".to_owned(),
+            owner_login: None,
+            renderer_dir: data.path().join("renderer"),
+            app_root: data.path().join("app"),
+            browser_idle_retire: None,
+            service_data_dir: false,
+            listen: vec![[127, 0, 0, 1].into()],
+            host_binary: data.path().join("patterm-host"),
+            mcp_binary: data.path().join("patterm-mcp"),
+            origin_from_env: false,
+            supervised: false,
+            history_home: crate::history::HistoryHome::Isolated(data.path().join("history-home")),
+        };
+        let access = crate::access::ServerAccess::load(data.path()).expect("access");
+        let app = crate::app::AppState::build(config, access, crate::app::AppOverrides::default())
+            .await
+            .expect("app");
+        (data, app)
+    }
+
     #[tokio::test]
     async fn a_conversation_subscription_never_names_another_host() {
-        let peers = Peers::default();
+        let (_data, app) = test_app().await;
         let error = conversation(
-            &peers,
+            &app,
             &caller(),
             json!({ "process_id": "other:process_7", "subscribed": true }),
         )
@@ -480,11 +502,11 @@ mod tests {
 
     #[tokio::test]
     async fn history_picker_relay_admits_its_routes_and_never_goes_onward() {
-        let peers = Peers::default();
+        let (_data, app) = test_app().await;
         // An admitted picker route reaches the peer's router; this test host
         // has none, which is the admission seam.
         let error = api(
-            &peers,
+            &app,
             &caller(),
             json!({ "method": "GET", "path": "/api/projects/project_a/history" }),
         )
@@ -492,7 +514,7 @@ mod tests {
         .expect_err("the route is admitted");
         assert!(error.to_string().contains(NOT_AVAILABLE), "{error}");
         let error = api(
-            &peers,
+            &app,
             &caller(),
             json!({
                 "method": "POST",
@@ -505,7 +527,7 @@ mod tests {
         assert!(error.to_string().contains(NOT_AVAILABLE), "{error}");
         // Imports and management stay local.
         let error = api(
-            &peers,
+            &app,
             &caller(),
             json!({ "method": "POST", "path": "/api/history/import", "body": {} }),
         )
@@ -518,7 +540,7 @@ mod tests {
             json!({ "conversation_id": "conversation_1", "project_id": "other:project_b" }),
         ] {
             let error = api(
-                &peers,
+                &app,
                 &caller(),
                 json!({ "method": "POST", "path": "/api/history/resume", "body": body }),
             )

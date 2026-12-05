@@ -67,9 +67,7 @@ pub fn register(operations: &mut Operations) {
                     "route is at most {ROUTE_LIMIT} characters"
                 )));
             }
-            laravel::resolve::<Presence>()
-                .await?
-                .update(caller.client, &update);
+            caller.app.presence.update(caller.client, &update);
             Ok(PresenceUpdated { ok: true })
         },
     );

@@ -7,9 +7,10 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::app::App;
 use crate::cross_host::{self, REMOTE_READ_TOOLS};
+use crate::error::AppResult;
 use crate::mcp::{Call, Caller, Registry, refused};
-use crate::pairing::Peers;
 
 pub fn register(registry: &mut Registry) {
     registry
@@ -59,16 +60,15 @@ fn reaches_hosts(caller: &Caller) -> bool {
     !caller.has_workspace_scope() && caller.session_role != "remote"
 }
 
-async fn host_read(call: Call, args: HostRead) -> laravel::Result<Value> {
+async fn host_read(call: Call, args: HostRead) -> AppResult<Value> {
     if !reaches_hosts(&call.caller) {
         return Err(refused(
             "host_read: only agents in a linked project can read other hosts",
         ));
     }
-    let host = cross_host::host_named(&args.host).await?;
-    let peers = laravel::resolve::<Peers>().await?;
+    let host = cross_host::host_named(&call.app.db, &args.host).await?;
     cross_host::read(
-        &peers,
+        &call.app,
         &call.caller.project_id,
         &host.host_id,
         &args.tool,
@@ -80,18 +80,18 @@ async fn host_read(call: Call, args: HostRead) -> laravel::Result<Value> {
 /// Sends a call whose `process_id` names an agent on a paired host to that
 /// host, as the TypeScript registry's router did. `None` leaves the call
 /// local. Agents on other hosts are read and messaged, never controlled.
-pub async fn route(name: &str, args: &Value, caller: &Caller) -> Option<laravel::Result<Value>> {
+pub async fn route(app: &App, name: &str, args: &Value, caller: &Caller) -> Option<AppResult<Value>> {
     if let Some(host) = args
         .get("host")
         .filter(|_| cross_host::REMOTE_ROUTINE_TOOLS.contains(&name))
     {
-        return Some(routine(name, host, args, caller).await);
+        return Some(routine(app, name, host, args, caller).await);
     }
     if caller.session_role == "remote" {
         return None;
     }
     let process_id = args.get("process_id").and_then(Value::as_str)?;
-    let target = match cross_host::parse_address(process_id).await {
+    let target = match cross_host::parse_address(&app.db, process_id).await {
         Ok(target) => target?,
         Err(error) => return Some(Err(error)),
     };
@@ -108,23 +108,18 @@ pub async fn route(name: &str, args: &Value, caller: &Caller) -> Option<laravel:
     }
     let mut args = args.clone();
     args["process_id"] = Value::String(target.process_id.clone());
-    Some(
-        async {
-            let peers = laravel::resolve::<Peers>().await?;
-            cross_host::read(&peers, &caller.project_id, &target.host_id, name, args).await
-        }
-        .await,
-    )
+    Some(cross_host::read(app, &caller.project_id, &target.host_id, name, args).await)
 }
 
 /// A routine tool with `host` is saved or read on that paired host, which
 /// owns and runs the routine, as the TypeScript registry's forward did.
 async fn routine(
+    app: &App,
     name: &str,
     host: &Value,
     args: &Value,
     caller: &Caller,
-) -> laravel::Result<Value> {
+) -> AppResult<Value> {
     let host = host
         .as_str()
         .filter(|host| !host.is_empty())
@@ -138,14 +133,13 @@ async fn routine(
             "{name}: only agents in a linked project can use routines on other hosts"
         )));
     };
-    let peer = cross_host::host_named(host).await?;
+    let peer = cross_host::host_named(&app.db, host).await?;
     let mut rest = args.clone();
     if let Value::Object(fields) = &mut rest {
         fields.remove("host");
     }
-    let peers = laravel::resolve::<Peers>().await?;
     cross_host::routine(
-        &peers,
+        app,
         &caller.project_id,
         &peer.host_id,
         name,
@@ -166,13 +160,13 @@ async fn routine(
 /// `get_project_status`. Reads made for another host never reach back
 /// out, so two hosts never list each other in a loop.
 pub async fn remote_rows(
+    app: &App,
     caller: &Caller,
     project_id: Option<&str>,
     arguments: Value,
-) -> laravel::Result<(Vec<Value>, Vec<String>)> {
+) -> AppResult<(Vec<Value>, Vec<String>)> {
     let Some(project_id) = project_id.filter(|_| reaches_hosts(caller)) else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let peers = laravel::resolve::<Peers>().await?;
-    cross_host::remote_processes(&peers, project_id, arguments).await
+    cross_host::remote_processes(app, project_id, arguments).await
 }

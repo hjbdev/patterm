@@ -5,9 +5,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agents::Agents;
 use crate::conversations::output::{self, Include, Read};
-use crate::history::HistoryService;
+use crate::error::AppResult;
 use crate::mcp::{Call, Registry};
 
 pub fn register(registry: &mut Registry) {
@@ -68,19 +67,19 @@ fn sixteen_thousand() -> i64 {
     16_000
 }
 
-async fn conversation_output(call: Call, args: ConversationOutput) -> laravel::Result<Value> {
-    let process_id = call.caller.process_for(&args.process_id).await?;
-    let agents = laravel::resolve::<Agents>().await?;
+async fn conversation_output(call: Call, args: ConversationOutput) -> AppResult<Value> {
+    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
     // History may not be open yet; a live agent does not need it, and a
     // non-live one reads as empty history, as before.
-    let history = laravel::resolve::<HistoryService>()
-        .await
+    let history = call
+        .app
+        .history
+        .get()
         .ok()
-        .and_then(|service| service.get().ok())
         .map(|running| running.history.clone());
     let wants = |kind| args.include.contains(&kind);
     output::read(
-        &agents,
+        &call.app,
         Read {
             process_id: &process_id,
             limit: usize::try_from(args.limit).unwrap_or(20),

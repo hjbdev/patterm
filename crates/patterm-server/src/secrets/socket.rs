@@ -7,7 +7,9 @@ use patterm_protocol::secrets::{
     SessionSecrets,
 };
 
-use super::{LIFETIME_DAYS, SecretSave, Secrets, fail, js_trim, lifetime_message, name_pattern};
+use super::{LIFETIME_DAYS, SecretSave, fail, js_trim, lifetime_message, name_pattern};
+use crate::app::App;
+use crate::error::AppResult;
 use crate::socket::{Access, Caller, Lane, Operations};
 
 pub fn register(operations: &mut Operations) {
@@ -16,28 +18,27 @@ pub fn register(operations: &mut Operations) {
             "patterm:secrets:save",
             Lane::Ordered,
             Access::Controller,
-            async |_caller: Caller, input: SaveSecret| save(input).await,
+            async |caller: Caller, input: SaveSecret| save(&caller.app, input).await,
         )
         .add(
             "patterm:secrets:remove",
             Lane::Ordered,
             Access::Controller,
-            async |_caller: Caller, input: RemoveSecret| remove(input).await,
+            async |caller: Caller, input: RemoveSecret| remove(&caller.app, input).await,
         );
 }
 
 /// An agent process's secrets, without values.
-pub async fn session_list(process_id: &str) -> laravel::Result<SessionSecrets> {
+pub async fn session_list(app: &App, process_id: &str) -> AppResult<SessionSecrets> {
     check_id("process_id", process_id)?;
-    let secrets = laravel::resolve::<Secrets>().await?;
-    let session = secrets.session_for_process(process_id).await?;
+    let session = app.secrets.session_for_process(&app.db, process_id).await?;
     Ok(SessionSecrets {
-        secrets: secrets.list(&session.id).await?,
-        keyring_protected: secrets.keyring_protected(),
+        secrets: app.secrets.list(&app.db, &session.id).await?,
+        keyring_protected: app.secrets.keyring_protected(),
     })
 }
 
-pub async fn save(input: SaveSecret) -> laravel::Result<SavedSecret> {
+pub async fn save(app: &App, input: SaveSecret) -> AppResult<SavedSecret> {
     check_id("process_id", &input.process_id)?;
     if let Some(secret_id) = &input.secret_id {
         check_id("secret_id", secret_id)?;
@@ -58,10 +59,14 @@ pub async fn save(input: SaveSecret) -> laravel::Result<SavedSecret> {
     if let Some(values) = &input.values {
         check_values(values)?;
     }
-    let secrets = laravel::resolve::<Secrets>().await?;
-    let session = secrets.session_for_process(&input.process_id).await?;
-    let secret = secrets
+    let session = app
+        .secrets
+        .session_for_process(&app.db, &input.process_id)
+        .await?;
+    let secret = app
+        .secrets
         .save(
+            app,
             &session,
             input.secret_id.as_deref(),
             SecretSave {
@@ -78,23 +83,25 @@ pub async fn save(input: SaveSecret) -> laravel::Result<SavedSecret> {
     Ok(SavedSecret { ok: true, secret })
 }
 
-pub async fn remove(input: RemoveSecret) -> laravel::Result<RemovedSecret> {
+pub async fn remove(app: &App, input: RemoveSecret) -> AppResult<RemovedSecret> {
     check_id("process_id", &input.process_id)?;
     check_id("secret_id", &input.secret_id)?;
     let note = input.note.as_deref().map(js_trim);
     if note.is_some_and(|note| note.encode_utf16().count() > 500) {
         return Err(fail("note: at most 500 characters"));
     }
-    let secrets = laravel::resolve::<Secrets>().await?;
-    let session = secrets.session_for_process(&input.process_id).await?;
-    if secrets.get(&input.secret_id).await?.session_id != session.id {
+    let session = app
+        .secrets
+        .session_for_process(&app.db, &input.process_id)
+        .await?;
+    if app.secrets.get(&app.db, &input.secret_id).await?.session_id != session.id {
         return Err(fail("That secret belongs to another session"));
     }
-    secrets.remove(&input.secret_id, note).await?;
+    app.secrets.remove(app, &input.secret_id, note).await?;
     Ok(RemovedSecret { ok: true })
 }
 
-fn check_id(field: &str, id: &str) -> laravel::Result<()> {
+fn check_id(field: &str, id: &str) -> AppResult<()> {
     let length = id.encode_utf16().count();
     if (1..=200).contains(&length) {
         Ok(())
@@ -105,7 +112,7 @@ fn check_id(field: &str, id: &str) -> laravel::Result<()> {
 
 /// Hosts as the TypeScript schema took them: trimmed, 1–253 characters,
 /// at most 20.
-pub fn hosts(hosts: &[String]) -> laravel::Result<Vec<String>> {
+pub fn hosts(hosts: &[String]) -> AppResult<Vec<String>> {
     if hosts.len() > 20 {
         return Err(fail("hosts: at most 20"));
     }
@@ -125,7 +132,7 @@ pub fn hosts(hosts: &[String]) -> laravel::Result<Vec<String>> {
 
 /// A placement as the TypeScript schema took it: a trimmed header or
 /// parameter name, and a prefix of at most 100 characters.
-pub fn injection(mut injection: SecretInjection) -> laravel::Result<SecretInjection> {
+pub fn injection(mut injection: SecretInjection) -> AppResult<SecretInjection> {
     static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new("^[A-Za-z0-9_-]{1,100}$").expect("injection name pattern")
     });
@@ -139,7 +146,7 @@ pub fn injection(mut injection: SecretInjection) -> laravel::Result<SecretInject
     Ok(injection)
 }
 
-fn check_values(values: &SecretValues) -> laravel::Result<()> {
+fn check_values(values: &SecretValues) -> AppResult<()> {
     let too_long = |text: &str, max: usize| text.encode_utf16().count() > max;
     match values {
         SecretValues::Value(one) if one.value.is_empty() || too_long(&one.value, 64 * 1024) => {

@@ -15,6 +15,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use super::cdp::{Cdp, CdpEvent};
 use super::{Browsers, GroupGuard, STOP_WAIT, kill_group, wait_for_port};
+use crate::app::App;
 use crate::http::frontend::{FIGURE_FRAME_CSP, FIGURE_FRAME_HTML};
 
 pub const WIDTH: (u32, u32, u32) = (240, 1600, 728);
@@ -49,24 +50,23 @@ const STOPPING: &str = "Patterm is shutting down";
 /// pixels wide. A preview waits for a slot as part of its caller, so one
 /// whose caller gives up leaves the queue; once admitted, the service owns
 /// the capture, so its Chrome and profile never outlive it.
-pub async fn capture(html: String, width: u32) -> Result<Preview, String> {
-    let browsers = laravel::resolve::<Browsers>()
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut stop = browsers.stop.subscribe();
+pub async fn capture(app: &App, html: String, width: u32) -> Result<Preview, String> {
+    let mut stop = app.browsers.stop.subscribe();
     let slot = tokio::select! {
         _ = stop.wait_for(|stopped| *stopped) => return Err(STOPPING.to_owned()),
         slot = SLOTS.acquire() => slot.map_err(|_| STOPPING.to_owned())?,
     };
-    laravel::task::spawn(async move {
+    let app = app.clone();
+    tokio::spawn(async move {
         let _slot = slot;
-        capture_owned(&browsers, &html, width).await
+        capture_owned(&app, &html, width).await
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
-async fn capture_owned(browsers: &Browsers, html: &str, width: u32) -> Result<Preview, String> {
+async fn capture_owned(app: &App, html: &str, width: u32) -> Result<Preview, String> {
+    let browsers = &app.browsers;
     let mut stop = browsers.stop.subscribe();
     let _previewing = Previewing::new(browsers);
     if browsers.disposed.load(std::sync::atomic::Ordering::Acquire) {
@@ -74,7 +74,7 @@ async fn capture_owned(browsers: &Browsers, html: &str, width: u32) -> Result<Pr
     }
     let chrome = tokio::select! {
         _ = stop.wait_for(|stopped| *stopped) => return Err(STOPPING.to_owned()),
-        chrome = browsers.installer.ensure(&|| {}) => chrome?,
+        chrome = browsers.installer.ensure(&app.http, &|| {}) => chrome?,
     };
     let profile = browsers
         .previews()

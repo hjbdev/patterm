@@ -17,11 +17,11 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use laravel::db::Migrations;
-use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use laravel::db::sqlx::{self, Connection as _};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{self, Connection as _};
 
 use crate::database::{self, MigrationError, MigrationState};
 use crate::time::iso;
@@ -63,13 +63,10 @@ struct ManifestEntry {
 
 /// Backs up `app.db` when it has migrations to run, and returns the new set's
 /// directory. Refuses a database a newer build has migrated.
-pub async fn before_migrations(
-    data_dir: &Path,
-    migrations: &Migrations,
-) -> Result<Option<PathBuf>, BackupError> {
+pub async fn before_migrations(data_dir: &Path) -> Result<Option<PathBuf>, BackupError> {
     let file = data_dir.join("app.db");
     // A database no migration has run on is new, so there is nothing to keep.
-    let Some(state) = database::migration_state(&file, migrations)
+    let Some(state) = database::migration_state(&file)
         .await?
         .filter(|state| !state.applied.is_empty())
     else {
@@ -94,7 +91,7 @@ pub async fn before_migrations(
         return Ok(None);
     }
 
-    let now = laravel::time::Timestamp::now();
+    let now = Timestamp::now();
     let manifest_marker = rand::random_range(1..i32::MAX);
     let partial = root.join(format!("{PARTIAL_PREFIX}{}", std::process::id()));
     let directory = root.join(format!("{BACKUP_PREFIX}{}", iso(now).replace(':', "-")));

@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use laravel::db;
 use patterm_protocol::conversation::Permission;
 use patterm_protocol::harness_host::PermissionReply;
 use serde::Serialize;
@@ -13,7 +12,9 @@ use tokio::sync::oneshot;
 
 use super::code_mode::Deadline;
 use super::registry::{Effect, Tool};
-use crate::database::{APP, APP_READ};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::time::now_iso;
 
 /// Patterm's own tools, among the MCP servers code mode reaches.
@@ -52,17 +53,18 @@ impl Policy {
 pub struct Policies(HashMap<String, Policy>);
 
 impl Policies {
-    pub async fn load() -> laravel::Result<Self> {
-        #[derive(db::FromRow)]
+    pub async fn load(db: &Database) -> AppResult<Self> {
+        #[derive(sqlx::FromRow)]
         struct Saved {
             tool_name: String,
             policy: String,
         }
-        let rows = db::connection(APP_READ)?
-            .query("select tool_name, policy from mcp_tool_permissions where server_key = ?")
-            .bind(PATTERM_SERVER)
-            .select_as::<Saved>()
-            .await?;
+        let rows = sqlx::query_as::<_, Saved>(
+            "select tool_name, policy from mcp_tool_permissions where server_key = ?",
+        )
+        .bind(PATTERM_SERVER)
+        .fetch_all(db.read())
+        .await?;
         Ok(Self(
             rows.into_iter()
                 .filter_map(|row| Policy::parse(&row.policy).map(|policy| (row.tool_name, policy)))
@@ -83,17 +85,19 @@ impl Policies {
 /// with `deadline` paused meanwhile; without an agent, the owner allows it
 /// in settings first.
 pub async fn authorize(
+    app: &App,
     tool: &Tool,
     args: &Value,
     process_id: Option<&str>,
     deadline: &Deadline,
-) -> laravel::Result<Result<(), String>> {
-    let saved: Option<String> = db::connection(APP_READ)?
-        .query("select policy from mcp_tool_permissions where server_key = ? and tool_name = ?")
-        .bind(PATTERM_SERVER)
-        .bind(tool.name)
-        .scalar()
-        .await?;
+) -> AppResult<Result<(), String>> {
+    let saved: Option<String> = sqlx::query_scalar(
+        "select policy from mcp_tool_permissions where server_key = ? and tool_name = ?",
+    )
+    .bind(PATTERM_SERVER)
+    .bind(tool.name)
+    .fetch_optional(app.db.read())
+    .await?;
     let policy = saved
         .as_deref()
         .and_then(Policy::parse)
@@ -110,9 +114,8 @@ pub async fn authorize(
                 tool.name
             ))),
             Some(process_id) => {
-                let approvals = laravel::resolve::<Approvals>().await?;
                 let _paused = deadline.pause();
-                Ok(approvals.ask(process_id, tool, args).await)
+                Ok(app.approvals.ask(app, process_id, tool, args).await)
             }
         },
     }
@@ -147,6 +150,7 @@ enum Decision {
 
 /// Removes a waiting approval when the call stops waiting, answered or not.
 struct Waiting<'a> {
+    app: &'a App,
     approvals: &'a Approvals,
     id: String,
 }
@@ -154,7 +158,7 @@ struct Waiting<'a> {
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         if let Some(pending) = self.approvals.take(&self.id) {
-            changed(pending.process_id);
+            changed(self.app.clone(), pending.process_id);
         }
     }
 }
@@ -164,7 +168,13 @@ impl Approvals {
         request_id.starts_with(APPROVAL_ID_PREFIX)
     }
 
-    async fn ask(&self, process_id: &str, tool: &Tool, args: &Value) -> Result<(), String> {
+    async fn ask(
+        &self,
+        app: &App,
+        process_id: &str,
+        tool: &Tool,
+        args: &Value,
+    ) -> Result<(), String> {
         let hint = match tool.effect {
             Effect::Destructive => format!("Destructive tool on {PATTERM_SERVER}"),
             Effect::Write => format!("Write tool on {PATTERM_SERVER}"),
@@ -177,23 +187,30 @@ impl Approvals {
             description: tool.description,
             hint,
         };
-        self.wait(process_id, &ask, args).await
+        self.wait(app, process_id, &ask, args).await
     }
 
     /// Asks the user to approve one call to an external server's tool
     /// whose policy is ask, pausing the program's deadline meanwhile.
     pub async fn ask_external(
         &self,
+        app: &App,
         process_id: &str,
         ask: &Ask<'_>,
         args: &Value,
         deadline: &Deadline,
     ) -> Result<(), String> {
         let _paused = deadline.pause();
-        self.wait(process_id, ask, args).await
+        self.wait(app, process_id, ask, args).await
     }
 
-    async fn wait(&self, process_id: &str, ask: &Ask<'_>, args: &Value) -> Result<(), String> {
+    async fn wait(
+        &self,
+        app: &App,
+        process_id: &str,
+        ask: &Ask<'_>,
+        args: &Value,
+    ) -> Result<(), String> {
         let id = format!("{APPROVAL_ID_PREFIX}{}", uuid::Uuid::new_v4());
         let (decide, decision) = oneshot::channel();
         lock(&self.pending).insert(
@@ -207,10 +224,11 @@ impl Approvals {
             },
         );
         let _waiting = Waiting {
+            app,
             approvals: self,
             id,
         };
-        changed(process_id.to_owned());
+        changed(app.clone(), process_id.to_owned());
         let label = format!("{}.{}", ask.server_name, ask.tool_name);
         match decision.await {
             Ok(Decision::Allow) => Ok(()),
@@ -238,10 +256,11 @@ impl Approvals {
     /// another agent.
     pub async fn reply(
         &self,
+        app: &App,
         process_id: &str,
         request_id: &str,
         reply: &PermissionReply,
-    ) -> laravel::Result<bool> {
+    ) -> AppResult<bool> {
         let pending = {
             let mut waiting = lock(&self.pending);
             match waiting.get(request_id) {
@@ -261,18 +280,18 @@ impl Approvals {
                     .map(str::to_owned),
             ),
             PermissionReply::Always => {
-                allow_always(&pending.server_key, &pending.tool_name).await?;
+                allow_always(&app.db, &pending.server_key, &pending.tool_name).await?;
                 Decision::Allow
             }
             PermissionReply::Once => Decision::Allow,
         };
         let _ = pending.decide.send(decision);
-        changed(pending.process_id);
+        changed(app.clone(), pending.process_id);
         Ok(true)
     }
 
     /// The agent stopped: its calls stop waiting.
-    pub fn cancel_for(&self, process_id: &str) {
+    pub fn cancel_for(&self, app: &App, process_id: &str) {
         let cancelled: Vec<Pending> = {
             let mut waiting = lock(&self.pending);
             let ids: Vec<String> = waiting
@@ -288,7 +307,7 @@ impl Approvals {
         for pending in cancelled {
             let _ = pending.decide.send(Decision::Cancelled);
         }
-        changed(process_id.to_owned());
+        changed(app.clone(), process_id.to_owned());
     }
 
     fn take(&self, id: &str) -> Option<Pending> {
@@ -297,27 +316,24 @@ impl Approvals {
 }
 
 /// Tells the agent service its approvals changed.
-fn changed(process_id: String) {
-    laravel::task::spawn(async move {
-        if let Ok(agents) = laravel::resolve::<crate::agents::Agents>().await {
-            agents.approvals_changed(&process_id).await;
-        }
+fn changed(app: App, process_id: String) {
+    tokio::spawn(async move {
+        app.agents.approvals_changed(&app, &process_id).await;
     });
 }
 
-async fn allow_always(server_key: &str, tool_name: &str) -> laravel::Result<()> {
-    db::connection(APP)?
-        .query(
-            "insert into mcp_tool_permissions (server_key, tool_name, policy, updated_at)
-             values (?, ?, 'allow', ?)
-             on conflict (server_key, tool_name) do update set policy = excluded.policy,
-               updated_at = excluded.updated_at",
-        )
-        .bind(server_key)
-        .bind(tool_name)
-        .bind(now_iso())
-        .statement()
-        .await?;
+async fn allow_always(db: &Database, server_key: &str, tool_name: &str) -> AppResult<()> {
+    sqlx::query(
+        "insert into mcp_tool_permissions (server_key, tool_name, policy, updated_at)
+         values (?, ?, 'allow', ?)
+         on conflict (server_key, tool_name) do update set policy = excluded.policy,
+           updated_at = excluded.updated_at",
+    )
+    .bind(server_key)
+    .bind(tool_name)
+    .bind(now_iso())
+    .execute(db.write())
+    .await?;
     Ok(())
 }
 

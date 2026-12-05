@@ -2,7 +2,7 @@
 //! and running them. The client builds most agent commands; the server adds
 //! Close finished subagents, which needs the timeline.
 
-use laravel::http::StatusCode;
+use axum::http::StatusCode;
 use patterm_protocol::palette::{
     Command, CommandContext, CommandGroup, CommandInput, CommandKind, CommandList, CommandResult,
     CommandTarget, Navigate, RendererAction, RunCommand,
@@ -15,17 +15,14 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use serde_json::Value;
 
 use crate::agents::finished::finished_subagents;
-use crate::database::APP_READ;
-use crate::lifecycle::Lifecycle;
-use crate::socket::Sockets;
-use crate::terminals::Terminals;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::timeline::Actor;
-use crate::timers::Timers;
-use crate::workbench::Workbench;
 use crate::{processes, quit, worktrees};
 
-pub async fn list(workbench: &Workbench, context: &CommandContext) -> laravel::Result<CommandList> {
-    let snapshot = workbench.current().await?;
+pub async fn list(app: &App, context: &CommandContext) -> AppResult<CommandList> {
+    let snapshot = app.workbench.current(app).await?;
     let active = active_project(&snapshot, context);
     let agent = active.and_then(|project| current_agent(project, context));
     // An open agent is the current target before any process.
@@ -41,7 +38,7 @@ pub async fn list(workbench: &Workbench, context: &CommandContext) -> laravel::R
         && agent.exited_at.is_none()
         && let Some(process_id) = agent.process_id.as_deref()
     {
-        commands.extend(close_finished_command(process_id).await?);
+        commands.extend(close_finished_command(&app.db, process_id).await?);
     }
     // Rows from the open project come first.
     let projects = active.into_iter().chain(
@@ -85,7 +82,7 @@ pub async fn list(workbench: &Workbench, context: &CommandContext) -> laravel::R
     ));
     commands.push(Command {
         hint: Some("Stop agents, commands, and timers on this machine".to_owned()),
-        confirmation: quit_confirmation().await?,
+        confirmation: quit_confirmation(app).await?,
         confirm_verb: Some("quit and stop all".to_owned()),
         ..command(
             "renderer:quit",
@@ -99,16 +96,10 @@ pub async fn list(workbench: &Workbench, context: &CommandContext) -> laravel::R
 
 /// Runs a command. Each reports its own changes, so `refresh` only tells
 /// the client to reload what it shows.
-pub async fn run(
-    hosts: quit::Hosts<'_>,
-    lifecycle: &Lifecycle,
-    sockets: &Sockets,
-    request: RunCommand,
-) -> laravel::Result<CommandResult> {
-    let terminals = hosts.terminals;
+pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
     let id = request.id.as_str();
     let confirmed = request.input.get("confirmed") == Some(&Value::Bool(true));
-    if lifecycle.stopping() && id != "renderer:quit" {
+    if app.lifecycle.stopping() && id != "renderer:quit" {
         return Err(refused("Patterm is shutting down"));
     }
     if let Some(navigation) = id.strip_prefix("navigate:") {
@@ -125,16 +116,17 @@ pub async fn run(
         return Ok(renderer(action));
     }
     if id == "renderer:quit" {
-        if !confirmed && quit_confirmation().await?.is_some() {
+        if !confirmed && quit_confirmation(app).await?.is_some() {
             return Err(refused("Confirm Quit and stop all before shutting down"));
         }
-        quit::quit(hosts, lifecycle, sockets).await?;
+        quit::quit(app).await?;
         return Ok(renderer(RendererAction::Quit));
     }
     if id == "project:create" {
         let path =
             text(&request.input, "path").ok_or_else(|| refused("Project path is required"))?;
         let created = crate::projects::create(
+            app,
             NewProject {
                 path,
                 name: String::new(),
@@ -156,10 +148,7 @@ pub async fn run(
         if !confirmed {
             return Err(refused("Confirm restarting the agents first"));
         }
-        let result = laravel::resolve::<crate::agents::restart::Restarts>()
-            .await?
-            .restart_all(terminals)
-            .await?;
+        let result = app.restarts.restart_all(app).await?;
         return Ok(CommandResult {
             refresh: true,
             message: Some(restart_all_message(&result)),
@@ -172,15 +161,18 @@ pub async fn run(
             .active_project_id
             .clone()
             .ok_or_else(|| refused("No active project"))?;
-        let resumed = crate::agents::resume::resume(crate::agents::resume::Conversation {
-            conversation_id: conversation_id.to_owned(),
-            project_id: project_id.clone(),
-            actor_id: None,
-            parent_process_id: None,
-            name: None,
-            initial_prompt: None,
-            replace_process_id: text(&request.input, "replace_process_id"),
-        })
+        let resumed = crate::agents::resume::resume(
+            app,
+            crate::agents::resume::Conversation {
+                conversation_id: conversation_id.to_owned(),
+                project_id: project_id.clone(),
+                actor_id: None,
+                parent_process_id: None,
+                name: None,
+                initial_prompt: None,
+                replace_process_id: text(&request.input, "replace_process_id"),
+            },
+        )
         .await?;
         return Ok(CommandResult {
             navigate: Some(Navigate {
@@ -193,14 +185,19 @@ pub async fn run(
         });
     }
     if let Some(rest) = id.strip_prefix("process:") {
-        return run_process_command(terminals, rest, &request.input, confirmed).await;
+        return run_process_command(app, rest, &request.input, confirmed).await;
     }
     if let Some(rest) = id.strip_prefix("timer:") {
-        let timers = laravel::resolve::<Timers>().await?;
         match rest.split_once(':') {
-            Some(("cancel", timer_id)) if !timer_id.is_empty() => timers.cancel(timer_id).await?,
-            Some(("pause", timer_id)) if !timer_id.is_empty() => timers.pause(timer_id).await?,
-            Some(("resume", timer_id)) if !timer_id.is_empty() => timers.resume(timer_id).await?,
+            Some(("cancel", timer_id)) if !timer_id.is_empty() => {
+                app.timers.cancel(app, timer_id).await?
+            }
+            Some(("pause", timer_id)) if !timer_id.is_empty() => {
+                app.timers.pause(app, timer_id).await?
+            }
+            Some(("resume", timer_id)) if !timer_id.is_empty() => {
+                app.timers.resume(app, timer_id).await?
+            }
             _ => return Err(refused(&format!("unknown timer command {id}"))),
         }
         return Ok(CommandResult {
@@ -208,7 +205,7 @@ pub async fn run(
             ..CommandResult::default()
         });
     }
-    if let Some(result) = run_worktree_command(&request).await? {
+    if let Some(result) = run_worktree_command(app, &request).await? {
         return Ok(result);
     }
     let spawn = match id {
@@ -230,10 +227,13 @@ pub async fn run(
             .context
             .active_project_id
             .ok_or_else(|| refused("No active project"))?;
-        let created = processes::create(CreateProcess {
-            project_id: project_id.clone(),
-            ..input
-        })
+        let created = processes::create(
+            app,
+            CreateProcess {
+                project_id: project_id.clone(),
+                ..input
+            },
+        )
         .await?;
         return Ok(CommandResult {
             navigate: Some(Navigate {
@@ -250,13 +250,13 @@ pub async fn run(
 
 /// `worktree:create`, `worktree:link`, `worktree:shell:<id>` and
 /// `worktree:abandon:<id>`; `None` for any other command.
-async fn run_worktree_command(request: &RunCommand) -> laravel::Result<Option<CommandResult>> {
+async fn run_worktree_command(app: &App, request: &RunCommand) -> AppResult<Option<CommandResult>> {
     let id = request.id.as_str();
     if !id.starts_with("worktree:") {
         return Ok(None);
     }
     if let Some(worktree_id) = id.strip_prefix("worktree:abandon:") {
-        worktrees::abandon(worktree_id, &Actor::user()).await?;
+        worktrees::abandon(app, worktree_id, &Actor::user()).await?;
         return Ok(Some(CommandResult {
             refresh: true,
             ..CommandResult::default()
@@ -285,6 +285,7 @@ async fn run_worktree_command(request: &RunCommand) -> laravel::Result<Option<Co
         "worktree:create" => {
             let name = value("name").ok_or_else(|| refused("A worktree needs a name"))?;
             worktrees::create(
+                app,
                 &project_id,
                 CreateWorktree {
                     name,
@@ -302,6 +303,7 @@ async fn run_worktree_command(request: &RunCommand) -> laravel::Result<Option<Co
             let worktree_path =
                 value("worktree_path").ok_or_else(|| refused("Worktree path is required"))?;
             worktrees::link(
+                app,
                 &project_id,
                 LinkWorktree {
                     worktree_path,
@@ -317,11 +319,14 @@ async fn run_worktree_command(request: &RunCommand) -> laravel::Result<Option<Co
             let worktree_id = id
                 .strip_prefix("worktree:shell:")
                 .ok_or_else(|| refused(&format!("unknown command {id}")))?;
-            let created = processes::create(CreateProcess {
-                project_id: project_id.clone(),
-                worktree_id: Some(worktree_id.to_owned()),
-                ..CreateProcess::default()
-            })
+            let created = processes::create(
+                app,
+                CreateProcess {
+                    project_id: project_id.clone(),
+                    worktree_id: Some(worktree_id.to_owned()),
+                    ..CreateProcess::default()
+                },
+            )
             .await?;
             Ok(Some(opened(Some(created.pty_process_id))))
         }
@@ -329,11 +334,11 @@ async fn run_worktree_command(request: &RunCommand) -> laravel::Result<Option<Co
 }
 
 async fn run_process_command(
-    terminals: &Terminals,
+    app: &App,
     command: &str,
     input: &serde_json::Map<String, Value>,
     confirmed: bool,
-) -> laravel::Result<CommandResult> {
+) -> AppResult<CommandResult> {
     let (action, process_id) = command
         .split_once(':')
         .filter(|(_, process_id)| !process_id.is_empty())
@@ -343,7 +348,7 @@ async fn run_process_command(
             let name = text(input, "name")
                 .or_else(|| text(input, "value"))
                 .ok_or_else(|| refused("Name is required"))?;
-            processes::rename(process_id, &name).await?;
+            processes::rename(app, process_id, &name).await?;
         }
         "close-finished" if !confirmed => {
             return Err(refused("Confirm closing the finished subagents first"));
@@ -355,19 +360,19 @@ async fn run_process_command(
             ));
         }
         "close-finished" => {
-            for child in finished_subagents(process_id).await? {
-                processes::close(terminals, &child.process_id).await?;
+            for child in finished_subagents(&app.db, process_id).await? {
+                processes::close(app, &child.process_id).await?;
             }
         }
         "close" if !confirmed => return Err(refused("Confirm closing it first")),
         "close" => {
-            processes::close(terminals, process_id).await?;
+            processes::close(app, process_id).await?;
         }
         "stop" => {
-            processes::stop(terminals, process_id).await?;
+            processes::stop(app, process_id).await?;
         }
         "restart" => {
-            processes::restart(process_id).await?;
+            processes::restart(app, process_id).await?;
         }
         _ => {
             return Err(refused(&format!(
@@ -382,16 +387,15 @@ async fn run_process_command(
 }
 
 /// What Quit stops, when it stops anything. Agents join in M4, timers in M3.
-async fn quit_confirmation() -> laravel::Result<Option<String>> {
-    let (agents, commands): (i64, i64) = laravel::db::connection(APP_READ)?
-        .query(
-            "select coalesce(sum(kind = 'agent'), 0), coalesce(sum(kind != 'agent'), 0)
-             from processes where status = 'running'",
-        )
-        .select_one_as()
-        .await?
-        .unwrap_or_default();
-    let timers = laravel::resolve::<Timers>().await?.list().len();
+async fn quit_confirmation(app: &App) -> AppResult<Option<String>> {
+    let (agents, commands): (i64, i64) = sqlx::query_as(
+        "select coalesce(sum(kind = 'agent'), 0), coalesce(sum(kind != 'agent'), 0)
+         from processes where status = 'running'",
+    )
+    .fetch_optional(app.db.read())
+    .await?
+    .unwrap_or_default();
+    let timers = app.timers.list().len();
     if agents == 0 && commands == 0 && timers == 0 {
         return Ok(None);
     }
@@ -472,8 +476,8 @@ fn process_actions(project_id: &str, process: &Process, current: bool) -> Vec<Co
 }
 
 /// Close finished subagents, when the agent has any.
-async fn close_finished_command(process_id: &str) -> laravel::Result<Option<Command>> {
-    let finished = finished_subagents(process_id).await?;
+async fn close_finished_command(db: &Database, process_id: &str) -> AppResult<Option<Command>> {
+    let finished = finished_subagents(db, process_id).await?;
     if finished.is_empty() {
         return Ok(None);
     }
@@ -720,7 +724,7 @@ fn project_rows(snapshot: &WorkbenchSnapshot, active: Option<&ProjectWorkbench>)
 
 /// `navigate:<kind>:<project>[:<tail>]`, each part URL-encoded, because a
 /// paired host's IDs hold a colon.
-fn navigate(navigation: &str) -> laravel::Result<Navigate> {
+fn navigate(navigation: &str) -> AppResult<Navigate> {
     let unknown = || refused(&format!("unknown navigation command navigate:{navigation}"));
     let mut parts = navigation.split(':').map(decode);
     let (Some(kind), Some(project_id)) = (parts.next(), parts.next()) else {
@@ -867,15 +871,15 @@ fn encode(part: &str) -> String {
     utf8_percent_encode(part, URI_COMPONENT).to_string()
 }
 
-fn decode(part: &str) -> laravel::Result<String> {
+fn decode(part: &str) -> AppResult<String> {
     percent_decode_str(part)
         .decode_utf8()
         .map(Into::into)
         .map_err(|_| refused("A command ID is not URL-encoded"))
 }
 
-fn refused(message: &str) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.to_owned())
+fn refused(message: &str) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.to_owned())
 }
 
 fn restart_all_message(result: &patterm_protocol::agents::AgentsRestarted) -> String {

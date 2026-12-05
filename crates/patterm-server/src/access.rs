@@ -1,19 +1,19 @@
-//! The server's optional password, byte-compatible with the TypeScript
-//! server's `ServerAccess`.
+//! The server's optional password and the key that signs browser sign-in cookies,
+//! byte-compatible with the TypeScript server's `ServerAccess`.
 //!
 //! It lives in `server-access.json` in the data directory, outside the
 //! database, so the service installer can set it while Patterm is stopped:
 //! `{ version: 1, password: "scrypt$N$r$p$salt$hash" | null, secret }`.
-//! The password hash and its length, NFKC and throttling rules are unchanged.
-//! Browser sign-in itself is Laravel's session lifecycle; the `secret` field
-//! remains only so a file written by the TypeScript server still loads.
+//! The cookie is `patterm_session=<issuedAtMs>.<base64url(HMAC-SHA256(secret,
+//! "session.<issuedAtMs>"))>`, where `secret`'s UTF-8 text is the HMAC key.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
+use hmac::{Hmac, Mac as _};
 use patterm_protocol::remote::{RemoteAccess, RemoteAccessMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -21,6 +21,8 @@ use subtle::ConstantTimeEq as _;
 use unicode_normalization::UnicodeNormalization as _;
 
 pub const SERVER_ACCESS_FILE: &str = "server-access.json";
+pub const SESSION_COOKIE: &str = "patterm_session";
+const SESSION_DAYS: u64 = 365;
 const MIN_PASSWORD_LENGTH: usize = 8;
 pub const MAX_PASSWORD_LENGTH: usize = 1024;
 /// About 100 ms per check, so guessing is slow even before the failure limit.
@@ -176,40 +178,43 @@ impl ServerAccess {
         self.current().password.is_some()
     }
 
-    /// Whether the owner may use the server: always without a password,
-    /// otherwise only with a signed-in browser session.
-    pub fn allows(&self, signed_in: bool) -> bool {
-        self.current().password.is_none() || signed_in
-    }
-
-    /// A stable, non-secret tag for the current password hash. A session
-    /// carries the tag it signed in under, so changing the password outside a
-    /// running request (such as with the service installer) still signs old
-    /// sessions out. `None` while no password is set.
+    /// A stable, non-secret tag for the current password hash, used for
+    /// WebSocket admission generation checks. `None` while no password is set.
     pub fn password_version(&self) -> Option<String> {
         self.current().password.as_deref().map(version_of)
     }
 
-    /// The password generation the accepted password belongs to, or `None`
-    /// for a wrong password or when no password is set. Capturing the
-    /// generation here means a password change after the check cannot make
-    /// this sign-in valid under the new password.
+    /// Atomically checks the cookie header against the current `Stored` snapshot,
+    /// returning `(allows, password_version)` so WebSocket admission cannot
+    /// validate under one generation and capture the next.
+    pub fn authenticate(&self, cookie_header: Option<&str>) -> (bool, Option<String>) {
+        let state = self.current();
+        let version = state.password.as_deref().map(version_of);
+        (allows_in(&state, cookie_header), version)
+    }
+
+    /// True when no password is set, or the cookie header carries a valid
+    /// HMAC-signed session.
+    pub fn allows(&self, cookie_header: Option<&str>) -> bool {
+        let state = self.current();
+        allows_in(&state, cookie_header)
+    }
+
+    /// A cookie value on success; `None` for a wrong password or when no
+    /// password is set.
     pub async fn sign_in(&self, password: String) -> Result<Option<String>, AccessError> {
         let state = self.current();
         if state.password.is_none() || !self.attempt(&state, password).await? {
             return Ok(None);
         }
         // A password change while this one was checked makes the check stale.
-        if !Arc::ptr_eq(&state, &self.current()) {
-            return Ok(None);
-        }
-        Ok(state.password.as_deref().map(version_of))
+        Ok(Arc::ptr_eq(&state, &self.current()).then(|| session_token(&state.secret, now_ms())))
     }
 
     /// Sets, changes or removes the password. Changing or removing one needs
-    /// the current password. Every change still replaces the retained
-    /// `secret`, which rotates old TypeScript cookies out of validity. Returns
-    /// the new password generation, or `None` when the password is removed.
+    /// the current password. Every change replaces the signing key (`secret`),
+    /// immediately revoking every earlier cookie; the returned token keeps the
+    /// caller signed in.
     pub async fn set_password(
         &self,
         next: Option<String>,
@@ -260,7 +265,10 @@ impl ServerAccess {
             source,
         })?;
         *guard = Arc::clone(&next);
-        Ok(next.password.as_deref().map(version_of))
+        Ok(next
+            .password
+            .as_ref()
+            .map(|_| session_token(&next.secret, now_ms())))
     }
 
     fn current(&self) -> Arc<Stored> {
@@ -298,6 +306,21 @@ impl ServerAccess {
         });
         Ok(check.await.unwrap_or(false))
     }
+}
+
+pub fn session_cookie(token: &str, secure: bool) -> String {
+    format!(
+        "{SESSION_COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{}",
+        SESSION_DAYS * 86_400,
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+pub fn cleared_cookie(secure: bool) -> String {
+    format!(
+        "{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{}",
+        if secure { "; Secure" } else { "" }
+    )
 }
 
 /// JavaScript strings count UTF-16 code units, and so do these limits.
@@ -358,8 +381,59 @@ fn decode_base64url(text: &str) -> Result<Vec<u8>, base64::DecodeError> {
     BASE64URL.decode(text.trim_end_matches('='))
 }
 
+fn sign(secret: &str, issued: &str) -> String {
+    let mut mac = <Hmac<Sha256>>::new_from_slice(secret.as_bytes())
+        .expect("HMAC takes a key of any length");
+    mac.update(format!("session.{issued}").as_bytes());
+    BASE64URL.encode(mac.finalize().into_bytes())
+}
+
+fn session_token(secret: &str, issued_at: u64) -> String {
+    format!("{issued_at}.{}", sign(secret, &issued_at.to_string()))
+}
+
+fn allows_in(state: &Stored, cookie_header: Option<&str>) -> bool {
+    if state.password.is_none() {
+        return true;
+    }
+    let mut parts = read_cookie(cookie_header, SESSION_COOKIE)
+        .unwrap_or_default()
+        .split('.');
+    let (Some(issued), Some(signature), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if issued.is_empty() || !issued.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(issued_at) = issued.parse::<u64>() else {
+        return false;
+    };
+    let now = now_ms();
+    if issued_at > now + 60_000 || now.saturating_sub(issued_at) > SESSION_DAYS * 86_400_000 {
+        return false;
+    }
+    let expected = sign(&state.secret, issued);
+    expected.len() == signature.len()
+        && bool::from(expected.as_bytes().ct_eq(signature.as_bytes()))
+}
+
 fn new_secret() -> String {
     BASE64URL.encode(rand::random::<[u8; 32]>())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+pub fn read_cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
+    header?.split(';').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        (!key.is_empty() && key.trim() == name).then(|| value.trim())
+    })
 }
 
 fn version_of(encoded: &str) -> String {

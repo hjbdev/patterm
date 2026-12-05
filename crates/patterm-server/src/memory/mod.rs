@@ -12,14 +12,21 @@ pub mod review;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use laravel::db;
-use laravel::time::Timestamp;
+use axum::http::StatusCode;
+use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sqlx::SqliteConnection;
 
-use crate::database::{APP, APP_READ};
-use crate::mcp::{Caller, callers, refused};
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Caller, callers};
+use crate::settings;
 use crate::time::now_iso;
+
+fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
 
 /// The settings key holding the store's revision.
 pub const MEMORY_REVISION_KEY: &str = "assistant.memory.revision.v1";
@@ -76,7 +83,7 @@ pub struct MemoryCaller {
 impl MemoryCaller {
     /// The memory caller behind an agent session, or `None` for a bot
     /// session that names no bot.
-    pub async fn of(caller: &Caller) -> laravel::Result<Option<Self>> {
+    pub async fn of(db: &Database, caller: &Caller) -> AppResult<Option<Self>> {
         let role = match caller.session_role.as_str() {
             "assistant" => Role::Assistant,
             "bot" => Role::Bot,
@@ -86,12 +93,13 @@ impl MemoryCaller {
         if role == Role::Bot && caller.bot_id.is_none() {
             return Ok(None);
         }
-        let project_id =
-            if role == Role::Agent && callers::is_user_project(&caller.project_id).await? {
-                Some(caller.project_id.clone())
-            } else {
-                None
-            };
+        let project_id = if role == Role::Agent
+            && callers::is_user_project(db, &caller.project_id).await?
+        {
+            Some(caller.project_id.clone())
+        } else {
+            None
+        };
         Ok(Some(Self {
             role,
             bot: if role == Role::Bot {
@@ -112,7 +120,7 @@ impl MemoryCaller {
 }
 
 /// One stored note.
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Note {
     pub id: String,
     pub text: String,
@@ -216,46 +224,51 @@ struct BotMemory {
 
 /// Whether memory is on for this caller: a bot keeps its own switch;
 /// everyone else follows the assistant's.
-pub async fn enabled(caller: &MemoryCaller) -> laravel::Result<bool> {
-    Ok(bot(caller.bot.as_deref().unwrap_or(ASSISTANT_BOT_ID))
+pub async fn enabled(db: &Database, caller: &MemoryCaller) -> AppResult<bool> {
+    Ok(bot(db, caller.bot.as_deref().unwrap_or(ASSISTANT_BOT_ID))
         .await?
         .is_some_and(|bot| bot.memory))
 }
 
 /// The store's revision.
-pub async fn revision() -> laravel::Result<i64> {
-    revision_on(APP_READ).await
+pub async fn revision(db: &Database) -> AppResult<i64> {
+    let value = settings::read_raw(db, MEMORY_REVISION_KEY).await?;
+    Ok(value.map_or(0, |value| js_number(&value)))
 }
 
-async fn revision_on(connection: &str) -> laravel::Result<i64> {
-    let value: Option<String> = db::connection(connection)?
-        .query("select value from settings where key = ?")
-        .bind(MEMORY_REVISION_KEY)
-        .scalar()
-        .await?;
+async fn revision_in(conn: &mut SqliteConnection) -> AppResult<i64> {
+    let value = settings::read_raw_in(conn, MEMORY_REVISION_KEY).await?;
     Ok(value.map_or(0, |value| js_number(&value)))
 }
 
 /// The whole memory within `byte_limit`, or the caller's budget. Empty when
 /// memory is off.
-pub async fn snapshot(caller: &MemoryCaller, byte_limit: Option<usize>) -> laravel::Result<String> {
-    if !enabled(caller).await? {
+pub async fn snapshot(
+    db: &Database,
+    caller: &MemoryCaller,
+    byte_limit: Option<usize>,
+) -> AppResult<String> {
+    if !enabled(db, caller).await? {
         return Ok(String::new());
     }
     let limit = match byte_limit {
         Some(limit) => limit as i64,
-        None => budget(caller).await?,
+        None => budget(db, caller).await?,
     };
-    let header = header(caller, false).await?;
-    Ok(render(&ranked(caller).await?, &header, limit, false).0)
+    let header = header(db, caller, false).await?;
+    Ok(render(&ranked(db, caller).await?, &header, limit, false).0)
 }
 
 /// `assistant_memory_read`: a bounded snapshot, or the complete changes
 /// since a revision.
-pub async fn read(caller: &MemoryCaller, since: Option<i64>) -> laravel::Result<ReadResult> {
+pub async fn read(
+    db: &Database,
+    caller: &MemoryCaller,
+    since: Option<i64>,
+) -> AppResult<ReadResult> {
     // Discovery stays stable while the switch changes. A disabled check must
     // reveal neither facts nor their revision, and must not query notes.
-    if !enabled(caller).await? {
+    if !enabled(db, caller).await? {
         return Ok(ReadResult {
             enabled: false,
             revision: 0,
@@ -271,20 +284,21 @@ pub async fn read(caller: &MemoryCaller, since: Option<i64>) -> laravel::Result<
             pressure: None,
         });
     }
-    let revision = revision().await?;
+    let revision = revision(db).await?;
     if since.is_some_and(|since| since > revision) {
-        return Err(laravel_error(
+        return Err(refused(
             "Memory revision is in the future; request the current snapshot without since_revision.",
         ));
     }
     let mut requires_refresh = false;
     let text = match since {
         None => {
-            let limit = budget(caller).await? - 1024;
-            snapshot(caller, Some(limit.max(0) as usize)).await?
+            let limit = budget(db, caller).await? - 1024;
+            snapshot(db, caller, Some(limit.max(0) as usize)).await?
         }
         Some(since) => {
             let delta = delta(
+                db,
                 since,
                 revision,
                 caller,
@@ -303,7 +317,7 @@ pub async fn read(caller: &MemoryCaller, since: Option<i64>) -> laravel::Result<
         pressure: if caller.role == Role::Agent {
             None
         } else {
-            pressure(caller).await?
+            pressure(db, caller).await?
         },
     })
 }
@@ -312,8 +326,12 @@ pub async fn read(caller: &MemoryCaller, since: Option<i64>) -> laravel::Result<
 /// memory, or the changes after `since`, the revision the conversation last
 /// received. Empty when nothing changed. Changes that don't fit become the
 /// whole memory.
-pub async fn pushed(caller: &MemoryCaller, since: Option<i64>) -> laravel::Result<Pushed> {
-    if !enabled(caller).await? {
+pub async fn pushed(
+    db: &Database,
+    caller: &MemoryCaller,
+    since: Option<i64>,
+) -> AppResult<Pushed> {
+    if !enabled(db, caller).await? {
         return Ok(Pushed {
             enabled: false,
             revision: 0,
@@ -321,19 +339,19 @@ pub async fn pushed(caller: &MemoryCaller, since: Option<i64>) -> laravel::Resul
             full: true,
         });
     }
-    let revision = revision().await?;
+    let revision = revision(db).await?;
     let since = since.filter(|since| *since <= revision);
     let delta = match since {
-        Some(since) if since != revision => delta(since, revision, caller, "").await?,
+        Some(since) if since != revision => delta(db, since, revision, caller, "").await?,
         _ => None,
     };
     let full = since.is_none() || (since != Some(revision) && delta.is_none());
     let body = if full {
-        let header = header(caller, true).await?;
+        let header = header(db, caller, true).await?;
         render(
-            &ranked(caller).await?,
+            &ranked(db, caller).await?,
             &header,
-            budget(caller).await? - 1024,
+            budget(db, caller).await? - 1024,
             false,
         )
         .0
@@ -350,7 +368,7 @@ pub async fn pushed(caller: &MemoryCaller, since: Option<i64>) -> laravel::Resul
             full: false,
         });
     }
-    let note = match pressure(caller).await? {
+    let note = match pressure(db, caller).await? {
         Some(pressure) => format!(
             "\n[Memory is about {} tokens over its target. At a natural checkpoint, search and compress a small related subset{}.]",
             pressure.over_target_approx_tokens,
@@ -374,16 +392,18 @@ pub async fn pushed(caller: &MemoryCaller, since: Option<i64>) -> laravel::Resul
 /// silently skipping a deletion or replacement in it. `None` when it
 /// doesn't fit.
 async fn delta(
+    db: &Database,
     since: i64,
     revision: i64,
     caller: &MemoryCaller,
     advice: &str,
-) -> laravel::Result<Option<String>> {
-    let rows = db::connection(APP_READ)?
-        .query("select * from assistant_memory where revision > ? order by revision, id limit 201")
-        .bind(since)
-        .select_as::<Note>()
-        .await?;
+) -> AppResult<Option<String>> {
+    let rows: Vec<Note> = sqlx::query_as(
+        "select * from assistant_memory where revision > ? order by revision, id limit 201",
+    )
+    .bind(since)
+    .fetch_all(db.read())
+    .await?;
     let lines: Vec<String> = rows
         .iter()
         .map(|row| {
@@ -411,14 +431,18 @@ async fn delta(
         },
         lines.join("\n")
     );
-    let fits = rows.len() <= 200 && (text.len() as i64) <= budget(caller).await? - 1024;
+    let fits = rows.len() <= 200 && (text.len() as i64) <= budget(db, caller).await? - 1024;
     Ok(fits.then_some(text))
 }
 
 /// `assistant_memory_search`: words match anywhere in a note; notes matching
 /// more words, then notes about the caller's project, come first.
-pub async fn search(caller: &MemoryCaller, input: SearchQuery) -> laravel::Result<SearchResult> {
-    require_enabled(caller).await?;
+pub async fn search(
+    db: &Database,
+    caller: &MemoryCaller,
+    input: SearchQuery,
+) -> AppResult<SearchResult> {
+    require_enabled(db, caller).await?;
     let history = if input.history {
         ""
     } else {
@@ -429,19 +453,19 @@ pub async fn search(caller: &MemoryCaller, input: SearchQuery) -> laravel::Resul
     } else {
         ""
     };
-    let rows = if let Some(ids) = &input.ids {
+    let rows: Vec<Note> = if let Some(ids) = &input.ids {
         let marks = vec!["?"; ids.len()].join(",");
         let sql = format!(
             "select * from assistant_memory where id in ({marks}){history}{scope} order by recorded_at desc, id limit ?"
         );
-        let mut query = db::connection(APP_READ)?.query(db::sqlx::AssertSqlSafe(sql));
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
         for id in ids {
-            query = query.bind(id.clone());
+            query = query.bind(id);
         }
         if let Some(project) = &input.project_id {
-            query = query.bind(project.clone());
+            query = query.bind(project.as_deref());
         }
-        query.bind(input.limit).select_as::<Note>().await?
+        query.bind(input.limit).fetch_all(db.read()).await?
     } else {
         let words = search_terms(input.query.as_deref().unwrap_or_default());
         let score = vec!["(instr(lower(text), ?) > 0)"; words.len()].join(" + ");
@@ -449,17 +473,17 @@ pub async fn search(caller: &MemoryCaller, input: SearchQuery) -> laravel::Resul
             "select *, {score} as score from assistant_memory where ({score}) > 0{history}{scope}
              order by score desc, (project_id is ?) desc, recorded_at desc, id limit ?"
         );
-        let mut query = db::connection(APP_READ)?.query(db::sqlx::AssertSqlSafe(sql));
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
         for word in words.iter().chain(words.iter()) {
-            query = query.bind(word.clone());
+            query = query.bind(word);
         }
         if let Some(project) = &input.project_id {
-            query = query.bind(project.clone());
+            query = query.bind(project.as_deref());
         }
         query
-            .bind(caller.project_id.clone())
+            .bind(caller.project_id.as_deref())
             .bind(input.limit)
-            .select_as::<Note>()
+            .fetch_all(db.read())
             .await?
     };
     let header = format!(
@@ -470,9 +494,9 @@ pub async fn search(caller: &MemoryCaller, input: SearchQuery) -> laravel::Resul
             "Active facts only."
         }
     );
-    let (text, omitted) = render(&rows, &header, budget(caller).await? - 1024, true);
+    let (text, omitted) = render(&rows, &header, budget(db, caller).await? - 1024, true);
     Ok(SearchResult {
-        revision: revision().await?,
+        revision: revision(db).await?,
         text,
         omitted,
     })
@@ -480,146 +504,147 @@ pub async fn search(caller: &MemoryCaller, input: SearchQuery) -> laravel::Resul
 
 /// `assistant_memory_write`: records notes, or replaces active ones with one
 /// summary or none.
-pub async fn write(caller: &MemoryCaller, input: WriteInput) -> laravel::Result<WriteResult> {
-    require_enabled(caller).await?;
+pub async fn write(
+    db: &Database,
+    caller: &MemoryCaller,
+    input: WriteInput,
+) -> AppResult<WriteResult> {
+    require_enabled(db, caller).await?;
     let by = Author::of(caller);
-    let (revision, ids) = db::transaction(async |_| {
-        // The active check inside the transaction is the concurrency guard:
-        // two callers replacing the same note cannot both succeed.
-        let mut sources = Vec::with_capacity(input.replaces.len());
-        for id in &input.replaces {
-            let row = db::connection(APP)?
-                .query("select * from assistant_memory where id = ?")
-                .bind(id.clone())
-                .select_one_as::<Note>()
-                .await?;
-            match row {
-                Some(row) if row.status == "active" => sources.push(row),
-                _ => return Err(laravel_error("Replacement is stale: every replaced ID must still be active. Read/search current notes and retry.")),
-            }
-        }
-        if let Some(first) = sources.first() {
-            if sources
-                .iter()
-                .any(|row| row.project_id != first.project_id || row.importance != first.importance)
-            {
-                return Err(laravel_error("Replace notes of the same scope and importance in one group."));
-            }
-            if input
-                .lines
-                .iter()
-                .any(|line| line.project_id != first.project_id || line.importance != first.importance)
-            {
-                return Err(laravel_error("Replacement must retain the input scope and importance."));
-            }
-        }
-        for line in &input.lines {
-            if let Some(project) = &line.project_id
-                && !is_label(project).await?
-            {
-                return Err(laravel_error(
-                    "Memory project_id must name a workspace project; use null for workspace facts.",
+    let mut tx = db.begin().await?;
+    // The active check inside the transaction is the concurrency guard:
+    // two callers replacing the same note cannot both succeed.
+    let mut sources = Vec::with_capacity(input.replaces.len());
+    for id in &input.replaces {
+        let row: Option<Note> = sqlx::query_as("select * from assistant_memory where id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        match row {
+            Some(row) if row.status == "active" => sources.push(row),
+            _ => {
+                return Err(refused(
+                    "Replacement is stale: every replaced ID must still be active. Read/search current notes and retry.",
                 ));
             }
         }
-        let now = now_iso();
-        let fact_at = sources
+    }
+    if let Some(first) = sources.first() {
+        if sources
             .iter()
-            .map(|row| row.fact_at.clone())
-            .min()
-            .unwrap_or_else(|| now.clone());
-        let revision = revision_on(APP).await? + 1;
-        let next: Vec<Note> = input
+            .any(|row| row.project_id != first.project_id || row.importance != first.importance)
+        {
+            return Err(refused(
+                "Replace notes of the same scope and importance in one group.",
+            ));
+        }
+        if input
             .lines
             .iter()
-            .map(|line| Note {
-                id: format!("memory_{}", laravel::str::uuid()),
-                text: line.text.clone(),
-                importance: line.importance.clone(),
-                project_id: line.project_id.clone(),
-                fact_at: fact_at.clone(),
-                recorded_at: now.clone(),
-                revision,
-                status: "active".to_owned(),
-                replaced_by: None,
-                bot_id: by.bot_id.clone(),
-                author_role: by.role.to_owned(),
-                author_name: by.name.clone(),
-                author_session_id: by.session_id.clone(),
-                author_harness: by.harness.clone(),
-                evidence: input.evidence.clone(),
-            })
-            .collect();
-        if input.mode == WriteMode::Compress {
-            let after = next.iter().map(format_note).collect::<Vec<_>>().join("\n");
-            let before = sources.iter().map(format_note).collect::<Vec<_>>().join("\n");
-            if after.len() >= before.len() {
-                return Err(laravel_error("Compression must reduce the rendered size. Write one shorter summary, or zero lines to forget the group."));
-            }
+            .any(|line| line.project_id != first.project_id || line.importance != first.importance)
+        {
+            return Err(refused(
+                "Replacement must retain the input scope and importance.",
+            ));
         }
-        let mut ids = Vec::with_capacity(next.len());
-        for row in &next {
-            // Exact restatement is not a new observation and cannot
-            // rejuvenate it.
-            if input.mode == WriteMode::Note {
-                let duplicate: Option<String> = db::connection(APP)?
-                    .query("select id from assistant_memory where text = ? and project_id is ? and status = 'active'")
-                    .bind(row.text.clone())
-                    .bind(row.project_id.clone())
-                    .scalar()
-                    .await?;
-                if let Some(duplicate) = duplicate {
-                    ids.push(duplicate);
-                    continue;
-                }
-            }
-            db::connection(APP)?
-                .query(
-                    "insert into assistant_memory (id, text, importance, project_id, fact_at, recorded_at, revision, status,
-                       replaced_by, bot_id, author_role, author_name, author_session_id, author_harness, evidence)
-                     values (?, ?, ?, ?, ?, ?, ?, 'active', null, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(row.id.clone())
-                .bind(row.text.clone())
-                .bind(row.importance.clone())
-                .bind(row.project_id.clone())
-                .bind(row.fact_at.clone())
-                .bind(row.recorded_at.clone())
-                .bind(revision)
-                .bind(row.bot_id.clone())
-                .bind(row.author_role.clone())
-                .bind(row.author_name.clone())
-                .bind(row.author_session_id.clone())
-                .bind(row.author_harness.clone())
-                .bind(row.evidence.clone())
-                .statement()
-                .await?;
-            ids.push(row.id.clone());
+    }
+    for line in &input.lines {
+        if let Some(project) = &line.project_id
+            && !is_label(db, project).await?
+        {
+            return Err(refused(
+                "Memory project_id must name a workspace project; use null for workspace facts.",
+            ));
         }
-        let status = if next.is_empty() { "forgotten" } else { "replaced" };
-        for row in &sources {
-            db::connection(APP)?
-                .query("update assistant_memory set status = ?, replaced_by = ?, revision = ? where id = ?")
-                .bind(status)
-                .bind(next.first().map(|row| row.id.clone()))
-                .bind(revision)
-                .bind(row.id.clone())
-                .statement()
-                .await?;
+    }
+    let now = now_iso();
+    let fact_at = sources
+        .iter()
+        .map(|row| row.fact_at.clone())
+        .min()
+        .unwrap_or_else(|| now.clone());
+    let revision = revision_in(&mut tx).await? + 1;
+    let next: Vec<Note> = input
+        .lines
+        .iter()
+        .map(|line| Note {
+            id: format!("memory_{}", uuid::Uuid::new_v4()),
+            text: line.text.clone(),
+            importance: line.importance.clone(),
+            project_id: line.project_id.clone(),
+            fact_at: fact_at.clone(),
+            recorded_at: now.clone(),
+            revision,
+            status: "active".to_owned(),
+            replaced_by: None,
+            bot_id: by.bot_id.clone(),
+            author_role: by.role.to_owned(),
+            author_name: by.name.clone(),
+            author_session_id: by.session_id.clone(),
+            author_harness: by.harness.clone(),
+            evidence: input.evidence.clone(),
+        })
+        .collect();
+    if input.mode == WriteMode::Compress {
+        let after = next.iter().map(format_note).collect::<Vec<_>>().join("\n");
+        let before = sources.iter().map(format_note).collect::<Vec<_>>().join("\n");
+        if after.len() >= before.len() {
+            return Err(refused(
+                "Compression must reduce the rendered size. Write one shorter summary, or zero lines to forget the group.",
+            ));
         }
-        db::connection(APP)?
-            .query(
-                "insert into settings (key, value, updated_at) values (?, ?, ?)
-                 on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
+    }
+    let mut ids = Vec::with_capacity(next.len());
+    for row in &next {
+        // Exact restatement is not a new observation and cannot
+        // rejuvenate it.
+        if input.mode == WriteMode::Note {
+            let duplicate: Option<String> = sqlx::query_scalar(
+                "select id from assistant_memory where text = ? and project_id is ? and status = 'active'",
             )
-            .bind(MEMORY_REVISION_KEY)
-            .bind(revision.to_string())
-            .bind(now)
-            .statement()
+            .bind(&row.text)
+            .bind(&row.project_id)
+            .fetch_optional(&mut *tx)
             .await?;
-        Ok((revision, ids))
-    })
-    .await?;
+            if let Some(duplicate) = duplicate {
+                ids.push(duplicate);
+                continue;
+            }
+        }
+        sqlx::query(
+            "insert into assistant_memory (id, text, importance, project_id, fact_at, recorded_at, revision, status,
+               replaced_by, bot_id, author_role, author_name, author_session_id, author_harness, evidence)
+             values (?, ?, ?, ?, ?, ?, ?, 'active', null, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&row.id)
+        .bind(&row.text)
+        .bind(&row.importance)
+        .bind(&row.project_id)
+        .bind(&row.fact_at)
+        .bind(&row.recorded_at)
+        .bind(revision)
+        .bind(&row.bot_id)
+        .bind(&row.author_role)
+        .bind(&row.author_name)
+        .bind(&row.author_session_id)
+        .bind(&row.author_harness)
+        .bind(&row.evidence)
+        .execute(&mut *tx)
+        .await?;
+        ids.push(row.id.clone());
+    }
+    let status = if next.is_empty() { "forgotten" } else { "replaced" };
+    for row in &sources {
+        sqlx::query("update assistant_memory set status = ?, replaced_by = ?, revision = ? where id = ?")
+            .bind(status)
+            .bind(next.first().map(|row| row.id.as_str()))
+            .bind(revision)
+            .bind(&row.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    settings::write_raw_in(&mut tx, MEMORY_REVISION_KEY, &revision.to_string()).await?;
+    tx.commit().await?;
     Ok(WriteResult {
         revision,
         ids,
@@ -627,18 +652,13 @@ pub async fn write(caller: &MemoryCaller, input: WriteInput) -> laravel::Result<
         pressure: if caller.role == Role::Agent {
             None
         } else {
-            pressure(caller).await?
+            pressure(db, caller).await?
         },
     })
 }
 
-/// A memory failure the caller caused, shown as is.
-fn laravel_error(message: &str) -> laravel::Error {
-    refused(message)
-}
-
-async fn require_enabled(caller: &MemoryCaller) -> laravel::Result<()> {
-    if enabled(caller).await? {
+async fn require_enabled(db: &Database, caller: &MemoryCaller) -> AppResult<()> {
+    if enabled(db, caller).await? {
         return Ok(());
     }
     Err(refused(if caller.bot.is_some() {
@@ -649,20 +669,20 @@ async fn require_enabled(caller: &MemoryCaller) -> laravel::Result<()> {
 }
 
 /// Labels name any user project, whoever writes: they guide retrieval only.
-async fn is_label(project_id: &str) -> laravel::Result<bool> {
-    Ok(project_id != ASSISTANT_PROJECT_ID && callers::is_user_project(project_id).await?)
+async fn is_label(db: &Database, project_id: &str) -> AppResult<bool> {
+    Ok(project_id != ASSISTANT_PROJECT_ID && callers::is_user_project(db, project_id).await?)
 }
 
 /// The assistant and bots use their own budget, in bytes; agents and
 /// routines the default.
-async fn budget(caller: &MemoryCaller) -> laravel::Result<i64> {
+async fn budget(db: &Database, caller: &MemoryCaller) -> AppResult<i64> {
     let owner = match caller.role {
         Role::Assistant => Some(ASSISTANT_BOT_ID),
         Role::Bot => caller.bot.as_deref(),
         _ => None,
     };
     let tokens = match owner {
-        Some(owner) => bot(owner)
+        Some(owner) => bot(db, owner)
             .await?
             .map_or(DEFAULT_BUDGET_TOKENS, |bot| bot.budget_tokens),
         None => DEFAULT_BUDGET_TOKENS,
@@ -671,8 +691,8 @@ async fn budget(caller: &MemoryCaller) -> laravel::Result<i64> {
 }
 
 /// A pushed snapshot is kept current by Patterm, so it asks for no reads.
-async fn header(caller: &MemoryCaller, pushed: bool) -> laravel::Result<String> {
-    let revision = revision().await?;
+async fn header(db: &Database, caller: &MemoryCaller, pushed: bool) -> AppResult<String> {
+    let revision = revision(db).await?;
     let freshness = if pushed {
         "Patterm adds later changes to this conversation as they happen, and the whole memory again after compaction, so you do not need to call assistant_memory_read.".to_owned()
     } else {
@@ -699,11 +719,10 @@ fn factor(importance: &str) -> f64 {
 }
 
 /// Active notes, freshest for their importance first.
-async fn ranked(caller: &MemoryCaller) -> laravel::Result<Vec<Note>> {
+async fn ranked(db: &Database, caller: &MemoryCaller) -> AppResult<Vec<Note>> {
     let now = Timestamp::now().as_millisecond() as f64;
-    let mut rows = db::connection(APP_READ)?
-        .query("select * from assistant_memory where status = 'active'")
-        .select_as::<Note>()
+    let mut rows: Vec<Note> = sqlx::query_as("select * from assistant_memory where status = 'active'")
+        .fetch_all(db.read())
         .await?;
     let age = |row: &Note| {
         let at = row
@@ -774,11 +793,11 @@ fn omitted_footer(count: usize) -> String {
     format!("\n[{count} older or larger notes not loaded; use assistant_memory_search.]")
 }
 
-async fn pressure(caller: &MemoryCaller) -> laravel::Result<Option<Pressure>> {
-    let rows = ranked(caller).await?;
+async fn pressure(db: &Database, caller: &MemoryCaller) -> AppResult<Option<Pressure>> {
+    let rows = ranked(db, caller).await?;
     let rendered = rows.iter().map(format_note).collect::<Vec<_>>().join("\n");
-    let over = (header(caller, false).await?.len() + rendered.len()) as f64
-        - budget(caller).await? as f64 * 0.8;
+    let over = (header(db, caller, false).await?.len() + rendered.len()) as f64
+        - budget(db, caller).await? as f64 * 0.8;
     if over <= 0.0 {
         return Ok(None);
     }
@@ -873,8 +892,8 @@ fn js_number(value: &str) -> i64 {
 
 /// The memory switch and budget of a bot, or `None` when it isn't
 /// configured. The assistant always is.
-async fn bot(bot_id: &str) -> laravel::Result<Option<BotMemory>> {
-    Ok(crate::bots::settings::bot(bot_id)
+async fn bot(db: &Database, bot_id: &str) -> AppResult<Option<BotMemory>> {
+    Ok(crate::bots::settings::bot(db, bot_id)
         .await?
         .map(|bot| BotMemory {
             memory: bot.memory,

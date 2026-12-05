@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use axum::http::StatusCode;
 use tokio::sync::Notify;
 
+use crate::error::{AppError, AppResult};
+
 /// Keeps launches out of a project while it's being removed. A launch holds
 /// an [`Entry`] for its whole start; removal closes the fence and waits for
 /// the launches already inside, so none registers a process after removal
@@ -38,11 +40,11 @@ pub struct Closed {
 }
 
 impl LaunchFence {
-    pub fn enter(&self, project_id: &str) -> laravel::Result<Entry> {
+    pub fn enter(&self, project_id: &str) -> AppResult<Entry> {
         let mut projects = self.projects();
         let gate = projects.entry(project_id.to_owned()).or_default();
         if gate.closed {
-            return Err(laravel::abort_with(
+            return Err(AppError::http(
                 StatusCode::CONFLICT,
                 "This project is being removed.",
             ));
@@ -55,12 +57,12 @@ impl LaunchFence {
     }
 
     /// Closes the fence, then waits until no launch is inside it.
-    pub async fn close(&self, project_id: &str) -> laravel::Result<Closed> {
+    pub async fn close(&self, project_id: &str) -> AppResult<Closed> {
         {
             let mut projects = self.projects();
             let gate = projects.entry(project_id.to_owned()).or_default();
             if gate.closed {
-                return Err(laravel::abort_with(
+                return Err(AppError::http(
                     StatusCode::CONFLICT,
                     "This project is already being removed.",
                 ));

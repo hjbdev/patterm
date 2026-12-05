@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use laravel::db;
 use patterm_protocol::harnesses::HarnessId;
 use serde_json::{Map, Value, json};
 
 use super::time::{iso_ms, now_ms, parse_ms};
-use crate::database::APP_READ;
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 use crate::harnesses::run::{self, Run};
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -40,7 +40,7 @@ impl AntigravityQuota {
     /// Starts a background refresh when an available `agy` was discovered and
     /// this executable has not been tried in the last minute. The response
     /// waits only for the executable lookup, never for the native command.
-    pub async fn refresh(&self) -> laravel::Result<()> {
+    pub async fn refresh(&self, app: &App) -> AppResult<()> {
         if self
             .state
             .lock()
@@ -49,7 +49,7 @@ impl AntigravityQuota {
         {
             return Ok(());
         }
-        let Some(executable) = crate::harnesses::executable(HarnessId::Agy).await? else {
+        let Some(executable) = crate::harnesses::executable(&app.db, HarnessId::Agy).await? else {
             return Ok(());
         };
         let at = now_ms();
@@ -72,8 +72,9 @@ impl AntigravityQuota {
             state.last = Some((executable.clone(), at));
         }
         let this = self.clone();
-        laravel::task::spawn(async move {
-            if this.collect(&executable).await.is_err() {
+        let app = app.clone();
+        tokio::spawn(async move {
+            if this.collect(&app, &executable).await.is_err() {
                 // The CLI's diagnostics can name the account. Keep the fixed
                 // message and leave the last dated observation in place.
                 tracing::debug!("antigravity quota refresh failed");
@@ -86,25 +87,27 @@ impl AntigravityQuota {
         Ok(())
     }
 
-    async fn collect(&self, executable: &Path) -> laravel::Result<()> {
+    async fn collect(&self, app: &App, executable: &Path) -> AppResult<()> {
         let environment = crate::shell_environment::resolved().await;
         let windows = fetch(executable, environment.as_ref(), now_ms())
             .await
-            .ok_or_else(|| laravel::Error::msg("Antigravity quota refresh failed"))?;
+            .ok_or_else(|| AppError::msg("Antigravity quota refresh failed"))?;
         if windows.is_empty() {
             return Ok(());
         }
-        let usage = laravel::resolve::<super::Usage>().await?;
-        usage.record_limits("agy", &Value::Array(windows)).await
+        app.usage
+            .record_limits("agy", &Value::Array(windows))
+            .await
     }
 
     /// The active/idle cadence: ten minutes while an Antigravity session is
     /// live, otherwise only when the last attempt is an hour old.
-    async fn poll(&self) -> laravel::Result<()> {
-        let live: Option<i64> = db::connection(APP_READ)?
-            .query("select 1 from sessions where harness = 'agy' and exited_at is null limit 1")
-            .scalar()
-            .await?;
+    async fn poll(&self, app: &App) -> AppResult<()> {
+        let live: Option<i64> = sqlx::query_scalar(
+            "select 1 from sessions where harness = 'agy' and exited_at is null limit 1",
+        )
+        .fetch_optional(app.db.read())
+        .await?;
         let due = {
             let state = self
                 .state
@@ -116,18 +119,18 @@ impl AntigravityQuota {
                 .is_none_or(|(_, at)| now_ms() - *at >= IDLE_REFRESH_MS)
         };
         if live.is_some() || due {
-            self.refresh().await?;
+            self.refresh(app).await?;
         }
         Ok(())
     }
 
-    async fn run_poller(&self) {
+    async fn run_poller(&self, app: &App) {
         let mut ticker = tokio::time::interval(POLL_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            if self.poll().await.is_err() {
+            if self.poll(app).await.is_err() {
                 tracing::debug!("antigravity quota poll failed");
             }
         }
@@ -136,11 +139,8 @@ impl AntigravityQuota {
 
 /// Starts this host's quota poller. It waits one interval, as the TypeScript
 /// service did.
-pub async fn run() {
-    let Ok(quota) = laravel::resolve::<AntigravityQuota>().await else {
-        return;
-    };
-    quota.run_poller().await;
+pub async fn run(app: &App) {
+    app.antigravity_quota.run_poller(app).await;
 }
 
 /// Runs the native report and returns its windows as the usage writer reads

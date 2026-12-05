@@ -15,10 +15,12 @@ use serde_json::value::RawValue;
 
 use super::schema;
 use super::{Availability, Call, Caller};
-use crate::events::DataChanged;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 
 type Handler = Arc<
-    dyn Fn(Call, Value) -> Pin<Box<dyn Future<Output = laravel::Result<Box<RawValue>>> + Send>>
+    dyn Fn(Call, Value) -> Pin<Box<dyn Future<Output = AppResult<Box<RawValue>>> + Send>>
         + Send
         + Sync,
 >;
@@ -109,7 +111,7 @@ impl Tool {
 
     /// Runs the tool, returning its result as JSON text: `execute` passes on
     /// strings a `serde_json::Value` can't hold, such as lone surrogates.
-    pub async fn run(&self, call: Call, args: Value) -> laravel::Result<Box<RawValue>> {
+    pub async fn run(&self, call: Call, args: Value) -> AppResult<Box<RawValue>> {
         (self.handler)(call, args).await
     }
 }
@@ -180,8 +182,8 @@ impl Tools {
 
     /// Re-reads the settings a catalogue needs beyond the caller. Call it at
     /// start-up and after the owner saves them.
-    pub async fn refresh_availability(&self) -> laravel::Result<()> {
-        self.set_availability(Availability::read().await?);
+    pub async fn refresh_availability(&self, db: &Database) -> AppResult<()> {
+        self.set_availability(Availability::read(db).await?);
         Ok(())
     }
 
@@ -191,7 +193,7 @@ impl Tools {
     }
 
     /// A tool an agent may call: listed, and on for this caller.
-    pub fn public(&self, name: &str, caller: &Caller) -> laravel::Result<&Tool> {
+    pub fn public(&self, name: &str, caller: &Caller) -> AppResult<&Tool> {
         let tool = self
             .tools
             .get(name)
@@ -233,23 +235,27 @@ impl Tools {
         name: &str,
         args: Value,
         call: Call,
-    ) -> laravel::Result<Box<RawValue>> {
+    ) -> AppResult<Box<RawValue>> {
         let tool = self.public(name, &call.caller)?;
         // A read of an agent on a paired host runs there.
-        if let Some(routed) = super::tools::hosts::route(name, &args, &call.caller).await {
+        if let Some(routed) = super::tools::hosts::route(&call.app, name, &args, &call.caller).await
+        {
             return Ok(serde_json::value::to_raw_value(&routed?)?);
         }
+        let app = Arc::clone(&call.app);
         let caller = Arc::clone(&call.caller);
         let started = std::time::Instant::now();
         let result = tool.run(call, args).await;
-        crate::telemetry::observe_tool(tool, &caller, result.is_ok(), started).await;
+        crate::telemetry::observe_tool(&app, tool, &caller, result.is_ok(), started);
         let result = result?;
         if !tool.changes().is_empty() {
-            DataChanged {
-                topics: tool.changes().to_vec(),
-            }
-            .dispatch()
-            .await?;
+            events::dispatch(
+                &app,
+                DataChanged {
+                    topics: tool.changes().to_vec(),
+                },
+            )
+            .await;
         }
         Ok(result)
     }
@@ -369,7 +375,7 @@ impl ToolBuilder<'_> {
         A: DeserializeOwned + JsonSchema + Send + 'static,
         R: Serialize + 'static,
         F: Fn(Call, A) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = laravel::Result<R>> + Send + 'static,
+        Fut: Future<Output = AppResult<R>> + Send + 'static,
     {
         assert!(
             is_snake_case(self.name),
@@ -432,6 +438,6 @@ fn is_snake_case(name: &str) -> bool {
 }
 
 /// A call the caller got wrong, shown to it as is.
-pub fn refused(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.into())
+pub fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }

@@ -8,12 +8,13 @@ use std::sync::LazyLock;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use laravel::db;
 use patterm_protocol::projects::{LogoCandidate, LogoCandidates, Project};
 use regex::Regex;
 use serde_json::json;
 
-use crate::database::APP;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::timeline::{Actor, TimelineEvent};
 
 /// Logos ride along with every project summary, so the client scales them
@@ -61,55 +62,55 @@ static LOGO_DATA_URL: LazyLock<Regex> = LazyLock::new(|| {
 static SVG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)<svg[\s>]").expect("the SVG pattern is valid"));
 
-pub async fn candidates(project_id: &str) -> laravel::Result<LogoCandidates> {
-    let root = PathBuf::from(super::find(project_id).await?.path);
-    Ok(tokio::task::spawn_blocking(move || LogoCandidates {
+pub async fn candidates(db: &Database, project_id: &str) -> AppResult<LogoCandidates> {
+    let root = PathBuf::from(super::find(db, project_id).await?.path);
+    tokio::task::spawn_blocking(move || LogoCandidates {
         candidates: scan(&root),
     })
-    .await?)
+    .await
+    .map_err(AppError::internal)
 }
 
 /// Sets or, with `None`, removes a project's logo.
 pub async fn set(
+    app: &App,
     project_id: &str,
     logo: Option<String>,
     actor: &Actor,
-) -> laravel::Result<Project> {
+) -> AppResult<Project> {
     if let Some(logo) = &logo {
         check(logo)?;
     }
-    db::transaction(async |_| {
-        let mut project = super::find_for_update(project_id).await?;
-        db::connection(APP)?
-            .query("update projects set logo = ?, updated_at = ? where id = ?")
-            .bind(logo.as_deref())
-            .bind(crate::time::now_iso())
-            .bind(project_id)
-            .statement()
-            .await?;
-        TimelineEvent {
-            event_type: if logo.is_some() {
-                "project.logo_set"
-            } else {
-                "project.logo_removed"
-            },
-            project_id: Some(project_id),
-            session_id: None,
-            process_id: None,
-            actor,
-            metadata: json!({}),
-        }
-        .append()
+    let mut tx = app.db.begin().await?;
+    let mut project = super::find_for_update_in(&mut tx, project_id).await?;
+    sqlx::query("update projects set logo = ?, updated_at = ? where id = ?")
+        .bind(logo.as_deref())
+        .bind(crate::time::now_iso())
+        .bind(project_id)
+        .execute(&mut *tx)
         .await?;
-        super::changed().await?;
-        project.logo.clone_from(&logo);
-        Ok(project)
-    })
-    .await
+    TimelineEvent {
+        event_type: if logo.is_some() {
+            "project.logo_set"
+        } else {
+            "project.logo_removed"
+        },
+        project_id: Some(project_id),
+        session_id: None,
+        process_id: None,
+        actor,
+        metadata: json!({}),
+    }
+    .append_in(&mut tx)
+    .await?;
+    tx.commit().await?;
+    super::changed(app).await;
+    project.logo.clone_from(&logo);
+    Ok(project)
 }
 
-fn check(logo: &str) -> laravel::Result<()> {
-    let refused = |message: &str| laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message);
+fn check(logo: &str) -> AppResult<()> {
+    let refused = |message: &str| AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message);
     let malformed = || refused("Logo must be a PNG, JPEG, or WebP data URL");
     let captures = LOGO_DATA_URL.captures(logo).ok_or_else(malformed)?;
     let bytes = BASE64.decode(&captures[2]).map_err(|_| malformed())?;

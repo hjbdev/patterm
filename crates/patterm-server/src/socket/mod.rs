@@ -27,6 +27,8 @@ use tokio::sync::{Notify, mpsc, watch};
 
 pub use connection::serve;
 pub use operations::{Access, Caller, Lane, Operations};
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 
 /// Open sockets, as many as the TypeScript server allowed.
 const MAX_CLIENTS: usize = 32;
@@ -249,7 +251,7 @@ impl Sockets {
 
     /// Subscribes a client to a process's events. The first subscriber of a
     /// process nobody controls takes control. Returns whether it controls it.
-    pub fn subscribe(&self, client: ClientId, process_id: &str) -> laravel::Result<bool> {
+    pub fn subscribe(&self, client: ClientId, process_id: &str) -> AppResult<bool> {
         let (controlling, changes) = {
             let mut control = lock(&self.0.control);
             control.add_subscription(client, process_id)?;
@@ -271,14 +273,11 @@ impl Sockets {
         client: ClientId,
         process_id: &str,
         current: impl FnOnce() -> bool,
-    ) -> laravel::Result<bool> {
+    ) -> AppResult<bool> {
         let added = {
             let mut control = lock(&self.0.control);
             if !current() {
-                return Err(laravel::abort_with(
-                    StatusCode::CONFLICT,
-                    "The link closed.",
-                ));
+                return Err(AppError::http(StatusCode::CONFLICT, "The link closed."));
             }
             control.add_subscription(client, process_id)?
         };
@@ -289,7 +288,7 @@ impl Sockets {
     /// A subscription made for a client that has meanwhile left is undone:
     /// its leaving can't have released it. A paired host's request may
     /// outlive its link generation (PEER-V3, Fencing).
-    fn fenced(&self, client: ClientId, process_id: &str) -> laravel::Result<()> {
+    fn fenced(&self, client: ClientId, process_id: &str) -> AppResult<()> {
         if lock(&self.0.clients).contains_key(&client) {
             return Ok(());
         }
@@ -302,10 +301,7 @@ impl Sockets {
         if released && let Some(hook) = self.0.released.get() {
             hook(vec![process_id.to_owned()]);
         }
-        Err(laravel::abort_with(
-            StatusCode::CONFLICT,
-            "The link closed.",
-        ))
+        Err(AppError::http(StatusCode::CONFLICT, "The link closed."))
     }
 
     /// Whether any client controls a process.
@@ -367,17 +363,16 @@ impl Sockets {
         client: ClientId,
         process_id: &str,
         current: impl FnOnce() -> bool,
-    ) -> laravel::Result<()> {
+    ) -> AppResult<()> {
         match self.grant_remote(client, process_id, false, current) {
             RemoteGrant::Granted => self.fenced(client, process_id),
-            RemoteGrant::NotSubscribed => Err(laravel::abort_with(
+            RemoteGrant::NotSubscribed => Err(AppError::http(
                 StatusCode::CONFLICT,
                 "Subscribe before taking terminal control",
             )),
-            RemoteGrant::Taken | RemoteGrant::Closed => Err(laravel::abort_with(
-                StatusCode::CONFLICT,
-                "The link closed.",
-            )),
+            RemoteGrant::Taken | RemoteGrant::Closed => {
+                Err(AppError::http(StatusCode::CONFLICT, "The link closed."))
+            }
         }
     }
 
@@ -454,27 +449,26 @@ impl Sockets {
     /// as a browser's request.
     pub async fn run(
         &self,
+        app: &App,
         client: ClientId,
         channel: &str,
         args: serde_json::Value,
-    ) -> laravel::Result<serde_json::Value> {
+    ) -> AppResult<serde_json::Value> {
         let Some(operation) = self.operations().get(channel).cloned() else {
-            return Err(laravel::abort_with(
-                StatusCode::FORBIDDEN,
-                "Unknown operation",
-            ));
+            return Err(AppError::http(StatusCode::FORBIDDEN, "Unknown operation"));
         };
         if operation.access == Access::Controller {
             let process_id = args
                 .get("process_id")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| {
-                    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, "process_id is required")
+                    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, "process_id is required")
                 })?
                 .to_owned();
             self.check_control(client, &process_id)?;
         }
         let caller = Caller {
+            app: app.clone(),
             client,
             sockets: self.clone(),
         };
@@ -503,12 +497,12 @@ impl Sockets {
     }
 
     /// Gives a subscribed client control of a process, from whoever had it.
-    pub fn take_control(&self, client: ClientId, process_id: &str) -> laravel::Result<()> {
+    pub fn take_control(&self, client: ClientId, process_id: &str) -> AppResult<()> {
         self.take_control_unfenced(client, process_id)?;
         self.fenced(client, process_id)
     }
 
-    fn take_control_unfenced(&self, client: ClientId, process_id: &str) -> laravel::Result<()> {
+    fn take_control_unfenced(&self, client: ClientId, process_id: &str) -> AppResult<()> {
         let changes = {
             let mut control = lock(&self.0.control);
             if !control
@@ -516,7 +510,7 @@ impl Sockets {
                 .get(&client)
                 .is_some_and(|subscriptions| subscriptions.contains(process_id))
             {
-                return Err(laravel::abort_with(
+                return Err(AppError::http(
                     StatusCode::CONFLICT,
                     "Subscribe before taking terminal control",
                 ));
@@ -530,7 +524,7 @@ impl Sockets {
 
     /// The control gate. A client that doesn't control the process is told
     /// so, which corrects a stale view, and refused.
-    pub(crate) fn check_control(&self, client: ClientId, process_id: &str) -> laravel::Result<()> {
+    pub(crate) fn check_control(&self, client: ClientId, process_id: &str) -> AppResult<()> {
         let owner = lock(&self.0.control).owners.get(process_id).copied();
         if owner == Some(client) {
             return Ok(());
@@ -542,7 +536,7 @@ impl Sockets {
                 controlling: false,
             }),
         );
-        Err(laravel::abort_with(
+        Err(AppError::http(
             StatusCode::CONFLICT,
             "Take control of this terminal first",
         ))
@@ -673,7 +667,7 @@ impl Sockets {
 impl Control {
     /// Adds a subscription within the client's bound. Returns whether it
     /// was new.
-    fn add_subscription(&mut self, client: ClientId, process_id: &str) -> laravel::Result<bool> {
+    fn add_subscription(&mut self, client: ClientId, process_id: &str) -> AppResult<bool> {
         let limit = if self.peers.contains(&client) {
             MAX_PEER_SUBSCRIPTIONS
         } else {
@@ -681,7 +675,7 @@ impl Control {
         };
         let subscriptions = self.subscriptions.entry(client).or_default();
         if subscriptions.len() >= limit && !subscriptions.contains(process_id) {
-            return Err(laravel::abort_with(
+            return Err(AppError::http(
                 StatusCode::CONFLICT,
                 "Too many terminal subscriptions",
             ));

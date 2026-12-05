@@ -23,6 +23,8 @@ use regex::Regex;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::OnceCell;
 
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::git::{self, GitError};
 use crate::worktrees;
 
@@ -104,20 +106,22 @@ enum Side {
 impl Diffs {
     pub async fn current(
         &self,
+        db: &Database,
         worktree_id: &str,
         scope: DiffScope,
-    ) -> laravel::Result<DiffSummary> {
-        Ok(self.load(worktree_id, scope).await?.summary.clone())
+    ) -> AppResult<DiffSummary> {
+        Ok(self.load(db, worktree_id, scope).await?.summary.clone())
     }
 
     pub async fn file(
         &self,
+        db: &Database,
         worktree_id: &str,
         scope: DiffScope,
         path: &str,
-    ) -> laravel::Result<DiffFileContents> {
+    ) -> AppResult<DiffFileContents> {
         let path = relative_path(path)?;
-        let loaded = self.load(worktree_id, scope).await?;
+        let loaded = self.load(db, worktree_id, scope).await?;
         let scope_name = match scope {
             DiffScope::Branch => "branch",
             DiffScope::Uncommitted => "uncommitted",
@@ -185,8 +189,13 @@ impl Diffs {
         Ok(contents)
     }
 
-    async fn load(&self, worktree_id: &str, scope: DiffScope) -> laravel::Result<Arc<Loaded>> {
-        let worktree = worktrees::find(worktree_id).await?;
+    async fn load(
+        &self,
+        db: &Database,
+        worktree_id: &str,
+        scope: DiffScope,
+    ) -> AppResult<Arc<Loaded>> {
+        let worktree = worktrees::find(db, worktree_id).await?;
         let key = (worktree.id.clone(), scope);
         let slot = {
             let mut loaded = lock(&self.loaded);
@@ -226,7 +235,7 @@ impl Diffs {
         }
     }
 
-    async fn compute(&self, worktree: Worktree, scope: DiffScope) -> laravel::Result<Loaded> {
+    async fn compute(&self, worktree: Worktree, scope: DiffScope) -> AppResult<Loaded> {
         let cwd = PathBuf::from(&worktree.worktree_path);
         if tokio::fs::metadata(&cwd).await.is_err() {
             return Err(refused(format!(
@@ -370,7 +379,7 @@ impl Diffs {
 
     /// The split point, cached by root and head until the head or the
     /// default branch's refs move.
-    async fn branch_base(&self, root: &Path, head: &str) -> laravel::Result<DiffBase> {
+    async fn branch_base(&self, root: &Path, head: &str) -> AppResult<DiffBase> {
         let key = root.to_string_lossy().into_owned();
         let common_dir = self.common_dir(root).await;
         let cached = lock(&self.branch_bases).get(&key).cloned();
@@ -503,7 +512,7 @@ impl Diffs {
 }
 
 /// The repository root, `HEAD`'s commit (none before the first) and branch.
-async fn repo_head(cwd: &Path) -> laravel::Result<(PathBuf, Option<String>, Option<String>)> {
+async fn repo_head(cwd: &Path) -> AppResult<(PathBuf, Option<String>, Option<String>)> {
     if let Ok(raw) = read(
         cwd,
         &[
@@ -553,7 +562,7 @@ async fn default_branch_base(
     root: &Path,
     head: &str,
     remote_default: Option<&str>,
-) -> laravel::Result<DiffBase> {
+) -> AppResult<DiffBase> {
     let mut names: Vec<&str> = Vec::new();
     for name in remote_default.into_iter().chain(["main", "master"]) {
         if !names.contains(&name) {
@@ -631,7 +640,7 @@ async fn empty_tree(root: &Path) -> String {
     .to_owned()
 }
 
-async fn base_side(root: &Path, change: &TrackedChange) -> laravel::Result<Side> {
+async fn base_side(root: &Path, change: &TrackedChange) -> AppResult<Side> {
     if change.old_mode == GITLINK_MODE {
         return Ok(Side::Text(format!(
             "Subproject commit {}\n",
@@ -660,7 +669,7 @@ async fn working_tree_side(
     root: &Path,
     path: &str,
     change: Option<&TrackedChange>,
-) -> laravel::Result<Side> {
+) -> AppResult<Side> {
     let Some(target) = contained_path(root, path).await? else {
         return Ok(Side::Missing);
     };
@@ -867,7 +876,7 @@ fn classify(path: &str) -> (bool, bool) {
 }
 
 /// A path relative to the worktree root, without `..`.
-fn relative_path(path: &str) -> laravel::Result<&str> {
+fn relative_path(path: &str) -> AppResult<&str> {
     let windows_absolute = path.starts_with('\\')
         || matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
     if path.is_empty() || path.len() > 4096 {
@@ -886,7 +895,7 @@ fn relative_path(path: &str) -> laravel::Result<&str> {
 
 /// Resolves the parent directory, so a symlinked directory can't lead out
 /// of the worktree. The last component is never followed.
-async fn contained_path(root: &Path, path: &str) -> laravel::Result<Option<PathBuf>> {
+async fn contained_path(root: &Path, path: &str) -> AppResult<Option<PathBuf>> {
     let real_root = tokio::fs::canonicalize(root).await?;
     let joined = real_root.join(path);
     let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) else {
@@ -1006,20 +1015,20 @@ fn count_lines(bytes: &[u8]) -> u64 {
     }
 }
 
-async fn read(cwd: &Path, args: &[&str]) -> laravel::Result<String> {
+async fn read(cwd: &Path, args: &[&str]) -> AppResult<String> {
     let mut all = GIT_READ.to_vec();
     all.extend_from_slice(args);
     git::run(cwd, &all).await.map_err(GitError::into_http)
 }
 
-async fn query(cwd: &Path, args: &[&str]) -> laravel::Result<Option<String>> {
+async fn query(cwd: &Path, args: &[&str]) -> AppResult<Option<String>> {
     let mut all = GIT_READ.to_vec();
     all.extend_from_slice(args);
     git::query(cwd, &all).await.map_err(GitError::into_http)
 }
 
-fn refused(message: String) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message)
+fn refused(message: String) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

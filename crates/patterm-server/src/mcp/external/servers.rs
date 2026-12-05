@@ -1,7 +1,5 @@
 //! The user's external MCP servers (`mcp_servers`): saving them as Settings
-//! and the importer do, and which reach a launch or code mode. Every
-//! enabled server reaches every harness; `harnesses` is kept only so the
-//! importer copies rows unchanged.
+//! and the importer do, and which reach a launch or code mode.
 //!
 //! `env`, `headers` and `oauth_client_secret` are sealed by the vault for
 //! `mcp_servers/<id>/<column>` (CONVENTIONS, "Sealed values"). [`Row`] holds
@@ -9,27 +7,25 @@
 //! An empty map is stored as null, so a server without secrets needs no key.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
-use laravel::db;
 use patterm_mcp_client::{Auth, Delivery, ServerConfig, Transport};
 use patterm_protocol::mcp_servers::{
     McpAuth, McpDelivery, McpServerView, McpSignInState, McpToolPolicy, McpTransport,
     SaveMcpServer, SaveMcpTransport,
 };
 use regex::Regex;
+use sqlx::SqliteConnection;
 
-use crate::database::{APP, APP_READ};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::mcp::refused;
-use crate::secrets::Secrets;
 use crate::secrets::vault::Vault;
 
 pub const TABLE: &str = "mcp_servers";
 /// The sealed columns.
 pub const SEALED: [&str; 3] = ["env", "headers", "oauth_client_secret"];
-
-/// Every harness, as today's rows list them.
-const HARNESSES: &str = r#"["claude","codex","opencode","agy"]"#;
 
 static NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,64}$").expect("valid"));
@@ -70,7 +66,7 @@ impl std::fmt::Debug for Row {
 }
 
 /// The row as stored, its secrets sealed.
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Stored {
     id: String,
     name: String,
@@ -131,18 +127,14 @@ pub fn seal(
     id: &str,
     column: &str,
     value: Option<&str>,
-) -> laravel::Result<Option<Vec<u8>>> {
+) -> AppResult<Option<Vec<u8>>> {
     match value {
         None | Some("{}") => Ok(None),
         Some(text) => vault
             .seal_field(TABLE, id, column, text)
             .map(Some)
-            .map_err(|error| laravel::Error::msg(error.to_string())),
+            .map_err(|error| AppError::msg(error.to_string())),
     }
-}
-
-async fn vault() -> laravel::Result<Arc<Vault>> {
-    Ok(laravel::resolve::<Secrets>().await?.vault())
 }
 
 macro_rules! select {
@@ -249,62 +241,70 @@ fn json_or_default<T: serde::de::DeserializeOwned + Default>(text: &str) -> T {
 }
 
 /// Every server, by name.
-pub async fn list() -> laravel::Result<Vec<Row>> {
-    let vault = vault().await?;
-    Ok(db::connection(APP_READ)?
-        .query(select!("order by name collate nocase"))
-        .select_as::<Stored>()
-        .await?
-        .into_iter()
-        .map(|stored| stored.open(&vault))
-        .collect())
+pub async fn list(app: &App) -> AppResult<Vec<Row>> {
+    let vault = app.secrets.vault();
+    Ok(
+        sqlx::query_as::<_, Stored>(select!("order by name collate nocase"))
+            .fetch_all(app.db.read())
+            .await?
+            .into_iter()
+            .map(|stored| stored.open(&vault))
+            .collect(),
+    )
 }
 
-pub async fn find(id: &str) -> laravel::Result<Option<Row>> {
-    find_on(APP_READ, id).await
+pub async fn find(app: &App, id: &str) -> AppResult<Option<Row>> {
+    let vault = app.secrets.vault();
+    let mut conn = app.db.read().acquire().await?;
+    find_in(&mut conn, &vault, id).await
 }
 
-/// On `connection`: a write transaction reads its own rows on `APP`.
-async fn find_on(connection: &str, id: &str) -> laravel::Result<Option<Row>> {
-    let vault = vault().await?;
-    Ok(db::connection(connection)?
-        .query(select!("where id = ?"))
+async fn find_in(conn: &mut SqliteConnection, vault: &Vault, id: &str) -> AppResult<Option<Row>> {
+    Ok(sqlx::query_as::<_, Stored>(select!("where id = ?"))
         .bind(id)
-        .select_one_as::<Stored>()
+        .fetch_optional(&mut *conn)
         .await?
-        .map(|stored| stored.open(&vault)))
+        .map(|stored| stored.open(vault)))
 }
 
-pub async fn get(id: &str) -> laravel::Result<Row> {
-    get_on(APP_READ, id).await
+pub async fn get(app: &App, id: &str) -> AppResult<Row> {
+    let vault = app.secrets.vault();
+    let mut conn = app.db.read().acquire().await?;
+    get_in(&mut conn, &vault, id).await
 }
 
-async fn get_on(connection: &str, id: &str) -> laravel::Result<Row> {
-    find_on(connection, id)
+async fn get_in(conn: &mut SqliteConnection, vault: &Vault, id: &str) -> AppResult<Row> {
+    find_in(conn, vault, id)
         .await?
         .ok_or_else(|| refused(format!("Unknown MCP server: {id}")))
 }
 
-pub async fn find_by_name(name: &str) -> laravel::Result<Option<Row>> {
-    find_by_name_on(APP_READ, name).await
+pub async fn find_by_name(app: &App, name: &str) -> AppResult<Option<Row>> {
+    let vault = app.secrets.vault();
+    let mut conn = app.db.read().acquire().await?;
+    find_by_name_in(&mut conn, &vault, name).await
 }
 
-async fn find_by_name_on(connection: &str, name: &str) -> laravel::Result<Option<Row>> {
-    let vault = vault().await?;
-    Ok(db::connection(connection)?
-        .query(select!("where name = ? collate nocase"))
-        .bind(name)
-        .select_one_as::<Stored>()
-        .await?
-        .map(|stored| stored.open(&vault)))
+async fn find_by_name_in(
+    conn: &mut SqliteConnection,
+    vault: &Vault,
+    name: &str,
+) -> AppResult<Option<Row>> {
+    Ok(
+        sqlx::query_as::<_, Stored>(select!("where name = ? collate nocase"))
+            .bind(name)
+            .fetch_optional(&mut *conn)
+            .await?
+            .map(|stored| stored.open(vault)),
+    )
 }
 
 /// Enabled servers a harness gets natively at launch. Harnesses that use
 /// Patterm's code mode get only `direct` ones; the rest reach them through
 /// `execute`.
-pub async fn for_launch(harness: &str) -> laravel::Result<Vec<ServerConfig>> {
+pub async fn for_launch(app: &App, harness: &str) -> AppResult<Vec<ServerConfig>> {
     let code_mode = crate::mcp::code_mode::CODE_MODE_HARNESSES.contains(&harness);
-    Ok(list()
+    Ok(list(app)
         .await?
         .iter()
         .map(Row::config)
@@ -313,8 +313,8 @@ pub async fn for_launch(harness: &str) -> laravel::Result<Vec<ServerConfig>> {
 }
 
 /// Enabled servers code mode offers as namespaces.
-pub async fn for_code_mode() -> laravel::Result<Vec<ServerConfig>> {
-    Ok(list()
+pub async fn for_code_mode(app: &App) -> AppResult<Vec<ServerConfig>> {
+    Ok(list(app)
         .await?
         .iter()
         .map(Row::config)
@@ -339,7 +339,7 @@ struct Checked {
     delivery: &'static str,
 }
 
-fn text(value: &str, max: usize, what: &str) -> laravel::Result<()> {
+fn text(value: &str, max: usize, what: &str) -> AppResult<()> {
     if value.chars().count() > max {
         return Err(refused(format!("{what} is longer than {max} characters")));
     }
@@ -355,7 +355,7 @@ fn optional(
     max: usize,
     trim: bool,
     what: &str,
-) -> laravel::Result<Option<String>> {
+) -> AppResult<Option<String>> {
     let Some(value) = value else { return Ok(None) };
     let value = if trim { value.trim().to_owned() } else { value };
     if value.is_empty() {
@@ -365,7 +365,7 @@ fn optional(
     Ok(Some(value))
 }
 
-fn check(input: SaveMcpServer) -> laravel::Result<Checked> {
+fn check(input: SaveMcpServer) -> AppResult<Checked> {
     let name = input.name.trim().to_owned();
     if !NAME.is_match(&name) {
         return Err(refused("Use 1–64 letters, digits, hyphens, or underscores"));
@@ -446,7 +446,7 @@ fn check(input: SaveMcpServer) -> laravel::Result<Checked> {
     Ok(checked)
 }
 
-fn check_map(map: &BTreeMap<String, String>, names: &Regex, message: &str) -> laravel::Result<()> {
+fn check_map(map: &BTreeMap<String, String>, names: &Regex, message: &str) -> AppResult<()> {
     for (name, value) in map {
         if !names.is_match(name) {
             return Err(refused(message));
@@ -459,7 +459,7 @@ fn check_map(map: &BTreeMap<String, String>, names: &Regex, message: &str) -> la
 /// Adds a server or edits the one `id` names. A different endpoint, client
 /// or sign-in mode needs a new sign-in, so it drops the saved credentials.
 /// Returns the row and whether credentials were dropped.
-pub async fn save(input: SaveMcpServer) -> laravel::Result<(Row, bool)> {
+pub async fn save(app: &App, input: SaveMcpServer) -> AppResult<(Row, bool)> {
     if input
         .id
         .as_ref()
@@ -469,118 +469,114 @@ pub async fn save(input: SaveMcpServer) -> laravel::Result<(Row, bool)> {
     }
     let id = input.id.clone();
     let checked = check(input)?;
-    let vault = vault().await?;
-    db::transaction(async |_| {
-        let connection = db::connection(APP)?;
-        let existing = match &id {
-            Some(id) => Some(get_on(APP, id).await?),
-            None => None,
-        };
-        if let Some(clash) = find_by_name_on(APP, &checked.name).await?
-            && existing
-                .as_ref()
-                .is_none_or(|existing| existing.id != clash.id)
-        {
-            return Err(refused(format!(
-                "An MCP server named {} already exists",
-                checked.name
-            )));
-        }
-        let now = crate::time::now_iso();
-        let id = existing.as_ref().map_or_else(
-            || format!("mcpsrv_{}", laravel::str::uuid()),
-            |row| row.id.clone(),
-        );
-        let env = seal(&vault, &id, "env", Some(&checked.env))?;
-        let headers = seal(&vault, &id, "headers", Some(&checked.headers))?;
-        let client_secret = seal(
-            &vault,
-            &id,
-            "oauth_client_secret",
-            checked.oauth_client_secret.as_deref(),
-        )?;
-        let query = if existing.is_some() {
-            "update mcp_servers set name = ?1, transport = ?2, command = ?3, args = ?4, env = ?5,
-               url = ?6, headers = ?7, auth = ?8, oauth_client_id = ?9, oauth_client_secret = ?10,
-               oauth_scopes = ?11, harnesses = ?12, enabled = ?13, delivery = ?14, updated_at = ?15
-             where id = ?16"
-        } else {
-            "insert into mcp_servers (name, transport, command, args, env, url, headers, auth,
-               oauth_client_id, oauth_client_secret, oauth_scopes, harnesses, enabled, delivery,
-               updated_at, id, created_at)
-             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?15)"
-        };
-        connection
-            .query(query)
-            .bind(&checked.name)
-            .bind(checked.transport)
-            .bind(&checked.command)
-            .bind(&checked.args)
-            .bind(env)
-            .bind(&checked.url)
-            .bind(headers)
-            .bind(checked.auth)
-            .bind(&checked.oauth_client_id)
-            .bind(client_secret)
-            .bind(&checked.oauth_scopes)
-            .bind(HARNESSES)
-            .bind(i64::from(checked.enabled))
-            .bind(checked.delivery)
-            .bind(&now)
+    let vault = app.secrets.vault();
+    let mut tx = app.db.begin().await?;
+    let existing = match &id {
+        Some(id) => Some(get_in(&mut tx, &vault, id).await?),
+        None => None,
+    };
+    if let Some(clash) = find_by_name_in(&mut tx, &vault, &checked.name).await?
+        && existing
+            .as_ref()
+            .is_none_or(|existing| existing.id != clash.id)
+    {
+        return Err(refused(format!(
+            "An MCP server named {} already exists",
+            checked.name
+        )));
+    }
+    let now = crate::time::now_iso();
+    let id = existing.as_ref().map_or_else(
+        || format!("mcpsrv_{}", uuid::Uuid::new_v4()),
+        |row| row.id.clone(),
+    );
+    let env = seal(&vault, &id, "env", Some(&checked.env))?;
+    let headers = seal(&vault, &id, "headers", Some(&checked.headers))?;
+    let client_secret = seal(
+        &vault,
+        &id,
+        "oauth_client_secret",
+        checked.oauth_client_secret.as_deref(),
+    )?;
+    let query = if existing.is_some() {
+        "update mcp_servers set name = ?1, transport = ?2, command = ?3, args = ?4, env = ?5,
+           url = ?6, headers = ?7, auth = ?8, oauth_client_id = ?9, oauth_client_secret = ?10,
+           oauth_scopes = ?11, enabled = ?12, delivery = ?13, updated_at = ?14
+         where id = ?15"
+    } else {
+        "insert into mcp_servers (name, transport, command, args, env, url, headers, auth,
+           oauth_client_id, oauth_client_secret, oauth_scopes, enabled, delivery,
+           updated_at, id, created_at)
+         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?14)"
+    };
+    sqlx::query(query)
+        .bind(&checked.name)
+        .bind(checked.transport)
+        .bind(&checked.command)
+        .bind(&checked.args)
+        .bind(env)
+        .bind(&checked.url)
+        .bind(headers)
+        .bind(checked.auth)
+        .bind(&checked.oauth_client_id)
+        .bind(client_secret)
+        .bind(&checked.oauth_scopes)
+        .bind(i64::from(checked.enabled))
+        .bind(checked.delivery)
+        .bind(&now)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    let reset = existing.as_ref().is_some_and(|existing| {
+        existing.transport != checked.transport
+            || (existing.http()
+                && (existing.url != checked.url
+                    || existing.oauth_client_id != checked.oauth_client_id
+                    || existing.auth != checked.auth))
+    });
+    if reset {
+        sqlx::query("delete from mcp_server_credentials where server_id = ?")
             .bind(&id)
-            .statement()
+            .execute(&mut *tx)
             .await?;
-        let reset = existing.as_ref().is_some_and(|existing| {
-            existing.transport != checked.transport
-                || (existing.http()
-                    && (existing.url != checked.url
-                        || existing.oauth_client_id != checked.oauth_client_id
-                        || existing.auth != checked.auth))
-        });
-        if reset {
-            connection
-                .query("delete from mcp_server_credentials where server_id = ?")
-                .bind(&id)
-                .statement()
-                .await?;
-        }
-        Ok((get_on(APP, &id).await?, reset))
-    })
-    .await
+    }
+    let row = get_in(&mut tx, &vault, &id).await?;
+    tx.commit().await?;
+    Ok((row, reset))
 }
 
 /// Deletes a server with its credentials and saved tool policies.
-pub async fn delete(id: &str) -> laravel::Result<bool> {
-    db::transaction(async |_| {
-        let connection = db::connection(APP)?;
-        connection
-            .query("delete from mcp_tool_permissions where server_key = ?")
-            .bind(id)
-            .statement()
-            .await?;
-        let deleted = connection
-            .query("delete from mcp_servers where id = ?")
-            .bind(id)
-            .statement()
-            .await?
-            .rows_affected();
-        Ok(deleted > 0)
-    })
-    .await
+pub async fn delete(db: &Database, id: &str) -> AppResult<bool> {
+    let mut tx = db.begin().await?;
+    sqlx::query("delete from mcp_tool_permissions where server_key = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let deleted = sqlx::query("delete from mcp_servers where id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(deleted > 0)
 }
 
 /// Saved tool policies, by server key (a server ID, or `patterm`).
-pub async fn tool_policies(server_key: &str) -> laravel::Result<BTreeMap<String, McpToolPolicy>> {
-    #[derive(db::FromRow)]
+pub async fn tool_policies(
+    db: &Database,
+    server_key: &str,
+) -> AppResult<BTreeMap<String, McpToolPolicy>> {
+    #[derive(sqlx::FromRow)]
     struct Saved {
         tool_name: String,
         policy: String,
     }
-    let rows = db::connection(APP_READ)?
-        .query("select tool_name, policy from mcp_tool_permissions where server_key = ?")
-        .bind(server_key)
-        .select_as::<Saved>()
-        .await?;
+    let rows = sqlx::query_as::<_, Saved>(
+        "select tool_name, policy from mcp_tool_permissions where server_key = ?",
+    )
+    .bind(server_key)
+    .fetch_all(db.read())
+    .await?;
     Ok(rows
         .into_iter()
         .filter_map(|row| policy(&row.policy).map(|policy| (row.tool_name, policy)))
@@ -588,62 +584,66 @@ pub async fn tool_policies(server_key: &str) -> laravel::Result<BTreeMap<String,
 }
 
 /// How many policies each server key has saved.
-pub async fn policy_counts() -> laravel::Result<BTreeMap<String, u32>> {
-    #[derive(db::FromRow)]
+pub async fn policy_counts(db: &Database) -> AppResult<BTreeMap<String, u32>> {
+    #[derive(sqlx::FromRow)]
     struct Count {
         server_key: String,
         count: i64,
     }
-    let rows = db::connection(APP_READ)?
-        .query("select server_key, count(*) as count from mcp_tool_permissions group by server_key")
-        .select_as::<Count>()
-        .await?;
+    let rows = sqlx::query_as::<_, Count>(
+        "select server_key, count(*) as count from mcp_tool_permissions group by server_key",
+    )
+    .fetch_all(db.read())
+    .await?;
     Ok(rows
         .into_iter()
         .map(|row| (row.server_key, u32::try_from(row.count).unwrap_or(u32::MAX)))
         .collect())
 }
 
-pub async fn tool_policy(server_key: &str, tool: &str) -> laravel::Result<Option<McpToolPolicy>> {
-    let saved: Option<String> = db::connection(APP_READ)?
-        .query("select policy from mcp_tool_permissions where server_key = ? and tool_name = ?")
-        .bind(server_key)
-        .bind(tool)
-        .scalar()
-        .await?;
+pub async fn tool_policy(
+    db: &Database,
+    server_key: &str,
+    tool: &str,
+) -> AppResult<Option<McpToolPolicy>> {
+    let saved: Option<String> = sqlx::query_scalar(
+        "select policy from mcp_tool_permissions where server_key = ? and tool_name = ?",
+    )
+    .bind(server_key)
+    .bind(tool)
+    .fetch_optional(db.read())
+    .await?;
     Ok(saved.as_deref().and_then(policy))
 }
 
 /// Saves a tool's policy, or clears it back to the default.
 pub async fn set_tool_policy(
+    db: &Database,
     server_key: &str,
     tool: &str,
     policy: Option<McpToolPolicy>,
-) -> laravel::Result<()> {
-    let connection = db::connection(APP)?;
+) -> AppResult<()> {
     match policy {
         None => {
-            connection
-                .query("delete from mcp_tool_permissions where server_key = ? and tool_name = ?")
+            sqlx::query("delete from mcp_tool_permissions where server_key = ? and tool_name = ?")
                 .bind(server_key)
                 .bind(tool)
-                .statement()
+                .execute(db.write())
                 .await?;
         }
         Some(policy) => {
-            connection
-                .query(
-                    "insert into mcp_tool_permissions (server_key, tool_name, policy, updated_at)
-                     values (?, ?, ?, ?)
-                     on conflict(server_key, tool_name) do update
-                       set policy = excluded.policy, updated_at = excluded.updated_at",
-                )
-                .bind(server_key)
-                .bind(tool)
-                .bind(policy_text(policy))
-                .bind(crate::time::now_iso())
-                .statement()
-                .await?;
+            sqlx::query(
+                "insert into mcp_tool_permissions (server_key, tool_name, policy, updated_at)
+                 values (?, ?, ?, ?)
+                 on conflict(server_key, tool_name) do update
+                   set policy = excluded.policy, updated_at = excluded.updated_at",
+            )
+            .bind(server_key)
+            .bind(tool)
+            .bind(policy_text(policy))
+            .bind(crate::time::now_iso())
+            .execute(db.write())
+            .await?;
         }
     }
     Ok(())

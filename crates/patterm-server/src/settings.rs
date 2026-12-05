@@ -5,16 +5,18 @@
 //! whole value, as the TypeScript server's did; `modify` merges a partial
 //! change inside the writer transaction that writes it.
 
-use laravel::db::{self, AnyTransaction};
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::settings::{
     AppearanceSettings, IdleCompactionSettings, SidebarState, WorkspaceLayout,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sqlx::{SqliteConnection, SqlitePool};
 
-use crate::database::{APP, APP_READ};
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
+use crate::events::{self, DataChanged};
 
 /// A setting the client reads and writes whole.
 pub trait Setting: Serialize + DeserializeOwned + Default + Send + Sync + 'static {
@@ -45,147 +47,168 @@ impl Setting for IdleCompactionSettings {
     const CHANGES: &'static [ChangeTopic] = &[ChangeTopic::Settings];
 }
 
-pub async fn read<S: Setting>() -> laravel::Result<S> {
-    read_on(APP_READ).await
+pub async fn read<S: Setting>(db: &Database) -> AppResult<S> {
+    read_on(db.read()).await
 }
 
-pub(crate) async fn read_on<S: Setting>(connection: &str) -> laravel::Result<S> {
-    Ok(read_raw_on(connection, S::KEY).await?.map_or_else(S::default, |json| {
-        serde_json::from_str(&json).unwrap_or_else(|error| {
-            tracing::warn!(key = S::KEY, %error, "a stored setting no longer reads; using its defaults");
-            S::default()
-        })
-    }))
+pub(crate) async fn read_on<S: Setting>(pool: &SqlitePool) -> AppResult<S> {
+    Ok(read_raw_on(pool, S::KEY)
+        .await?
+        .map_or_else(S::default, |json| {
+            serde_json::from_str(&json).unwrap_or_else(|error| {
+                tracing::warn!(
+                    key = S::KEY,
+                    %error,
+                    "a stored setting no longer reads; using its defaults"
+                );
+                S::default()
+            })
+        }))
 }
 
 /// Changes part of a setting: reads it, applies `change` and writes it back
 /// in one writer transaction, so a change made meanwhile is never
 /// overwritten. Returns the value before and after; clients hear of it only
-/// when it changed. Call it outside any open `APP` transaction: nested, it
-/// commits only a savepoint, and clients would hear before the outer commit.
-/// Inside one, use [`modify_within`].
+/// when it changed. Call it outside any open writer transaction. Inside one,
+/// use [`modify_within`].
 pub async fn modify<S: Setting + PartialEq>(
+    app: &App,
     change: impl FnOnce(&S) -> S + Send,
-) -> laravel::Result<(S, S)> {
-    let (before, after) = db::transaction(async |_| modify_within(change).await).await?;
-    announce_change(&before, &after).await?;
+) -> AppResult<(S, S)> {
+    let mut tx = app.db.begin().await?;
+    let (before, after) = modify_within(&mut tx, change).await?;
+    tx.commit().await?;
+    announce_change(app, &before, &after).await;
     Ok((before, after))
 }
 
-/// [`modify`] inside the caller's open `APP` transaction, for an action whose
+/// [`modify`] inside the caller's open writer transaction, for an action whose
 /// other writes must commit with the setting. Announces nothing: once the
 /// transaction commits, the caller calls [`announce_change`].
 pub async fn modify_within<S: Setting + PartialEq>(
+    tx: &mut SqliteConnection,
     change: impl FnOnce(&S) -> S + Send,
-) -> laravel::Result<(S, S)> {
-    let before = read_on::<S>(APP).await?;
+) -> AppResult<(S, S)> {
+    let before: S = read_raw_in(tx, S::KEY)
+        .await?
+        .map_or_else(S::default, |json| {
+            serde_json::from_str(&json).unwrap_or_else(|error| {
+                tracing::warn!(
+                    key = S::KEY,
+                    %error,
+                    "a stored setting no longer reads; using its defaults"
+                );
+                S::default()
+            })
+        });
     let after = change(&before);
     if after != before {
-        store(S::KEY, &serde_json::to_string(&after)?).await?;
+        write_raw_in(tx, S::KEY, &serde_json::to_string(&after)?).await?;
     }
     Ok((before, after))
 }
 
 /// Tells clients a setting changed, when it did.
-pub async fn announce_change<S: Setting + PartialEq>(before: &S, after: &S) -> laravel::Result<()> {
+pub async fn announce_change<S: Setting + PartialEq>(app: &App, before: &S, after: &S) {
     if after != before {
-        announce(S::CHANGES).await?;
+        announce(app, S::CHANGES).await;
     }
-    Ok(())
 }
 
-pub async fn update<S: Setting>(setting: S) -> laravel::Result<S> {
-    write_raw(S::KEY, &serde_json::to_string(&setting)?, S::CHANGES).await?;
+pub async fn update<S: Setting>(app: &App, setting: S) -> AppResult<S> {
+    write_raw(app, S::KEY, &serde_json::to_string(&setting)?, S::CHANGES).await?;
     Ok(setting)
 }
 
 /// The stored JSON text for `key`, for settings whose missing and
 /// unreadable values read differently.
-pub async fn read_raw(key: &str) -> laravel::Result<Option<String>> {
-    read_raw_on(APP_READ, key).await
+pub async fn read_raw(db: &Database, key: &str) -> AppResult<Option<String>> {
+    read_raw_on(db.read(), key).await
 }
 
-async fn read_raw_on(connection: &str, key: &str) -> laravel::Result<Option<String>> {
-    db::query!(
-        db::connection(connection)?,
-        "select value from settings where key = {key}",
+pub(crate) async fn read_raw_on(pool: &SqlitePool, key: &str) -> AppResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar("select value from settings where key = ?")
+            .bind(key)
+            .fetch_optional(pool)
+            .await?,
     )
-    .scalar()
-    .await
 }
 
 /// The stored JSON text for `key`, read in the writer's transaction that
 /// decides what to write.
-pub async fn read_raw_in(
-    tx: &mut AnyTransaction<'_>,
-    key: &str,
-) -> laravel::Result<Option<String>> {
-    db::query!(tx, "select value from settings where key = {key}")
-        .scalar()
-        .await
+pub async fn read_raw_in(tx: &mut SqliteConnection, key: &str) -> AppResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar("select value from settings where key = ?")
+            .bind(key)
+            .fetch_optional(tx)
+            .await?,
+    )
 }
 
 /// Sets the value for `key` in `tx`, unless it already holds `json`.
 /// Returns whether it changed; the caller tells clients after the commit.
 pub async fn write_raw_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     key: &str,
     json: &str,
-) -> laravel::Result<bool> {
-    let changed = tx
-        .query(
-            "insert into settings (key, value, updated_at) values (?, ?, ?)
-             on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at
-               where settings.value is not excluded.value",
-        )
-        .bind(key)
-        .bind(json)
-        .bind(crate::time::now_iso())
-        .statement()
-        .await?
-        .rows_affected();
-    Ok(changed > 0)
+) -> AppResult<bool> {
+    let result = sqlx::query(
+        "insert into settings (key, value, updated_at) values (?, ?, ?)
+         on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at
+           where settings.value is not excluded.value",
+    )
+    .bind(key)
+    .bind(json)
+    .bind(crate::time::now_iso())
+    .execute(tx)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Forgets the value for `key`.
-pub async fn remove_raw(key: &str) -> laravel::Result<()> {
-    db::query!(
-        db::connection(APP)?,
-        "delete from settings where key = {key}"
-    )
-    .statement()
-    .await?;
+pub async fn remove_raw(db: &Database, key: &str) -> AppResult<()> {
+    sqlx::query("delete from settings where key = ?")
+        .bind(key)
+        .execute(db.write())
+        .await?;
     Ok(())
 }
 
 /// Replaces the value for `key`, then tells clients what it made stale.
-pub async fn write_raw(key: &str, json: &str, changes: &[ChangeTopic]) -> laravel::Result<()> {
-    store(key, json).await?;
-    announce(changes).await
+pub async fn write_raw(
+    app: &App,
+    key: &str,
+    json: &str,
+    changes: &[ChangeTopic],
+) -> AppResult<()> {
+    store(&app.db, key, json).await?;
+    announce(app, changes).await;
+    Ok(())
 }
 
-pub(crate) async fn store(key: &str, json: &str) -> laravel::Result<()> {
-    db::connection(APP)?
-        .query(
-            "insert into settings (key, value, updated_at) values (?, ?, ?)
-             on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
-        )
-        .bind(key)
-        .bind(json)
-        .bind(crate::time::now_iso())
-        .statement()
-        .await?;
+pub(crate) async fn store(db: &Database, key: &str, json: &str) -> AppResult<()> {
+    sqlx::query(
+        "insert into settings (key, value, updated_at) values (?, ?, ?)
+         on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(key)
+    .bind(json)
+    .bind(crate::time::now_iso())
+    .execute(db.write())
+    .await?;
     Ok(())
 }
 
 /// Tells clients what a change made stale.
-pub(crate) async fn announce(changes: &[ChangeTopic]) -> laravel::Result<()> {
+pub(crate) async fn announce(app: &App, changes: &[ChangeTopic]) {
     if !changes.is_empty() {
-        DataChanged {
-            topics: changes.to_vec(),
-        }
-        .dispatch()
-        .await?;
+        events::dispatch(
+            app,
+            DataChanged {
+                topics: changes.to_vec(),
+            },
+        )
+        .await;
     }
-    Ok(())
 }

@@ -21,19 +21,19 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use laravel::container::Inject;
-use laravel::db;
-use laravel::event::Event;
-use laravel::time::Timestamp;
+use jiff::Timestamp;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::secrets::{
     InjectionPlace, SecretInjection, SecretKind, SecretStatus, SecretUse, SecretValues,
     SessionSecret,
 };
 use serde_json::Value;
+use sqlx::SqliteConnection;
 
-use crate::database::{APP, APP_READ};
-use crate::events::{DataChanged, SecretAgentMessage, SecretRequested, SecretSettled};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged, SecretAgentMessage, SecretRequested, SecretSettled};
 use vault::{Vault, VaultError};
 
 /// A secret's name: what agents and commands call it.
@@ -56,7 +56,7 @@ pub fn default_injection() -> SecretInjection {
 
 /// A running agent session, as secrets need it. `cwd` is its process's
 /// folder, where `secret_run` and `secret_write` start.
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub struct LiveSession {
     pub id: String,
     pub project_id: String,
@@ -85,7 +85,7 @@ pub struct SecretSave {
     pub injection: Option<SecretInjection>,
 }
 
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 struct SecretRow {
     id: String,
     project_id: String,
@@ -145,60 +145,62 @@ impl Secrets {
     }
 
     /// The running session `session_id`, for an agent's own call.
-    pub async fn live_session(&self, session_id: &str) -> laravel::Result<LiveSession> {
-        db::connection(APP_READ)?
-            .query(
-                "select s.id, s.project_id, s.process_id, p.cwd from sessions s
-                 left join processes p on p.id = s.process_id
-                 where s.id = ? and s.exited_at is null",
-            )
-            .bind(session_id)
-            .select_one_as::<LiveSession>()
-            .await?
-            .ok_or_else(|| fail("Secrets belong to a running Patterm agent"))
+    pub async fn live_session(&self, db: &Database, session_id: &str) -> AppResult<LiveSession> {
+        sqlx::query_as(
+            "select s.id, s.project_id, s.process_id, p.cwd from sessions s
+             left join processes p on p.id = s.process_id
+             where s.id = ? and s.exited_at is null",
+        )
+        .bind(session_id)
+        .fetch_optional(db.read())
+        .await?
+        .ok_or_else(|| fail("Secrets belong to a running Patterm agent"))
     }
 
     /// The latest session of an agent process, preferring a running one,
     /// for the owner's calls.
-    pub async fn session_for_process(&self, process_id: &str) -> laravel::Result<LiveSession> {
-        db::connection(APP_READ)?
-            .query(
-                "select s.id, s.project_id, s.process_id, p.cwd from sessions s
-                 left join processes p on p.id = s.process_id
-                 where s.process_id = ? order by s.exited_at is null desc, s.started_at desc limit 1",
-            )
-            .bind(process_id)
-            .select_one_as::<LiveSession>()
-            .await?
-            .ok_or_else(|| fail("That agent has no session"))
+    pub async fn session_for_process(
+        &self,
+        db: &Database,
+        process_id: &str,
+    ) -> AppResult<LiveSession> {
+        sqlx::query_as(
+            "select s.id, s.project_id, s.process_id, p.cwd from sessions s
+             left join processes p on p.id = s.process_id
+             where s.process_id = ? order by s.exited_at is null desc, s.started_at desc limit 1",
+        )
+        .bind(process_id)
+        .fetch_optional(db.read())
+        .await?
+        .ok_or_else(|| fail("That agent has no session"))
     }
 
-    pub async fn list(&self, session_id: &str) -> laravel::Result<Vec<SessionSecret>> {
-        let rows = db::connection(APP_READ)?
-            .query(concat!(
-                "select ",
-                columns!(),
-                " from session_secrets where session_id = ? order by created_at, rowid"
-            ))
-            .bind(session_id)
-            .select_as::<SecretRow>()
-            .await?;
+    pub async fn list(&self, db: &Database, session_id: &str) -> AppResult<Vec<SessionSecret>> {
+        let rows: Vec<SecretRow> = sqlx::query_as(concat!(
+            "select ",
+            columns!(),
+            " from session_secrets where session_id = ? order by created_at, rowid"
+        ))
+        .bind(session_id)
+        .fetch_all(db.read())
+        .await?;
         Ok(rows.iter().map(record).collect())
     }
 
-    pub async fn get(&self, id: &str) -> laravel::Result<SessionSecret> {
-        Ok(record(&row(id).await?))
+    pub async fn get(&self, db: &Database, id: &str) -> AppResult<SessionSecret> {
+        Ok(record(&row(db, id).await?))
     }
 
     /// An agent asks for a secret, or again for one still waiting. A ready
     /// one is returned as it is, with `created` false.
     pub async fn request(
         &self,
+        app: &App,
         session: &LiveSession,
         input: SecretRequest,
-    ) -> laravel::Result<(SessionSecret, bool)> {
+    ) -> AppResult<(SessionSecret, bool)> {
         // An expired secret goes before it is asked for again.
-        if let Err(error) = self.expire().await {
+        if let Err(error) = self.expire(app).await {
             tracing::warn!(%error, "expiring secrets failed");
         }
         let at = crate::time::now_iso();
@@ -224,14 +226,13 @@ impl Secrets {
             if attempts > 3 {
                 return Err(fail("That secret is changing; ask for it again"));
             }
-            let existing = by_name(&session.id, &input.name).await?;
+            let existing = by_name(&app.db, &session.id, &input.name).await?;
             if let Some(existing) = existing.as_ref().filter(|row| row.status == "ready") {
                 return Ok((record(existing), false));
             }
             let written = match &existing {
-            Some(existing) => {
-                db::connection(APP)?
-                    .query(
+                Some(existing) => {
+                    sqlx::query(
                         "update session_secrets set kind = ?, purpose = ?, allowed_hosts = ?, uses = ?,
                          injection = ?, updated_at = ? where id = ? and status = 'requested'",
                     )
@@ -242,19 +243,18 @@ impl Secrets {
                     .bind(&injection)
                     .bind(&at)
                     .bind(&existing.id)
-                    .statement()
+                    .execute(app.db.write())
                     .await?
                     .rows_affected()
-            }
-            None => {
-                db::connection(APP)?
-                    .query(
+                }
+                None => {
+                    sqlx::query(
                         "insert into session_secrets (id, project_id, session_id, name, kind, purpose, status,
                          allowed_hosts, uses, injection, created_at, updated_at)
                          values (?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?, ?)
                          on conflict (session_id, name) do nothing",
                     )
-                    .bind(format!("secret_{}", laravel::str::uuid()))
+                    .bind(format!("secret_{}", uuid::Uuid::new_v4()))
                     .bind(&session.project_id)
                     .bind(&session.id)
                     .bind(&input.name)
@@ -265,29 +265,31 @@ impl Secrets {
                     .bind(&injection)
                     .bind(&at)
                     .bind(&at)
-                    .statement()
+                    .execute(app.db.write())
                     .await?
                     .rows_affected()
-            }
+                }
             };
             if written == 1 {
                 break existing;
             }
         };
         let secret = record(
-            &by_name(&session.id, &input.name)
+            &by_name(&app.db, &session.id, &input.name)
                 .await?
                 .ok_or_else(|| fail("That secret no longer exists"))?,
         );
         if let Some(process_id) = &session.process_id {
-            SecretRequested {
-                process_id: process_id.clone(),
-                secret: secret.clone(),
-            }
-            .dispatch()
-            .await?;
+            events::dispatch(
+                app,
+                SecretRequested {
+                    process_id: process_id.clone(),
+                    secret: secret.clone(),
+                },
+            )
+            .await;
         }
-        self.changed().await?;
+        changed(app).await;
         Ok((secret, existing.is_none()))
     }
 
@@ -295,10 +297,11 @@ impl Secrets {
     /// Leaving values out keeps the stored ones.
     pub async fn save(
         &self,
+        app: &App,
         session: &LiveSession,
         id: Option<&str>,
         input: SecretSave,
-    ) -> laravel::Result<SessionSecret> {
+    ) -> AppResult<SessionSecret> {
         if !name_pattern().is_match(&input.name) {
             return Err(fail("Names use lower-case letters, digits and underscores"));
         }
@@ -320,7 +323,7 @@ impl Secrets {
             return Err(fail("Only API keys go through the proxy"));
         }
         let previous = match id {
-            Some(id) => Some(row(id).await?),
+            Some(id) => Some(row(&app.db, id).await?),
             None => None,
         };
         if previous
@@ -330,7 +333,7 @@ impl Secrets {
             return Err(fail("That secret belongs to another session"));
         }
         let secret_id = previous.as_ref().map_or_else(
-            || format!("secret_{}", laravel::str::uuid()),
+            || format!("secret_{}", uuid::Uuid::new_v4()),
             |previous| previous.id.clone(),
         );
         let mut ciphertext = previous.as_ref().and_then(|row| row.ciphertext.clone());
@@ -378,61 +381,61 @@ impl Secrets {
         if let Some(previous) = &previous {
             // The sweep or another answer can delete the row meanwhile, and
             // a kept value is only good while the row still holds it.
-            let written = db::connection(APP)?
-                .query(
-                    "update session_secrets set name = ?, kind = ?, status = 'ready', allowed_hosts = ?, uses = ?,
-                     injection = ?, ciphertext = ?, expires_at = ?, updated_at = ?
-                     where id = ? and session_id = ? and status = ? and ciphertext is ?",
-                )
-                .bind(&input.name)
-                .bind(kind)
-                .bind(&hosts)
-                .bind(&uses)
-                .bind(&injection)
-                .bind(&ciphertext)
-                .bind(&expires_at)
-                .bind(&at)
-                .bind(&secret_id)
-                .bind(&session.id)
-                .bind(&previous.status)
-                .bind(&previous.ciphertext)
-                .statement()
-                .await?
-                .rows_affected();
+            let written = sqlx::query(
+                "update session_secrets set name = ?, kind = ?, status = 'ready', allowed_hosts = ?, uses = ?,
+                 injection = ?, ciphertext = ?, expires_at = ?, updated_at = ?
+                 where id = ? and session_id = ? and status = ? and ciphertext is ?",
+            )
+            .bind(&input.name)
+            .bind(kind)
+            .bind(&hosts)
+            .bind(&uses)
+            .bind(&injection)
+            .bind(&ciphertext)
+            .bind(&expires_at)
+            .bind(&at)
+            .bind(&secret_id)
+            .bind(&session.id)
+            .bind(&previous.status)
+            .bind(&previous.ciphertext)
+            .execute(app.db.write())
+            .await?
+            .rows_affected();
             if written == 0 {
-                row(&secret_id).await?;
+                row(&app.db, &secret_id).await?;
                 return Err(fail("That secret changed meanwhile; try again"));
             }
         } else {
-            db::connection(APP)?
-                .query(
-                    "insert into session_secrets (id, project_id, session_id, name, kind, purpose, status,
-                     allowed_hosts, uses, injection, ciphertext, expires_at, created_at, updated_at)
-                     values (?, ?, ?, ?, ?, '', 'ready', ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(&secret_id)
-                .bind(&session.project_id)
-                .bind(&session.id)
-                .bind(&input.name)
-                .bind(kind)
-                .bind(&hosts)
-                .bind(&uses)
-                .bind(&injection)
-                .bind(&ciphertext)
-                .bind(&expires_at)
-                .bind(&at)
-                .bind(&at)
-                .statement()
-                .await?;
-        }
-        let secret = self.get(&secret_id).await?;
-        if let Some(process_id) = &session.process_id {
-            SecretSettled {
-                process_id: process_id.clone(),
-                secret_id: secret_id.clone(),
-            }
-            .dispatch()
+            sqlx::query(
+                "insert into session_secrets (id, project_id, session_id, name, kind, purpose, status,
+                 allowed_hosts, uses, injection, ciphertext, expires_at, created_at, updated_at)
+                 values (?, ?, ?, ?, ?, '', 'ready', ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&secret_id)
+            .bind(&session.project_id)
+            .bind(&session.id)
+            .bind(&input.name)
+            .bind(kind)
+            .bind(&hosts)
+            .bind(&uses)
+            .bind(&injection)
+            .bind(&ciphertext)
+            .bind(&expires_at)
+            .bind(&at)
+            .bind(&at)
+            .execute(app.db.write())
             .await?;
+        }
+        let secret = self.get(&app.db, &secret_id).await?;
+        if let Some(process_id) = &session.process_id {
+            events::dispatch(
+                app,
+                SecretSettled {
+                    process_id: process_id.clone(),
+                    secret_id: secret_id.clone(),
+                },
+            )
+            .await;
             let lead = match &previous {
                 Some(previous) if previous.status == "requested" => {
                     format!("The user provided the secret \"{}\".", secret.name)
@@ -441,32 +444,34 @@ impl Secrets {
                 None => format!("The user gave you a secret, \"{}\".", secret.name),
             };
             message_agent(
+                app,
                 process_id,
                 format!("[secrets] {lead} {}", usage(&secret).join(" ")),
             )
             .await;
         }
-        self.changed().await?;
+        changed(app).await;
         Ok(secret)
     }
 
     /// Declining a request or forgetting a secret deletes it. `note` is
     /// passed on to the agent.
-    pub async fn remove(&self, id: &str, note: Option<&str>) -> laravel::Result<()> {
+    pub async fn remove(&self, app: &App, id: &str, note: Option<&str>) -> AppResult<()> {
         // The message depends on what was deleted, so the delete applies
         // only to the row as read; an answer in between reads again.
         let mut attempts = 0;
         let row = loop {
             attempts += 1;
-            let row = row(id).await?;
-            let deleted = db::connection(APP)?
-                .query("delete from session_secrets where id = ? and status = ? and updated_at = ?")
-                .bind(id)
-                .bind(&row.status)
-                .bind(&row.updated_at)
-                .statement()
-                .await?
-                .rows_affected();
+            let row = row(&app.db, id).await?;
+            let deleted = sqlx::query(
+                "delete from session_secrets where id = ? and status = ? and updated_at = ?",
+            )
+            .bind(id)
+            .bind(&row.status)
+            .bind(&row.updated_at)
+            .execute(app.db.write())
+            .await?
+            .rows_affected();
             if deleted == 1 {
                 break row;
             }
@@ -474,13 +479,15 @@ impl Secrets {
                 return Err(fail("That secret changed meanwhile; try again"));
             }
         };
-        if let Some(process_id) = live_process(&row.session_id).await? {
-            SecretSettled {
-                process_id: process_id.clone(),
-                secret_id: id.to_owned(),
-            }
-            .dispatch()
-            .await?;
+        if let Some(process_id) = live_process(&app.db, &row.session_id).await? {
+            events::dispatch(
+                app,
+                SecretSettled {
+                    process_id: process_id.clone(),
+                    secret_id: id.to_owned(),
+                },
+            )
+            .await;
             let lead = if row.status == "requested" {
                 format!(
                     "The user declined your request for the secret \"{}\".",
@@ -496,38 +503,37 @@ impl Secrets {
                 .filter(|note| !note.is_empty())
                 .map(|note| format!(" {note}"))
                 .unwrap_or_default();
-            message_agent(&process_id, format!("[secrets] {lead}{note}")).await;
+            message_agent(app, &process_id, format!("[secrets] {lead}{note}")).await;
         }
-        self.changed().await
+        changed(app).await;
+        Ok(())
     }
 
     /// Deletes secrets past their expiry and tells their agents. `reveal`
     /// refuses an expired value before the sweep reaches it. Ready secrets
     /// without an expiry predate it, so they count as expired.
-    pub async fn expire(&self) -> laravel::Result<()> {
+    pub async fn expire(&self, app: &App) -> AppResult<()> {
         let now = crate::time::now_iso();
-        let candidates: Vec<(String, String, String)> = db::connection(APP_READ)?
-            .query(
-                "select id, session_id, name from session_secrets
-                 where status = 'ready' and (expires_at is null or expires_at <= ?)",
-            )
-            .bind(&now)
-            .select_as::<(String, String, String)>()
-            .await?;
+        let candidates: Vec<(String, String, String)> = sqlx::query_as(
+            "select id, session_id, name from session_secrets
+             where status = 'ready' and (expires_at is null or expires_at <= ?)",
+        )
+        .bind(&now)
+        .fetch_all(app.db.read())
+        .await?;
         // Each delete checks the expiry again, so a value the owner renewed
         // meanwhile stays and its agent isn't told it expired.
         let mut gone = Vec::new();
         for (id, session_id, name) in candidates {
-            let deleted = db::connection(APP)?
-                .query(
-                    "delete from session_secrets
-                     where id = ? and status = 'ready' and (expires_at is null or expires_at <= ?)",
-                )
-                .bind(&id)
-                .bind(&now)
-                .statement()
-                .await?
-                .rows_affected();
+            let deleted = sqlx::query(
+                "delete from session_secrets
+                 where id = ? and status = 'ready' and (expires_at is null or expires_at <= ?)",
+            )
+            .bind(&id)
+            .bind(&now)
+            .execute(app.db.write())
+            .await?
+            .rows_affected();
             if deleted == 1 {
                 gone.push((session_id, name));
             }
@@ -535,10 +541,11 @@ impl Secrets {
         if gone.is_empty() {
             return Ok(());
         }
-        self.changed().await?;
+        changed(app).await;
         for (session_id, name) in gone {
-            if let Some(process_id) = live_process(&session_id).await? {
+            if let Some(process_id) = live_process(&app.db, &session_id).await? {
                 message_agent(
+                    app,
                     &process_id,
                     format!(
                         "[secrets] The secret \"{name}\" expired and no longer works. Ask for it again with secret_request if you still need it."
@@ -553,12 +560,13 @@ impl Secrets {
     /// One field of a ready secret, for a use the owner allowed.
     pub async fn reveal(
         &self,
+        db: &Database,
         session_id: &str,
         name: &str,
         use_: SecretUse,
         field: Option<&str>,
-    ) -> laravel::Result<(SessionSecret, String)> {
-        let row = by_name(session_id, name).await?.ok_or_else(|| {
+    ) -> AppResult<(SessionSecret, String)> {
+        let row = by_name(db, session_id, name).await?.ok_or_else(|| {
             fail(format!(
                 "No secret named \"{name}\" in this session. Ask for it with secret_request."
             ))
@@ -601,14 +609,15 @@ impl Secrets {
     /// `name.field`.
     pub async fn command_value(
         &self,
+        db: &Database,
         session_id: &str,
         reference: &str,
-    ) -> laravel::Result<String> {
+    ) -> AppResult<String> {
         let mut parts = reference.split('.');
         let name = parts.next().unwrap_or_default();
         let field = parts.next();
         Ok(self
-            .reveal(session_id, name, SecretUse::Env, field)
+            .reveal(db, session_id, name, SecretUse::Env, field)
             .await?
             .1)
     }
@@ -616,12 +625,17 @@ impl Secrets {
     /// A fresh proxy URL, by `name` or `name@host`. It goes only into a
     /// command's environment, never to a conversation, where other agents
     /// could read it.
-    pub async fn proxy_url(&self, session_id: &str, reference: &str) -> laravel::Result<String> {
+    pub async fn proxy_url(
+        &self,
+        db: &Database,
+        session_id: &str,
+        reference: &str,
+    ) -> AppResult<String> {
         let mut parts = reference.split('@');
         let name = parts.next().unwrap_or_default();
         let requested = parts.next();
         let (secret, _) = self
-            .reveal(session_id, name, SecretUse::Proxy, None)
+            .reveal(db, session_id, name, SecretUse::Proxy, None)
             .await?;
         let allowed = &secret.allowed_hosts;
         let host = match requested {
@@ -651,31 +665,33 @@ impl Secrets {
     }
 
     /// The proxy's view: a ready secret of a live session that allows it.
-    pub async fn proxy_credential(&self, id: &str) -> laravel::Result<(SessionSecret, String)> {
-        let found: Option<(String, String)> = db::connection(APP_READ)?
-            .query(
-                "select s.session_id, s.name from session_secrets s join sessions x on x.id = s.session_id
-                 where s.id = ? and x.exited_at is null",
-            )
-            .bind(id)
-            .select_one_as::<(String, String)>()
-            .await?;
+    pub async fn proxy_credential(
+        &self,
+        db: &Database,
+        id: &str,
+    ) -> AppResult<(SessionSecret, String)> {
+        let found: Option<(String, String)> = sqlx::query_as(
+            "select s.session_id, s.name from session_secrets s join sessions x on x.id = s.session_id
+             where s.id = ? and x.exited_at is null",
+        )
+        .bind(id)
+        .fetch_optional(db.read())
+        .await?;
         let (session_id, name) =
             found.ok_or_else(|| fail("This secret is gone or its agent has stopped"))?;
-        self.reveal(&session_id, &name, SecretUse::Proxy, None)
+        self.reveal(db, &session_id, &name, SecretUse::Proxy, None)
             .await
     }
 
     /// Every stored value, so transcripts and summaries can mask them. The
     /// history importer reads these fresh for each job: a read that overlaps
     /// a save must not publish an older snapshot for later imports.
-    pub async fn known_values(&self) -> laravel::Result<Vec<String>> {
-        let rows: Vec<(String, Vec<u8>)> = db::connection(APP_READ)?
-            .query(
-                "select id, ciphertext from session_secrets where status = 'ready' and ciphertext is not null",
-            )
-            .select_as::<(String, Vec<u8>)>()
-            .await?;
+    pub async fn known_values(&self, db: &Database) -> AppResult<Vec<String>> {
+        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "select id, ciphertext from session_secrets where status = 'ready' and ciphertext is not null",
+        )
+        .fetch_all(db.read())
+        .await?;
         Ok(known_values_from(&self.vault, rows))
     }
 
@@ -683,32 +699,33 @@ impl Secrets {
     /// admission masks against the vault state it commits beside.
     pub(crate) async fn known_values_in(
         &self,
-        tx: &mut laravel::db::AnyTransaction<'_>,
-    ) -> laravel::Result<Vec<String>> {
-        let rows: Vec<(String, Vec<u8>)> = tx
-            .query(
-                "select id, ciphertext from session_secrets where status = 'ready' and ciphertext is not null",
-            )
-            .select_as::<(String, Vec<u8>)>()
-            .await?;
+        tx: &mut SqliteConnection,
+    ) -> AppResult<Vec<String>> {
+        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "select id, ciphertext from session_secrets where status = 'ready' and ciphertext is not null",
+        )
+        .fetch_all(tx)
+        .await?;
         Ok(known_values_from(&self.vault, rows))
-    }
-
-    async fn changed(&self) -> laravel::Result<()> {
-        DataChanged {
-            topics: vec![ChangeTopic::Secrets],
-        }
-        .dispatch()
-        .await
     }
 
     fn open_values(
         &self,
         record_id: &str,
         sealed: &[u8],
-    ) -> laravel::Result<BTreeMap<String, String>> {
+    ) -> AppResult<BTreeMap<String, String>> {
         open_values(&self.vault, record_id, sealed)
     }
+}
+
+async fn changed(app: &App) {
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: vec![ChangeTopic::Secrets],
+        },
+    )
+    .await;
 }
 
 /// The masking policy shared by the live secret store and the importer: open
@@ -736,7 +753,7 @@ fn open_values(
     vault: &Vault,
     record_id: &str,
     sealed: &[u8],
-) -> laravel::Result<BTreeMap<String, String>> {
+) -> AppResult<BTreeMap<String, String>> {
     let text = vault.open(record_id, sealed).map_err(vault_error)?;
     let parsed: BTreeMap<String, Value> =
         serde_json::from_str(&text).map_err(|_| vault_error(VaultError::Unreadable))?;
@@ -748,11 +765,11 @@ fn open_values(
 
 /// Expires secrets every minute, starting now. A secret expires on time
 /// anyway: `reveal` refuses it before the sweep deletes it.
-pub async fn sweep(secrets: Inject<Secrets>) {
+pub async fn sweep(app: App) {
     let mut every = tokio::time::interval(Duration::from_secs(60));
     loop {
         every.tick().await;
-        if let Err(error) = secrets.expire().await {
+        if let Err(error) = app.secrets.expire(&app).await {
             tracing::warn!(%error, "expiring secrets failed");
         }
     }
@@ -760,17 +777,18 @@ pub async fn sweep(secrets: Inject<Secrets>) {
 
 /// A stopped or closed agent's secret commands end with it, once the change
 /// settles: within a second of a workbench change.
-pub async fn reap_on_change(event: Event<DataChanged>, secrets: Inject<Secrets>) {
+pub async fn reap_on_change(app: &App, event: &DataChanged) {
     if !event.topics.contains(&ChangeTopic::Workbench)
-        || secrets.runner.sessions().is_empty()
-        || secrets.reaping.swap(true, Ordering::AcqRel)
+        || app.secrets.runner.sessions().is_empty()
+        || app.secrets.reaping.swap(true, Ordering::AcqRel)
     {
         return;
     }
-    laravel::task::spawn(async move {
+    let app = app.clone();
+    tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        secrets.reaping.store(false, Ordering::Release);
-        if let Err(error) = secrets.reap().await {
+        app.secrets.reaping.store(false, Ordering::Release);
+        if let Err(error) = app.secrets.reap(&app.db).await {
             tracing::warn!(%error, "ending stopped agents' secret commands failed");
         }
     });
@@ -778,14 +796,14 @@ pub async fn reap_on_change(event: Event<DataChanged>, secrets: Inject<Secrets>)
 
 impl Secrets {
     /// Ends the commands of sessions that are no longer running.
-    pub async fn reap(&self) -> laravel::Result<()> {
+    pub async fn reap(&self, db: &Database) -> AppResult<()> {
         let mut live = Vec::new();
         for session in self.runner.sessions() {
-            let running: Option<i64> = db::connection(APP_READ)?
-                .query("select 1 from sessions where id = ? and exited_at is null")
-                .bind(&session)
-                .scalar()
-                .await?;
+            let running: Option<i64> =
+                sqlx::query_scalar("select 1 from sessions where id = ? and exited_at is null")
+                    .bind(&session)
+                    .fetch_optional(db.read())
+                    .await?;
             if running.is_some() {
                 live.push(session);
             }
@@ -840,7 +858,7 @@ pub fn usage(secret: &SessionSecret) -> Vec<String> {
 }
 
 /// Hostnames, optionally `*.` wildcards or with a port. No schemes or paths.
-pub fn normalise_host(raw: &str) -> laravel::Result<String> {
+pub fn normalise_host(raw: &str) -> AppResult<String> {
     static HOST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:\d{1,5})?$",
@@ -930,13 +948,14 @@ pub struct BrowserFill {
 /// Checks a `browser_fill_secret` call now, so a bad one fails fast, and
 /// again when [`BrowserFill::value`] reads the value.
 pub async fn browser_fill(
+    db: &Database,
     secrets: &Secrets,
     session: &LiveSession,
     secret: &str,
     field: Option<&str>,
-) -> laravel::Result<BrowserFill> {
+) -> AppResult<BrowserFill> {
     let (record, _) = secrets
-        .reveal(&session.id, secret, SecretUse::Browser, field)
+        .reveal(db, &session.id, secret, SecretUse::Browser, field)
         .await?;
     Ok(BrowserFill {
         session_id: session.id.clone(),
@@ -954,9 +973,15 @@ impl BrowserFill {
     /// The value for a page on `page_host`, checked against the secret as
     /// it is now: the owner may have changed its value or its sites since
     /// [`browser_fill`] read it.
-    pub async fn value(&self, secrets: &Secrets, page_host: &str) -> laravel::Result<String> {
+    pub async fn value(
+        &self,
+        db: &Database,
+        secrets: &Secrets,
+        page_host: &str,
+    ) -> AppResult<String> {
         let (current, value) = secrets
             .reveal(
+                db,
                 &self.session_id,
                 &self.secret.name,
                 SecretUse::Browser,
@@ -984,7 +1009,7 @@ impl BrowserFill {
     }
 }
 
-fn check_values(kind: SecretKind, values: &SecretValues) -> laravel::Result<Value> {
+fn check_values(kind: SecretKind, values: &SecretValues) -> AppResult<Value> {
     // Environments and files can't hold NUL characters.
     let has_nul = match values {
         SecretValues::Value(one) => one.value.contains('\0'),
@@ -1008,51 +1033,51 @@ fn check_values(kind: SecretKind, values: &SecretValues) -> laravel::Result<Valu
 }
 
 /// Sends `[secrets] ..` text to an agent, through `notifications::listeners`.
-async fn message_agent(process_id: &str, text: String) {
-    let sent = SecretAgentMessage {
-        process_id: process_id.to_owned(),
-        text,
-    }
-    .dispatch()
+async fn message_agent(app: &App, process_id: &str, text: String) {
+    events::dispatch(
+        app,
+        SecretAgentMessage {
+            process_id: process_id.to_owned(),
+            text,
+        },
+    )
     .await;
-    if let Err(error) = sent {
-        tracing::warn!(%error, "telling an agent about its secret failed");
-    }
 }
 
-async fn live_process(session_id: &str) -> laravel::Result<Option<String>> {
-    Ok(db::connection(APP_READ)?
-        .query("select process_id from sessions where id = ? and exited_at is null")
+async fn live_process(db: &Database, session_id: &str) -> AppResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar::<_, Option<String>>(
+            "select process_id from sessions where id = ? and exited_at is null",
+        )
         .bind(session_id)
-        .scalar::<Option<String>>()
+        .fetch_optional(db.read())
         .await?
-        .flatten())
+        .flatten(),
+    )
 }
 
-async fn row(id: &str) -> laravel::Result<SecretRow> {
-    db::connection(APP_READ)?
-        .query(concat!(
-            "select ",
-            columns!(),
-            " from session_secrets where id = ?"
-        ))
-        .bind(id)
-        .select_one_as::<SecretRow>()
-        .await?
-        .ok_or_else(|| fail("That secret no longer exists"))
+async fn row(db: &Database, id: &str) -> AppResult<SecretRow> {
+    sqlx::query_as(concat!(
+        "select ",
+        columns!(),
+        " from session_secrets where id = ?"
+    ))
+    .bind(id)
+    .fetch_optional(db.read())
+    .await?
+    .ok_or_else(|| fail("That secret no longer exists"))
 }
 
-async fn by_name(session_id: &str, name: &str) -> laravel::Result<Option<SecretRow>> {
-    db::connection(APP_READ)?
-        .query(concat!(
-            "select ",
-            columns!(),
-            " from session_secrets where session_id = ? and name = ?"
-        ))
-        .bind(session_id)
-        .bind(name)
-        .select_one_as::<SecretRow>()
-        .await
+async fn by_name(db: &Database, session_id: &str, name: &str) -> AppResult<Option<SecretRow>> {
+    Ok(sqlx::query_as(concat!(
+        "select ",
+        columns!(),
+        " from session_secrets where session_id = ? and name = ?"
+    ))
+    .bind(session_id)
+    .bind(name)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 fn record(row: &SecretRow) -> SessionSecret {
@@ -1119,11 +1144,11 @@ fn unique<T: PartialEq>(values: impl IntoIterator<Item = T>) -> Vec<T> {
     kept
 }
 
-fn json<T: serde::Serialize + ?Sized>(value: &T) -> laravel::Result<String> {
+fn json<T: serde::Serialize + ?Sized>(value: &T) -> AppResult<String> {
     Ok(serde_json::to_string(value)?)
 }
 
-fn vault_error(error: VaultError) -> laravel::Error {
+fn vault_error(error: VaultError) -> AppError {
     match error {
         VaultError::Io(error) => error.into(),
         other => fail(other.to_string()),
@@ -1131,6 +1156,6 @@ fn vault_error(error: VaultError) -> laravel::Error {
 }
 
 /// A refusal the caller sees as it is.
-pub fn fail(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.into())
+pub fn fail(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }

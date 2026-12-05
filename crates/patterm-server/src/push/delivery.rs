@@ -14,18 +14,15 @@
 
 use std::time::Duration;
 
-use laravel::container::Inject;
-use laravel::event::Event;
 use patterm_protocol::notifications::{
     NotificationChange, NotificationDelivery, NotificationSource, NotificationUrgency,
 };
 
-use super::Push;
-use super::presence::Presence;
+use crate::app::App;
+use crate::error::AppResult;
 use crate::notifications::{NotificationsChanged, TEST_TITLE};
-use crate::socket::Sockets;
 
-pub async fn notification_raised(event: Event<NotificationsChanged>) {
+pub async fn notification_raised(app: &App, event: &NotificationsChanged) {
     let NotificationChange::Raised { notification } = &event.change else {
         return;
     };
@@ -40,16 +37,17 @@ pub async fn notification_raised(event: Event<NotificationsChanged>) {
     } else {
         Duration::from_secs(5)
     };
-    laravel::task::spawn(async move {
+    let app = app.clone();
+    tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        if let Err(error) = deliver(&id).await {
+        if let Err(error) = deliver(&app, &id).await {
             tracing::warn!(notification = %id, %error, "a push failed");
         }
     });
 }
 
-async fn deliver(id: &str) -> laravel::Result<()> {
-    let Some(notification) = crate::notifications::get(id).await? else {
+async fn deliver(app: &App, id: &str) -> AppResult<()> {
+    let Some(notification) = crate::notifications::get(&app.db, id).await? else {
         return Ok(());
     };
     if notification.resolved_at.is_some()
@@ -59,13 +57,8 @@ async fn deliver(id: &str) -> laravel::Result<()> {
     {
         return Ok(());
     }
-    let presence: Inject<Presence> = laravel::resolve().await?;
-    let sockets: Inject<Sockets> = laravel::resolve().await?;
-    if presence.present(&sockets) {
+    if app.presence.present(&app.sockets) {
         return Ok(());
     }
-    laravel::resolve::<Push>()
-        .await?
-        .deliver(&notification)
-        .await
+    app.push.deliver(app, &notification).await
 }

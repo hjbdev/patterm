@@ -5,9 +5,11 @@ use std::path::{Component, Path, PathBuf};
 
 use axum::http::StatusCode;
 
-pub fn home() -> laravel::Result<PathBuf> {
+use crate::error::{AppError, AppResult};
+
+pub fn home() -> AppResult<PathBuf> {
     std::env::home_dir().ok_or_else(|| {
-        laravel::abort_with(
+        AppError::http(
             StatusCode::INTERNAL_SERVER_ERROR,
             "the server has no home folder",
         )
@@ -75,9 +77,9 @@ pub fn natural_order(a: &str, b: &str) -> Ordering {
     }
 }
 
-pub fn utf8(path: &Path) -> laravel::Result<&str> {
+pub fn utf8(path: &Path) -> AppResult<&str> {
     path.to_str().ok_or_else(|| {
-        laravel::abort_with(
+        AppError::http(
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("path is not UTF-8: {}", path.display()),
         )

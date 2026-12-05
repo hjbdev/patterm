@@ -12,19 +12,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use laravel::db;
+use axum::http::StatusCode;
 use patterm_harness::auto_summary::{
     SummaryContext, SummaryMode, SummaryOutput, SummaryRequest, SummaryRunner, SummaryUsage,
 };
 use patterm_history::{SummaryIdentity, SummaryMask};
 use patterm_protocol::auto_summaries::{AutoSummarySettings, SummaryProvider};
+use patterm_protocol::changes::ChangeTopic;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::history::{AutoSummaryHistory, Coverage, SummaryAdmission, SummaryBatch, SummaryTarget};
-use crate::database::{APP, APP_READ};
-use crate::history::{Action, HistoryService};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, ActivityChanged, DataChanged};
+use crate::history::Action;
 use crate::time::now_iso;
 
 const TICK: Duration = Duration::from_secs(1);
@@ -168,7 +172,7 @@ fn stop_pending(pending: &mut Pending) {
 }
 
 /// An enrolled agent and the session that owns its current history.
-#[derive(Debug, db::FromRow)]
+#[derive(Debug, sqlx::FromRow)]
 struct Thread {
     process_id: String,
     project_id: String,
@@ -222,7 +226,7 @@ impl Operation {
 impl AutoSummaries {
     /// Starts the scheduler and the registered OpenCode daemon client. Safe
     /// to call once, after history and agents are available.
-    pub async fn start(self: &Arc<Self>) -> laravel::Result<()> {
+    pub async fn start(&self, app: &App) -> AppResult<()> {
         if self
             .loop_task
             .lock()
@@ -236,16 +240,15 @@ impl AutoSummaries {
             let _ = self.runner.set(SummaryRunner::new(&environment));
         }
         if self.opencode.get().is_none()
-            && let Ok(config) = laravel::resolve::<crate::config::ServerConfig>().await
-            && let Some(daemon) = registered_opencode(&config)
+            && let Some(daemon) = registered_opencode(&app.config)
         {
             let _ = self.opencode.set(daemon);
         }
         *HISTORY_CHANGED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&self.wake));
-        let service = Arc::clone(self);
-        let handle = laravel::task::spawn(async move { service.run().await });
+        let bg_app = app.clone();
+        let handle = tokio::spawn(async move { bg_app.auto_summaries.run(&bg_app).await });
         *self
             .loop_task
             .lock()
@@ -352,7 +355,7 @@ impl AutoSummaries {
         self.state().in_flight
     }
 
-    async fn run(self: Arc<Self>) {
+    async fn run(&self, app: &App) {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -366,7 +369,7 @@ impl AutoSummaries {
                 break;
             }
             if self.due() {
-                self.sweep().await;
+                self.sweep(app).await;
             }
         }
     }
@@ -387,8 +390,8 @@ impl AutoSummaries {
         due
     }
 
-    async fn sweep(self: &Arc<Self>) {
-        let Ok((settings, stamp)) = super::settings_with_stamp().await else {
+    async fn sweep(&self, app: &App) {
+        let Ok((settings, stamp)) = super::settings_with_stamp(&app.db).await else {
             self.defer(Instant::now() + TICK);
             return;
         };
@@ -396,7 +399,7 @@ impl AutoSummaries {
             self.defer(Instant::now() + IDLE_RECOVERY);
             return;
         }
-        let threads = match threads().await {
+        let threads = match threads(&app.db).await {
             Ok(threads) => threads,
             Err(error) => {
                 tracing::debug!(%error, "auto-summary threads could not be read");
@@ -425,11 +428,11 @@ impl AutoSummaries {
                 earliest = earliest.min(at);
                 continue;
             }
-            let Some((batch, coverage)) = self.prepare(&thread).await else {
+            let Some((batch, coverage)) = self.prepare(app, &thread).await else {
                 continue;
             };
             if let Some(coverage) = coverage {
-                self.publish_coverage(&thread.process_id, coverage).await;
+                self.publish_coverage(app, &thread.process_id, coverage).await;
             }
             let Some(batch) = batch else {
                 continue;
@@ -442,7 +445,7 @@ impl AutoSummaries {
                 }
                 Decision::Run => {}
             }
-            self.launch(&thread, batch, settings.clone(), stamp.clone());
+            self.launch(app, &thread, batch, settings.clone(), stamp.clone());
         }
         self.defer(earliest);
     }
@@ -508,18 +511,17 @@ impl AutoSummaries {
         });
     }
 
-    async fn prepare(&self, thread: &Thread) -> Option<(Option<SummaryBatch>, Option<Coverage>)> {
-        let running = laravel::resolve::<HistoryService>()
-            .await
-            .ok()?
-            .get()
-            .ok()?;
-        let secrets = laravel::resolve::<crate::secrets::Secrets>().await.ok()?;
-        let known = secrets.known_values().await.ok()?;
+    async fn prepare(
+        &self,
+        app: &App,
+        thread: &Thread,
+    ) -> Option<(Option<SummaryBatch>, Option<Coverage>)> {
+        let running = app.history.get().ok()?;
+        let known = app.secrets.known_values(&app.db).await.ok()?;
         let mask = SummaryMask::new(&known);
-        let context = context(thread).await.ok()?;
+        let context = context(&app.db, thread).await.ok()?;
         match AutoSummaryHistory::new(&running.history)
-            .prepare_with_coverage(&thread.identity(), context, &mask)
+            .prepare_with_coverage(&app.db, &thread.identity(), context, &mask)
             .await
         {
             Ok(prepared) => Some(prepared),
@@ -533,36 +535,29 @@ impl AutoSummaries {
     /// Publishes a guarded coverage change, such as a rewritten history
     /// marking the cursor stale, without touching the visible recap or
     /// title.
-    async fn publish_coverage(&self, process_id: &str, coverage: Coverage) {
+    async fn publish_coverage(&self, app: &App, process_id: &str, coverage: Coverage) {
         if coverage != Coverage::Stale {
             return;
         }
-        let changed = async {
-            Ok::<_, laravel::Error>(
-                db::connection(APP)?
-                    .query(
-                        "update processes set auto_summary_coverage = ?
-                         where id = ? and auto_summary_coverage is not ?",
-                    )
-                    .bind(coverage.as_str())
-                    .bind(process_id)
-                    .bind(coverage.as_str())
-                    .statement()
-                    .await?
-                    .rows_affected(),
-            )
-        }
-        .await;
+        let changed = sqlx::query(
+            "update processes set auto_summary_coverage = ?
+             where id = ? and auto_summary_coverage is not ?",
+        )
+        .bind(coverage.as_str())
+        .bind(process_id)
+        .bind(coverage.as_str())
+        .execute(app.db.write())
+        .await
+        .map(|done| done.rows_affected());
         match changed {
             Ok(rows) if rows > 0 => {
-                if let Err(error) = (crate::events::DataChanged {
-                    topics: vec![patterm_protocol::changes::ChangeTopic::Workbench],
-                })
-                .dispatch()
-                .await
-                {
-                    tracing::warn!(%error, "a stale summary coverage event failed");
-                }
+                events::dispatch(
+                    app,
+                    DataChanged {
+                        topics: vec![ChangeTopic::Workbench],
+                    },
+                )
+                .await;
             }
             Ok(_) => {}
             Err(error) => tracing::debug!(%error, "summary coverage could not be published"),
@@ -593,7 +588,8 @@ impl AutoSummaries {
     }
 
     fn launch(
-        self: &Arc<Self>,
+        &self,
+        app: &App,
         thread: &Thread,
         batch: SummaryBatch,
         settings: AutoSummarySettings,
@@ -621,17 +617,20 @@ impl AutoSummaries {
             harness: thread.harness.clone(),
             resume_id: thread.resume_id.clone(),
         };
-        let service = Arc::clone(self);
+        let bg_app = app.clone();
         let process_id = thread.process_id.clone();
-        laravel::task::spawn(async move {
-            service
-                .run_job(process_id, target, batch, settings, stamp, cancel)
+        tokio::spawn(async move {
+            bg_app
+                .auto_summaries
+                .run_job(&bg_app, process_id, target, batch, settings, stamp, cancel)
                 .await;
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_job(
-        self: Arc<Self>,
+        &self,
+        app: &App,
         process_id: String,
         target: Target,
         batch: SummaryBatch,
@@ -640,7 +639,7 @@ impl AutoSummaries {
         cancel: Cancel,
     ) {
         let interval = settings.interval_seconds;
-        let result = self.invoke(&settings, &batch, &cancel).await;
+        let result = self.invoke(app, &settings, &batch, &cancel).await;
         let output = match result {
             Ok(output) => output,
             Err(patterm_harness::auto_summary::SummaryError::Cancelled) => {
@@ -658,7 +657,13 @@ impl AutoSummaries {
             self.finish(&process_id, &cancel);
             return;
         }
-        record_usage(Some(&target.project_id), settings.provider, &output.usage).await;
+        record_usage(
+            &app.db,
+            Some(&target.project_id),
+            settings.provider,
+            &output.usage,
+        )
+        .await;
         let result = match output.result {
             Ok(result) => result,
             Err(error) => {
@@ -707,16 +712,10 @@ impl AutoSummaries {
             self.finish(&process_id, &cancel);
             return;
         }
-        let queue = match laravel::resolve::<HistoryService>().await {
-            Ok(history) => match history.get() {
-                Ok(running) => Some(running.queue.clone()),
-                Err(error) => {
-                    tracing::debug!(%error, "auto-summary admission has no history queue");
-                    None
-                }
-            },
+        let queue = match app.history.get() {
+            Ok(running) => Some(running.queue.clone()),
             Err(error) => {
-                tracing::debug!(%error, "auto-summary admission has no history service");
+                tracing::debug!(%error, "auto-summary admission has no history queue");
                 None
             }
         };
@@ -736,6 +735,7 @@ impl AutoSummaries {
 
     async fn invoke(
         &self,
+        app: &App,
         settings: &AutoSummarySettings,
         batch: &SummaryBatch,
         cancel: &Cancel,
@@ -746,7 +746,7 @@ impl AutoSummaries {
                 provider,
             ));
         };
-        let executable = crate::harnesses::executable(super::harness(provider))
+        let executable = crate::harnesses::executable(&app.db, super::harness(provider))
             .await
             .ok()
             .flatten();
@@ -827,7 +827,7 @@ impl AutoSummaries {
     }
 
     /// Runs the Settings test with the setting the panel is about to save.
-    pub async fn test(&self, settings: AutoSummarySettings) -> laravel::Result<()> {
+    pub async fn test(&self, db: &Database, settings: AutoSummarySettings) -> AppResult<()> {
         if self.in_flight() >= JOB_LIMIT {
             return Err(refused(REFUSED_BUSY));
         }
@@ -835,7 +835,7 @@ impl AutoSummaries {
         let Some(runner) = self.runner.get() else {
             return Err(refused(provider_reason(provider)));
         };
-        let executable = crate::harnesses::executable(super::harness(provider)).await?;
+        let executable = crate::harnesses::executable(db, super::harness(provider)).await?;
         let context = SummaryContext::default();
         let stop = self.stop.clone();
         self.begin_test();
@@ -853,19 +853,11 @@ impl AutoSummaries {
             )
             .await;
         self.end_test();
-        let output = result.map_err(|error| {
-            laravel::abort_with(
-                laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-            )
-        })?;
-        record_usage(None, provider, &output.usage).await;
-        let result = output.result.map_err(|error| {
-            laravel::abort_with(
-                laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-            )
-        })?;
+        let output = result.map_err(|error| refused(error.to_string()))?;
+        record_usage(db, None, provider, &output.usage).await;
+        let result = output
+            .result
+            .map_err(|error| refused(error.to_string()))?;
         if result.summary.trim().to_lowercase() != "patterm okay" {
             return Err(refused(
                 "Summariser health check did not return the expected phrase.",
@@ -889,32 +881,32 @@ impl AutoSummaries {
     /// Inspect, rebuild, pause or resume one session's recap.
     pub async fn control(
         &self,
+        app: &App,
         session_id: &str,
         operation: Operation,
         project_id: &str,
-    ) -> laravel::Result<Value> {
-        let thread = control_thread(session_id, project_id).await?;
+    ) -> AppResult<Value> {
+        let thread = control_thread(&app.db, session_id, project_id).await?;
         if operation.changes()
             && let Some(resume_id) = thread.resume_id.as_deref()
         {
-            let latest: Option<String> = db::connection(APP_READ)?
-                .query(
-                    "select id from sessions where project_id = ? and harness = ? and resume_id = ?
-                     order by started_at desc, rowid desc limit 1",
-                )
-                .bind(project_id)
-                .bind(&thread.harness)
-                .bind(resume_id)
-                .scalar()
-                .await?;
+            let latest: Option<String> = sqlx::query_scalar(
+                "select id from sessions where project_id = ? and harness = ? and resume_id = ?
+                 order by started_at desc, rowid desc limit 1",
+            )
+            .bind(project_id)
+            .bind(&thread.harness)
+            .bind(resume_id)
+            .fetch_optional(app.db.read())
+            .await?;
             if latest.as_deref() != Some(session_id) {
                 return Err(refused(
                     "Open the latest resumed session to change its summary.",
                 ));
             }
         }
-        let running = laravel::resolve::<HistoryService>()
-            .await?
+        let running = app
+            .history
             .get()
             .map_err(|_| refused("Imported conversation history is not ready yet."))?;
         let summary = AutoSummaryHistory::new(&running.history);
@@ -929,23 +921,22 @@ impl AutoSummaries {
         match operation {
             Operation::Inspect => {}
             Operation::Rebuild => {
-                if !super::settings().await?.enabled {
+                if !super::settings(&app.db).await?.enabled {
                     return Err(refused("Enable auto-summaries before rebuilding."));
                 }
-                summary.rebuild(&identity).await?;
-                db::connection(APP)?
-                    .query("insert or ignore into auto_summary_enrollments values (?)")
+                summary.rebuild(&app.db, &identity).await?;
+                sqlx::query("insert or ignore into auto_summary_enrollments values (?)")
                     .bind(&thread.process_id)
-                    .statement()
+                    .execute(app.db.write())
                     .await?;
             }
             Operation::Resume => {
-                if !super::settings().await?.enabled {
+                if !super::settings(&app.db).await?.enabled {
                     return Err(refused("Enable auto-summaries before resuming."));
                 }
-                summary.resume(&identity).await?;
+                summary.resume(&app.db, &identity).await?;
             }
-            Operation::Cancel => summary.cancel(&identity).await?,
+            Operation::Cancel => summary.cancel(&app.db, &identity).await?,
         }
         if operation.changes() && !self.cancel_thread(&thread.process_id) {
             // The control changed what the scheduler should do even when no
@@ -955,21 +946,20 @@ impl AutoSummaries {
 
         let mut snapshot = summary.snapshot().await?;
         let state = snapshot
-            .state(&identity, &source)
+            .state(&app.db, &identity, &source)
             .await?
             .ok_or_else(|| refused("Imported conversation history is not ready yet."))?;
         drop(snapshot);
         let coverage = Coverage::of(&source, &state);
-        db::connection(APP)?
-            .query(
-                "update processes set auto_summary_coverage = ?
-                 where id = ? and auto_summary_coverage is not ?",
-            )
-            .bind(coverage.as_str())
-            .bind(&thread.process_id)
-            .bind(coverage.as_str())
-            .statement()
-            .await?;
+        sqlx::query(
+            "update processes set auto_summary_coverage = ?
+             where id = ? and auto_summary_coverage is not ?",
+        )
+        .bind(coverage.as_str())
+        .bind(&thread.process_id)
+        .bind(coverage.as_str())
+        .execute(app.db.write())
+        .await?;
         Ok(json!({
             "coverage": coverage.as_str(),
             "totalMessages": source.message_count,
@@ -977,7 +967,7 @@ impl AutoSummaries {
             "estimatedCalls": ((source.total_bytes + 5999) / 6000).max((source.message_count + 63) / 64),
             "rebuilding": state.rebuild_end.is_some(),
             "paused": state.paused,
-            "enabled": super::settings().await?.enabled,
+            "enabled": super::settings(&app.db).await?.enabled,
         }))
     }
 }
@@ -1008,8 +998,7 @@ pub fn history_changed() {
 }
 
 /// An activity change can end a turn or leave an agent waiting on the owner.
-#[laravel::event::listener]
-pub async fn activity_changed(event: laravel::event::Event<crate::events::ActivityChanged>) {
+pub async fn activity_changed(app: &App, event: &ActivityChanged) {
     let waiting = matches!(event.activity.as_str(), "permission" | "question");
     if !matches!(
         event.previous.as_str(),
@@ -1018,16 +1007,14 @@ pub async fn activity_changed(event: laravel::event::Event<crate::events::Activi
     {
         return;
     }
-    if let Ok(service) = laravel::resolve::<AutoSummaries>().await {
-        if waiting {
-            // The owner must answer before this thread can be summarised.
-            // Cancel now rather than waiting for the next sweep, which may
-            // be at its job limit or not due.
-            service.cancel_thread(&event.process_id);
-        } else {
-            // Moving off a request lets the thread be prepared again.
-            service.touch(&event.process_id);
-        }
+    if waiting {
+        // The owner must answer before this thread can be summarised.
+        // Cancel now rather than waiting for the next sweep, which may
+        // be at its job limit or not due.
+        app.auto_summaries.cancel_thread(&event.process_id);
+    } else {
+        // Moving off a request lets the thread be prepared again.
+        app.auto_summaries.touch(&event.process_id);
     }
 }
 
@@ -1042,44 +1029,41 @@ fn self_in_flight_job(state: &State, process_id: &str) -> bool {
         .is_some_and(|pending| pending.cancel.is_some())
 }
 
-async fn threads() -> laravel::Result<Vec<Thread>> {
-    db::connection(APP_READ)?
-        .query(
-            "select p.id as process_id, p.project_id, p.name, p.activity, p.auto_summary,
-               s.id as session_id, s.harness, s.resume_id, s.display_name, s.auto_title, s.last_title
-             from auto_summary_enrollments e
-             join processes p on p.id = e.process_id
-             join sessions s on s.id = (select id from sessions where process_id = p.id
-                                         order by started_at desc, rowid desc limit 1)
-             where p.parent_process_id is null and p.kind = 'agent' and p.status != 'closed'
-               and not exists (select 1 from sessions newer
-                 where s.resume_id is not null and newer.resume_id = s.resume_id
-                   and newer.project_id = s.project_id and newer.harness = s.harness
-                   and (newer.started_at > s.started_at
-                     or (newer.started_at = s.started_at and newer.rowid > s.rowid)))",
-        )
-        .select_as::<Thread>()
-        .await
+async fn threads(db: &Database) -> AppResult<Vec<Thread>> {
+    Ok(sqlx::query_as(
+        "select p.id as process_id, p.project_id, p.name, p.activity, p.auto_summary,
+           s.id as session_id, s.harness, s.resume_id, s.display_name, s.auto_title, s.last_title
+         from auto_summary_enrollments e
+         join processes p on p.id = e.process_id
+         join sessions s on s.id = (select id from sessions where process_id = p.id
+                                     order by started_at desc, rowid desc limit 1)
+         where p.parent_process_id is null and p.kind = 'agent' and p.status != 'closed'
+           and not exists (select 1 from sessions newer
+             where s.resume_id is not null and newer.resume_id = s.resume_id
+               and newer.project_id = s.project_id and newer.harness = s.harness
+               and (newer.started_at > s.started_at
+                 or (newer.started_at = s.started_at and newer.rowid > s.rowid)))",
+    )
+    .fetch_all(db.read())
+    .await?)
 }
 
-async fn context(thread: &Thread) -> laravel::Result<SummaryContext> {
-    let references: Vec<(Option<String>, Option<String>)> = db::connection(APP_READ)?
-        .query(
-            "select r.title, r.identifier from session_references sr
-             join external_references r on r.id = sr.reference_id
-             where sr.session_id = ? order by r.created_at limit 5",
-        )
-        .bind(&thread.session_id)
-        .select_as::<(Option<String>, Option<String>)>()
-        .await?;
-    let todos: Vec<(String, String)> = db::connection(APP_READ)?
-        .query(
-            "select t.title, t.status from todo_assignments a join todos t on t.id = a.todo_id
-             where a.session_id = ? order by t.created_at limit 5",
-        )
-        .bind(&thread.session_id)
-        .select_as::<(String, String)>()
-        .await?;
+async fn context(db: &Database, thread: &Thread) -> AppResult<SummaryContext> {
+    let references: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        "select r.title, r.identifier from session_references sr
+         join external_references r on r.id = sr.reference_id
+         where sr.session_id = ? order by r.created_at limit 5",
+    )
+    .bind(&thread.session_id)
+    .fetch_all(db.read())
+    .await?;
+    let todos: Vec<(String, String)> = sqlx::query_as(
+        "select t.title, t.status from todo_assignments a join todos t on t.id = a.todo_id
+         where a.session_id = ? order by t.created_at limit 5",
+    )
+    .bind(&thread.session_id)
+    .fetch_all(db.read())
+    .await?;
     let references = references
         .into_iter()
         .map(|(title, identifier)| {
@@ -1131,32 +1115,41 @@ async fn context(thread: &Thread) -> laravel::Result<SummaryContext> {
     })
 }
 
-async fn control_thread(session_id: &str, project_id: &str) -> laravel::Result<Thread> {
-    db::connection(APP_READ)?
-        .query(
-            "select p.id as process_id, p.project_id, p.name, p.activity, p.auto_summary,
-               s.id as session_id, s.harness, s.resume_id, s.display_name, s.auto_title, s.last_title
-             from sessions s join processes p on p.id = s.process_id
-             where s.id = ? and s.project_id = ? and p.project_id = ?
-               and p.kind = 'agent' and p.parent_process_id is null and p.status != 'closed'",
-        )
-        .bind(session_id)
-        .bind(project_id)
-        .bind(project_id)
-        .select_one_as::<Thread>()
-        .await?
-        .ok_or_else(|| refused("Summary session not found."))
+async fn control_thread(
+    db: &Database,
+    session_id: &str,
+    project_id: &str,
+) -> AppResult<Thread> {
+    sqlx::query_as(
+        "select p.id as process_id, p.project_id, p.name, p.activity, p.auto_summary,
+           s.id as session_id, s.harness, s.resume_id, s.display_name, s.auto_title, s.last_title
+         from sessions s join processes p on p.id = s.process_id
+         where s.id = ? and s.project_id = ? and p.project_id = ?
+           and p.kind = 'agent' and p.parent_process_id is null and p.status != 'closed'",
+    )
+    .bind(session_id)
+    .bind(project_id)
+    .bind(project_id)
+    .fetch_optional(db.read())
+    .await?
+    .ok_or_else(|| refused("Summary session not found."))
 }
 
-async fn record_usage(project_id: Option<&str>, provider: SummaryProvider, usage: &[SummaryUsage]) {
+async fn record_usage(
+    db: &Database,
+    project_id: Option<&str>,
+    provider: SummaryProvider,
+    usage: &[SummaryUsage],
+) {
     if usage.is_empty() {
         return;
     }
     let provider = provider.as_str();
     let occurred_at = now_iso();
-    let recorded = db::transaction(async |tx| {
+    let recorded: AppResult<()> = async {
+        let mut tx = db.begin().await?;
         for entry in usage {
-            tx.query(
+            sqlx::query(
                 "insert into auto_summary_usage
                    (project_id, provider, model, occurred_at, input_tokens, cache_read_tokens,
                     cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens,
@@ -1174,11 +1167,12 @@ async fn record_usage(project_id: Option<&str>, provider: SummaryProvider, usage
             .bind(entry.output_tokens)
             .bind(entry.reasoning_tokens)
             .bind(entry.reported_cost)
-            .statement()
+            .execute(&mut *tx)
             .await?;
         }
+        tx.commit().await?;
         Ok(())
-    })
+    }
     .await;
     if let Err(error) = recorded {
         tracing::warn!(%error, "auto-summary token usage could not be recorded");
@@ -1215,9 +1209,6 @@ fn provider_reason(provider: SummaryProvider) -> String {
     )
 }
 
-fn refused(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(
-        laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
-        message.into(),
-    )
+fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }

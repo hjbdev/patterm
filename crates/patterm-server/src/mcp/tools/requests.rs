@@ -5,15 +5,13 @@
 //! Field comments here are `//`, not `///`: the TypeScript schemas had no
 //! field descriptions, and doc comments would become them.
 
-use std::sync::Arc;
-
-use laravel::db;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::agents::requests::{DirectReply, ParentReply, ParentRequests};
-use crate::database::APP_READ;
+use crate::agents::requests::{DirectReply, ParentReply};
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::mcp::{Availability, Call, Caller, Registry, refused};
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
@@ -103,7 +101,7 @@ struct Answer(#[schemars(length(max = 10000))] String);
 fn answers(
     decision_is_answer: bool,
     answers: Option<Vec<Vec<Answer>>>,
-) -> laravel::Result<Option<Vec<Vec<String>>>> {
+) -> AppResult<Option<Vec<Vec<String>>>> {
     if decision_is_answer != answers.is_some() {
         return Err(refused("Provide answers only with decision \"answer\""));
     }
@@ -115,7 +113,7 @@ fn answers(
     }))
 }
 
-async fn parent_request_reply(call: Call, args: ParentRequestReply) -> laravel::Result<Value> {
+async fn parent_request_reply(call: Call, args: ParentRequestReply) -> AppResult<Value> {
     if call.caller.process_id.is_none() {
         return Err(refused(
             "Request review requires an authenticated local agent",
@@ -135,13 +133,13 @@ async fn parent_request_reply(call: Call, args: ParentRequestReply) -> laravel::
             answers: answers.unwrap_or_default(),
         },
     };
-    let requests: Arc<ParentRequests> = laravel::resolve::<ParentRequests>().await?.into();
-    requests
-        .reply(&call.caller.session_id, &args.offer_id, reply)
+    call.app
+        .parent_requests
+        .reply(&call.app, &call.caller.session_id, &args.offer_id, reply)
         .await
 }
 
-async fn agent_request_reply(call: Call, args: AgentRequestReply) -> laravel::Result<Value> {
+async fn agent_request_reply(call: Call, args: AgentRequestReply) -> AppResult<Value> {
     let caller = &call.caller;
     let Some(bot_process_id) = caller.process_id.clone() else {
         return Err(refused(
@@ -163,7 +161,7 @@ async fn agent_request_reply(call: Call, args: AgentRequestReply) -> laravel::Re
     } else {
         caller.bot_id.clone()
     };
-    if !handles_requests(bot_id.as_deref()).await? {
+    if !handles_requests(&call.app.db, bot_id.as_deref()).await? {
         return Err(refused(
             "The user hasn't let this bot answer agents' requests. They can turn it on in Settings › Bots; until then, leave requests for the user.",
         ));
@@ -174,15 +172,14 @@ async fn agent_request_reply(call: Call, args: AgentRequestReply) -> laravel::Re
         (AgentDecision::Reject, _) => DirectReply::Reject,
         (AgentDecision::Answer, answers) => DirectReply::Answer(answers.unwrap_or_default()),
     };
-    let process_id = caller.process_for(&args.process_id).await?;
-    let project: Option<String> = db::connection(APP_READ)?
-        .query(
-            "select processes.project_id from processes join projects on projects.id = processes.project_id
-             where processes.id = ? and projects.kind in ('workspace', 'personal')",
-        )
-        .bind(&process_id)
-        .scalar()
-        .await?;
+    let process_id = caller.process_for(&call.app.db, &args.process_id).await?;
+    let project: Option<String> = sqlx::query_scalar(
+        "select processes.project_id from processes join projects on projects.id = processes.project_id
+         where processes.id = ? and projects.kind in ('workspace', 'personal')",
+    )
+    .bind(&process_id)
+    .fetch_optional(call.app.db.read())
+    .await?;
     // Never another bot's own thread: only agents in user projects.
     let Some(project_id) = project else {
         return Err(refused(
@@ -194,9 +191,16 @@ async fn agent_request_reply(call: Call, args: AgentRequestReply) -> laravel::Re
         DirectReply::Reject => "reject",
         DirectReply::Answer(_) => "answer",
     };
-    let requests: Arc<ParentRequests> = laravel::resolve::<ParentRequests>().await?.into();
-    let (status, kind) = requests
-        .overseer_reply(&process_id, &args.request_id, reply, &bot_process_id)
+    let (status, kind) = call
+        .app
+        .parent_requests
+        .overseer_reply(
+            &call.app,
+            &process_id,
+            &args.request_id,
+            reply,
+            &bot_process_id,
+        )
         .await?;
     TimelineEvent {
         event_type: "agent.request_answered_by_bot",
@@ -215,18 +219,18 @@ async fn agent_request_reply(call: Call, args: AgentRequestReply) -> laravel::Re
             "decision": decision,
         }),
     }
-    .append()
+    .append(&call.app.db)
     .await?;
     Ok(json!({ "status": status, "kind": kind.as_str() }))
 }
 
 /// Whether the owner lets a bot answer agents' requests waiting for them:
 /// the bot is enabled and its `requests` setting is on.
-async fn handles_requests(bot_id: Option<&str>) -> laravel::Result<bool> {
+async fn handles_requests(db: &Database, bot_id: Option<&str>) -> AppResult<bool> {
     let Some(bot_id) = bot_id else {
         return Ok(false);
     };
-    Ok(crate::bots::settings::bot(bot_id)
+    Ok(crate::bots::settings::bot(db, bot_id)
         .await?
         .is_some_and(|bot| bot.enabled && bot.requests))
 }

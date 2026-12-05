@@ -1,11 +1,12 @@
 //! `/api/projects/{project}/history` and `/api/history`: the history
 //! browser's reads, and resuming an imported conversation as a live agent.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use laravel::http::Json;
-use laravel::routing::{Params, Router};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use patterm_history::{
     ConversationList, ConversationPage, ConversationSearch, Families, FamiliesQuery, FamilySearch,
     GetQuery, ListQuery, MediaData, MediaList, Provider, ResumedConversation,
@@ -17,27 +18,26 @@ use patterm_protocol::history::{
 use regex::Regex;
 
 use super::{ApiJson, ApiQuery};
-use crate::history::{HistoryService, Running, sources};
+use crate::app::App;
+use crate::error::{AppError, AppResult};
+use crate::history::sources;
 
-pub fn routes(route: &mut Router) {
-    route.get("/projects/{project}/history", list);
-    route.get("/projects/{project}/history/families", families);
-    route.get("/projects/{project}/history/search", search);
-    route.get("/projects/{project}/media", media);
-    route.get("/projects/{project}/media/{sha256}", media_data);
-    route.get("/history/conversations/{conversation}", conversation);
-    route.post("/history/resume", resume);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/projects/{project}/history", get(list))
+        .route("/api/projects/{project}/history/families", get(families))
+        .route("/api/projects/{project}/history/search", get(search))
+        .route("/api/projects/{project}/media", get(media))
+        .route("/api/projects/{project}/media/{sha256}", get(media_data))
+        .route("/api/history/conversations/{conversation}", get(conversation))
+        .route("/api/history/resume", post(resume))
 }
 
 static SHA256: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("^[0-9a-f]{64}$").expect("a valid pattern"));
 
-async fn running() -> laravel::Result<Arc<Running>> {
-    laravel::resolve::<HistoryService>().await?.get()
-}
-
-fn failed(error: patterm_history::Error) -> laravel::Error {
-    laravel::Error::msg(error.to_string())
+fn failed(error: patterm_history::Error) -> AppError {
+    AppError::msg(error.to_string())
 }
 
 fn provider(provider: Option<HistoryProvider>) -> Option<Provider> {
@@ -55,12 +55,13 @@ fn limit(asked: Option<u32>, default: u32, max: u32) -> i64 {
 }
 
 async fn list(
-    Params(project_id): Params<String>,
+    State(app): State<App>,
+    Path(project_id): Path<String>,
     ApiQuery(query): ApiQuery<HistoryListQuery>,
-) -> laravel::Result<Json<ConversationList>> {
-    let history = running().await?;
+) -> AppResult<Json<ConversationList>> {
+    let history = app.history.get()?;
     let sessions = if query.resumable {
-        sources::session_states(&project_id).await?
+        sources::session_states(&app.db, &project_id).await?
     } else {
         Vec::new()
     };
@@ -87,10 +88,11 @@ async fn list(
 /// them once sessions record their native conversations (M4); until then
 /// only the threads CLIs record themselves nest.
 async fn families(
-    Params(project_id): Params<String>,
+    State(app): State<App>,
+    Path(project_id): Path<String>,
     ApiQuery(query): ApiQuery<HistoryFamiliesQuery>,
-) -> laravel::Result<Json<Families>> {
-    let history = running().await?;
+) -> AppResult<Json<Families>> {
+    let history = app.history.get()?;
     let families = history
         .history
         .reader()
@@ -109,22 +111,23 @@ async fn families(
 }
 
 async fn search(
-    Params(project_id): Params<String>,
+    State(app): State<App>,
+    Path(project_id): Path<String>,
     ApiQuery(query): ApiQuery<HistorySearchQuery>,
-) -> laravel::Result<Json<FamilySearch>> {
+) -> AppResult<Json<FamilySearch>> {
     if query.query.is_empty() {
-        return Err(laravel::abort_with(
+        return Err(AppError::http(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "query must not be empty".to_owned(),
+            "query must not be empty",
         ));
     }
-    let history = running().await?;
+    let history = app.history.get()?;
     let sessions = if query.resumable {
-        sources::session_states(&project_id).await?
+        sources::session_states(&app.db, &project_id).await?
     } else {
         Vec::new()
     };
-    let semantic = history.semantic.query(&query.query).await;
+    let semantic = history.semantic.query(&app.db, &query.query).await;
     let found = history
         .history
         .reader()
@@ -151,25 +154,32 @@ async fn search(
 
 /// Continues an imported conversation as a top-level agent, replacing an
 /// empty one when the client names it.
-async fn resume(ApiJson(input): ApiJson<HistoryResume>) -> laravel::Result<Json<HistoryResumed>> {
-    let resumed = crate::agents::resume::resume(crate::agents::resume::Conversation {
-        conversation_id: input.conversation_id,
-        project_id: input.project_id,
-        actor_id: None,
-        parent_process_id: None,
-        name: None,
-        initial_prompt: None,
-        replace_process_id: input.replace_process_id,
-    })
+async fn resume(
+    State(app): State<App>,
+    ApiJson(input): ApiJson<HistoryResume>,
+) -> AppResult<Json<HistoryResumed>> {
+    let resumed = crate::agents::resume::resume(
+        &app,
+        crate::agents::resume::Conversation {
+            conversation_id: input.conversation_id,
+            project_id: input.project_id,
+            actor_id: None,
+            parent_process_id: None,
+            name: None,
+            initial_prompt: None,
+            replace_process_id: input.replace_process_id,
+        },
+    )
     .await?;
     Ok(Json(resumed))
 }
 
 async fn conversation(
-    Params(conversation_id): Params<String>,
+    State(app): State<App>,
+    Path(conversation_id): Path<String>,
     ApiQuery(query): ApiQuery<HistoryPageQuery>,
-) -> laravel::Result<Json<ConversationPage>> {
-    let history = running().await?;
+) -> AppResult<Json<ConversationPage>> {
+    let history = app.history.get()?;
     let page = history
         .history
         .reader()
@@ -187,13 +197,14 @@ async fn conversation(
 /// A session's images include those of the conversation it resumes, once
 /// sessions record it (M4).
 async fn media(
-    Params(project_id): Params<String>,
+    State(app): State<App>,
+    Path(project_id): Path<String>,
     ApiQuery(query): ApiQuery<MediaQuery>,
-) -> laravel::Result<Json<MediaList>> {
-    let history = running().await?;
+) -> AppResult<Json<MediaList>> {
+    let history = app.history.get()?;
     let resumed = match &query.session_id {
         Some(session_id) => ResumedConversation {
-            provider: sources::session_harness(&project_id, session_id).await?,
+            provider: sources::session_harness(&app.db, &project_id, session_id).await?,
             resume_id: None,
         },
         None => ResumedConversation::default(),
@@ -217,18 +228,14 @@ async fn media(
 }
 
 async fn media_data(
-    Params((project_id, sha256)): Params<(String, String)>,
-) -> laravel::Result<Json<MediaData>> {
-    let gone = || {
-        laravel::abort_with(
-            StatusCode::NOT_FOUND,
-            "This image is no longer stored".to_owned(),
-        )
-    };
+    State(app): State<App>,
+    Path((project_id, sha256)): Path<(String, String)>,
+) -> AppResult<Json<MediaData>> {
+    let gone = || AppError::http(StatusCode::NOT_FOUND, "This image is no longer stored");
     if !SHA256.is_match(&sha256) {
         return Err(gone());
     }
-    let history = running().await?;
+    let history = app.history.get()?;
     history
         .history
         .reader()

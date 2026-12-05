@@ -6,7 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::diffs::Diffs;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::mcp::{Call, Registry};
 use crate::session_worktrees;
 use crate::timeline::{Actor, ActorKind};
@@ -212,34 +213,40 @@ fn agent(call: &Call) -> Actor {
 
 /// The worktree's result, with whether it was linked to the caller's session.
 async fn linked(
+    db: &Database,
     call: &Call,
     project_id: &str,
     created: impl serde::Serialize,
     worktree_id: &str,
-) -> laravel::Result<Value> {
+) -> AppResult<Value> {
     let mut result = serde_json::to_value(created)?;
     if !call.caller.has_workspace_scope()
         && let Value::Object(fields) = &mut result
-        && let Value::Object(link) =
-            session_worktrees::link_agent_worktree(&call.caller.session_id, project_id, worktree_id)
-                .await?
+        && let Value::Object(link) = session_worktrees::link_agent_worktree(
+            db,
+            &call.caller.session_id,
+            project_id,
+            worktree_id,
+        )
+        .await?
     {
         fields.extend(link);
     }
     Ok(result)
 }
 
-async fn project(call: &Call, project_id: &str) -> laravel::Result<String> {
+async fn project(call: &Call, project_id: &str) -> AppResult<String> {
     Ok(call
         .caller
-        .project_for(Some(project_id))
+        .project_for(&call.app.db, Some(project_id))
         .await?
         .unwrap_or_else(|| project_id.to_owned()))
 }
 
-async fn create(call: Call, args: Create) -> laravel::Result<Value> {
+async fn create(call: Call, args: Create) -> AppResult<Value> {
     let project_id = project(&call, &args.project_id).await?;
     let created = worktrees::create(
+        &call.app,
         &project_id,
         CreateWorktree {
             name: args.name,
@@ -252,12 +259,13 @@ async fn create(call: Call, args: Create) -> laravel::Result<Value> {
     )
     .await?;
     let id = created.worktree.id.clone();
-    linked(&call, &project_id, created, &id).await
+    linked(&call.app.db, &call, &project_id, created, &id).await
 }
 
-async fn link(call: Call, args: Link) -> laravel::Result<Value> {
+async fn link(call: Call, args: Link) -> AppResult<Value> {
     let project_id = project(&call, &args.project_id).await?;
     let created = worktrees::link(
+        &call.app,
         &project_id,
         LinkWorktree {
             worktree_path: args.worktree_path,
@@ -268,47 +276,54 @@ async fn link(call: Call, args: Link) -> laravel::Result<Value> {
     )
     .await?;
     let id = created.worktree.id.clone();
-    linked(&call, &project_id, created, &id).await
+    linked(&call.app.db, &call, &project_id, created, &id).await
 }
 
-async fn list(call: Call, args: List) -> laravel::Result<WorktreeList> {
-    let rows = match call.caller.project_for(args.project_id.as_deref()).await? {
-        Some(project_id) => worktrees::list(&project_id).await?,
-        None => worktrees::list_all().await?,
+async fn list(call: Call, args: List) -> AppResult<WorktreeList> {
+    let rows = match call
+        .caller
+        .project_for(&call.app.db, args.project_id.as_deref())
+        .await?
+    {
+        Some(project_id) => worktrees::list(&call.app.db, &project_id).await?,
+        None => worktrees::list_all(&call.app.db).await?,
     };
     Ok(WorktreeList {
         worktrees: rows.into_iter().map(Into::into).collect(),
     })
 }
 
-async fn abandon(call: Call, args: Abandon) -> laravel::Result<Value> {
-    let worktree_id = call.caller.worktree_for(&args.worktree_id).await?;
+async fn abandon(call: Call, args: Abandon) -> AppResult<Value> {
+    let worktree_id = call.caller.worktree_for(&call.app.db, &args.worktree_id).await?;
     Ok(serde_json::to_value(
-        worktrees::abandon(&worktree_id, &agent(&call)).await?,
+        worktrees::abandon(&call.app, &worktree_id, &agent(&call)).await?,
     )?)
 }
 
-async fn worktree(call: &Call, worktree_id: Option<&str>) -> laravel::Result<String> {
+async fn worktree(call: &Call, worktree_id: Option<&str>) -> AppResult<String> {
     match worktree_id {
-        Some(worktree_id) => call.caller.worktree_for(worktree_id).await,
-        None => session_worktrees::default_worktree_id(Some(&call.caller.session_id)).await,
+        Some(worktree_id) => call.caller.worktree_for(&call.app.db, worktree_id).await,
+        None => session_worktrees::default_worktree_id(&call.app.db, Some(&call.caller.session_id))
+            .await,
     }
 }
 
-async fn diff_current(call: Call, args: Current) -> laravel::Result<Value> {
+async fn diff_current(call: Call, args: Current) -> AppResult<Value> {
     let worktree_id = worktree(&call, args.worktree_id.as_deref()).await?;
-    let diffs = laravel::resolve::<Diffs>().await?;
     Ok(serde_json::to_value(
-        diffs.current(&worktree_id, args.scope.into()).await?,
+        call.app
+            .diffs
+            .current(&call.app.db, &worktree_id, args.scope.into())
+            .await?,
     )?)
 }
 
-async fn diff_file(call: Call, args: File) -> laravel::Result<Value> {
+async fn diff_file(call: Call, args: File) -> AppResult<Value> {
     let worktree_id = worktree(&call, args.worktree_id.as_deref()).await?;
-    let diffs = laravel::resolve::<Diffs>().await?;
     Ok(serde_json::to_value(
-        diffs
-            .file(&worktree_id, args.scope.into(), &args.path)
+        call.app
+            .diffs
+            .file(&call.app.db, &worktree_id, args.scope.into(), &args.path)
             .await?,
     )?)
 }

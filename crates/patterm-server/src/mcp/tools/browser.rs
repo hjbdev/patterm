@@ -12,9 +12,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::browser::Browsers;
+use crate::error::AppResult;
 use crate::mcp::{Call, Registry, refused};
-use crate::secrets::{self, Secrets};
+use crate::secrets;
 
 /// What agents read about their browser, in `help` and inline.
 pub const BROWSER_INSTRUCTIONS: &[&str] = &[
@@ -86,22 +86,24 @@ struct FillArgs {
 
 /// The calling agent's session and process: only a running agent has a
 /// browser.
-fn agent(call: &Call) -> laravel::Result<(&str, &str)> {
+fn agent(call: &Call) -> AppResult<(&str, &str)> {
     match call.caller.process_id.as_deref() {
         Some(process_id) => Ok((&call.caller.session_id, process_id)),
         None => Err(refused("Only a running agent has a browser")),
     }
 }
 
-async fn open(call: Call, _args: NoArgs) -> laravel::Result<Value> {
+async fn open(call: Call, _args: NoArgs) -> AppResult<Value> {
     let (session_id, process_id) = agent(&call)?;
-    let browsers = laravel::resolve::<Browsers>().await?;
     Ok(serde_json::to_value(
-        browsers.open(session_id, process_id).await?,
+        call.app
+            .browsers
+            .open(&call.app, session_id, process_id)
+            .await?,
     )?)
 }
 
-async fn request_help(call: Call, args: HelpArgs) -> laravel::Result<Value> {
+async fn request_help(call: Call, args: HelpArgs) -> AppResult<Value> {
     let reason = secrets::js_trim(&args.reason);
     if reason.is_empty() {
         return Err(refused(
@@ -109,9 +111,9 @@ async fn request_help(call: Call, args: HelpArgs) -> laravel::Result<Value> {
         ));
     }
     let (session_id, process_id) = agent(&call)?;
-    let browsers = laravel::resolve::<Browsers>().await?;
-    browsers
-        .request_help(session_id, process_id, reason)
+    call.app
+        .browsers
+        .request_help(&call.app, session_id, process_id, reason)
         .await?;
     Ok(json!({
         "ok": true,
@@ -119,24 +121,29 @@ async fn request_help(call: Call, args: HelpArgs) -> laravel::Result<Value> {
     }))
 }
 
-async fn fill_secret(call: Call, args: FillArgs) -> laravel::Result<Value> {
-    let secrets = laravel::resolve::<Secrets>().await?;
-    let session = secrets.live_session(&call.caller.session_id).await?;
+async fn fill_secret(call: Call, args: FillArgs) -> AppResult<Value> {
+    let session = call
+        .app
+        .secrets
+        .live_session(&call.app.db, &call.caller.session_id)
+        .await?;
     let field = args.field.map(|field| match field {
         Field::Value => "value",
         Field::Username => "username",
         Field::Password => "password",
     });
     // Checked now so a bad call fails fast, and again as the value is typed.
-    let fill = secrets::browser_fill(&secrets, &session, &args.secret, field).await?;
-    let browsers = laravel::resolve::<Browsers>().await?;
-    let (target_id, host) = browsers
+    let fill = secrets::browser_fill(&call.app.db, &call.app.secrets, &session, &args.secret, field)
+        .await?;
+    let (target_id, host) = call
+        .app
+        .browsers
         .fill_secret(
+            &call.app,
             &session.id,
             args.target_id.as_deref(),
             &args.selector,
             &fill,
-            &secrets,
         )
         .await?;
     Ok(json!({

@@ -6,13 +6,15 @@
 use std::collections::{BTreeMap, HashSet};
 
 use axum::http::StatusCode;
-use laravel::db;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::tab_layouts::{SaveTabLayout, StoredTabLayout, TabFolder};
+use sqlx::SqliteConnection;
 
-use crate::database::{APP, APP_READ};
-use crate::events::DataChanged;
-use crate::mcp::refused;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
+use crate::settings;
 
 const KEY: &str = "ui.tab_layouts.v1";
 const FOLDER_LIMIT: usize = 50;
@@ -21,72 +23,67 @@ const KEY_LIMIT: usize = 4000;
 type Layouts = BTreeMap<String, StoredTabLayout>;
 
 /// The scope's layout, or an empty one at revision 0.
-pub async fn get(scope: &str) -> laravel::Result<StoredTabLayout> {
+pub async fn get(db: &Database, scope: &str) -> AppResult<StoredTabLayout> {
     check_scope(scope)?;
-    Ok(read().await?.remove(scope).unwrap_or_default())
+    Ok(parse_layouts(settings::read_raw(db, KEY).await?)
+        .remove(scope)
+        .unwrap_or_default())
 }
 
 /// Saves `layout` over the revision it names, normalised.
-pub async fn save(scope: &str, layout: SaveTabLayout) -> laravel::Result<StoredTabLayout> {
+pub async fn save(app: &App, scope: &str, layout: SaveTabLayout) -> AppResult<StoredTabLayout> {
     check_scope(scope)?;
     let layout = check(layout)?;
-    let saved = db::transaction(async |_| {
-        let mut layouts = read().await?;
-        let current = layouts.get(scope).map_or(0, |stored| stored.revision);
-        if current != layout.base_revision {
-            return Err(laravel::abort_with(
-                StatusCode::CONFLICT,
-                "The tab layout changed elsewhere. Try again.",
-            ));
-        }
-        let saved = normalise(current + 1, layout);
-        layouts.insert(scope.to_owned(), saved.clone());
-        db::connection(APP)?
-            .query(
-                "insert into settings (key, value, updated_at) values (?, ?, ?)
-                 on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at",
-            )
-            .bind(KEY)
-            .bind(serde_json::to_string(&layouts)?)
-            .bind(crate::time::now_iso())
-            .statement()
-            .await?;
-        Ok(saved)
-    })
-    .await?;
-    DataChanged {
-        topics: vec![ChangeTopic::Layout],
+    let mut tx = app.db.begin().await?;
+    let mut layouts = read_in(&mut tx).await?;
+    let current = layouts.get(scope).map_or(0, |stored| stored.revision);
+    if current != layout.base_revision {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            "The tab layout changed elsewhere. Try again.",
+        ));
     }
-    .dispatch()
-    .await?;
+    let saved = normalise(current + 1, layout);
+    layouts.insert(scope.to_owned(), saved.clone());
+    settings::write_raw_in(&mut tx, KEY, &serde_json::to_string(&layouts)?).await?;
+    tx.commit().await?;
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: vec![ChangeTopic::Layout],
+        },
+    )
+    .await;
     Ok(saved)
 }
 
 /// Every scope's layout. An unreadable list reads as none saved, as in
 /// TypeScript.
-async fn read() -> laravel::Result<Layouts> {
-    let stored: Option<String> = db::connection(APP_READ)?
-        .query("select value from settings where key = ?")
-        .bind(KEY)
-        .scalar()
-        .await?;
-    Ok(stored.map_or_else(Layouts::new, |json| {
+async fn read_in(tx: &mut SqliteConnection) -> AppResult<Layouts> {
+    Ok(parse_layouts(settings::read_raw_in(tx, KEY).await?))
+}
+
+fn parse_layouts(stored: Option<String>) -> Layouts {
+    stored.map_or_else(Layouts::new, |json| {
         serde_json::from_str(&json).unwrap_or_else(|error| {
             tracing::warn!(key = KEY, %error, "the saved tab layouts no longer read; using none");
             Layouts::new()
         })
-    }))
+    })
 }
 
-fn invalid(field: &str, problem: &str) -> laravel::Error {
-    refused(format!("invalid tab layout: {field} {problem}"))
+fn invalid(field: &str, problem: &str) -> AppError {
+    AppError::http(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!("invalid tab layout: {field} {problem}"),
+    )
 }
 
-fn check_scope(scope: &str) -> laravel::Result<()> {
+fn check_scope(scope: &str) -> AppResult<()> {
     length("scope", scope, 1, 200)
 }
 
-fn length(field: &str, value: &str, min: usize, max: usize) -> laravel::Result<()> {
+fn length(field: &str, value: &str, min: usize, max: usize) -> AppResult<()> {
     // JavaScript's length: UTF-16 code units.
     let count = value.encode_utf16().count();
     if count < min {
@@ -104,7 +101,7 @@ fn length(field: &str, value: &str, min: usize, max: usize) -> laravel::Result<(
 /// TypeScript's schema: tab keys of 1 to 400 characters, at most 4000 in
 /// the order and 50 folders, folder IDs of 1 to 64 letters, digits, `_` or
 /// `-`, and trimmed names of 1 to 60 characters.
-fn check(mut layout: SaveTabLayout) -> laravel::Result<SaveTabLayout> {
+fn check(mut layout: SaveTabLayout) -> AppResult<SaveTabLayout> {
     if layout.base_revision < 0 {
         return Err(invalid("base_revision", "must be at least 0"));
     }

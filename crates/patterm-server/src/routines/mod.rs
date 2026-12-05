@@ -13,9 +13,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
-use laravel::container::Inject;
-use laravel::db::{self, AnyTransaction};
-use laravel::http::StatusCode;
+use axum::http::StatusCode;
+use jiff::Timestamp;
 use patterm_protocol::bots::BotPurview;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{AgentCapabilities, HarnessId};
@@ -26,12 +25,14 @@ use patterm_protocol::routines::{
 };
 use regex::Regex;
 use serde_json::json;
+use sqlx::SqliteConnection;
 use tokio::sync::{Notify, OwnedRwLockReadGuard, RwLock};
 use tokio::time::Instant;
 
-use crate::agent_messages::AgentMessages;
-use crate::database::{APP, APP_READ};
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 use crate::mcp::callers::is_user_project;
 use crate::memory::{ASSISTANT_BOT_ID, ASSISTANT_PROJECT_ID};
 use crate::notifications::{self, Dedupe, Raise};
@@ -86,12 +87,24 @@ pub enum Problem {
     },
     Refused(String),
     Missing(String),
-    Failed(laravel::Error),
+    Failed(AppError),
 }
 
-impl From<laravel::Error> for Problem {
-    fn from(error: laravel::Error) -> Self {
+impl From<AppError> for Problem {
+    fn from(error: AppError) -> Self {
         Self::Failed(error)
+    }
+}
+
+impl From<sqlx::Error> for Problem {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl From<serde_json::Error> for Problem {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Failed(error.into())
     }
 }
 
@@ -104,7 +117,7 @@ impl Problem {
     }
 
     /// As an MCP tool reports it: a field as zod's issues named it.
-    pub fn for_tool(self, tool: &str) -> laravel::Error {
+    pub fn for_tool(self, tool: &str) -> AppError {
         match self {
             Self::Invalid { field, problem } => {
                 crate::mcp::refused(format!("invalid arguments for {tool}: {field} {problem}"))
@@ -115,16 +128,14 @@ impl Problem {
     }
 
     /// As the client API answers it.
-    pub fn for_http(self) -> laravel::Error {
+    pub fn for_http(self) -> AppError {
         match self {
-            Self::Invalid { field, problem } => laravel::abort_with(
+            Self::Invalid { field, problem } => AppError::http(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!("{field} {problem}"),
             ),
-            Self::Refused(message) => {
-                laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message)
-            }
-            Self::Missing(message) => laravel::abort_with(StatusCode::NOT_FOUND, message),
+            Self::Refused(message) => AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message),
+            Self::Missing(message) => AppError::http(StatusCode::NOT_FOUND, message),
             Self::Failed(error) => error,
         }
     }
@@ -162,10 +173,9 @@ struct Notice {
 }
 
 impl Notice {
-    async fn raise(self) -> laravel::Result<()> {
-        let messages = laravel::resolve::<AgentMessages>().await?;
+    async fn raise(self, app: &App) -> AppResult<()> {
         notifications::raise(
-            &messages,
+            app,
             Raise {
                 process_id: self.process_id.as_deref(),
                 project_id: self.project_id.as_deref(),
@@ -213,7 +223,7 @@ enum Written {
     Full,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Deleted {
     id: String,
     name: String,
@@ -232,7 +242,7 @@ pub struct Reported {
     pub detail: &'static str,
 }
 
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 struct RoutineRow {
     id: String,
     project_id: Option<String>,
@@ -267,7 +277,7 @@ impl RoutineRow {
     }
 }
 
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 struct RunRow {
     id: String,
     routine_id: String,
@@ -287,7 +297,7 @@ struct RunRow {
     project_id: Option<String>,
 }
 
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 struct PriorRun {
     scheduled_for: String,
     started_at: Option<String>,
@@ -419,19 +429,19 @@ impl Routines {
 
     /// Fires routines as they fall due and sweeps finished runs each
     /// minute. Runs for the server's life; nothing happens until
-    /// [`Routines::activate`].
-    pub async fn run(routines: Inject<Self>) {
+    /// [`Routines::ready`].
+    pub async fn run(app: App) {
         let mut next_sweep = Instant::now();
         loop {
-            let active = routines.is_open();
+            let active = app.routines.is_open();
             let next = if active {
                 if Instant::now() >= next_sweep {
-                    if let Err(error) = routines.sweep().await {
+                    if let Err(error) = app.routines.sweep(&app).await {
                         tracing::warn!(%error, "sweeping routine runs failed");
                     }
                     next_sweep = Instant::now() + MAX_TIMER;
                 }
-                let delay = match Self::tick(&routines).await {
+                let delay = match Self::tick(&app).await {
                     Ok(delay) => delay,
                     Err(error) => {
                         tracing::warn!(%error, "checking routines failed");
@@ -445,46 +455,48 @@ impl Routines {
             match next {
                 Some(at) => {
                     tokio::select! {
-                        () = routines.wake.notified() => {}
+                        () = app.routines.wake.notified() => {}
                         () = tokio::time::sleep_until(at) => {}
                     }
                 }
-                None => routines.wake.notified().await,
+                None => app.routines.wake.notified().await,
             }
         }
     }
 
-    pub async fn list(&self, project_id: Option<&str>) -> Outcome<Vec<RoutineRecord>> {
-        let connection = db::connection(APP_READ)?;
+    pub async fn list(&self, db: &Database, project_id: Option<&str>) -> Outcome<Vec<RoutineRecord>> {
         let rows: Vec<RoutineRow> = match project_id {
             Some(project_id) => {
-                connection
-                    .query(routine_select!(
-                        "where routines.project_id = ? order by routines.created_at asc"
-                    ))
-                    .bind(project_id)
-                    .select_as()
-                    .await?
+                sqlx::query_as(routine_select!(
+                    "where routines.project_id = ? order by routines.created_at asc"
+                ))
+                .bind(project_id)
+                .fetch_all(db.read())
+                .await?
             }
             None => {
-                connection
-                    .query(routine_select!("order by routines.created_at asc"))
-                    .select_as()
+                sqlx::query_as(routine_select!("order by routines.created_at asc"))
+                    .fetch_all(db.read())
                     .await?
             }
         };
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
-            records.push(record(row).await?);
+            records.push(record(db, row).await?);
         }
         Ok(records)
     }
 
-    pub async fn get(&self, routine_id: &str) -> Outcome<RoutineRecord> {
-        Ok(record(row(routine_id).await?).await?)
+    pub async fn get(&self, db: &Database, routine_id: &str) -> Outcome<RoutineRecord> {
+        Ok(record(db, row(db, routine_id).await?).await?)
     }
 
-    pub async fn create(&self, changes: RoutineChanges, actor: &Actor) -> Outcome<RoutineRecord> {
+    pub async fn create(
+        &self,
+        app: &App,
+        changes: RoutineChanges,
+        actor: &Actor,
+    ) -> Outcome<RoutineRecord> {
         let input = Fields::read(changes)?;
         let name = input
             .name
@@ -497,6 +509,7 @@ impl Routines {
         let run_at = input.run_at.flatten();
         let worktree_id = input.worktree_id.flatten();
         let launch = validate_launch(
+            &app.db,
             harness.as_str(),
             LaunchSettings {
                 preset: input.preset.flatten(),
@@ -506,9 +519,10 @@ impl Routines {
             },
         )
         .await?;
-        validate_project(project_id.as_deref()).await?;
-        validate_worktree(worktree_id.as_deref(), project_id.as_deref()).await?;
+        validate_project(&app.db, project_id.as_deref()).await?;
+        validate_worktree(&app.db, worktree_id.as_deref(), project_id.as_deref()).await?;
         let delivery_bot_id = validate_delivery(
+            &app.db,
             delivery,
             input.delivery_bot_id.flatten(),
             project_id.as_deref(),
@@ -520,7 +534,7 @@ impl Routines {
         // A pending one-off counts toward its project's limit; a paused one
         // doesn't.
         let counts_once = run_at.is_some() && enabled;
-        let id = format!("routine_{}", laravel::str::uuid());
+        let id = format!("routine_{}", uuid::Uuid::new_v4());
         let at = crate::time::now_iso();
         let timezone = input.timezone.unwrap_or_else(schedule::default_zone);
         // A one-off's time is its run_at in the routine's zone, for display.
@@ -556,49 +570,43 @@ impl Routines {
             ),
         };
         let prompt = input.prompt.unwrap_or_default();
-        let admitted = db::connection(APP)?
-            .transaction(async |tx| {
-                if counts_once && !once_has_room(tx, project_id.as_deref(), None).await? {
-                    return Ok(false);
-                }
-                tx.query(
-                "insert into routines
-                 (id, project_id, name, enabled, days, time, timezone, prompt, harness, preset, model, reasoning, service_tier, delivery, delivery_bot_id,
-                  created_by_type, created_by_id, created_by_remote_name, created_by_remote_process_id, next_run_at, run_at, worktree_id, created_at, updated_at)
-                 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&id)
-            .bind(project_id.as_deref())
-            .bind(&name)
-            .bind(i64::from(enabled))
-            .bind(days_json(&days))
-            .bind(&time)
-            .bind(&timezone)
-            .bind(&prompt)
-            .bind(harness.as_str())
-            .bind(launch.preset.as_deref())
-            .bind(launch.model.as_deref())
-            .bind(launch.reasoning.as_deref())
-            .bind(launch.service_tier.as_deref())
-            .bind(delivery.as_str())
-            .bind(delivery_bot_id.as_deref())
-            .bind(created_by_type)
-            .bind(created_by_id)
-            .bind(remote_name)
-            .bind(remote_process_id)
-            .bind(next.and_then(schedule::iso))
-            .bind(run_at.as_deref())
-            .bind(worktree_id.as_deref())
-            .bind(&at)
-            .bind(&at)
-            .statement()
-            .await?;
-                Ok(true)
-            })
-            .await?;
-        if !admitted {
+        let mut tx = app.db.begin().await?;
+        if counts_once && !once_has_room(&mut tx, project_id.as_deref(), None).await? {
             return Err(once_full());
         }
+        sqlx::query(
+            "insert into routines
+             (id, project_id, name, enabled, days, time, timezone, prompt, harness, preset, model, reasoning, service_tier, delivery, delivery_bot_id,
+              created_by_type, created_by_id, created_by_remote_name, created_by_remote_process_id, next_run_at, run_at, worktree_id, created_at, updated_at)
+             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(project_id.as_deref())
+        .bind(&name)
+        .bind(i64::from(enabled))
+        .bind(days_json(&days))
+        .bind(&time)
+        .bind(&timezone)
+        .bind(&prompt)
+        .bind(harness.as_str())
+        .bind(launch.preset.as_deref())
+        .bind(launch.model.as_deref())
+        .bind(launch.reasoning.as_deref())
+        .bind(launch.service_tier.as_deref())
+        .bind(delivery.as_str())
+        .bind(delivery_bot_id.as_deref())
+        .bind(created_by_type)
+        .bind(created_by_id)
+        .bind(remote_name)
+        .bind(remote_process_id)
+        .bind(next.and_then(schedule::iso))
+        .bind(run_at.as_deref())
+        .bind(worktree_id.as_deref())
+        .bind(&at)
+        .bind(&at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         let timeline_actor = TimelineActor {
             kind: if matches!(actor, Actor::User) {
                 ActorKind::User
@@ -615,10 +623,10 @@ impl Routines {
             actor: &timeline_actor,
             metadata: json!({ "routine_id": id, "name": name }),
         }
-        .append()
+        .append(&app.db)
         .await?;
-        self.changed(false).await?;
-        self.get(&id).await
+        self.changed(app, false).await;
+        self.get(&app.db, &id).await
     }
 
     /// Applies `changes` to a routine `within` reaches. The write lands
@@ -627,15 +635,16 @@ impl Routines {
     /// edit is applied again to what's there now.
     pub async fn update(
         &self,
+        app: &App,
         routine_id: &str,
         changes: RoutineChanges,
         within: Within<'_>,
     ) -> Outcome<RoutineRecord> {
         let input = Fields::read(changes)?;
         for _ in 0..UPDATE_ATTEMPTS {
-            if let Some(written) = self.update_once(routine_id, &input, within).await? {
-                self.changed(false).await?;
-                return Ok(record(written).await?);
+            if let Some(written) = self.update_once(&app.db, routine_id, &input, within).await? {
+                self.changed(app, false).await;
+                return Ok(record(&app.db, written).await?);
             }
         }
         Err(Problem::Refused(
@@ -647,11 +656,12 @@ impl Routines {
     /// or `None` when it changed after it was read.
     async fn update_once(
         &self,
+        db: &Database,
         routine_id: &str,
         input: &Fields,
         within: Within<'_>,
     ) -> Outcome<Option<RoutineRow>> {
-        let current = row(routine_id).await?;
+        let current = row(db, routine_id).await?;
         if !within.allows(current.project_id.as_deref()) {
             return Err(Problem::Refused(OUT_OF_SCOPE.to_owned()));
         }
@@ -699,6 +709,7 @@ impl Routines {
             None => kept.clone(),
         };
         let launch = validate_launch(
+            db,
             &harness,
             LaunchSettings {
                 preset: pick(&input.preset, &current.preset),
@@ -708,13 +719,13 @@ impl Routines {
             },
         )
         .await?;
-        validate_project(project_id.as_deref()).await?;
-        validate_worktree(worktree_id.as_deref(), project_id.as_deref()).await?;
+        validate_project(db, project_id.as_deref()).await?;
+        validate_worktree(db, worktree_id.as_deref(), project_id.as_deref()).await?;
         let delivery_touched = input.delivery.is_some()
             || input.delivery_bot_id.is_some()
             || input.project_id.is_some();
         let delivery_bot_id = if delivery_touched {
-            validate_delivery(delivery, delivery_bot_id, project_id.as_deref()).await?
+            validate_delivery(db, delivery, delivery_bot_id, project_id.as_deref()).await?
         } else {
             delivery_bot_id
         };
@@ -751,56 +762,57 @@ impl Routines {
         };
         // Read back in the same write, so the caller gets the routine as
         // written and checked, not as a later change left it.
-        let written = db::connection(APP)?
-            .transaction(async |tx| {
-                if counts_once
-                    && !once_has_room(tx, project_id.as_deref(), Some(&current.id)).await?
-                {
-                    return Ok(Written::Full);
-                }
-                let changed = tx
-                    .query(
-                        "update routines set name = ?, enabled = ?, project_id = ?, days = ?, time = ?, timezone = ?, prompt = ?, harness = ?,
-                         preset = ?, model = ?, reasoning = ?, service_tier = ?, delivery = ?, delivery_bot_id = ?, next_run_at = ?, run_at = ?, worktree_id = ?, updated_at = ?
-                         where id = ? and updated_at = ? and enabled = ? and next_run_at is ? and project_id is ?",
-                    )
-                    .bind(input.name.as_deref().unwrap_or(&current.name))
-                    .bind(i64::from(enabled))
-                    .bind(project_id.as_deref())
-                    .bind(days_json(&days))
-                    .bind(&time)
-                    .bind(&timezone)
-                    .bind(input.prompt.as_deref().unwrap_or(&current.prompt))
-                    .bind(&harness)
-                    .bind(launch.preset.as_deref())
-                    .bind(launch.model.as_deref())
-                    .bind(launch.reasoning.as_deref())
-                    .bind(launch.service_tier.as_deref())
-                    .bind(delivery.as_str())
-                    .bind(delivery_bot_id.as_deref())
-                    .bind(next.as_deref())
-                    .bind(run_at.as_deref())
-                    .bind(worktree_id.as_deref())
-                    .bind(crate::time::now_iso())
-                    .bind(&current.id)
-                    .bind(&current.updated_at)
-                    .bind(current.enabled)
-                    .bind(current.next_run_at.as_deref())
-                    .bind(current.project_id.as_deref())
-                    .statement()
-                    .await?
-                    .rows_affected();
-                if changed != 1 {
-                    return Ok(Written::Changed);
-                }
-                Ok(tx
-                    .query(routine_select!("where routines.id = ?"))
-                    .bind(&current.id)
-                    .select_one_as::<RoutineRow>()
-                    .await?
-                    .map_or(Written::Changed, |row| Written::Row(Box::new(row))))
-            })
-            .await?;
+        let mut tx = db.begin().await?;
+        let written = if counts_once
+            && !once_has_room(&mut tx, project_id.as_deref(), Some(&current.id)).await?
+        {
+            Written::Full
+        } else {
+            let changed = sqlx::query(
+                "update routines set name = ?, enabled = ?, project_id = ?, days = ?, time = ?, timezone = ?, prompt = ?, harness = ?,
+                 preset = ?, model = ?, reasoning = ?, service_tier = ?, delivery = ?, delivery_bot_id = ?, next_run_at = ?, run_at = ?, worktree_id = ?, updated_at = ?
+                 where id = ? and updated_at = ? and enabled = ? and next_run_at is ? and project_id is ?",
+            )
+            .bind(input.name.as_deref().unwrap_or(&current.name))
+            .bind(i64::from(enabled))
+            .bind(project_id.as_deref())
+            .bind(days_json(&days))
+            .bind(&time)
+            .bind(&timezone)
+            .bind(input.prompt.as_deref().unwrap_or(&current.prompt))
+            .bind(&harness)
+            .bind(launch.preset.as_deref())
+            .bind(launch.model.as_deref())
+            .bind(launch.reasoning.as_deref())
+            .bind(launch.service_tier.as_deref())
+            .bind(delivery.as_str())
+            .bind(delivery_bot_id.as_deref())
+            .bind(next.as_deref())
+            .bind(run_at.as_deref())
+            .bind(worktree_id.as_deref())
+            .bind(crate::time::now_iso())
+            .bind(&current.id)
+            .bind(&current.updated_at)
+            .bind(current.enabled)
+            .bind(current.next_run_at.as_deref())
+            .bind(current.project_id.as_deref())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if changed != 1 {
+                Written::Changed
+            } else {
+                let row: Option<RoutineRow> =
+                    sqlx::query_as(routine_select!("where routines.id = ?"))
+                        .bind(&current.id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                row.map_or(Written::Changed, |row| Written::Row(Box::new(row)))
+            }
+        };
+        if matches!(written, Written::Row(_)) {
+            tx.commit().await?;
+        }
         match written {
             Written::Row(row) => Ok(Some(*row)),
             Written::Changed => Ok(None),
@@ -812,36 +824,34 @@ impl Routines {
     /// the project they ran in, so a project's caller can't delete a
     /// routine that ran elsewhere before it moved: that would erase another
     /// project's history.
-    pub async fn delete(&self, routine_id: &str, within: Within<'_>) -> Outcome<()> {
+    pub async fn delete(&self, app: &App, routine_id: &str, within: Within<'_>) -> Outcome<()> {
         let (workspace, own) = within.bounds();
         // The scope and the runs are checked by the delete itself, so a
         // routine moved out of reach, or a run added, after it was read is
         // left alone.
-        let Some(current) = db::connection(APP)?
-            .query(
-                "delete from routines where id = ? and (? or (project_id = ? and not exists
-                   (select 1 from routine_runs where routine_runs.routine_id = routines.id
-                      and routine_runs.project_id is not routines.project_id)))
-                 returning id, name, project_id",
-            )
-            .bind(routine_id)
-            .bind(workspace)
-            .bind(own)
-            .select_one_as::<Deleted>()
-            .await?
+        let Some(current) = sqlx::query_as::<_, Deleted>(
+            "delete from routines where id = ? and (? or (project_id = ? and not exists
+               (select 1 from routine_runs where routine_runs.routine_id = routines.id
+                  and routine_runs.project_id is not routines.project_id)))
+             returning id, name, project_id",
+        )
+        .bind(routine_id)
+        .bind(workspace)
+        .bind(own)
+        .fetch_optional(app.db.write())
+        .await?
         else {
-            let current = row(routine_id).await?;
+            let current = row(&app.db, routine_id).await?;
             if !within.allows(current.project_id.as_deref()) {
                 return Err(Problem::Refused(OUT_OF_SCOPE.to_owned()));
             }
-            let elsewhere: Option<i64> = db::connection(APP_READ)?
-                .query(
-                    "select 1 from routine_runs where routine_id = ? and project_id is not ? limit 1",
-                )
-                .bind(routine_id)
-                .bind(current.project_id.as_deref())
-                .scalar()
-                .await?;
+            let elsewhere: Option<i64> = sqlx::query_scalar(
+                "select 1 from routine_runs where routine_id = ? and project_id is not ? limit 1",
+            )
+            .bind(routine_id)
+            .bind(current.project_id.as_deref())
+            .fetch_optional(app.db.read())
+            .await?;
             return Err(Problem::Refused(if elsewhere.is_some() {
                 "This routine has runs from another project, which deleting it would erase; the owner or the assistant can delete it".to_owned()
             } else {
@@ -856,23 +866,27 @@ impl Routines {
             actor: &TimelineActor::user(),
             metadata: json!({ "routine_id": current.id, "name": current.name }),
         }
-        .append()
+        .append(&app.db)
         .await?;
-        self.changed(false).await?;
+        self.changed(app, false).await;
         Ok(())
     }
 
     /// A routine's runs, newest first.
-    pub async fn runs(&self, routine_id: &str, limit: i64) -> Outcome<Vec<RoutineRunRecord>> {
-        row(routine_id).await?;
-        let rows: Vec<RunRow> = db::connection(APP_READ)?
-            .query(run_select!(
-                "where routine_runs.routine_id = ? order by routine_runs.scheduled_for desc limit ?"
-            ))
-            .bind(routine_id)
-            .bind(limit)
-            .select_as()
-            .await?;
+    pub async fn runs(
+        &self,
+        db: &Database,
+        routine_id: &str,
+        limit: i64,
+    ) -> Outcome<Vec<RoutineRunRecord>> {
+        row(db, routine_id).await?;
+        let rows: Vec<RunRow> = sqlx::query_as(run_select!(
+            "where routine_runs.routine_id = ? order by routine_runs.scheduled_for desc limit ?"
+        ))
+        .bind(routine_id)
+        .bind(limit)
+        .fetch_all(db.read())
+        .await?;
         Ok(rows.into_iter().map(run_record).collect())
     }
 
@@ -880,6 +894,7 @@ impl Routines {
     /// Skipped runs are left out.
     pub async fn reports(
         &self,
+        db: &Database,
         limit: i64,
         offset: i64,
         routine_id: Option<&str>,
@@ -887,28 +902,26 @@ impl Routines {
     ) -> Outcome<Vec<RoutineRunRecord>> {
         // Newest by the time the page shows, so a catch-up run that reports
         // now is listed now.
-        let rows: Vec<RunRow> = db::connection(APP_READ)?
-            .query(run_select!(
-                "where routine_runs.status != 'skipped'
-                   and (?1 is null or routine_runs.routine_id = ?1)
-                   and (?2 is null or routine_runs.project_id = ?2)
-                 order by coalesce(routine_runs.reported_at, routine_runs.finished_at, routine_runs.started_at, routine_runs.scheduled_for) desc, routine_runs.id desc
-                 limit ?3 offset ?4"
-            ))
-            .bind(routine_id)
-            .bind(project_id)
-            .bind(limit)
-            .bind(offset)
-            .select_as()
-            .await?;
+        let rows: Vec<RunRow> = sqlx::query_as(run_select!(
+            "where routine_runs.status != 'skipped'
+               and (?1 is null or routine_runs.routine_id = ?1)
+               and (?2 is null or routine_runs.project_id = ?2)
+             order by coalesce(routine_runs.reported_at, routine_runs.finished_at, routine_runs.started_at, routine_runs.scheduled_for) desc, routine_runs.id desc
+             limit ?3 offset ?4"
+        ))
+        .bind(routine_id)
+        .bind(project_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(db.read())
+        .await?;
         Ok(rows.into_iter().map(run_record).collect())
     }
 
-    pub async fn get_run(&self, run_id: &str) -> Outcome<RoutineRunRecord> {
-        db::connection(APP_READ)?
-            .query(run_select!("where routine_runs.id = ?"))
+    pub async fn get_run(&self, db: &Database, run_id: &str) -> Outcome<RoutineRunRecord> {
+        sqlx::query_as::<_, RunRow>(run_select!("where routine_runs.id = ?"))
             .bind(run_id)
-            .select_one_as::<RunRow>()
+            .fetch_optional(db.read())
             .await?
             .map(run_record)
             .ok_or_else(|| Problem::Missing("routine run not found".to_owned()))
@@ -918,45 +931,50 @@ impl Routines {
     /// schedule, and waits for its agent to start or fail to. The run is
     /// admitted and started in a task of the service's own, so a caller
     /// that goes away can't leave it half done.
-    pub async fn run_now(&self, routine_id: &str, within: Within<'_>) -> Outcome<RoutineRunRecord> {
-        let routines = laravel::resolve::<Self>().await?;
+    pub async fn run_now(
+        &self,
+        app: &App,
+        routine_id: &str,
+        within: Within<'_>,
+    ) -> Outcome<RoutineRunRecord> {
+        let spawn_app = app.clone();
         let routine_id = routine_id.to_owned();
         let within = match within {
             Within::Workspace => None,
             Within::Project(own) => Some(own.to_owned()),
         };
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        laravel::task::spawn(async move {
+        tokio::spawn(async move {
             let within = within.as_deref().map_or(Within::Workspace, Within::Project);
             // The caller may have gone; the run is settled either way.
             sender
-                .send(Self::start_now(&routines, &routine_id, within).await)
+                .send(Self::start_now(&spawn_app, &routine_id, within).await)
                 .ok();
         });
         let run_id = receiver.await.map_err(|_| {
-            Problem::Failed(laravel::abort_with(
+            Problem::Failed(AppError::http(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the routine's run ended before its agent started",
             ))
         })??;
-        self.get_run(&run_id).await
+        self.get_run(&app.db, &run_id).await
     }
 
     /// [`Routines::run_now`]'s task: the run's ID once its agent has
     /// started or the run has failed.
-    async fn start_now(routines: &Self, routine_id: &str, within: Within<'_>) -> Outcome<String> {
-        let Some(gate) = routines.open().await else {
+    async fn start_now(app: &App, routine_id: &str, within: Within<'_>) -> Outcome<String> {
+        let Some(gate) = app.routines.open().await else {
             return Err(Problem::Refused(
                 "Routines can't start runs while the server starts up or quits; try again shortly"
                     .to_owned(),
             ));
         };
-        let Some(firing) = Firing::take(&routines.firing, routine_id) else {
+        let Some(firing) = Firing::take(&app.routines.firing, routine_id) else {
             return Err(Problem::Refused(
                 "This routine is already starting a run".to_owned(),
             ));
         };
-        let admitted = match routines.admit(routine_id, Trigger::Now { within }).await? {
+        let admitted = match app.routines.admit(app, routine_id, Trigger::Now { within }).await? {
             Admission::Gone | Admission::NotDue => {
                 return Err(Problem::Missing(format!("unknown routine: {routine_id}")));
             }
@@ -965,7 +983,7 @@ impl Routines {
         };
         let run_id = admitted.run_id.clone();
         if admitted.running {
-            routines.start_admitted(*admitted).await?;
+            app.routines.start_admitted(app, *admitted).await?;
         }
         drop((firing, gate));
         Ok(run_id)
@@ -976,12 +994,13 @@ impl Routines {
     /// `report_to_parent` calls this first.
     pub async fn report(
         &self,
+        app: &App,
         process_id: &str,
         status: RoutineReportStatus,
         title: Option<&str>,
         body: &str,
-    ) -> laravel::Result<Option<Reported>> {
-        #[derive(db::FromRow)]
+    ) -> AppResult<Option<Reported>> {
+        #[derive(sqlx::FromRow)]
         struct Reporting {
             id: String,
             routine_id: String,
@@ -990,16 +1009,15 @@ impl Routines {
             delivery_bot_id: Option<String>,
             project_id: Option<String>,
         }
-        let Some(run) = db::connection(APP_READ)?
-            .query(
-                "select routine_runs.id, routine_runs.routine_id, routines.name, routines.delivery, routines.delivery_bot_id, routine_runs.project_id
-                 from routine_runs join routines on routines.id = routine_runs.routine_id
-                 where routine_runs.process_id = ? and routine_runs.status in ('running', 'reported')
-                 order by routine_runs.created_at desc limit 1",
-            )
-            .bind(process_id)
-            .select_one_as::<Reporting>()
-            .await?
+        let Some(run) = sqlx::query_as::<_, Reporting>(
+            "select routine_runs.id, routine_runs.routine_id, routines.name, routines.delivery, routines.delivery_bot_id, routine_runs.project_id
+             from routine_runs join routines on routines.id = routine_runs.routine_id
+             where routine_runs.process_id = ? and routine_runs.status in ('running', 'reported')
+             order by routine_runs.created_at desc limit 1",
+        )
+        .bind(process_id)
+        .fetch_optional(app.db.read())
+        .await?
         else {
             return Ok(None);
         };
@@ -1012,19 +1030,18 @@ impl Routines {
             Some(title) => format!("{title}\n\n{body}"),
             None => body.to_owned(),
         };
-        let recorded = db::connection(APP)?
-            .query(
-                "update routine_runs set status = 'reported', report_status = ?, reported_at = ?, excerpt = ?, report = ?
-                 where id = ? and status in ('running', 'reported')",
-            )
-            .bind(status.as_str())
-            .bind(crate::time::now_iso())
-            .bind(&excerpt)
-            .bind(&report)
-            .bind(&run.id)
-            .statement()
-            .await?
-            .rows_affected();
+        let recorded = sqlx::query(
+            "update routine_runs set status = 'reported', report_status = ?, reported_at = ?, excerpt = ?, report = ?
+             where id = ? and status in ('running', 'reported')",
+        )
+        .bind(status.as_str())
+        .bind(crate::time::now_iso())
+        .bind(&excerpt)
+        .bind(&report)
+        .bind(&run.id)
+        .execute(app.db.write())
+        .await?
+        .rows_affected();
         // The routine was deleted, taking the run with it, or the run ended
         // since it was read.
         if recorded == 0 {
@@ -1052,7 +1069,7 @@ impl Routines {
                 "body": body,
             }),
         }
-        .append()
+        .append(&app.db)
         .await?;
         let notice = Notice {
             process_id: Some(process_id.to_owned()),
@@ -1073,11 +1090,11 @@ impl Routines {
             dedupe_key: Some(format!("routine-report:{}", run.id)),
         };
         match RoutineDelivery::parse(&run.delivery) {
-            Some(RoutineDelivery::Notification) => notice.raise().await?,
+            Some(RoutineDelivery::Notification) => notice.raise(app).await?,
             Some(RoutineDelivery::Assistant | RoutineDelivery::Bot) => match status {
                 // Problems reach the user directly; a quiet run says nothing.
                 RoutineReportStatus::Blocked | RoutineReportStatus::Failed => {
-                    notice.raise().await?;
+                    notice.raise(app).await?;
                 }
                 RoutineReportStatus::Completed => {
                     let target = if run.delivery == "bot" {
@@ -1093,7 +1110,8 @@ impl Routines {
                     // narrowed or removed since the routine was made.
                     let receiver = match &target {
                         Some(bot_id)
-                            if bot_can_receive(bot_id, run.project_id.as_deref()).await? =>
+                            if bot_can_receive(&app.db, bot_id, run.project_id.as_deref())
+                                .await? =>
                         {
                             Some(bot_id.clone())
                         }
@@ -1102,7 +1120,7 @@ impl Routines {
                     match receiver {
                         None => {
                             tracing::info!(routine_id = run.routine_id, run_id = run.id, bot_id = ?target, "routine report: the bot can't take it");
-                            notice.raise().await?;
+                            notice.raise(app).await?;
                         }
                         Some(bot_id) => {
                             let process_id = process_id.to_owned();
@@ -1113,12 +1131,19 @@ impl Routines {
                                 project_id: run.project_id.clone(),
                                 report,
                             };
+                            let handoff_app = app.clone();
                             // Never resent: a lost acknowledgement may follow
                             // delivery, so an uncertain handoff reaches the
                             // user directly as well.
-                            laravel::task::spawn(async move {
-                                let handoff =
-                                    launch::hand_to_bot(&bot_id, &process_id, &text, handed).await;
+                            tokio::spawn(async move {
+                                let handoff = launch::hand_to_bot(
+                                    &handoff_app,
+                                    &bot_id,
+                                    &process_id,
+                                    &text,
+                                    handed,
+                                )
+                                .await;
                                 let fallback = match handoff {
                                     Ok(launch::Handoff::Delivered | launch::Handoff::Queued) => {
                                         false
@@ -1136,7 +1161,7 @@ impl Routines {
                                         true
                                     }
                                 };
-                                if fallback && let Err(error) = notice.raise().await {
+                                if fallback && let Err(error) = notice.raise(&handoff_app).await {
                                     tracing::warn!(%error, "raising a routine's report failed");
                                 }
                             });
@@ -1147,7 +1172,7 @@ impl Routines {
             },
             Some(RoutineDelivery::None) | None => {}
         }
-        self.changed(false).await?;
+        self.changed(app, false).await;
         Ok(Some(Reported {
             ok: true,
             routine_run_id: run.id,
@@ -1156,30 +1181,32 @@ impl Routines {
     }
 
     /// Fires the routines that are due and says when to look again.
-    async fn tick(routines: &Inject<Self>) -> laravel::Result<Duration> {
+    async fn tick(app: &App) -> AppResult<Duration> {
         let now = now_ms();
-        let due: Vec<(String, String)> = db::connection(APP_READ)?
-            .query("select id, next_run_at from routines where enabled = 1 and next_run_at is not null and next_run_at <= ?")
-            .bind(schedule::iso(now))
-            .select_as()
-            .await?;
+        let due: Vec<(String, String)> = sqlx::query_as(
+            "select id, next_run_at from routines where enabled = 1 and next_run_at is not null and next_run_at <= ?",
+        )
+        .bind(schedule::iso(now))
+        .fetch_all(app.db.read())
+        .await?;
         for (routine_id, next_run_at) in due {
-            let Some(gate) = routines.open().await else {
+            let Some(gate) = app.routines.open().await else {
                 break;
             };
             // One already starting is admitted again once it has started,
             // if it's still due then.
-            let Some(firing) = Firing::take(&routines.firing, &routine_id) else {
+            let Some(firing) = Firing::take(&app.routines.firing, &routine_id) else {
                 continue;
             };
             let due = Trigger::Due {
                 next_run_at: &next_run_at,
             };
-            match routines.admit(&routine_id, due).await {
+            match app.routines.admit(app, &routine_id, due).await {
                 Ok(Admission::Admitted(admitted)) if admitted.running => {
-                    let routines = Inject::clone(routines);
-                    laravel::task::spawn(async move {
-                        if let Err(error) = routines.start_admitted(*admitted).await {
+                    let run_app = app.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = run_app.routines.start_admitted(&run_app, *admitted).await
+                        {
                             tracing::warn!(%error, "starting a routine's run failed");
                         }
                         drop((firing, gate));
@@ -1193,11 +1220,12 @@ impl Routines {
         }
         // An aggregate always returns a row, whose value is null when no
         // routine is waiting.
-        let soonest = db::connection(APP_READ)?
-            .query("select min(next_run_at) from routines where enabled = 1 and next_run_at is not null")
-            .scalar::<Option<String>>()
-            .await?
-            .flatten();
+        let soonest: Option<String> = sqlx::query_scalar(
+            "select min(next_run_at) from routines where enabled = 1 and next_run_at is not null",
+        )
+        .fetch_optional(app.db.read())
+        .await?
+        .flatten();
         let delay = soonest
             .as_deref()
             .and_then(schedule::parse_iso)
@@ -1211,152 +1239,144 @@ impl Routines {
     /// check and the run: the routine moves on to its next time, and the run
     /// is recorded as skipped while the last one still runs, or as running.
     /// The caller holds the routine's place in `firing`.
-    async fn admit(&self, routine_id: &str, trigger: Trigger<'_>) -> laravel::Result<Admission> {
-        let admission = db::connection(APP)?
-            .transaction(async |tx| {
-                let Some(row) = tx
-                    .query(routine_select!("where routines.id = ?"))
-                    .bind(routine_id)
-                    .select_one_as::<RoutineRow>()
-                    .await?
-                else {
-                    return Ok(Admission::Gone);
-                };
-                let now = now_ms();
-                let (scheduled_for, catch_up) = match trigger {
-                    // Only as the schedule was read: a pause, edit or run
-                    // since then has moved it on.
-                    Trigger::Due { next_run_at } => {
-                        let at = schedule::parse_iso(next_run_at)
-                            .filter(|_| row.enabled != 0)
-                            .filter(|_| row.next_run_at.as_deref() == Some(next_run_at));
-                        match at {
-                            Some(at) => (at, now - at > CATCH_UP_GRACE_MS),
-                            None => return Ok(Admission::NotDue),
-                        }
-                    }
-                    Trigger::Now { within } => {
-                        if !within.allows(row.project_id.as_deref()) {
-                            return Ok(Admission::OutOfScope);
-                        }
-                        (now, false)
-                    }
-                };
-                // Advance first, so a failed launch isn't retried every
-                // tick. A one-off turns itself off once its time has come.
-                if row.enabled != 0
-                    && row
-                        .next_run_at
-                        .as_deref()
-                        .and_then(schedule::parse_iso)
-                        .is_some_and(|at| at <= now)
-                {
-                    let days = row.days();
-                    let next = schedule::next_run(
-                        Schedule {
-                            days: &days,
-                            time: &row.time,
-                            timezone: &row.timezone,
-                            run_at: row.run_at.as_deref(),
-                        },
-                        now.max(scheduled_for),
-                    );
-                    tx.query("update routines set next_run_at = ?, enabled = ? where id = ?")
-                        .bind(next.and_then(schedule::iso))
-                        .bind(i64::from(row.run_at.is_none()))
-                        .bind(&row.id)
-                        .statement()
-                        .await?;
+    async fn admit(&self, app: &App, routine_id: &str, trigger: Trigger<'_>) -> AppResult<Admission> {
+        let mut tx = app.db.begin().await?;
+        let Some(row) = sqlx::query_as::<_, RoutineRow>(routine_select!("where routines.id = ?"))
+            .bind(routine_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            return Ok(Admission::Gone);
+        };
+        let now = now_ms();
+        let (scheduled_for, catch_up) = match trigger {
+            // Only as the schedule was read: a pause, edit or run
+            // since then has moved it on.
+            Trigger::Due { next_run_at } => {
+                let at = schedule::parse_iso(next_run_at)
+                    .filter(|_| row.enabled != 0)
+                    .filter(|_| row.next_run_at.as_deref() == Some(next_run_at));
+                match at {
+                    Some(at) => (at, now - at > CATCH_UP_GRACE_MS),
+                    None => return Ok(Admission::NotDue),
                 }
-                let busy: Option<i64> = tx
-                    .query(
-                        "select 1 from routine_runs join processes on processes.id = routine_runs.process_id
-                         where routine_runs.routine_id = ? and routine_runs.finished_at is null and processes.status = 'running' limit 1",
-                    )
-                    .bind(&row.id)
-                    .scalar()
-                    .await?;
-                let (status, excerpt) = if busy.is_some() {
-                    (
-                        RoutineRunStatus::Skipped,
-                        Some("The previous run was still going.".to_owned()),
-                    )
-                } else {
-                    let excerpt = catch_up.then(|| {
-                        format!(
-                            "Catch-up for {}, when Patterm was not running.",
-                            schedule::format_local(scheduled_for, &row.timezone)
-                                .unwrap_or_default()
-                        )
-                    });
-                    (RoutineRunStatus::Running, excerpt)
-                };
-                // Each run keeps the project it started in, even if the
-                // routine moves later.
-                let run_id = format!("routine_run_{}", laravel::str::uuid());
-                let at = crate::time::now_iso();
-                let running = status == RoutineRunStatus::Running;
-                tx.query(
-                    "insert into routine_runs
-                     (id, routine_id, project_id, scheduled_for, status, excerpt, created_at, started_at, finished_at)
-                     values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(&run_id)
+            }
+            Trigger::Now { within } => {
+                if !within.allows(row.project_id.as_deref()) {
+                    return Ok(Admission::OutOfScope);
+                }
+                (now, false)
+            }
+        };
+        // Advance first, so a failed launch isn't retried every
+        // tick. A one-off turns itself off once its time has come.
+        if row.enabled != 0
+            && row
+                .next_run_at
+                .as_deref()
+                .and_then(schedule::parse_iso)
+                .is_some_and(|at| at <= now)
+        {
+            let days = row.days();
+            let next = schedule::next_run(
+                Schedule {
+                    days: &days,
+                    time: &row.time,
+                    timezone: &row.timezone,
+                    run_at: row.run_at.as_deref(),
+                },
+                now.max(scheduled_for),
+            );
+            sqlx::query("update routines set next_run_at = ?, enabled = ? where id = ?")
+                .bind(next.and_then(schedule::iso))
+                .bind(i64::from(row.run_at.is_none()))
                 .bind(&row.id)
-                .bind(row.project_id.as_deref())
-                .bind(schedule::iso(scheduled_for))
-                .bind(status.as_str())
-                .bind(excerpt.as_deref())
-                .bind(&at)
-                .bind(running.then_some(at.as_str()))
-                .bind((!running).then_some(at.as_str()))
-                .statement()
+                .execute(&mut *tx)
                 .await?;
-                Ok(Admission::Admitted(Box::new(Admitted {
-                    row,
-                    run_id,
-                    scheduled_for,
-                    running,
-                })))
-            })
-            .await?;
-        if matches!(admission, Admission::Admitted(_)) {
-            self.changed(false).await?;
         }
-        Ok(admission)
+        let busy: Option<i64> = sqlx::query_scalar(
+            "select 1 from routine_runs join processes on processes.id = routine_runs.process_id
+             where routine_runs.routine_id = ? and routine_runs.finished_at is null and processes.status = 'running' limit 1",
+        )
+        .bind(&row.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (status, excerpt) = if busy.is_some() {
+            (
+                RoutineRunStatus::Skipped,
+                Some("The previous run was still going.".to_owned()),
+            )
+        } else {
+            let excerpt = catch_up.then(|| {
+                format!(
+                    "Catch-up for {}, when Patterm was not running.",
+                    schedule::format_local(scheduled_for, &row.timezone).unwrap_or_default()
+                )
+            });
+            (RoutineRunStatus::Running, excerpt)
+        };
+        // Each run keeps the project it started in, even if the
+        // routine moves later.
+        let run_id = format!("routine_run_{}", uuid::Uuid::new_v4());
+        let at = crate::time::now_iso();
+        let running = status == RoutineRunStatus::Running;
+        sqlx::query(
+            "insert into routine_runs
+             (id, routine_id, project_id, scheduled_for, status, excerpt, created_at, started_at, finished_at)
+             values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&run_id)
+        .bind(&row.id)
+        .bind(row.project_id.as_deref())
+        .bind(schedule::iso(scheduled_for))
+        .bind(status.as_str())
+        .bind(excerpt.as_deref())
+        .bind(&at)
+        .bind(running.then_some(at.as_str()))
+        .bind((!running).then_some(at.as_str()))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.changed(app, false).await;
+        Ok(Admission::Admitted(Box::new(Admitted {
+            row,
+            run_id,
+            scheduled_for,
+            running,
+        })))
     }
 
     /// An admitted run's second half: its agent starts, or the run fails
     /// with why. The caller holds the gate and the routine's firing place.
-    async fn start_admitted(&self, admitted: Admitted) -> laravel::Result<()> {
+    async fn start_admitted(&self, app: &App, admitted: Admitted) -> AppResult<()> {
         let Admitted {
             row,
             run_id,
             scheduled_for,
             ..
         } = admitted;
-        self.start(&row, scheduled_for, &run_id).await
+        self.start(app, &row, scheduled_for, &run_id).await
     }
 
     /// A run's second half: its agent starts, or the run fails with why.
     async fn start(
         &self,
+        app: &App,
         row: &RoutineRow,
         scheduled_for: i64,
         run_id: &str,
-    ) -> laravel::Result<()> {
-        let started = match self.launch_input(row, scheduled_for, run_id).await {
-            Ok(input) => launch::start(input).await,
+    ) -> AppResult<()> {
+        let started = match self.launch_input(app, row, scheduled_for, run_id).await {
+            Ok(input) => launch::start(app, input).await,
             Err(error) => Err(error),
         };
         match started {
             Ok(started) => {
-                db::connection(APP)?
-                    .query("update routine_runs set process_id = ?, session_id = ? where id = ?")
+                sqlx::query("update routine_runs set process_id = ?, session_id = ? where id = ?")
                     .bind(&started.process_id)
                     .bind(&started.session_id)
                     .bind(run_id)
-                    .statement()
+                    .execute(app.db.write())
                     .await?;
                 TimelineEvent {
                     event_type: "routine.started",
@@ -1369,18 +1389,19 @@ impl Routines {
                     },
                     metadata: json!({ "routine_id": row.id, "run_id": run_id }),
                 }
-                .append()
+                .append(&app.db)
                 .await?;
             }
             Err(error) => {
                 let message = error.to_string();
-                db::connection(APP)?
-                    .query("update routine_runs set status = 'failed', excerpt = ?, finished_at = ? where id = ?")
-                    .bind(excerpt_of(&format!("Could not start: {message}")))
-                    .bind(crate::time::now_iso())
-                    .bind(run_id)
-                    .statement()
-                    .await?;
+                sqlx::query(
+                    "update routine_runs set status = 'failed', excerpt = ?, finished_at = ? where id = ?",
+                )
+                .bind(excerpt_of(&format!("Could not start: {message}")))
+                .bind(crate::time::now_iso())
+                .bind(run_id)
+                .execute(app.db.write())
+                .await?;
                 Notice {
                     process_id: None,
                     project_id: row.project_id.clone(),
@@ -1389,54 +1410,54 @@ impl Routines {
                     body: message,
                     dedupe_key: None,
                 }
-                .raise()
+                .raise(app)
                 .await?;
             }
         }
-        self.changed(true).await
+        self.changed(app, true).await;
+        Ok(())
     }
 
     async fn launch_input(
         &self,
+        app: &App,
         row: &RoutineRow,
         scheduled_for: i64,
         run_id: &str,
-    ) -> laravel::Result<launch::Launch> {
+    ) -> AppResult<launch::Launch> {
         let workspace = row.project_id.is_none();
-        let connection = db::connection(APP_READ)?;
-        let previous: Option<String> = connection
-            .query(
-                "select started_at from routine_runs where routine_id = ? and started_at is not null and id != ?
-                 order by started_at desc limit 1",
-            )
-            .bind(&row.id)
-            .bind(run_id)
-            .scalar()
-            .await?;
-        let last_success: Option<String> = connection
-            .query(
-                "select reported_at from routine_runs where routine_id = ? and status = 'reported' and report_status in ('completed', 'no_findings')
-                 order by reported_at desc limit 1",
-            )
-            .bind(&row.id)
-            .scalar()
-            .await?;
+        let previous: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+            "select started_at from routine_runs where routine_id = ? and started_at is not null and id != ?
+             order by started_at desc limit 1",
+        )
+        .bind(&row.id)
+        .bind(run_id)
+        .fetch_optional(app.db.read())
+        .await?
+        .flatten();
+        let last_success: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+            "select reported_at from routine_runs where routine_id = ? and status = 'reported' and report_status in ('completed', 'no_findings')
+             order by reported_at desc limit 1",
+        )
+        .bind(&row.id)
+        .fetch_optional(app.db.read())
+        .await?
+        .flatten();
         // Recent reports from the same project scope, for continuity across
         // recurring runs; `project_id is ?` keeps workspace (null) and
         // project runs apart if a routine moves.
-        let prior: Vec<PriorRun> = connection
-            .query(
-                "select scheduled_for, started_at, reported_at, finished_at, status, report_status, excerpt, report
-                 from routine_runs where routine_id = ? and id != ? and status in ('reported', 'failed') and project_id is ?
-                 order by coalesce(reported_at, finished_at, started_at, scheduled_for) desc, id desc
-                 limit ?",
-            )
-            .bind(&row.id)
-            .bind(run_id)
-            .bind(row.project_id.as_deref())
-            .bind(PRIOR_RUN_HANDOFF_LIMIT)
-            .select_as()
-            .await?;
+        let prior: Vec<PriorRun> = sqlx::query_as(
+            "select scheduled_for, started_at, reported_at, finished_at, status, report_status, excerpt, report
+             from routine_runs where routine_id = ? and id != ? and status in ('reported', 'failed') and project_id is ?
+             order by coalesce(reported_at, finished_at, started_at, scheduled_for) desc, id desc
+             limit ?",
+        )
+        .bind(&row.id)
+        .bind(run_id)
+        .bind(row.project_id.as_deref())
+        .bind(PRIOR_RUN_HANDOFF_LIMIT)
+        .fetch_all(app.db.read())
+        .await?;
         let prompt = schedule::render_prompt(
             &row.prompt,
             schedule::PromptValues {
@@ -1447,7 +1468,7 @@ impl Routines {
             },
         );
         let cwd = if workspace {
-            Some(self.workspace_directory().await?)
+            Some(self.workspace_directory(&app.db).await?)
         } else {
             None
         };
@@ -1471,21 +1492,20 @@ impl Routines {
 
     /// Workspace runs live in the assistant's internal project, made here
     /// if the assistant has never started.
-    async fn workspace_directory(&self) -> laravel::Result<String> {
+    async fn workspace_directory(&self, db: &Database) -> AppResult<String> {
         let cwd = self.data_dir.join("routines");
         create_private_dir(&cwd)?;
         let at = crate::time::now_iso();
-        db::connection(APP)?
-            .query(
-                "insert into projects (id, name, path, kind, created_at, updated_at) values (?, 'Assistant', ?, 'assistant', ?, ?)
-                 on conflict(id) do nothing",
-            )
-            .bind(ASSISTANT_PROJECT_ID)
-            .bind(self.data_dir.join("assistant").to_string_lossy().into_owned())
-            .bind(&at)
-            .bind(&at)
-            .statement()
-            .await?;
+        sqlx::query(
+            "insert into projects (id, name, path, kind, created_at, updated_at) values (?, 'Assistant', ?, 'assistant', ?, ?)
+             on conflict(id) do nothing",
+        )
+        .bind(ASSISTANT_PROJECT_ID)
+        .bind(self.data_dir.join("assistant").to_string_lossy().into_owned())
+        .bind(&at)
+        .bind(&at)
+        .execute(db.write())
+        .await?;
         Ok(cwd.to_string_lossy().into_owned())
     }
 
@@ -1494,11 +1514,12 @@ impl Routines {
     /// as finished only once its agent has stopped, so a failed stop is
     /// retried and still blocks overlap. Each change applies only to the run
     /// as it was read, so a report or reply that lands meanwhile wins.
-    pub async fn sweep(&self) -> laravel::Result<()> {
-        let rows: Vec<RunRow> = db::connection(APP_READ)?
-            .query(run_select!("where routine_runs.finished_at is null and routine_runs.status in ('running', 'reported')"))
-            .select_as()
-            .await?;
+    pub async fn sweep(&self, app: &App) -> AppResult<()> {
+        let rows: Vec<RunRow> = sqlx::query_as(run_select!(
+            "where routine_runs.finished_at is null and routine_runs.status in ('running', 'reported')"
+        ))
+        .fetch_all(app.db.read())
+        .await?;
         let mut changed = false;
         for row in rows {
             let Some(process_id) = row.process_id.clone() else {
@@ -1507,20 +1528,22 @@ impl Routines {
                 // run was recorded until the agent is bound or the run fails.
                 if row.status == "running" && !lock(&self.firing).contains(&row.routine_id) {
                     changed |=
-                        fail_run(&row, "The run's agent never started.", "never started").await?;
+                        fail_run(app, &row, "The run's agent never started.", "never started")
+                            .await?;
                 }
                 continue;
             };
             if row.process_status.as_deref() != Some("running") {
                 changed |= if row.status == "running" {
                     fail_run(
+                        app,
                         &row,
                         "The agent ended before it reported.",
                         "ended before it reported",
                     )
                     .await?
                 } else {
-                    finish_stopped(&row.id).await?
+                    finish_stopped(&app.db, &row.id).await?
                 };
                 continue;
             }
@@ -1531,28 +1554,29 @@ impl Routines {
             }
             let run_id = row.id;
             let stopping = Arc::clone(&self.stopping);
-            laravel::task::spawn(async move {
-                if let Err(error) = stop_idle(&run_id, &process_id).await {
+            let spawn_app = app.clone();
+            tokio::spawn(async move {
+                if let Err(error) = stop_idle(&spawn_app, &run_id, &process_id).await {
                     tracing::warn!(run_id, %error, "stopping a routine's agent failed");
                 }
                 lock(&stopping).remove(&run_id);
             });
         }
         if changed {
-            self.changed(true).await?;
+            self.changed(app, true).await;
         }
         Ok(())
     }
 
     /// Clients' routine lists, and with `workbench` their workbench, are
     /// stale; the schedule looks again.
-    async fn changed(&self, workbench: bool) -> laravel::Result<()> {
+    async fn changed(&self, app: &App, workbench: bool) {
         self.wake.notify_one();
         let mut topics = vec![ChangeTopic::Routines];
         if workbench {
             topics.push(ChangeTopic::Workbench);
         }
-        DataChanged { topics }.dispatch().await
+        events::dispatch(app, DataChanged { topics }).await;
     }
 }
 
@@ -1583,12 +1607,11 @@ struct Admitted {
 }
 
 /// Ends a run whose agent has stopped; false if it had already ended.
-async fn finish_stopped(run_id: &str) -> laravel::Result<bool> {
-    let finished = db::connection(APP)?
-        .query("update routine_runs set finished_at = ? where id = ? and finished_at is null")
+async fn finish_stopped(db: &Database, run_id: &str) -> AppResult<bool> {
+    let finished = sqlx::query("update routine_runs set finished_at = ? where id = ? and finished_at is null")
         .bind(crate::time::now_iso())
         .bind(run_id)
-        .statement()
+        .execute(db.write())
         .await?
         .rows_affected();
     Ok(finished == 1)
@@ -1596,29 +1619,28 @@ async fn finish_stopped(run_id: &str) -> laravel::Result<bool> {
 
 /// Fails a run that is still running as `row` read it, unbound or bound to
 /// the same agent. A report or start that landed since leaves it alone.
-async fn fail_run(row: &RunRow, excerpt: &str, what: &str) -> laravel::Result<bool> {
-    let failed = db::connection(APP)?
-        .query(
-            "update routine_runs set status = 'failed', excerpt = coalesce(excerpt, ?), finished_at = ?
-             where id = ? and status = 'running' and finished_at is null and process_id is ?",
-        )
-        .bind(excerpt)
-        .bind(crate::time::now_iso())
-        .bind(&row.id)
-        .bind(row.process_id.as_deref())
-        .statement()
-        .await?
-        .rows_affected();
+async fn fail_run(app: &App, row: &RunRow, excerpt: &str, what: &str) -> AppResult<bool> {
+    let failed = sqlx::query(
+        "update routine_runs set status = 'failed', excerpt = coalesce(excerpt, ?), finished_at = ?
+         where id = ? and status = 'running' and finished_at is null and process_id is ?",
+    )
+    .bind(excerpt)
+    .bind(crate::time::now_iso())
+    .bind(&row.id)
+    .bind(row.process_id.as_deref())
+    .execute(app.db.write())
+    .await?
+    .rows_affected();
     if failed == 0 {
         return Ok(false);
     }
     // Routines the assistant or a bot filters have no other sign that a run
     // went missing.
-    let routine: Option<(String, String, Option<String>)> = db::connection(APP_READ)?
-        .query("select name, delivery, project_id from routines where id = ?")
-        .bind(&row.routine_id)
-        .select_one_as()
-        .await?;
+    let routine: Option<(String, String, Option<String>)> =
+        sqlx::query_as("select name, delivery, project_id from routines where id = ?")
+            .bind(&row.routine_id)
+            .fetch_optional(app.db.read())
+            .await?;
     if let Some((name, delivery, project_id)) = routine
         && matches!(delivery.as_str(), "assistant" | "bot")
     {
@@ -1630,7 +1652,7 @@ async fn fail_run(row: &RunRow, excerpt: &str, what: &str) -> laravel::Result<bo
             body: "The run stopped without a report, so its work may be incomplete.".to_owned(),
             dedupe_key: Some(format!("routine-report:{}", row.id)),
         }
-        .raise()
+        .raise(app)
         .await?;
     }
     Ok(true)
@@ -1659,11 +1681,10 @@ fn idle_since(row: &RunRow) -> Option<i64> {
 
 /// Stops a reported run's agent if it is still the run's and has still
 /// been idle long enough, as read now rather than when the sweep began.
-async fn stop_idle(run_id: &str, process_id: &str) -> laravel::Result<()> {
-    let Some(row) = db::connection(APP_READ)?
-        .query(run_select!("where routine_runs.id = ?"))
+async fn stop_idle(app: &App, run_id: &str, process_id: &str) -> AppResult<()> {
+    let Some(row) = sqlx::query_as::<_, RunRow>(run_select!("where routine_runs.id = ?"))
         .bind(run_id)
-        .select_one_as::<RunRow>()
+        .fetch_optional(app.db.read())
         .await?
     else {
         return Ok(());
@@ -1672,41 +1693,41 @@ async fn stop_idle(run_id: &str, process_id: &str) -> laravel::Result<()> {
     if !idle || row.process_id.as_deref() != Some(process_id) {
         return Ok(());
     }
-    launch::stop(process_id).await?;
-    if finish_stopped(run_id).await? {
-        DataChanged {
-            topics: vec![ChangeTopic::Routines, ChangeTopic::Workbench],
-        }
-        .dispatch()
-        .await?;
+    launch::stop(app, process_id).await?;
+    if finish_stopped(&app.db, run_id).await? {
+        events::dispatch(
+            app,
+            DataChanged {
+                topics: vec![ChangeTopic::Routines, ChangeTopic::Workbench],
+            },
+        )
+        .await;
     }
     Ok(())
 }
 
-async fn row(routine_id: &str) -> Outcome<RoutineRow> {
-    db::connection(APP_READ)?
-        .query(routine_select!("where routines.id = ?"))
+async fn row(db: &Database, routine_id: &str) -> Outcome<RoutineRow> {
+    sqlx::query_as::<_, RoutineRow>(routine_select!("where routines.id = ?"))
         .bind(routine_id)
-        .select_one_as::<RoutineRow>()
+        .fetch_optional(db.read())
         .await?
         .ok_or_else(|| Problem::Missing(format!("unknown routine: {routine_id}")))
 }
 
-async fn record(row: RoutineRow) -> laravel::Result<RoutineRecord> {
-    let connection = db::connection(APP_READ)?;
-    let last: Option<RunRow> = connection
-        .query(run_select!(
-            "where routine_runs.routine_id = ? order by routine_runs.scheduled_for desc limit 1"
-        ))
-        .bind(&row.id)
-        .select_one_as()
-        .await?;
-    let waiting: Option<RunRow> = connection
-        .query(run_select!("where routine_runs.routine_id = ? and routine_runs.status = 'running' and processes.status = 'running' and processes.activity in ('permission', 'question')
-             order by routine_runs.scheduled_for desc limit 1"))
-        .bind(&row.id)
-        .select_one_as()
-        .await?;
+async fn record(db: &Database, row: RoutineRow) -> AppResult<RoutineRecord> {
+    let last: Option<RunRow> = sqlx::query_as(run_select!(
+        "where routine_runs.routine_id = ? order by routine_runs.scheduled_for desc limit 1"
+    ))
+    .bind(&row.id)
+    .fetch_optional(db.read())
+    .await?;
+    let waiting: Option<RunRow> = sqlx::query_as(run_select!(
+        "where routine_runs.routine_id = ? and routine_runs.status = 'running' and processes.status = 'running' and processes.activity in ('permission', 'question')
+         order by routine_runs.scheduled_for desc limit 1"
+    ))
+    .bind(&row.id)
+    .fetch_optional(db.read())
+    .await?;
     let days = row.days();
     Ok(RoutineRecord {
         routine_id: row.id,
@@ -1958,14 +1979,18 @@ fn optional_text(
 }
 
 /// A preset and a direct model are alternatives, as `spawn_agent` takes.
-async fn validate_launch(harness: &str, settings: LaunchSettings) -> Outcome<LaunchSettings> {
+async fn validate_launch(
+    db: &Database,
+    harness: &str,
+    settings: LaunchSettings,
+) -> Outcome<LaunchSettings> {
     if settings.preset.is_some() && settings.model.is_some() {
         return Err(Problem::Refused(
             "Choose a preset or a model, not both".to_owned(),
         ));
     }
     if let Some(preset) = &settings.preset
-        && !launch::preset_exists(harness, preset)
+        && !launch::preset_exists(db, harness, preset)
             .await
             .map_err(refusal)?
     {
@@ -1994,17 +2019,17 @@ async fn validate_launch(harness: &str, settings: LaunchSettings) -> Outcome<Lau
 }
 
 /// A client error as the routine's refusal; a fault stays one.
-fn refusal(error: laravel::Error) -> Problem {
-    if error.status().is_client_error() {
+fn refusal(error: AppError) -> Problem {
+    if error.status_code().is_client_error() {
         Problem::Refused(error.to_string())
     } else {
         Problem::Failed(error)
     }
 }
 
-async fn validate_project(project_id: Option<&str>) -> Outcome<()> {
+async fn validate_project(db: &Database, project_id: Option<&str>) -> Outcome<()> {
     match project_id {
-        Some(project_id) if !is_user_project(project_id).await? => {
+        Some(project_id) if !is_user_project(db, project_id).await? => {
             Err(Problem::Refused(format!("unknown project: {project_id}")))
         }
         _ => Ok(()),
@@ -2013,14 +2038,17 @@ async fn validate_project(project_id: Option<&str>) -> Outcome<()> {
 
 /// A routine's worktree belongs to its project; workspace routines have
 /// none.
-async fn validate_worktree(worktree_id: Option<&str>, project_id: Option<&str>) -> Outcome<()> {
+async fn validate_worktree(
+    db: &Database,
+    worktree_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Outcome<()> {
     let Some(worktree_id) = worktree_id else {
         return Ok(());
     };
-    let owner: Option<String> = db::connection(APP_READ)?
-        .query("select project_id from worktrees where id = ?")
+    let owner: Option<String> = sqlx::query_scalar("select project_id from worktrees where id = ?")
         .bind(worktree_id)
-        .scalar()
+        .fetch_optional(db.read())
         .await?;
     if owner.is_none() || owner.as_deref() != project_id {
         return Err(Problem::Refused(format!(
@@ -2047,20 +2075,19 @@ fn validate_once(run_at: &str) -> Outcome<()> {
 /// `except`. Read in the writer's transaction that adds or re-admits one,
 /// so two saves can't both take the last place.
 async fn once_has_room(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     project_id: Option<&str>,
     except: Option<&str>,
-) -> laravel::Result<bool> {
-    let pending: Option<i64> = tx
-        .query(
-            "select count(*) from routines where run_at is not null and enabled = 1 and next_run_at is not null
-             and project_id is ? and id is not ?",
-        )
-        .bind(project_id)
-        .bind(except)
-        .scalar()
-        .await?;
-    Ok(pending.unwrap_or(0) < MAX_PENDING_ONCE)
+) -> AppResult<bool> {
+    let pending: i64 = sqlx::query_scalar(
+        "select count(*) from routines where run_at is not null and enabled = 1 and next_run_at is not null
+         and project_id is ? and id is not ?",
+    )
+    .bind(project_id)
+    .bind(except)
+    .fetch_one(tx)
+    .await?;
+    Ok(pending < MAX_PENDING_ONCE)
 }
 
 fn once_full() -> Problem {
@@ -2070,6 +2097,7 @@ fn once_full() -> Problem {
 }
 
 async fn validate_delivery(
+    db: &Database,
     delivery: RoutineDelivery,
     bot_id: Option<String>,
     project_id: Option<&str>,
@@ -2087,7 +2115,7 @@ async fn validate_delivery(
             "delivery_bot_id is required when delivery is bot".to_owned(),
         ));
     };
-    let Some(bot) = crate::bots::settings::bot(&bot_id).await? else {
+    let Some(bot) = crate::bots::settings::bot(db, &bot_id).await? else {
         return Err(Problem::Refused(format!("unknown bot: {bot_id}")));
     };
     if !purview_covers(&bot.purview, project_id) {
@@ -2098,8 +2126,12 @@ async fn validate_delivery(
     Ok(Some(bot_id))
 }
 
-async fn bot_can_receive(bot_id: &str, project_id: Option<&str>) -> laravel::Result<bool> {
-    Ok(crate::bots::settings::bot(bot_id)
+async fn bot_can_receive(
+    db: &Database,
+    bot_id: &str,
+    project_id: Option<&str>,
+) -> AppResult<bool> {
+    Ok(crate::bots::settings::bot(db, bot_id)
         .await?
         .is_some_and(|bot| bot.enabled && purview_covers(&bot.purview, project_id)))
 }
@@ -2310,7 +2342,7 @@ fn utf16_prefix(text: &str, units: usize) -> &str {
     text
 }
 
-fn create_private_dir(path: &std::path::Path) -> laravel::Result<()> {
+fn create_private_dir(path: &std::path::Path) -> AppResult<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -2320,7 +2352,7 @@ fn create_private_dir(path: &std::path::Path) -> laravel::Result<()> {
 }
 
 fn now_ms() -> i64 {
-    laravel::time::Timestamp::now().as_millisecond()
+    Timestamp::now().as_millisecond()
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

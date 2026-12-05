@@ -3,13 +3,15 @@
 //! keeps one per URL, shared by everything it's attached to, so editing
 //! one changes it everywhere. Patterm never fetches them.
 
-use laravel::db;
 use patterm_protocol::context::{Page, Reference};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sqlx::SqliteConnection;
+use uuid::Uuid;
 
-use super::{ContextActor, Paging, Table, check_revision, not_found, require};
-use crate::database::APP;
+use super::{ContextActor, Paging, Table, check_revision, not_found, require, require_in};
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::mcp::refused;
 use crate::time::now_iso;
 
@@ -56,7 +58,7 @@ pub struct Detached {
     pub detached: bool,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Row {
     id: String,
     project_id: String,
@@ -89,12 +91,15 @@ impl From<Row> for Reference {
     }
 }
 
-async fn get(actor: &ContextActor, id: &str) -> laravel::Result<Reference> {
-    db::connection(APP)?
-        .query("select * from external_references where id = ? and project_id = ?")
+async fn get_in(
+    conn: &mut SqliteConnection,
+    actor: &ContextActor,
+    id: &str,
+) -> AppResult<Reference> {
+    sqlx::query_as::<_, Row>("select * from external_references where id = ? and project_id = ?")
         .bind(id)
         .bind(&actor.project_id)
-        .select_one_as::<Row>()
+        .fetch_optional(&mut *conn)
         .await?
         .map(Into::into)
         .ok_or_else(|| not_found(Table::References))
@@ -102,12 +107,13 @@ async fn get(actor: &ContextActor, id: &str) -> laravel::Result<Reference> {
 
 /// A target's references, oldest first.
 pub async fn list(
+    db: &Database,
     actor: &ContextActor,
     target_type: TargetType,
     target_id: &str,
     page: Paging,
-) -> laravel::Result<Page<Reference>> {
-    require(target_type.table(), target_id, actor).await?;
+) -> AppResult<Page<Reference>> {
+    require(db, target_type.table(), target_id, actor).await?;
     let (count, select) = match target_type {
         TargetType::Todo => (
             "select count(*) from todo_references where todo_id = ?",
@@ -125,18 +131,15 @@ pub async fn list(
              where a.session_id = ? order by r.created_at, r.id limit ? offset ?",
         ),
     };
-    let total: i64 = db::connection(APP)?
-        .query(count)
+    let total: i64 = sqlx::query_scalar(count)
         .bind(target_id)
-        .scalar()
-        .await?
-        .unwrap_or(0);
-    let rows = db::connection(APP)?
-        .query(select)
+        .fetch_one(db.read())
+        .await?;
+    let rows = sqlx::query_as::<_, Row>(select)
         .bind(target_id)
         .bind(page.limit)
         .bind(page.offset)
-        .select_as::<Row>()
+        .fetch_all(db.read())
         .await?;
     Ok(Page {
         items: rows.into_iter().map(Into::into).collect(),
@@ -148,41 +151,41 @@ pub async fn list(
 /// recording the reference first if the project has none for it. Either
 /// is idempotent; an existing reference keeps its fields.
 pub async fn attach(
+    tx: &mut SqliteConnection,
     actor: &ContextActor,
     target_type: TargetType,
     target_id: &str,
     reference: NewReference,
-) -> laravel::Result<Reference> {
-    require(target_type.table(), target_id, actor).await?;
+) -> AppResult<Reference> {
+    require_in(tx, target_type.table(), target_id, actor).await?;
     let url = canonical(&reference.url)?;
     let now = now_iso();
-    db::connection(APP)?
-        .query(
-            "insert or ignore into external_references
-               (id, project_id, url, provider, resource_type, external_id, identifier, title,
-                created_at, updated_at)
-             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(format!("reference_{}", laravel::str::uuid()))
-        .bind(&actor.project_id)
-        .bind(&url)
-        .bind(&reference.provider)
-        .bind(&reference.resource_type)
-        .bind(&reference.external_id)
-        .bind(&reference.identifier)
-        .bind(&reference.title)
-        .bind(&now)
-        .bind(&now)
-        .statement()
-        .await?;
-    let saved: Reference = db::connection(APP)?
-        .query("select * from external_references where project_id = ? and url = ?")
-        .bind(&actor.project_id)
-        .bind(&url)
-        .select_one_as::<Row>()
-        .await?
-        .ok_or_else(|| not_found(Table::References))?
-        .into();
+    sqlx::query(
+        "insert or ignore into external_references
+           (id, project_id, url, provider, resource_type, external_id, identifier, title,
+            created_at, updated_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(format!("reference_{}", Uuid::new_v4()))
+    .bind(&actor.project_id)
+    .bind(&url)
+    .bind(&reference.provider)
+    .bind(&reference.resource_type)
+    .bind(&reference.external_id)
+    .bind(&reference.identifier)
+    .bind(&reference.title)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    let saved: Reference =
+        sqlx::query_as::<_, Row>("select * from external_references where project_id = ? and url = ?")
+            .bind(&actor.project_id)
+            .bind(&url)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| not_found(Table::References))?
+            .into();
     let attach = match target_type {
         TargetType::Todo => {
             "insert or ignore into todo_references (todo_id, reference_id) values (?, ?)"
@@ -194,15 +197,16 @@ pub async fn attach(
             "insert or ignore into session_references (session_id, reference_id) values (?, ?)"
         }
     };
-    let changed = db::connection(APP)?
-        .query(attach)
+    let changed = sqlx::query(attach)
         .bind(target_id)
         .bind(&saved.id)
-        .update()
-        .await?;
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     if changed > 0 {
         actor
-            .event(
+            .event_in(
+                tx,
                 "reference.attached",
                 json!({ "target_type": target_type, "target_id": target_id, "reference_id": saved.id }),
             )
@@ -213,61 +217,63 @@ pub async fn attach(
 
 /// Edits a reference read at `changes.revision`, wherever it's attached.
 pub async fn update(
+    tx: &mut SqliteConnection,
     actor: &ContextActor,
     id: &str,
     changes: ReferenceChanges,
-) -> laravel::Result<Reference> {
-    let current = get(actor, id).await?;
+) -> AppResult<Reference> {
+    let current = get_in(tx, actor, id).await?;
     check_revision(current.revision, changes.revision)?;
     let url = match &changes.url {
         Some(url) => canonical(url)?,
         None => current.url.clone(),
     };
     if url != current.url {
-        let taken: Option<i64> = db::connection(APP)?
-            .query("select 1 from external_references where project_id = ? and url = ? and id <> ?")
-            .bind(&actor.project_id)
-            .bind(&url)
-            .bind(id)
-            .scalar()
-            .await?;
+        let taken: Option<i64> = sqlx::query_scalar(
+            "select 1 from external_references where project_id = ? and url = ? and id <> ?",
+        )
+        .bind(&actor.project_id)
+        .bind(&url)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
         if taken.is_some() {
             return Err(refused(
                 "Another reference in this project already uses that URL",
             ));
         }
     }
-    db::connection(APP)?
-        .query(
-            "update external_references set url = ?, resource_type = ?, title = ?, identifier = ?,
-               external_id = ?, revision = revision + 1, updated_at = ?
-             where id = ?",
-        )
-        .bind(&url)
-        .bind(changes.resource_type.unwrap_or(current.resource_type))
-        .bind(changes.title.or(current.title))
-        .bind(changes.identifier.or(current.identifier))
-        .bind(changes.external_id.or(current.external_id))
-        .bind(now_iso())
-        .bind(id)
-        .statement()
-        .await?;
+    sqlx::query(
+        "update external_references set url = ?, resource_type = ?, title = ?, identifier = ?,
+           external_id = ?, revision = revision + 1, updated_at = ?
+         where id = ?",
+    )
+    .bind(&url)
+    .bind(changes.resource_type.unwrap_or(current.resource_type))
+    .bind(changes.title.or(current.title))
+    .bind(changes.identifier.or(current.identifier))
+    .bind(changes.external_id.or(current.external_id))
+    .bind(now_iso())
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     actor
-        .event("reference.updated", json!({ "reference_id": id }))
+        .event_in(tx, "reference.updated", json!({ "reference_id": id }))
         .await?;
-    get(actor, id).await
+    get_in(tx, actor, id).await
 }
 
 /// Detaches a reference from a target; the reference stays in the
 /// project.
 pub async fn detach(
+    tx: &mut SqliteConnection,
     actor: &ContextActor,
     target_type: TargetType,
     target_id: &str,
     reference_id: &str,
-) -> laravel::Result<Detached> {
-    require(target_type.table(), target_id, actor).await?;
-    require(Table::References, reference_id, actor).await?;
+) -> AppResult<Detached> {
+    require_in(tx, target_type.table(), target_id, actor).await?;
+    require_in(tx, Table::References, reference_id, actor).await?;
     let detach = match target_type {
         TargetType::Todo => "delete from todo_references where todo_id = ? and reference_id = ?",
         TargetType::Scratchpad => {
@@ -277,15 +283,16 @@ pub async fn detach(
             "delete from session_references where session_id = ? and reference_id = ?"
         }
     };
-    let changed = db::connection(APP)?
-        .query(detach)
+    let changed = sqlx::query(detach)
         .bind(target_id)
         .bind(reference_id)
-        .update()
-        .await?;
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     if changed > 0 {
         actor
-            .event(
+            .event_in(
+                tx,
                 "reference.detached",
                 json!({
                     "target_type": target_type,
@@ -300,7 +307,7 @@ pub async fn detach(
 
 /// The URL as WHATWG serialises it: lower-case host, no default port,
 /// path, query and fragment kept. Only HTTP(S) without credentials.
-fn canonical(value: &str) -> laravel::Result<String> {
+fn canonical(value: &str) -> AppResult<String> {
     let url = url::Url::parse(value).map_err(|_| refused("url must be a valid URL"))?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()

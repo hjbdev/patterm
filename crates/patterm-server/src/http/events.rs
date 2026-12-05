@@ -1,61 +1,55 @@
 //! `GET /api/events`: the WebSocket upgrade, and the listener that sends
 //! domain events to it.
 
+use axum::extract::State;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::http::StatusCode;
-use laravel::container::Inject;
-use laravel::context::Context;
-use laravel::event::Event;
-use laravel::http::Request;
+use axum::http::{Request, StatusCode};
+use axum::body::Body;
+use axum::response::Response;
+use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::socket::ServerEvent;
 
-use patterm_protocol::changes::ChangeTopic;
-
 use super::session::OwnerAuth;
-use crate::access::ServerAccess;
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 use crate::events::DataChanged;
-use crate::socket::{self, Sockets};
+use crate::socket;
 
 /// The largest request a client may send, as on the TypeScript server.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 pub async fn connect(
-    access: Inject<ServerAccess>,
-    sockets: Inject<Sockets>,
+    State(app): State<App>,
     upgrade: WebSocketUpgrade,
-    request: Request,
-) -> laravel::Result<axum::response::Response> {
-    if !sockets.accepting() {
-        return Err(laravel::abort_with(
+    request: Request<Body>,
+) -> AppResult<Response> {
+    if !app.sockets.accepting() {
+        return Err(AppError::http(
             StatusCode::SERVICE_UNAVAILABLE,
             "Patterm can't take another connection now",
         ));
     }
-    let Some(auth) = request.extension::<OwnerAuth>().cloned() else {
-        return Err(laravel::abort_with(
+    let Some(auth) = request.extensions().get::<OwnerAuth>().cloned() else {
+        return Err(AppError::http(
             StatusCode::UNAUTHORIZED,
             "Sign in to Patterm",
         ));
     };
-    let context =
-        Context::current().ok_or_else(|| laravel::abort(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let sockets = Sockets::clone(&sockets);
-    let access = Inject::clone(&access);
+    let upgrade_app = app.clone();
     Ok(upgrade
         .max_message_size(MAX_REQUEST_BYTES)
         .on_upgrade(move |websocket| {
             let wanted = auth.password_version;
+            let access_app = upgrade_app.clone();
             // Admission rechecks the exact generation `require_sign_in`
             // validated, in the socket registry that `close_all` walks, before
             // any request is served.
-            let still_valid = move || access.password_version() == wanted;
-            context
-                .clone()
-                .scope(socket::serve(websocket, sockets, context, still_valid))
+            let still_valid = move || access_app.access.password_version() == wanted;
+            socket::serve(websocket, upgrade_app, still_valid)
         }))
 }
 
-pub async fn send_data_changes(event: Event<DataChanged>, sockets: Inject<Sockets>) {
+pub async fn send_data_changes(app: &App, event: &DataChanged) {
     // Workbench changes reach clients as patches.
     let topics: Vec<_> = event
         .topics
@@ -64,6 +58,6 @@ pub async fn send_data_changes(event: Event<DataChanged>, sockets: Inject<Socket
         .filter(|topic| *topic != ChangeTopic::Workbench)
         .collect();
     if !topics.is_empty() {
-        sockets.broadcast(&ServerEvent::DataChanged { topics });
+        app.sockets.broadcast(&ServerEvent::DataChanged { topics });
     }
 }

@@ -5,7 +5,7 @@ use patterm_protocol::bots::{BotRestart, BotState};
 use patterm_protocol::harness_host::{RealtimeAudioChunk, RealtimeTransport};
 use serde::Deserialize;
 
-use super::Bots;
+use crate::error::AppResult;
 use crate::socket::{Access, Caller, Lane, Operations};
 
 pub fn register(operations: &mut Operations) {
@@ -13,10 +13,11 @@ pub fn register(operations: &mut Operations) {
         "patterm:bot:restart",
         Lane::Ordered,
         Access::Controller,
-        async |_caller: Caller, request: BotRestart| -> laravel::Result<BotState> {
-            laravel::resolve::<Bots>()
-                .await?
-                .restart_process(&request.process_id, request.fresh)
+        async |caller: Caller, request: BotRestart| -> AppResult<BotState> {
+            caller
+                .app
+                .bots
+                .restart_process(&caller.app, &request.process_id, request.fresh)
                 .await
         },
     );
@@ -24,25 +25,33 @@ pub fn register(operations: &mut Operations) {
         "patterm:voice:start",
         Lane::Ordered,
         Access::Any,
-        async |caller: Caller, request: VoiceStart| -> laravel::Result<serde_json::Value> {
-            let bots = laravel::resolve::<Bots>().await?;
-            bots.ensure(&request.bot_id, false).await?;
-            bots.start_voice_for_client(
-                &request.bot_id,
-                RealtimeTransport::Websocket,
-                request.call_id,
-                caller.client,
-            )
-            .await
+        async |caller: Caller, request: VoiceStart| -> AppResult<serde_json::Value> {
+            caller
+                .app
+                .bots
+                .ensure(&caller.app, &request.bot_id, false)
+                .await?;
+            caller
+                .app
+                .bots
+                .start_voice_for_client(
+                    &caller.app,
+                    &request.bot_id,
+                    RealtimeTransport::Websocket,
+                    request.call_id,
+                    caller.client,
+                )
+                .await
         },
     );
     operations.add(
         "patterm:voice:audio",
         Lane::Ordered,
         Access::Any,
-        async |caller: Caller, request: VoiceAudio| -> laravel::Result<serde_json::Value> {
-            laravel::resolve::<Bots>()
-                .await?
+        async |caller: Caller, request: VoiceAudio| -> AppResult<serde_json::Value> {
+            caller
+                .app
+                .bots
                 .append_voice_audio(
                     &caller,
                     &request.call_id,

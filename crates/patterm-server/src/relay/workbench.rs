@@ -11,14 +11,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use laravel::event::Event;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::socket::ServerEvent;
 use patterm_protocol::workbench::{ProjectWorkbench, RemoteProject, WorkbenchSnapshot};
 use serde_json::{Value, json};
 
 use super::{READ_TIMEOUT, ids::View, names, view};
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::error::AppResult;
+use crate::events::{self, DataChanged};
 use crate::pairing::Peers;
 
 /// Paired hosts' workbenches and bots, by host ID.
@@ -46,7 +47,8 @@ enum Applied {
 /// Reads the host's workbench and bots again, after a connect or its
 /// `workbench.changed`. Reads for one host don't overlap; a request that
 /// arrives during one reads again once it ends.
-pub async fn refresh(peers: &Peers, host_id: &str) {
+pub async fn refresh(app: &App, host_id: &str) {
+    let peers = &app.peers;
     {
         let state = peers.relay();
         let mut inner = state.lock();
@@ -58,7 +60,7 @@ pub async fn refresh(peers: &Peers, host_id: &str) {
     }
     let mut changed = false;
     loop {
-        match read(peers, host_id).await {
+        match read(app, host_id).await {
             Ok(read) => changed |= read,
             Err(error) => {
                 tracing::debug!(
@@ -77,14 +79,15 @@ pub async fn refresh(peers: &Peers, host_id: &str) {
         }
     }
     if changed {
-        invalidate().await;
+        crate::workbench::Workbench::invalidate(app).await;
     }
 }
 
 /// One read, on the host's link generation now. What it brings applies
 /// only while that generation is current, so a late reply can't put back
 /// records its link's close removed.
-async fn read(peers: &Peers, host_id: &str) -> Result<bool, crate::pairing::PeerError> {
+async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerError> {
+    let peers = &app.peers;
     let Some(generation) = peers.generation(host_id) else {
         return Ok(false);
     };
@@ -158,14 +161,13 @@ async fn read(peers: &Peers, host_id: &str) -> Result<bool, crate::pairing::Peer
     };
     if bots_changed {
         // Clients here read the bots again (TS `botsChanged`).
-        if let Err(error) = (DataChanged {
-            topics: vec![ChangeTopic::Settings],
-        })
-        .dispatch()
-        .await
-        {
-            laravel::report(error);
-        }
+        events::dispatch(
+            app,
+            DataChanged {
+                topics: vec![ChangeTopic::Settings],
+            },
+        )
+        .await;
         changed = true;
     }
     Ok(changed)
@@ -360,24 +362,21 @@ pub fn forget(peers: &Peers, host_id: &str) {
         let bots = remotes.bots.remove(host_id).is_some();
         remotes.hosts.remove(host_id).is_some() || bots
     };
-    if removed {
-        laravel::task::spawn(invalidate());
-    }
-}
-
-async fn invalidate() {
-    match laravel::resolve::<crate::workbench::Workbench>().await {
-        Ok(workbench) => crate::workbench::Workbench::invalidate(workbench).await,
-        Err(error) => laravel::report(error),
+    if removed && let Some(app) = peers.relay().app() {
+        tokio::spawn(async move {
+            crate::workbench::Workbench::invalidate(&app).await;
+        });
     }
 }
 
 /// This host's workbench with the connected paired hosts' records whose
 /// agents show here.
 pub async fn merge(
-    peers: &Peers,
+    app: &App,
     mut snapshot: WorkbenchSnapshot,
-) -> laravel::Result<WorkbenchSnapshot> {
+) -> AppResult<WorkbenchSnapshot> {
+    let peers = &app.peers;
+    peers.relay().bind_app(app);
     let remotes: Vec<(String, Vec<Value>)> = {
         let state = peers.relay();
         let inner = state.lock();
@@ -391,7 +390,7 @@ pub async fn merge(
     if remotes.is_empty() {
         return Ok(snapshot);
     }
-    let names = names(peers).await?;
+    let names = names(app).await?;
     for (name, host_id, show_agents) in &names.peers {
         if !show_agents || !peers.connected(host_id) {
             continue;
@@ -399,7 +398,7 @@ pub async fn merge(
         let Some((_, projects)) = remotes.iter().find(|(id, _)| id == host_id) else {
             continue;
         };
-        let view = view(name, host_id, &names.me).await?;
+        let view = view(&app.db, name, host_id, &names.me).await?;
         for project in projects {
             let Some(remote_id) = project["project"]["id"].as_str() else {
                 continue;
@@ -504,7 +503,7 @@ fn qualify_project(view: &View, project: &Value) -> Result<ProjectWorkbench, ser
 
 /// `workbench.read {bots, since}`: this host's own records. The Rust
 /// server has no bot or assistant projects, so `bots` changes nothing.
-pub async fn serve_read(params: Value) -> laravel::Result<Value> {
+pub async fn serve_read(app: &App, params: Value) -> AppResult<Value> {
     let since = match (
         params["since"]["epoch"].as_str(),
         params["since"]["version"].as_u64(),
@@ -512,8 +511,7 @@ pub async fn serve_read(params: Value) -> laravel::Result<Value> {
         (Some(epoch), Some(version)) => Some((epoch.to_owned(), version)),
         _ => None,
     };
-    let workbench = laravel::resolve::<crate::workbench::Workbench>().await?;
-    workbench.read_local(since).await
+    app.workbench.read_local(app, since).await
 }
 
 /// This host's own records changed: paired hosts showing them read again.
@@ -525,12 +523,12 @@ pub fn announce(peers: &Peers) {
 
 /// This host's todos, scratchpads or links changed: tell paired hosts, so
 /// their open views of them refresh.
-pub async fn announce_topics(event: Event<DataChanged>, peers: laravel::container::Inject<Peers>) {
+pub async fn announce_topics(app: &App, event: &DataChanged) {
     if !event.topics.contains(&ChangeTopic::Context) {
         return;
     }
-    for host_id in peers.connected_hosts() {
-        peers.emit(
+    for host_id in app.peers.connected_hosts() {
+        app.peers.emit(
             &host_id,
             "data.changed",
             Some(json!({ "topics": ["context"] })),
@@ -556,9 +554,10 @@ pub fn data_changed(peers: &Peers, payload: Option<&Value>) {
 
 /// Paired hosts' turned-on bots, for the hosts whose agents show here,
 /// as `bots.read` gave them. Their IDs are qualified with the host's name.
-pub async fn remote_bots(peers: &Peers) -> laravel::Result<Vec<Value>> {
+pub async fn remote_bots(app: &App) -> AppResult<Vec<Value>> {
+    let peers = &app.peers;
     let bots: HashMap<String, Vec<Value>> = peers.relay().lock().workbenches.bots.clone();
-    let names = names(peers).await?;
+    let names = names(app).await?;
     let mut listed = Vec::new();
     for (name, host_id, show_agents) in &names.peers {
         let Some(host_bots) = bots.get(host_id) else {
@@ -567,7 +566,7 @@ pub async fn remote_bots(peers: &Peers) -> laravel::Result<Vec<Value>> {
         if !show_agents || !peers.connected(host_id) {
             continue;
         }
-        let view = view(name, host_id, &names.me).await?;
+        let view = view(&app.db, name, host_id, &names.me).await?;
         for bot in host_bots {
             let mut bot = bot.clone();
             if let Some(id) = bot["id"].as_str() {

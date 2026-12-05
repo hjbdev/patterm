@@ -12,6 +12,9 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 
+use crate::app::App;
+use crate::error::{AppError, AppResult};
+
 #[derive(Debug, thiserror::Error)]
 pub enum DeliveryError {
     /// No service can type into agent conversations yet.
@@ -21,11 +24,11 @@ pub enum DeliveryError {
     #[error("{0}")]
     Refused(String),
     #[error("{0}")]
-    Failed(laravel::Error),
+    Failed(AppError),
 }
 
-impl From<laravel::Error> for DeliveryError {
-    fn from(error: laravel::Error) -> Self {
+impl From<AppError> for DeliveryError {
+    fn from(error: AppError) -> Self {
         Self::Failed(error)
     }
 }
@@ -34,10 +37,10 @@ impl DeliveryError {
     /// The error a caller sees. Agents and clients show only 4xx messages,
     /// so an unavailable service is a 422 that says so; a fault stays a
     /// server error.
-    pub fn into_http(self) -> laravel::Error {
+    pub fn into_http(self) -> AppError {
         match self {
             Self::Unavailable | Self::Refused(_) => {
-                laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, self.to_string())
+                AppError::http(StatusCode::UNPROCESSABLE_ENTITY, self.to_string())
             }
             Self::Failed(error) => error,
         }
@@ -54,6 +57,7 @@ pub trait Deliver: Send + Sync {
     /// can say who sent it.
     fn deliver<'a>(
         &'a self,
+        app: &'a App,
         process_id: &'a str,
         text: &'a str,
         from_process_id: &'a str,
@@ -75,11 +79,14 @@ impl AgentMessages {
 
     pub async fn deliver(
         &self,
+        app: &App,
         process_id: &str,
         text: &str,
         from_process_id: &str,
     ) -> Result<Typed, DeliveryError> {
-        self.inner.deliver(process_id, text, from_process_id).await
+        self.inner
+            .deliver(app, process_id, text, from_process_id)
+            .await
     }
 }
 
@@ -100,7 +107,7 @@ impl AgentMessages {
 struct Unavailable;
 
 impl Deliver for Unavailable {
-    fn deliver<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> Delivery<'a> {
+    fn deliver<'a>(&'a self, _: &'a App, _: &'a str, _: &'a str, _: &'a str) -> Delivery<'a> {
         Box::pin(async { Err(DeliveryError::Unavailable) })
     }
 }
@@ -113,15 +120,22 @@ struct Live;
 impl Deliver for Live {
     fn deliver<'a>(
         &'a self,
+        app: &'a App,
         process_id: &'a str,
         text: &'a str,
         from_process_id: &'a str,
     ) -> Delivery<'a> {
         Box::pin(async move {
-            match crate::bots::relay::Relay::deliver_notice(process_id, text, from_process_id).await
+            match crate::bots::relay::Relay::deliver_notice(
+                app,
+                process_id,
+                text,
+                from_process_id,
+            )
+            .await
             {
                 Ok(typed) => Ok(typed),
-                Err(error) if error.status().is_client_error() => {
+                Err(error) if error.status_code().is_client_error() => {
                     Err(DeliveryError::Refused(error.to_string()))
                 }
                 Err(error) => Err(DeliveryError::Failed(error)),
@@ -147,42 +161,47 @@ pub enum Typed {
 /// takes it as a prompt, anything else as terminal input. A stopped
 /// process is refused.
 pub async fn type_into(
+    app: &App,
     process_id: &str,
     text: &str,
     preserve_attention: bool,
-) -> laravel::Result<Typed> {
-    use laravel::db;
+) -> AppResult<Typed> {
     use patterm_protocol::agents::DeliveryOutcome;
 
-    #[derive(db::FromRow)]
+    #[derive(sqlx::FromRow)]
     struct Target {
         id: String,
         kind: String,
         status: String,
         session: i64,
     }
-    let target = db::connection(crate::database::APP_READ)?
-        .query(
-            "select processes.id, processes.kind, processes.status,
-                exists(select 1 from sessions where sessions.process_id = processes.id) as session
-             from processes where processes.id = ? or processes.pty_process_id = ?
-             order by processes.status = 'running' desc limit 1",
+    let target = sqlx::query_as::<_, Target>(
+        "select processes.id, processes.kind, processes.status,
+            exists(select 1 from sessions where sessions.process_id = processes.id) as session
+         from processes where processes.id = ? or processes.pty_process_id = ?
+         order by processes.status = 'running' desc limit 1",
+    )
+    .bind(process_id)
+    .bind(process_id)
+    .fetch_optional(app.db.read())
+    .await?
+    .ok_or_else(|| {
+        AppError::http(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("unknown process: {process_id}"),
         )
-        .bind(process_id)
-        .bind(process_id)
-        .select_one_as::<Target>()
-        .await?
-        .ok_or_else(|| crate::mcp::refused(format!("unknown process: {process_id}")))?;
+    })?;
     if target.status != "running" {
-        return Err(crate::mcp::refused(format!(
-            "process {} is not running",
-            target.id
-        )));
+        return Err(AppError::http(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("process {} is not running", target.id),
+        ));
     }
     if target.kind == "agent" || target.session != 0 {
-        let agents: Arc<crate::agents::Agents> =
-            laravel::resolve::<crate::agents::Agents>().await?.into();
-        let sent = agents.input(&target.id, text, preserve_attention).await?;
+        let sent = app
+            .agents
+            .input(app, &target.id, text, preserve_attention)
+            .await?;
         return Ok(match sent.delivery {
             DeliveryOutcome::Uncertain => Typed::Uncertain,
             DeliveryOutcome::Held => match sent.error {
@@ -193,7 +212,6 @@ pub async fn type_into(
             DeliveryOutcome::Dropped => Typed::Dropped,
         });
     }
-    let terminals = laravel::resolve::<crate::terminals::Terminals>().await?;
-    crate::processes::send_input(&terminals, &target.id, "text", text, true).await?;
+    crate::processes::send_input(app, &target.id, "text", text, true).await?;
     Ok(Typed::Sent)
 }

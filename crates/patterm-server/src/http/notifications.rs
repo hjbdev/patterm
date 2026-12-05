@@ -5,9 +5,9 @@
 //! `POST /api/processes/{id}/close-request`; and Web Push devices:
 //! `GET /api/push/key`, and `GET`, `POST` and `DELETE /api/push/subscriptions`.
 
-use laravel::container::Inject;
-use laravel::http::Json;
-use laravel::routing::{Params, Router};
+use axum::extract::{Path, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use patterm_protocol::notifications::{
     CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, NotificationPage,
     NotificationRead, NotificationResolve, NotificationState, NotificationTested,
@@ -18,132 +18,142 @@ use patterm_protocol::push::{
 };
 
 use super::{ApiJson, ApiQuery, PeerRelayed};
-use crate::agent_messages::AgentMessages;
+use crate::app::App;
+use crate::error::AppResult;
 use crate::notifications::{self, Selection, close_requests};
-use crate::pairing::Peers;
-use crate::push::Push;
-use crate::terminals::Terminals;
 
-pub fn routes(route: &mut Router) {
-    route.get("/notifications", list);
-    route.get("/notifications/state", state);
-    route.post("/notifications/read", read);
-    route.post("/notifications/resolve", resolve);
-    route.post("/notifications/test", test);
-    route.get("/push/key", push_key);
-    route.get("/push/subscriptions", push_subscriptions);
-    route.post("/push/subscriptions", push_subscribe);
-    route.delete("/push/subscriptions", push_unsubscribe);
-    route.post("/processes/{process}/close-request", answer_close_request);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/notifications", get(list))
+        .route("/api/notifications/state", get(state))
+        .route("/api/notifications/read", post(read))
+        .route("/api/notifications/resolve", post(resolve))
+        .route("/api/notifications/test", post(test))
+        .route("/api/push/key", get(push_key))
+        .route(
+            "/api/push/subscriptions",
+            get(push_subscriptions)
+                .post(push_subscribe)
+                .delete(push_unsubscribe),
+        )
+        .route(
+            "/api/processes/{process}/close-request",
+            post(answer_close_request),
+        )
 }
 
-async fn test(messages: Inject<AgentMessages>) -> laravel::Result<Json<NotificationTested>> {
+async fn test(State(app): State<App>) -> AppResult<Json<NotificationTested>> {
     Ok(Json(NotificationTested {
-        raised: notifications::test(&messages).await?,
+        raised: notifications::test(&app).await?,
     }))
 }
 
-async fn push_key(push: Inject<Push>) -> laravel::Result<Json<PushPublicKey>> {
+async fn push_key(State(app): State<App>) -> AppResult<Json<PushPublicKey>> {
     Ok(Json(PushPublicKey {
-        public_key: push.public_key()?,
+        public_key: app.push.public_key()?,
     }))
 }
 
 async fn push_subscriptions(
-    push: Inject<Push>,
-) -> laravel::Result<Json<Vec<PushSubscriptionSummary>>> {
-    Ok(Json(push.list().await?))
+    State(app): State<App>,
+) -> AppResult<Json<Vec<PushSubscriptionSummary>>> {
+    Ok(Json(app.push.list(&app.db).await?))
 }
 
 async fn push_subscribe(
-    push: Inject<Push>,
+    State(app): State<App>,
     ApiJson(input): ApiJson<PushSubscribe>,
-) -> laravel::Result<Json<PushSubscriptionSummary>> {
-    Ok(Json(push.subscribe(input).await?))
+) -> AppResult<Json<PushSubscriptionSummary>> {
+    Ok(Json(app.push.subscribe(&app, input).await?))
 }
 
 /// By endpoint or ID, in the body: an endpoint is a URL, too long and too
 /// private for a path.
 async fn push_unsubscribe(
-    push: Inject<Push>,
+    State(app): State<App>,
     ApiJson(input): ApiJson<PushUnsubscribe>,
-) -> laravel::Result<Json<PushUnsubscribed>> {
+) -> AppResult<Json<PushUnsubscribed>> {
     Ok(Json(PushUnsubscribed {
-        removed: push.unsubscribe(&input.endpoint).await?,
+        removed: app.push.unsubscribe(&app.db, &input.endpoint).await?,
     }))
 }
 
 async fn state(
+    State(app): State<App>,
     PeerRelayed(relayed): PeerRelayed,
-    peers: Inject<Peers>,
-) -> laravel::Result<Json<NotificationState>> {
+) -> AppResult<Json<NotificationState>> {
     let unread = if relayed {
-        notifications::unread().await?
+        notifications::unread(&app.db).await?
     } else {
-        crate::relay::notifications::unread(&peers).await?
+        crate::relay::notifications::unread(&app).await?
     };
     Ok(Json(NotificationState { unread }))
 }
 
 async fn list(
+    State(app): State<App>,
     PeerRelayed(relayed): PeerRelayed,
-    peers: Inject<Peers>,
     ApiQuery(query): ApiQuery<NotificationListQuery>,
-) -> laravel::Result<Json<NotificationPage>> {
+) -> AppResult<Json<NotificationPage>> {
     let page = if relayed {
-        notifications::list(&query).await?
+        notifications::list(&app.db, &query).await?
     } else {
-        crate::relay::notifications::list(&peers, &query).await?
+        crate::relay::notifications::list(&app, &query).await?
     };
     Ok(Json(page))
 }
 
 async fn read(
+    State(app): State<App>,
     PeerRelayed(relayed): PeerRelayed,
-    peers: Inject<Peers>,
     ApiJson(input): ApiJson<NotificationRead>,
-) -> laravel::Result<Json<NotificationsUpdated>> {
+) -> AppResult<Json<NotificationsUpdated>> {
     notifications::checked_ids(input.ids.as_deref())?;
     let updated = if relayed {
-        notifications::mark_read(Selection {
-            ids: input.ids.as_deref().unwrap_or_default(),
-            process_id: input.process_id.as_deref(),
-            session_id: input.session_id.as_deref(),
-            all: input.all.unwrap_or(false),
-            ..Selection::default()
-        })
+        notifications::mark_read(
+            &app,
+            Selection {
+                ids: input.ids.as_deref().unwrap_or_default(),
+                process_id: input.process_id.as_deref(),
+                session_id: input.session_id.as_deref(),
+                all: input.all.unwrap_or(false),
+                ..Selection::default()
+            },
+        )
         .await?
     } else {
-        crate::relay::notifications::read(&peers, &input).await?
+        crate::relay::notifications::read(&app, &input).await?
     };
     Ok(Json(NotificationsUpdated { updated }))
 }
 
 async fn resolve(
+    State(app): State<App>,
     PeerRelayed(relayed): PeerRelayed,
-    peers: Inject<Peers>,
     ApiJson(input): ApiJson<NotificationResolve>,
-) -> laravel::Result<Json<NotificationsUpdated>> {
+) -> AppResult<Json<NotificationsUpdated>> {
     notifications::checked_ids(input.ids.as_deref())?;
     let updated = if relayed {
-        notifications::resolve(Selection {
-            ids: input.ids.as_deref().unwrap_or_default(),
-            process_id: input.process_id.as_deref(),
-            ..Selection::default()
-        })
+        notifications::resolve(
+            &app,
+            Selection {
+                ids: input.ids.as_deref().unwrap_or_default(),
+                process_id: input.process_id.as_deref(),
+                ..Selection::default()
+            },
+        )
         .await?
     } else {
-        crate::relay::notifications::resolve(&peers, &input).await?
+        crate::relay::notifications::resolve(&app, &input).await?
     };
     Ok(Json(NotificationsUpdated { updated }))
 }
 
 async fn answer_close_request(
-    messages: Inject<AgentMessages>,
-    terminals: Inject<Terminals>,
-    Params(id): Params<String>,
+    State(app): State<App>,
+    Path(id): Path<String>,
     ApiJson(input): ApiJson<CloseRequestAnswer>,
-) -> laravel::Result<Json<CloseRequestAnswered>> {
+) -> AppResult<Json<CloseRequestAnswered>> {
     // Feedback is a prompt, so it needs the controlling client:
     // `patterm:agent:close-answer` on the socket.
     if input
@@ -155,7 +165,5 @@ async fn answer_close_request(
             "Take control of this agent to keep it open with a reason",
         ));
     }
-    Ok(Json(
-        close_requests::answer(&messages, &terminals, &id, input).await?,
-    ))
+    Ok(Json(close_requests::answer(&app, &id, input).await?))
 }

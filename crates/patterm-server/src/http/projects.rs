@@ -1,9 +1,10 @@
 //! `/api/projects`: list, create, rename, logos, snooze and remove; and
 //! `/api/directories`, for choosing a new project's folder.
 
-use laravel::container::Inject;
-use laravel::http::{Json, NoContent};
-use laravel::routing::{Params, Router};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{delete, get, put};
+use axum::{Json, Router};
 use patterm_protocol::directories::{DirectoryListing, DirectoryQuery};
 use patterm_protocol::projects::{
     CreatedProject, LogoCandidates, NewProject, Project, ProjectLogo, ProjectRename,
@@ -11,103 +12,109 @@ use patterm_protocol::projects::{
 use patterm_protocol::snooze::{ProjectSnoozed, ProjectWoke, SnoozeProject};
 
 use super::{ApiJson, ApiQuery};
-use crate::directories;
-use crate::projects::{self, LaunchFence};
-use crate::snooze::ProjectSnoozes;
-use crate::terminals::Terminals;
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 use crate::timeline::Actor;
+use crate::{directories, projects};
 
-pub fn routes(route: &mut Router) {
-    route.get("/projects", index);
-    route.post("/projects", store);
-    route.put("/projects/{project}/name", rename);
-    route.get("/projects/{project}/logo-candidates", logo_candidates);
-    route.put("/projects/{project}/logo", set_logo);
-    route.delete("/projects/{project}", destroy);
-    route.put("/projects/{project}/snooze", snooze);
-    route.delete("/projects/{project}/snooze", wake);
-    route.get("/directories", directories);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/projects", get(index).post(store))
+        .route("/api/projects/{project}", delete(destroy))
+        .route("/api/projects/{project}/name", put(rename))
+        .route("/api/projects/{project}/logo-candidates", get(logo_candidates))
+        .route("/api/projects/{project}/logo", put(set_logo))
+        .route("/api/projects/{project}/snooze", put(snooze).delete(wake))
+        .route("/api/directories", get(directories))
 }
 
-async fn index() -> laravel::Result<Json<Vec<Project>>> {
-    Ok(Json(projects::list().await?))
+async fn index(State(app): State<App>) -> AppResult<Json<Vec<Project>>> {
+    Ok(Json(projects::list(&app.db).await?))
 }
 
-async fn store(ApiJson(input): ApiJson<NewProject>) -> laravel::Result<Json<CreatedProject>> {
-    Ok(Json(projects::create(input, &Actor::user()).await?))
+async fn store(
+    State(app): State<App>,
+    ApiJson(input): ApiJson<NewProject>,
+) -> AppResult<Json<CreatedProject>> {
+    Ok(Json(projects::create(&app, input, &Actor::user()).await?))
 }
 
 async fn rename(
-    Params(project_id): Params<String>,
+    State(app): State<App>,
+    Path(project_id): Path<String>,
     ApiJson(input): ApiJson<ProjectRename>,
-) -> laravel::Result<Json<Project>> {
+) -> AppResult<Json<Project>> {
     Ok(Json(
-        projects::rename(&project_id, &input.name, &Actor::user()).await?,
+        projects::rename(&app, &project_id, &input.name, &Actor::user()).await?,
     ))
 }
 
 async fn destroy(
-    fence: Inject<LaunchFence>,
-    terminals: Inject<Terminals>,
-    Params(project_id): Params<String>,
-) -> laravel::Result<NoContent> {
+    State(app): State<App>,
+    Path(project_id): Path<String>,
+) -> AppResult<StatusCode> {
     // Once admitted, the removal owns the fence and its cleanup even if this
     // request's client disconnects. It must not be dropped with the handler.
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let project = project_id.clone();
-    laravel::task::background(async move {
-        let result = projects::remove(&fence, &terminals, &project, &Actor::user()).await;
+    tokio::spawn(async move {
+        let result = projects::remove(&app, &project, &Actor::user()).await;
         if let Err(error) = &result {
             tracing::warn!(%error, project, "removing the project failed");
         }
         let _ = sender.send(result);
-        Ok(())
-    })?;
+    });
     match receiver.await {
         Ok(result) => result?,
         Err(_) => {
-            return Err(laravel::Error::msg(
+            return Err(AppError::msg(
                 "the project removal stopped before it finished",
             ));
         }
     }
-    Ok(NoContent)
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn logo_candidates(
-    Params(project_id): Params<String>,
-) -> laravel::Result<Json<LogoCandidates>> {
-    Ok(Json(projects::logo::candidates(&project_id).await?))
+    State(app): State<App>,
+    Path(project_id): Path<String>,
+) -> AppResult<Json<LogoCandidates>> {
+    Ok(Json(
+        projects::logo::candidates(&app.db, &project_id).await?,
+    ))
 }
 
 async fn set_logo(
-    Params(project_id): Params<String>,
+    State(app): State<App>,
+    Path(project_id): Path<String>,
     ApiJson(input): ApiJson<ProjectLogo>,
-) -> laravel::Result<Json<Project>> {
+) -> AppResult<Json<Project>> {
     Ok(Json(
-        projects::logo::set(&project_id, input.logo, &Actor::user()).await?,
+        projects::logo::set(&app, &project_id, input.logo, &Actor::user()).await?,
     ))
 }
 
 /// Snoozes a project until a time, holding its notifications.
 async fn snooze(
-    snoozes: Inject<ProjectSnoozes>,
-    Params(project_id): Params<String>,
+    State(app): State<App>,
+    Path(project_id): Path<String>,
     ApiJson(input): ApiJson<SnoozeProject>,
-) -> laravel::Result<Json<ProjectSnoozed>> {
-    Ok(Json(snoozes.snooze(&project_id, &input.until).await?))
+) -> AppResult<Json<ProjectSnoozed>> {
+    Ok(Json(
+        app.snoozes.snooze(&app, &project_id, &input.until).await?,
+    ))
 }
 
 /// Wakes it now and summarises what was held.
 async fn wake(
-    snoozes: Inject<ProjectSnoozes>,
-    Params(project_id): Params<String>,
-) -> laravel::Result<Json<ProjectWoke>> {
-    Ok(Json(snoozes.wake(&project_id).await?))
+    State(app): State<App>,
+    Path(project_id): Path<String>,
+) -> AppResult<Json<ProjectWoke>> {
+    Ok(Json(app.snoozes.wake(&app, &project_id).await?))
 }
 
 async fn directories(
     ApiQuery(query): ApiQuery<DirectoryQuery>,
-) -> laravel::Result<Json<DirectoryListing>> {
+) -> AppResult<Json<DirectoryListing>> {
     Ok(Json(directories::list(query).await?))
 }

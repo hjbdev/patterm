@@ -3,11 +3,9 @@
 //! helper ops agents' harnesses use.
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
-use laravel::context::Context;
 use patterm_mcp_client::{
     ConnectOptions, Hub, HubOptions, OAuth, OAuthOptions, ServerConfig, ServerSource, Tokens,
     TokensOptions, Transport, client_metadata_url_from_env,
@@ -18,28 +16,24 @@ use serde_json::{Value, json};
 use super::credentials::SqliteCredentials;
 use super::proxy::{self, Endpoint, McpHttpProxy, Upstream};
 use super::servers;
-use crate::events::DataChanged;
+use crate::app::{App, AppState};
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 use crate::mcp::callers::Caller;
 use crate::mcp::code_mode::CODE_MODE_HARNESSES;
 use crate::mcp::refused;
 
-/// The registry as the MCP client reads it, on every use, in the
-/// application's context.
-struct Registry(Context);
+/// The registry as the MCP client reads it, on every use.
+struct Registry(Weak<AppState>);
 
 #[async_trait]
 impl ServerSource for Registry {
     async fn server(&self, id: &str) -> Option<ServerConfig> {
-        let id = id.to_owned();
-        match self
-            .0
-            .clone()
-            .scope(async move { servers::find(&id).await })
-            .await
-        {
+        let app = self.0.upgrade()?;
+        match servers::find(&app, id).await {
             Ok(row) => row.map(|row| row.config()),
             Err(error) => {
-                laravel::report(error);
+                tracing::error!(%error, server_id = id, "reading an external MCP server failed");
                 None
             }
         }
@@ -58,27 +52,20 @@ pub struct Inner {
 pub struct External(Arc<OnceLock<Arc<Inner>>>);
 
 impl External {
-    pub fn get(&self) -> laravel::Result<Arc<Inner>> {
+    pub fn get(&self) -> AppResult<Arc<Inner>> {
         self.0
             .get()
             .cloned()
-            .ok_or_else(|| laravel::Error::msg("external MCP servers are still starting"))
+            .ok_or_else(|| AppError::msg("external MCP servers are still starting"))
     }
 
-    pub async fn resolve() -> laravel::Result<Arc<Inner>> {
-        laravel::resolve::<Self>().await?.get()
-    }
-
-    /// Builds the service in the application's context and starts the
+    /// Builds the service with weak back-references to `app` and starts the
     /// proxy. A proxy that can't start leaves Codex without HTTP servers,
     /// not the app without MCP.
-    pub async fn start(&self, data_dir: &Path, public_origin: &str) -> laravel::Result<()> {
-        let context = Context::current().ok_or_else(|| {
-            laravel::Error::msg("external MCP starts in the application's context")
-        })?;
-        let source: Arc<dyn ServerSource> = Arc::new(Registry(context.clone()));
+    pub async fn start(&self, app: &App) -> AppResult<()> {
+        let source: Arc<dyn ServerSource> = Arc::new(Registry(Arc::downgrade(app)));
         let hub_slot: Arc<OnceLock<Hub>> = Arc::default();
-        let changed_context = context.clone();
+        let changed_app = Arc::downgrade(app);
         let changed_hub = Arc::clone(&hub_slot);
         // A sign-in, refresh failure or sign-out: the hub reconnects with the
         // new credentials and Settings shows them.
@@ -86,12 +73,12 @@ impl External {
             if let Some(hub) = changed_hub.get() {
                 hub.invalidate(server_id);
             }
-            announce(&changed_context);
+            announce(changed_app.clone());
         });
         let tokens = Tokens::with_options(
             Arc::new(SqliteCredentials {
-                context: context.clone(),
-                vault: laravel::resolve::<crate::secrets::Secrets>().await?.vault(),
+                db: app.db.clone(),
+                vault: app.secrets.vault(),
             }),
             Arc::clone(&source),
             TokensOptions {
@@ -103,34 +90,36 @@ impl External {
         let oauth = OAuth::new(
             &tokens,
             OAuthOptions {
-                public_origin: Some(public_origin.to_owned()),
+                public_origin: Some(app.config.public_origin.clone()),
                 client_metadata_url: client_metadata_url_from_env(metadata.as_deref()),
             },
         )
-        .map_err(|error| laravel::Error::msg(error.to_string()))?;
-        let catalog_context = context.clone();
+        .map_err(|error| AppError::msg(error.to_string()))?;
+        let catalog_app = Arc::downgrade(app);
         let hub = Hub::new(
             source,
             tokens.clone(),
             HubOptions {
                 connect: ConnectOptions::default(),
-                on_catalog_changed: Some(Arc::new(move |_| announce(&catalog_context))),
+                on_catalog_changed: Some(Arc::new(move |_| announce(catalog_app.clone()))),
                 ..HubOptions::default()
             },
         );
         let _ = hub_slot.set(hub.clone());
         let upstream: Arc<dyn Upstream> = Arc::new(Helpers {
             tokens: tokens.clone(),
-            context,
+            app: Arc::downgrade(app),
         });
-        let proxy = match McpHttpProxy::start(&data_dir.join(proxy::STATE_FILE), upstream).await {
+        let proxy = match McpHttpProxy::start(&app.config.data_dir.join(proxy::STATE_FILE), upstream)
+            .await
+        {
             Ok(proxy) => Some(proxy),
             Err(error) => {
                 tracing::error!(%error, "the MCP HTTP proxy could not start; Codex gets no remote MCP servers");
                 None
             }
         };
-        crate::mcp::code_mode::refresh_execute_description().await?;
+        crate::mcp::code_mode::refresh_execute_description(app).await?;
         let _ = self.0.set(Arc::new(Inner {
             tokens,
             oauth,
@@ -151,16 +140,18 @@ impl External {
     }
 }
 
-fn announce(context: &Context) {
-    let context = context.clone();
-    tokio::spawn(context.scope(async {
-        let changed = DataChanged {
-            topics: vec![ChangeTopic::McpServers],
-        };
-        if let Err(error) = changed.dispatch().await {
-            laravel::report(error);
+fn announce(app: Weak<AppState>) {
+    tokio::spawn(async move {
+        if let Some(app) = app.upgrade() {
+            events::dispatch(
+                &app,
+                DataChanged {
+                    topics: vec![ChangeTopic::McpServers],
+                },
+            )
+            .await;
         }
-    }));
+    });
 }
 
 /// Who asks for a server's credentials or command: an agent's helper, or
@@ -171,15 +162,15 @@ pub enum HelperCaller<'a> {
 }
 
 /// The harness of the agent behind a helper.
-async fn harness(caller: &HelperCaller<'_>) -> laravel::Result<String> {
+async fn harness(app: &App, caller: &HelperCaller<'_>) -> AppResult<String> {
     match caller {
         HelperCaller::Agent(identity) => {
-            Ok(Caller::resolve(identity).await?.harness.unwrap_or_default())
+            Ok(Caller::resolve(&app.db, identity).await?.harness.unwrap_or_default())
         }
         // The bridge serves OpenCode's sessions only, so its token is the
         // harness.
         HelperCaller::OpenCodeBridge(token) => {
-            if crate::mcp::opencode::is_bridge(Some(token)).await? {
+            if crate::mcp::opencode::is_bridge(&app.config, Some(token)) {
                 Ok("opencode".to_owned())
             } else {
                 Err(refused("OpenCode bridge is unavailable"))
@@ -192,11 +183,12 @@ async fn harness(caller: &HelperCaller<'_>) -> laravel::Result<String> {
 /// enabled, and `direct` for harnesses that reach the rest through code
 /// mode.
 pub async fn delivered(
+    app: &App,
     server_id: &str,
     caller: &HelperCaller<'_>,
-) -> laravel::Result<servers::Row> {
-    let harness = harness(caller).await?;
-    let row = servers::get(server_id).await?;
+) -> AppResult<servers::Row> {
+    let harness = harness(app, caller).await?;
+    let row = servers::get(app, server_id).await?;
     let config = row.config();
     let code_mode = CODE_MODE_HARNESSES.contains(&harness.as_str());
     if !config.enabled || (code_mode && config.delivery != patterm_mcp_client::Delivery::Direct) {
@@ -208,7 +200,7 @@ pub async fn delivered(
     Ok(row)
 }
 
-fn remote(row: &servers::Row) -> laravel::Result<String> {
+fn remote(row: &servers::Row) -> AppResult<String> {
     match row.config().transport {
         Transport::Http { url, .. } => Ok(url),
         Transport::Stdio { .. } => Err(refused(format!("{} is not a remote server", row.name))),
@@ -221,7 +213,7 @@ async fn endpoint(
     tokens: &Tokens,
     row: &servers::Row,
     rejected: Option<&str>,
-) -> laravel::Result<(String, BTreeMap<String, String>)> {
+) -> AppResult<(String, BTreeMap<String, String>)> {
     tokens
         .endpoint(&row.config(), rejected.filter(|token| !token.is_empty()))
         .await
@@ -231,13 +223,14 @@ async fn endpoint(
 /// The socket's helper ops: `mcp-headers`, `mcp-proxy-headers`,
 /// `mcp-endpoint` and `mcp-exec`.
 pub async fn helper_op(
+    app: &App,
     op: &str,
     server_id: &str,
     rejected: Option<&str>,
     caller: HelperCaller<'_>,
-) -> laravel::Result<Value> {
-    let inner = External::resolve().await?;
-    let row = delivered(server_id, &caller).await?;
+) -> AppResult<Value> {
+    let inner = app.external.get()?;
+    let row = delivered(app, server_id, &caller).await?;
     match op {
         "mcp-headers" => {
             let (_, headers) = endpoint(&inner.tokens, &row, rejected).await?;
@@ -275,21 +268,20 @@ pub async fn helper_op(
 /// The proxy's view of the registry and tokens.
 struct Helpers {
     tokens: Tokens,
-    context: Context,
+    app: Weak<AppState>,
 }
 
 #[async_trait]
 impl Upstream for Helpers {
     async fn authorize(&self, server_id: &str, identity: &str) -> Result<(), String> {
-        let (server_id, identity) = (server_id.to_owned(), identity.to_owned());
-        self.context
-            .clone()
-            .scope(async move {
-                let row = delivered(&server_id, &HelperCaller::Agent(&identity)).await?;
-                remote(&row).map(drop)
-            })
+        let app = self
+            .app
+            .upgrade()
+            .ok_or_else(|| "Patterm is stopping".to_owned())?;
+        let row = delivered(&app, server_id, &HelperCaller::Agent(identity))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        remote(&row).map(drop).map_err(|error| error.to_string())
     }
 
     async fn endpoint(
@@ -298,21 +290,20 @@ impl Upstream for Helpers {
         identity: &str,
         rejected: Option<&str>,
     ) -> Result<Endpoint, String> {
-        let (server_id, identity) = (server_id.to_owned(), identity.to_owned());
-        let rejected = rejected.map(str::to_owned);
-        let tokens = self.tokens.clone();
-        self.context
-            .clone()
-            .scope(async move {
-                let row = delivered(&server_id, &HelperCaller::Agent(&identity)).await?;
-                remote(&row)?;
-                let (url, headers) = endpoint(&tokens, &row, rejected.as_deref()).await?;
-                Ok::<_, laravel::Error>(Endpoint {
-                    url,
-                    headers: headers.into_iter().collect(),
-                })
-            })
+        let app = self
+            .app
+            .upgrade()
+            .ok_or_else(|| "Patterm is stopping".to_owned())?;
+        let row = delivered(&app, server_id, &HelperCaller::Agent(identity))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        remote(&row).map_err(|error| error.to_string())?;
+        let (url, headers) = endpoint(&self.tokens, &row, rejected)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Endpoint {
+            url,
+            headers: headers.into_iter().collect(),
+        })
     }
 }

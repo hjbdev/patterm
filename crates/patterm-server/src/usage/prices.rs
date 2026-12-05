@@ -10,11 +10,13 @@ use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use laravel::http::client;
-use laravel::time::{Timestamp, ToSpan};
+use jiff::Timestamp;
 use patterm_protocol::changes::ChangeTopic;
 use serde::{Deserialize, Serialize};
 
+use crate::app::App;
+use crate::error::AppResult;
+use crate::outbound_http::OutboundHttp;
 use crate::settings::{self, Setting};
 
 /// LiteLLM's public list of model prices. Fetching it sends nothing about
@@ -248,21 +250,21 @@ fn per_million(per_token: f64) -> f64 {
 /// Loads the saved prices, then keeps them current from LiteLLM's list:
 /// daily, with hourly retries after a failure. A failed fetch keeps the
 /// previous prices and records the error.
-pub async fn run() {
-    match settings::read::<ModelPriceCatalog>().await {
+pub async fn run(app: &App) {
+    match settings::read::<ModelPriceCatalog>(&app.db).await {
         Ok(catalog) => apply(&catalog),
         Err(error) => tracing::warn!(%error, "saved model prices could not be read"),
     }
     loop {
-        if let Err(error) = refresh_if_stale().await {
+        if let Err(error) = refresh_if_stale(app).await {
             tracing::warn!(%error, "model prices could not be saved");
         }
         tokio::time::sleep(CHECK).await;
     }
 }
 
-async fn refresh_if_stale() -> laravel::Result<()> {
-    let previous = settings::read::<ModelPriceCatalog>().await?;
+async fn refresh_if_stale(app: &App) -> AppResult<()> {
+    let previous = settings::read::<ModelPriceCatalog>(&app.db).await?;
     let age = previous
         .refreshed_at
         .as_deref()
@@ -271,7 +273,7 @@ async fn refresh_if_stale() -> laravel::Result<()> {
     if age.is_some_and(|age| age < REFRESH) {
         return Ok(());
     }
-    let catalog = match fetch().await {
+    let catalog = match fetch(&app.http).await {
         Ok(prices) => {
             tracing::debug!(models = prices.len(), "model prices refreshed");
             ModelPriceCatalog {
@@ -289,13 +291,14 @@ async fn refresh_if_stale() -> laravel::Result<()> {
             }
         }
     };
-    apply(&settings::update(catalog).await?);
+    apply(&settings::update(app, catalog).await?);
     Ok(())
 }
 
-async fn fetch() -> Result<ModelPriceTable, String> {
-    let response = client::get(MODEL_PRICES_URL)
-        .total_timeout(60.seconds())
+async fn fetch(http: &OutboundHttp) -> Result<ModelPriceTable, String> {
+    let response = http
+        .get(MODEL_PRICES_URL)
+        .total_timeout(Duration::from_secs(60))
         .stream()
         .await
         .map_err(|error| error.to_string())?;

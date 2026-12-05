@@ -4,11 +4,11 @@
 
 use std::collections::VecDeque;
 
-use laravel::db;
 use patterm_history::History;
 
 use super::role;
-use crate::database::APP_READ;
+use crate::database::Database;
+use crate::error::AppResult;
 
 const CHAR_BUDGET: usize = 16_000;
 const TURN_LIMIT: usize = 40;
@@ -23,7 +23,7 @@ pub struct Handoff {
     turns: Vec<String>,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Helper {
     id: String,
     name: String,
@@ -31,7 +31,7 @@ struct Helper {
     project: String,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Prior {
     session_id: String,
     resume_id: Option<String>,
@@ -41,26 +41,25 @@ struct Prior {
 /// The handoff for `bot_id`'s next session, or `None` when there's nothing
 /// to carry over.
 pub async fn build(
+    db: &Database,
     bot_id: &str,
     project_id: &str,
     history: Option<&History>,
-) -> laravel::Result<Option<Handoff>> {
-    let read = db::connection(APP_READ)?;
-    let helpers: Vec<Helper> = read
-        .query(
-            "select processes.id, processes.name, processes.activity,
-                    coalesce(projects.name, processes.project_id) as project
-             from processes left join projects on projects.id = processes.project_id
-             where processes.status = 'running' and processes.kind = 'agent'
-               and processes.parent_process_id in
-                   (select process_id from sessions
-                    where session_role = ? and bot_id = ? and process_id is not null)
-             order by processes.updated_at desc limit 12",
-        )
-        .bind(role(bot_id))
-        .bind(bot_id)
-        .select_as()
-        .await?;
+) -> AppResult<Option<Handoff>> {
+    let helpers: Vec<Helper> = sqlx::query_as(
+        "select processes.id, processes.name, processes.activity,
+                coalesce(projects.name, processes.project_id) as project
+         from processes left join projects on projects.id = processes.project_id
+         where processes.status = 'running' and processes.kind = 'agent'
+           and processes.parent_process_id in
+               (select process_id from sessions
+                where session_role = ? and bot_id = ? and process_id is not null)
+         order by processes.updated_at desc limit 12",
+    )
+    .bind(role(bot_id))
+    .bind(bot_id)
+    .fetch_all(db.read())
+    .await?;
     let helpers: Vec<String> = helpers
         .iter()
         .map(|helper| {
@@ -73,15 +72,14 @@ pub async fn build(
             )
         })
         .collect();
-    let prior: Option<Prior> = read
-        .query(
-            "select id as session_id, resume_id, harness from sessions
-             where session_role = ? and bot_id = ? order by started_at desc limit 1",
-        )
-        .bind(role(bot_id))
-        .bind(bot_id)
-        .select_one_as()
-        .await?;
+    let prior: Option<Prior> = sqlx::query_as(
+        "select id as session_id, resume_id, harness from sessions
+         where session_role = ? and bot_id = ? order by started_at desc limit 1",
+    )
+    .bind(role(bot_id))
+    .bind(bot_id)
+    .fetch_optional(db.read())
+    .await?;
     let mut handoff = Handoff {
         helpers,
         ..Handoff::default()

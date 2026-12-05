@@ -136,7 +136,7 @@ impl FigureVideos {
         // hashed ones even if the source changes meanwhile.
         let temporary = self
             .directory
-            .join(format!(".{}.part", laravel::str::uuid()));
+            .join(format!(".{}.part", uuid::Uuid::new_v4()));
         let copied = self.copy(&mut source, &temporary, mime).await;
         let _ = tokio::fs::remove_file(&temporary).await;
         let video = copied?;

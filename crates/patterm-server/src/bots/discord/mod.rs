@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use patterm_protocol::bots::{Bot, DiscordBotStatus, DiscordState, DiscordUserStatus};
 use serde::Deserializer;
 use serde::{Deserialize, Serialize};
@@ -22,11 +23,10 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
 use crate::agent_messages::Typed;
-use crate::database::APP;
-use crate::secrets::Secrets;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::{agent_messages, bots::settings, settings as stored_settings};
-
-use super::Bots;
 
 /// Replies are pager-sized: bots are asked for 300 characters and the tool
 /// allows a little leeway before rejecting.
@@ -192,21 +192,21 @@ impl Discord {
     }
 
     /// Starts and stops connections to match the bots' settings and tokens.
-    pub async fn reconcile(&self) -> laravel::Result<()> {
+    pub async fn reconcile(&self, app: &App) -> AppResult<()> {
         let _guard = self.reconciling.lock().await;
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let configured = settings::read().await?;
+        let configured = settings::read(&app.db).await?;
         let keep: HashSet<String> = configured.bots.iter().map(|bot| bot.id.clone()).collect();
-        tokens::retain(&keep).await?;
-        let vault = laravel::resolve::<Secrets>().await?.vault();
+        tokens::retain(&app.db, &keep).await?;
+        let vault = app.secrets.vault();
         let mut wanted = HashMap::new();
         for bot in &configured.bots {
             if !runnable(bot) {
                 continue;
             }
-            match tokens::get(&vault, &bot.id).await {
+            match tokens::get(&app.db, &vault, &bot.id).await {
                 Ok(Some(token)) => {
                     wanted.insert(bot.id.clone(), token);
                 }
@@ -230,7 +230,7 @@ impl Discord {
         }
         for (bot_id, token) in wanted {
             if !lock(&self.connections).contains_key(&bot_id) {
-                self.connect(bot_id, token);
+                self.connect(app, bot_id, token);
             }
         }
         Ok(())
@@ -238,14 +238,10 @@ impl Discord {
 
     /// Starts a connection for every runnable bot when bots become ready.
     /// Runs in a task of its own so startup never waits on Discord.
-    pub fn start() {
-        laravel::task::spawn(async {
-            if let Err(error) = async {
-                let discord = laravel::resolve::<Self>().await?;
-                discord.reconcile().await
-            }
-            .await
-            {
+    pub fn start(app: &App) {
+        let start_app = app.clone();
+        tokio::spawn(async move {
+            if let Err(error) = start_app.discord.reconcile(&start_app).await {
                 tracing::warn!(%error, "starting Discord connections failed");
             }
         });
@@ -267,9 +263,9 @@ impl Discord {
         }
     }
 
-    pub async fn status(&self, bot_id: &str) -> laravel::Result<DiscordBotStatus> {
-        let bot = settings::bot(bot_id).await?;
-        let token_saved = tokens::has(bot_id).await?;
+    pub async fn status(&self, db: &Database, bot_id: &str) -> AppResult<DiscordBotStatus> {
+        let bot = settings::bot(db, bot_id).await?;
+        let token_saved = tokens::has(db, bot_id).await?;
         let base = DiscordBotStatus {
             bot_id: bot_id.to_owned(),
             enabled: bot.as_ref().is_some_and(|bot| bot.discord.enabled),
@@ -331,12 +327,13 @@ impl Discord {
     /// replies can't go to the old one's messages.
     pub async fn set_token(
         &self,
+        app: &App,
         bot_id: &str,
         token: Option<&str>,
-    ) -> laravel::Result<DiscordBotStatus> {
-        if settings::bot(bot_id).await?.is_none() {
-            return Err(laravel::abort_with(
-                laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
+    ) -> AppResult<DiscordBotStatus> {
+        if settings::bot(&app.db, bot_id).await?.is_none() {
+            return Err(AppError::http(
+                StatusCode::UNPROCESSABLE_ENTITY,
                 format!("Unknown bot: {bot_id}"),
             ));
         }
@@ -344,25 +341,26 @@ impl Discord {
         if let Some(token) = value
             && !tokens::valid(token)
         {
-            return Err(laravel::abort_with(
-                laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
+            return Err(AppError::http(
+                StatusCode::UNPROCESSABLE_ENTITY,
                 "That doesn't look like a Discord bot token. Copy it from the Bot page of your Discord application.",
             ));
         }
-        let vault = laravel::resolve::<Secrets>().await?.vault();
-        tokens::rotate(&vault, bot_id, value, &state_key(bot_id)).await?;
-        self.reconcile().await?;
-        self.status(bot_id).await
+        let vault = app.secrets.vault();
+        tokens::rotate(&app.db, &vault, bot_id, value, &state_key(bot_id)).await?;
+        self.reconcile(app).await?;
+        self.status(&app.db, bot_id).await
     }
 
     /// Sends a bot's reply to a message an allowed user sent it, in that
     /// message's channel.
     pub async fn reply(
         &self,
+        db: &Database,
         bot_id: &str,
         text: &str,
         message_id: &str,
-    ) -> laravel::Result<Value> {
+    ) -> AppResult<Value> {
         let connection = lock(&self.connections).get(bot_id).cloned();
         let Some(connection) = connection else {
             return Err(refused("discord_reply: Discord isn't set up for this bot"));
@@ -382,10 +380,10 @@ impl Discord {
                 "discord_reply: {length} characters is too long. Discord replies are at most {REPLY_LIMIT}; aim for {REPLY_TARGET}. Shorten it and send again; keep the detail in Patterm."
             )));
         }
-        let bot = settings::bot(bot_id)
+        let bot = settings::bot(db, bot_id)
             .await?
             .ok_or_else(|| refused("discord_reply: Discord isn't set up for this bot"))?;
-        let target = self.recent(bot_id).await?.into_iter().find(|recent| {
+        let target = self.recent(db, bot_id).await?.into_iter().find(|recent| {
             recent.id == message_id && bot.discord.allowed_user_ids.contains(&recent.author_id)
         });
         let Some(target) = target else {
@@ -413,7 +411,7 @@ impl Discord {
         Ok(json!({"sent": true, "message_id": sent, "length": length}))
     }
 
-    fn connect(&self, bot_id: String, token: String) {
+    fn connect(&self, app: &App, bot_id: String, token: String) {
         let (events, received) = mpsc::unbounded_channel();
         let (stop, stopped) = watch::channel(false);
         let connection = Arc::new(Connection {
@@ -423,16 +421,13 @@ impl Discord {
             stop,
         });
         lock(&self.connections).insert(bot_id.clone(), Arc::clone(&connection));
-        laravel::task::spawn(gateway::run(token, events, stopped));
-        laravel::task::spawn(async move {
-            let discord = match laravel::resolve::<Discord>().await {
-                Ok(discord) => discord,
-                Err(error) => {
-                    tracing::warn!(%error, "a Discord connection had no service to report to");
-                    return;
-                }
-            };
-            discord.listen(bot_id, connection, received).await;
+        tokio::spawn(gateway::run(token, events, stopped));
+        let listen_app = app.clone();
+        tokio::spawn(async move {
+            listen_app
+                .discord
+                .listen(&listen_app, bot_id, connection, received)
+                .await;
         });
     }
 
@@ -453,6 +448,7 @@ impl Discord {
 
     async fn listen(
         &self,
+        app: &App,
         bot_id: String,
         connection: Arc<Connection>,
         mut events: mpsc::UnboundedReceiver<Event>,
@@ -465,7 +461,7 @@ impl Discord {
                 Event::Status(status) => self.status_changed(&bot_id, &connection, status),
                 Event::Message(message, self_user) => {
                     if let Err(error) = self
-                        .received(&bot_id, &connection, *message, self_user)
+                        .received(app, &bot_id, &connection, *message, self_user)
                         .await
                     {
                         tracing::warn!(%error, bot = %bot_id, "a Discord message failed");
@@ -530,18 +526,19 @@ impl Discord {
 
     async fn received(
         &self,
+        app: &App,
         bot_id: &str,
         connection: &Arc<Connection>,
         message: DiscordMessage,
         self_user: DiscordUser,
-    ) -> laravel::Result<()> {
+    ) -> AppResult<()> {
         if !self.is_current(bot_id, connection) {
             return Ok(());
         }
         if !connection.admitted.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let Some(bot) = settings::bot(bot_id).await? else {
+        let Some(bot) = settings::bot(&app.db, bot_id).await? else {
             return Ok(());
         };
         if !runnable(&bot) {
@@ -586,7 +583,7 @@ impl Discord {
             return Ok(());
         }
         if self
-            .recent(bot_id)
+            .recent(&app.db, bot_id)
             .await?
             .iter()
             .any(|recent| recent.id == message.id)
@@ -594,6 +591,7 @@ impl Discord {
             return Ok(());
         }
         self.remember(
+            app,
             bot_id,
             connection,
             Recent {
@@ -619,17 +617,16 @@ impl Discord {
         } else {
             None
         };
-        let bots = laravel::resolve::<Bots>().await?;
-        let mut process_id = bots.current_process(bot_id).await?;
+        let mut process_id = app.bots.current_process(&app.db, bot_id).await?;
         if process_id.is_none() {
-            bots.ensure(bot_id, false).await?;
-            process_id = bots.current_process(bot_id).await?;
+            app.bots.ensure(app, bot_id, false).await?;
+            process_id = app.bots.current_process(&app.db, bot_id).await?;
         }
         let Some(process_id) = process_id else {
             return Err(refused(format!("{} isn't running", bot.name)));
         };
         let prompt = discord_prompt(&message.id, dm, &text, &attachments, reply_to.as_ref());
-        match agent_messages::type_into(&process_id, &prompt, false).await {
+        match agent_messages::type_into(app, &process_id, &prompt, false).await {
             Ok(Typed::Sent | Typed::Queued(_) | Typed::Uncertain) => {
                 tracing::info!(bot = bot_id, "Discord message delivered");
             }
@@ -719,8 +716,8 @@ impl Discord {
         }
     }
 
-    async fn recent(&self, bot_id: &str) -> laravel::Result<Vec<Recent>> {
-        let Some(json) = stored_settings::read_raw(&state_key(bot_id)).await? else {
+    async fn recent(&self, db: &Database, bot_id: &str) -> AppResult<Vec<Recent>> {
+        let Some(json) = stored_settings::read_raw(db, &state_key(bot_id)).await? else {
             return Ok(Vec::new());
         };
         Ok(serde_json::from_str::<StoredState>(&json)
@@ -730,37 +727,36 @@ impl Discord {
 
     async fn remember(
         &self,
+        app: &App,
         bot_id: &str,
         connection: &Arc<Connection>,
         message: Recent,
-    ) -> laravel::Result<()> {
-        let vault = laravel::resolve::<Secrets>().await?.vault();
+    ) -> AppResult<()> {
+        let vault = app.secrets.vault();
         let key = state_key(bot_id);
         let token = connection.token.clone();
-        laravel::db::connection(APP)?
-            .transaction(async |tx| {
-                if !tokens::current_in(tx, &vault, bot_id, &token).await? {
-                    return Ok(());
-                }
-                let mut recent = match stored_settings::read_raw_in(tx, &key).await? {
-                    Some(json) => serde_json::from_str::<StoredState>(&json)
-                        .map(|state| state.recent)
-                        .unwrap_or_default(),
-                    None => Vec::new(),
-                };
-                recent.retain(|entry| entry.id != message.id);
-                recent.push(message);
-                let start = recent.len().saturating_sub(RECENT_LIMIT);
-                recent.drain(..start);
-                stored_settings::write_raw_in(
-                    tx,
-                    &key,
-                    &serde_json::to_string(&StoredState { recent })?,
-                )
-                .await?;
-                Ok(())
-            })
-            .await
+        let mut tx = app.db.begin().await?;
+        if !tokens::current_in(&mut tx, &vault, bot_id, &token).await? {
+            return Ok(());
+        }
+        let mut recent = match stored_settings::read_raw_in(&mut tx, &key).await? {
+            Some(json) => serde_json::from_str::<StoredState>(&json)
+                .map(|state| state.recent)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        recent.retain(|entry| entry.id != message.id);
+        recent.push(message);
+        let start = recent.len().saturating_sub(RECENT_LIMIT);
+        recent.drain(..start);
+        stored_settings::write_raw_in(
+            &mut tx,
+            &key,
+            &serde_json::to_string(&StoredState { recent })?,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn send(&self, token: &str, channel: &str, body: Value) -> Result<String, String> {
@@ -893,11 +889,8 @@ fn state_key(bot_id: &str) -> String {
     format!("{STATE_KEY}:{bot_id}")
 }
 
-fn refused(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(
-        laravel::http::StatusCode::UNPROCESSABLE_ENTITY,
-        message.into(),
-    )
+fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

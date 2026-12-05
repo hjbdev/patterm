@@ -24,12 +24,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use futures_util::StreamExt as _;
 use hmac::{Hmac, Mac as _};
-use laravel::http::client::reqwest;
+use jiff::Timestamp;
 use patterm_protocol::secrets::{InjectionPlace, SessionSecret};
+use reqwest;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
-use super::{Secrets, default_injection, host_allowed, latin1, normalise_host};
+use super::{default_injection, host_allowed, latin1, normalise_host};
+use crate::app::App;
+use crate::error::AppError;
 
 /// Request headers that belong to one hop, or that would let a caller steer
 /// the upstream connection. Responses drop them too, with
@@ -77,13 +80,13 @@ fn deadline_of(secret: &SessionSecret) -> i64 {
     secret
         .expires_at
         .as_deref()
-        .and_then(|at| at.parse::<laravel::time::Timestamp>().ok())
+        .and_then(|at| at.parse::<Timestamp>().ok())
         .map_or(0, |at| at.as_millisecond())
 }
 
 /// Sleeps until `deadline`.
 async fn until(deadline: i64) {
-    let left = deadline - laravel::time::Timestamp::now().as_millisecond();
+    let left = deadline - Timestamp::now().as_millisecond();
     tokio::time::sleep(Duration::from_millis(u64::try_from(left).unwrap_or(0))).await;
 }
 
@@ -156,10 +159,7 @@ pub enum ProxyError {
 impl Proxy {
     /// Listens on the saved port, or a fresh one when another program took
     /// it while Patterm was stopped, and saves the port and key.
-    pub async fn start(
-        data_dir: &Path,
-        secrets: laravel::container::Inject<Secrets>,
-    ) -> Result<Self, ProxyError> {
+    pub async fn start(app: App, data_dir: &Path) -> Result<Self, ProxyError> {
         let path = data_dir.join("secret-proxy.json");
         let state = read_state(&path);
         let saved = state
@@ -186,7 +186,7 @@ impl Proxy {
             port,
             key: Arc::new(key),
         };
-        secrets.set_proxy(signer.clone());
+        app.secrets.set_proxy(signer.clone());
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -194,25 +194,15 @@ impl Proxy {
             .map_err(|error| ProxyError::Listen(std::io::Error::other(error)))?;
         let forwarder = Arc::new(Forwarder {
             signer,
-            secrets,
+            app,
             client,
         });
-        let context = laravel::context::Context::current().ok_or_else(|| {
-            ProxyError::Listen(std::io::Error::other(
-                "the proxy starts in the application's context",
-            ))
-        })?;
-        // axum serves each connection in a plain task, without Laravel's
-        // context, so each request runs in it.
-        let requests = context.clone();
         let router = axum::Router::new().fallback(move |request: Request| {
             let forwarder = Arc::clone(&forwarder);
-            requests
-                .clone()
-                .scope(async move { forwarder.forward(request).await })
+            async move { forwarder.forward(request).await }
         });
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
-        let task = tokio::spawn(context.scope(async move {
+        let task = tokio::spawn(async move {
             let served = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     let _ = stopped.wait_for(|stop| *stop).await;
@@ -221,7 +211,7 @@ impl Proxy {
             if let Err(error) = served {
                 tracing::warn!(%error, "the secrets proxy stopped");
             }
-        }));
+        });
         tracing::info!(port, "the secrets proxy is listening");
         Ok(Self { stop, task, port })
     }
@@ -283,7 +273,7 @@ fn decode_hex_key(text: &str) -> Option<[u8; 32]> {
 
 struct Forwarder {
     signer: Signer,
-    secrets: laravel::container::Inject<Secrets>,
+    app: App,
     client: reqwest::Client,
 }
 
@@ -344,8 +334,7 @@ impl Forwarder {
             return fail(StatusCode::UNAUTHORIZED, "Invalid proxy URL");
         }
         let id = id.to_owned();
-        let secrets = self.secrets.clone();
-        let credential = secrets.proxy_credential(&id).await;
+        let credential = self.app.secrets.proxy_credential(&self.app.db, &id).await;
         let (secret, value) = match credential {
             Ok(credential) => credential,
             Err(error) => {
@@ -372,7 +361,7 @@ impl Forwarder {
                     return fail(StatusCode::FORBIDDEN, "This secret expired");
                 }
             };
-            let (secret, value) = match secrets.proxy_credential(&id).await {
+            let (secret, value) = match self.app.secrets.proxy_credential(&self.app.db, &id).await {
                 Ok(credential) => credential,
                 Err(error) => return fail(StatusCode::FORBIDDEN, &refusal_message(&error)),
             };
@@ -563,7 +552,7 @@ fn refused_host(secret: &SessionSecret, host: &str) -> Option<Response> {
     })
 }
 
-fn refusal_message(error: &laravel::Error) -> String {
+fn refusal_message(error: &AppError) -> String {
     let text = error.to_string();
     if text.is_empty() {
         "Forbidden".to_owned()

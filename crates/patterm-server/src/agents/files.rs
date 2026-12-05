@@ -19,14 +19,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use axum::http::StatusCode;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use laravel::db;
-use laravel::http::StatusCode;
 use patterm_protocol::agents::{AgentAttachment, WorktreeFile};
 
 use super::prompts::{ResolvedAttachment, ResolvedReference};
-use crate::database::APP_READ;
-use crate::uploads::Uploads;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 
 const IGNORED_DIRECTORIES: [&str; 15] = [
     ".git",
@@ -82,27 +82,26 @@ pub struct WorktreeFiles {
     cache: Arc<Mutex<Cache>>,
 }
 
-fn refused(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.into())
+fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }
 
 /// The agent's working directory, resolved through symlinks.
-pub async fn root(process_id: &str) -> laravel::Result<PathBuf> {
-    let cwd: Option<String> = db::connection(APP_READ)?
-        .query(
-            "select coalesce(processes.cwd, sessions.cwd, worktrees.worktree_path) from processes
-             join sessions on sessions.process_id = processes.id
-             left join worktrees on worktrees.id = sessions.worktree_id
-             where (sessions.process_id = ? or sessions.id = ?)
-               and coalesce(processes.cwd, sessions.cwd, worktrees.worktree_path) is not null
-             order by sessions.exited_at is null desc, sessions.started_at desc limit 1",
-        )
-        .bind(process_id)
-        .bind(process_id)
-        .scalar()
-        .await?;
+pub async fn root(db: &Database, process_id: &str) -> AppResult<PathBuf> {
+    let cwd: Option<String> = sqlx::query_scalar(
+        "select coalesce(processes.cwd, sessions.cwd, worktrees.worktree_path) from processes
+         join sessions on sessions.process_id = processes.id
+         left join worktrees on worktrees.id = sessions.worktree_id
+         where (sessions.process_id = ? or sessions.id = ?)
+           and coalesce(processes.cwd, sessions.cwd, worktrees.worktree_path) is not null
+         order by sessions.exited_at is null desc, sessions.started_at desc limit 1",
+    )
+    .bind(process_id)
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?;
     let Some(cwd) = cwd else {
-        return Err(laravel::abort_with(
+        return Err(AppError::http(
             StatusCode::NOT_FOUND,
             "Integrated agent session not found",
         ));
@@ -125,11 +124,12 @@ impl WorktreeFiles {
     /// on; directories appear only for a typed query.
     pub async fn search(
         &self,
+        db: &Database,
         process_id: &str,
         query: &str,
         limit: Option<u32>,
-    ) -> laravel::Result<Vec<WorktreeFile>> {
-        let root = root(process_id).await?;
+    ) -> AppResult<Vec<WorktreeFile>> {
+        let root = root(db, process_id).await?;
         let files = self.list(root).await?;
         let needle: String = utf16_prefix(query.trim(), MAX_QUERY);
         let bounded = limit.unwrap_or(20).clamp(1, 50) as usize;
@@ -138,7 +138,7 @@ impl WorktreeFiles {
 
     /// Serves the previous listing while a stale one refreshes, so only the
     /// first search in a worktree waits for the walk.
-    async fn list(&self, root: PathBuf) -> laravel::Result<Listing> {
+    async fn list(&self, root: PathBuf) -> AppResult<Listing> {
         let (cached, walk) = {
             let mut cache = lock(&self.cache);
             let cached = cache
@@ -171,7 +171,7 @@ impl WorktreeFiles {
                 files
             });
             if cached.is_none() {
-                return Ok(walking.await?);
+                return walking.await.map_err(AppError::internal);
             }
         }
         match cached {
@@ -179,7 +179,9 @@ impl WorktreeFiles {
             // Another search is walking this root for the first time; this
             // one walks too rather than wait on it.
             None => Ok(Arc::new(
-                tokio::task::spawn_blocking(move || list_worktree(&root)).await?,
+                tokio::task::spawn_blocking(move || list_worktree(&root))
+                    .await
+                    .map_err(AppError::internal)?,
             )),
         }
     }
@@ -636,13 +638,14 @@ fn stat_files(root: &Path, relatives: impl Iterator<Item = String>) -> Vec<Liste
 /// A prompt's file references and uploads, checked for its agent. At most
 /// 20 of each are kept, and a path named twice counts once.
 pub async fn resolve(
+    app: &App,
     process_id: &str,
     references: &[String],
     attachments: &[AgentAttachment],
-) -> laravel::Result<(Vec<ResolvedReference>, Vec<ResolvedAttachment>)> {
+) -> AppResult<(Vec<ResolvedReference>, Vec<ResolvedAttachment>)> {
     let mut resolved_references: Vec<ResolvedReference> = Vec::new();
     if !references.is_empty() {
-        let root = root(process_id).await?;
+        let root = root(&app.db, process_id).await?;
         for reference in references.iter().take(MAX_PROMPT_FILES) {
             let resolved = resolve_reference(&root, reference).await?;
             upsert(&mut resolved_references, resolved, |item| &item.path);
@@ -650,12 +653,12 @@ pub async fn resolve(
     }
     let mut resolved_attachments: Vec<ResolvedAttachment> = Vec::new();
     if !attachments.is_empty() {
-        let uploads = laravel::resolve::<Uploads>().await?;
         for attachment in attachments.iter().take(MAX_PROMPT_FILES) {
             if attachment.path.is_empty() || attachment.path.contains('\0') {
                 return Err(refused("Invalid attachment"));
             }
-            let stored = uploads
+            let stored = app
+                .uploads
                 .describe(&attachment.path, attachment.name.as_deref())
                 .await
                 .map_err(|error| refused(error.to_string()))?;
@@ -687,7 +690,7 @@ fn upsert<T>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &String) {
 /// resolve, after symlinks, so a picked path can't escape through `..` or a
 /// link. A directory reference must end in `/`, so the token in the prompt
 /// text and the resolved reference always agree.
-async fn resolve_reference(root: &Path, reference: &str) -> laravel::Result<ResolvedReference> {
+async fn resolve_reference(root: &Path, reference: &str) -> AppResult<ResolvedReference> {
     if reference.is_empty() || reference.contains('\0') {
         return Err(refused("Invalid file reference"));
     }

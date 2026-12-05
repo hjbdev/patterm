@@ -1,19 +1,25 @@
 //! `GET /api/search`: keyword search over app records, for the owner.
 
+use axum::extract::State;
 use axum::http::StatusCode;
-use laravel::http::Json;
-use laravel::routing::Router;
+use axum::routing::get;
+use axum::{Json, Router};
 use patterm_protocol::search::{SearchQuery, SearchResponse};
 
 use super::ApiQuery;
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 use crate::search::{self, DEFAULT_LIMIT, MAX_LIMIT, Search};
 
-pub fn routes(route: &mut Router) {
-    route.get("/search", show);
+pub fn routes() -> Router<App> {
+    Router::new().route("/api/search", get(show))
 }
 
-async fn show(ApiQuery(query): ApiQuery<SearchQuery>) -> laravel::Result<Json<SearchResponse>> {
-    let invalid = |message: &str| laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message);
+async fn show(
+    State(app): State<App>,
+    ApiQuery(query): ApiQuery<SearchQuery>,
+) -> AppResult<Json<SearchResponse>> {
+    let invalid = |message: &str| AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message);
     if query.query.is_empty() {
         return Err(invalid("query is required"));
     }
@@ -34,12 +40,15 @@ async fn show(ApiQuery(query): ApiQuery<SearchQuery>) -> laravel::Result<Json<Se
         })
         .unwrap_or_default();
     Ok(Json(
-        search::search(Search {
-            query: query.query,
-            project_id: query.project_id.filter(|id| !id.is_empty()),
-            kinds,
-            limit,
-        })
+        search::search(
+            &app,
+            Search {
+                query: query.query,
+                project_id: query.project_id.filter(|id| !id.is_empty()),
+                kinds,
+                limit,
+            },
+        )
         .await?,
     ))
 }

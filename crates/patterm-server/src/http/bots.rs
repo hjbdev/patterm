@@ -2,9 +2,9 @@
 //! bot controls. Restarting a running bot writes to its session, so that
 //! goes over the controlling client's socket instead.
 
-use laravel::container::Inject;
-use laravel::http::Json;
-use laravel::routing::{Params, Router};
+use axum::extract::{Path, State};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
 use patterm_protocol::bots::{
     BotFocusUpdate, BotRelayState, BotStart, BotState, BotStates, BotVoiceName, BotsOverview,
     DiscordBotStatus, DiscordTokenUpdate, SavedBots,
@@ -12,8 +12,9 @@ use patterm_protocol::bots::{
 use serde_json::Value;
 
 use super::{ApiJson, PeerRelayed};
-use crate::bots::{Bots, discord, relay, settings};
-use crate::pairing::Peers;
+use crate::app::App;
+use crate::bots::settings;
+use crate::error::AppResult;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,29 +31,28 @@ struct VoiceStop {
     call_id: String,
 }
 
-pub fn routes(route: &mut Router) {
-    route.get("/settings/bots", show);
-    route.put("/settings/bots", update);
-    route.get("/bots/state", states);
-    route.get("/bots/{bot}/state", state);
-    route.post("/bots/{bot}/start", start);
-    route.put("/bots/{bot}/focus", set_focus);
-    route.get("/bots/{bot}/discord", discord_status);
-    route.put("/bots/{bot}/discord/token", discord_token);
-    route.post("/bots/voice/start", voice_start);
-    route.post("/bots/voice/stop", voice_stop);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/settings/bots", get(show).put(update))
+        .route("/api/bots/state", get(states))
+        .route("/api/bots/{bot}/state", get(state))
+        .route("/api/bots/{bot}/start", post(start))
+        .route("/api/bots/{bot}/focus", put(set_focus))
+        .route("/api/bots/{bot}/discord", get(discord_status))
+        .route("/api/bots/{bot}/discord/token", put(discord_token))
+        .route("/api/bots/voice/start", post(voice_start))
+        .route("/api/bots/voice/stop", post(voice_stop))
 }
 
 async fn show(
+    State(app): State<App>,
     PeerRelayed(relayed): PeerRelayed,
-    bots: Inject<Bots>,
-    peers: Inject<Peers>,
-) -> laravel::Result<Json<BotsOverview>> {
-    let (settings, revision) = settings::snapshot().await?;
+) -> AppResult<Json<BotsOverview>> {
+    let (settings, revision) = settings::snapshot(&app.db).await?;
     let remote = if relayed {
         Vec::new()
     } else {
-        crate::relay::workbench::remote_bots(&peers)
+        crate::relay::workbench::remote_bots(&app)
             .await?
             .into_iter()
             .filter_map(|bot| serde_json::from_value(bot).ok())
@@ -60,7 +60,7 @@ async fn show(
     };
     Ok(Json(BotsOverview {
         settings,
-        states: bots.list().await?,
+        states: app.bots.list(&app.db).await?,
         voices: BotVoiceName::ALL.to_vec(),
         remote,
         revision,
@@ -71,18 +71,15 @@ async fn show(
 /// and removed and turned-off ones stop, in the background: the workbench
 /// shows each when it's up.
 async fn update(
-    bots: Inject<Bots>,
-    discord: Inject<discord::Discord>,
-    tools: Inject<crate::mcp::Tools>,
-    relay: Inject<relay::Relay>,
+    State(app): State<App>,
     ApiJson(input): ApiJson<Value>,
-) -> laravel::Result<Json<SavedBots>> {
-    let saved = settings::update(&input).await?;
+) -> AppResult<Json<SavedBots>> {
+    let saved = settings::update(&app, &input).await?;
     if saved.changed {
-        tools.refresh_availability().await?;
-        bots.reconcile();
-        relay.settings_changed().await?;
-        if let Err(error) = discord.reconcile().await {
+        app.mcp_tools.refresh_availability(&app.db).await?;
+        app.bots.reconcile(&app);
+        app.bots_relay.settings_changed(&app).await?;
+        if let Err(error) = app.discord.reconcile(&app).await {
             tracing::warn!(%error, "reconciling Discord connections failed");
         }
     }
@@ -92,72 +89,77 @@ async fn update(
     }))
 }
 
-async fn states(bots: Inject<Bots>) -> laravel::Result<Json<BotStates>> {
+async fn states(State(app): State<App>) -> AppResult<Json<BotStates>> {
     Ok(Json(BotStates {
-        bots: bots.relay_states().await?,
+        bots: app.bots.relay_states(&app.db).await?,
     }))
 }
 
 async fn state(
-    bots: Inject<Bots>,
-    Params(bot_id): Params<String>,
-) -> laravel::Result<Json<BotRelayState>> {
-    Ok(Json(bots.relay_state(&bot_id).await?))
+    State(app): State<App>,
+    Path(bot_id): Path<String>,
+) -> AppResult<Json<BotRelayState>> {
+    Ok(Json(app.bots.relay_state(&app.db, &bot_id).await?))
 }
 
 async fn start(
-    bots: Inject<Bots>,
-    Params(bot_id): Params<String>,
+    State(app): State<App>,
+    Path(bot_id): Path<String>,
     ApiJson(input): ApiJson<BotStart>,
-) -> laravel::Result<Json<BotState>> {
-    Ok(Json(bots.ensure(&bot_id, input.fresh).await?))
+) -> AppResult<Json<BotState>> {
+    Ok(Json(app.bots.ensure(&app, &bot_id, input.fresh).await?))
 }
 
 async fn set_focus(
-    bots: Inject<Bots>,
-    relay: Inject<relay::Relay>,
-    Params(bot_id): Params<String>,
+    State(app): State<App>,
+    Path(bot_id): Path<String>,
     ApiJson(input): ApiJson<BotFocusUpdate>,
-) -> laravel::Result<Json<BotRelayState>> {
-    relay.set_focus_owner(&bot_id, input.enabled).await?;
-    Ok(Json(bots.relay_state(&bot_id).await?))
+) -> AppResult<Json<BotRelayState>> {
+    app.bots_relay
+        .set_focus_owner(&app, &bot_id, input.enabled)
+        .await?;
+    Ok(Json(app.bots.relay_state(&app.db, &bot_id).await?))
 }
 
 async fn discord_status(
-    discord: Inject<discord::Discord>,
-    Params(bot_id): Params<String>,
-) -> laravel::Result<Json<DiscordBotStatus>> {
-    Ok(Json(discord.status(&bot_id).await?))
+    State(app): State<App>,
+    Path(bot_id): Path<String>,
+) -> AppResult<Json<DiscordBotStatus>> {
+    Ok(Json(app.discord.status(&app.db, &bot_id).await?))
 }
 
 async fn discord_token(
-    discord: Inject<discord::Discord>,
-    Params(bot_id): Params<String>,
+    State(app): State<App>,
+    Path(bot_id): Path<String>,
     ApiJson(input): ApiJson<DiscordTokenUpdate>,
-) -> laravel::Result<Json<DiscordBotStatus>> {
+) -> AppResult<Json<DiscordBotStatus>> {
     Ok(Json(
-        discord.set_token(&bot_id, input.token.as_deref()).await?,
+        app.discord
+            .set_token(&app, &bot_id, input.token.as_deref())
+            .await?,
     ))
 }
 
-async fn voice_start(ApiJson(input): ApiJson<VoiceStart>) -> laravel::Result<Json<Value>> {
-    let bots = laravel::resolve::<Bots>().await?;
-    bots.ensure(&input.bot_id, false).await?;
+async fn voice_start(
+    State(app): State<App>,
+    ApiJson(input): ApiJson<VoiceStart>,
+) -> AppResult<Json<Value>> {
+    app.bots.ensure(&app, &input.bot_id, false).await?;
     let call_id = input
         .call_id
         .filter(|call_id| !call_id.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let transport = patterm_protocol::harness_host::RealtimeTransport::Webrtc { sdp: input.sdp };
     Ok(Json(
-        bots.start_voice(&input.bot_id, transport, call_id).await?,
+        app.bots
+            .start_voice(&app, &input.bot_id, transport, call_id)
+            .await?,
     ))
 }
 
-async fn voice_stop(ApiJson(input): ApiJson<VoiceStop>) -> laravel::Result<Json<Value>> {
-    Ok(Json(
-        laravel::resolve::<Bots>()
-            .await?
-            .stop_voice(&input.call_id)
-            .await?,
-    ))
+async fn voice_stop(
+    State(app): State<App>,
+    ApiJson(input): ApiJson<VoiceStop>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(app.bots.stop_voice(&app, &input.call_id).await?))
 }

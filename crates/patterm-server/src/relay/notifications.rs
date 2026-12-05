@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use axum::http::StatusCode;
 use patterm_protocol::notifications::{
     NotificationChange, NotificationListQuery, NotificationPage, NotificationRead,
     NotificationRecord, NotificationResolve, NotificationState, NotificationUnread,
@@ -16,6 +17,8 @@ use serde_json::{Map, Value, json};
 
 use super::ids::View;
 use super::{Names, READ_TIMEOUT, RELAY_TIMEOUT, names, serve, view};
+use crate::app::App;
+use crate::error::{AppError, AppResult};
 use crate::pairing::Peers;
 
 /// The largest page one host is asked for while pages are combined.
@@ -31,9 +34,10 @@ struct Target {
 }
 
 /// This host's unread rows and every visible connected host's.
-pub async fn unread(peers: &Peers) -> laravel::Result<Vec<NotificationUnread>> {
-    let mut rows = crate::notifications::unread().await?;
-    let names = names(peers).await?;
+pub async fn unread(app: &App) -> AppResult<Vec<NotificationUnread>> {
+    let peers = &app.peers;
+    let mut rows = crate::notifications::unread(&app.db).await?;
+    let names = names(app).await?;
     let visible = visible(peers, &names);
     let states = futures_util::future::join_all(
         visible
@@ -48,7 +52,7 @@ pub async fn unread(peers: &Peers) -> laravel::Result<Vec<NotificationUnread>> {
         let Ok(state) = serde_json::from_value::<NotificationState>(value) else {
             continue;
         };
-        let view = view(name, host_id, &names.me).await?;
+        let view = view(&app.db, name, host_id, &names.me).await?;
         rows.extend(
             state
                 .unread
@@ -61,15 +65,16 @@ pub async fn unread(peers: &Peers) -> laravel::Result<Vec<NotificationUnread>> {
 
 /// This host's page and visible connected hosts' pages, newest first.
 pub async fn list(
-    peers: &Peers,
+    app: &App,
     query: &NotificationListQuery,
-) -> laravel::Result<NotificationPage> {
-    let names = names(peers).await?;
+) -> AppResult<NotificationPage> {
+    let peers = &app.peers;
+    let names = names(app).await?;
     let visible = visible(peers, &names);
-    let (include_local, targets) = targets(&names, &visible, query).await?;
+    let (include_local, targets) = targets(app, &names, &visible, query).await?;
     if targets.is_empty() {
         return if include_local {
-            crate::notifications::list(query).await
+            crate::notifications::list(&app.db, query).await
         } else {
             Ok(NotificationPage {
                 items: Vec::new(),
@@ -91,7 +96,7 @@ pub async fn list(
     if include_local {
         pages.push(
             pages_for(
-                peers,
+                app,
                 &Target {
                     peer: None,
                     query: query.clone(),
@@ -111,7 +116,7 @@ pub async fn list(
                 id,
             )
         });
-        pages.push(pages_for(peers, target, cursor, needed).await?);
+        pages.push(pages_for(app, target, cursor, needed).await?);
     }
 
     let mut combined = Vec::new();
@@ -159,10 +164,11 @@ pub async fn list(
 }
 
 /// A read on the host that owns each record.
-pub async fn read(peers: &Peers, input: &NotificationRead) -> laravel::Result<u64> {
-    let names = names(peers).await?;
+pub async fn read(app: &App, input: &NotificationRead) -> AppResult<u64> {
+    let peers = &app.peers;
+    let names = names(app).await?;
     if input.all.unwrap_or(false) {
-        let mut updated = crate::notifications::mark_read(read_selection(input, &[])).await?;
+        let mut updated = crate::notifications::mark_read(app, read_selection(input, &[])).await?;
         for (_, host_id) in visible(peers, &names) {
             updated += peer_read(peers, host_id, json!({ "all": true })).await;
         }
@@ -172,10 +178,10 @@ pub async fn read(peers: &Peers, input: &NotificationRead) -> laravel::Result<u6
         if let Some((_, host_id, raw)) = split(&names, id) {
             return Ok(peer_read(peers, host_id, json!({ "process_id": raw })).await);
         }
-        return crate::notifications::mark_read(read_selection(
-            input,
-            input.ids.as_deref().unwrap_or_default(),
-        ))
+        return crate::notifications::mark_read(
+            app,
+            read_selection(input, input.ids.as_deref().unwrap_or_default()),
+        )
         .await;
     }
     if let Some(id) = input.session_id.as_deref()
@@ -184,13 +190,13 @@ pub async fn read(peers: &Peers, input: &NotificationRead) -> laravel::Result<u6
         return Ok(peer_read(peers, host_id, json!({ "session_id": raw })).await);
     }
     let Some(ids) = input.ids.as_deref() else {
-        return crate::notifications::mark_read(read_selection(input, &[])).await;
+        return crate::notifications::mark_read(app, read_selection(input, &[])).await;
     };
     let (local, by_host) = group(&names, ids);
     let mut updated = if local.is_empty() {
         0
     } else {
-        crate::notifications::mark_read(read_selection(input, &local)).await?
+        crate::notifications::mark_read(app, read_selection(input, &local)).await?
     };
     for (host_id, ids) in by_host {
         updated += peer_read(peers, host_id, json!({ "ids": ids })).await;
@@ -199,26 +205,27 @@ pub async fn read(peers: &Peers, input: &NotificationRead) -> laravel::Result<u6
 }
 
 /// A resolve on the host that owns each record.
-pub async fn resolve(peers: &Peers, input: &NotificationResolve) -> laravel::Result<u64> {
-    let names = names(peers).await?;
+pub async fn resolve(app: &App, input: &NotificationResolve) -> AppResult<u64> {
+    let peers = &app.peers;
+    let names = names(app).await?;
     if let Some(id) = input.process_id.as_deref() {
         if let Some((_, host_id, raw)) = split(&names, id) {
             return Ok(peer_resolve(peers, host_id, json!({ "process_id": raw })).await);
         }
-        return crate::notifications::resolve(resolve_selection(
-            input,
-            input.ids.as_deref().unwrap_or_default(),
-        ))
+        return crate::notifications::resolve(
+            app,
+            resolve_selection(input, input.ids.as_deref().unwrap_or_default()),
+        )
         .await;
     }
     let Some(ids) = input.ids.as_deref() else {
-        return crate::notifications::resolve(resolve_selection(input, &[])).await;
+        return crate::notifications::resolve(app, resolve_selection(input, &[])).await;
     };
     let (local, by_host) = group(&names, ids);
     let mut updated = if local.is_empty() {
         0
     } else {
-        crate::notifications::resolve(resolve_selection(input, &local)).await?
+        crate::notifications::resolve(app, resolve_selection(input, &local)).await?
     };
     for (host_id, ids) in by_host {
         updated += peer_resolve(peers, host_id, json!({ "ids": ids })).await;
@@ -298,11 +305,12 @@ async fn peer_resolve(peers: &Peers, host_id: &str, params: Value) -> u64 {
 /// A paired host's notification changed here: its IDs are qualified and
 /// this host's browsers hear the same change.
 pub async fn changed(
-    peers: &Peers,
+    app: &App,
     host_id: &str,
     generation: u64,
     payload: Option<Value>,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
+    let peers = &app.peers;
     if peers.generation(host_id) != Some(generation) {
         return Ok(());
     }
@@ -312,7 +320,7 @@ pub async fn changed(
     let Ok(change) = serde_json::from_value::<NotificationChange>(payload) else {
         return Ok(());
     };
-    let names = names(peers).await?;
+    let names = names(app).await?;
     let Some((name, _, show)) = names
         .peers
         .iter()
@@ -323,7 +331,7 @@ pub async fn changed(
     if !show {
         return Ok(());
     }
-    let view = view(name, host_id, &names.me).await?;
+    let view = view(&app.db, name, host_id, &names.me).await?;
     let change = match change {
         NotificationChange::Raised { notification } => NotificationChange::Raised {
             notification: qualify_record(&view, notification),
@@ -349,15 +357,13 @@ pub async fn changed(
 }
 
 /// This host's notification records changed: connected hosts hear it.
-pub async fn forward(
-    event: laravel::event::Event<crate::notifications::NotificationsChanged>,
-    peers: laravel::container::Inject<Peers>,
-) {
+pub async fn forward(app: &App, event: &crate::notifications::NotificationsChanged) {
     let Ok(payload) = serde_json::to_value(&event.change) else {
         return;
     };
-    for host_id in peers.connected_hosts() {
-        peers.emit(&host_id, "notifications.changed", Some(payload.clone()));
+    for host_id in app.peers.connected_hosts() {
+        app.peers
+            .emit(&host_id, "notifications.changed", Some(payload.clone()));
     }
 }
 
@@ -374,17 +380,18 @@ pub fn reset(peers: &Peers) {
 }
 
 async fn targets(
+    app: &App,
     names: &Names,
     visible: &[(&str, &str)],
     query: &NotificationListQuery,
-) -> laravel::Result<(bool, Vec<Target>)> {
+) -> AppResult<(bool, Vec<Target>)> {
     let mut include_local = true;
     let mut targets = Vec::new();
     if let Some(id) = query.process_id.as_deref() {
         if let Some((name, host_id, raw)) = split(names, id) {
             include_local = false;
             if visible.iter().any(|(_, host)| *host == host_id) {
-                let view = view(name, host_id, &names.me).await?;
+                let view = view(&app.db, name, host_id, &names.me).await?;
                 let mut query = query.clone();
                 query.process_id = Some(raw.to_owned());
                 query.project_id = query
@@ -404,7 +411,7 @@ async fn targets(
         if let Some((name, host_id, raw)) = split(names, id) {
             include_local = false;
             if visible.iter().any(|(_, host)| *host == host_id) {
-                let view = view(name, host_id, &names.me).await?;
+                let view = view(&app.db, name, host_id, &names.me).await?;
                 let mut query = query.clone();
                 query.project_id = Some(raw.to_owned());
                 targets.push(Target {
@@ -414,7 +421,7 @@ async fn targets(
             }
         } else {
             for (name, host_id) in visible {
-                let view = view(name, host_id, &names.me).await?;
+                let view = view(&app.db, name, host_id, &names.me).await?;
                 if let Some(remote) = view
                     .links
                     .iter()
@@ -433,7 +440,7 @@ async fn targets(
         return Ok((include_local, targets));
     }
     for (name, host_id) in visible {
-        let view = view(name, host_id, &names.me).await?;
+        let view = view(&app.db, name, host_id, &names.me).await?;
         targets.push(Target {
             peer: Some((view, (*host_id).to_owned())),
             query: query.clone(),
@@ -445,11 +452,11 @@ async fn targets(
 /// Pages one host until `needed` rows or its end, in the shape TypeScript
 /// used so multi-host offsets stay lossless.
 async fn pages_for(
-    peers: &Peers,
+    app: &App,
     target: &Target,
     initial: Option<String>,
     needed: u32,
-) -> laravel::Result<Option<NotificationPage>> {
+) -> AppResult<Option<NotificationPage>> {
     let mut items = Vec::new();
     let mut total = 0i64;
     let mut next_cursor = None;
@@ -457,7 +464,7 @@ async fn pages_for(
     let mut got_page = false;
     while (items.len() as u32) < needed {
         let limit = needed.saturating_sub(items.len() as u32).min(PAGE);
-        let Some(page) = page(peers, target, page_cursor.clone(), limit).await? else {
+        let Some(page) = page(app, target, page_cursor.clone(), limit).await? else {
             return Ok(got_page.then_some(NotificationPage {
                 items,
                 total,
@@ -484,19 +491,20 @@ async fn pages_for(
 }
 
 async fn page(
-    peers: &Peers,
+    app: &App,
     target: &Target,
     cursor: Option<String>,
     limit: u32,
-) -> laravel::Result<Option<NotificationPage>> {
+) -> AppResult<Option<NotificationPage>> {
     let mut query = target.query.clone();
     query.limit = Some(limit);
     query.offset = Some(0);
     query.cursor = cursor;
     let Some((view, host_id)) = &target.peer else {
-        return Ok(Some(crate::notifications::list(&query).await?));
+        return Ok(Some(crate::notifications::list(&app.db, &query).await?));
     };
-    let value = match peers
+    let value = match app
+        .peers
         .request(
             host_id,
             "notifications.list",
@@ -550,12 +558,12 @@ fn split<'n, 'v>(names: &'n Names, value: &'v str) -> Option<(&'n str, &'n str, 
 
 /// A project named alongside a paired host's process can't be on a second
 /// host; a linked one becomes that host's project.
-fn unqualify_project(names: &Names, view: &View, project: &str) -> laravel::Result<Option<String>> {
+fn unqualify_project(names: &Names, view: &View, project: &str) -> AppResult<Option<String>> {
     if let Some((_, other, _)) = split(names, project)
         && other != view_host(names, view)
     {
-        return Err(laravel::abort_with(
-            axum::http::StatusCode::BAD_REQUEST,
+        return Err(AppError::http(
+            StatusCode::BAD_REQUEST,
             "A request cannot name records on two hosts.",
         ));
     }

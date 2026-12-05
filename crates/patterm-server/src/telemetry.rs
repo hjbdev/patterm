@@ -10,9 +10,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use laravel::db;
-use laravel::http::client;
-use laravel::time::ToSpan;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::settings::{AppearanceSettings, WorkspaceLayout};
 use patterm_protocol::telemetry::{
@@ -24,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
-use crate::database::APP_READ;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::history::semantic::SemanticSearchSettings;
 use crate::settings::{self, Setting};
 use crate::time::now_iso;
@@ -138,17 +137,17 @@ impl Telemetry {
         }
     }
 
-    fn lock(&self) -> laravel::Result<std::sync::MutexGuard<'_, State>> {
+    fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, State>> {
         self.state
             .lock()
-            .map_err(|_| laravel::Error::msg("the telemetry state is poisoned"))
+            .map_err(|_| AppError::msg("the telemetry state is poisoned"))
     }
 
-    async fn load(&self) -> laravel::Result<()> {
+    async fn load(&self, db: &Database) -> AppResult<()> {
         if self.lock()?.loaded {
             return Ok(());
         }
-        let stored = settings::read::<StoredTelemetry>().await?.checked();
+        let stored = settings::read::<StoredTelemetry>(db).await?.checked();
         let mut state = self.lock()?;
         if !state.loaded {
             self.enabled.store(stored.sends(), Ordering::Relaxed);
@@ -160,17 +159,18 @@ impl Telemetry {
 
     /// `epoch` names this opt-in. Clients send it with their counts, so
     /// counts made under an earlier opt-in, or while it was off, are refused.
-    pub async fn settings(&self) -> laravel::Result<TelemetrySettings> {
-        self.load().await?;
+    pub async fn settings(&self, db: &Database) -> AppResult<TelemetrySettings> {
+        self.load(db).await?;
         Ok(view(&self.lock()?.current))
     }
 
     pub async fn update(
         &self,
+        app: &App,
         input: TelemetrySettingsUpdate,
-    ) -> laravel::Result<TelemetrySettings> {
+    ) -> AppResult<TelemetrySettings> {
         let _consent = self.consent.lock().await;
-        self.load().await?;
+        self.load(&app.db).await?;
         let previous = self.lock()?.current.clone();
         let turning_on = input.enabled && !previous.enabled;
         let enabled = input.enabled && !input.api_key.is_empty();
@@ -184,7 +184,7 @@ impl Telemetry {
             host: input.host,
             install_id,
         };
-        settings::store(StoredTelemetry::KEY, &serde_json::to_string(&stored)?).await?;
+        settings::store(&app.db, StoredTelemetry::KEY, &serde_json::to_string(&stored)?).await?;
         let settings = {
             let mut state = self.lock()?;
             if !enabled || turning_on {
@@ -200,7 +200,7 @@ impl Telemetry {
             }
             view(&state.current)
         };
-        settings::announce(StoredTelemetry::CHANGES).await?;
+        settings::announce(app, StoredTelemetry::CHANGES).await;
         Ok(settings)
     }
 
@@ -222,8 +222,8 @@ impl Telemetry {
     }
 
     /// What a client counted: clicks, page views, and time on each page.
-    pub async fn record(&self, input: TelemetryRecord) -> laravel::Result<TelemetryAccepted> {
-        self.load().await?;
+    pub async fn record(&self, app: &App, input: TelemetryRecord) -> AppResult<TelemetryAccepted> {
+        self.load(&app.db).await?;
         let mut state = self.lock()?;
         if !self.enabled() || state.current.install_id.as_deref() != Some(input.epoch.as_str()) {
             return Ok(TelemetryAccepted { accepted: false });
@@ -284,8 +284,12 @@ impl Telemetry {
         Ok(TelemetryAccepted { accepted: true })
     }
 
-    pub async fn feedback(&self, input: TelemetryFeedback) -> laravel::Result<TelemetryAccepted> {
-        self.load().await?;
+    pub async fn feedback(
+        &self,
+        app: &App,
+        input: TelemetryFeedback,
+    ) -> AppResult<TelemetryAccepted> {
+        self.load(&app.db).await?;
         if !self.enabled() {
             return Ok(TelemetryAccepted { accepted: false });
         }
@@ -306,16 +310,16 @@ impl Telemetry {
 
     /// Sends what was counted. A failed send is dropped rather than retried,
     /// so an unreachable host never builds a backlog.
-    pub async fn flush(&self) {
+    pub async fn flush(&self, app: &App) {
         let _sending = self.sending.lock().await;
-        if let Err(error) = self.send().await {
+        if let Err(error) = self.send(app).await {
             tracing::debug!(%error, "telemetry was not sent");
         }
     }
 
     /// Gathers and sends under the consent lock, to the opt-in in force.
-    async fn send(&self) -> laravel::Result<()> {
-        self.load().await?;
+    async fn send(&self, app: &App) -> AppResult<()> {
+        self.load(&app.db).await?;
         let _consent = self.consent.lock().await;
         let (epoch, inventory) = {
             let mut state = self.lock()?;
@@ -330,7 +334,7 @@ impl Telemetry {
             )
         };
         if inventory {
-            self.capture_inventory(epoch.as_deref()).await;
+            self.capture_inventory(app, epoch.as_deref()).await;
         }
         let (batch, current) = {
             let mut state = self.lock()?;
@@ -387,9 +391,11 @@ impl Telemetry {
                 })
             }).collect::<Vec<_>>(),
         });
-        match client::post(format!("{}/batch/", current.host.url()))
+        match app
+            .http
+            .post(format!("{}/batch/", current.host.url()))
             .json(body)
-            .total_timeout(10.seconds())
+            .total_timeout(Duration::from_secs(10))
             .send()
             .await
         {
@@ -416,8 +422,8 @@ impl Telemetry {
 
     /// Takes the inventory for `epoch`, and keeps it only while that opt-in
     /// is in force. Callers hold the consent lock.
-    async fn capture_inventory(&self, epoch: Option<&str>) {
-        match self.inventory().await {
+    async fn capture_inventory(&self, app: &App, epoch: Option<&str>) {
+        match self.inventory(app).await {
             Ok((inventory, records)) => {
                 let Ok(mut state) = self.lock() else {
                     return;
@@ -432,32 +438,34 @@ impl Telemetry {
         }
     }
 
-    async fn inventory(&self) -> laravel::Result<(Map<String, Value>, Map<String, Value>)> {
-        let tools = laravel::resolve::<crate::mcp::Tools>().await?;
-        let tools: Vec<&str> = tools.names().collect();
+    async fn inventory(&self, app: &App) -> AppResult<(Map<String, Value>, Map<String, Value>)> {
+        let tools: Vec<&str> = app.mcp_tools.names().collect();
         let mut channels = self
             .channels
             .lock()
-            .map_err(|_| laravel::Error::msg("the telemetry channels are poisoned"))?
+            .map_err(|_| AppError::msg("the telemetry channels are poisoned"))?
             .clone();
         channels.sort();
         let mut inventory = Map::new();
         inventory.insert("tools".into(), json!(tools));
         inventory.insert("channels".into(), json!(channels));
-        inventory.insert("settings_changed".into(), json!(changed_settings().await?));
-        Ok((inventory, record_counts().await?))
+        inventory.insert(
+            "settings_changed".into(),
+            json!(changed_settings(&app.db).await?),
+        );
+        Ok((inventory, record_counts(&app.db).await?))
     }
 
     /// Ends the send loop after any send under way, then sends what is left.
-    pub async fn stop(&self) {
+    pub async fn stop(&self, app: &App) {
         self.stop.send_replace(true);
-        self.flush().await;
+        self.flush(app).await;
     }
 
     /// Sends each minute and takes an inventory each day.
-    pub async fn run(&self) {
+    pub async fn run(&self, app: &App) {
         let mut stop = self.stop.subscribe();
-        if let Err(error) = self.load().await {
+        if let Err(error) = self.load(&app.db).await {
             tracing::debug!(%error, "telemetry settings did not load");
         }
         if let Ok(mut state) = self.lock() {
@@ -472,12 +480,12 @@ impl Telemetry {
                 () = async {
                     let _ = stop.wait_for(|stopped| *stopped).await;
                 } => return,
-                _ = flush.tick() => self.flush().await,
+                _ = flush.tick() => self.flush(app).await,
                 _ = inventory.tick() => {
                     let _consent = self.consent.lock().await;
                     let epoch = self.lock().ok().and_then(|state| state.current.install_id.clone());
                     if self.enabled() {
-                        self.capture_inventory(epoch.as_deref()).await;
+                        self.capture_inventory(app, epoch.as_deref()).await;
                     }
                 }
             }
@@ -486,15 +494,14 @@ impl Telemetry {
 }
 
 /// Counts an agent's tool call by name, namespace, harness and role.
-pub async fn observe_tool(
+pub fn observe_tool(
+    app: &App,
     tool: &crate::mcp::registry::Tool,
     caller: &crate::mcp::callers::Caller,
     ok: bool,
     started: std::time::Instant,
 ) {
-    let Ok(telemetry) = laravel::resolve::<Telemetry>().await else {
-        return;
-    };
+    let telemetry = &app.telemetry;
     if !telemetry.enabled() || tool.namespace == "telemetry" {
         return;
     }
@@ -584,14 +591,17 @@ fn context() -> Map<String, Value> {
 
 /// Dotted paths of settings that differ from their defaults, without
 /// values, so telemetry can tell which options are ever chosen.
-async fn changed_settings() -> laravel::Result<Vec<String>> {
+async fn changed_settings(db: &Database) -> AppResult<Vec<String>> {
     let sections = [
-        ("appearance", section::<AppearanceSettings>().await?),
-        ("workspace_layout", section::<WorkspaceLayout>().await?),
-        ("usage_plans", section::<UsagePlanSettings>().await?),
+        ("appearance", section::<AppearanceSettings>(db).await?),
+        (
+            "workspace_layout",
+            section::<WorkspaceLayout>(db).await?,
+        ),
+        ("usage_plans", section::<UsagePlanSettings>(db).await?),
         (
             "semantic_search",
-            section::<SemanticSearchSettings>().await?,
+            section::<SemanticSearchSettings>(db).await?,
         ),
     ];
     let mut changed = Vec::new();
@@ -602,9 +612,9 @@ async fn changed_settings() -> laravel::Result<Vec<String>> {
     Ok(changed)
 }
 
-async fn section<S: Setting>() -> laravel::Result<(Value, Value)> {
+async fn section<S: Setting>(db: &Database) -> AppResult<(Value, Value)> {
     Ok((
-        serde_json::to_value(settings::read::<S>().await?)?,
+        serde_json::to_value(settings::read::<S>(db).await?)?,
         serde_json::to_value(S::default())?,
     ))
 }
@@ -627,29 +637,26 @@ fn changed_paths(path: &str, value: &Value, fallback: &Value, changed: &mut Vec<
 }
 
 /// Row counts for each app table, which show the features that hold data.
-async fn record_counts() -> laravel::Result<Map<String, Value>> {
-    let connection = db::connection(APP_READ)?;
-    let tables: Vec<(String,)> = connection
-        .query(
-            "select name from sqlite_master where type = 'table' and name not like 'sqlite_%'
-             and name not in ('migrations', 'settings') order by name",
-        )
-        .select_as::<(String,)>()
-        .await?;
+async fn record_counts(db: &Database) -> AppResult<Map<String, Value>> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "select name from sqlite_master where type = 'table' and name not like 'sqlite_%'
+         and name not in ('migrations', '_sqlx_migrations', 'settings') order by name",
+    )
+    .fetch_all(db.read())
+    .await?;
     let mut counts = BTreeMap::new();
-    for (table,) in tables {
+    for table in tables {
         if !table
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         {
             continue;
         }
-        let count: Option<i64> = connection
-            .query(db::sqlx::AssertSqlSafe(format!(
-                "select count(*) from \"{table}\""
-            )))
-            .scalar()
-            .await?;
+        let count: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from \"{table}\""
+        )))
+        .fetch_optional(db.read())
+        .await?;
         counts.insert(format!("records_{table}"), json!(count.unwrap_or(0)));
     }
     Ok(counts.into_iter().collect())

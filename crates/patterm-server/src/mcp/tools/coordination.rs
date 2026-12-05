@@ -7,19 +7,19 @@
 //! assistant and bots are refused as the TypeScript server refused them
 //! without its relay.
 
-use laravel::db;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::agent_messages::{Typed, type_into};
+use crate::agent_messages::{self, Typed};
+use crate::app::App;
 use crate::bots::inbox::{self, Input, Kind};
-use crate::database::APP_READ;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::mcp::callers::bot_purview;
 use crate::mcp::{Availability, Call, Caller, Registry, refused};
 use crate::notifications;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
-use crate::timers::Timers;
 
 /// The assistant is the built-in bot.
 const ASSISTANT_BOT_ID: &str = "assistant";
@@ -95,7 +95,7 @@ struct StayQuiet {
     reason: Option<String>,
 }
 
-async fn stay_quiet(call: Call, args: StayQuiet) -> laravel::Result<Value> {
+async fn stay_quiet(call: Call, args: StayQuiet) -> AppResult<Value> {
     let sender = &call.caller;
     let Some(process_id) = sender.process_id.as_deref() else {
         return Err(refused("stay_quiet: only local agents can call this"));
@@ -125,9 +125,9 @@ async fn stay_quiet(call: Call, args: StayQuiet) -> laravel::Result<Value> {
         },
         metadata: reason.map_or_else(|| json!({}), |reason| json!({ "reason": reason })),
     }
-    .append()
+    .append(&call.app.db)
     .await?;
-    notifications::quiet(process_id).await?;
+    notifications::quiet(&call.app, process_id).await?;
     Ok(json!({ "ok": true, "quiet": true }))
 }
 
@@ -141,17 +141,18 @@ struct SendMessage {
     message: String,
 }
 
-async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
+async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
     let sender = &call.caller;
-    if let Some(remote) = crate::cross_host::parse_address(&args.target_process_id).await? {
+    if let Some(remote) =
+        crate::cross_host::parse_address(&call.app.db, &args.target_process_id).await?
+    {
         if sender.has_workspace_scope() {
             return Err(refused(
                 "send_message: only agents in a linked project can message agents on other hosts",
             ));
         }
-        let peers = laravel::resolve::<crate::pairing::Peers>().await?;
         let sent = crate::cross_host::send(
-            &peers,
+            &call.app,
             &crate::cross_host::MessageSender::of(sender),
             &remote,
             &args.message,
@@ -166,11 +167,12 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
         }
         return Ok(result);
     }
-    let assistant = live_assistant().await?;
+    let assistant = live_assistant(&call.app.db).await?;
     let sender_is_assistant = sender.is_assistant();
     // A local process may carry this host's own prefix. Strip it before the
     // aliases and bot lookup; a paired host's address was handled above.
-    let target = crate::cross_host::local_process_id(&args.target_process_id).await?;
+    let target =
+        crate::cross_host::local_process_id(&call.app.db, &args.target_process_id).await?;
     let target = target.as_str();
     let target_id = if target == "assistant" {
         let Some(assistant) = assistant.clone() else {
@@ -191,11 +193,11 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
         let bot = if sender_is_assistant {
             None
         } else {
-            bot_of(&named).await?
+            bot_of(&call.app.db, &named).await?
         };
         if let Some(bot) = bot {
-            if reaches(sender, &bot).await? {
-                return to_bot(sender, &bot, &args.message).await;
+            if reaches(&call.app.db, sender, &bot).await? {
+                return to_bot(&call.app, sender, &bot, &args.message).await;
             }
             if target == "parent" {
                 return Err(refused(
@@ -206,14 +208,14 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
         if target == "parent" {
             named
         } else {
-            sender.process_for(target).await?
+            sender.process_for(&call.app.db, target).await?
         }
     };
     if assistant.as_deref() == Some(target_id.as_str()) {
         if sender_is_assistant {
             return Err(refused("send_message: the assistant cannot message itself"));
         }
-        return to_bot(sender, ASSISTANT_BOT_ID, &args.message).await;
+        return to_bot(&call.app, sender, ASSISTANT_BOT_ID, &args.message).await;
     }
 
     let hint = if sender_is_assistant { REPLY_HINT } else { "" };
@@ -221,39 +223,37 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
     // timers. Noted before dispatch: a fast reply may land before the
     // acknowledgement, and an uncertain delivery may still have started work.
     if let Some(from) = &sender.process_id {
-        laravel::resolve::<Timers>()
-            .await?
-            .note_instruction(from, &target_id);
+        call.app.timers.note_instruction(from, &target_id);
     }
-    let clears_notice = parent_of(&target_id).await? == sender.process_id;
+    let clears_notice = parent_of(&call.app.db, &target_id).await? == sender.process_id;
     let from = sender.process_id.as_deref().unwrap_or("unknown");
     let text = format!("[message from {from}]\n{}{hint}", args.message);
-    match type_into(&target_id, &text, !clears_notice).await? {
+    match agent_messages::type_into(&call.app, &target_id, &text, !clears_notice).await? {
         // It may or may not have arrived: never resent, and it doesn't
         // count as answering the agent.
         Typed::Uncertain => Ok(json!({
             "ok": false,
             "delivery": "uncertain",
-            "event_id": crate::bots::relay::record_message_sent(sender, &target_id, &args.message, true).await?,
+            "event_id": crate::bots::relay::record_message_sent(&call.app.db, sender, &target_id, &args.message, true).await?,
             "detail": UNCERTAIN_DETAIL,
         })),
         typed => {
             // A parent's reply ends its child's blocked episode, so the
             // child's next request reaches the parent again.
             if clears_notice {
-                notifications::user_input(&target_id).await?;
+                notifications::user_input(&call.app, &target_id).await?;
             }
             match typed {
                 // Held durably; the agent reads it when its turn ends.
                 Typed::Queued(detail) => Ok(json!({
                     "ok": true,
                     "delivery": "queued",
-                    "event_id": crate::bots::relay::record_message_sent(sender, &target_id, &args.message, false).await?,
+                    "event_id": crate::bots::relay::record_message_sent(&call.app.db, sender, &target_id, &args.message, false).await?,
                     "detail": detail,
                 })),
                 _ if sender_is_assistant => Ok(json!({
                     "ok": true,
-                    "event_id": crate::bots::relay::record_message_sent(sender, &target_id, &args.message, false).await?,
+                    "event_id": crate::bots::relay::record_message_sent(&call.app.db, sender, &target_id, &args.message, false).await?,
                 })),
                 _ => Ok(json!("ok")),
             }
@@ -263,7 +263,7 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
 
 /// Messages to a bot go through the bot relay, which holds first under
 /// Focus and only then takes report timers.
-async fn to_bot(sender: &Caller, bot_id: &str, message: &str) -> laravel::Result<Value> {
+async fn to_bot(app: &App, sender: &Caller, bot_id: &str, message: &str) -> AppResult<Value> {
     if message.len() > crate::bots::relay::BOT_MESSAGE_MAX_BYTES {
         let who = if bot_id == ASSISTANT_BOT_ID {
             "the assistant"
@@ -274,8 +274,10 @@ async fn to_bot(sender: &Caller, bot_id: &str, message: &str) -> laravel::Result
             "send_message: messages to {who} are limited to 8 KB; put details in a scratchpad and link it"
         )));
     }
-    let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
-    let delivered = relay.deliver_agent_message(sender, bot_id, message).await?;
+    let delivered = app
+        .bots_relay
+        .deliver_agent_message(app, sender, bot_id, message)
+        .await?;
     let assistant = bot_id == ASSISTANT_BOT_ID;
     match delivered.outcome {
         crate::bots::relay::Outcome::Delivered => Ok(json!({
@@ -302,49 +304,46 @@ async fn to_bot(sender: &Caller, bot_id: &str, message: &str) -> laravel::Result
 }
 
 /// The bot a process ran, live or not.
-async fn bot_of(process_id: &str) -> laravel::Result<Option<String>> {
-    db::connection(APP_READ)?
-        .query(
-            "select case when session_role = 'assistant' then ? else bot_id end from sessions
-             where process_id = ? and (session_role = 'assistant'
-               or (session_role = 'bot' and bot_id is not null))
-             order by started_at desc limit 1",
-        )
-        .bind(ASSISTANT_BOT_ID)
-        .bind(process_id)
-        .scalar()
-        .await
+async fn bot_of(db: &Database, process_id: &str) -> AppResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "select case when session_role = 'assistant' then ? else bot_id end from sessions
+         where process_id = ? and (session_role = 'assistant'
+           or (session_role = 'bot' and bot_id is not null))
+         order by started_at desc limit 1",
+    )
+    .bind(ASSISTANT_BOT_ID)
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 /// Any agent may message the assistant, and agents in a bot's purview may
 /// message that bot.
-async fn reaches(sender: &Caller, bot_id: &str) -> laravel::Result<bool> {
+async fn reaches(db: &Database, sender: &Caller, bot_id: &str) -> AppResult<bool> {
     if sender.process_id.is_none() {
         return Ok(false);
     }
-    Ok(bot_id == ASSISTANT_BOT_ID || bot_purview(bot_id).await?.allows(&sender.project_id))
+    Ok(bot_id == ASSISTANT_BOT_ID || bot_purview(db, bot_id).await?.allows(&sender.project_id))
 }
 
-async fn live_assistant() -> laravel::Result<Option<String>> {
-    db::connection(APP_READ)?
-        .query(
-            "select sessions.process_id from sessions
-             join processes on processes.id = sessions.process_id
-             where sessions.session_role = 'assistant' and sessions.exited_at is null
-               and processes.status = 'running'
-             order by sessions.started_at desc limit 1",
-        )
-        .scalar()
-        .await
+async fn live_assistant(db: &Database) -> AppResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "select sessions.process_id from sessions
+         join processes on processes.id = sessions.process_id
+         where sessions.session_role = 'assistant' and sessions.exited_at is null
+           and processes.status = 'running'
+         order by sessions.started_at desc limit 1",
+    )
+    .fetch_optional(db.read())
+    .await?)
 }
 
-async fn parent_of(process_id: &str) -> laravel::Result<Option<String>> {
-    let parent: Option<Option<String>> = db::connection(APP_READ)?
-        .query("select parent_process_id from processes where id = ?")
-        .bind(process_id)
-        .select_one_as::<(Option<String>,)>()
-        .await?
-        .map(|(parent,)| parent);
+async fn parent_of(db: &Database, process_id: &str) -> AppResult<Option<String>> {
+    let parent: Option<Option<String>> =
+        sqlx::query_scalar("select parent_process_id from processes where id = ?")
+            .bind(process_id)
+            .fetch_optional(db.read())
+            .await?;
     Ok(parent.flatten())
 }
 
@@ -400,16 +399,18 @@ struct ReportToParent {
 /// The report is the `agent.reported` timeline event: report timers and
 /// the turn tracking read it. Report timers it satisfies ride along with
 /// it, so the parent wakes once.
-async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<Value> {
+async fn report_to_parent(call: Call, args: ReportToParent) -> AppResult<Value> {
     let sender = &call.caller;
     let process_id = sender
         .process_id
         .as_deref()
         .ok_or_else(|| refused("report_to_parent: caller has no process"))?;
     // A routine run reports to the scheduler that started it.
-    let routine_report = laravel::resolve::<crate::routines::Routines>()
-        .await?
+    let routine_report = call
+        .app
+        .routines
         .report(
+            &call.app,
             process_id,
             args.status.into(),
             args.title.as_deref(),
@@ -417,7 +418,7 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
         )
         .await?;
     if let Some(reported) = routine_report {
-        notifications::reported(process_id).await?;
+        notifications::reported(&call.app, process_id).await?;
         return Ok(serde_json::to_value(reported)?);
     }
     let Some(parent) = sender.parent_process_id.as_deref() else {
@@ -439,9 +440,9 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
             "body": args.body,
         }),
     }
-    .append()
+    .append(&call.app.db)
     .await?;
-    notifications::reported(process_id).await?;
+    notifications::reported(&call.app, process_id).await?;
     let title = args
         .title
         .as_deref()
@@ -453,10 +454,11 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
     };
     // A parent bot in Focus mode holds the report before any report timer is
     // taken: a held report is not delivery credit and owns no callbacks.
-    if let Some(bot_id) = bot_of(parent).await? {
-        let scope = inbox::scope_for_project(Some(&sender.project_id)).await?;
+    if let Some(bot_id) = bot_of(&call.app.db, parent).await? {
+        let scope = inbox::scope_for_project(&call.app.db, Some(&sender.project_id)).await?;
         if let Some(scope) = scope {
             let held = inbox::hold_for(
+                &call.app.db,
                 &bot_id,
                 Input {
                     kind: Kind::Report,
@@ -473,9 +475,7 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
             )
             .await?;
             if held {
-                if let Ok(relay) = laravel::resolve::<crate::bots::relay::Relay>().await {
-                    relay.launched(&bot_id);
-                }
+                call.app.bots_relay.launched(&call.app, &bot_id);
                 return Ok(json!({
                     "ok": true,
                     "event_id": event_id,
@@ -483,7 +483,7 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
                     "detail": "Your parent is in Focus mode. The report is saved and reaches it when focus ends; do not resend it.",
                 }));
             }
-            if inbox::holds_now(&bot_id).await? {
+            if inbox::holds_now(&call.app.db, &bot_id).await? {
                 return Ok(json!({
                     "ok": true,
                     "event_id": event_id,
@@ -491,7 +491,7 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
                     "detail": "Your parent is in Focus mode, but this project is no longer in its purview. The report is saved for watchers.",
                 }));
             }
-        } else if inbox::holds_now(&bot_id).await? {
+        } else if inbox::holds_now(&call.app.db, &bot_id).await? {
             return Ok(json!({
                 "ok": true,
                 "event_id": event_id,
@@ -500,16 +500,16 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
             }));
         }
     }
-    let timers = laravel::resolve::<Timers>().await?;
-    let taken = timers.take_report_callbacks(parent, None).await?;
+    let timers = &call.app.timers;
+    let taken = timers.take_report_callbacks(&call.app, parent, None).await?;
     let text = std::iter::once(format!("{heading}\n{}", args.body))
         .chain(taken.texts.iter().cloned())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let typed = match type_into(parent, &text, false).await {
+    let typed = match agent_messages::type_into(&call.app, parent, &text, false).await {
         Ok(typed) => typed,
         Err(error) => {
-            timers.restore_taken(taken).await?;
+            timers.restore_taken(&call.app, taken).await?;
             return Err(error);
         }
     };
@@ -520,7 +520,7 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
         // The report is recorded; the timers wait for a delivery that
         // surely arrived.
         Typed::Uncertain => {
-            timers.restore_taken(taken).await?;
+            timers.restore_taken(&call.app, taken).await?;
             json!({
                 "ok": true,
                 "event_id": event_id,
@@ -529,7 +529,7 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
             })
         }
         Typed::Dropped => {
-            timers.restore_taken(taken).await?;
+            timers.restore_taken(&call.app, taken).await?;
             json!({
                 "ok": true,
                 "event_id": event_id,

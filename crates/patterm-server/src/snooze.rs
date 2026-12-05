@@ -16,9 +16,8 @@
 
 use std::time::Duration;
 
-use laravel::container::Inject;
-use laravel::db;
-use laravel::time::Timestamp;
+use axum::http::StatusCode;
+use jiff::Timestamp;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::notifications::{
     NotificationChange, NotificationKind, NotificationSource, NotificationUrgency,
@@ -27,9 +26,10 @@ use patterm_protocol::snooze::{ProjectSnoozed, ProjectWoke};
 use serde_json::json;
 use tokio::sync::Notify;
 
-use crate::agent_messages::AgentMessages;
-use crate::database::{APP, APP_READ};
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 use crate::mcp::refused;
 use crate::notifications::text::{BODY_LIMIT, clean};
 use crate::notifications::{Dedupe, NotificationsChanged, Raise};
@@ -40,7 +40,7 @@ use crate::timeline::{Actor, ActorKind, TimelineEvent};
 const MAX_WAIT: Duration = Duration::from_secs(60);
 const MIN_WAIT: Duration = Duration::from_secs(1);
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct ProcessRow {
     id: String,
     project_id: String,
@@ -49,52 +49,52 @@ struct ProcessRow {
     session_id: Option<String>,
 }
 
-async fn process(process_id: &str) -> laravel::Result<Option<ProcessRow>> {
-    db::connection(APP_READ)?
-        .query(
-            "select processes.id, processes.project_id, processes.snoozed_at, processes.snooze_reminder, sessions.id as session_id
-             from processes
-             left join sessions on sessions.process_id = processes.id
-             where processes.id = ? or processes.pty_process_id = ?
-             order by processes.status = 'running' desc, sessions.started_at desc limit 1",
-        )
-        .bind(process_id)
-        .bind(process_id)
-        .select_one_as::<ProcessRow>()
-        .await
+async fn process(db: &Database, process_id: &str) -> AppResult<Option<ProcessRow>> {
+    Ok(sqlx::query_as(
+        "select processes.id, processes.project_id, processes.snoozed_at, processes.snooze_reminder, sessions.id as session_id
+         from processes
+         left join sessions on sessions.process_id = processes.id
+         where processes.id = ? or processes.pty_process_id = ?
+         order by processes.status = 'running' desc, sessions.started_at desc limit 1",
+    )
+    .bind(process_id)
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?)
 }
 
-async fn workbench_changed() -> laravel::Result<()> {
-    DataChanged {
-        topics: vec![ChangeTopic::Workbench],
-    }
-    .dispatch()
-    .await
+async fn workbench_changed(app: &App) {
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: vec![ChangeTopic::Workbench],
+        },
+    )
+    .await;
 }
 
 /// Snoozes a running agent until its next message.
-pub async fn snooze_agent(process_id: &str, reminder: Option<&str>) -> laravel::Result<()> {
+pub async fn snooze_agent(app: &App, process_id: &str, reminder: Option<&str>) -> AppResult<()> {
     if reminder.is_some_and(|reminder| reminder.trim().chars().count() > BODY_LIMIT) {
         return Err(refused(format!(
             "A reminder is at most {BODY_LIMIT} characters"
         )));
     }
     let not_running = || refused("Only a running agent can be snoozed");
-    let process = process(process_id).await?.ok_or_else(not_running)?;
+    let process = process(&app.db, process_id).await?.ok_or_else(not_running)?;
     let reminder = reminder
         .map(|reminder| clean(Some(reminder.trim()), BODY_LIMIT))
         .filter(|reminder| !reminder.is_empty());
-    let snoozed = db::connection(APP)?
-        .query(
-            "update processes set snoozed_at = ?, snooze_reminder = ?
-             where id = ? and status = 'running'",
-        )
-        .bind(crate::time::now_iso())
-        .bind(reminder.as_deref())
-        .bind(&process.id)
-        .statement()
-        .await?
-        .rows_affected();
+    let snoozed = sqlx::query(
+        "update processes set snoozed_at = ?, snooze_reminder = ?
+         where id = ? and status = 'running'",
+    )
+    .bind(crate::time::now_iso())
+    .bind(reminder.as_deref())
+    .bind(&process.id)
+    .execute(app.db.write())
+    .await?
+    .rows_affected();
     if snoozed == 0 {
         return Err(not_running());
     }
@@ -106,67 +106,67 @@ pub async fn snooze_agent(process_id: &str, reminder: Option<&str>) -> laravel::
         actor: &Actor::user(),
         metadata: json!({ "reminder": reminder }),
     }
-    .append()
+    .append(&app.db)
     .await?;
-    workbench_changed().await
+    workbench_changed(app).await;
+    Ok(())
 }
 
 /// Wakes it now and drops the reminder, which the user has just seen. An
 /// agent already awake with nothing to dismiss is fine. A snooze that
 /// changed after it was read, by a newer snooze or by an automatic wake
 /// that kept the reminder, is a conflict: the change stays.
-pub async fn unsnooze_agent(process_id: &str) -> laravel::Result<()> {
-    let Some(process) = process(process_id).await? else {
+pub async fn unsnooze_agent(app: &App, process_id: &str) -> AppResult<()> {
+    let Some(process) = process(&app.db, process_id).await? else {
         return Ok(());
     };
     if process.snoozed_at.is_none() && process.snooze_reminder.is_none() {
         return Ok(());
     }
     // Only the snooze the user saw: one saved since stays.
-    let cleared = db::connection(APP)?
-        .query(
-            "update processes set snoozed_at = null, snooze_reminder = null
-             where id = ? and snoozed_at is ? and snooze_reminder is ?",
-        )
-        .bind(&process.id)
-        .bind(process.snoozed_at.as_deref())
-        .bind(process.snooze_reminder.as_deref())
-        .statement()
-        .await?
-        .rows_affected();
+    let cleared = sqlx::query(
+        "update processes set snoozed_at = null, snooze_reminder = null
+         where id = ? and snoozed_at is ? and snooze_reminder is ?",
+    )
+    .bind(&process.id)
+    .bind(process.snoozed_at.as_deref())
+    .bind(process.snooze_reminder.as_deref())
+    .execute(app.db.write())
+    .await?
+    .rows_affected();
     if cleared == 0 {
-        return Err(laravel::abort_with(
-            laravel::http::StatusCode::CONFLICT,
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
             "The agent’s snooze changed before this request could clear it",
         ));
     }
-    workbench_changed().await
+    workbench_changed(app).await;
+    Ok(())
 }
 
 /// Drops a woken agent's reminder. False while it still sleeps, or when it
 /// has none.
-pub async fn dismiss_reminder(process_id: &str) -> laravel::Result<bool> {
-    let Some(process) = process(process_id).await? else {
+pub async fn dismiss_reminder(app: &App, process_id: &str) -> AppResult<bool> {
+    let Some(process) = process(&app.db, process_id).await? else {
         return Ok(false);
     };
     let Some(reminder) = process.snooze_reminder.as_deref() else {
         return Ok(false);
     };
     // Only once awake, and only the reminder the user saw.
-    let dismissed = db::connection(APP)?
-        .query(
-            "update processes set snooze_reminder = null
-             where id = ? and snoozed_at is null and snooze_reminder = ?",
-        )
-        .bind(&process.id)
-        .bind(reminder)
-        .statement()
-        .await?
-        .rows_affected();
+    let dismissed = sqlx::query(
+        "update processes set snooze_reminder = null
+         where id = ? and snoozed_at is null and snooze_reminder = ?",
+    )
+    .bind(&process.id)
+    .bind(reminder)
+    .execute(app.db.write())
+    .await?
+    .rows_affected();
     if dismissed == 0 {
         return Ok(false);
     }
-    workbench_changed().await?;
+    workbench_changed(app).await;
     Ok(true)
 }
 
@@ -176,29 +176,29 @@ pub async fn dismiss_reminder(process_id: &str) -> laravel::Result<bool> {
 /// turn-finished notice. An automatic compaction is not a message; the
 /// caller leaves it out.
 pub async fn activity(
-    messages: &AgentMessages,
+    app: &App,
     process_id: &str,
     previous: &str,
     activity: &str,
-) -> laravel::Result<bool> {
+) -> AppResult<bool> {
     let working = |activity: &str| matches!(activity, "working" | "thinking");
     let turn_ended = working(previous) && !working(activity);
     if matches!(activity, "permission" | "question" | "error") {
-        wake(messages, process_id, Reason::Message, false).await
+        wake(app, process_id, Reason::Message, false).await
     } else if turn_ended {
-        wake(messages, process_id, Reason::Message, true).await
+        wake(app, process_id, Reason::Message, true).await
     } else {
         Ok(false)
     }
 }
 
 /// The user sent the agent work.
-pub async fn user_input(process_id: &str) -> laravel::Result<()> {
+pub async fn user_input(app: &App, process_id: &str) -> AppResult<()> {
     // Waking by the user never raises a notice, so no messages are needed.
-    let Some(process) = process(process_id).await? else {
+    let Some(process) = process(&app.db, process_id).await? else {
         return Ok(());
     };
-    woke(&process, Reason::User).await?;
+    woke(app, &process, Reason::User).await?;
     Ok(())
 }
 
@@ -208,17 +208,12 @@ enum Reason {
     User,
 }
 
-async fn wake(
-    messages: &AgentMessages,
-    process_id: &str,
-    reason: Reason,
-    announce: bool,
-) -> laravel::Result<bool> {
-    let Some(process) = process(process_id).await? else {
+async fn wake(app: &App, process_id: &str, reason: Reason, announce: bool) -> AppResult<bool> {
+    let Some(process) = process(&app.db, process_id).await? else {
         return Ok(false);
     };
     // Only the wake that cleared this snooze reports or announces it.
-    let Some(snoozed_at) = woke(&process, reason).await? else {
+    let Some(snoozed_at) = woke(app, &process, reason).await? else {
         return Ok(false);
     };
     if !announce {
@@ -229,7 +224,7 @@ async fn wake(
         None => "Woke from snooze".to_owned(),
     };
     crate::notifications::raise(
-        messages,
+        app,
         Raise {
             process_id: Some(&process.id),
             body: Some(&body),
@@ -244,7 +239,7 @@ async fn wake(
 
 /// Clears the snooze `process` was read with and records the wake. `None`
 /// when it wasn't snoozed, or another wake or a new snooze came first.
-async fn woke(process: &ProcessRow, reason: Reason) -> laravel::Result<Option<String>> {
+async fn woke(app: &App, process: &ProcessRow, reason: Reason) -> AppResult<Option<String>> {
     let Some(snoozed_at) = process.snoozed_at.clone() else {
         return Ok(None);
     };
@@ -258,48 +253,41 @@ async fn woke(process: &ProcessRow, reason: Reason) -> laravel::Result<Option<St
             "message",
         ),
     };
-    let claimed = db::transaction(async |_| {
-        let cleared = db::connection(APP)?
-            .query("update processes set snoozed_at = null where id = ? and snoozed_at = ?")
-            .bind(&process.id)
-            .bind(&snoozed_at)
-            .statement()
-            .await?
-            .rows_affected();
-        if cleared == 0 {
-            return Ok(false);
-        }
-        TimelineEvent {
-            event_type: "agent.woke",
-            project_id: Some(&process.project_id),
-            session_id: process.session_id.as_deref(),
-            process_id: Some(&process.id),
-            actor: &actor,
-            metadata: json!({ "reason": reason }),
-        }
-        .append()
-        .await?;
-        Ok(true)
-    })
-    .await?;
-    if !claimed {
+    let mut tx = app.db.begin().await?;
+    let cleared = sqlx::query("update processes set snoozed_at = null where id = ? and snoozed_at = ?")
+        .bind(&process.id)
+        .bind(&snoozed_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if cleared == 0 {
         return Ok(None);
     }
-    workbench_changed().await?;
+    TimelineEvent {
+        event_type: "agent.woke",
+        project_id: Some(&process.project_id),
+        session_id: process.session_id.as_deref(),
+        process_id: Some(&process.id),
+        actor: &actor,
+        metadata: json!({ "reason": reason }),
+    }
+    .append_in(&mut tx)
+    .await?;
+    tx.commit().await?;
+    workbench_changed(app).await;
     Ok(Some(snoozed_at))
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct ProjectRow {
     id: String,
     name: String,
 }
 
-async fn project(project_id: &str) -> laravel::Result<ProjectRow> {
-    db::connection(APP_READ)?
-        .query("select id, name from projects where id = ?")
+async fn project(db: &Database, project_id: &str) -> AppResult<ProjectRow> {
+    sqlx::query_as("select id, name from projects where id = ?")
         .bind(project_id)
-        .select_one_as::<ProjectRow>()
+        .fetch_optional(db.read())
         .await?
         .ok_or_else(|| refused("Project not found"))
 }
@@ -314,58 +302,61 @@ pub struct ProjectSnoozes {
 
 impl ProjectSnoozes {
     /// Snoozes a project until `until`, an ISO date-time with an offset.
-    pub async fn snooze(&self, project_id: &str, until: &str) -> laravel::Result<ProjectSnoozed> {
+    pub async fn snooze(
+        &self,
+        app: &App,
+        project_id: &str,
+        until: &str,
+    ) -> AppResult<ProjectSnoozed> {
         let until: Timestamp = until
             .parse()
             .map_err(|_| refused("until must be an ISO date-time with an offset"))?;
         if until <= Timestamp::now() {
             return Err(refused("Choose a time in the future"));
         }
-        let project = project(project_id).await?;
+        let project = project(&app.db, project_id).await?;
         let snoozed_until = crate::time::iso(until);
         // The deadline and its record land together.
-        db::transaction(async |_| {
-            let saved = db::connection(APP)?
-                .query("update projects set snoozed_until = ? where id = ?")
-                .bind(&snoozed_until)
-                .bind(&project.id)
-                .statement()
-                .await?
-                .rows_affected();
-            if saved == 0 {
-                return Err(refused("Project not found"));
-            }
-            TimelineEvent {
-                event_type: "project.snoozed",
-                project_id: Some(&project.id),
-                session_id: None,
-                process_id: None,
-                actor: &Actor::user(),
-                metadata: json!({ "snoozed_until": snoozed_until }),
-            }
-            .append()
-            .await
-        })
+        let mut tx = app.db.begin().await?;
+        let saved = sqlx::query("update projects set snoozed_until = ? where id = ?")
+            .bind(&snoozed_until)
+            .bind(&project.id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if saved == 0 {
+            return Err(refused("Project not found"));
+        }
+        TimelineEvent {
+            event_type: "project.snoozed",
+            project_id: Some(&project.id),
+            session_id: None,
+            process_id: None,
+            actor: &Actor::user(),
+            metadata: json!({ "snoozed_until": snoozed_until }),
+        }
+        .append_in(&mut tx)
         .await?;
-        workbench_changed().await?;
-        counts_changed().await?;
+        tx.commit().await?;
+        workbench_changed(app).await;
+        counts_changed(app).await;
         self.changed.notify_one();
         Ok(ProjectSnoozed { snoozed_until })
     }
 
     /// Wakes a project by hand.
-    pub async fn wake(&self, project_id: &str) -> laravel::Result<ProjectWoke> {
-        let project = project(project_id).await?;
-        let woke = wake_project(&project, Actor::user(), None).await?;
+    pub async fn wake(&self, app: &App, project_id: &str) -> AppResult<ProjectWoke> {
+        let project = project(&app.db, project_id).await?;
+        let woke = wake_project(app, &project, Actor::user(), None).await?;
         self.changed.notify_one();
         Ok(woke)
     }
 
     /// Wakes projects as they fall due. A failed pass is logged and tried
     /// again a minute later.
-    pub async fn run(snoozes: Inject<Self>) {
+    pub async fn run(app: App) {
         loop {
-            let wait = match due().await {
+            let wait = match due(&app).await {
                 Ok(wait) => wait,
                 Err(error) => {
                     tracing::warn!(%error, "waking snoozed projects failed");
@@ -374,7 +365,7 @@ impl ProjectSnoozes {
             };
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
-                () = snoozes.changed.notified() => {}
+                () = app.snoozes.changed.notified() => {}
             }
         }
     }
@@ -382,28 +373,27 @@ impl ProjectSnoozes {
 
 /// Wakes every project that is due, then says how long to wait for the
 /// next one.
-async fn due() -> laravel::Result<Duration> {
+async fn due(app: &App) -> AppResult<Duration> {
     let now = crate::time::now_iso();
-    let due = db::connection(APP_READ)?
-        .query(
-            "select id, name from projects
-             where snoozed_until is not null and snoozed_until <= ?",
-        )
-        .bind(&now)
-        .select_as::<ProjectRow>()
-        .await?;
+    let due: Vec<ProjectRow> = sqlx::query_as(
+        "select id, name from projects
+         where snoozed_until is not null and snoozed_until <= ?",
+    )
+    .bind(&now)
+    .fetch_all(app.db.read())
+    .await?;
     let system = Actor {
         kind: ActorKind::System,
         id: None,
     };
     for project in &due {
-        wake_project(project, system.clone(), Some(&now)).await?;
+        wake_project(app, project, system.clone(), Some(&now)).await?;
     }
-    let soonest: Option<String> = db::connection(APP_READ)?
-        .query("select min(snoozed_until) from projects where snoozed_until is not null")
-        .scalar::<Option<String>>()
-        .await?
-        .flatten();
+    let soonest: Option<String> =
+        sqlx::query_scalar("select min(snoozed_until) from projects where snoozed_until is not null")
+            .fetch_optional(app.db.read())
+            .await?
+            .flatten();
     let Some(soonest) = soonest else {
         return Ok(MAX_WAIT);
     };
@@ -422,49 +412,43 @@ async fn due() -> laravel::Result<Duration> {
 /// as stored now, has passed, so a snooze extended since stays. Only the
 /// wake that cleared the deadline tells clients or sends the summary.
 async fn wake_project(
+    app: &App,
     project: &ProjectRow,
     actor: Actor,
     due_by: Option<&str>,
-) -> laravel::Result<ProjectWoke> {
-    let held = db::transaction(async |_| {
-        let cleared = db::connection(APP)?
-            .query(
-                "update projects set snoozed_until = null
-                 where id = ? and snoozed_until is not null and (? is null or snoozed_until <= ?)",
-            )
-            .bind(&project.id)
-            .bind(due_by)
-            .bind(due_by)
-            .statement()
-            .await?
-            .rows_affected();
-        if cleared == 0 {
-            return Ok(None);
-        }
-        let held = crate::notifications::release_held(&project.id).await?;
-        TimelineEvent {
-            event_type: "project.woke",
-            project_id: Some(&project.id),
-            session_id: None,
-            process_id: None,
-            actor: &actor,
-            metadata: json!({ "held": held }),
-        }
-        .append()
-        .await?;
-        Ok(Some(held))
-    })
-    .await?;
-    let Some(held) = held else {
+) -> AppResult<ProjectWoke> {
+    let mut tx = app.db.begin().await?;
+    let cleared = sqlx::query(
+        "update projects set snoozed_until = null
+         where id = ? and snoozed_until is not null and (? is null or snoozed_until <= ?)",
+    )
+    .bind(&project.id)
+    .bind(due_by)
+    .bind(due_by)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if cleared == 0 {
         return Ok(ProjectWoke {
             woke: false,
             held: 0,
         });
-    };
-    workbench_changed().await?;
-    counts_changed().await?;
+    }
+    let held = crate::notifications::release_held(&mut tx, &project.id).await?;
+    TimelineEvent {
+        event_type: "project.woke",
+        project_id: Some(&project.id),
+        session_id: None,
+        process_id: None,
+        actor: &actor,
+        metadata: json!({ "held": held }),
+    }
+    .append_in(&mut tx)
+    .await?;
+    tx.commit().await?;
+    workbench_changed(app).await;
+    counts_changed(app).await;
     if held > 0 {
-        let messages = laravel::resolve::<AgentMessages>().await?;
         let body = format!(
             "{held} {} while snoozed",
             if held == 1 {
@@ -474,7 +458,7 @@ async fn wake_project(
             }
         );
         crate::notifications::raise(
-            &messages,
+            app,
             Raise {
                 project_id: Some(&project.id),
                 urgency: Some(NotificationUrgency::Normal),
@@ -494,10 +478,12 @@ async fn wake_project(
 }
 
 /// Unread totals depend on which projects are snoozed.
-async fn counts_changed() -> laravel::Result<()> {
-    NotificationsChanged {
-        change: NotificationChange::Counts,
-    }
-    .dispatch()
-    .await
+async fn counts_changed(app: &App) {
+    events::dispatch(
+        app,
+        NotificationsChanged {
+            change: NotificationChange::Counts,
+        },
+    )
+    .await;
 }

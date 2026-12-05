@@ -12,19 +12,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use laravel::container::Inject;
-use laravel::db;
-use laravel::time::Timestamp;
+use jiff::Timestamp;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::timers::{Timer, TimerKind, TimerStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::SqliteConnection;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::database::{APP, APP_READ};
-use crate::events::DataChanged;
-use crate::terminals::Terminals;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
 
 /// How often idle and report watches look again.
 const WATCH_POLL: Duration = Duration::from_millis(500);
@@ -180,7 +180,7 @@ pub struct TakenCallbacks {
     taken: Vec<Saved>,
 }
 
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 struct WatchedRow {
     id: String,
     status: String,
@@ -205,10 +205,9 @@ pub struct ReportWatch<'a> {
 
 impl Timers {
     /// Loads saved timers. They start with [`Timers::activate`].
-    pub async fn restore(&self) -> laravel::Result<()> {
-        let rows: Vec<(String, String)> = db::connection(APP_READ)?
-            .query("select id, record from runtime_timers")
-            .select_as()
+    pub async fn restore(&self, db: &Database) -> AppResult<()> {
+        let rows: Vec<(String, String)> = sqlx::query_as("select id, record from runtime_timers")
+            .fetch_all(db.read())
             .await?;
         let mut restored = Vec::new();
         for (id, record) in rows {
@@ -216,7 +215,7 @@ impl Timers {
                 Ok(saved) => saved,
                 Err(error) => {
                     tracing::warn!(timer_id = id, %error, "a saved timer is unreadable; dropping it");
-                    forget(&id).await?;
+                    forget(db, &id).await?;
                     continue;
                 }
             };
@@ -227,7 +226,7 @@ impl Timers {
                 && timer.fires_at_unix_ms.is_none()
                 && timer.paused_remaining_ms.is_none()
             {
-                forget(&id).await?;
+                forget(db, &id).await?;
                 continue;
             }
             restored.push(entry(saved));
@@ -246,8 +245,8 @@ impl Timers {
 
     /// Runs one due-timer pass, for tests that don't start the loop.
     #[cfg(test)]
-    pub(crate) async fn fire_due_now(&self) -> laravel::Result<()> {
-        self.tick().await
+    pub(crate) async fn fire_due_now(&self, app: &App) -> AppResult<()> {
+        self.tick(app).await
     }
 
     fn active(&self) -> bool {
@@ -272,11 +271,12 @@ impl Timers {
 
     pub async fn set_delay(
         &self,
+        app: &App,
         seconds: f64,
         owner_process_id: Option<String>,
         body: String,
         label: Option<String>,
-    ) -> laravel::Result<Timer> {
+    ) -> AppResult<Timer> {
         let now = now_ms();
         let delay = (seconds.max(0.0) * 1000.0) as i64;
         let saved = new_timer(
@@ -288,19 +288,21 @@ impl Timers {
             Some(now + delay),
             now,
         );
-        self.register(saved, None).await?.ok_or_else(owner_gone)
+        self.register(app, saved, None).await?.ok_or_else(owner_gone)
     }
 
     /// `idle_any` or `idle_all`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_idle(
         &self,
+        app: &App,
         kind: TimerKind,
         watched: Vec<String>,
         owner_process_id: Option<String>,
         body: String,
         max_wait_seconds: Option<f64>,
         label: Option<String>,
-    ) -> laravel::Result<Timer> {
+    ) -> AppResult<Timer> {
         let now = now_ms();
         let saved = new_timer(
             kind,
@@ -311,22 +313,24 @@ impl Timers {
             deadline(now, max_wait_seconds),
             now,
         );
-        self.register(saved, None).await?.ok_or_else(owner_gone)
+        self.register(app, saved, None).await?.ok_or_else(owner_gone)
     }
 
     /// `report_any` or `report_all`. A timer the watched processes have
     /// already answered, such as by a fast child that reported before its
     /// parent set it, isn't set: its callback text comes back instead, so
     /// the caller reads the result now rather than in a later wake.
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_report(
         &self,
+        app: &App,
         kind: TimerKind,
         watch: ReportWatch<'_>,
         owner_process_id: Option<String>,
         body: String,
         max_wait_seconds: Option<f64>,
         label: Option<String>,
-    ) -> laravel::Result<(Timer, Option<String>)> {
+    ) -> AppResult<(Timer, Option<String>)> {
         let ReportWatch {
             project_id,
             processes: watched,
@@ -335,7 +339,7 @@ impl Timers {
         let mut report_since = HashMap::new();
         for process_id in watched.iter().filter(|watched| !watched.contains(':')) {
             let cutoff = self
-                .report_cutoff(owner_process_id.as_deref(), process_id, now)
+                .report_cutoff(&app.db, owner_process_id.as_deref(), process_id, now)
                 .await?;
             report_since.insert(process_id.clone(), cutoff);
         }
@@ -350,14 +354,14 @@ impl Timers {
         );
         saved.report_since = Some(report_since);
         if self.active() && !saved.timer.watched.is_empty() {
-            let states = report_states(&saved, None).await?;
+            let states = report_states(&app.db, &saved, None).await?;
             if satisfied(kind, &states) {
-                let text = callback_text(&saved, Trigger::Condition, &states).await?;
+                let text = callback_text(app, &saved, Trigger::Condition, &states).await?;
                 return Ok((saved.timer, Some(text)));
             }
         }
         let timer = self
-            .register(saved, Some(project_id))
+            .register(app, saved, Some(project_id))
             .await?
             .ok_or_else(owner_gone)?;
         Ok((timer, None))
@@ -365,15 +369,17 @@ impl Timers {
 
     /// Waits for literal text in a process's output, or for it to end
     /// without printing it. The owner gets one callback either way.
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_output(
         &self,
+        app: &App,
         process_id: String,
         pattern: String,
         owner_process_id: String,
         body: String,
         max_wait_seconds: Option<f64>,
         label: Option<String>,
-    ) -> laravel::Result<Timer> {
+    ) -> AppResult<Timer> {
         let now = now_ms();
         let mut saved = new_timer(
             TimerKind::Output,
@@ -385,7 +391,7 @@ impl Timers {
             now,
         );
         saved.timer.pattern = Some(pattern);
-        self.register(saved, None).await?.ok_or_else(owner_gone)
+        self.register(app, saved, None).await?.ok_or_else(owner_gone)
     }
 
     /// Records that one agent gave another work, such as a follow-up
@@ -405,9 +411,10 @@ impl Timers {
     /// the owner wakes once, with that delivery. `message` counts as sent.
     pub async fn take_report_callbacks(
         &self,
+        app: &App,
         owner_process_id: &str,
         message: Option<Message<'_>>,
-    ) -> laravel::Result<TakenCallbacks> {
+    ) -> AppResult<TakenCallbacks> {
         let mut taken = TakenCallbacks::default();
         if !self.active() {
             return Ok(taken);
@@ -428,17 +435,17 @@ impl Timers {
             .map(|entry| (entry.saved.clone(), entry.version))
             .collect();
         for (saved, version) in candidates {
-            let states = report_states(&saved, message).await?;
+            let states = report_states(&app.db, &saved, message).await?;
             if !satisfied(saved.timer.kind, &states) {
                 continue;
             }
             if let Some(consumed) = self
-                .remove_if(&saved.timer.id, |entry| entry.is_pending(version))
+                .remove_if(app, &saved.timer.id, |entry| entry.is_pending(version))
                 .await?
             {
                 taken
                     .texts
-                    .push(callback_text(&saved, Trigger::Condition, &states).await?);
+                    .push(callback_text(app, &saved, Trigger::Condition, &states).await?);
                 taken.taken.push(consumed);
             }
         }
@@ -446,15 +453,15 @@ impl Timers {
     }
 
     /// Puts back timers taken for a delivery that failed.
-    pub async fn restore_taken(&self, taken: TakenCallbacks) -> laravel::Result<()> {
+    pub async fn restore_taken(&self, app: &App, taken: TakenCallbacks) -> AppResult<()> {
         for saved in taken.taken {
-            let _ = self.register(saved, None).await?;
+            let _ = self.register(app, saved, None).await?;
         }
         Ok(())
     }
 
-    pub async fn cancel(&self, timer_id: &str) -> laravel::Result<()> {
-        self.remove(timer_id).await?;
+    pub async fn cancel(&self, app: &App, timer_id: &str) -> AppResult<()> {
+        self.remove(app, timer_id).await?;
         Ok(())
     }
 
@@ -464,33 +471,32 @@ impl Timers {
         Arc::clone(&self.writes).lock_owned().await
     }
 
-    /// Deletes the durable timers those processes own inside the caller's APP
-    /// transaction, returning their IDs for the in-memory cleanup after the
-    /// transaction commits. The rows must go while the process IDs exist.
-    pub(crate) async fn delete_owned(
+    /// Deletes the durable timers those processes own inside the caller's
+    /// writer transaction, returning their IDs for the in-memory cleanup after
+    /// the transaction commits. The rows must go while the process IDs exist.
+    pub(crate) async fn delete_owned_in(
         &self,
+        tx: &mut SqliteConnection,
         process_ids: &[String],
-    ) -> laravel::Result<Vec<String>> {
+    ) -> AppResult<Vec<String>> {
         if process_ids.is_empty() {
             return Ok(Vec::new());
         }
         let owners = serde_json::to_string(process_ids)?;
-        let ids: Vec<String> = db::connection(APP)?
-            .query(
-                "select id from runtime_timers
-                 where json_extract(record, '$.ownerProcessId') in (select value from json_each(?))",
-            )
-            .bind(&owners)
-            .select_as()
-            .await?;
-        db::connection(APP)?
-            .query(
-                "delete from runtime_timers
-                 where json_extract(record, '$.ownerProcessId') in (select value from json_each(?))",
-            )
-            .bind(&owners)
-            .statement()
-            .await?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "select id from runtime_timers
+             where json_extract(record, '$.ownerProcessId') in (select value from json_each(?))",
+        )
+        .bind(&owners)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "delete from runtime_timers
+             where json_extract(record, '$.ownerProcessId') in (select value from json_each(?))",
+        )
+        .bind(&owners)
+        .execute(tx)
+        .await?;
         Ok(ids)
     }
 
@@ -500,7 +506,7 @@ impl Timers {
         &self,
         timer_ids: &[String],
         process_ids: &[String],
-    ) -> laravel::Result<()> {
+    ) -> AppResult<()> {
         let mut state = lock(&self.state);
         state.instructions.retain(|(key, _)| {
             key.split_once('>')
@@ -519,11 +525,10 @@ impl Timers {
     }
 
     /// Quit: every timer goes.
-    pub async fn cancel_all(&self) -> laravel::Result<()> {
+    pub async fn cancel_all(&self, app: &App) -> AppResult<()> {
         let _writing = self.writes.lock().await;
-        db::connection(APP)?
-            .query("delete from runtime_timers")
-            .statement()
+        sqlx::query("delete from runtime_timers")
+            .execute(app.db.write())
             .await?;
         let had = {
             let mut state = lock(&self.state);
@@ -532,7 +537,7 @@ impl Timers {
         };
         drop(_writing);
         if had {
-            changed().await?;
+            changed(app).await;
         }
         Ok(())
     }
@@ -541,7 +546,7 @@ impl Timers {
     /// fires into the gap. Returns the IDs to release once the replacement
     /// owns them. A hold isn't a pause: it isn't saved, and the user's own
     /// pauses and resumes still apply.
-    pub async fn hold_owner(&self, process_id: &str) -> laravel::Result<Vec<String>> {
+    pub async fn hold_owner(&self, process_id: &str) -> AppResult<Vec<String>> {
         let _writing = self.writes.lock().await;
         Ok(lock(&self.state)
             .timers
@@ -559,7 +564,7 @@ impl Timers {
 
     /// Releases timers [`Timers::hold_owner`] held. One that came due
     /// meanwhile fires now.
-    pub async fn release(&self, timer_ids: &[String]) -> laravel::Result<()> {
+    pub async fn release(&self, timer_ids: &[String]) -> AppResult<()> {
         {
             let _writing = self.writes.lock().await;
             let mut state = lock(&self.state);
@@ -595,7 +600,7 @@ impl Timers {
         &self,
         timer_ids: &[String],
         owners: &[String],
-    ) -> laravel::Result<Vec<String>> {
+    ) -> AppResult<Vec<String>> {
         let _writing = self.writes.lock().await;
         let mut released = Vec::new();
         {
@@ -625,7 +630,11 @@ impl Timers {
     /// user-paused one, when its process is explicitly stopped or closed.
     /// The mutation lock keeps a concurrent retry from adopting it; the
     /// owner and kind are rechecked there. Returns the IDs removed.
-    pub async fn discard_output_owned(&self, owners: &[String]) -> laravel::Result<Vec<String>> {
+    pub async fn discard_output_owned(
+        &self,
+        app: &App,
+        owners: &[String],
+    ) -> AppResult<Vec<String>> {
         let writing = self.writes.lock().await;
         let ids: Vec<String> = lock(&self.state)
             .timers
@@ -644,26 +653,26 @@ impl Timers {
         if ids.is_empty() {
             return Ok(ids);
         }
-        db::connection(APP)?
-            .query("delete from runtime_timers where id in (select value from json_each(?))")
+        sqlx::query("delete from runtime_timers where id in (select value from json_each(?))")
             .bind(serde_json::to_string(&ids)?)
-            .statement()
+            .execute(app.db.write())
             .await?;
         lock(&self.state)
             .timers
             .retain(|entry| !ids.contains(&entry.saved.timer.id));
         drop(writing);
-        changed().await?;
+        changed(app).await;
         Ok(ids)
     }
 
     /// Reassigns existing timers only while the replacement session is live.
     pub async fn transfer_owner(
         &self,
+        app: &App,
         from: &[String],
         to: &str,
         session_id: &str,
-    ) -> laravel::Result<()> {
+    ) -> AppResult<()> {
         let writing = self.writes.lock().await;
         let candidates: Vec<(String, String)> = lock(&self.state)
             .timers
@@ -677,37 +686,34 @@ impl Timers {
         if candidates.is_empty() {
             return Ok(());
         }
-        let moved = db::connection(APP)?
-            .transaction(async |tx| {
-                let live: Option<i64> = tx.query(
-                    "select 1 from sessions join processes on processes.id = sessions.process_id
-                     where sessions.id = ? and sessions.process_id = ?
-                       and sessions.exited_at is null and processes.status = 'running'",
+        let mut tx = app.db.begin().await?;
+        let live: Option<i64> = sqlx::query_scalar(
+            "select 1 from sessions join processes on processes.id = sessions.process_id
+             where sessions.id = ? and sessions.process_id = ?
+               and sessions.exited_at is null and processes.status = 'running'",
+        )
+        .bind(session_id)
+        .bind(to)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut moved = Vec::new();
+        if live.is_some() {
+            for (id, owner) in &candidates {
+                let result = sqlx::query(
+                    "update runtime_timers set record = json_set(record, '$.ownerProcessId', ?)
+                     where id = ? and json_extract(record, '$.ownerProcessId') = ?",
                 )
-                .bind(session_id)
                 .bind(to)
-                .scalar()
+                .bind(id)
+                .bind(owner)
+                .execute(&mut *tx)
                 .await?;
-                let mut moved = Vec::new();
-                if live.is_some() {
-                    for (id, owner) in &candidates {
-                        let result = tx.query(
-                            "update runtime_timers set record = json_set(record, '$.ownerProcessId', ?)
-                             where id = ? and json_extract(record, '$.ownerProcessId') = ?",
-                        )
-                        .bind(to)
-                        .bind(id)
-                        .bind(owner)
-                        .statement()
-                        .await?;
-                        if result.rows_affected() > 0 {
-                            moved.push(id);
-                        }
-                    }
+                if result.rows_affected() > 0 {
+                    moved.push(id);
                 }
-                Ok(moved)
-            })
-            .await?;
+            }
+        }
+        tx.commit().await?;
         for entry in &mut lock(&self.state).timers {
             if moved.contains(&&entry.saved.timer.id) {
                 entry.saved.timer.owner_process_id = Some(to.to_owned());
@@ -717,14 +723,14 @@ impl Timers {
         drop(writing);
         if !moved.is_empty() {
             self.wake.notify_one();
-            changed().await?;
+            changed(app).await;
         }
         Ok(())
     }
 
-    pub async fn pause(&self, timer_id: &str) -> laravel::Result<()> {
+    pub async fn pause(&self, app: &App, timer_id: &str) -> AppResult<()> {
         let changed_status = self
-            .edit(timer_id, |saved| {
+            .edit(app, timer_id, |saved| {
                 let timer = &mut saved.timer;
                 if timer.status == TimerStatus::Paused {
                     return false;
@@ -738,14 +744,14 @@ impl Timers {
             .await?;
         if changed_status {
             self.wake.notify_one();
-            changed().await?;
+            changed(app).await;
         }
         Ok(())
     }
 
-    pub async fn resume(&self, timer_id: &str) -> laravel::Result<()> {
+    pub async fn resume(&self, app: &App, timer_id: &str) -> AppResult<()> {
         let changed_status = self
-            .edit(timer_id, |saved| {
+            .edit(app, timer_id, |saved| {
                 let timer = &mut saved.timer;
                 if timer.status == TimerStatus::Pending {
                     return false;
@@ -759,7 +765,7 @@ impl Timers {
             .await?;
         if changed_status {
             self.wake.notify_one();
-            changed().await?;
+            changed(app).await;
         }
         Ok(())
     }
@@ -768,14 +774,15 @@ impl Timers {
     /// scrollback included, so text from before a watch began counts.
     pub async fn output_state(
         &self,
+        app: &App,
         process_id: &str,
         pattern: &str,
-    ) -> laravel::Result<OutputState> {
-        let Some(row) = watched_process(process_id).await? else {
+    ) -> AppResult<OutputState> {
+        let Some(row) = watched_process(&app.db, process_id).await? else {
             return Ok(OutputState::Missing);
         };
         let (id, name) = (row.id.clone(), row.name.clone());
-        Ok(match output_watched(row, pattern).await? {
+        Ok(match output_watched(app, row, pattern).await? {
             Some(Watched::Matched {
                 process_id, line, ..
             }) => OutputState::Matched { process_id, line },
@@ -798,24 +805,24 @@ impl Timers {
 
     /// Fires timers as they come due or their conditions hold. Runs for the
     /// server's life; nothing fires until [`Timers::activate`].
-    pub async fn run(timers: Inject<Self>) {
+    pub async fn run(app: App) {
         loop {
-            let next = if timers.active() {
-                if let Err(error) = timers.tick().await {
+            let next = if app.timers.active() {
+                if let Err(error) = app.timers.tick(&app).await {
                     tracing::warn!(%error, "checking timers failed");
                 }
-                timers.next_wake()
+                app.timers.next_wake()
             } else {
                 None
             };
             match next {
                 Some(at) => {
                     tokio::select! {
-                        () = timers.wake.notified() => {}
+                        () = app.timers.wake.notified() => {}
                         () = tokio::time::sleep_until(at) => {}
                     }
                 }
-                None => timers.wake.notified().await,
+                None => app.timers.wake.notified().await,
             }
         }
     }
@@ -845,7 +852,7 @@ impl Timers {
             .min()
     }
 
-    async fn tick(&self) -> laravel::Result<()> {
+    async fn tick(&self, app: &App) -> AppResult<()> {
         let now = now_ms();
         let pending: Vec<(Saved, u64, bool)> = {
             let mut state = lock(&self.state);
@@ -871,7 +878,7 @@ impl Timers {
         };
         for (saved, version, search) in pending {
             let id = saved.timer.id.clone();
-            let result = self.check(saved, version, search, now).await;
+            let result = self.check(app, saved, version, search, now).await;
             if search
                 && let Some(entry) = lock(&self.state)
                     .timers
@@ -889,14 +896,15 @@ impl Timers {
 
     async fn check(
         &self,
+        app: &App,
         mut saved: Saved,
         version: u64,
         search: bool,
         now: i64,
-    ) -> laravel::Result<()> {
+    ) -> AppResult<()> {
         let kind = saved.timer.kind;
         if saved.timer.fires_at_unix_ms.is_some_and(|at| at <= now) {
-            return self.fire(saved, version, Trigger::Timeout, None).await;
+            return self.fire(app, saved, version, Trigger::Timeout, None).await;
         }
         match kind {
             TimerKind::Delay => Ok(()),
@@ -905,12 +913,12 @@ impl Timers {
                     return Ok(());
                 }
                 let before = saved.seen_non_idle_process_ids.len();
-                let states = idle_states(&mut saved).await?;
+                let states = idle_states(&app.db, &mut saved).await?;
                 if saved.seen_non_idle_process_ids.len() != before {
-                    self.update_seen(&saved).await?;
+                    self.update_seen(app, &saved).await?;
                 }
                 if satisfied(kind, &states) {
-                    self.fire(saved, version, Trigger::Condition, Some(states))
+                    self.fire(app, saved, version, Trigger::Condition, Some(states))
                         .await?;
                 }
                 Ok(())
@@ -919,9 +927,9 @@ impl Timers {
                 if saved.timer.watched.is_empty() {
                     return Ok(());
                 }
-                let states = report_states(&saved, None).await?;
+                let states = report_states(&app.db, &saved, None).await?;
                 if satisfied(kind, &states) {
-                    self.fire(saved, version, Trigger::Condition, Some(states))
+                    self.fire(app, saved, version, Trigger::Condition, Some(states))
                         .await?;
                 }
                 Ok(())
@@ -930,7 +938,7 @@ impl Timers {
                 if !search {
                     return Ok(());
                 }
-                if self.cancel_if_owner_gone(&saved, version).await? {
+                if self.cancel_if_owner_gone(app, &saved, version).await? {
                     return Ok(());
                 }
                 let (Some(target), Some(pattern)) =
@@ -938,14 +946,14 @@ impl Timers {
                 else {
                     return Ok(());
                 };
-                let state = match watched_process(target).await? {
+                let state = match watched_process(&app.db, target).await? {
                     None => Some(Watched::Missing {
                         process_id: target.clone(),
                     }),
-                    Some(row) => output_watched(row, pattern).await?,
+                    Some(row) => output_watched(app, row, pattern).await?,
                 };
                 if let Some(state) = state {
-                    self.fire(saved, version, Trigger::Condition, Some(vec![state]))
+                    self.fire(app, saved, version, Trigger::Condition, Some(vec![state]))
                         .await?;
                 }
                 Ok(())
@@ -955,14 +963,19 @@ impl Timers {
 
     /// An output watch can wait indefinitely, so it ends with the agent
     /// that set it rather than calling back a closed one.
-    async fn cancel_if_owner_gone(&self, saved: &Saved, version: u64) -> laravel::Result<bool> {
+    async fn cancel_if_owner_gone(
+        &self,
+        app: &App,
+        saved: &Saved,
+        version: u64,
+    ) -> AppResult<bool> {
         let Some(owner) = saved.timer.owner_process_id.as_deref() else {
             return Ok(false);
         };
         if saved.timer.kind != TimerKind::Output {
             return Ok(false);
         }
-        let running = watched_process(owner)
+        let running = watched_process(&app.db, owner)
             .await?
             .is_some_and(|row| row.status == "running");
         if running {
@@ -970,7 +983,7 @@ impl Timers {
         }
         // The check took a moment: a timer moved to another owner, held for
         // a replacement or paused meanwhile stays.
-        self.remove_if(&saved.timer.id, |entry| {
+        self.remove_if(app, &saved.timer.id, |entry| {
             entry.saved.timer.owner_process_id.as_deref() == Some(owner)
                 && entry.is_pending(version)
         })
@@ -980,21 +993,22 @@ impl Timers {
 
     async fn fire(
         &self,
+        app: &App,
         saved: Saved,
         version: u64,
         trigger: Trigger,
         states: Option<Vec<Watched>>,
-    ) -> laravel::Result<()> {
-        if !self.active() || self.cancel_if_owner_gone(&saved, version).await? {
+    ) -> AppResult<()> {
+        if !self.active() || self.cancel_if_owner_gone(app, &saved, version).await? {
             return Ok(());
         }
         let states = match states {
             Some(states) => states,
-            None => current_states(&saved).await?,
+            None => current_states(&app.db, &saved).await?,
         };
-        let text = callback_text(&saved, trigger, &states).await?;
+        let text = callback_text(app, &saved, trigger, &states).await?;
         let Some(consumed) = self
-            .remove_if(&saved.timer.id, |entry| entry.is_pending(version))
+            .remove_if(app, &saved.timer.id, |entry| entry.is_pending(version))
             .await?
         else {
             return Ok(());
@@ -1004,13 +1018,10 @@ impl Timers {
         {
             // A bot in Focus mode holds the callback in its scoped inbox
             // before any native prompt; other owners read it directly.
-            match crate::bots::relay::Relay::deliver_timer(
-                owner,
-                &text,
-                &consumed.timer.id,
-                &consumed.timer.watched,
-            )
-            .await
+            match app
+                .bots_relay
+                .deliver_timer(app, owner, &text, &consumed.timer.id, &consumed.timer.watched)
+                .await
             {
                 Ok(crate::agent_messages::Typed::Queued(_)) => {
                     tracing::debug!(
@@ -1037,9 +1048,10 @@ impl Timers {
 
     async fn register(
         &self,
+        app: &App,
         saved: Saved,
         watch_project: Option<&str>,
-    ) -> laravel::Result<Option<Timer>> {
+    ) -> AppResult<Option<Timer>> {
         let timer = saved.timer.clone();
         let written = {
             let _writing = self.writes.lock().await;
@@ -1050,15 +1062,17 @@ impl Timers {
                 .collect();
             let written =
                 if let Some(project_id) = watch_project.filter(|_| !remote_hosts.is_empty()) {
-                    db::transaction(async |_| {
-                        for host_id in remote_hosts {
-                            crate::cross_host::remote_project_on(APP, host_id, project_id).await?;
-                        }
-                        persist_guarded(&saved).await
-                    })
-                    .await?
+                    let mut tx = app.db.begin().await?;
+                    for host_id in remote_hosts {
+                        crate::cross_host::remote_project_in(&mut tx, host_id, project_id).await?;
+                    }
+                    let written = persist_guarded_on(&mut *tx, &saved).await?;
+                    if written {
+                        tx.commit().await?;
+                    }
+                    written
                 } else {
-                    persist_guarded(&saved).await?
+                    persist_guarded_on(app.db.write(), &saved).await?
                 };
             if written {
                 lock(&self.state).timers.push(entry(saved));
@@ -1069,21 +1083,22 @@ impl Timers {
             return Ok(None);
         }
         self.wake.notify_one();
-        changed().await?;
+        changed(app).await;
         Ok(Some(timer))
     }
 
-    async fn remove(&self, timer_id: &str) -> laravel::Result<()> {
-        self.remove_if(timer_id, |_| true).await?;
+    async fn remove(&self, app: &App, timer_id: &str) -> AppResult<()> {
+        self.remove_if(app, timer_id, |_| true).await?;
         Ok(())
     }
 
     /// Rechecks the timer under the write lock before committing its removal.
     async fn remove_if(
         &self,
+        app: &App,
         timer_id: &str,
         matches: impl FnOnce(&Entry) -> bool,
-    ) -> laravel::Result<Option<Saved>> {
+    ) -> AppResult<Option<Saved>> {
         let writing = self.writes.lock().await;
         let index = lock(&self.state)
             .timers
@@ -1095,18 +1110,19 @@ impl Timers {
         if !matches(&lock(&self.state).timers[index]) {
             return Ok(None);
         }
-        forget(timer_id).await?;
+        forget(&app.db, timer_id).await?;
         let removed = lock(&self.state).timers.remove(index).saved;
         drop(writing);
-        changed().await?;
+        changed(app).await;
         Ok(Some(removed))
     }
 
     async fn edit(
         &self,
+        app: &App,
         timer_id: &str,
         apply: impl FnOnce(&mut Saved) -> bool,
-    ) -> laravel::Result<bool> {
+    ) -> AppResult<bool> {
         let _writing = self.writes.lock().await;
         let current = lock(&self.state)
             .timers
@@ -1120,7 +1136,7 @@ impl Timers {
         if !apply(&mut saved) {
             return Ok(false);
         }
-        if !update_guarded(&saved).await? {
+        if !update_guarded(&app.db, &saved).await? {
             // The row or its owner is gone. Drop the stale memory entry so a
             // retry or restart cannot adopt it, and report only a real change.
             let removed = {
@@ -1132,7 +1148,7 @@ impl Timers {
                 state.timers.len() != before
             };
             if removed {
-                changed().await?;
+                changed(app).await;
             }
             return Ok(false);
         }
@@ -1145,8 +1161,8 @@ impl Timers {
         Ok(true)
     }
 
-    async fn update_seen(&self, saved: &Saved) -> laravel::Result<()> {
-        self.edit(&saved.timer.id, |current| {
+    async fn update_seen(&self, app: &App, saved: &Saved) -> AppResult<()> {
+        self.edit(app, &saved.timer.id, |current| {
             let before = current.seen_non_idle_process_ids.len();
             for id in &saved.seen_non_idle_process_ids {
                 if !current.seen_non_idle_process_ids.contains(id) {
@@ -1165,10 +1181,11 @@ impl Timers {
     /// counts from the timer itself.
     async fn report_cutoff(
         &self,
+        db: &Database,
         owner: Option<&str>,
         process_id: &str,
         created_at: i64,
-    ) -> laravel::Result<i64> {
+    ) -> AppResult<i64> {
         let Some(owner) = owner else {
             return Ok(created_at);
         };
@@ -1177,17 +1194,16 @@ impl Timers {
             .iter()
             .find(|(key, _)| *key == format!("{owner}>{process_id}"))
             .map(|(_, at)| *at);
-        let spawned: Option<String> = db::connection(APP_READ)?
-            .query(
-                "select created_at from processes
-                 where (id = ? or pty_process_id = ?) and parent_process_id = ?
-                 order by status = 'running' desc limit 1",
-            )
-            .bind(process_id)
-            .bind(process_id)
-            .bind(owner)
-            .scalar()
-            .await?;
+        let spawned: Option<String> = sqlx::query_scalar(
+            "select created_at from processes
+             where (id = ? or pty_process_id = ?) and parent_process_id = ?
+             order by status = 'running' desc limit 1",
+        )
+        .bind(process_id)
+        .bind(process_id)
+        .bind(owner)
+        .fetch_optional(db.read())
+        .await?;
         let spawned = spawned
             .as_deref()
             .and_then(unix_ms)
@@ -1224,7 +1240,7 @@ fn new_timer(
     fires_at_unix_ms: Option<i64>,
     now: i64,
 ) -> Saved {
-    let id = laravel::str::uuid().to_string().replace('-', "");
+    let id = uuid::Uuid::new_v4().to_string().replace('-', "");
     Saved {
         timer: Timer {
             id: format!("timer_{}", &id[..12]),
@@ -1261,18 +1277,18 @@ fn satisfied(kind: TimerKind, states: &[Watched]) -> bool {
 }
 
 /// The watched processes' states when a deadline fired.
-async fn current_states(saved: &Saved) -> laravel::Result<Vec<Watched>> {
+async fn current_states(db: &Database, saved: &Saved) -> AppResult<Vec<Watched>> {
     match saved.timer.kind {
-        TimerKind::IdleAny | TimerKind::IdleAll => idle_states(&mut saved.clone()).await,
-        TimerKind::ReportAny | TimerKind::ReportAll => report_states(saved, None).await,
+        TimerKind::IdleAny | TimerKind::IdleAll => idle_states(db, &mut saved.clone()).await,
+        TimerKind::ReportAny | TimerKind::ReportAll => report_states(db, saved, None).await,
         _ => Ok(Vec::new()),
     }
 }
 
-async fn idle_states(saved: &mut Saved) -> laravel::Result<Vec<Watched>> {
+async fn idle_states(db: &Database, saved: &mut Saved) -> AppResult<Vec<Watched>> {
     let mut states = Vec::new();
     for process_id in saved.timer.watched.clone() {
-        let Some(row) = watched_process(&process_id).await? else {
+        let Some(row) = watched_process(db, &process_id).await? else {
             states.push(Watched::Missing { process_id });
             continue;
         };
@@ -1312,12 +1328,13 @@ async fn idle_states(saved: &mut Saved) -> laravel::Result<Vec<Watched>> {
 }
 
 async fn report_states(
+    db: &Database,
     saved: &Saved,
     message: Option<Message<'_>>,
-) -> laravel::Result<Vec<Watched>> {
+) -> AppResult<Vec<Watched>> {
     let mut states = Vec::new();
     for process_id in &saved.timer.watched {
-        states.push(report_state(saved, process_id, message).await?);
+        states.push(report_state(db, saved, process_id, message).await?);
     }
     Ok(states)
 }
@@ -1326,9 +1343,9 @@ async fn report_states(
 /// a report timer only by messaging its owner. Its exit isn't seen here, so
 /// only the message or the rescue timeout fires the timer. A host no longer
 /// paired counts as missing.
-async fn remote_report_state(saved: &Saved, address: &str) -> laravel::Result<Watched> {
+async fn remote_report_state(db: &Database, saved: &Saved, address: &str) -> AppResult<Watched> {
     let peer = match address.split_once(':') {
-        Some((host_id, process_id)) => crate::pairing::hosts::peer(host_id)
+        Some((host_id, process_id)) => crate::pairing::hosts::peer(db, host_id)
             .await?
             .map(|peer| (peer, process_id)),
         None => None,
@@ -1340,27 +1357,26 @@ async fn remote_report_state(saved: &Saved, address: &str) -> laravel::Result<Wa
     };
     let label = format!("{}:{process_id}", peer.name);
     let timer = &saved.timer;
-    #[derive(db::FromRow)]
+    #[derive(sqlx::FromRow)]
     struct Event {
         metadata: String,
         created_at: String,
     }
-    let event = db::connection(APP_READ)?
-        .query(
-            "select metadata, created_at from timeline_events
-             where event_type = 'message.received' and created_at >= ?
-               and json_extract(metadata, '$.from_host_id') = ?
-               and json_extract(metadata, '$.from_process_id') = ?
-               and json_extract(metadata, '$.to_process_id') = ?
-               and json_extract(metadata, '$.delivery') is null
-             order by created_at asc limit 1",
-        )
-        .bind(iso_ms(timer.created_at_unix_ms))
-        .bind(&peer.host_id)
-        .bind(process_id)
-        .bind(timer.owner_process_id.as_deref().unwrap_or(""))
-        .select_one_as::<Event>()
-        .await?;
+    let event: Option<Event> = sqlx::query_as(
+        "select metadata, created_at from timeline_events
+         where event_type = 'message.received' and created_at >= ?
+           and json_extract(metadata, '$.from_host_id') = ?
+           and json_extract(metadata, '$.from_process_id') = ?
+           and json_extract(metadata, '$.to_process_id') = ?
+           and json_extract(metadata, '$.delivery') is null
+         order by created_at asc limit 1",
+    )
+    .bind(iso_ms(timer.created_at_unix_ms))
+    .bind(&peer.host_id)
+    .bind(process_id)
+    .bind(timer.owner_process_id.as_deref().unwrap_or(""))
+    .fetch_optional(db.read())
+    .await?;
     Ok(match event {
         Some(event) => {
             let metadata: Value = serde_json::from_str(&event.metadata).unwrap_or(Value::Null);
@@ -1383,14 +1399,15 @@ async fn remote_report_state(saved: &Saved, address: &str) -> laravel::Result<Wa
 /// the owner since the timer started. Messages count so agents outside the
 /// owner's tree, which can't report to it, can still answer.
 async fn report_state(
+    db: &Database,
     saved: &Saved,
     process_id: &str,
     message: Option<Message<'_>>,
-) -> laravel::Result<Watched> {
+) -> AppResult<Watched> {
     if process_id.contains(':') {
-        return remote_report_state(saved, process_id).await;
+        return remote_report_state(db, saved, process_id).await;
     }
-    let Some(row) = watched_process(process_id).await? else {
+    let Some(row) = watched_process(db, process_id).await? else {
         return Ok(Watched::Missing {
             process_id: process_id.to_owned(),
         });
@@ -1402,28 +1419,27 @@ async fn report_state(
         .and_then(|since| since.get(process_id))
         .copied()
         .unwrap_or(timer.created_at_unix_ms);
-    #[derive(db::FromRow)]
+    #[derive(sqlx::FromRow)]
     struct Event {
         event_type: String,
         metadata: String,
         created_at: String,
     }
-    let event = db::connection(APP_READ)?
-        .query(
-            "select event_type, metadata, created_at from timeline_events
-             where process_id = ?
-               and ((event_type = 'agent.reported' and created_at >= ?)
-                    or (event_type = 'message.sent' and created_at >= ?
-                        and json_extract(metadata, '$.to_process_id') = ?
-                        and json_extract(metadata, '$.delivery') is null))
-             order by created_at asc limit 1",
-        )
-        .bind(&row.id)
-        .bind(iso_ms(reported_after))
-        .bind(iso_ms(timer.created_at_unix_ms))
-        .bind(timer.owner_process_id.as_deref().unwrap_or(""))
-        .select_one_as::<Event>()
-        .await?;
+    let event: Option<Event> = sqlx::query_as(
+        "select event_type, metadata, created_at from timeline_events
+         where process_id = ?
+           and ((event_type = 'agent.reported' and created_at >= ?)
+                or (event_type = 'message.sent' and created_at >= ?
+                    and json_extract(metadata, '$.to_process_id') = ?
+                    and json_extract(metadata, '$.delivery') is null))
+         order by created_at asc limit 1",
+    )
+    .bind(&row.id)
+    .bind(iso_ms(reported_after))
+    .bind(iso_ms(timer.created_at_unix_ms))
+    .bind(timer.owner_process_id.as_deref().unwrap_or(""))
+    .fetch_optional(db.read())
+    .await?;
     if let Some(event) = event {
         let metadata: Value = serde_json::from_str(&event.metadata).unwrap_or(Value::Null);
         let excerpt = excerpt(
@@ -1480,8 +1496,12 @@ async fn report_state(
 
 /// A matched line, or the process's end without one; `None` while it runs
 /// without printing the text.
-async fn output_watched(row: WatchedRow, pattern: &str) -> laravel::Result<Option<Watched>> {
-    if let Some(line) = find_output_line(&row.id, pattern).await? {
+async fn output_watched(
+    app: &App,
+    row: WatchedRow,
+    pattern: &str,
+) -> AppResult<Option<Watched>> {
+    if let Some(line) = find_output_line(app, &row.id, pattern).await? {
         return Ok(Some(Watched::Matched {
             process_id: row.id,
             name: row.name,
@@ -1501,10 +1521,10 @@ async fn output_watched(row: WatchedRow, pattern: &str) -> laravel::Result<Optio
 
 /// The last line holding `pattern` that the process's terminal keeps, or
 /// that an Integrated agent's conversation text holds.
-async fn find_output_line(process_id: &str, pattern: &str) -> laravel::Result<Option<String>> {
-    if crate::processes::is_integrated(process_id).await? {
+async fn find_output_line(app: &App, process_id: &str, pattern: &str) -> AppResult<Option<String>> {
+    if crate::processes::is_integrated(&app.db, process_id).await? {
         // A conversation its host no longer serves has nothing left to match.
-        let Ok(text) = crate::conversations::conversation_text(process_id).await else {
+        let Ok(text) = crate::conversations::conversation_text(app, process_id).await else {
             return Ok(None);
         };
         return Ok(text
@@ -1513,9 +1533,9 @@ async fn find_output_line(process_id: &str, pattern: &str) -> laravel::Result<Op
             .find(|line| line.contains(pattern))
             .map(str::to_owned));
     }
-    let pty = crate::processes::pty_for(process_id).await?;
-    let terminals = laravel::resolve::<Terminals>().await?;
-    let Ok(result) = terminals
+    let pty = crate::processes::pty_for(&app.db, process_id).await?;
+    let Ok(result) = app
+        .terminals
         .request(
             "terminal.process.search",
             &pty,
@@ -1535,33 +1555,33 @@ async fn find_output_line(process_id: &str, pattern: &str) -> laravel::Result<Op
     Ok(Some(last["text"].as_str().unwrap_or(pattern).to_owned()))
 }
 
-async fn watched_process(process_id: &str) -> laravel::Result<Option<WatchedRow>> {
-    db::connection(APP_READ)?
-        .query(
-            "select processes.id, processes.status, processes.activity, processes.created_at,
-                    processes.updated_at, processes.exit_code,
-                    coalesce((select sessions.title from sessions
-                              where sessions.process_id = processes.id
-                              order by sessions.started_at desc limit 1), processes.name) as name
-             from processes
-             where processes.id = ? or processes.pty_process_id = ?
-             order by processes.status = 'running' desc
-             limit 1",
-        )
-        .bind(process_id)
-        .bind(process_id)
-        .select_one_as::<WatchedRow>()
-        .await
+async fn watched_process(db: &Database, process_id: &str) -> AppResult<Option<WatchedRow>> {
+    Ok(sqlx::query_as(
+        "select processes.id, processes.status, processes.activity, processes.created_at,
+                processes.updated_at, processes.exit_code,
+                coalesce((select sessions.title from sessions
+                          where sessions.process_id = processes.id
+                          order by sessions.started_at desc limit 1), processes.name) as name
+         from processes
+         where processes.id = ? or processes.pty_process_id = ?
+         order by processes.status = 'running' desc
+         limit 1",
+    )
+    .bind(process_id)
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 /// What the owner reads: why the timer fired and what each watched process
 /// did, so it need not read output to find out. A delay timer's body comes
 /// under the same header, so it is never mistaken for the user's message.
 async fn callback_text(
+    app: &App,
     saved: &Saved,
     trigger: Trigger,
     states: &[Watched],
-) -> laravel::Result<String> {
+) -> AppResult<String> {
     let timer = &saved.timer;
     let name = match &timer.label {
         Some(label) => format!("{} ({label})", timer.id),
@@ -1574,7 +1594,7 @@ async fn callback_text(
         } else {
             format!("[Patterm timer {name}: time elapsed]\n{body}")
         }),
-        TimerKind::Output => output_callback_text(saved, &name, trigger, states.first()).await,
+        TimerKind::Output => output_callback_text(&app.db, saved, &name, trigger, states.first()).await,
         kind => {
             let report = matches!(kind, TimerKind::ReportAny | TimerKind::ReportAll);
             let mut lines = vec![format!(
@@ -1601,14 +1621,15 @@ async fn callback_text(
 }
 
 async fn output_callback_text(
+    db: &Database,
     saved: &Saved,
     name: &str,
     trigger: Trigger,
     state: Option<&Watched>,
-) -> laravel::Result<String> {
+) -> AppResult<String> {
     let pattern = serde_json::to_string(saved.timer.pattern.as_deref().unwrap_or(""))?;
     let process_id = saved.timer.watched.first().map_or("", String::as_str);
-    let row = watched_process(process_id).await?;
+    let row = watched_process(db, process_id).await?;
     let label = row.as_ref().map_or_else(
         || process_id.to_owned(),
         |row| format!("{} \"{}\"", row.id, row.name),
@@ -1753,71 +1774,74 @@ fn excerpt(text: &str) -> String {
     cut
 }
 
-fn owner_gone() -> laravel::Error {
-    laravel::Error::msg("The timer's owner process no longer exists")
+fn owner_gone() -> AppError {
+    AppError::msg("The timer's owner process no longer exists")
 }
 
 /// Inserts or updates a timer only while its owner still exists. A null
 /// owner, a paused timer and a stopped process are all valid; only a missing
 /// process rejects the write.
-async fn persist_guarded(saved: &Saved) -> laravel::Result<bool> {
+async fn persist_guarded_on<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    saved: &Saved,
+) -> AppResult<bool> {
     let owner = saved.timer.owner_process_id.as_deref();
-    let written = db::connection(APP)?
-        .query(
-            "insert into runtime_timers (id, record)
-             select ?, ? where ? is null or exists (
-                 select 1 from processes where id = ? or pty_process_id = ?
-             )
-             on conflict (id) do update set record = excluded.record",
-        )
-        .bind(&saved.timer.id)
-        .bind(serde_json::to_string(saved)?)
-        .bind(owner)
-        .bind(owner)
-        .bind(owner)
-        .statement()
-        .await?
-        .rows_affected();
+    let record = serde_json::to_string(saved)?;
+    let written = sqlx::query(
+        "insert into runtime_timers (id, record)
+         select ?, ? where ? is null or exists (
+             select 1 from processes where id = ? or pty_process_id = ?
+         )
+         on conflict (id) do update set record = excluded.record",
+    )
+    .bind(&saved.timer.id)
+    .bind(&record)
+    .bind(owner)
+    .bind(owner)
+    .bind(owner)
+    .execute(executor)
+    .await?
+    .rows_affected();
     Ok(written > 0)
 }
 
 /// Updates an existing timer only while its owner still exists, so an edit
 /// can never recreate a deleted owner's row.
-async fn update_guarded(saved: &Saved) -> laravel::Result<bool> {
+async fn update_guarded(db: &Database, saved: &Saved) -> AppResult<bool> {
     let owner = saved.timer.owner_process_id.as_deref();
-    let written = db::connection(APP)?
-        .query(
-            "update runtime_timers set record = ?
-             where id = ? and (? is null or exists (
-                 select 1 from processes where id = ? or pty_process_id = ?
-             ))",
-        )
-        .bind(serde_json::to_string(saved)?)
-        .bind(&saved.timer.id)
-        .bind(owner)
-        .bind(owner)
-        .bind(owner)
-        .statement()
-        .await?
-        .rows_affected();
+    let written = sqlx::query(
+        "update runtime_timers set record = ?
+         where id = ? and (? is null or exists (
+             select 1 from processes where id = ? or pty_process_id = ?
+         ))",
+    )
+    .bind(serde_json::to_string(saved)?)
+    .bind(&saved.timer.id)
+    .bind(owner)
+    .bind(owner)
+    .bind(owner)
+    .execute(db.write())
+    .await?
+    .rows_affected();
     Ok(written > 0)
 }
 
-async fn forget(timer_id: &str) -> laravel::Result<()> {
-    db::connection(APP)?
-        .query("delete from runtime_timers where id = ?")
+async fn forget(db: &Database, timer_id: &str) -> AppResult<()> {
+    sqlx::query("delete from runtime_timers where id = ?")
         .bind(timer_id)
-        .statement()
+        .execute(db.write())
         .await?;
     Ok(())
 }
 
-async fn changed() -> laravel::Result<()> {
-    DataChanged {
-        topics: vec![ChangeTopic::Workbench],
-    }
-    .dispatch()
-    .await
+async fn changed(app: &App) {
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: vec![ChangeTopic::Workbench],
+        },
+    )
+    .await;
 }
 
 fn now_ms() -> i64 {

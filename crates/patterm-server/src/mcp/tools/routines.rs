@@ -11,6 +11,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::mcp::{Call, Registry, refused};
 use crate::routines::{Actor, MAX_ONCE_AHEAD_MS, Problem, Routines, Within};
 
@@ -439,7 +442,7 @@ impl Scope {
     }
 }
 
-fn scope(call: &Call) -> laravel::Result<Scope> {
+fn scope(call: &Call) -> AppResult<Scope> {
     // Routines would run where nobody sees them, in a bot's private project.
     if call.caller.is_bot() {
         return Err(refused("Bots can't manage routines yet"));
@@ -454,7 +457,7 @@ fn scope(call: &Call) -> laravel::Result<Scope> {
 /// A call with `host` is forwarded to that host by the registry's router
 /// (`tools::hosts::route`) before it gets here. One that does get here came
 /// from another host, and goes no further.
-fn on_host(tool: &str, host: Option<&str>) -> laravel::Result<()> {
+fn on_host(tool: &str, host: Option<&str>) -> AppResult<()> {
     match host {
         None => Ok(()),
         Some(_) => Err(refused(format!(
@@ -482,7 +485,7 @@ fn actor(scope: &Scope) -> Actor {
 /// the TypeScript server's `mcp.call(tool, args, {remote})` did: as a remote
 /// caller scoped to the linked project, recording that agent as the
 /// creator. The routine is saved and owned on this host.
-pub async fn serve_remote(call: crate::cross_host::RoutineCall) -> laravel::Result<Value> {
+pub async fn serve_remote(app: &App, call: crate::cross_host::RoutineCall) -> AppResult<Value> {
     let host = &call.host.name;
     let actor = Actor::Remote {
         id: format!("{host}:{}", call.agent.session_id),
@@ -493,10 +496,12 @@ pub async fn serve_remote(call: crate::cross_host::RoutineCall) -> laravel::Resu
             .as_ref()
             .map(|process_id| format!("{host}:{process_id}")),
     };
-    let caller =
-        std::sync::Arc::new(crate::cross_host::remote_caller(&call.host, &call.project_id).await?);
-    let tools = laravel::resolve::<crate::mcp::Tools>().await?;
+    let caller = std::sync::Arc::new(
+        crate::cross_host::remote_caller(&app.db, &call.host, &call.project_id).await?,
+    );
+    let tools = app.mcp_tools.clone();
     let run = Call {
+        app: app.clone(),
         caller,
         tools: crate::mcp::Tools::clone(&tools),
     };
@@ -506,19 +511,16 @@ pub async fn serve_remote(call: crate::cross_host::RoutineCall) -> laravel::Resu
     Ok(serde_json::from_str(result.get())?)
 }
 
-async fn routines() -> laravel::Result<laravel::container::Inject<Routines>> {
-    laravel::resolve::<Routines>().await
-}
-
 /// The routine, when the caller may reach it.
 async fn scoped(
+    db: &Database,
     tool: &str,
     scope: &Scope,
     routines: &Routines,
     routine_id: &str,
-) -> laravel::Result<RoutineRecord> {
+) -> AppResult<RoutineRecord> {
     let routine = routines
-        .get(routine_id)
+        .get(db, routine_id)
         .await
         .map_err(|problem| problem.for_tool(tool))?;
     if !scope.workspace && routine.project_id.as_deref() != Some(scope.project_id.as_str()) {
@@ -543,7 +545,7 @@ fn with_visible_runs(scope: &Scope, mut routine: RoutineRecord) -> RoutineRecord
 fn project_for(
     scope: &Scope,
     requested: Option<Option<String>>,
-) -> laravel::Result<Option<Option<String>>> {
+) -> AppResult<Option<Option<String>>> {
     if scope.workspace {
         return Ok(requested);
     }
@@ -557,14 +559,14 @@ fn project_for(
     Ok(Some(Some(scope.project_id.clone())))
 }
 
-async fn list(call: Call, args: List) -> laravel::Result<RoutineList> {
+async fn list(call: Call, args: List) -> AppResult<RoutineList> {
     on_host("routine_list", args.host.as_deref())?;
     let scope = scope(&call)?;
-    let routines = routines().await?;
+    let routines = &call.app.routines;
     let failed = |problem: Problem| problem.for_tool("routine_list");
     if !scope.workspace {
         let listed = routines
-            .list(Some(&scope.project_id))
+            .list(&call.app.db, Some(&scope.project_id))
             .await
             .map_err(failed)?;
         return Ok(RoutineList {
@@ -576,32 +578,41 @@ async fn list(call: Call, args: List) -> laravel::Result<RoutineList> {
     }
     let project_id = args.project_id.filter(|id| !id.is_empty());
     Ok(RoutineList {
-        routines: routines.list(project_id.as_deref()).await.map_err(failed)?,
+        routines: routines
+            .list(&call.app.db, project_id.as_deref())
+            .await
+            .map_err(failed)?,
     })
 }
 
-async fn get(call: Call, args: RoutineId) -> laravel::Result<RoutineRecord> {
+async fn get(call: Call, args: RoutineId) -> AppResult<RoutineRecord> {
     on_host("routine_get", args.host.as_deref())?;
     let scope = scope(&call)?;
-    let routines = routines().await?;
-    let routine = scoped("routine_get", &scope, &routines, &args.routine_id).await?;
+    let routine = scoped(
+        &call.app.db,
+        "routine_get",
+        &scope,
+        &call.app.routines,
+        &args.routine_id,
+    )
+    .await?;
     Ok(with_visible_runs(&scope, routine))
 }
 
-async fn create(call: Call, args: Create) -> laravel::Result<RoutineRecord> {
+async fn create(call: Call, args: Create) -> AppResult<RoutineRecord> {
     on_host("routine_create", args.fields.host.as_deref())?;
     let scope = scope(&call)?;
     let mut changes = args.fields.into_changes(Some(args.name));
     changes.project_id = project_for(&scope, changes.project_id)?;
     let actor = actor(&scope);
-    routines()
-        .await?
-        .create(changes, &actor)
+    call.app
+        .routines
+        .create(&call.app, changes, &actor)
         .await
         .map_err(|problem| problem.for_tool("routine_create"))
 }
 
-async fn schedule_once(call: Call, args: ScheduleOnce) -> laravel::Result<RoutineRecord> {
+async fn schedule_once(call: Call, args: ScheduleOnce) -> AppResult<RoutineRecord> {
     const TOOL: &str = "routine_schedule_once";
     on_host(TOOL, args.host.as_deref())?;
     let scope = scope(&call)?;
@@ -614,7 +625,7 @@ async fn schedule_once(call: Call, args: ScheduleOnce) -> laravel::Result<Routin
                 }
                 .for_tool(TOOL));
             }
-            let at = laravel::time::Timestamp::now().as_millisecond() + minutes * 60_000;
+            let at = jiff::Timestamp::now().as_millisecond() + minutes * 60_000;
             crate::routines::schedule::iso(at)
         }
         (None, Some(run_at)) => Some(run_at),
@@ -633,62 +644,62 @@ async fn schedule_once(call: Call, args: ScheduleOnce) -> laravel::Result<Routin
     args.launch.into_changes(&mut changes);
     changes.project_id = project_for(&scope, changes.project_id)?;
     let actor = actor(&scope);
-    routines()
-        .await?
-        .create(changes, &actor)
+    call.app
+        .routines
+        .create(&call.app, changes, &actor)
         .await
         .map_err(|problem| problem.for_tool(TOOL))
 }
 
-async fn update(call: Call, args: Update) -> laravel::Result<RoutineRecord> {
+async fn update(call: Call, args: Update) -> AppResult<RoutineRecord> {
     const TOOL: &str = "routine_update";
     on_host(TOOL, args.fields.host.as_deref())?;
     let scope = scope(&call)?;
-    let routines = routines().await?;
-    scoped(TOOL, &scope, &routines, &args.routine_id).await?;
+    let routines = &call.app.routines;
+    scoped(&call.app.db, TOOL, &scope, routines, &args.routine_id).await?;
     let mut changes = args.fields.into_changes(args.name);
     if changes.project_id.is_some() {
         changes.project_id = project_for(&scope, changes.project_id)?;
     }
     let updated = routines
-        .update(&args.routine_id, changes, scope.within())
+        .update(&call.app, &args.routine_id, changes, scope.within())
         .await
         .map_err(|problem| problem.for_tool(TOOL))?;
     Ok(with_visible_runs(&scope, updated))
 }
 
-async fn delete(call: Call, args: RoutineId) -> laravel::Result<Value> {
+async fn delete(call: Call, args: RoutineId) -> AppResult<Value> {
     const TOOL: &str = "routine_delete";
     on_host(TOOL, args.host.as_deref())?;
     let scope = scope(&call)?;
-    let routines = routines().await?;
-    let routine = scoped(TOOL, &scope, &routines, &args.routine_id).await?;
+    let routines = &call.app.routines;
+    let routine = scoped(&call.app.db, TOOL, &scope, routines, &args.routine_id).await?;
     routines
-        .delete(&routine.routine_id, scope.within())
+        .delete(&call.app, &routine.routine_id, scope.within())
         .await
         .map_err(|problem| problem.for_tool(TOOL))?;
     Ok(json!({ "ok": true }))
 }
 
-async fn run_now(call: Call, args: RunNow) -> laravel::Result<RoutineRunRecord> {
+async fn run_now(call: Call, args: RunNow) -> AppResult<RoutineRunRecord> {
     const TOOL: &str = "routine_run_now";
     let scope = scope(&call)?;
-    let routines = routines().await?;
-    let routine = scoped(TOOL, &scope, &routines, &args.routine_id).await?;
+    let routines = &call.app.routines;
+    let routine = scoped(&call.app.db, TOOL, &scope, routines, &args.routine_id).await?;
     routines
-        .run_now(&routine.routine_id, scope.within())
+        .run_now(&call.app, &routine.routine_id, scope.within())
         .await
         .map_err(|problem| problem.for_tool(TOOL))
 }
 
-async fn runs(call: Call, args: Runs) -> laravel::Result<RoutineRuns> {
+async fn runs(call: Call, args: Runs) -> AppResult<RoutineRuns> {
     const TOOL: &str = "routine_runs";
     on_host(TOOL, args.host.as_deref())?;
     let scope = scope(&call)?;
-    let routines = routines().await?;
-    scoped(TOOL, &scope, &routines, &args.routine_id).await?;
+    let routines = &call.app.routines;
+    scoped(&call.app.db, TOOL, &scope, routines, &args.routine_id).await?;
     let runs = routines
-        .runs(&args.routine_id, args.limit)
+        .runs(&call.app.db, &args.routine_id, args.limit)
         .await
         .map_err(|problem| problem.for_tool(TOOL))?;
     Ok(RoutineRuns {
@@ -699,34 +710,40 @@ async fn runs(call: Call, args: Runs) -> laravel::Result<RoutineRuns> {
     })
 }
 
-async fn log(call: Call, args: Log) -> laravel::Result<RoutineRuns> {
+async fn log(call: Call, args: Log) -> AppResult<RoutineRuns> {
     const TOOL: &str = "routine_log";
     on_host(TOOL, args.host.as_deref())?;
     let scope = scope(&call)?;
-    let routines = routines().await?;
+    let routines = &call.app.routines;
     let routine_id = args.routine_id.filter(|id| !id.is_empty());
     if let Some(routine_id) = &routine_id {
-        scoped(TOOL, &scope, &routines, routine_id).await?;
+        scoped(&call.app.db, TOOL, &scope, routines, routine_id).await?;
     }
     let project_id = (!scope.workspace).then_some(scope.project_id.as_str());
     Ok(RoutineRuns {
         runs: routines
-            .reports(args.limit, args.offset, routine_id.as_deref(), project_id)
+            .reports(
+                &call.app.db,
+                args.limit,
+                args.offset,
+                routine_id.as_deref(),
+                project_id,
+            )
             .await
             .map_err(|problem| problem.for_tool(TOOL))?,
     })
 }
 
-async fn run(call: Call, args: RunId) -> laravel::Result<RoutineRunRecord> {
+async fn run(call: Call, args: RunId) -> AppResult<RoutineRunRecord> {
     const TOOL: &str = "routine_run";
     on_host(TOOL, args.host.as_deref())?;
     let scope = scope(&call)?;
-    let routines = routines().await?;
+    let routines = &call.app.routines;
     let run = routines
-        .get_run(&args.run_id)
+        .get_run(&call.app.db, &args.run_id)
         .await
         .map_err(|problem| problem.for_tool(TOOL))?;
-    scoped(TOOL, &scope, &routines, &run.routine_id).await?;
+    scoped(&call.app.db, TOOL, &scope, routines, &run.routine_id).await?;
     if !run_visible(&scope, &run) {
         return Err(refused("routine run is outside the current caller scope"));
     }

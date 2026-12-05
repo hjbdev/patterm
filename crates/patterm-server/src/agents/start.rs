@@ -2,16 +2,14 @@
 //! preset, the installed CLI, the working directory, then the launch and
 //! its first prompt (TypeScript `HarnessLauncher.launch`).
 
-use std::sync::Arc;
-
-use laravel::db;
-use laravel::http::StatusCode;
+use axum::http::StatusCode;
 use patterm_protocol::harnesses::{AgentCapabilities, HarnessId};
 
-use super::Agents;
 use super::launch::{self, Launched, Plan, Resume};
 use super::prompts::Resolved;
-use crate::database::APP_READ;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::harnesses::presets::{self, LaunchRequest, LaunchSelection};
 
 /// A launch as its caller asked for it.
@@ -39,11 +37,14 @@ pub struct Request {
 
 /// Launches the agent and sends its first prompt. Closing a parent can drop
 /// the MCP call that started its child, so the launch owns its cleanup.
-pub async fn start(request: Request) -> laravel::Result<Launched> {
-    laravel::task::spawn(start_agent(request)).await?
+pub async fn start(app: &App, request: Request) -> AppResult<Launched> {
+    let app = app.clone();
+    tokio::spawn(async move { start_agent(&app, request).await })
+        .await
+        .map_err(AppError::internal)?
 }
 
-async fn start_agent(request: Request) -> laravel::Result<Launched> {
+async fn start_agent(app: &App, request: Request) -> AppResult<Launched> {
     let role = request.session_role.as_str();
     if role == "bot" && request.bot_id.is_none() {
         return Err(unprocessable(
@@ -55,7 +56,7 @@ async fn start_agent(request: Request) -> laravel::Result<Launched> {
             "bot sessions, and only they and the assistant, have a bot_id",
         ));
     }
-    let selection = selection(&request).await?;
+    let selection = selection(&app.db, &request).await?;
     let harness = selection.harness;
     if selection.service_tier.is_some() && !AgentCapabilities::of(harness).features.service_tier {
         return Err(unprocessable(format!(
@@ -63,7 +64,7 @@ async fn start_agent(request: Request) -> laravel::Result<Launched> {
             launch::display_name(harness.as_str())
         )));
     }
-    let executable = crate::harnesses::executable(harness)
+    let executable = crate::harnesses::executable(&app.db, harness)
         .await?
         .ok_or_else(|| unprocessable(format!("harness not available: {}", harness.as_str())))?;
     // Checked before the launch, so a missing upload never leaves an agent
@@ -71,57 +72,59 @@ async fn start_agent(request: Request) -> laravel::Result<Launched> {
     let (_, attachments) = if request.initial_attachments.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        super::files::resolve("", &[], &request.initial_attachments).await?
+        super::files::resolve(app, "", &[], &request.initial_attachments).await?
     };
     let cwd = match request.cwd.clone() {
         Some(cwd) => cwd,
-        None => directory(&request.project_id, request.worktree_id.as_deref()).await?,
+        None => directory(&app.db, &request.project_id, request.worktree_id.as_deref()).await?,
     };
 
     // Held until the agent is tracked, so removing the project either
     // waits for it or finds it live and stops it.
-    let entry = crate::processes::enter(&request.project_id).await?;
-    let (launched, _info) = launch::launch(Plan {
-        harness: harness.as_str().to_owned(),
-        executable,
-        model: selection.model,
-        reasoning: selection.reasoning,
-        service_tier: selection.service_tier,
-        project_id: request.project_id.clone(),
-        worktree_id: request.worktree_id.clone(),
-        cwd,
-        actor_id: request.actor_id.clone(),
-        parent_process_id: request.parent_process_id.clone(),
-        session_role: request.session_role.clone(),
-        bot_id: request.bot_id.clone(),
-        name: request.name.clone(),
-        resume: request.resume.clone(),
-        replacing: None,
-    })
+    let entry = crate::processes::enter(app, &request.project_id)?;
+    let (launched, _info) = launch::launch(
+        app,
+        Plan {
+            harness: harness.as_str().to_owned(),
+            executable,
+            model: selection.model,
+            reasoning: selection.reasoning,
+            service_tier: selection.service_tier,
+            project_id: request.project_id.clone(),
+            worktree_id: request.worktree_id.clone(),
+            cwd,
+            actor_id: request.actor_id.clone(),
+            parent_process_id: request.parent_process_id.clone(),
+            session_role: request.session_role.clone(),
+            bot_id: request.bot_id.clone(),
+            name: request.name.clone(),
+            resume: request.resume.clone(),
+            replacing: None,
+        },
+    )
     .await?;
 
-    let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
     // Followed before the first prompt, so its turn is tracked even when
     // nobody opens the conversation.
-    if let Err(error) = agents.track(&launched.session_id).await {
-        abandon(&agents, &launched, &error.to_string()).await;
+    if let Err(error) = app.agents.track(app, &launched.session_id).await {
+        abandon(app, &launched, &error.to_string()).await;
         return Err(error);
     }
     // A close that found the agent before it was followed ended its rows
     // but had no CLI to stop. Its rows are ended before that close stops
     // anything, so a close either stops the followed agent or is seen here.
-    let ended = match launch::ended_meanwhile(&launched.session_id).await {
+    let ended = match launch::ended_meanwhile(&app.db, &launched.session_id).await {
         Ok(ended) => ended,
         Err(error) => {
-            abandon(&agents, &launched, &error.to_string()).await;
+            abandon(app, &launched, &error.to_string()).await;
             return Err(error);
         }
     };
     if ended {
-        if let Err(error) = agents.stop(&launched.process_id).await {
+        if let Err(error) = app.agents.stop(app, &launched.process_id).await {
             tracing::warn!(%error, process = launched.process_id, "an agent closed while it started would not stop");
         }
-        return Err(laravel::abort_with(
+        return Err(AppError::http(
             StatusCode::CONFLICT,
             format!("process {} closed while it started", launched.process_id),
         ));
@@ -133,8 +136,10 @@ async fn start_agent(request: Request) -> laravel::Result<Launched> {
         .map(str::trim)
         .unwrap_or_default();
     if !prompt.is_empty() || !attachments.is_empty() {
-        let sent = agents
+        let sent = app
+            .agents
             .send(
+                app,
                 &launched.process_id,
                 Resolved {
                     text: prompt.to_owned(),
@@ -144,7 +149,7 @@ async fn start_agent(request: Request) -> laravel::Result<Launched> {
             )
             .await;
         if let Err(error) = sent {
-            abandon(&agents, &launched, &error.to_string()).await;
+            abandon(app, &launched, &error.to_string()).await;
             return Err(error);
         }
     }
@@ -153,7 +158,7 @@ async fn start_agent(request: Request) -> laravel::Result<Launched> {
 
 /// Fresh launches fall back to the harness's default preset. A resumed
 /// conversation or a bot keeps its own settings unless a preset is named.
-async fn selection(request: &Request) -> laravel::Result<LaunchSelection> {
+async fn selection(db: &Database, request: &Request) -> AppResult<LaunchSelection> {
     let given = |value: &Option<String>| {
         value
             .as_deref()
@@ -174,38 +179,42 @@ async fn selection(request: &Request) -> laravel::Result<LaunchSelection> {
             preset_name: None,
         });
     }
-    presets::launch_selection(&LaunchRequest {
-        harness: request.harness,
-        preset: request.preset.clone(),
-        model: request.model.clone(),
-        reasoning: request.reasoning.clone(),
-        service_tier: request.service_tier.clone(),
-    })
+    presets::launch_selection(
+        db,
+        &LaunchRequest {
+            harness: request.harness,
+            preset: request.preset.clone(),
+            model: request.model.clone(),
+            reasoning: request.reasoning.clone(),
+            service_tier: request.service_tier.clone(),
+        },
+    )
     .await
 }
 
 /// The worktree's directory, else the project's.
-async fn directory(project_id: &str, worktree_id: Option<&str>) -> laravel::Result<String> {
-    let read = db::connection(APP_READ)?;
+async fn directory(
+    db: &Database,
+    project_id: &str,
+    worktree_id: Option<&str>,
+) -> AppResult<String> {
     if let Some(worktree_id) = worktree_id {
-        let path: Option<String> = read
-            .query("select worktree_path from worktrees where id = ?")
+        let path: Option<String> = sqlx::query_scalar("select worktree_path from worktrees where id = ?")
             .bind(worktree_id)
-            .scalar()
+            .fetch_optional(db.read())
             .await?;
         return path.ok_or_else(|| unprocessable(format!("unknown worktree: {worktree_id}")));
     }
-    let path: Option<String> = read
-        .query("select path from projects where id = ?")
+    let path: Option<String> = sqlx::query_scalar("select path from projects where id = ?")
         .bind(project_id)
-        .scalar()
+        .fetch_optional(db.read())
         .await?;
     match path.filter(|path| !path.is_empty()) {
         Some(path) => Ok(path),
         None => std::env::current_dir()
             .map(|dir| dir.to_string_lossy().into_owned())
             .map_err(|error| {
-                laravel::abort_with(
+                AppError::http(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("no working directory: {error}"),
                 )
@@ -214,16 +223,16 @@ async fn directory(project_id: &str, worktree_id: Option<&str>) -> laravel::Resu
 }
 
 /// Ends an agent whose start failed after its CLI came up.
-async fn abandon(agents: &Arc<Agents>, launched: &Launched, error: &str) {
+async fn abandon(app: &App, launched: &Launched, error: &str) {
     // Marked failed first: the stop then leaves the status alone.
-    if let Err(end) = launch::ended(launched, "failed", Some(error)).await {
+    if let Err(end) = launch::ended(app, launched, "failed", Some(error)).await {
         tracing::warn!(%end, process = launched.process_id, "a failed agent's rows could not be ended");
     }
-    if let Err(stop) = agents.stop(&launched.process_id).await {
+    if let Err(stop) = app.agents.stop(app, &launched.process_id).await {
         tracing::debug!(%stop, process = launched.process_id, "a failed agent could not be stopped");
     }
 }
 
-fn unprocessable(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.into())
+fn unprocessable(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }

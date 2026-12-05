@@ -8,22 +8,28 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
+use axum::http::StatusCode;
 use jsonschema::error::{TypeKind, ValidationErrorKind};
 use jsonschema::{Draft, ValidationError};
-use laravel::db;
 use patterm_protocol::figures::{TemplatePage, TemplatePublisher, TemplateVersion};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
+use sqlx::SqliteConnection;
 
 use super::{MAX_DATA_CHARS, js_json, js_number, utf16_len};
-use crate::database::{APP, APP_READ};
-use crate::mcp::{Caller, refused};
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::mcp::Caller;
 
 const MAX_SCHEMA_CHARS: usize = 64_000;
 const MAX_ERRORS: usize = 8;
 
-#[derive(db::FromRow)]
+fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
+
+#[derive(sqlx::FromRow)]
 struct Row {
     name: String,
     version: i64,
@@ -89,7 +95,11 @@ pub struct PublishInput {
 
 /// A new version, unless it matches the latest one exactly, which is
 /// returned instead so republishing the same files is harmless.
-pub async fn publish(input: PublishInput, caller: &Caller) -> laravel::Result<Published> {
+pub async fn publish(
+    db: &Database,
+    input: PublishInput,
+    caller: &Caller,
+) -> AppResult<Published> {
     let mut errors = Vec::new();
     let local: Vec<String> = super::image_paths(&input.html)
         .into_iter()
@@ -163,57 +173,55 @@ pub async fn publish(input: PublishInput, caller: &Caller) -> laravel::Result<Pu
     } else {
         caller.title.clone()
     };
-    db::transaction(async |_| {
-        let latest = row(APP, &input.name, None).await?;
-        if let Some(latest) = latest.as_ref().filter(|latest| latest.sha256 == sha256) {
-            return Ok(Published {
-                version: latest.version(),
-                unchanged: true,
-            });
-        }
-        let row = Row {
-            name: input.name.clone(),
-            version: latest.map_or(0, |latest| latest.version) + 1,
-            description: input.description.clone(),
-            html: input.html.clone(),
-            schema_json: schema_json.clone(),
-            example_json: example_json.clone(),
-            sha256: sha256.clone(),
-            published_by_role: role.to_owned(),
-            published_by_name: name.clone(),
-            published_at: crate::time::now_iso(),
-        };
-        db::connection(APP)?
-            .query(
-                "insert into figure_templates (name, version, description, html, schema_json, example_json, sha256,
-                     published_by_role, published_by_name, published_by_session_id, published_at)
-                 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&row.name)
-            .bind(row.version)
-            .bind(&row.description)
-            .bind(&row.html)
-            .bind(&row.schema_json)
-            .bind(&row.example_json)
-            .bind(&row.sha256)
-            .bind(&row.published_by_role)
-            .bind(&row.published_by_name)
-            .bind(&caller.session_id)
-            .bind(&row.published_at)
-            .statement()
-            .await?;
-        Ok(Published {
-            version: row.version(),
-            unchanged: false,
-        })
+    let mut tx = db.begin().await?;
+    let latest = row_in(&mut tx, &input.name, None).await?;
+    if let Some(latest) = latest.as_ref().filter(|latest| latest.sha256 == sha256) {
+        return Ok(Published {
+            version: latest.version(),
+            unchanged: true,
+        });
+    }
+    let row = Row {
+        name: input.name.clone(),
+        version: latest.map_or(0, |latest| latest.version) + 1,
+        description: input.description.clone(),
+        html: input.html.clone(),
+        schema_json: schema_json.clone(),
+        example_json: example_json.clone(),
+        sha256: sha256.clone(),
+        published_by_role: role.to_owned(),
+        published_by_name: name.clone(),
+        published_at: crate::time::now_iso(),
+    };
+    sqlx::query(
+        "insert into figure_templates (name, version, description, html, schema_json, example_json, sha256,
+             published_by_role, published_by_name, published_by_session_id, published_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&row.name)
+    .bind(row.version)
+    .bind(&row.description)
+    .bind(&row.html)
+    .bind(&row.schema_json)
+    .bind(&row.example_json)
+    .bind(&row.sha256)
+    .bind(&row.published_by_role)
+    .bind(&row.published_by_name)
+    .bind(&caller.session_id)
+    .bind(&row.published_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Published {
+        version: row.version(),
+        unchanged: false,
     })
-    .await
 }
 
 /// Each template's latest version, by name.
-pub async fn list() -> laravel::Result<Vec<Listed>> {
+pub async fn list(db: &Database) -> AppResult<Vec<Listed>> {
     let mut listed: Vec<Listed> = Vec::new();
-    for version in history().await? {
+    for version in history(db).await? {
         match listed.last_mut() {
             Some(latest) if latest.version.name == version.name => latest.versions += 1,
             _ => listed.push(Listed {
@@ -226,20 +234,19 @@ pub async fn list() -> laravel::Result<Vec<Listed>> {
 }
 
 /// Every version, newest first within each name, for Settings.
-pub async fn history() -> laravel::Result<Vec<TemplateVersion>> {
-    let rows = db::connection(APP_READ)?
-        .query(laravel::db::sqlx::AssertSqlSafe(format!(
-            "select {COLUMNS} from figure_templates order by name, version desc"
-        )))
-        .select_as::<Row>()
-        .await?;
+pub async fn history(db: &Database) -> AppResult<Vec<TemplateVersion>> {
+    let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+        "select {COLUMNS} from figure_templates order by name, version desc"
+    )))
+    .fetch_all(db.read())
+    .await?;
     Ok(rows.iter().map(Row::version).collect())
 }
 
 /// What an agent needs to fill a template: its schema and example, not its
 /// page.
-pub async fn get(name: &str, version: Option<i64>) -> laravel::Result<Fill> {
-    let row = row(APP_READ, name, version)
+pub async fn get(db: &Database, name: &str, version: Option<i64>) -> AppResult<Fill> {
+    let row = row(db, name, version)
         .await?
         .ok_or_else(|| refused(missing(name, version)))?;
     Ok(Fill {
@@ -250,8 +257,8 @@ pub async fn get(name: &str, version: Option<i64>) -> laravel::Result<Fill> {
 }
 
 /// The page a figure draws. Only Patterm's renderer reads it.
-pub async fn page(name: &str, version: u32) -> laravel::Result<Option<TemplatePage>> {
-    Ok(row(APP_READ, name, Some(i64::from(version)))
+pub async fn page(db: &Database, name: &str, version: u32) -> AppResult<Option<TemplatePage>> {
+    Ok(row(db, name, Some(i64::from(version)))
         .await?
         .map(|row| TemplatePage {
             html: row.html,
@@ -262,11 +269,12 @@ pub async fn page(name: &str, version: u32) -> laravel::Result<Option<TemplatePa
 /// Checks data against a version's schema, the one named or else the
 /// latest, and says which version it was.
 pub async fn check(
+    db: &Database,
     name: &str,
     version: Option<i64>,
     data: &Value,
-) -> laravel::Result<Result<(String, u32), Vec<String>>> {
-    let Some(row) = row(APP_READ, name, version).await? else {
+) -> AppResult<Result<(String, u32), Vec<String>>> {
+    let Some(row) = row(db, name, version).await? else {
         return Ok(Err(vec![missing(name, version)]));
     };
     if utf16_len(&js_json(data)) > MAX_DATA_CHARS {
@@ -286,20 +294,27 @@ pub async fn check(
     })
 }
 
-async fn row(connection: &str, name: &str, version: Option<i64>) -> laravel::Result<Option<Row>> {
+async fn row(db: &Database, name: &str, version: Option<i64>) -> AppResult<Option<Row>> {
+    let mut conn = db.read().acquire().await?;
+    row_in(&mut conn, name, version).await
+}
+
+async fn row_in(
+    conn: &mut SqliteConnection,
+    name: &str,
+    version: Option<i64>,
+) -> AppResult<Option<Row>> {
     let query = match version {
         None => format!(
             "select {COLUMNS} from figure_templates where name = ? order by version desc limit 1"
         ),
         Some(_) => format!("select {COLUMNS} from figure_templates where name = ? and version = ?"),
     };
-    let mut query = db::connection(connection)?
-        .query(laravel::db::sqlx::AssertSqlSafe(query))
-        .bind(name);
+    let mut query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(query)).bind(name);
     if let Some(version) = version {
         query = query.bind(version);
     }
-    query.select_one_as::<Row>().await
+    Ok(query.fetch_optional(conn).await?)
 }
 
 fn missing(name: &str, version: Option<i64>) -> String {

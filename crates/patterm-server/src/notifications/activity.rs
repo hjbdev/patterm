@@ -19,14 +19,14 @@
 //! routing (`ParentRequestService`), and a bot's reply as the notice's text
 //! (`TurnDigests`, M7).
 
-use laravel::db;
-use laravel::event::Event;
+use jiff::Timestamp;
 use patterm_protocol::notifications::{NotificationKind, NotificationSettings, NotificationSource};
 use patterm_protocol::timers::{TimerKind, TimerStatus};
 
 use super::{Dedupe, Raise, Selection, Waiting, close_requests, triage};
-use crate::agent_messages::AgentMessages;
-use crate::database::{APP, APP_READ};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::events::ActivityChanged;
 use crate::settings;
 use crate::time::{iso, now_iso};
@@ -43,28 +43,26 @@ fn working(activity: &str) -> bool {
 /// Tracks an Integrated agent's turns. Returns, when a turn ends, whether it
 /// reported or stayed quiet, so it isn't announced again as merely finished.
 pub async fn turn_activity(
+    db: &Database,
     process_id: &str,
     previous: &str,
     activity: &str,
     snapshot: bool,
-) -> laravel::Result<bool> {
-    let connection = db::connection(APP)?;
-    let started: Option<Option<String>> = connection
-        .query("select turn_started_at from processes where id = ?")
-        .bind(process_id)
-        .select_one_as::<(Option<String>,)>()
-        .await?
-        .map(|(started,)| started);
+) -> AppResult<bool> {
+    let started: Option<Option<String>> =
+        sqlx::query_scalar("select turn_started_at from processes where id = ?")
+            .bind(process_id)
+            .fetch_optional(db.write())
+            .await?;
     let Some(started) = started else {
         return Ok(false);
     };
     if working(activity) {
         if started.is_none() || (!snapshot && matches!(previous, "idle" | "error")) {
-            connection
-                .query("update processes set turn_started_at = ? where id = ?")
+            sqlx::query("update processes set turn_started_at = ? where id = ?")
                 .bind(now_iso())
                 .bind(process_id)
-                .statement()
+                .execute(db.write())
                 .await?;
         }
         return Ok(false);
@@ -73,43 +71,48 @@ pub async fn turn_activity(
     else {
         return Ok(false);
     };
-    connection
-        .query("update processes set turn_started_at = null where id = ?")
+    sqlx::query("update processes set turn_started_at = null where id = ?")
         .bind(process_id)
-        .statement()
+        .execute(db.write())
         .await?;
-    let reported: Option<i64> = connection
-        .query(
-            "select 1 from timeline_events
-             where event_type = 'agent.reported' and process_id = ? and created_at >= ? limit 1",
-        )
-        .bind(process_id)
-        .bind(&started)
-        .scalar()
-        .await?;
+    let reported: Option<i64> = sqlx::query_scalar(
+        "select 1 from timeline_events
+         where event_type = 'agent.reported' and process_id = ? and created_at >= ? limit 1",
+    )
+    .bind(process_id)
+    .bind(&started)
+    .fetch_optional(db.read())
+    .await?;
     if reported.is_some() {
         return Ok(true);
     }
-    Ok(latest_quiet_mark(process_id, &started).await?.as_deref() == Some("bot.stayed_quiet"))
+    Ok(latest_quiet_mark(db, process_id, &started).await?.as_deref() == Some("bot.stayed_quiet"))
 }
 
 /// The newest `bot.stayed_quiet` or `bot.quiet_cleared` this turn, with when.
-async fn latest_quiet_mark(process_id: &str, since: &str) -> laravel::Result<Option<String>> {
-    Ok(quiet_mark(process_id, since).await?.map(|(kind, _)| kind))
+async fn latest_quiet_mark(
+    db: &Database,
+    process_id: &str,
+    since: &str,
+) -> AppResult<Option<String>> {
+    Ok(quiet_mark(db, process_id, since).await?.map(|(kind, _)| kind))
 }
 
-async fn quiet_mark(process_id: &str, since: &str) -> laravel::Result<Option<(String, String)>> {
-    db::connection(APP)?
-        .query(
-            "select event_type, created_at from timeline_events
-             where event_type in ('bot.stayed_quiet', 'bot.quiet_cleared')
-               and process_id = ? and created_at >= ?
-             order by created_at desc, rowid desc limit 1",
-        )
-        .bind(process_id)
-        .bind(since)
-        .select_one_as::<(String, String)>()
-        .await
+async fn quiet_mark(
+    db: &Database,
+    process_id: &str,
+    since: &str,
+) -> AppResult<Option<(String, String)>> {
+    Ok(sqlx::query_as(
+        "select event_type, created_at from timeline_events
+         where event_type in ('bot.stayed_quiet', 'bot.quiet_cleared')
+           and process_id = ? and created_at >= ?
+         order by created_at desc, rowid desc limit 1",
+    )
+    .bind(process_id)
+    .bind(since)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 /// A native turn boundary inside a continuous working stretch, such as a
@@ -117,8 +120,8 @@ async fn quiet_mark(process_id: &str, since: &str) -> laravel::Result<Option<(St
 /// an active `stay_quiet` mark without touching `turn_started_at`. `at` is
 /// the boundary's own time when the harness gave one; an earlier boundary
 /// never clears a newer mark.
-pub async fn turn_boundary(process_id: &str, at: Option<&str>) -> laravel::Result<()> {
-    #[derive(db::FromRow)]
+pub async fn turn_boundary(db: &Database, process_id: &str, at: Option<&str>) -> AppResult<()> {
+    #[derive(sqlx::FromRow)]
     struct Turn {
         project_id: Option<String>,
         turn_started_at: Option<String>,
@@ -126,21 +129,20 @@ pub async fn turn_boundary(process_id: &str, at: Option<&str>) -> laravel::Resul
     let Some(Turn {
         project_id,
         turn_started_at: Some(started),
-    }) = db::connection(APP)?
-        .query("select project_id, turn_started_at from processes where id = ?")
+    }) = sqlx::query_as("select project_id, turn_started_at from processes where id = ?")
         .bind(process_id)
-        .select_one_as::<Turn>()
+        .fetch_optional(db.read())
         .await?
     else {
         return Ok(());
     };
-    let Some((kind, marked_at)) = quiet_mark(process_id, &started).await? else {
+    let Some((kind, marked_at)) = quiet_mark(db, process_id, &started).await? else {
         return Ok(());
     };
     if kind != "bot.stayed_quiet" {
         return Ok(());
     }
-    let parse = |value: &str| value.parse::<laravel::time::Timestamp>().ok();
+    let parse = |value: &str| value.parse::<Timestamp>().ok();
     let marked = parse(&marked_at);
     let boundary = at.and_then(parse);
     if let (Some(boundary), Some(marked)) = (boundary, marked)
@@ -148,86 +150,81 @@ pub async fn turn_boundary(process_id: &str, at: Option<&str>) -> laravel::Resul
     {
         return Ok(());
     }
-    let created_at = [Some(laravel::time::Timestamp::now()), marked, boundary]
+    let created_at = [Some(Timestamp::now()), marked, boundary]
         .into_iter()
         .flatten()
         .max()
         .map_or_else(now_iso, iso);
-    db::connection(APP)?
-        .query(
-            "insert into timeline_events
-               (id, event_type, project_id, session_id, process_id, actor_type, actor_id, metadata, created_at)
-             values (?, 'bot.quiet_cleared', ?, null, ?, 'system', null, '{}', ?)",
-        )
-        .bind(format!("event_{}", laravel::str::uuid()))
-        .bind(project_id.as_deref())
-        .bind(process_id)
-        .bind(created_at)
-        .statement()
-        .await?;
+    sqlx::query(
+        "insert into timeline_events
+           (id, event_type, project_id, session_id, process_id, actor_type, actor_id, metadata, created_at)
+         values (?, 'bot.quiet_cleared', ?, null, ?, 'system', null, '{}', ?)",
+    )
+    .bind(format!("event_{}", uuid::Uuid::new_v4()))
+    .bind(project_id.as_deref())
+    .bind(process_id)
+    .bind(created_at)
+    .execute(db.write())
+    .await?;
     Ok(())
 }
 
 /// Turns already running when Patterm starts with no stored start count
 /// from the process's last change. Run after agents reconcile.
-pub async fn resume_turns() -> laravel::Result<()> {
-    db::connection(APP)?
-        .query(
-            "update processes set turn_started_at = updated_at
-             where status = 'running' and activity in ('working', 'thinking')
-               and turn_started_at is null",
-        )
-        .statement()
-        .await?;
+pub async fn resume_turns(db: &Database) -> AppResult<()> {
+    sqlx::query(
+        "update processes set turn_started_at = updated_at
+         where status = 'running' and activity in ('working', 'thinking')
+           and turn_started_at is null",
+    )
+    .execute(db.write())
+    .await?;
     Ok(())
 }
 
 /// A prompt is going to the agent: a retry ends the earlier failure's
 /// episode. The session service calls it as each prompt is dispatched.
-pub async fn prompt_dispatched(process_id: &str) -> laravel::Result<()> {
-    super::resolve(Selection {
-        process_id: Some(process_id),
-        kinds: &[NotificationKind::Failure],
-        dedupe_key: Some("failure"),
-        ..Selection::default()
-    })
+pub async fn prompt_dispatched(app: &App, process_id: &str) -> AppResult<()> {
+    super::resolve(
+        app,
+        Selection {
+            process_id: Some(process_id),
+            kinds: &[NotificationKind::Failure],
+            dedupe_key: Some("failure"),
+            ..Selection::default()
+        },
+    )
     .await?;
     Ok(())
 }
 
 /// Whether an automatic idle compaction's turn is running, so its end is not
 /// announced and it leaves the user's open requests alone.
-async fn compacting(process_id: &str) -> laravel::Result<bool> {
-    let notice: Option<Option<String>> = db::connection(APP_READ)?
-        .query("select cache_compaction_notice from processes where id = ?")
-        .bind(process_id)
-        .select_one_as::<(Option<String>,)>()
-        .await?
-        .map(|(notice,)| notice);
+async fn compacting(db: &Database, process_id: &str) -> AppResult<bool> {
+    let notice: Option<Option<String>> =
+        sqlx::query_scalar("select cache_compaction_notice from processes where id = ?")
+            .bind(process_id)
+            .fetch_optional(db.read())
+            .await?;
     Ok(notice.flatten().is_some())
 }
 
 /// A bot or the assistant. Its replies stay unread while it works.
-async fn is_bot(process_id: &str) -> laravel::Result<bool> {
-    let found: Option<i64> = db::connection(APP_READ)?
-        .query(
-            "select 1 from sessions where process_id = ? and session_role in ('bot', 'assistant')
-             limit 1",
-        )
-        .bind(process_id)
-        .scalar()
-        .await?;
+async fn is_bot(db: &Database, process_id: &str) -> AppResult<bool> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "select 1 from sessions where process_id = ? and session_role in ('bot', 'assistant')
+         limit 1",
+    )
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?;
     Ok(found.is_some())
 }
 
 /// Listens to `ActivityChanged`. Failures are logged: a notice that can't be
 /// raised must not stop the agent's activity from being recorded.
-pub async fn activity_changed(
-    event: Event<ActivityChanged>,
-    messages: laravel::container::Inject<AgentMessages>,
-    timers: laravel::container::Inject<Timers>,
-) {
-    if let Err(error) = follow(&messages, &timers, &event).await {
+pub async fn activity_changed(app: &App, event: &ActivityChanged) {
+    if let Err(error) = follow(app, event).await {
         tracing::warn!(process = %event.process_id, %error, "a notification for an agent's activity failed");
     }
 }
@@ -242,31 +239,26 @@ fn waiting_on_others(timers: &Timers, process_id: &str) -> bool {
     })
 }
 
-async fn follow(
-    messages: &AgentMessages,
-    timers: &Timers,
-    change: &ActivityChanged,
-) -> laravel::Result<()> {
+async fn follow(app: &App, change: &ActivityChanged) -> AppResult<()> {
     let process_id = change.process_id.as_str();
     let (previous, activity, snapshot) = (
         change.previous.as_str(),
         change.activity.as_str(),
         change.snapshot,
     );
-    let reported = turn_activity(process_id, previous, activity, snapshot).await?;
-    let compacting = compacting(process_id).await?;
+    let reported = turn_activity(&app.db, process_id, previous, activity, snapshot).await?;
+    let compacting = compacting(&app.db, process_id).await?;
     // An automatic compaction is not a message, so it never wakes an agent.
-    let woke =
-        !compacting && crate::snooze::activity(messages, process_id, previous, activity).await?;
+    let woke = !compacting && crate::snooze::activity(app, process_id, previous, activity).await?;
     // Real work after a failure starts a new episode. Reconnect snapshots
     // and automatic compactions must not make the same failure fire again.
     if !snapshot && !compacting && working(activity) {
-        prompt_dispatched(process_id).await?;
+        prompt_dispatched(app, process_id).await?;
     }
     if awaiting_user(activity) {
         // A child's request goes to its parent first; the user hears of it
         // only once it's escalated past every parent.
-        if crate::agents::requests::ParentRequests::handles(process_id).await? {
+        if crate::agents::requests::ParentRequests::handles(&app.db, process_id).await? {
             return Ok(());
         }
         let waiting = if activity == "permission" {
@@ -274,7 +266,7 @@ async fn follow(
         } else {
             Waiting::Question
         };
-        super::waiting(messages, process_id, Some(previous), waiting).await?;
+        super::waiting(app, process_id, Some(previous), waiting).await?;
         return Ok(());
     }
     match activity {
@@ -285,42 +277,48 @@ async fn follow(
             if change.preserve_attention {
                 // Someone other than the user started this turn: what the
                 // user hasn't seen stays, but the agent has moved on.
-                super::resolve(Selection {
-                    process_id: Some(process_id),
-                    kinds: &[
-                        NotificationKind::Permission,
-                        NotificationKind::TurnFinished,
-                        NotificationKind::Bell,
-                        NotificationKind::Message,
-                    ],
-                    ..Selection::default()
-                })
+                super::resolve(
+                    app,
+                    Selection {
+                        process_id: Some(process_id),
+                        kinds: &[
+                            NotificationKind::Permission,
+                            NotificationKind::TurnFinished,
+                            NotificationKind::Bell,
+                            NotificationKind::Message,
+                        ],
+                        ..Selection::default()
+                    },
+                )
                 .await?;
                 return Ok(());
             }
-            if is_bot(process_id).await? {
-                super::resolve(Selection {
-                    process_id: Some(process_id),
-                    kinds: &[
-                        NotificationKind::Attention,
-                        NotificationKind::Permission,
-                        NotificationKind::Bell,
-                        NotificationKind::Message,
-                    ],
-                    ..Selection::default()
-                })
+            if is_bot(&app.db, process_id).await? {
+                super::resolve(
+                    app,
+                    Selection {
+                        process_id: Some(process_id),
+                        kinds: &[
+                            NotificationKind::Attention,
+                            NotificationKind::Permission,
+                            NotificationKind::Bell,
+                            NotificationKind::Message,
+                        ],
+                        ..Selection::default()
+                    },
+                )
                 .await?;
             } else {
-                super::resolve_handled(process_id).await?;
+                super::resolve_handled(app, process_id).await?;
             }
             // New work makes an earlier close request stale.
             if !snapshot && matches!(previous, "idle" | "error") {
-                close_requests::clear(process_id).await?;
+                close_requests::clear(app, process_id).await?;
             }
         }
         "error" if !compacting => {
             super::raise(
-                messages,
+                app,
                 Raise {
                     process_id: Some(process_id),
                     body: Some("The agent reported an error"),
@@ -330,11 +328,14 @@ async fn follow(
             .await?;
         }
         "idle" => {
-            super::resolve(Selection {
-                process_id: Some(process_id),
-                kinds: &[NotificationKind::Permission],
-                ..Selection::default()
-            })
+            super::resolve(
+                app,
+                Selection {
+                    process_id: Some(process_id),
+                    kinds: &[NotificationKind::Permission],
+                    ..Selection::default()
+                },
+            )
             .await?;
             // Reconnect snapshots are not turns the user hasn't seen.
             let turn_ended =
@@ -345,13 +346,13 @@ async fn follow(
             // A turn that asked to be closed announces that instead of
             // finishing; one that reported, stayed quiet or woke a snoozed
             // agent isn't announced.
-            if close_requests::pending(process_id).await? {
-                close_requests::announce(messages, process_id).await?;
+            if close_requests::pending(&app.db, process_id).await? {
+                close_requests::announce(app, process_id).await?;
             } else if !reported && !woke {
                 let decision = triage::decide(
                     process_id,
-                    waiting_on_others(timers, process_id),
-                    settings::read::<NotificationSettings>()
+                    waiting_on_others(&app.timers, process_id),
+                    settings::read::<NotificationSettings>(&app.db)
                         .await?
                         .quiet_routine_turns,
                 );
@@ -371,16 +372,19 @@ async fn follow(
                 }
                 // A bot's earlier reply gives way to this one, raised afresh
                 // so it still notifies.
-                if is_bot(process_id).await? {
-                    super::resolve(Selection {
-                        process_id: Some(process_id),
-                        kinds: &[NotificationKind::TurnFinished],
-                        ..Selection::default()
-                    })
+                if is_bot(&app.db, process_id).await? {
+                    super::resolve(
+                        app,
+                        Selection {
+                            process_id: Some(process_id),
+                            kinds: &[NotificationKind::TurnFinished],
+                            ..Selection::default()
+                        },
+                    )
                     .await?;
                 }
                 super::raise(
-                    messages,
+                    app,
                     Raise {
                         process_id: Some(process_id),
                         body: Some("Finished its turn"),

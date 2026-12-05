@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use crate::error::AppResult;
 use crate::mcp::code_mode::{self, DEFAULT_TIMEOUT_SECONDS};
 use crate::mcp::{Call, Caller, Registry};
 
@@ -64,7 +65,7 @@ struct HelpArgs {
     query: Option<String>,
 }
 
-async fn help(call: Call, args: HelpArgs) -> laravel::Result<Value> {
+async fn help(call: Call, args: HelpArgs) -> AppResult<Value> {
     let (tool, server, query) = (
         args.tool.as_deref(),
         args.server.as_deref(),
@@ -93,7 +94,7 @@ fn default_timeout() -> u32 {
     DEFAULT_TIMEOUT_SECONDS
 }
 
-async fn execute(call: Call, args: ExecuteArgs) -> laravel::Result<Box<RawValue>> {
+async fn execute(call: Call, args: ExecuteArgs) -> AppResult<Box<RawValue>> {
     code_mode::execute(call, &args.code, args.timeout_seconds).await
 }
 
@@ -141,7 +142,7 @@ impl Identity {
     }
 }
 
-async fn whoami(call: Call, args: WhoamiArgs) -> laravel::Result<Identity> {
+async fn whoami(call: Call, args: WhoamiArgs) -> AppResult<Identity> {
     let mut identity = Identity::of(&call.caller);
     if args.include_tools == Some(true) {
         identity.available_tools = Some(

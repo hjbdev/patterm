@@ -30,16 +30,16 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
-use laravel::db;
-use laravel::time::Timestamp;
+use jiff::Timestamp;
 use patterm_protocol::notifications::{NotificationRecord, NotificationUrgency};
 use patterm_protocol::push::{PushSubscribe, PushSubscriptionSummary};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::database::APP;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::mcp::refused;
-use crate::secrets::Secrets;
 use crate::time::now_iso;
 use webpush::{MAX_PLAINTEXT, Vapid};
 
@@ -82,7 +82,7 @@ struct VapidFile {
     private_key: String,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Row {
     id: String,
     endpoint: String,
@@ -90,7 +90,7 @@ struct Row {
     auth: Vec<u8>,
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Summary {
     id: String,
     endpoint: String,
@@ -141,7 +141,7 @@ impl Push {
     }
 
     /// The public key browsers subscribe with.
-    pub fn public_key(&self) -> laravel::Result<String> {
+    pub fn public_key(&self) -> AppResult<String> {
         Ok(self.vapid()?.public_key().to_owned())
     }
 
@@ -149,8 +149,9 @@ impl Push {
     /// subscribed with that endpoint, keeping its ID.
     pub async fn subscribe(
         &self,
+        app: &App,
         input: PushSubscribe,
-    ) -> laravel::Result<PushSubscriptionSummary> {
+    ) -> AppResult<PushSubscriptionSummary> {
         let endpoint = input.endpoint;
         if endpoint.chars().count() > ENDPOINT_LIMIT {
             return Err(refused("endpoint is too long"));
@@ -170,83 +171,75 @@ impl Push {
                 "label is at most {LABEL_LIMIT} characters"
             )));
         }
-        let vault = laravel::resolve::<Secrets>().await?.vault();
+        let vault = app.secrets.vault();
         // The secret is sealed to the row's ID, so the ID is settled in the
         // same writer transaction that writes it.
-        db::transaction(async |_| {
-            let connection = db::connection(APP)?;
-            let existing: Option<String> = connection
-                .query("select id from push_subscriptions where endpoint = ?")
+        let mut tx = app.db.begin().await?;
+        let existing: Option<String> =
+            sqlx::query_scalar("select id from push_subscriptions where endpoint = ?")
                 .bind(&endpoint)
-                .scalar()
+                .fetch_optional(&mut *tx)
                 .await?;
-            let id = existing.unwrap_or_else(|| format!("push_{}", uuid::Uuid::new_v4()));
-            let sealed = vault
-                .seal_field(TABLE, &id, SEALED_COLUMN, &auth)
-                .map_err(|error| laravel::Error::msg(error.to_string()))?;
-            let row = connection
-                .query(
-                    "insert into push_subscriptions (id, endpoint, p256dh, auth, label, created_at)
-                     values (?, ?, ?, ?, ?, ?)
-                     on conflict(endpoint) do update set p256dh = excluded.p256dh,
-                         auth = excluded.auth, label = excluded.label, failure_count = 0
-                     returning id, endpoint, label, created_at, last_success_at, failure_count",
-                )
-                .bind(&id)
-                .bind(&endpoint)
-                .bind(&p256dh)
-                .bind(&sealed)
-                .bind(&label)
-                .bind(now_iso())
-                .update_returning_all_as::<Summary>()
-                .await?
-                .pop()
-                .ok_or_else(|| laravel::Error::msg("Subscription save returned no row"))?;
-            Ok(row.into())
-        })
-        .await
+        let id = existing.unwrap_or_else(|| format!("push_{}", uuid::Uuid::new_v4()));
+        let sealed = vault
+            .seal_field(TABLE, &id, SEALED_COLUMN, &auth)
+            .map_err(|error| AppError::msg(error.to_string()))?;
+        let row: Summary = sqlx::query_as(
+            "insert into push_subscriptions (id, endpoint, p256dh, auth, label, created_at)
+             values (?, ?, ?, ?, ?, ?)
+             on conflict(endpoint) do update set p256dh = excluded.p256dh,
+                 auth = excluded.auth, label = excluded.label, failure_count = 0
+             returning id, endpoint, label, created_at, last_success_at, failure_count",
+        )
+        .bind(&id)
+        .bind(&endpoint)
+        .bind(&p256dh)
+        .bind(&sealed)
+        .bind(&label)
+        .bind(now_iso())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::msg("Subscription save returned no row"))?;
+        tx.commit().await?;
+        Ok(row.into())
     }
 
     /// Removes a device by endpoint or ID.
-    pub async fn unsubscribe(&self, endpoint: &str) -> laravel::Result<bool> {
+    pub async fn unsubscribe(&self, db: &Database, endpoint: &str) -> AppResult<bool> {
         if endpoint.chars().count() > ENDPOINT_LIMIT {
             return Err(refused("endpoint is too long"));
         }
-        let removed = db::connection(APP)?
-            .query("delete from push_subscriptions where endpoint = ? or id = ?")
+        let removed = sqlx::query("delete from push_subscriptions where endpoint = ? or id = ?")
             .bind(endpoint)
             .bind(endpoint)
-            .statement()
+            .execute(db.write())
             .await?
             .rows_affected();
         Ok(removed > 0)
     }
 
-    pub async fn list(&self) -> laravel::Result<Vec<PushSubscriptionSummary>> {
-        Ok(db::connection(APP)?
-            .query(
-                "select id, endpoint, label, created_at, last_success_at, failure_count
-                 from push_subscriptions order by created_at",
-            )
-            .select_as::<Summary>()
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+    pub async fn list(&self, db: &Database) -> AppResult<Vec<PushSubscriptionSummary>> {
+        let rows: Vec<Summary> = sqlx::query_as(
+            "select id, endpoint, label, created_at, last_success_at, failure_count
+             from push_subscriptions order by created_at",
+        )
+        .fetch_all(db.read())
+        .await?;
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 
     /// Sends `notification` to every device. A slow endpoint needn't hold
     /// up delivery to the other devices.
-    pub async fn deliver(&self, notification: &NotificationRecord) -> laravel::Result<()> {
-        let rows = db::connection(APP)?
-            .query("select id, endpoint, p256dh, auth from push_subscriptions")
-            .select_as::<Row>()
-            .await?;
+    pub async fn deliver(&self, app: &App, notification: &NotificationRecord) -> AppResult<()> {
+        let rows: Vec<Row> =
+            sqlx::query_as("select id, endpoint, p256dh, auth from push_subscriptions")
+                .fetch_all(app.db.read())
+                .await?;
         if rows.is_empty() {
             return Ok(());
         }
         let vapid = self.vapid()?;
-        let vault = laravel::resolve::<Secrets>().await?.vault();
+        let vault = app.secrets.vault();
         // A newer notification for the same thread replaces one the device
         // hasn't received yet.
         let tag = notification
@@ -272,7 +265,7 @@ impl Push {
                         }
                     };
                     let outcome = self.send(vapid, &row, &auth, payload, urgency, topic).await;
-                    record(&row, outcome).await
+                    record(&app.db, &row, outcome).await
                 }
             })
             .buffer_unordered(CONCURRENT_SENDS)
@@ -342,7 +335,7 @@ impl Push {
     /// Loads `push-vapid.json`, making it on first use. A file that exists
     /// but doesn't read is refused rather than replaced, since replacing it
     /// would silently cut off every subscribed device.
-    fn vapid(&self) -> laravel::Result<Arc<Vapid>> {
+    fn vapid(&self) -> AppResult<Arc<Vapid>> {
         let mut loaded = self
             .vapid
             .lock()
@@ -352,7 +345,7 @@ impl Push {
         }
         let path = self.data_dir.join(KEYS_FILE);
         let unreadable = || {
-            laravel::Error::msg(format!(
+            AppError::msg(format!(
                 "Push keys in {KEYS_FILE} are unreadable; remove the file to generate new keys"
             ))
         };
@@ -364,7 +357,7 @@ impl Push {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let (public_key, private_key) =
-                    Vapid::generate().map_err(|error| laravel::Error::msg(error.to_string()))?;
+                    Vapid::generate().map_err(|error| AppError::msg(error.to_string()))?;
                 let json = serde_json::to_vec(&VapidFile {
                     public_key: public_key.clone(),
                     private_key: private_key.clone(),
@@ -377,7 +370,7 @@ impl Push {
                 file.write_all(&json)?;
                 file.sync_all()?;
                 Vapid::from_base64(&public_key, &private_key)
-                    .map_err(|error| laravel::Error::msg(error.to_string()))?
+                    .map_err(|error| AppError::msg(error.to_string()))?
             }
             Err(_) => return Err(unreadable()),
         };
@@ -397,26 +390,24 @@ enum Sent {
 
 /// The sealed auth changes on every subscription save. An older response
 /// must not remove or change a refreshed device.
-async fn record(row: &Row, sent: Sent) -> laravel::Result<()> {
+async fn record(db: &Database, row: &Row, sent: Sent) -> AppResult<()> {
     match sent {
         Sent::Delivered => {
-            db::connection(APP)?
-                .query(
-                    "update push_subscriptions set last_success_at = ?, failure_count = 0
-                     where id = ? and auth = ?",
-                )
-                .bind(now_iso())
-                .bind(&row.id)
-                .bind(&row.auth)
-                .statement()
-                .await?;
+            sqlx::query(
+                "update push_subscriptions set last_success_at = ?, failure_count = 0
+                 where id = ? and auth = ?",
+            )
+            .bind(now_iso())
+            .bind(&row.id)
+            .bind(&row.auth)
+            .execute(db.write())
+            .await?;
         }
         Sent::Gone => {
-            let removed = db::connection(APP)?
-                .query("delete from push_subscriptions where id = ? and auth = ?")
+            let removed = sqlx::query("delete from push_subscriptions where id = ? and auth = ?")
                 .bind(&row.id)
                 .bind(&row.auth)
-                .statement()
+                .execute(db.write())
                 .await?
                 .rows_affected();
             if removed > 0 {
@@ -425,36 +416,31 @@ async fn record(row: &Row, sent: Sent) -> laravel::Result<()> {
         }
         Sent::Failed(status) => {
             tracing::warn!(subscription = %row.id, status, "a push failed");
-            db::transaction(async |_| {
-                let connection = db::connection(APP)?;
-                connection
-                    .query(
-                        "update push_subscriptions set failure_count = failure_count + 1
-                         where id = ? and auth = ?",
-                    )
-                    .bind(&row.id)
-                    .bind(&row.auth)
-                    .statement()
-                    .await?;
-                connection
-                    .query(
-                        "delete from push_subscriptions where id = ? and auth = ? and failure_count >= ?",
-                    )
-                    .bind(&row.id)
-                    .bind(&row.auth)
-                    .bind(FAILURE_LIMIT)
-                    .statement()
-                    .await?;
-                Ok(())
-            })
+            let mut tx = db.begin().await?;
+            sqlx::query(
+                "update push_subscriptions set failure_count = failure_count + 1
+                 where id = ? and auth = ?",
+            )
+            .bind(&row.id)
+            .bind(&row.auth)
+            .execute(&mut *tx)
             .await?;
+            sqlx::query(
+                "delete from push_subscriptions where id = ? and auth = ? and failure_count >= ?",
+            )
+            .bind(&row.id)
+            .bind(&row.auth)
+            .bind(FAILURE_LIMIT)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
         }
     }
     Ok(())
 }
 
 /// The payload, its body shortened if it wouldn't fit in one push.
-fn payload(notification: &NotificationRecord, tag: &str) -> laravel::Result<Vec<u8>> {
+fn payload(notification: &NotificationRecord, tag: &str) -> AppResult<Vec<u8>> {
     let mut body = notification.body.clone();
     loop {
         let json = serde_json::to_vec(&Payload {
@@ -484,7 +470,7 @@ fn payload(notification: &NotificationRecord, tag: &str) -> laravel::Result<Vec<
 
 /// An endpoint on a known push service, over HTTPS on its default port
 /// and without credentials.
-fn check_endpoint(endpoint: &str) -> laravel::Result<url::Url> {
+fn check_endpoint(endpoint: &str) -> AppResult<url::Url> {
     let unsupported = || refused("Unsupported push service");
     let url = url::Url::parse(endpoint).map_err(|_| unsupported())?;
     let host = url

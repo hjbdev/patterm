@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use laravel::context::Context;
 use psychoscript::{
     Data, Failure, HostFunction, HostString, HostValue, Limits, Namespace, ProgramOptions,
     Resolved, Runtime, Translate, TranslateFunctions, TranslatePromises,
@@ -22,12 +21,14 @@ use tokio::sync::watch;
 use patterm_mcp_client::{ExternalImage, ExternalTool, Hub};
 use patterm_protocol::mcp_servers::McpToolPolicy;
 
-use super::external::service::External;
 use super::external::{servers, settings};
 use super::permissions::{self, PATTERM_SERVER, Policies};
 use super::registry::{Descriptor, Tool, refused};
 use super::schema::signature;
 use super::{Availability, Call, Caller, Tools};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 
 /// The harnesses that use Patterm's code mode; OpenCode has its own.
 pub const CODE_MODE_HARNESSES: [&str; 3] = ["claude", "codex", "agy"];
@@ -207,9 +208,9 @@ struct ExternalServer {
 }
 
 /// The servers code mode offers, with their namespaces, in name order.
-async fn external_servers() -> laravel::Result<Vec<ExternalServer>> {
+async fn external_servers(app: &App) -> AppResult<Vec<ExternalServer>> {
     let mut used = HashSet::from([PATTERM_SERVER.to_owned()]);
-    Ok(servers::for_code_mode()
+    Ok(servers::for_code_mode(app)
         .await?
         .into_iter()
         .map(|server| ExternalServer {
@@ -235,10 +236,10 @@ pub fn execute_description(_caller: Option<&Caller>) -> &'static str {
 }
 
 /// Refreshes `execute`'s namespace list after the servers change.
-pub async fn refresh_execute_description() -> laravel::Result<()> {
+pub async fn refresh_execute_description(app: &App) -> AppResult<()> {
     let mut namespaces = vec![PATTERM_SERVER.to_owned()];
     namespaces.extend(
-        external_servers()
+        external_servers(app)
             .await?
             .into_iter()
             .map(|server| server.namespace),
@@ -265,7 +266,7 @@ fn reachable<'a>(tools: &'a Tools, caller: &'a Caller) -> impl Iterator<Item = &
 }
 
 /// A listed tool by name, for `help`.
-fn listed_tool<'a>(tools: &'a Tools, name: &str) -> laravel::Result<&'a Tool> {
+fn listed_tool<'a>(tools: &'a Tools, name: &str) -> AppResult<&'a Tool> {
     tools
         .get(name)
         .filter(|tool| !tool.hidden)
@@ -291,7 +292,7 @@ pub fn help_direct(
     tool: Option<&str>,
     server: Option<&str>,
     query: Option<&str>,
-) -> laravel::Result<Value> {
+) -> AppResult<Value> {
     if server.is_some_and(|server| !server.eq_ignore_ascii_case(PATTERM_SERVER)) {
         return Err(refused(
             "Direct help only inspects Patterm tools; external MCP servers are managed natively in this harness.",
@@ -322,9 +323,9 @@ pub async fn help_code_mode(
     tool: Option<&str>,
     server: Option<&str>,
     query: Option<&str>,
-) -> laravel::Result<Value> {
-    let policies = Policies::load().await?;
-    let externals = external_servers().await?;
+) -> AppResult<Value> {
+    let policies = Policies::load(&call.app.db).await?;
+    let externals = external_servers(&call.app).await?;
     let find = |name: &str| {
         externals.iter().find(|entry| {
             entry.name.eq_ignore_ascii_case(name) || entry.namespace.eq_ignore_ascii_case(name)
@@ -345,12 +346,12 @@ pub async fn help_code_mode(
                 Ok(tool) => tool,
                 // Without a server, the tool may be an external one.
                 Err(error) if target_server.is_empty() => {
-                    let hub = External::resolve().await?.hub.clone();
+                    let hub = call.app.external.get()?.hub.clone();
                     for entry in &externals {
                         if let Ok(tools) = listed_tools(&hub, &entry.id).await
                             && let Some(found) = tools.iter().find(|tool| tool.name == target_tool)
                         {
-                            return describe_external(entry, found).await;
+                            return describe_external(&call.app.db, entry, found).await;
                         }
                     }
                     return Err(error);
@@ -372,7 +373,7 @@ pub async fn help_code_mode(
         }
         let entry = find(target_server)
             .ok_or_else(|| refused(format!("Unknown MCP server: {target_server}")))?;
-        let hub = External::resolve().await?.hub.clone();
+        let hub = call.app.external.get()?.hub.clone();
         let tools = hub
             .list_tools(&entry.id, false)
             .await
@@ -386,7 +387,7 @@ pub async fn help_code_mode(
                     entry.name
                 ))
             })?;
-        return describe_external(entry, found).await;
+        return describe_external(&call.app.db, entry, found).await;
     }
 
     let words = words(query);
@@ -404,7 +405,7 @@ pub async fn help_code_mode(
             )
         })
         .map(|tool| summary(tool, &call.caller, &policies))
-        .collect::<laravel::Result<_>>()?;
+        .collect::<AppResult<_>>()?;
     if let Some(server) = server {
         if server.eq_ignore_ascii_case(PATTERM_SERVER) {
             return Ok(
@@ -412,12 +413,12 @@ pub async fn help_code_mode(
             );
         }
         let entry = find(server).ok_or_else(|| refused(format!("Unknown MCP server: {server}")))?;
-        let hub = External::resolve().await?.hub.clone();
+        let hub = call.app.external.get()?.hub.clone();
         let tools = hub
             .list_tools(&entry.id, false)
             .await
             .map_err(client_refused)?;
-        let policies = servers::tool_policies(&entry.id).await?;
+        let policies = servers::tool_policies(&call.app.db, &entry.id).await?;
         let mut listed = Vec::new();
         for tool in tools.iter() {
             if matches(&entry.name, &entry.namespace, &tool.name, &tool.description) {
@@ -439,7 +440,7 @@ pub async fn help_code_mode(
         }
         return Ok(json!({ "namespaces": [namespace], "tools": tools }));
     }
-    let hub = External::resolve().await?.hub.clone();
+    let hub = call.app.external.get()?.hub.clone();
     if words.is_empty() {
         // A quick overview that doesn't wait on any server: cached counts,
         // so agents drill in with help({ server }) or search with a query.
@@ -471,7 +472,7 @@ pub async fn help_code_mode(
                     "tools_cached": found.len(),
                     "ok": true,
                 }));
-                let policies = servers::tool_policies(&entry.id).await?;
+                let policies = servers::tool_policies(&call.app.db, &entry.id).await?;
                 for tool in found.iter() {
                     if matches(&entry.name, &entry.namespace, &tool.name, &tool.description) {
                         tools.push(external_summary(entry, tool, &policies)?);
@@ -499,13 +500,17 @@ async fn listed_tools(hub: &Hub, server_id: &str) -> Result<Arc<Vec<ExternalTool
     }
 }
 
-fn client_refused(error: patterm_mcp_client::Error) -> laravel::Error {
+fn client_refused(error: patterm_mcp_client::Error) -> AppError {
     refused(error.to_string())
 }
 
 /// An external tool's policy: the owner's rule, else its default.
-async fn external_policy(server_id: &str, tool: &ExternalTool) -> laravel::Result<McpToolPolicy> {
-    Ok(servers::tool_policy(server_id, &tool.name)
+async fn external_policy(
+    db: &Database,
+    server_id: &str,
+    tool: &ExternalTool,
+) -> AppResult<McpToolPolicy> {
+    Ok(servers::tool_policy(db, server_id, &tool.name)
         .await?
         .unwrap_or_else(|| settings::default_policy(tool.annotations.as_ref())))
 }
@@ -526,7 +531,7 @@ fn external_summary(
     entry: &ExternalServer,
     tool: &ExternalTool,
     policies: &BTreeMap<String, McpToolPolicy>,
-) -> laravel::Result<Value> {
+) -> AppResult<Value> {
     let mut summary = json!({
         "server": entry.name,
         "namespace": entry.namespace,
@@ -541,7 +546,11 @@ fn external_summary(
     Ok(summary)
 }
 
-async fn describe_external(entry: &ExternalServer, tool: &ExternalTool) -> laravel::Result<Value> {
+async fn describe_external(
+    db: &Database,
+    entry: &ExternalServer,
+    tool: &ExternalTool,
+) -> AppResult<Value> {
     let mut described = json!({
         "server": entry.name,
         "namespace": entry.namespace,
@@ -553,7 +562,7 @@ async fn describe_external(entry: &ExternalServer, tool: &ExternalTool) -> larav
     if let Some(annotations) = &tool.annotations {
         described["annotations"] = serde_json::to_value(annotations)?;
     }
-    described["policy"] = serde_json::to_value(external_policy(&entry.id, tool).await?)?;
+    described["policy"] = serde_json::to_value(external_policy(db, &entry.id, tool).await?)?;
     Ok(described)
 }
 
@@ -566,14 +575,14 @@ fn words(query: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-fn descriptor_object(descriptor: Descriptor) -> laravel::Result<Map<String, Value>> {
+fn descriptor_object(descriptor: Descriptor) -> AppResult<Map<String, Value>> {
     match serde_json::to_value(descriptor)? {
         Value::Object(fields) => Ok(fields),
-        _ => Err(laravel::Error::msg("a tool descriptor is a JSON object")),
+        _ => Err(AppError::msg("a tool descriptor is a JSON object")),
     }
 }
 
-fn summary(tool: &Tool, caller: &Caller, policies: &Policies) -> laravel::Result<Value> {
+fn summary(tool: &Tool, caller: &Caller, policies: &Policies) -> AppResult<Value> {
     let descriptor = tool.descriptor(Some(caller));
     Ok(json!({
         "server": PATTERM_SERVER,
@@ -657,19 +666,18 @@ pub async fn execute(
     call: Call,
     code: &str,
     timeout_seconds: u32,
-) -> laravel::Result<Box<RawValue>> {
+) -> AppResult<Box<RawValue>> {
     let timeout_seconds = timeout_seconds.clamp(1, MAX_TIMEOUT_SECONDS);
     let names: Vec<&'static str> = reachable(&call.tools, &call.caller)
         .map(|tool| tool.name)
         .collect();
     let trace: Trace = Arc::default();
-    let context = Context::current()
-        .ok_or_else(|| laravel::Error::msg("execute runs in the application's context"))?;
+    let app = Arc::clone(&call.app);
     let deadline = Arc::new(Deadline::new(Duration::from_secs(u64::from(
         timeout_seconds,
     ))));
     let images: Images = Arc::default();
-    let externals = external_servers().await?;
+    let externals = external_servers(&app).await?;
     let process_id = call.caller.process_id.clone();
     let mut globals = vec![(
         PATTERM_SERVER.to_owned(),
@@ -678,21 +686,20 @@ pub async fn execute(
             names,
             Arc::clone(&trace),
             Arc::clone(&images),
-            context.clone(),
             Arc::clone(&deadline),
         ),
     )];
     if !externals.is_empty() {
-        let hub = External::resolve().await?.hub.clone();
+        let hub = app.external.get()?.hub.clone();
         for entry in externals {
             globals.push((
                 entry.namespace.clone(),
                 external_namespace(
+                    Arc::clone(&app),
                     entry,
                     hub.clone(),
                     Arc::clone(&trace),
                     Arc::clone(&images),
-                    context.clone(),
                     ExternalCaller {
                         process_id: process_id.clone(),
                         deadline: Arc::clone(&deadline),
@@ -806,7 +813,6 @@ fn patterm_namespace(
     names: Vec<&'static str>,
     trace: Trace,
     images: Images,
-    context: Context,
     deadline: Arc<Deadline>,
 ) -> Namespace {
     let listed = names.clone();
@@ -839,24 +845,20 @@ fn patterm_namespace(
                         .suggestions(suggestions(first, &names)),
                 );
             };
-            let (call, trace, images, context, deadline) = (
+            let (call, trace, images, deadline) = (
                 call.clone(),
                 Arc::clone(&trace),
                 Arc::clone(&images),
-                context.clone(),
                 Arc::clone(&deadline),
             );
             HostFunction::new_async(move |args, _| {
-                let (call, trace, images, context, deadline) = (
+                let (call, trace, images, deadline) = (
                     call.clone(),
                     Arc::clone(&trace),
                     Arc::clone(&images),
-                    context.clone(),
                     Arc::clone(&deadline),
                 );
-                context.scope(
-                    async move { run_tool(call, name, args, trace, images, &deadline).await },
-                )
+                async move { run_tool(call, name, args, trace, images, &deadline).await }
             })
             .into()
         },
@@ -899,11 +901,11 @@ fn arguments(args: &[HostValue], label: &str) -> Result<Map<String, Value>, Host
 /// An external server's global: its tools by name, as last listed, each
 /// resolved when the program calls it.
 fn external_namespace(
+    app: App,
     entry: ExternalServer,
     hub: Hub,
     trace: Trace,
     images: Images,
-    context: Context,
     caller: ExternalCaller,
 ) -> Namespace {
     let (keys_hub, keys_id) = (hub.clone(), entry.id.clone());
@@ -940,16 +942,17 @@ fn external_namespace(
                 );
             }
             let tool = segments[0].clone();
-            let (entry, hub, trace, images, context, caller) = (
+            let (app, entry, hub, trace, images, caller) = (
+                Arc::clone(&app),
                 entry.clone(),
                 hub.clone(),
                 Arc::clone(&trace),
                 Arc::clone(&images),
-                context.clone(),
                 caller.clone(),
             );
             HostFunction::new_async(move |args, _| {
-                let (entry, hub, trace, images, tool, caller) = (
+                let (app, entry, hub, trace, images, tool, caller) = (
+                    Arc::clone(&app),
                     entry.clone(),
                     hub.clone(),
                     Arc::clone(&trace),
@@ -957,9 +960,9 @@ fn external_namespace(
                     tool.clone(),
                     caller.clone(),
                 );
-                context.clone().scope(async move {
-                    run_external(&entry, &hub, &tool, args, trace, images, &caller).await
-                })
+                async move {
+                    run_external(&app, &entry, &hub, &tool, args, trace, images, &caller).await
+                }
             })
             .into()
         },
@@ -975,7 +978,9 @@ struct ExternalCaller {
 
 /// One call to an external server: checked against the owner's policy,
 /// then sent on the server's shared connection.
+#[allow(clippy::too_many_arguments)]
 async fn run_external(
+    app: &App,
     entry: &ExternalServer,
     hub: &Hub,
     tool: &str,
@@ -996,7 +1001,7 @@ async fn run_external(
             return Err(Failure::new("UnknownTool", format!("Unknown tool {label}"))
                 .suggestions(suggestions(tool, &prepared.available)));
         };
-        let policy = external_policy(&entry.id, &descriptor)
+        let policy = external_policy(&app.db, &entry.id, &descriptor)
             .await
             .map_err(|error| Failure::new("ToolError", shown(error)))?;
         let name = &entry.name;
@@ -1035,10 +1040,8 @@ async fn run_external(
                     description: &descriptor.description,
                     hint,
                 };
-                laravel::resolve::<permissions::Approvals>()
-                    .await
-                    .map_err(|error| Failure::new("ToolError", shown(error)))?
-                    .ask_external(process_id, &ask, &Value::Object(args.clone()), &caller.deadline)
+                app.approvals
+                    .ask_external(app, process_id, &ask, &Value::Object(args.clone()), &caller.deadline)
                     .await
                     .map_err(|denied| Failure::new("PermissionDenied", denied))?;
                 // The idle reaper may have closed the connection while the
@@ -1102,10 +1105,16 @@ async fn run_tool(
             .tools
             .public(name, &call.caller)
             .map_err(|error| ("ToolError", shown(error)))?;
-        permissions::authorize(tool, &args, call.caller.process_id.as_deref(), deadline)
-            .await
-            .map_err(|error| ("ToolError", shown(error)))?
-            .map_err(|denied| ("PermissionDenied", denied))?;
+        permissions::authorize(
+            &call.app,
+            tool,
+            &args,
+            call.caller.process_id.as_deref(),
+            deadline,
+        )
+        .await
+        .map_err(|error| ("ToolError", shown(error)))?
+        .map_err(|denied| ("PermissionDenied", denied))?;
         let result = call
             .tools
             .call_public(name, args, call.clone())
@@ -1192,11 +1201,11 @@ fn take_images(reply: &mut Value, images: &Images) {
 
 /// What a program sees of a failed call: the message of one it caused, or
 /// "Server Error" for a fault, which is reported.
-fn shown(error: laravel::Error) -> String {
-    if error.status().is_client_error() {
-        error.to_string()
+fn shown(error: AppError) -> String {
+    if error.status_code().is_client_error() {
+        error.client_message()
     } else {
-        laravel::report(error);
+        tracing::error!(%error, "code mode MCP call failed");
         "Server Error".to_owned()
     }
 }

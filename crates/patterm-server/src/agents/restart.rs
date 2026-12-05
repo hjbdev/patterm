@@ -13,21 +13,19 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use laravel::db;
-use laravel::http::StatusCode;
+use axum::http::StatusCode;
 use patterm_protocol::agents::{
     AgentRestartSkipped, AgentRestarted, AgentRestartedEntry, AgentsRestarted,
 };
 use patterm_protocol::harnesses::{AgentCapabilities, HarnessId};
 
-use super::Agents;
 use super::launch::Resume;
 use super::start::{self, Request};
-use crate::database::{APP, APP_READ};
-use crate::terminals::Terminals;
-use crate::timers::Timers;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 
 const WORKING: &str = "This agent is working, and restarting would stop its turn. Wait for it to finish or stop the response first.";
 
@@ -37,7 +35,7 @@ pub struct Restarts {
     restarting: Mutex<HashSet<String>>,
 }
 
-#[derive(Clone, Debug, db::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 struct Source {
     session_id: String,
     project_id: String,
@@ -69,42 +67,41 @@ impl Restarts {
     /// Restarts one agent in `project_id`.
     pub async fn restart(
         &self,
-        terminals: &Terminals,
+        app: &App,
         process_id: &str,
         project_id: &str,
         force: bool,
-    ) -> laravel::Result<AgentRestarted> {
+    ) -> AppResult<AgentRestarted> {
         if !lock(&self.restarting).insert(process_id.to_owned()) {
             return Err(refused("This agent is already restarting"));
         }
-        let restarted = restart(terminals, process_id, project_id, force).await;
+        let restarted = restart(app, process_id, project_id, force).await;
         lock(&self.restarting).remove(process_id);
         restarted
     }
 
     /// Restarts every idle top-level Integrated agent, one at a time.
     /// Working agents keep running, so no turn is cut short.
-    pub async fn restart_all(&self, terminals: &Terminals) -> laravel::Result<AgentsRestarted> {
-        #[derive(db::FromRow)]
+    pub async fn restart_all(&self, app: &App) -> AppResult<AgentsRestarted> {
+        #[derive(sqlx::FromRow)]
         struct Row {
             process_id: String,
             project_id: String,
             name: String,
         }
-        let rows = db::connection(APP_READ)?
-            .query(
-                "select processes.id as process_id, sessions.project_id, processes.name
-                 from sessions join processes on processes.id = sessions.process_id
-                 where sessions.exited_at is null and processes.status = 'running'
-                   and sessions.session_role = 'orchestrator'
-                 order by sessions.started_at",
-            )
-            .select_as::<Row>()
-            .await?;
+        let rows = sqlx::query_as::<_, Row>(
+            "select processes.id as process_id, sessions.project_id, processes.name
+             from sessions join processes on processes.id = sessions.process_id
+             where sessions.exited_at is null and processes.status = 'running'
+               and sessions.session_role = 'orchestrator'
+             order by sessions.started_at",
+        )
+        .fetch_all(app.db.read())
+        .await?;
         let mut result = AgentsRestarted::default();
         for row in rows {
             match self
-                .restart(terminals, &row.process_id, &row.project_id, false)
+                .restart(app, &row.process_id, &row.project_id, false)
                 .await
             {
                 Ok(launched) => result.restarted.push(AgentRestartedEntry {
@@ -131,33 +128,33 @@ impl Restarts {
 }
 
 async fn restart(
-    terminals: &Terminals,
+    app: &App,
     process_id: &str,
     project_id: &str,
     force: bool,
-) -> laravel::Result<AgentRestarted> {
-    let source = source_row(process_id, project_id).await?.ok_or_else(|| {
-        refused(format!(
-            "This agent is not a restartable Integrated agent: {process_id}"
-        ))
-    })?;
+) -> AppResult<AgentRestarted> {
+    let source = source_row(&app.db, process_id, project_id)
+        .await?
+        .ok_or_else(|| {
+            refused(format!(
+                "This agent is not a restartable Integrated agent: {process_id}"
+            ))
+        })?;
     if let Some(refusal) = refusal(&source) {
         return Err(refused(refusal));
     }
     if !force && working(&source) {
         return Err(refused(WORKING));
     }
-    let timers = laravel::resolve::<Timers>().await?;
     // Its timers wait until the new process owns them, so none fires into
     // the gap. If the resume fails they resume on the stopped agent, as
     // after any stop.
-    let held = timers.hold_owner(process_id).await?;
-    let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
+    let held = app.timers.hold_owner(process_id).await?;
     let outcome = async {
         // Read before the stop, while the agent can still report them.
         let settings = async {
             if source.status == "running" {
-                live_settings(&agents, process_id, &source.harness).await
+                live_settings(app, process_id, &source.harness).await
             } else {
                 LiveSettings::default()
             }
@@ -165,14 +162,14 @@ async fn restart(
         // An unreadable location leaves the launch's own directory check
         // to decide.
         let location = async {
-            super::opencode::session_directory(process_id)
+            super::opencode::session_directory(app, process_id)
                 .await
                 .ok()
                 .flatten()
         };
         let (live, located) = tokio::join!(settings, location);
         // A prompt can start a turn during the read.
-        let current = source_row(process_id, project_id).await?;
+        let current = source_row(&app.db, process_id, project_id).await?;
         match &current {
             None => return Err(refused("This agent was closed while restarting")),
             Some(current) if !force && working(current) => return Err(refused(WORKING)),
@@ -180,39 +177,42 @@ async fn restart(
         }
         // Checked before the stop: a resume that can't work mustn't end
         // the agent.
-        let (cwd, worktree_id) = launch_target(&source, located.as_deref()).await?;
+        let (cwd, worktree_id) = launch_target(&app.db, &source, located.as_deref()).await?;
         let resumed = async {
             // The native conversation can only be open in one process, so a
             // running one stops before the new one resumes it.
             if source.status == "running" {
-                crate::processes::stop(terminals, process_id).await?;
+                crate::processes::stop(app, process_id).await?;
             }
             let restore_saved_settings = live.model.is_none() && live.reasoning.is_none();
-            start::start(Request {
-                harness: HarnessId::parse(&source.harness),
-                preset: None,
-                model: live.model.unwrap_or(source.model.clone()),
-                reasoning: live.reasoning.unwrap_or(source.reasoning.clone()),
-                service_tier: live.service_tier.unwrap_or(source.service_tier.clone()),
-                project_id: source.project_id.clone(),
-                worktree_id,
-                cwd,
-                actor_id: Some("user".to_owned()),
-                parent_process_id: None,
-                session_role: "orchestrator".to_owned(),
-                bot_id: None,
-                // Only a chosen name is passed on; an unnamed agent keeps
-                // its generated or native title.
-                name: source.display_name.clone(),
-                initial_prompt: None,
-                initial_attachments: Vec::new(),
-                resume: Some(Resume {
-                    resume_id: source.resume_id.clone().unwrap_or_default(),
-                    source_session_id: Some(source.session_id.clone()),
-                    reconnect_mcp: true,
-                    restore_saved_settings,
-                }),
-            })
+            start::start(
+                app,
+                Request {
+                    harness: HarnessId::parse(&source.harness),
+                    preset: None,
+                    model: live.model.unwrap_or(source.model.clone()),
+                    reasoning: live.reasoning.unwrap_or(source.reasoning.clone()),
+                    service_tier: live.service_tier.unwrap_or(source.service_tier.clone()),
+                    project_id: source.project_id.clone(),
+                    worktree_id,
+                    cwd,
+                    actor_id: Some("user".to_owned()),
+                    parent_process_id: None,
+                    session_role: "orchestrator".to_owned(),
+                    bot_id: None,
+                    // Only a chosen name is passed on; an unnamed agent keeps
+                    // its generated or native title.
+                    name: source.display_name.clone(),
+                    initial_prompt: None,
+                    initial_attachments: Vec::new(),
+                    resume: Some(Resume {
+                        resume_id: source.resume_id.clone().unwrap_or_default(),
+                        source_session_id: Some(source.session_id.clone()),
+                        reconnect_mcp: true,
+                        restore_saved_settings,
+                    }),
+                },
+            )
             .await
         }
         .await;
@@ -227,52 +227,54 @@ async fn restart(
     let launched = match outcome {
         Ok(launched) => launched,
         Err(error) => {
-            timers.release(&held).await?;
+            app.timers.release(&held).await?;
             return Err(error);
         }
     };
-    let transferred = db::connection(APP)?
-        .transaction(async |tx| {
-            crate::processes::refuse_closed_parent(tx, &launched.process_id).await?;
-            tx.query("update processes set parent_process_id = ? where parent_process_id = ?")
-                .bind(&launched.process_id)
-                .bind(process_id)
-                .statement()
+    let transferred: AppResult<()> = async {
+        let mut tx = app.db.begin().await?;
+        crate::processes::refuse_closed_parent(&mut tx, &launched.process_id).await?;
+        sqlx::query("update processes set parent_process_id = ? where parent_process_id = ?")
+            .bind(&launched.process_id)
+            .bind(process_id)
+            .execute(&mut *tx)
+            .await?;
+        if source.title_set_by_user != 0 {
+            sqlx::query("update sessions set title_set_by_user = 1 where id = ?")
+                .bind(&launched.session_id)
+                .execute(&mut *tx)
                 .await?;
-            if source.title_set_by_user != 0 {
-                tx.query("update sessions set title_set_by_user = 1 where id = ?")
-                    .bind(&launched.session_id)
-                    .statement()
-                    .await?;
-            }
-            // The resumed CLI may not report its title again until the next
-            // turn.
-            if let Some(title) = &source.last_title {
-                tx.query("update sessions set last_title = ? where id = ?")
-                    .bind(title)
-                    .bind(&launched.session_id)
-                    .statement()
-                    .await?;
-            }
-            Ok(())
-        })
-        .await;
+        }
+        // The resumed CLI may not report its title again until the next
+        // turn.
+        if let Some(title) = &source.last_title {
+            sqlx::query("update sessions set last_title = ? where id = ?")
+                .bind(title)
+                .bind(&launched.session_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
     if let Err(error) = transferred {
-        timers.release(&held).await?;
+        app.timers.release(&held).await?;
         return Err(error);
     }
-    crate::search::reindex_session(&launched.session_id).await;
-    timers
+    crate::search::reindex_session(&app.db, &launched.session_id).await;
+    app.timers
         .transfer_owner(
+            app,
             &[process_id.to_owned()],
             &launched.process_id,
             &launched.session_id,
         )
         .await?;
-    timers.release(&held).await?;
+    app.timers.release(&held).await?;
     // Its subagents now belong to the new process, so closing stops
     // nothing else.
-    crate::processes::close(terminals, process_id).await?;
+    crate::processes::close(app, process_id).await?;
     Ok(AgentRestarted {
         session_id: launched.session_id,
         process_id: launched.process_id,
@@ -282,23 +284,26 @@ async fn restart(
     })
 }
 
-async fn source_row(process_id: &str, project_id: &str) -> laravel::Result<Option<Source>> {
-    db::connection(APP_READ)?
-        .query(
-            "select sessions.id as session_id, sessions.project_id, sessions.harness,
-               sessions.model, sessions.reasoning, sessions.service_tier, sessions.cwd,
-               sessions.worktree_id, sessions.resume_id, sessions.session_role,
-               sessions.title_set_by_user, sessions.display_name, sessions.last_title,
-               processes.activity, processes.status
-             from sessions join processes on processes.id = sessions.process_id
-             where sessions.process_id = ? and sessions.project_id = ?
-               and processes.status != 'closed'
-             order by sessions.started_at desc limit 1",
-        )
-        .bind(process_id)
-        .bind(project_id)
-        .select_one_as::<Source>()
-        .await
+async fn source_row(
+    db: &Database,
+    process_id: &str,
+    project_id: &str,
+) -> AppResult<Option<Source>> {
+    Ok(sqlx::query_as::<_, Source>(
+        "select sessions.id as session_id, sessions.project_id, sessions.harness,
+           sessions.model, sessions.reasoning, sessions.service_tier, sessions.cwd,
+           sessions.worktree_id, sessions.resume_id, sessions.session_role,
+           sessions.title_set_by_user, sessions.display_name, sessions.last_title,
+           processes.activity, processes.status
+         from sessions join processes on processes.id = sessions.process_id
+         where sessions.process_id = ? and sessions.project_id = ?
+           and processes.status != 'closed'
+         order by sessions.started_at desc limit 1",
+    )
+    .bind(process_id)
+    .bind(project_id)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 /// Subagents are watched by their parent's timers, and the assistant and
@@ -329,8 +334,8 @@ fn working(source: &Source) -> bool {
 }
 
 /// The model, effort and speed the agent's controls show now.
-async fn live_settings(agents: &Arc<Agents>, process_id: &str, harness: &str) -> LiveSettings {
-    let Ok(subscribed) = agents.snapshot(process_id).await else {
+async fn live_settings(app: &App, process_id: &str, harness: &str) -> LiveSettings {
+    let Ok(subscribed) = app.agents.snapshot(app, process_id).await else {
         return LiveSettings::default();
     };
     let selectors = &subscribed.snapshot.controls.selectors;
@@ -363,11 +368,12 @@ async fn live_settings(agents: &Arc<Agents>, process_id: &str, harness: &str) ->
 /// in its new directory. One that is gone or outside the project is
 /// refused, before a running agent stops.
 async fn launch_target(
+    db: &Database,
     source: &Source,
     located: Option<&str>,
-) -> laravel::Result<(Option<String>, Option<String>)> {
+) -> AppResult<(Option<String>, Option<String>)> {
     let Some(located) = located else {
-        return unchanged_target(source).await;
+        return unchanged_target(db, source).await;
     };
     let directory = Path::new(located);
     let moved = source
@@ -385,22 +391,26 @@ async fn launch_target(
         )));
     }
     if !moved {
-        return unchanged_target(source).await;
+        return unchanged_target(db, source).await;
     }
-    if !within_project(&source.project_id, directory).await? {
+    if !within_project(db, &source.project_id, directory).await? {
         return Err(refused(format!(
             "This agent's session moved to {located}, outside this project, so it was not restarted.{kept}"
         )));
     }
-    let worktree = project_worktree_at(&source.project_id, directory).await?;
+    let worktree = project_worktree_at(db, &source.project_id, directory).await?;
     Ok((Some(located.to_owned()), worktree))
 }
 
 /// The launch's own directory, while it exists, with the worktree it lies
 /// in; otherwise its recorded worktree, while that exists.
-async fn unchanged_target(source: &Source) -> laravel::Result<(Option<String>, Option<String>)> {
+async fn unchanged_target(
+    db: &Database,
+    source: &Source,
+) -> AppResult<(Option<String>, Option<String>)> {
     if let Some(cwd) = source.cwd.as_deref().filter(|cwd| Path::new(cwd).is_dir()) {
         let worktree = worktree_for_directory(
+            db,
             &source.project_id,
             source.worktree_id.as_deref(),
             Path::new(cwd),
@@ -408,40 +418,44 @@ async fn unchanged_target(source: &Source) -> laravel::Result<(Option<String>, O
         .await?;
         return Ok((Some(cwd.to_owned()), worktree));
     }
-    let live = live_worktree(source.worktree_id.as_deref(), &source.project_id).await?;
+    let live = live_worktree(db, source.worktree_id.as_deref(), &source.project_id).await?;
     Ok((None, live.and(source.worktree_id.clone())))
 }
 
 /// The recorded worktree's directory while it is still the project's and on
 /// disk.
 pub(super) async fn live_worktree(
+    db: &Database,
     worktree_id: Option<&str>,
     project_id: &str,
-) -> laravel::Result<Option<String>> {
+) -> AppResult<Option<String>> {
     let Some(worktree_id) = worktree_id else {
         return Ok(None);
     };
-    let path: Option<String> = db::connection(APP_READ)?
-        .query("select worktree_path from worktrees where id = ? and project_id = ?")
-        .bind(worktree_id)
-        .bind(project_id)
-        .scalar()
-        .await?;
+    let path: Option<String> =
+        sqlx::query_scalar("select worktree_path from worktrees where id = ? and project_id = ?")
+            .bind(worktree_id)
+            .bind(project_id)
+            .fetch_optional(db.read())
+            .await?;
     Ok(path.filter(|path| Path::new(path).is_dir()))
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct WorktreeRow {
     id: String,
     worktree_path: String,
 }
 
-async fn project_worktrees(project_id: &str) -> laravel::Result<Vec<WorktreeRow>> {
-    db::connection(APP_READ)?
-        .query("select id, worktree_path from worktrees where project_id = ?")
+async fn project_worktrees(db: &Database, project_id: &str) -> AppResult<Vec<WorktreeRow>> {
+    Ok(
+        sqlx::query_as::<_, WorktreeRow>(
+            "select id, worktree_path from worktrees where project_id = ?",
+        )
         .bind(project_id)
-        .select_as::<WorktreeRow>()
-        .await
+        .fetch_all(db.read())
+        .await?,
+    )
 }
 
 /// How deep `root` is when it is a live directory containing `target`.
@@ -467,11 +481,12 @@ fn innermost(rows: &[WorktreeRow], target: &Path) -> Option<String> {
 }
 
 async fn project_worktree_at(
+    db: &Database,
     project_id: &str,
     directory: &Path,
-) -> laravel::Result<Option<String>> {
+) -> AppResult<Option<String>> {
     Ok(innermost(
-        &project_worktrees(project_id).await?,
+        &project_worktrees(db, project_id).await?,
         &real(directory),
     ))
 }
@@ -479,11 +494,12 @@ async fn project_worktree_at(
 /// The recorded worktree when the directory still lies in it, otherwise
 /// the innermost live registered worktree it lies in.
 pub(super) async fn worktree_for_directory(
+    db: &Database,
     project_id: &str,
     worktree_id: Option<&str>,
     directory: &Path,
-) -> laravel::Result<Option<String>> {
-    let rows = project_worktrees(project_id).await?;
+) -> AppResult<Option<String>> {
+    let rows = project_worktrees(db, project_id).await?;
     let target = real(directory);
     if let Some(recorded) = worktree_id.and_then(|id| rows.iter().find(|row| row.id == id))
         && containing_depth(&recorded.worktree_path, &target).is_some()
@@ -495,16 +511,19 @@ pub(super) async fn worktree_for_directory(
 
 /// True when the directory lies in the project or one of its registered
 /// worktrees once symlinks are resolved, so a link can't lead outside.
-async fn within_project(project_id: &str, directory: &Path) -> laravel::Result<bool> {
+async fn within_project(
+    db: &Database,
+    project_id: &str,
+    directory: &Path,
+) -> AppResult<bool> {
     let Ok(target) = directory.canonicalize() else {
         return Ok(false);
     };
-    let project: Option<String> = db::connection(APP_READ)?
-        .query("select path from projects where id = ?")
+    let project: Option<String> = sqlx::query_scalar("select path from projects where id = ?")
         .bind(project_id)
-        .scalar()
+        .fetch_optional(db.read())
         .await?;
-    let worktrees = project_worktrees(project_id).await?;
+    let worktrees = project_worktrees(db, project_id).await?;
     Ok(project
         .iter()
         .chain(worktrees.iter().map(|row| &row.worktree_path))
@@ -516,12 +535,12 @@ fn real(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn message(error: &laravel::Error) -> String {
+fn message(error: &AppError) -> String {
     error.to_string()
 }
 
-fn refused(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::CONFLICT, message.into())
+fn refused(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::CONFLICT, message.into())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

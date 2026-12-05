@@ -16,32 +16,20 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::serve::ListenerExt as _;
-use laravel::Application;
-use laravel::foundation::LogGuard;
 use patterm_server::access::ServerAccess;
 use patterm_server::agents::Agents;
+use patterm_server::app::{App, AppOverrides, AppState, init_logging};
 use patterm_server::config::ServerConfig;
-use patterm_server::harness::Harnesses;
-use patterm_server::harnesses::models::ModelCatalog;
-use patterm_server::history::HistoryService;
-use patterm_server::hosts::Supervisor;
-use patterm_server::lifecycle::Lifecycle;
-use patterm_server::mcp::external::service::External;
-use patterm_server::mcp::{self, McpSocket, Tools};
+use patterm_server::mcp::McpSocket;
 use patterm_server::peer::CheckedListener;
 use patterm_server::remote::{self, Plan, RemoteStatus, Tailscale};
-use patterm_server::runtime_lock::RuntimeLock;
-use patterm_server::secrets::{self, Secrets, proxy::Proxy};
-use patterm_server::socket::Sockets;
-
-use patterm_server::bots::Bots;
-use patterm_server::browser::Browsers;
-use patterm_server::pairing::Peers;
 use patterm_server::routines::Routines;
-use patterm_server::terminals::{self, Terminals, frames};
+use patterm_server::runtime_lock::RuntimeLock;
+use patterm_server::secrets::{self, proxy::Proxy};
+use patterm_server::snooze::ProjectSnoozes;
+use patterm_server::terminals::{self, frames};
 use patterm_server::timers::Timers;
-use patterm_server::updates::Updates;
-use patterm_server::{backup, configure, database, processes, projects, search};
+use patterm_server::{backup, browser, database, processes, projects, relay, search};
 
 /// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
 const RESTART_EXIT_CODE: u8 = 75;
@@ -348,15 +336,7 @@ fn hash_regular_file(path: &std::path::Path) -> anyhow::Result<String> {
 ///
 /// To serve, the Remote access setting is planned once the lock is held,
 /// since the installer writes it under the lock.
-async fn start(
-    serving: bool,
-) -> anyhow::Result<(
-    ServerConfig,
-    RuntimeLock,
-    Application,
-    LogGuard,
-    Option<Plan>,
-)> {
+async fn start(serving: bool) -> anyhow::Result<(ServerConfig, RuntimeLock, App, Option<Plan>)> {
     let mut config = ServerConfig::from_process()?;
     // The service installer writes server-access.json under this lock.
     let lock = RuntimeLock::acquire(&config.data_dir).await?;
@@ -375,199 +355,124 @@ async fn start(
     } else {
         None
     };
-    let migrations = database::migrations();
-    backup::before_migrations(&config.data_dir, &migrations).await?;
-    let mut builder = configure(config.clone(), access);
-    if let Some(plan) = &plan {
-        let status = RemoteStatus::new(plan.mode, plan.origin.clone(), plan.warnings.clone());
-        builder = builder.with_services(move |app| {
-            app.instance(status);
-        });
-    }
-    let application = builder.create();
-    let logging = application
-        .init_logging()
-        .context("Laravel's logger could not start")?;
-    application
-        .boot()
+    backup::before_migrations(&config.data_dir).await?;
+    init_logging().map_err(|error| anyhow::anyhow!("the logger could not start: {error}"))?;
+    let overrides = AppOverrides {
+        remote_status: plan
+            .as_ref()
+            .map(|plan| RemoteStatus::new(plan.mode, plan.origin.clone(), plan.warnings.clone())),
+        ..Default::default()
+    };
+    let app = AppState::build(config.clone(), access, overrides)
         .await
-        .map_err(failed("Laravel could not boot"))?;
-    let ran = application
-        .scope(async || database::migrate(&migrations).await)
+        .context("opening app.db failed")?;
+    let ran = app
+        .db
+        .migrate()
         .await
-        .map_err(failed("migrating app.db failed"))?;
+        .context("migrating app.db failed")?;
     if ran > 0 {
         tracing::info!(migrations = ran, "migrated app.db");
     }
-    Ok((config, lock, application, logging, plan))
+    Ok((config, lock, app, plan))
 }
 
 async fn serve() -> anyhow::Result<u8> {
-    let (config, lock, application, _logging, plan) = start(true).await?;
+    let (config, lock, app, plan) = start(true).await?;
     for warning in plan.iter().flat_map(|plan| &plan.warnings) {
         tracing::warn!("{warning}");
     }
-    application
-        .scope(async || projects::ensure_personal_project(&config.data_dir).await)
+    projects::ensure_personal_project(&app.db, &config.data_dir)
         .await
-        .map_err(failed("the Personal project could not be set up"))?;
-    let pruned = application
-        .scope(async || patterm_server::notifications::prune().await)
+        .context("the Personal project could not be set up")?;
+    let pruned = patterm_server::notifications::prune(&app.db)
         .await
-        .map_err(failed("old notifications could not be pruned"))?;
+        .context("old notifications could not be pruned")?;
     if pruned > 0 {
         tracing::info!(notifications = pruned, "pruned old notifications");
     }
-    let rebuilt = application
-        .scope(async || search::ensure_index().await)
+    let rebuilt = search::ensure_index(&app.db)
         .await
-        .map_err(failed("the search index could not be built"))?;
+        .context("the search index could not be built")?;
     if rebuilt {
         tracing::info!("rebuilt the app search index");
     }
     // Tool listings read the figures switch without the database.
-    application
-        .scope(async || patterm_server::figures::enabled().await)
+    patterm_server::figures::enabled(&app.db)
         .await
-        .map_err(failed("the figures setting could not be read"))?;
-    let figures = application
-        .resolve::<patterm_server::figures::Figures>()
-        .await;
-    tokio::spawn(async move { figures.videos.prune().await });
-    let lifecycle = application.resolve::<Lifecycle>().await;
-    let sockets = application.resolve::<Sockets>().await;
-    let terminals = application.resolve::<Terminals>().await;
-    start_terminals(&application, &terminals, &sockets).await?;
-    let history = application.resolve::<HistoryService>().await;
-    let history = application
-        .scope(async || {
-            history
-                .start(&config.data_dir, &config.history_home, true)
-                .await
-        })
+        .context("the figures setting could not be read")?;
+    let figures_app = app.clone();
+    tokio::spawn(async move { figures_app.figures.videos.prune().await });
+    start_terminals(&app).await?;
+    let history = app
+        .history
+        .start(&app, &config.data_dir, &config.history_home, true)
         .await
-        .map_err(failed("conversation history could not open"))?;
-    let usage = application
-        .scope(async || Ok::<_, laravel::Error>(laravel::task::spawn(patterm_server::usage::run())))
+        .context("conversation history could not open")?;
+    let usage = tokio::spawn(patterm_server::usage::run(app.clone()));
+    app.telemetry.set_channels(api_channels());
+    let telemetry_app = app.clone();
+    let telemetry_loop = tokio::spawn(async move {
+        telemetry_app.telemetry.run(&telemetry_app).await;
+    });
+    app.mcp_tools
+        .refresh_availability(&app.db)
         .await
-        .map_err(failed("usage could not start"))?;
-    let telemetry = application
-        .resolve::<patterm_server::telemetry::Telemetry>()
-        .await;
-    telemetry.set_channels(
-        application
-            .routes()
-            .iter()
-            .filter(|route| route.uri.starts_with("/api/"))
-            .flat_map(|route| {
-                route
-                    .methods
-                    .iter()
-                    .filter(|method| *method != "HEAD")
-                    .map(|method| format!("{method} {}", route.uri))
-            })
-            .collect(),
-    );
-    let telemetry_loop = application
-        .scope(async || {
-            let telemetry = laravel::resolve::<patterm_server::telemetry::Telemetry>().await?;
-            Ok::<_, laravel::Error>(laravel::task::spawn(async move { telemetry.run().await }))
-        })
-        .await
-        .map_err(failed("telemetry could not start"))?;
-    let tools = application.resolve::<mcp::Tools>().await;
-    application
-        .scope(async || tools.refresh_availability().await)
-        .await
-        .map_err(failed("tool availability could not be read"))?;
+        .context("tool availability could not be read")?;
     let mcp_path = config.mcp_socket();
-    let mcp_socket = application
-        .scope(async || Ok::<_, laravel::Error>(McpSocket::start(&mcp_path, Tools::clone(&tools))))
-        .await
-        .map_err(failed("the MCP socket could not start"))?
+    let mcp_socket = McpSocket::start(&mcp_path, app.clone())
         .with_context(|| format!("listening on {} failed", mcp_path.display()))?;
     // External MCP servers: the token coordinator, sign-in, the hub and the
     // HTTP proxy, which the helpers and Settings use.
-    let external = application.resolve::<External>().await;
-    application
-        .scope(async || {
-            external
-                .start(&config.data_dir, &config.public_origin)
-                .await
-        })
+    app.external
+        .start(&app)
         .await
-        .map_err(failed("external MCP servers could not start"))?;
-    let harnesses = application.resolve::<Harnesses>().await;
-    let supervisor = application.resolve::<Supervisor>().await;
-    let held = harnesses
-        .reconnect(&supervisor)
+        .context("external MCP servers could not start")?;
+    let held = app
+        .harnesses
+        .reconnect(&app.supervisor)
         .await
         .context("reconnecting to the harness hosts failed")?;
-    let agents: std::sync::Arc<Agents> = application.resolve::<Agents>().await.into();
-    let frames = harnesses.take_frames();
-    application
-        .scope(async || {
-            if let Some(frames) = frames {
-                laravel::task::spawn(std::sync::Arc::clone(&agents).run(frames));
-            }
-            agents.reconcile(held).await?;
-            // Hibernated agents are known only once reconciled.
-            laravel::task::spawn(patterm_server::agents::hibernation::run(
-                std::sync::Arc::clone(&agents),
-            ));
-            // Turns running before this start count from their last change.
-            patterm_server::notifications::activity::resume_turns().await?;
-            Ok::<_, laravel::Error>(())
-        })
+    if let Some(frames) = app.harnesses.take_frames() {
+        tokio::spawn(Agents::run(app.clone(), frames));
+    }
+    app.agents
+        .reconcile(&app, held)
         .await
-        .map_err(failed("reconciling agents failed"))?;
-    let summaries: std::sync::Arc<patterm_server::auto_summaries::AutoSummaries> = application
-        .resolve::<patterm_server::auto_summaries::AutoSummaries>()
+        .context("reconciling agents failed")?;
+    // Hibernated agents are known only once reconciled.
+    tokio::spawn(patterm_server::agents::hibernation::run(app.clone()));
+    // Turns running before this start count from their last change.
+    patterm_server::notifications::activity::resume_turns(&app.db)
         .await
-        .into();
-    application
-        .scope(async move || summaries.start().await)
+        .context("reconciling agents failed")?;
+    app.auto_summaries
+        .start(&app)
         .await
-        .map_err(failed("automatic summaries could not start"))?;
-    let catalog = application.resolve::<ModelCatalog>().await;
-    application
-        .scope(async || {
-            // Routines and bots start once agents are reconciled and the
-            // installed CLIs are found, so runs see which agents survived,
-            // overdue ones can launch theirs, and bots that are still
-            // running are kept.
-            let routines = laravel::resolve::<Routines>().await?;
-            let bots = laravel::resolve::<Bots>().await?;
-            laravel::task::spawn(Routines::run(laravel::container::Inject::clone(&routines)));
-            patterm_server::harnesses::start(catalog, move || {
-                routines.ready();
-                bots.ready();
-                patterm_server::bots::relay::Relay::start();
-                patterm_server::bots::discord::Discord::start();
-            });
-            Ok::<_, laravel::Error>(())
-        })
+        .context("automatic summaries could not start")?;
+    // Routines and bots start once agents are reconciled and the installed
+    // CLIs are found, so runs see which agents survived, overdue ones can
+    // launch theirs, and bots that are still running are kept.
+    tokio::spawn(Routines::run(app.clone()));
+    let ready_app = app.clone();
+    patterm_server::harnesses::start(&app, move || {
+        ready_app.routines.ready();
+        ready_app.bots.ready(&ready_app);
+        patterm_server::bots::relay::Relay::start(&ready_app);
+        patterm_server::bots::discord::Discord::start(&ready_app);
+    });
+    let secret_proxy = Proxy::start(app.clone(), &config.data_dir)
         .await
-        .map_err(failed("harness discovery could not start"))?;
-    let secrets = application.resolve::<Secrets>().await;
-    let secret_proxy = application
-        .scope(async || {
-            let proxy = Proxy::start(&config.data_dir, secrets.clone()).await;
-            laravel::task::spawn(secrets::sweep(secrets.clone()));
-            Ok::<_, laravel::Error>(proxy)
-        })
-        .await
-        .map_err(failed("the secrets proxy could not start"))?
         .context("the secrets proxy could not start")?;
+    tokio::spawn(secrets::sweep(app.clone()));
     // Paired hosts: relay their owner's requests through these routes, dial
     // outbound peers and send messages still waiting.
-    let routes = application.clone().into_router();
-    let peers = application.resolve::<Peers>().await;
-    patterm_server::relay::start(&peers, Sockets::clone(&sockets), routes.clone());
-    application
-        .scope(async || peers.start().await)
+    let routes = app.clone().into_router();
+    relay::start(&app.peers, app.sockets.clone(), routes.clone());
+    app.peers
+        .start(&app)
         .await
-        .map_err(failed("the paired host links could not start"))?;
+        .context("the paired host links could not start")?;
 
     let router = routes.layer(tower_http::compression::CompressionLayer::new());
     let (stop, _) = tokio::sync::watch::channel(false);
@@ -599,21 +504,20 @@ async fn serve() -> anyhow::Result<u8> {
         data = %config.data_dir.display(),
         "Patterm is listening"
     );
-    if let Some(plan) = &plan {
-        let tailscale = application.resolve::<Tailscale>().await;
-        if let Some(warning) = remote::apply_route(plan, config.port, &tailscale).await {
-            application.resolve::<RemoteStatus>().await.warn(warning);
-        }
+    if let Some(plan) = &plan
+        && let Some(warning) = remote::apply_route(plan, config.port, &app.tailscale).await
+    {
+        app.remote_status.warn(warning);
     }
 
     let code = tokio::select! {
-        () = lifecycle.restart_requested() => RESTART_EXIT_CODE,
-        () = lifecycle.quit_requested() => 0,
-        () = terminals.lost() => {
+        () = app.lifecycle.restart_requested() => RESTART_EXIT_CODE,
+        () = app.lifecycle.quit_requested() => 0,
+        () = app.terminals.lost() => {
             tracing::error!("a terminal host connection ended; restarting to reconnect");
             RESTART_EXIT_CODE
         }
-        () = harnesses.lost() => {
+        () = app.harnesses.lost() => {
             tracing::error!("a harness host connection ended; restarting to reconnect");
             RESTART_EXIT_CODE
         }
@@ -635,17 +539,12 @@ async fn serve() -> anyhow::Result<u8> {
     // No routine run starts from here, and launches under way finish while
     // the MCP socket and secrets they're given still work. A stuck harness
     // could hold one, so the wait is bounded.
-    let routines = application.resolve::<Routines>().await;
-    let bots = application.resolve::<Bots>().await;
-    routines.shut_down();
-    bots.shut_down();
-    application
-        .resolve::<patterm_server::bots::discord::Discord>()
-        .await
-        .shut_down();
+    app.routines.shut_down();
+    app.bots.shut_down();
+    app.discord.shut_down();
     let drained = tokio::join!(
-        tokio::time::timeout(DRAIN, routines.drain()),
-        tokio::time::timeout(DRAIN, bots.drain()),
+        tokio::time::timeout(DRAIN, app.routines.drain()),
+        tokio::time::timeout(DRAIN, app.bots.drain()),
     );
     if drained.0.is_err() {
         tracing::warn!("routine launches were still under way at shutdown");
@@ -655,30 +554,27 @@ async fn serve() -> anyhow::Result<u8> {
     }
     // The stopping flag is published after the launches drain, as before;
     // install admission already closed above.
-    lifecycle.begin_stopping();
+    app.lifecycle.begin_stopping();
     mcp_socket.stop();
     // Other hosts reconnect when this one returns.
-    application.scope(async || peers.stop()).await;
+    app.peers.stop();
     // Commands holding secrets end with the server.
-    secrets.runner.stop(|_| false);
+    app.secrets.runner.stop(|_| false);
     secret_proxy.stop().await;
-    external.stop().await;
-    application.resolve::<Updates>().await.stop();
-    let browsers = application.resolve::<Browsers>().await;
-    let stopped = application.scope(async || browsers.stop_all().await);
-    if tokio::time::timeout(DRAIN, stopped).await.is_err() {
+    app.external.stop().await;
+    app.updates.stop();
+    if tokio::time::timeout(DRAIN, app.browsers.stop_all())
+        .await
+        .is_err()
+    {
         tracing::warn!("agent browsers did not stop in time");
     }
-    application
-        .resolve::<patterm_server::auto_summaries::AutoSummaries>()
-        .await
-        .stop()
-        .await;
+    app.auto_summaries.stop().await;
     history.stop().await;
     usage.abort();
     stop.send_replace(true);
     let drained = tokio::time::timeout(DRAIN, async {
-        sockets.stop().await;
+        app.sockets.stop().await;
         for server in servers {
             match server.await {
                 Ok(Ok(())) => {}
@@ -692,24 +588,12 @@ async fn serve() -> anyhow::Result<u8> {
         tracing::warn!("requests were still running after {DRAIN:?}; stopping anyway");
     }
     // What was counted before the stop is sent, within the send's timeout.
-    let sent = application
-        .scope(async || {
-            telemetry.stop().await;
-            Ok::<_, laravel::Error>(())
-        })
-        .await;
-    if let Err(error) = sent {
-        tracing::debug!(%error, "telemetry did not stop cleanly");
-    }
+    app.telemetry.stop(&app).await;
     if let Err(error) = telemetry_loop.await {
         tracing::debug!(%error, "the telemetry task failed");
     }
     history.close().await;
-    application
-        .resolve::<laravel::db::DatabaseManager>()
-        .await
-        .shutdown()
-        .await;
+    app.db.close().await;
     lock.release().await;
     tracing::info!(exit = code, "Patterm stopped");
     Ok(code)
@@ -717,75 +601,238 @@ async fn serve() -> anyhow::Result<u8> {
 
 /// Connects to the terminal hosts, starting this build's if needed, and
 /// settles the process rows with what they still run.
-async fn start_terminals(
-    application: &Application,
-    terminals: &laravel::container::Inject<Terminals>,
-    sockets: &Sockets,
-) -> anyhow::Result<()> {
-    let supervisor = application.resolve::<Supervisor>().await;
-    let (inventory, host_frames) = terminals
-        .start(&supervisor)
+async fn start_terminals(app: &App) -> anyhow::Result<()> {
+    let (inventory, host_frames) = app
+        .terminals
+        .start(&app.supervisor)
         .await
         .context("starting the terminal hosts failed")?;
-    let peers = application.resolve::<Peers>().await;
-    terminals::socket::release_on_leave(terminals.clone(), sockets, Peers::clone(&peers));
-    let terminals = terminals.clone();
-    let sockets = sockets.clone();
-    application
-        .scope(async || {
-            let ended = processes::reconcile(&inventory).await?;
-            patterm_server::context::todos::reconcile_leases().await?;
-            if ended > 0 {
-                tracing::info!(
-                    processes = ended,
-                    "processes ended while the server was down"
-                );
-            }
-            laravel::task::spawn(frames::consume(terminals, sockets, host_frames));
-            let recovered = patterm_server::bots::inbox::recover().await?;
-            if recovered.released > 0 || recovered.uncertain > 0 {
-                tracing::info!(
-                    released = recovered.released,
-                    uncertain = recovered.uncertain,
-                    "recovered interrupted Focus claims"
-                );
-            }
-            // Timers start once processes are reconciled, so restored
-            // watchers see them as they are, and overdue ones fire now.
-            let timers = laravel::resolve::<Timers>().await?;
-            timers.restore().await?;
-            // A bot's overdue timer waits for the session that adopts it.
-            laravel::resolve::<Bots>()
-                .await?
-                .hold_at_start(&timers)
-                .await?;
-            timers.activate();
-            laravel::task::spawn(Timers::run(timers));
-            // A project wake that fell due while the server was down happens
-            // now, after reconciliation, as routines do.
-            let snoozes = laravel::resolve::<patterm_server::snooze::ProjectSnoozes>().await?;
-            laravel::task::spawn(patterm_server::snooze::ProjectSnoozes::run(snoozes));
-            // Before any activity event, as agents reconnect after this.
-            laravel::resolve::<patterm_server::agents::compaction::IdleCompaction>()
-                .await?
-                .start()
-                .await?;
-            let browsers = laravel::resolve::<Browsers>().await?;
-            browsers.reap().await?;
-            patterm_server::browser::preview::clear(&browsers).await;
-            laravel::task::spawn(async move { browsers.run().await });
-            let updates = laravel::resolve::<Updates>().await?;
-            updates.confirm_pending().await?;
-            laravel::task::spawn(async move { updates.run().await });
-            Ok::<_, laravel::Error>(())
-        })
+    terminals::socket::release_on_leave(app);
+    let ended = processes::reconcile(&app.db, &inventory)
         .await
-        .map_err(failed("reconciling processes failed"))
+        .context("reconciling processes failed")?;
+    patterm_server::context::todos::reconcile_leases(&app.db)
+        .await
+        .context("reconciling processes failed")?;
+    if ended > 0 {
+        tracing::info!(
+            processes = ended,
+            "processes ended while the server was down"
+        );
+    }
+    tokio::spawn(frames::consume(app.clone(), host_frames));
+    let recovered = patterm_server::bots::inbox::recover(&app.db)
+        .await
+        .context("reconciling processes failed")?;
+    if recovered.released > 0 || recovered.uncertain > 0 {
+        tracing::info!(
+            released = recovered.released,
+            uncertain = recovered.uncertain,
+            "recovered interrupted Focus claims"
+        );
+    }
+    // Timers start once processes are reconciled, so restored watchers see
+    // them as they are, and overdue ones fire now.
+    app.timers
+        .restore(&app.db)
+        .await
+        .context("reconciling processes failed")?;
+    // A bot's overdue timer waits for the session that adopts it.
+    app.bots
+        .hold_at_start(app)
+        .await
+        .context("reconciling processes failed")?;
+    app.timers.activate();
+    tokio::spawn(Timers::run(app.clone()));
+    // A project wake that fell due while the server was down happens now,
+    // after reconciliation, as routines do.
+    tokio::spawn(ProjectSnoozes::run(app.clone()));
+    // Before any activity event, as agents reconnect after this.
+    app.compaction
+        .start(app)
+        .await
+        .context("reconciling processes failed")?;
+    app.browsers
+        .reap(app)
+        .await
+        .context("reconciling processes failed")?;
+    browser::preview::clear(&app.browsers).await;
+    let browsers_app = app.clone();
+    tokio::spawn(async move { browsers_app.browsers.run(&browsers_app).await });
+    app.updates
+        .confirm_pending(&app.db)
+        .await
+        .context("reconciling processes failed")?;
+    let updates_app = app.clone();
+    tokio::spawn(async move { updates_app.updates.run(&updates_app).await });
+    Ok(())
 }
 
-/// Laravel's errors aren't `std::error::Error`, so they convert by message.
-fn failed(context: &'static str) -> impl FnOnce(laravel::Error) -> anyhow::Error {
-    move |error| anyhow::anyhow!("{context}: {error:#}")
+fn api_channels() -> Vec<String> {
+    [
+        "POST /api/access/password",
+        "GET /api/access/remote",
+        "POST /api/access/remote",
+        "POST /api/agents",
+        "GET /api/agents/{process}/conversation",
+        "GET /api/agents/{process}/delivery",
+        "GET /api/agents/{process}/files",
+        "GET /api/agents/{process}/older",
+        "GET /api/agents/{process}/tasks/{task}/output",
+        "GET /api/bots/state",
+        "POST /api/bots/voice/start",
+        "POST /api/bots/voice/stop",
+        "GET /api/bots/{bot}/discord",
+        "PUT /api/bots/{bot}/discord/token",
+        "PUT /api/bots/{bot}/focus",
+        "POST /api/bots/{bot}/start",
+        "GET /api/bots/{bot}/state",
+        "GET /api/browser/{process_id}/frame",
+        "GET /api/browser/{process_id}/state",
+        "GET /api/commands",
+        "POST /api/commands/run",
+        "GET /api/directories",
+        "GET /api/events",
+        "GET /api/figure-templates/page",
+        "GET /api/figure-video/{sha256}",
+        "GET /api/figures/{sha256}",
+        "GET /api/harnesses",
+        "POST /api/harnesses/discover",
+        "GET /api/harnesses/models",
+        "POST /api/harnesses/models/refresh",
+        "POST /api/harnesses/opencode/restart",
+        "GET /api/history/conversations/{conversation}",
+        "POST /api/history/resume",
+        "GET /api/hosts",
+        "PUT /api/hosts/name",
+        "POST /api/hosts/pair",
+        "POST /api/hosts/pairing-code",
+        "DELETE /api/hosts/pairing-code",
+        "DELETE /api/hosts/peers/{host}",
+        "DELETE /api/hosts/peers/{host}/links/{project}",
+        "POST /api/hosts/peers/{host}/links",
+        "GET /api/hosts/peers/{host}/projects",
+        "PUT /api/hosts/peers/{host}/show-agents",
+        "POST /api/login",
+        "POST /api/logout",
+        "GET /api/mcp-servers",
+        "POST /api/mcp-servers",
+        "POST /api/mcp-servers/import",
+        "DELETE /api/mcp-servers/{server}",
+        "POST /api/mcp-servers/{server}/sign-in",
+        "DELETE /api/mcp-servers/{server}/sign-in",
+        "POST /api/mcp-servers/{server}/sign-out",
+        "POST /api/mcp-servers/{server}/test",
+        "GET /api/mcp-servers/{server}/tools",
+        "PUT /api/mcp-servers/{server}/tools",
+        "POST /api/mcp-sign-in/complete",
+        "POST /api/mcp-sign-in/paste",
+        "GET /api/notifications",
+        "POST /api/notifications/read",
+        "POST /api/notifications/resolve",
+        "GET /api/notifications/state",
+        "POST /api/notifications/test",
+        "GET /api/peer/link",
+        "POST /api/peer/pair",
+        "POST /api/processes",
+        "PUT /api/processes/{process}",
+        "POST /api/processes/{process}/close",
+        "POST /api/processes/{process}/close-request",
+        "PUT /api/processes/{process}/name",
+        "POST /api/processes/{process}/restart",
+        "GET /api/processes/{process}/secrets",
+        "POST /api/processes/{process}/snooze",
+        "DELETE /api/processes/{process}/snooze",
+        "DELETE /api/processes/{process}/snooze/reminder",
+        "PUT /api/processes/{process}/status-label",
+        "POST /api/processes/{process}/stop",
+        "GET /api/projects",
+        "POST /api/projects",
+        "DELETE /api/projects/{project}",
+        "POST /api/projects/{project}/context/{operation}",
+        "GET /api/projects/{project}/history",
+        "GET /api/projects/{project}/history/families",
+        "GET /api/projects/{project}/history/search",
+        "PUT /api/projects/{project}/logo",
+        "GET /api/projects/{project}/logo-candidates",
+        "GET /api/projects/{project}/media",
+        "GET /api/projects/{project}/media/{sha256}",
+        "PUT /api/projects/{project}/name",
+        "PUT /api/projects/{project}/snooze",
+        "DELETE /api/projects/{project}/snooze",
+        "GET /api/projects/{project}/worktrees",
+        "POST /api/projects/{project}/worktrees",
+        "POST /api/projects/{project}/worktrees/link",
+        "GET /api/push/key",
+        "GET /api/push/subscriptions",
+        "POST /api/push/subscriptions",
+        "DELETE /api/push/subscriptions",
+        "GET /api/routine-runs",
+        "GET /api/routine-runs/{run}",
+        "GET /api/routines",
+        "POST /api/routines",
+        "PUT /api/routines/{routine}",
+        "DELETE /api/routines/{routine}",
+        "POST /api/routines/{routine}/run",
+        "GET /api/routines/{routine}/runs",
+        "GET /api/search",
+        "GET /api/session",
+        "GET /api/settings/appearance",
+        "PUT /api/settings/appearance",
+        "GET /api/settings/auto-summaries",
+        "PUT /api/settings/auto-summaries",
+        "POST /api/settings/auto-summaries/control",
+        "POST /api/settings/auto-summaries/test",
+        "GET /api/settings/bots",
+        "PUT /api/settings/bots",
+        "GET /api/settings/figure-templates",
+        "GET /api/settings/figures",
+        "PUT /api/settings/figures",
+        "GET /api/settings/harness-presets",
+        "PUT /api/settings/harness-presets",
+        "GET /api/settings/idle-compaction",
+        "PUT /api/settings/idle-compaction",
+        "GET /api/settings/layout",
+        "PUT /api/settings/layout",
+        "GET /api/settings/notifications",
+        "PUT /api/settings/notifications",
+        "GET /api/settings/onboarding",
+        "PUT /api/settings/onboarding",
+        "GET /api/settings/semantic-search",
+        "PUT /api/settings/semantic-search",
+        "POST /api/settings/semantic-search/cancel",
+        "POST /api/settings/semantic-search/install",
+        "POST /api/settings/semantic-search/rebuild",
+        "POST /api/settings/semantic-search/remove",
+        "GET /api/settings/sidebar",
+        "PUT /api/settings/sidebar",
+        "GET /api/settings/status-labels",
+        "POST /api/settings/status-labels",
+        "DELETE /api/settings/status-labels/{label}",
+        "GET /api/settings/tab-layouts/{scope}",
+        "PUT /api/settings/tab-layouts/{scope}",
+        "GET /api/settings/telemetry",
+        "PUT /api/settings/telemetry",
+        "GET /api/settings/updates",
+        "PUT /api/settings/updates",
+        "GET /api/settings/usage-plans",
+        "PUT /api/settings/usage-plans",
+        "POST /api/telemetry/feedback",
+        "POST /api/telemetry/record",
+        "POST /api/timers",
+        "POST /api/updates/apply",
+        "POST /api/updates/check",
+        "POST /api/upload",
+        "GET /api/usage",
+        "GET /api/workbench",
+        "GET /api/workbench/record",
+        "DELETE /api/worktrees/{worktree}",
+        "GET /api/worktrees/{worktree}/diff",
+        "GET /api/worktrees/{worktree}/diff/file",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 async fn stop_signal() -> anyhow::Result<()> {
@@ -799,12 +846,8 @@ async fn stop_signal() -> anyhow::Result<()> {
 }
 
 async fn migrate() -> anyhow::Result<()> {
-    let (_config, lock, application, _logging, _) = start(false).await?;
-    application
-        .resolve::<laravel::db::DatabaseManager>()
-        .await
-        .shutdown()
-        .await;
+    let (_config, lock, app, _) = start(false).await?;
+    app.db.close().await;
     lock.release().await;
     println!("app.db is up to date");
     Ok(())
@@ -812,9 +855,8 @@ async fn migrate() -> anyhow::Result<()> {
 
 async fn migration_status() -> anyhow::Result<()> {
     let config = ServerConfig::from_process()?;
-    let migrations = database::migrations();
     let file = config.app_database();
-    match database::migration_state(&file, &migrations).await? {
+    match database::migration_state(&file).await? {
         None => println!("{} doesn't exist yet", file.display()),
         Some(state) => {
             for name in &state.applied {

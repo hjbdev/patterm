@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow, bail};
-use laravel::db::sqlx::sqlite::{
+use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqliteRow, SqliteSynchronous,
 };
-use laravel::db::sqlx::{self, Connection as _, Row as _};
+use sqlx::{self, Connection as _, Row as _};
 use patterm_staging::{Cell, TableDigest, cells};
 
 use super::legacy;
@@ -287,7 +287,7 @@ pub async fn preflight(
                     .collect();
                 let mut carried = Vec::new();
                 for column in columns(source, table).await? {
-                    if column.hidden != 0 {
+                    if column.hidden != 0 || manifest::dropped_column(table, &column.name) {
                         continue;
                     }
                     if writable.contains(&column.name.as_str()) {

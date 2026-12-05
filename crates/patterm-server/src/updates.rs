@@ -12,8 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering as Atomic};
 use std::time::Duration;
 
-use laravel::http::client;
-use laravel::time::ToSpan;
+use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::updates::{
     LatestRelease, UpdateApplied, UpdateChannel, UpdateSettings, UpdateSettingsChange, UpdateState,
@@ -24,7 +23,11 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
-use crate::events::DataChanged;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, DataChanged};
+use crate::outbound_http::OutboundHttp;
 use crate::settings::{self, Setting};
 use crate::time::now_iso;
 
@@ -617,23 +620,23 @@ impl Updates {
         }
     }
 
-    fn lock(&self) -> laravel::Result<std::sync::MutexGuard<'_, Inner>> {
+    fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, Inner>> {
         self.inner
             .lock()
-            .map_err(|_| laravel::Error::msg("the update state lock was poisoned"))
+            .map_err(|_| AppError::msg("the update state lock was poisoned"))
     }
 
     /// An installer runs after this process stops, so the next launch learns
     /// whether it worked.
-    pub async fn confirm_pending(&self) -> laravel::Result<()> {
+    pub async fn confirm_pending(&self, db: &Database) -> AppResult<()> {
         let Some(install) = &self.install else {
             return Ok(());
         };
-        let mut record = settings::read::<UpdateRecord>().await?;
+        let mut record = settings::read::<UpdateRecord>(db).await?;
         let Some(pending) = record.pending.take() else {
             return Ok(());
         };
-        settings::update(record).await?;
+        settings::store(db, UpdateRecord::KEY, &serde_json::to_string(&record)?).await?;
         if compare_versions(&install.version, &pending.version) != Ordering::Less {
             return Ok(());
         }
@@ -653,7 +656,7 @@ impl Updates {
 
     /// Checks shortly after start and then every few hours while automatic
     /// checks are on.
-    pub async fn run(&self) {
+    pub async fn run(&self, app: &App) {
         if self.install.is_none() {
             return;
         }
@@ -665,10 +668,10 @@ impl Updates {
                 () = tokio::time::sleep(delay) => {}
             }
             delay = CHECK_INTERVAL;
-            if settings::read::<UpdateSettings>()
+            if settings::read::<UpdateSettings>(&app.db)
                 .await
                 .is_ok_and(|settings| settings.auto_check)
-                && let Err(error) = self.check().await
+                && let Err(error) = self.check(app).await
             {
                 tracing::debug!(%error, "updates.check_failed");
             }
@@ -679,8 +682,8 @@ impl Updates {
         self.stop.send_replace(true);
     }
 
-    pub async fn state(&self) -> laravel::Result<UpdateState> {
-        let settings = settings::read::<UpdateSettings>().await?;
+    pub async fn state(&self, db: &Database) -> AppResult<UpdateState> {
+        let settings = settings::read::<UpdateSettings>(db).await?;
         let inner = self.lock()?;
         Ok(self.view(&inner, settings))
     }
@@ -736,12 +739,13 @@ impl Updates {
 
     pub async fn update_settings(
         &self,
+        app: &App,
         change: UpdateSettingsChange,
-    ) -> laravel::Result<UpdateState> {
+    ) -> AppResult<UpdateState> {
         // Merged where it's written, so a field another host or browser
         // changed meanwhile survives, and `before` is what was replaced.
         let (before, saved) =
-            settings::modify::<UpdateSettings>(|stored| change.apply(stored)).await?;
+            settings::modify::<UpdateSettings>(app, |stored| change.apply(stored)).await?;
         let check = {
             let mut inner = self.lock()?;
             // A changed channel makes the last result stale.
@@ -755,37 +759,36 @@ impl Updates {
             }
         };
         if check {
-            laravel::task::spawn(async {
-                if let Ok(updates) = laravel::resolve::<Self>().await
-                    && let Err(error) = updates.check().await
-                {
+            let app = app.clone();
+            tokio::spawn(async move {
+                if let Err(error) = app.updates.check(&app).await {
                     tracing::debug!(%error, "updates.check_failed");
                 }
             });
         }
-        self.state().await
+        self.state(&app.db).await
     }
 
-    pub async fn check(&self) -> laravel::Result<UpdateState> {
+    pub async fn check(&self, app: &App) -> AppResult<UpdateState> {
         if self.install.is_none() || self.lock()?.status == UpdateStatus::Installing {
-            return self.state().await;
+            return self.state(&app.db).await;
         }
         let (finished, generation) = (self.checks.load(Atomic::SeqCst), self.lock()?.generation);
         let _checking = self.checking.lock().await;
         // A check on the same channel finished while this one waited.
         if self.checks.load(Atomic::SeqCst) != finished && self.lock()?.generation == generation {
-            return self.state().await;
+            return self.state(&app.db).await;
         }
-        let state = self.run_check().await;
+        let state = self.run_check(app).await;
         self.checks.fetch_add(1, Atomic::SeqCst);
         state
     }
 
-    async fn run_check(&self) -> laravel::Result<UpdateState> {
+    async fn run_check(&self, app: &App) -> AppResult<UpdateState> {
         let Some(install) = &self.install else {
-            return self.state().await;
+            return self.state(&app.db).await;
         };
-        let channel = settings::read::<UpdateSettings>().await?.channel;
+        let channel = settings::read::<UpdateSettings>(&app.db).await?.channel;
         let generation = {
             let mut inner = self.lock()?;
             // An install admitted since `check` looked owns the status.
@@ -795,13 +798,14 @@ impl Updates {
             })
         };
         let Some(generation) = generation else {
-            return self.state().await;
+            return self.state(&app.db).await;
         };
-        changed().await?;
+        changed(app).await;
         let found = match channel {
-            UpdateChannel::Prerelease => self.newest_manifest(install).await,
+            UpdateChannel::Prerelease => self.newest_manifest(&app.http, install).await,
             UpdateChannel::Stable => self
                 .manifest_at(
+                    &app.http,
                     install,
                     &format!("{}/latest/download", self.releases_url),
                     None,
@@ -844,18 +848,19 @@ impl Updates {
             )
         };
         let Some(announce) = announce else {
-            return self.state().await;
+            return self.state(&app.db).await;
         };
         if let Some(version) = announce {
-            self.announce(version).await?;
+            self.announce(app, version).await?;
         }
-        changed().await?;
-        self.state().await
+        changed(app).await;
+        self.state(&app.db).await
     }
 
     /// GitHub's latest release skips prereleases, so this lists releases.
     async fn newest_manifest(
         &self,
+        http: &OutboundHttp,
         install: &ReleaseInstall,
     ) -> Result<Option<SignedRelease>, String> {
         #[derive(Deserialize)]
@@ -865,7 +870,7 @@ impl Updates {
             draft: Option<bool>,
         }
         let url = format!("{}?per_page=30", self.api_url);
-        let body = request(&url, Some("application/vnd.github+json")).await?;
+        let body = request(http, &url, Some("application/vnd.github+json")).await?;
         let releases: Vec<Release> = serde_json::from_slice(&body)
             .map_err(|_| "the release manifest is malformed".to_owned())?;
         let newest = releases
@@ -878,6 +883,7 @@ impl Updates {
             return Ok(None);
         };
         self.manifest_at(
+            http,
             install,
             &format!("{}/download/v{newest}", self.releases_url),
             Some(newest),
@@ -888,6 +894,7 @@ impl Updates {
 
     async fn manifest_at(
         &self,
+        http: &OutboundHttp,
         install: &ReleaseInstall,
         base: &str,
         expected: Option<&str>,
@@ -897,7 +904,7 @@ impl Updates {
             format!("{base}/manifest.json.minisig"),
         );
         let (body, signature) =
-            tokio::try_join!(request(&manifest, None), request(&signature, None))?;
+            tokio::try_join!(request(http, &manifest, None), request(http, &signature, None))?;
         let signature = String::from_utf8_lossy(&signature).into_owned();
         let manifest = parse_manifest(&install.public_key, &body, &signature, expected)?;
         Ok(SignedRelease {
@@ -919,8 +926,8 @@ impl Updates {
 
     /// Each release is announced once, even across restarts and channel
     /// switches.
-    async fn announce(&self, version: String) -> laravel::Result<()> {
-        let mut record = settings::read::<UpdateRecord>().await?;
+    async fn announce(&self, app: &App, version: String) -> AppResult<()> {
+        let mut record = settings::read::<UpdateRecord>(&app.db).await?;
         if record.notified_versions.contains(&version) {
             return Ok(());
         }
@@ -930,22 +937,26 @@ impl Updates {
             .len()
             .saturating_sub(ANNOUNCED_VERSIONS);
         record.notified_versions.drain(..excess);
-        settings::update(record).await?;
+        settings::update(app, record).await?;
         tracing::info!(%version, "updates.available");
-        let can_apply = self.state().await?.can_apply;
-        crate::events::UpdateAvailable { version, can_apply }
-            .dispatch()
-            .await
+        let can_apply = self.state(&app.db).await?.can_apply;
+        events::dispatch(app, crate::events::UpdateAvailable { version, can_apply }).await;
+        Ok(())
     }
 
     /// Installs `version` with the exact package digest the owner confirmed.
     /// A different release, or a reissued package with another digest, needs
     /// its own confirmation. The package is downloaded, verified against the
     /// signed manifest and that digest, and staged before the installer runs.
-    pub async fn apply(&self, version: &str, sha256: &str) -> laravel::Result<UpdateApplied> {
-        let refused = |message: String| crate::mcp::refused(message);
+    pub async fn apply(
+        &self,
+        app: &App,
+        version: &str,
+        sha256: &str,
+    ) -> AppResult<UpdateApplied> {
+        let refused = |message: String| AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message);
         let Some(install) = &self.install else {
-            let state = self.state().await?;
+            let state = self.state(&app.db).await?;
             return Err(refused(state.apply_unavailable.unwrap_or_default()));
         };
         // One apply at a time, from the fresh check through verification, so
@@ -956,7 +967,7 @@ impl Updates {
         }
         // Checked again, so a stale result never installs a release the
         // owner hasn't seen, or one that has since been replaced.
-        let state = self.check().await?;
+        let state = self.check(app).await?;
         let latest = self.lock()?.manifest.clone();
         let (UpdateStatus::Available, Some(signed)) = (state.status, latest) else {
             return Err(refused(
@@ -992,6 +1003,7 @@ impl Updates {
         }
         let prepared = async {
             let archive = request_bounded(
+                &app.http,
                 &format!("{}/{}", signed.base, package.file),
                 None,
                 MAX_PACKAGE_BYTES,
@@ -1021,7 +1033,7 @@ impl Updates {
                     inner.status = UpdateStatus::Error;
                     inner.error = Some(format!("Could not install Patterm {version}: {error}"));
                 }
-                changed().await?;
+                changed(app).await;
                 return Err(refused(format!(
                     "Could not install Patterm {version}: {error}"
                 )));
@@ -1029,7 +1041,7 @@ impl Updates {
         };
         let unit = format!(
             "patterm-update-{}",
-            laravel::time::Timestamp::now().as_millisecond()
+            jiff::Timestamp::now().as_millisecond()
         );
         let plan = match installer_plan(install, &staged, self.supervised, &forwarded, &unit) {
             Ok(plan) => plan,
@@ -1058,7 +1070,7 @@ impl Updates {
             inner.status = UpdateStatus::Installing;
             inner.error = None;
         }
-        changed().await?;
+        changed(app).await;
         let started_at = now_iso();
         let pending = |log: &str| PendingUpdate {
             version: version.to_owned(),
@@ -1067,33 +1079,31 @@ impl Updates {
             log: log.to_owned(),
         };
         // Recorded first: the installer may stop this process before it returns.
-        let mut record = settings::read::<UpdateRecord>().await?;
+        let mut record = settings::read::<UpdateRecord>(&app.db).await?;
         record.pending = Some(pending(""));
-        settings::update(record).await?;
+        settings::update(app, record).await?;
         if let Err(error) = start_installer(&plan).await {
             remove_staged(&staged);
-            self.failed(version, &started_at, &error).await?;
+            self.failed(app, version, &started_at, &error).await?;
             return Err(refused(format!(
                 "Could not install Patterm {version}: {error}"
             )));
         }
-        let mut record = settings::read::<UpdateRecord>().await?;
+        let mut record = settings::read::<UpdateRecord>(&app.db).await?;
         record.pending = Some(pending(&plan.log));
-        settings::update(record).await?;
+        settings::update(app, record).await?;
         let version = version.to_owned();
-        laravel::task::spawn(async move {
+        let bg_app = app.clone();
+        tokio::spawn(async move {
             let started_at = started_at;
             let outcome = watch_installer(&plan.unit, &plan.log).await;
-            let Ok(updates) = laravel::resolve::<Self>().await else {
-                return;
-            };
             let result = match outcome {
                 // A lost installer leaves the record for the next launch to confirm.
                 Ok(Watched::Lost) => Ok(()),
                 // Finished without restarting this process; the next check
                 // shows what is installed.
-                Ok(Watched::Finished) => updates.finished(&started_at).await,
-                Err(error) => updates.failed(&version, &started_at, &error).await,
+                Ok(Watched::Finished) => bg_app.updates.finished(&bg_app, &started_at).await,
+                Err(error) => bg_app.updates.failed(&bg_app, &version, &started_at, &error).await,
             };
             if let Err(error) = result {
                 tracing::warn!(%error, "updates.record_failed");
@@ -1101,39 +1111,47 @@ impl Updates {
         });
         Ok(UpdateApplied {
             quit: false,
-            state: self.state().await?,
+            state: self.state(&app.db).await?,
         })
     }
 
-    async fn finished(&self, started_at: &str) -> laravel::Result<()> {
-        self.settle(started_at).await?;
+    async fn finished(&self, app: &App, started_at: &str) -> AppResult<()> {
+        self.settle(app, started_at).await?;
         self.lock()?.status = UpdateStatus::Idle;
-        changed().await
+        changed(app).await;
+        Ok(())
     }
 
-    async fn failed(&self, version: &str, started_at: &str, error: &str) -> laravel::Result<()> {
-        self.settle(started_at).await?;
+    async fn failed(
+        &self,
+        app: &App,
+        version: &str,
+        started_at: &str,
+        error: &str,
+    ) -> AppResult<()> {
+        self.settle(app, started_at).await?;
         {
             let mut inner = self.lock()?;
             inner.status = UpdateStatus::Error;
             inner.error = Some(format!("Could not install Patterm {version}: {error}"));
         }
-        changed().await
+        changed(app).await;
+        Ok(())
     }
 }
 
 impl Updates {
     /// Clears the pending record the install started at `started_at` wrote,
     /// and no other.
-    async fn settle(&self, started_at: &str) -> laravel::Result<()> {
-        let mut record = settings::read::<UpdateRecord>().await?;
+    async fn settle(&self, app: &App, started_at: &str) -> AppResult<()> {
+        let mut record = settings::read::<UpdateRecord>(&app.db).await?;
         if record
             .pending
             .as_ref()
             .is_some_and(|pending| pending.started_at == started_at)
         {
             record.pending = None;
-            settings::update(record).await?;
+            settings::update(app, record).await?;
         }
         Ok(())
     }
@@ -1237,22 +1255,30 @@ fn forwarded(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-async fn changed() -> laravel::Result<()> {
-    DataChanged {
-        topics: vec![ChangeTopic::Updates],
-    }
-    .dispatch()
-    .await
+async fn changed(app: &App) {
+    events::dispatch(
+        app,
+        DataChanged {
+            topics: vec![ChangeTopic::Updates],
+        },
+    )
+    .await;
 }
 
-async fn request(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
-    request_bounded(url, accept, 1024 * 1024).await
+async fn request(http: &OutboundHttp, url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
+    request_bounded(http, url, accept, 1024 * 1024).await
 }
 
-async fn request_bounded(url: &str, accept: Option<&str>, limit: usize) -> Result<Vec<u8>, String> {
-    let mut pending = client::get(url)
+async fn request_bounded(
+    http: &OutboundHttp,
+    url: &str,
+    accept: Option<&str>,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut pending = http
+        .get(url)
         .header("user-agent", "Patterm updater")
-        .timeout(30.seconds());
+        .timeout(Duration::from_secs(30));
     if let Some(accept) = accept {
         pending = pending.accept(accept);
     }

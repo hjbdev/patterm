@@ -15,9 +15,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
+use crate::error::{AppError, AppResult};
 use crate::mcp::{Call, Registry, refused};
 use crate::secrets::runner::{self, DEFAULT_RUN_SECONDS, MAX_RUN_SECONDS, RunEnv, RunInput};
-use crate::secrets::{SecretRequest, Secrets, js_trim, usage};
+use crate::secrets::{SecretRequest, js_trim, usage};
 
 /// What agents read about secrets, in `help` and inline.
 pub const SECRET_INSTRUCTIONS: &[&str] = &[
@@ -45,9 +46,19 @@ pub fn register(registry: &mut Registry) {
         .reads()
         .handle(async |call: Call, _args: NoArgs| {
             local_only(&call)?;
-            let secrets = laravel::resolve::<Secrets>().await?;
-            let session = secrets.live_session(&call.caller.session_id).await?;
-            let listed: Vec<Value> = secrets.list(&session.id).await?.iter().map(view).collect();
+            let session = call
+                .app
+                .secrets
+                .live_session(&call.app.db, &call.caller.session_id)
+                .await?;
+            let listed: Vec<Value> = call
+                .app
+                .secrets
+                .list(&call.app.db, &session.id)
+                .await?
+                .iter()
+                .map(view)
+                .collect();
             Ok(json!({ "secrets": listed }))
         });
     registry
@@ -140,7 +151,7 @@ fn api_key() -> Kind {
 }
 
 /// Secrets belong to agents on this host, never another host's.
-fn local_only(call: &Call) -> laravel::Result<()> {
+fn local_only(call: &Call) -> AppResult<()> {
     if call.caller.session_role == "remote" {
         Err(refused("Secrets belong to agents on their own host"))
     } else {
@@ -148,7 +159,7 @@ fn local_only(call: &Call) -> laravel::Result<()> {
     }
 }
 
-async fn request(call: Call, args: RequestArgs) -> laravel::Result<Value> {
+async fn request(call: Call, args: RequestArgs) -> AppResult<Value> {
     let tool = "secret_request";
     local_only(&call)?;
     let purpose = js_trim(&args.purpose).to_owned();
@@ -197,10 +208,16 @@ async fn request(call: Call, args: RequestArgs) -> laravel::Result<Value> {
     } else {
         vec![SecretUse::Env]
     };
-    let secrets = laravel::resolve::<Secrets>().await?;
-    let session = secrets.live_session(&call.caller.session_id).await?;
-    let (secret, created) = secrets
+    let session = call
+        .app
+        .secrets
+        .live_session(&call.app.db, &call.caller.session_id)
+        .await?;
+    let (secret, created) = call
+        .app
+        .secrets
         .request(
+            &call.app,
             &session,
             SecretRequest {
                 name: args.name,
@@ -244,7 +261,7 @@ impl<'de> Deserialize<'de> for Refs {
 
 impl Refs {
     /// Checks names and references as the TypeScript schema did.
-    fn checked(&self, tool: &str, field: &str) -> laravel::Result<&[(String, String)]> {
+    fn checked(&self, tool: &str, field: &str) -> AppResult<&[(String, String)]> {
         static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new("^[A-Za-z_][A-Za-z0-9_]{0,127}$").expect("variable name pattern")
         });
@@ -288,7 +305,7 @@ fn default_run_seconds() -> i64 {
     i64::from(DEFAULT_RUN_SECONDS)
 }
 
-async fn run(call: Call, args: RunArgs) -> laravel::Result<runner::RunResult> {
+async fn run(call: Call, args: RunArgs) -> AppResult<runner::RunResult> {
     let tool = "secret_run";
     local_only(&call)?;
     if !(1..=20_000).contains(&args.command.encode_utf16().count()) {
@@ -309,11 +326,15 @@ async fn run(call: Call, args: RunArgs) -> laravel::Result<runner::RunResult> {
     let (env, urls) = (env.checked(tool, "env")?, urls.checked(tool, "urls")?);
     let timeout = u32::try_from(args.timeout_seconds.clamp(1, i64::from(MAX_RUN_SECONDS)))
         .unwrap_or(DEFAULT_RUN_SECONDS);
-    let secrets = laravel::resolve::<Secrets>().await?;
-    let session = secrets.live_session(&call.caller.session_id).await?;
+    let secrets = &call.app.secrets;
+    let session = secrets
+        .live_session(&call.app.db, &call.caller.session_id)
+        .await?;
     let mut entries = Vec::new();
     for (name, reference) in env {
-        let value = secrets.command_value(&session.id, reference).await?;
+        let value = secrets
+            .command_value(&call.app.db, &session.id, reference)
+            .await?;
         entries.push(RunEnv {
             name: name.clone(),
             mask: value.clone(),
@@ -322,7 +343,9 @@ async fn run(call: Call, args: RunArgs) -> laravel::Result<runner::RunResult> {
         });
     }
     for (name, reference) in urls {
-        let value = secrets.proxy_url(&session.id, reference).await?;
+        let value = secrets
+            .proxy_url(&call.app.db, &session.id, reference)
+            .await?;
         // The URL's token is the credential, so masking it hides any form
         // of the URL.
         let token = url::Url::parse(&value)
@@ -364,20 +387,24 @@ struct WriteArgs {
     env: Refs,
 }
 
-async fn write(call: Call, args: WriteArgs) -> laravel::Result<Value> {
+async fn write(call: Call, args: WriteArgs) -> AppResult<Value> {
     let tool = "secret_write";
     local_only(&call)?;
     if !(1..=4096).contains(&args.path.encode_utf16().count()) {
         return Err(invalid(tool, "path must be between 1 and 4096 characters"));
     }
     let refs = args.env.checked(tool, "env")?;
-    let secrets = laravel::resolve::<Secrets>().await?;
-    let session = secrets.live_session(&call.caller.session_id).await?;
+    let secrets = &call.app.secrets;
+    let session = secrets
+        .live_session(&call.app.db, &call.caller.session_id)
+        .await?;
     let mut entries = Vec::new();
     for (name, reference) in refs {
         entries.push((
             name.clone(),
-            secrets.command_value(&session.id, reference).await?,
+            secrets
+                .command_value(&call.app.db, &session.id, reference)
+                .await?,
         ));
     }
     if entries.is_empty() {
@@ -413,6 +440,6 @@ fn view(secret: &SessionSecret) -> Value {
 
 /// Arguments the TypeScript schema refused, named as this server names
 /// the others.
-fn invalid(tool: &str, problem: &str) -> laravel::Error {
+fn invalid(tool: &str, problem: &str) -> AppError {
     refused(format!("invalid arguments for {tool}: {problem}"))
 }

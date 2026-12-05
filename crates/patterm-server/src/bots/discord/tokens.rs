@@ -9,10 +9,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use laravel::db;
-use laravel::http::StatusCode;
+use axum::http::StatusCode;
+use sqlx::SqliteConnection;
 
-use crate::database::{APP, APP_READ};
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::secrets::vault::{Vault, VaultError};
 
 /// The table and column a token is sealed for.
@@ -38,25 +39,27 @@ fn open(vault: &Vault, bot_id: &str, sealed: &[u8]) -> Result<String, VaultError
 
 /// The token saved for `bot_id`, or none. An unreadable value is an error;
 /// its row still exists, so status reports it as saved.
-pub async fn get(vault: &Vault, bot_id: &str) -> laravel::Result<Option<String>> {
-    let sealed = db::connection(APP_READ)?
-        .query("select token from bot_discord_tokens where bot_id = ?")
-        .bind(bot_id)
-        .scalar::<Vec<u8>>()
-        .await?;
+pub async fn get(db: &Database, vault: &Vault, bot_id: &str) -> AppResult<Option<String>> {
+    let sealed = sqlx::query_scalar::<_, Vec<u8>>(
+        "select token from bot_discord_tokens where bot_id = ?",
+    )
+    .bind(bot_id)
+    .fetch_optional(db.read())
+    .await?;
     sealed
         .map(|sealed| open(vault, bot_id, &sealed).map_err(vault_error))
         .transpose()
 }
 
 /// Whether a token is saved, readable or not.
-pub async fn has(bot_id: &str) -> laravel::Result<bool> {
-    Ok(db::connection(APP_READ)?
-        .query("select 1 from bot_discord_tokens where bot_id = ?")
-        .bind(bot_id)
-        .scalar::<i64>()
-        .await?
-        .is_some())
+pub async fn has(db: &Database, bot_id: &str) -> AppResult<bool> {
+    Ok(
+        sqlx::query_scalar::<_, i64>("select 1 from bot_discord_tokens where bot_id = ?")
+            .bind(bot_id)
+            .fetch_optional(db.read())
+            .await?
+            .is_some(),
+    )
 }
 
 /// Whether the saved token for `bot_id` is still `token`, read in the
@@ -64,16 +67,17 @@ pub async fn has(bot_id: &str) -> laravel::Result<bool> {
 /// write makes this false, so an old connection cannot repopulate reply
 /// targets for its replacement.
 pub async fn current_in(
-    tx: &mut laravel::db::AnyTransaction<'_>,
+    tx: &mut SqliteConnection,
     vault: &Vault,
     bot_id: &str,
     token: &str,
-) -> laravel::Result<bool> {
-    let sealed = tx
-        .query("select token from bot_discord_tokens where bot_id = ?")
-        .bind(bot_id)
-        .scalar::<Vec<u8>>()
-        .await?;
+) -> AppResult<bool> {
+    let sealed = sqlx::query_scalar::<_, Vec<u8>>(
+        "select token from bot_discord_tokens where bot_id = ?",
+    )
+    .bind(bot_id)
+    .fetch_optional(tx)
+    .await?;
     Ok(sealed
         .and_then(|sealed| open(vault, bot_id, &sealed).ok())
         .is_some_and(|current| current == token))
@@ -82,60 +86,57 @@ pub async fn current_in(
 /// Saves or removes a token and clears the old application's reply targets in
 /// one transaction, so a reply can never cross a rotation.
 pub async fn rotate(
+    db: &Database,
     vault: &Vault,
     bot_id: &str,
     token: Option<&str>,
     state_key: &str,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
     let sealed = token
         .map(|token| seal(vault, bot_id, token).map_err(vault_error))
         .transpose()?;
-    db::connection(APP)?
-        .transaction(async |tx| {
-            if let Some(sealed) = sealed {
-                tx.query(
-                    "insert into bot_discord_tokens (bot_id, token, updated_at) values (?, ?, ?)
-                     on conflict(bot_id) do update set token = excluded.token, updated_at = excluded.updated_at",
-                )
-                .bind(bot_id)
-                .bind(sealed)
-                .bind(crate::time::now_iso())
-                .statement()
-                .await?;
-            } else {
-                tx.query("delete from bot_discord_tokens where bot_id = ?")
-                    .bind(bot_id)
-                    .statement()
-                    .await?;
-            }
-            tx.query("delete from settings where key = ?")
-                .bind(state_key)
-                .statement()
-                .await?;
-            Ok(())
-        })
-        .await
+    let mut tx = db.begin().await?;
+    if let Some(sealed) = sealed {
+        sqlx::query(
+            "insert into bot_discord_tokens (bot_id, token, updated_at) values (?, ?, ?)
+             on conflict(bot_id) do update set token = excluded.token, updated_at = excluded.updated_at",
+        )
+        .bind(bot_id)
+        .bind(sealed)
+        .bind(crate::time::now_iso())
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query("delete from bot_discord_tokens where bot_id = ?")
+            .bind(bot_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("delete from settings where key = ?")
+        .bind(state_key)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Drops tokens of bots that no longer exist, as the TypeScript store did.
-pub async fn retain(keep: &HashSet<String>) -> laravel::Result<()> {
+pub async fn retain(db: &Database, keep: &HashSet<String>) -> AppResult<()> {
     if keep.is_empty() {
-        db::connection(APP)?
-            .query("delete from bot_discord_tokens")
-            .statement()
+        sqlx::query("delete from bot_discord_tokens")
+            .execute(db.write())
             .await?;
         return Ok(());
     }
     let mut ids: Vec<&str> = keep.iter().map(String::as_str).collect();
     ids.sort_unstable();
     let placeholders = vec!["?"; ids.len()].join(", ");
-    let mut query = db::connection(APP)?.query(laravel::db::sqlx::AssertSqlSafe(format!(
-        "delete from bot_discord_tokens where bot_id not in ({placeholders})"
-    )));
+    let sql = format!("delete from bot_discord_tokens where bot_id not in ({placeholders})");
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for id in ids {
-        query = query.bind(id.to_owned());
+        query = query.bind(id);
     }
-    query.statement().await?;
+    query.execute(db.write()).await?;
     Ok(())
 }
 
@@ -163,10 +164,10 @@ pub fn read_file(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
     Ok(tokens)
 }
 
-fn vault_error(error: VaultError) -> laravel::Error {
+fn vault_error(error: VaultError) -> AppError {
     match error {
         VaultError::Io(error) => error.into(),
-        other => laravel::abort_with(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        other => AppError::http(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
     }
 }
 

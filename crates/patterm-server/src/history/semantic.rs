@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use patterm_history::History;
@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::history::model_installer::Installer;
+use crate::app::App;
+use crate::database::Database;
+use crate::history::model_installer::{Installer, OnChange};
 use crate::settings::Setting;
 
 const IDLE_POLL: Duration = Duration::from_secs(15);
@@ -77,6 +79,7 @@ pub struct Semantic {
     maintenance_waiters: AtomicUsize,
     wake: Notify,
     stopped: AtomicBool,
+    on_change: OnceLock<OnChange>,
 }
 
 impl Semantic {
@@ -100,7 +103,13 @@ impl Semantic {
             maintenance_waiters: AtomicUsize::new(0),
             wake: Notify::new(),
             stopped: AtomicBool::new(false),
+            on_change: OnceLock::new(),
         })
+    }
+
+    pub fn on_change(&self, notify: OnChange) {
+        self.installer.on_change(Arc::clone(&notify));
+        let _ = self.on_change.set(notify);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -122,8 +131,8 @@ impl Semantic {
         self.threads
     }
 
-    async fn enabled(&self) -> bool {
-        crate::settings::read::<SemanticSearchSettings>()
+    async fn enabled(&self, db: &Database) -> bool {
+        crate::settings::read::<SemanticSearchSettings>(db)
             .await
             .is_ok_and(|settings| settings.enabled)
             && self.installed()
@@ -170,13 +179,13 @@ impl Semantic {
 
     /// Drops every passage and vector and queues all history again. The
     /// worker must be on with a verified model, as TypeScript's rebuild.
-    pub async fn rebuild(&self) -> Result<u64, String> {
-        if !self.enabled().await {
+    pub async fn rebuild(&self, db: &Database) -> Result<u64, String> {
+        if !self.enabled(db).await {
             return Err("Turn on semantic search to rebuild its index".to_owned());
         }
         let _waiting = self.wait_for_maintenance();
         let _maintenance = self.maintenance.lock().await;
-        if !self.enabled().await {
+        if !self.enabled(db).await {
             return Err("Turn on semantic search to rebuild its index".to_owned());
         }
         let queued = self
@@ -194,10 +203,10 @@ impl Semantic {
     /// the setting off first stops the loop taking new work; the maintenance
     /// lock waits for an embed step, and the installer slot waits for and
     /// cancels a live install before deleting its directory.
-    pub async fn remove(&self) -> Result<(), String> {
+    pub async fn remove(&self, app: &App) -> Result<(), String> {
         let _waiting = self.wait_for_maintenance();
         let _maintenance = self.maintenance.lock().await;
-        crate::settings::update(SemanticSearchSettings { enabled: false })
+        crate::settings::update(app, SemanticSearchSettings { enabled: false })
             .await
             .map_err(|error| error.to_string())?;
         self.installer
@@ -223,13 +232,13 @@ impl Semantic {
             state.error = error;
             changed
         };
-        if changed {
-            crate::history::announce_semantic_search();
+        if changed && let Some(notify) = self.on_change.get() {
+            notify();
         }
     }
 
     /// The model, loading it if needed. `None` when it is off or failed.
-    async fn embedder(&self) -> Option<Arc<Embedder>> {
+    async fn embedder(&self, db: &Database) -> Option<Arc<Embedder>> {
         if let Some(embedder) = self.state().embedder.clone() {
             return Some(embedder);
         }
@@ -238,13 +247,13 @@ impl Semantic {
         if let Some(embedder) = self.state().embedder.clone() {
             return Some(embedder);
         }
-        if !self.enabled().await || self.maintenance_wanted() {
+        if !self.enabled(db).await || self.maintenance_wanted() {
             return None;
         }
         self.set(IndexState::Loading, None);
         let model = self.model.clone();
         let threads = self.threads;
-        let loaded = laravel::task::spawn_blocking(move || Embedder::load(&model, threads)).await;
+        let loaded = tokio::task::spawn_blocking(move || Embedder::load(&model, threads)).await;
         match loaded {
             Ok(Ok(embedder)) => {
                 let mut state = self.state();
@@ -273,13 +282,18 @@ impl Semantic {
     /// search is off or can't embed the query within [`SEMANTIC_TIMEOUT`].
     /// A model still loading at the deadline keeps loading for the next
     /// search.
-    pub async fn query(self: &Arc<Self>, text: &str) -> Option<(Vec<f32>, Instant)> {
-        if !self.enabled().await {
+    pub async fn query(
+        self: &Arc<Self>,
+        db: &Database,
+        text: &str,
+    ) -> Option<(Vec<f32>, Instant)> {
+        if !self.enabled(db).await {
             return None;
         }
         let deadline = Instant::now() + SEMANTIC_TIMEOUT;
         let this = self.clone();
-        let load = laravel::task::spawn(async move { this.embedder().await });
+        let db = db.clone();
+        let load = tokio::spawn(async move { this.embedder(&db).await });
         let embedder = tokio::time::timeout_at(deadline, load).await.ok()?.ok()??;
         self.state().last_use = Instant::now();
         let vector = embedder.query_vector(text, deadline).await?;
@@ -295,10 +309,10 @@ impl Semantic {
     }
 
     /// Embeds history until [`Semantic::stop`].
-    pub async fn run(self: Arc<Self>) {
+    pub async fn run(self: Arc<Self>, db: Database) {
         let mut reconciled = false;
         while !self.is_stopped() {
-            if !self.enabled().await {
+            if !self.enabled(&db).await {
                 self.unload();
                 self.set(IndexState::Off, None);
                 reconciled = false;
@@ -307,7 +321,7 @@ impl Semantic {
             }
             if !reconciled {
                 let _maintenance = self.maintenance.lock().await;
-                if !self.enabled().await || self.maintenance_wanted() {
+                if !self.enabled(&db).await || self.maintenance_wanted() {
                     continue;
                 }
                 match self.history.writer().reconcile_embeddings().await {
@@ -329,14 +343,14 @@ impl Semantic {
                 self.rest(IndexState::Idle, IDLE_POLL).await;
                 continue;
             }
-            let Some(embedder) = self.embedder().await else {
+            let Some(embedder) = self.embedder(&db).await else {
                 // Loading failed; try again later or when woken.
                 self.sleep(UNLOAD_AFTER).await;
                 continue;
             };
             let step = {
                 let _maintenance = self.maintenance.lock().await;
-                if !self.enabled().await || self.maintenance_wanted() {
+                if !self.enabled(&db).await || self.maintenance_wanted() {
                     continue;
                 }
                 self.history
@@ -420,24 +434,26 @@ mod tests {
                 .expect("history"),
         );
         let semantic = Semantic::new(history, directory.path());
-        let app = laravel::Application::configure().create();
-        app.scope(async || {
-            let events = laravel::event::fake();
-            semantic.set(IndexState::Loading, None);
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while events.dispatched::<crate::events::DataChanged>().is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the transition announced");
-            events.assert_dispatched_times::<crate::events::DataChanged>(1);
-
-            semantic.set(IndexState::Loading, None);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            events.assert_dispatched_times::<crate::events::DataChanged>(1);
+        let bus = crate::events::Events::default();
+        let events = bus.fake();
+        semantic.on_change(Arc::new(move || {
+            bus.record_if_faked(&crate::events::DataChanged {
+                topics: vec![ChangeTopic::SemanticSearch],
+            });
+        }));
+        semantic.set(IndexState::Loading, None);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while events.dispatched::<crate::events::DataChanged>().is_empty() {
+                tokio::task::yield_now().await;
+            }
         })
-        .await;
+        .await
+        .expect("the transition announced");
+        events.assert_dispatched_times::<crate::events::DataChanged>(1);
+
+        semantic.set(IndexState::Loading, None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        events.assert_dispatched_times::<crate::events::DataChanged>(1);
     }
 
     #[tokio::test]

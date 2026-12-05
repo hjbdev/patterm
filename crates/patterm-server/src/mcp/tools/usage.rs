@@ -7,8 +7,9 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::error::AppResult;
 use crate::mcp::{Availability, Call, Caller, Registry};
-use crate::usage::{Usage, time::now_ms};
+use crate::usage::time::now_ms;
 
 pub fn register(registry: &mut Registry) {
     registry
@@ -75,10 +76,12 @@ fn days_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// Agents get the attribution without chart series.
-async fn summary(_call: Call, args: SummaryArgs) -> laravel::Result<Value> {
+async fn summary(call: Call, args: SummaryArgs) -> AppResult<Value> {
     let days = args.days.map_or(30, |days| days.0);
-    let usage = laravel::resolve::<Usage>().await?;
     Ok(serde_json::to_value(
-        usage.cached_summary(days, now_ms(), false).await?,
+        call.app
+            .usage
+            .cached_summary(&call.app, days, now_ms(), false)
+            .await?,
     )?)
 }

@@ -10,12 +10,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
-use laravel::http::client;
-use laravel::time::ToSpan;
 use md5::Digest as _;
 use patterm_protocol::browser::ChromeInstallState;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt as _;
+
+use crate::outbound_http::OutboundHttp;
 
 pub const CHROME_VERSIONS_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 const MARKER: &str = "installed.json";
@@ -139,6 +139,7 @@ impl ChromeInstaller {
     /// as the download progresses.
     pub async fn ensure(
         &self,
+        http: &OutboundHttp,
         changed: &(dyn Fn() + Send + Sync),
     ) -> Result<InstalledChrome, String> {
         if let Some(installed) = self.installed() {
@@ -148,7 +149,7 @@ impl ChromeInstaller {
         if let Some(installed) = self.installed() {
             return Ok(installed);
         }
-        match self.download(changed).await {
+        match self.download(http, changed).await {
             Ok(chrome) => {
                 self.set(ChromeInstallState::Installed {
                     version: chrome.version.clone(),
@@ -168,6 +169,7 @@ impl ChromeInstaller {
 
     async fn download(
         &self,
+        http: &OutboundHttp,
         changed: &(dyn Fn() + Send + Sync),
     ) -> Result<InstalledChrome, String> {
         #[derive(Deserialize)]
@@ -200,8 +202,9 @@ impl ChromeInstaller {
                 std::env::consts::ARCH
             ));
         };
-        let versions = client::get(&self.versions_url)
-            .total_timeout(60.seconds())
+        let versions = http
+            .get(&self.versions_url)
+            .total_timeout(Duration::from_secs(60))
             .send()
             .await
             .map_err(|error| error.to_string())?;
@@ -243,7 +246,7 @@ impl ChromeInstaller {
         let staging = self.directory.join(format!("{version}.partial"));
         let installed = self
             .fetch_and_install(
-                &url, &version, platform, &archive, &staging, &target, changed,
+                http, &url, &version, platform, &archive, &staging, &target, changed,
             )
             .await;
         let _ = tokio::fs::remove_file(&archive).await;
@@ -254,6 +257,7 @@ impl ChromeInstaller {
     #[allow(clippy::too_many_arguments, reason = "the paths of one install")]
     async fn fetch_and_install(
         &self,
+        http: &OutboundHttp,
         url: &str,
         version: &str,
         platform: &str,
@@ -262,7 +266,8 @@ impl ChromeInstaller {
         target: &Path,
         changed: &(dyn Fn() + Send + Sync),
     ) -> Result<InstalledChrome, String> {
-        let response = client::get(url)
+        let response = http
+            .get(url)
             .stream()
             .await
             .map_err(|error| error.to_string())?;

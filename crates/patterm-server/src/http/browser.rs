@@ -4,48 +4,43 @@
 
 use std::time::Duration;
 
-use laravel::container::Inject;
-use laravel::db;
-use laravel::http::Json;
-use laravel::routing::{Params, Router};
+use axum::extract::{Path, State};
+use axum::routing::get;
+use axum::{Json, Router};
 use patterm_protocol::browser::{BrowserFrame, BrowserFrameQuery, BrowserState};
-use serde::Deserialize;
 
 use super::ApiQuery;
-use crate::browser::Browsers;
-use crate::database::APP_READ;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::mcp::refused;
 
-pub fn routes(route: &mut Router) {
-    route.get("/browser/{process_id}/state", state);
-    route.get("/browser/{process_id}/frame", frame);
-}
-
-#[derive(Deserialize)]
-struct Process {
-    process_id: String,
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/browser/{process_id}/state", get(state))
+        .route("/api/browser/{process_id}/frame", get(frame))
 }
 
 async fn state(
-    browsers: Inject<Browsers>,
-    Params(process): Params<Process>,
-) -> laravel::Result<Json<BrowserState>> {
-    let session = session_for(&process.process_id).await?;
-    Ok(Json(browsers.state(&session)))
+    State(app): State<App>,
+    Path(process_id): Path<String>,
+) -> AppResult<Json<BrowserState>> {
+    let session = session_for(&app.db, &process_id).await?;
+    Ok(Json(app.browsers.state(&session)))
 }
 
 async fn frame(
-    browsers: Inject<Browsers>,
-    Params(process): Params<Process>,
+    State(app): State<App>,
+    Path(process_id): Path<String>,
     ApiQuery(query): ApiQuery<BrowserFrameQuery>,
-) -> laravel::Result<Json<BrowserFrame>> {
+) -> AppResult<Json<BrowserFrame>> {
     let wait = query.wait_ms.unwrap_or(BrowserFrameQuery::DEFAULT_WAIT_MS);
     if wait > BrowserFrameQuery::MAX_WAIT_MS {
         return Err(refused("wait_ms must be at most 25000"));
     }
-    let session = session_for(&process.process_id).await?;
+    let session = session_for(&app.db, &process_id).await?;
     Ok(Json(
-        browsers
+        app.browsers
             .frame(
                 &session,
                 query.after.unwrap_or(0),
@@ -56,18 +51,16 @@ async fn frame(
 }
 
 /// The running session of the agent `process_id`.
-pub async fn session_for(process_id: &str) -> laravel::Result<String> {
+pub async fn session_for(db: &Database, process_id: &str) -> AppResult<String> {
     if !(1..=200).contains(&process_id.encode_utf16().count()) {
         return Err(refused("process_id must be 1 to 200 characters"));
     }
-    db::connection(APP_READ)?
-        .query(
-            "select id from sessions where process_id = ? and exited_at is null
-             order by started_at desc limit 1",
-        )
-        .bind(process_id)
-        .scalar::<Option<String>>()
-        .await?
-        .flatten()
-        .ok_or_else(|| refused("That agent is not running"))
+    let session: Option<String> = sqlx::query_scalar(
+        "select id from sessions where process_id = ? and exited_at is null
+         order by started_at desc limit 1",
+    )
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?;
+    session.ok_or_else(|| refused("That agent is not running"))
 }

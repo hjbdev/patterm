@@ -356,12 +356,13 @@ fn shell_quote(value: &str) -> String {
 /// user's to manage in Codex. A `replay` of a failure the agent already
 /// reported raises nothing when it has had that server's notice before.
 pub async fn codex_failed(
+    app: &crate::app::App,
     process_id: &str,
     name: &str,
     error: &str,
     replay: bool,
-) -> laravel::Result<()> {
-    let servers = super::servers::for_launch("codex").await?;
+) -> crate::error::AppResult<()> {
+    let servers = super::servers::for_launch(app, "codex").await?;
     let delivered_as = |server: &ServerConfig| {
         let ours = format!("patterm_{}", server.name);
         name == server.name
@@ -379,20 +380,20 @@ pub async fn codex_failed(
     };
     let dedupe_key = format!("mcp-startup:{}", server.name);
     if replay {
-        let had: Option<i64> = laravel::db::connection(crate::database::APP_READ)?
-            .query("select 1 from notifications where process_id = ? and dedupe_key = ? limit 1")
-            .bind(process_id)
-            .bind(&dedupe_key)
-            .scalar()
-            .await?;
+        let had: Option<i64> = sqlx::query_scalar(
+            "select 1 from notifications where process_id = ? and dedupe_key = ? limit 1",
+        )
+        .bind(process_id)
+        .bind(&dedupe_key)
+        .fetch_optional(app.db.read())
+        .await?;
         if had.is_some() {
             return Ok(());
         }
     }
     let (title, body) = codex_startup_notice(server, error);
-    let messages = laravel::resolve::<crate::agent_messages::AgentMessages>().await?;
     crate::notifications::raise(
-        &messages,
+        app,
         crate::notifications::Raise {
             process_id: Some(process_id),
             title: Some(&title),
@@ -463,13 +464,14 @@ pub enum LaunchEntries {
 /// its own runtime-dir copy, which the helpers inherit by name, so it must
 /// never reach Codex's overrides.
 pub async fn launch_entries(
+    app: &crate::app::App,
     harness: &str,
     binary: &Path,
     socket: &Path,
     identity_file: &Path,
     cwd: &Path,
-) -> laravel::Result<LaunchEntries> {
-    let servers = super::servers::for_launch(harness).await?;
+) -> crate::error::AppResult<LaunchEntries> {
+    let servers = super::servers::for_launch(app, harness).await?;
     let command = binary.to_string_lossy().into_owned();
     let socket = socket.to_string_lossy().into_owned();
     let session_shim = || Shim {
@@ -484,7 +486,7 @@ pub async fn launch_entries(
     };
     Ok(match harness {
         "claude" => {
-            let proxy = proxy_url().await;
+            let proxy = proxy_url(app);
             LaunchEntries::Claude(claude_servers(
                 &servers,
                 &session_shim(),
@@ -494,7 +496,7 @@ pub async fn launch_entries(
         }
         "agy" => LaunchEntries::Agy(agy_servers(&servers, &session_shim())),
         "codex" => {
-            let proxy = proxy_url().await;
+            let proxy = proxy_url(app);
             let codex_home = std::env::var_os("CODEX_HOME")
                 .filter(|home| !home.is_empty())
                 .map(PathBuf::from)
@@ -529,7 +531,7 @@ pub async fn launch_entries(
 }
 
 /// The proxy's base URL, when it's running.
-async fn proxy_url() -> Option<String> {
-    let inner = super::service::External::resolve().await.ok()?;
+fn proxy_url(app: &crate::app::App) -> Option<String> {
+    let inner = app.external.get().ok()?;
     inner.proxy.as_ref().map(super::proxy::McpHttpProxy::url)
 }

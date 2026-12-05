@@ -7,7 +7,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::bots::inbox::{self, FocusAuthority, Item};
-use crate::bots::relay;
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::mcp::{Call, Caller, Registry, refused};
 
 pub fn register(registry: &mut Registry) {
@@ -66,7 +67,7 @@ struct ItemsArgs {
     offset: Option<f64>,
 }
 
-async fn set(call: Call, args: SetArgs) -> laravel::Result<Value> {
+async fn set(call: Call, args: SetArgs) -> AppResult<Value> {
     let bot_id = bot_id(&call.caller).ok_or_else(|| {
         refused("assistant_focus_set: only the assistant and bots can use Focus mode")
     })?;
@@ -80,23 +81,23 @@ async fn set(call: Call, args: SetArgs) -> laravel::Result<Value> {
                 .ok_or_else(|| refused("assistant_focus_set: only bots can use Focus mode"))?,
         )
     };
-    laravel::resolve::<relay::Relay>()
-        .await?
-        .set_focus_caller(&bot_id, args.enabled, authority)
+    call.app
+        .bots_relay
+        .set_focus_caller(&call.app, &bot_id, args.enabled, authority)
         .await?;
-    focus_value(&bot_id).await
+    focus_value(&call.app.db, &bot_id).await
 }
 
-async fn items(call: Call, args: ItemsArgs) -> laravel::Result<Value> {
+async fn items(call: Call, args: ItemsArgs) -> AppResult<Value> {
     let bot_id = bot_id(&call.caller).ok_or_else(|| {
         refused("assistant_focus: only the assistant and bots can use Focus mode")
     })?;
     let limit = args.limit.unwrap_or(20.0).clamp(0.0, 100.0) as usize;
     let offset = args.offset.unwrap_or(0.0).max(0.0) as usize;
-    let listed = inbox::list(&bot_id, args.digest_id.as_deref(), limit, offset).await?;
-    let focus = inbox::focus(&bot_id).await?;
+    let listed = inbox::list(&call.app.db, &bot_id, args.digest_id.as_deref(), limit, offset).await?;
+    let focus = inbox::focus(&call.app.db, &bot_id).await?;
     let pending = if args.digest_id.is_some() {
-        inbox::list(&bot_id, None, 0, 0).await?.total
+        inbox::list(&call.app.db, &bot_id, None, 0, 0).await?.total
     } else {
         listed.total
     };
@@ -111,9 +112,9 @@ async fn items(call: Call, args: ItemsArgs) -> laravel::Result<Value> {
     }))
 }
 
-async fn focus_value(bot_id: &str) -> laravel::Result<Value> {
-    let focus = inbox::focus(bot_id).await?;
-    let pending = inbox::list(bot_id, None, 0, 0).await?.total;
+async fn focus_value(db: &Database, bot_id: &str) -> AppResult<Value> {
+    let focus = inbox::focus(db, bot_id).await?;
+    let pending = inbox::list(db, bot_id, None, 0, 0).await?.total;
     Ok(json!({
         "enabled": focus.enabled,
         "since": focus.since,

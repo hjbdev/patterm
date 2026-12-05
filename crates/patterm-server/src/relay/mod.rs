@@ -26,12 +26,15 @@ pub mod workbench;
 pub use client::socket;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use serde_json::Value;
 
+use crate::app::{App, AppState};
+use crate::database::Database;
+use crate::error::AppResult;
 use crate::pairing::{Peers, hosts};
 use crate::socket::{ClientId, Sockets};
 
@@ -51,6 +54,7 @@ pub const NOT_RELAYED: &str = "That request cannot reach another host.";
 /// The relay's state, kept in [`Peers`].
 #[derive(Default)]
 pub struct State {
+    app: OnceLock<Weak<AppState>>,
     sockets: OnceLock<Sockets>,
     router: OnceLock<axum::Router>,
     inner: Mutex<Inner>,
@@ -128,6 +132,14 @@ impl Inner {
 }
 
 impl State {
+    pub(crate) fn bind_app(&self, app: &App) {
+        let _ = self.app.set(Arc::downgrade(app));
+    }
+
+    pub(crate) fn app(&self) -> Option<App> {
+        self.app.get().and_then(Weak::upgrade)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -138,7 +150,9 @@ impl State {
 }
 
 /// A link generation was installed.
-pub fn connected(peers: &Peers, host_id: &str, name: &str, generation: u64) {
+pub fn connected(app: &App, host_id: &str, name: &str, generation: u64) {
+    let peers = &app.peers;
+    peers.relay().bind_app(app);
     {
         let mut inner = peers.relay().lock();
         inner
@@ -146,14 +160,14 @@ pub fn connected(peers: &Peers, host_id: &str, name: &str, generation: u64) {
             .insert(host_id.to_owned(), (name.to_owned(), generation));
         inner.invalidate_names();
     }
-    let peers = peers.clone();
+    let app = Arc::clone(app);
     let host_id = host_id.to_owned();
     let name = name.to_owned();
-    notifications::reset(&peers);
-    laravel::task::spawn(async move {
-        workbench::refresh(&peers, &host_id).await;
-        terminals::reconnected(&peers, &host_id, generation).await;
-        conversations::reconnected(&peers, &host_id, generation, &name).await;
+    notifications::reset(&app.peers);
+    tokio::spawn(async move {
+        workbench::refresh(&app, &host_id).await;
+        terminals::reconnected(&app.peers, &host_id, generation).await;
+        conversations::reconnected(&app.peers, &host_id, generation, &name).await;
     });
 }
 
@@ -256,7 +270,8 @@ pub fn lane_key(params: &Value) -> Option<String> {
 }
 
 /// Paired hosts' names, and this host's.
-pub async fn names(peers: &Peers) -> laravel::Result<Names> {
+pub async fn names(app: &App) -> AppResult<Names> {
+    let peers = &app.peers;
     loop {
         let revision = {
             let inner = peers.relay().lock();
@@ -268,8 +283,8 @@ pub async fn names(peers: &Peers) -> laravel::Result<Names> {
             inner.names_revision
         };
         let names = Names {
-            me: hosts::identity().await?.name,
-            peers: hosts::peers()
+            me: hosts::identity(&app.db).await?.name,
+            peers: hosts::peers(&app.db)
                 .await?
                 .into_iter()
                 .map(|peer| (peer.name, peer.host_id, peer.show_agents))
@@ -290,8 +305,13 @@ pub fn names_changed(peers: &Peers) {
 }
 
 /// How requests and replies are rewritten for one paired host.
-pub async fn view(peer_name: &str, host_id: &str, me: &str) -> laravel::Result<ids::View> {
-    let links = crate::pairing::projects::links(Some(host_id))
+pub async fn view(
+    db: &Database,
+    peer_name: &str,
+    host_id: &str,
+    me: &str,
+) -> AppResult<ids::View> {
+    let links = crate::pairing::projects::links(db, Some(host_id))
         .await?
         .into_iter()
         .map(|link| (link.project_id, link.remote_project_id))
@@ -306,18 +326,19 @@ pub async fn view(peer_name: &str, host_id: &str, me: &str) -> laravel::Result<i
 /// An event from a connected host's `generation`; it takes effect only
 /// while that generation is current.
 pub async fn event(
-    peers: &Peers,
+    app: &App,
     host_id: &str,
     generation: u64,
     event: &str,
     payload: Option<Value>,
-) -> laravel::Result<()> {
+) -> AppResult<()> {
+    let peers = &app.peers;
     if peers.generation(host_id) != Some(generation) {
         return Ok(());
     }
     match event {
         "workbench.changed" => {
-            workbench::refresh(peers, host_id).await;
+            workbench::refresh(app, host_id).await;
             Ok(())
         }
         "terminal.control" => {
@@ -338,7 +359,7 @@ pub async fn event(
             workbench::data_changed(peers, payload.as_ref());
             Ok(())
         }
-        "conversation.event" => conversations::event(peers, host_id, generation, payload).await,
+        "conversation.event" => conversations::event(app, host_id, generation, payload).await,
         _ => Ok(()),
     }
 }

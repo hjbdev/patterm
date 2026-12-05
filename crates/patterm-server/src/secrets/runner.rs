@@ -19,6 +19,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio::sync::Notify;
 
 use super::fail;
+use crate::error::AppResult;
 use crate::paths::normalise;
 
 /// Output kept per stream, after masking. A command that prints more keeps
@@ -72,7 +73,7 @@ pub struct Runner {
 }
 
 impl Runner {
-    pub async fn run(&self, input: RunInput) -> laravel::Result<RunResult> {
+    pub async fn run(&self, input: RunInput) -> AppResult<RunResult> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let abort = Arc::new(Notify::new());
         {
@@ -151,7 +152,7 @@ impl Drop for Group {
     }
 }
 
-async fn run(input: &RunInput, abort: &Notify) -> laravel::Result<RunResult> {
+async fn run(input: &RunInput, abort: &Notify) -> AppResult<RunResult> {
     // The owner's login-shell environment, as a terminal has it.
     let base = crate::shell_environment::resolved().await;
     let mut command = tokio::process::Command::new("sh");
@@ -418,7 +419,7 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 
 /// `target` from the agent's working folder: an absolute path as it is,
 /// a relative one resolved against `cwd` as Node's `path.resolve` does.
-pub fn place(cwd: Option<&str>, target: Option<&str>) -> laravel::Result<PathBuf> {
+pub fn place(cwd: Option<&str>, target: Option<&str>) -> AppResult<PathBuf> {
     if let Some(target) = target.filter(|target| Path::new(target).is_absolute()) {
         return Ok(PathBuf::from(target));
     }
@@ -432,7 +433,7 @@ pub fn place(cwd: Option<&str>, target: Option<&str>) -> laravel::Result<PathBuf
 
 /// Writes `NAME=value` lines into a dotenv file, replacing ones already
 /// there, with mode 0600, and keeps it out of git.
-pub async fn write(file: &Path, entries: &[(String, String)]) -> laravel::Result<Written> {
+pub async fn write(file: &Path, entries: &[(String, String)]) -> AppResult<Written> {
     let shown = file.display();
     // A symlink would put the secret in a file the git checks never see.
     match tokio::fs::symlink_metadata(file).await {
@@ -500,7 +501,7 @@ enum Placed {
     Mode,
 }
 
-fn symlink_refusal(file: &Path) -> laravel::Error {
+fn symlink_refusal(file: &Path) -> crate::error::AppError {
     fail(format!(
         "{} is a symlink; write to the file it points to",
         file.display()
@@ -584,7 +585,7 @@ fn write_in_place(target: &Path, text: &[u8]) -> std::io::Result<Placed> {
     Ok(Placed::Written)
 }
 
-fn io_failure(path: &Path, error: &std::io::Error) -> laravel::Error {
+fn io_failure(path: &Path, error: &std::io::Error) -> crate::error::AppError {
     fail(format!("{}: {}", error_code(error), path.display()))
 }
 
@@ -606,7 +607,7 @@ fn dotenv_quote(value: &str) -> String {
 
 /// Keeps a written secrets file out of commits, unless git already tracks
 /// it, which the agent must sort out with the owner.
-async fn exclude_from_git(file: &Path) -> laravel::Result<Written> {
+async fn exclude_from_git(file: &Path) -> AppResult<Written> {
     let none = Written {
         excluded: None,
         warning: None,

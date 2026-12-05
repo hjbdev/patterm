@@ -1,26 +1,27 @@
 //! `/api/routines` and `/api/routine-runs`: the owner's Scheduled page. The
 //! owner reaches every project's routines and runs.
 
-use laravel::container::Inject;
-use laravel::http::Json;
-use laravel::routing::{Params, Router};
+use axum::extract::{Path, State};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
 use patterm_protocol::routines::{
     RoutineChanges, RoutineDeleted, RoutineList, RoutineLogQuery, RoutineRecord, RoutineRunRecord,
     RoutineRuns, RoutineRunsQuery,
 };
 
 use super::{ApiJson, ApiQuery};
-use crate::routines::{Actor, Problem, Routines, Within};
+use crate::app::App;
+use crate::error::AppResult;
+use crate::routines::{Actor, Problem, Within};
 
-pub fn routes(route: &mut Router) {
-    route.get("/routines", list);
-    route.post("/routines", create);
-    route.put("/routines/{routine}", update);
-    route.delete("/routines/{routine}", delete);
-    route.post("/routines/{routine}/run", run_now);
-    route.get("/routines/{routine}/runs", runs);
-    route.get("/routine-runs", log);
-    route.get("/routine-runs/{run}", run);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/routines", get(list).post(create))
+        .route("/api/routines/{routine}", put(update).delete(delete))
+        .route("/api/routines/{routine}/run", post(run_now))
+        .route("/api/routines/{routine}/runs", get(runs))
+        .route("/api/routine-runs", get(log))
+        .route("/api/routine-runs/{run}", get(run))
 }
 
 fn page(
@@ -29,7 +30,7 @@ fn page(
     min: i64,
     max: i64,
     field: &'static str,
-) -> laravel::Result<i64> {
+) -> AppResult<i64> {
     let value = value.unwrap_or(default);
     if (min..=max).contains(&value) {
         Ok(value)
@@ -42,94 +43,103 @@ fn page(
     }
 }
 
-async fn list(routines: Inject<Routines>) -> laravel::Result<Json<RoutineList>> {
+async fn list(State(app): State<App>) -> AppResult<Json<RoutineList>> {
     Ok(Json(RoutineList {
-        routines: routines.list(None).await.map_err(Problem::for_http)?,
+        routines: app
+            .routines
+            .list(&app.db, None)
+            .await
+            .map_err(Problem::for_http)?,
     }))
 }
 
 async fn create(
-    routines: Inject<Routines>,
+    State(app): State<App>,
     ApiJson(changes): ApiJson<RoutineChanges>,
-) -> laravel::Result<Json<RoutineRecord>> {
+) -> AppResult<Json<RoutineRecord>> {
     Ok(Json(
-        routines
-            .create(changes, &Actor::User)
+        app.routines
+            .create(&app, changes, &Actor::User)
             .await
             .map_err(Problem::for_http)?,
     ))
 }
 
 async fn update(
-    routines: Inject<Routines>,
-    Params(routine_id): Params<String>,
+    State(app): State<App>,
+    Path(routine_id): Path<String>,
     ApiJson(changes): ApiJson<RoutineChanges>,
-) -> laravel::Result<Json<RoutineRecord>> {
+) -> AppResult<Json<RoutineRecord>> {
     Ok(Json(
-        routines
-            .update(&routine_id, changes, Within::Workspace)
+        app.routines
+            .update(&app, &routine_id, changes, Within::Workspace)
             .await
             .map_err(Problem::for_http)?,
     ))
 }
 
 async fn delete(
-    routines: Inject<Routines>,
-    Params(routine_id): Params<String>,
-) -> laravel::Result<Json<RoutineDeleted>> {
-    routines
-        .delete(&routine_id, Within::Workspace)
+    State(app): State<App>,
+    Path(routine_id): Path<String>,
+) -> AppResult<Json<RoutineDeleted>> {
+    app.routines
+        .delete(&app, &routine_id, Within::Workspace)
         .await
         .map_err(Problem::for_http)?;
     Ok(Json(RoutineDeleted { ok: true }))
 }
 
 async fn run_now(
-    routines: Inject<Routines>,
-    Params(routine_id): Params<String>,
-) -> laravel::Result<Json<RoutineRunRecord>> {
+    State(app): State<App>,
+    Path(routine_id): Path<String>,
+) -> AppResult<Json<RoutineRunRecord>> {
     Ok(Json(
-        routines
-            .run_now(&routine_id, Within::Workspace)
+        app.routines
+            .run_now(&app, &routine_id, Within::Workspace)
             .await
             .map_err(Problem::for_http)?,
     ))
 }
 
 async fn runs(
-    routines: Inject<Routines>,
-    Params(routine_id): Params<String>,
+    State(app): State<App>,
+    Path(routine_id): Path<String>,
     ApiQuery(query): ApiQuery<RoutineRunsQuery>,
-) -> laravel::Result<Json<RoutineRuns>> {
+) -> AppResult<Json<RoutineRuns>> {
     let limit = page(query.limit, 20, 1, 100, "limit")?;
     Ok(Json(RoutineRuns {
-        runs: routines
-            .runs(&routine_id, limit)
+        runs: app
+            .routines
+            .runs(&app.db, &routine_id, limit)
             .await
             .map_err(Problem::for_http)?,
     }))
 }
 
 async fn log(
-    routines: Inject<Routines>,
+    State(app): State<App>,
     ApiQuery(query): ApiQuery<RoutineLogQuery>,
-) -> laravel::Result<Json<RoutineRuns>> {
+) -> AppResult<Json<RoutineRuns>> {
     let limit = page(query.limit, 20, 1, 100, "limit")?;
     let offset = page(query.offset, 0, 0, i64::MAX, "offset")?;
     let routine_id = query.routine_id.filter(|id| !id.is_empty());
     Ok(Json(RoutineRuns {
-        runs: routines
-            .reports(limit, offset, routine_id.as_deref(), None)
+        runs: app
+            .routines
+            .reports(&app.db, limit, offset, routine_id.as_deref(), None)
             .await
             .map_err(Problem::for_http)?,
     }))
 }
 
 async fn run(
-    routines: Inject<Routines>,
-    Params(run_id): Params<String>,
-) -> laravel::Result<Json<RoutineRunRecord>> {
+    State(app): State<App>,
+    Path(run_id): Path<String>,
+) -> AppResult<Json<RoutineRunRecord>> {
     Ok(Json(
-        routines.get_run(&run_id).await.map_err(Problem::for_http)?,
+        app.routines
+            .get_run(&app.db, &run_id)
+            .await
+            .map_err(Problem::for_http)?,
     ))
 }

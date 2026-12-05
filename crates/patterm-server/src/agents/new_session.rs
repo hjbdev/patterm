@@ -9,29 +9,28 @@
 
 use std::path::Path;
 
-use laravel::db;
-use laravel::http::StatusCode;
+use axum::http::StatusCode;
 use patterm_protocol::agents::{AgentNew, AgentNewStarted};
 use patterm_protocol::harnesses::HarnessId;
 
 use super::start::{self, Request};
-use crate::database::APP_READ;
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
 use crate::socket::{Access, Caller, Lane, Operations};
-use crate::terminals::Terminals;
 
 pub fn register(operations: &mut Operations) {
     operations.add(
         "patterm:agent:new",
         Lane::Ordered,
         Access::Controller,
-        async |_caller: Caller, request: AgentNew| {
-            let terminals = laravel::resolve::<Terminals>().await?;
-            new_session(&terminals, &request.process_id, &request.project_id).await
+        async |caller: Caller, request: AgentNew| {
+            new_session(&caller.app, &request.process_id, &request.project_id).await
         },
     );
 }
 
-#[derive(db::FromRow)]
+#[derive(sqlx::FromRow)]
 struct Source {
     harness: String,
     model: Option<String>,
@@ -44,26 +43,25 @@ struct Source {
 }
 
 pub async fn new_session(
-    terminals: &Terminals,
+    app: &App,
     process_id: &str,
     project_id: &str,
-) -> laravel::Result<AgentNewStarted> {
+) -> AppResult<AgentNewStarted> {
     if process_id.is_empty() || project_id.is_empty() {
         return Err(unprocessable("process_id and project_id are required"));
     }
-    let source = db::connection(APP_READ)?
-        .query(
-            "select sessions.harness, sessions.model, sessions.reasoning, sessions.service_tier,
-               sessions.cwd, sessions.worktree_id, processes.status, processes.activity
-             from sessions join processes on processes.id = sessions.process_id
-             where sessions.process_id = ? and sessions.project_id = ?
-             order by sessions.started_at desc limit 1",
-        )
-        .bind(process_id)
-        .bind(project_id)
-        .select_one_as::<Source>()
-        .await?
-        .ok_or_else(|| unprocessable(format!("unknown Integrated agent: {process_id}")))?;
+    let source = sqlx::query_as::<_, Source>(
+        "select sessions.harness, sessions.model, sessions.reasoning, sessions.service_tier,
+           sessions.cwd, sessions.worktree_id, processes.status, processes.activity
+         from sessions join processes on processes.id = sessions.process_id
+         where sessions.process_id = ? and sessions.project_id = ?
+         order by sessions.started_at desc limit 1",
+    )
+    .bind(process_id)
+    .bind(project_id)
+    .fetch_optional(app.db.read())
+    .await?
+    .ok_or_else(|| unprocessable(format!("unknown Integrated agent: {process_id}")))?;
     let harness =
         serde_json::from_value::<HarnessId>(serde_json::Value::String(source.harness.clone()))
             .map_err(|_| {
@@ -74,25 +72,28 @@ pub async fn new_session(
             })?;
 
     // Decided before the launch, so the new agent can't affect the check.
-    let replace = replaceable(process_id, &source).await?;
-    let worktree_id = super::restart::live_worktree(source.worktree_id.as_deref(), project_id)
+    let replace = replaceable(&app.db, process_id, &source).await?;
+    let worktree_id = super::restart::live_worktree(&app.db, source.worktree_id.as_deref(), project_id)
         .await?
         .and(source.worktree_id);
     let cwd = source.cwd.filter(|cwd| Path::new(cwd).is_dir());
-    let launched = start::start(Request {
-        harness: Some(harness),
-        model: source.model,
-        reasoning: source.reasoning,
-        service_tier: source.service_tier,
-        project_id: project_id.to_owned(),
-        worktree_id,
-        cwd,
-        session_role: "orchestrator".to_owned(),
-        ..Request::default()
-    })
+    let launched = start::start(
+        app,
+        Request {
+            harness: Some(harness),
+            model: source.model,
+            reasoning: source.reasoning,
+            service_tier: source.service_tier,
+            project_id: project_id.to_owned(),
+            worktree_id,
+            cwd,
+            session_role: "orchestrator".to_owned(),
+            ..Request::default()
+        },
+    )
     .await?;
     let replaced_process_id = if replace {
-        crate::processes::close(terminals, process_id).await?;
+        crate::processes::close(app, process_id).await?;
         Some(process_id.to_owned())
     } else {
         None
@@ -108,21 +109,22 @@ pub async fn new_session(
 
 /// An ended agent, or an idle or failed one without running children. A
 /// failed turn has finished; anything else may still be running.
-async fn replaceable(process_id: &str, source: &Source) -> laravel::Result<bool> {
+async fn replaceable(db: &Database, process_id: &str, source: &Source) -> AppResult<bool> {
     if source.status != "running" {
         return Ok(true);
     }
     if !matches!(source.activity.as_deref(), Some("idle" | "error")) {
         return Ok(false);
     }
-    let child: Option<i64> = db::connection(APP_READ)?
-        .query("select 1 from processes where parent_process_id = ? and status = 'running' limit 1")
-        .bind(process_id)
-        .scalar()
-        .await?;
+    let child: Option<i64> = sqlx::query_scalar(
+        "select 1 from processes where parent_process_id = ? and status = 'running' limit 1",
+    )
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?;
     Ok(child.is_none())
 }
 
-fn unprocessable(message: impl Into<String>) -> laravel::Error {
-    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.into())
+fn unprocessable(message: impl Into<String>) -> AppError {
+    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }
