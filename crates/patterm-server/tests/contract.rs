@@ -5390,7 +5390,26 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         }
     }
 
-    // OpenCode's shared bridge lists what any local OpenCode agent may call:
+    // Focus tools are advertised as in TypeScript, but only the owning bot
+    // or assistant can read or change Focus.
+    for (tool, args) in [
+        ("assistant_focus", json!({})),
+        ("assistant_focus_set", json!({"enabled": true})),
+    ] {
+        let reply = mcp_request(
+            &socket,
+            &json!({"tool": tool, "identity": "identity-orch", "args": args}),
+        )
+        .await;
+        assert!(
+            reply["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("only the assistant and bots")),
+            "{tool}: {reply}"
+        );
+    }
+
+    // OpenCode's shared bridge lists what a local OpenCode agent may call:
     // not role-gated tools, nor `execute`, since OpenCode has its own code
     // mode. A token that isn't the saved one lists nothing.
     let token = "6f1c2b9e-3d4a-4c5b-8e7f-0a1b2c3d4e5f";

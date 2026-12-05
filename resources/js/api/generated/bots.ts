@@ -74,6 +74,11 @@ pending: number,
 allowed: boolean, };
 
 /**
+ * Turns a bot's Focus mode on or off.
+ */
+export type BotFocusUpdate = { enabled: boolean, };
+
+/**
  * Which user projects a bot works in: none, the ones named, or all.
  */
 export type BotPurview = { "kind": "none" } | { "kind": "all" } | { "kind": "projects", projectIds: Array<string>, };

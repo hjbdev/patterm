@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 
 use crate::bots::inbox::{self, FocusAuthority, Item};
 use crate::bots::relay;
-use crate::mcp::{Availability, Call, Caller, Registry, refused};
+use crate::mcp::{Call, Caller, Registry, refused};
 
 pub fn register(registry: &mut Registry) {
+    // Match the TypeScript catalogue. Both handlers check the actual caller.
     registry
         .tool(
             "assistant_focus_set",
@@ -23,7 +24,6 @@ pub fn register(registry: &mut Registry) {
             "Focus holds only what would interrupt you unprompted. The user's own messages, your tool calls, and running agents carry on, and the user still sees notifications in the app.",
             "Turning focus off delivers one digest of everything held; read the full items with assistant_focus.",
         ])
-        .unavailable(unavailable)
         .handle(set);
     registry
         .tool(
@@ -32,17 +32,7 @@ pub fn register(registry: &mut Registry) {
             "Assistant and bots with Focus mode: Focus mode status, with held items or a delivered focus digest's items in full.",
         )
         .reads()
-        .unavailable(unavailable)
         .handle(items);
-}
-
-fn unavailable(caller: Option<&Caller>, _: &Availability) -> Option<String> {
-    let listed = caller.is_none_or(|caller| {
-        caller.is_bot()
-            || caller.is_assistant()
-            || caller.session_id.is_empty() && caller.harness.as_deref() == Some("opencode")
-    });
-    (!listed).then(|| "Only the assistant and bots can use Focus mode".to_owned())
 }
 
 fn bot_id(caller: &Caller) -> Option<String> {
