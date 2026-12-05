@@ -467,6 +467,9 @@ const loadingTranscript = ref(false);
 const transcriptLoaded = ref(false);
 const historyError = ref('');
 let historyLoaded = false;
+// A reset after the server expires an archive cursor reads one fresh
+// snapshot and does not immediately try the older page again.
+let archiveResetPending = false;
 // Providers that expose a native event stream set this in their snapshot.
 const streaming = ref(false);
 // The assistant's voice view summarises the same conversation as an action log.
@@ -892,7 +895,8 @@ async function applySnapshot(load: () => Promise<Record<string, unknown>>, reque
     // A resumed conversation opens with little or nothing live, and collapsed
     // tool bursts can age out their triggering prompt, so backfill until a
     // full turn is visible.
-    if (!historyLoaded) maybeAutoLoadOlder();
+    if (!historyLoaded && !archiveResetPending) maybeAutoLoadOlder();
+    archiveResetPending = false;
   } catch (cause) {
     // A read that fails after the agent ended only saw its host go away.
     if (token !== generation || stopped || (ended.value && !readOnly) || request < appliedSequence) return;
@@ -943,7 +947,22 @@ async function loadOlder(): Promise<void> {
     historyCursor.value = typeof page.cursor === 'string' ? page.cursor : null;
     historyTruncated.value = historyCursor.value !== null;
   } catch (cause) {
-    if (token === generation && !stopped) historyError.value = cause instanceof Error ? cause.message : String(cause);
+    if (token === generation && !stopped) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      if (message.includes('cursor expired')) {
+        // The archive changed, so this cursor is gone. Read one fresh
+        // snapshot and let the user page again; never retry it in a loop.
+        historyError.value = '';
+        historyCursor.value = null;
+        historyTruncated.value = false;
+        historyLoaded = false;
+        archivedRows = [];
+        archiveResetPending = true;
+        void refresh();
+      } else {
+        historyError.value = message;
+      }
+    }
   } finally {
     if (token === generation) {
       loadingOlder.value = false;
