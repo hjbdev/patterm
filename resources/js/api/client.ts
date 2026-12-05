@@ -108,7 +108,9 @@ export const semanticApi = {
   status: () => apiRequest<SemanticSearchStatus>('GET', '/api/settings/semantic-search'),
   update: (input: SemanticSearchUpdate) => apiRequest<SemanticSearchStatus>('PUT', '/api/settings/semantic-search', input),
   install: () => apiRequest<SemanticSearchStatus>('POST', '/api/settings/semantic-search/install', {}),
-  cancel: () => apiRequest<SemanticSearchStatus>('POST', '/api/settings/semantic-search/cancel', {})
+  cancel: () => apiRequest<SemanticSearchStatus>('POST', '/api/settings/semantic-search/cancel', {}),
+  rebuild: () => apiRequest<SemanticSearchStatus>('POST', '/api/settings/semantic-search/rebuild', {}),
+  remove: () => apiRequest<SemanticSearchStatus>('POST', '/api/settings/semantic-search/remove', { confirmed: true })
 };
 
 const project = (id: string) => `/api/projects/${encodeURIComponent(id)}`;

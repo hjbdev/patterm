@@ -13,7 +13,8 @@ use patterm_history::semantic::{
 };
 use patterm_protocol::semantic::{
     SemanticIndexCounts, SemanticIndexState, SemanticIndexStatus, SemanticModelInstall,
-    SemanticModelRequest, SemanticModelStatus, SemanticSearchStatus, SemanticSearchUpdate,
+    SemanticModelRequest, SemanticModelStatus, SemanticRemoveRequest, SemanticSearchStatus,
+    SemanticSearchUpdate,
 };
 
 use super::ApiJson;
@@ -26,6 +27,8 @@ pub fn routes(route: &mut Router) {
     route.put("/settings/semantic-search", update);
     route.post("/settings/semantic-search/install", install);
     route.post("/settings/semantic-search/cancel", cancel);
+    route.post("/settings/semantic-search/rebuild", rebuild);
+    route.post("/settings/semantic-search/remove", remove);
 }
 
 async fn running() -> laravel::Result<Arc<Running>> {
@@ -52,6 +55,36 @@ async fn cancel(
 ) -> laravel::Result<Json<SemanticSearchStatus>> {
     let running = running().await?;
     running.semantic.installer().cancel();
+    Ok(Json(status(&running).await?))
+}
+
+async fn rebuild(
+    ApiJson(_): ApiJson<SemanticModelRequest>,
+) -> laravel::Result<Json<SemanticSearchStatus>> {
+    let running = running().await?;
+    running
+        .semantic
+        .rebuild()
+        .await
+        .map_err(|error| laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, error))?;
+    Ok(Json(status(&running).await?))
+}
+
+async fn remove(
+    ApiJson(input): ApiJson<SemanticRemoveRequest>,
+) -> laravel::Result<Json<SemanticSearchStatus>> {
+    if !input.confirmed {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "confirmed must be true",
+        ));
+    }
+    let running = running().await?;
+    running
+        .semantic
+        .remove()
+        .await
+        .map_err(laravel::Error::msg)?;
     Ok(Json(status(&running).await?))
 }
 
