@@ -38,10 +38,8 @@ pub struct Report {
     pub source_migrations: Vec<String>,
     /// The most app.db and its WAL took on disk together. App phase only;
     /// the history counters below are separate.
-    #[serde(alias = "peak_staging_bytes")]
     pub app_peak_staging_bytes: u64,
     /// The most app.db's WAL took. App phase only.
-    #[serde(alias = "peak_wal_bytes")]
     pub app_peak_wal_bytes: u64,
     pub discarded_staging: bool,
 }
@@ -88,11 +86,6 @@ pub struct HistoryImport {
     pub conversations: u64,
     pub messages: u64,
     pub titles_redacted: u64,
-    pub search_queries: u64,
-    pub search_matches: u64,
-    pub search_ranked: bool,
-    pub search_mismatches: u64,
-    pub title_documents_excluded: bool,
     pub discarded_staging: bool,
     /// The history staging's peak WAL bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]

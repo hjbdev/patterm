@@ -12,7 +12,7 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqliteRow, SqliteSynchronous,
 };
 use sqlx::{self, Connection as _, Row as _};
-use patterm_staging::{Cell, TableDigest, cells};
+use patterm_history::staging::{Cell, TableDigest, cells};
 
 use super::legacy;
 use super::manifest::{self, Table, Transform};
@@ -59,13 +59,21 @@ pub fn read_only_staged(path: &Path) -> anyhow::Result<SqliteConnectOptions> {
 
 /// No non-empty WAL and no journal: the database file alone is current.
 pub fn is_checkpointed(path: &Path) -> anyhow::Result<bool> {
-    let wal = patterm_staging::sidecar(path, "-wal");
-    let journal = patterm_staging::sidecar(path, "-journal");
-    let wal_clear = match super::snapshot::metadata(&wal)? {
+    let wal = patterm_history::staging::sidecar(path, "-wal");
+    let journal = patterm_history::staging::sidecar(path, "-journal");
+    let wal_clear = match optional_metadata(&wal)? {
         None => true,
         Some(meta) => meta.is_file() && meta.len() == 0,
     };
-    Ok(wal_clear && super::snapshot::metadata(&journal)?.is_none())
+    Ok(wal_clear && optional_metadata(&journal)?.is_none())
+}
+
+fn optional_metadata(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The staging writer: private, durable, foreign keys checked at the end.
@@ -730,7 +738,7 @@ impl<'a> Import<'a> {
     async fn write(&mut self, insert: &str, rows: Vec<Vec<Cell>>) -> anyhow::Result<()> {
         let mut rows = rows.into_iter().peekable();
         while rows.peek().is_some() {
-            patterm_staging::check_free(&self.database(), self.reserve, WRITE_HEADROOM)?;
+            patterm_history::staging::check_free(&self.database(), self.reserve, WRITE_HEADROOM)?;
             let target = self.target().await?;
             let mut tx = target.begin().await?;
             let (mut count, mut bytes) = (0, 0);
@@ -760,7 +768,7 @@ impl<'a> Import<'a> {
     /// [`WAL_CHECKPOINT`] (or any, when `always`).
     async fn checkpoint(&mut self, always: bool) -> anyhow::Result<()> {
         let database = self.database();
-        let wal = std::fs::metadata(patterm_staging::sidecar(&database, "-wal"))
+        let wal = std::fs::metadata(patterm_history::staging::sidecar(&database, "-wal"))
             .map_or(0, |meta| meta.len());
         let main = std::fs::metadata(&database).map_or(0, |meta| meta.len());
         self.report.app_peak_wal_bytes = self.report.app_peak_wal_bytes.max(wal);
@@ -780,7 +788,7 @@ impl<'a> Import<'a> {
     /// old AUTOINCREMENT identities.
     async fn restore_assistant_inbox_sequence(&mut self) -> anyhow::Result<()> {
         let source = assistant_inbox_sequence(&mut *self.source).await?;
-        patterm_staging::check_free(&self.database(), self.reserve, WRITE_HEADROOM)?;
+        patterm_history::staging::check_free(&self.database(), self.reserve, WRITE_HEADROOM)?;
         let target = self.target().await?;
         let mut tx = target.begin().await?;
         let existing: Option<i64> =
@@ -1215,7 +1223,7 @@ impl<'a> Import<'a> {
         let database = self.database();
         let mut found = false;
         for suffix in ["", "-wal"] {
-            let path = patterm_staging::sidecar(&database, suffix);
+            let path = patterm_history::staging::sidecar(&database, suffix);
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,

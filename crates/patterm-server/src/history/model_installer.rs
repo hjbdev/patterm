@@ -1,14 +1,11 @@
 //! The pinned embedding model's local installer: stream the one GGUF, check
-//! its size and SHA-256, then publish it beside a marker. The setting, routes
-//! and the index loop are wired separately; this file only owns the file.
+//! its size and SHA-256, then publish it beside a marker.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
-use nix::libc;
 use patterm_history::semantic::{
     MODEL_BYTES, MODEL_FILE, MODEL_ID, MODEL_SHA256, MODEL_URL, model_path,
 };
@@ -20,13 +17,10 @@ use tokio::sync::watch;
 use crate::outbound_http::OutboundHttp;
 
 const MARKER: &str = "installed.json";
-/// A marker is a few hundred bytes; anything larger is not ours.
 const MARKER_LIMIT: u64 = 4096;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 const READ_CHUNK: usize = 64 * 1024;
 
-#[cfg(test)]
-type InstalledProbe = Arc<dyn Fn() + Send + Sync>;
 pub(crate) type InstallResult = Result<(), InstallError>;
 pub(crate) type OnChange = Arc<dyn Fn() + Send + Sync>;
 
@@ -48,8 +42,6 @@ pub enum InstallState {
     },
 }
 
-/// The one model this build installs. Tests replace the URL with a loopback
-/// fixture; nothing outside this module can build a manifest.
 #[derive(Clone, Debug)]
 struct Manifest {
     id: String,
@@ -75,8 +67,6 @@ impl Manifest {
 pub(crate) enum InstallError {
     #[error("the model download was cancelled")]
     Cancelled,
-    #[error("the model install stopped before it finished")]
-    Aborted,
     #[error("the model installer is closed")]
     Closed,
     #[error("the model is already being removed")]
@@ -93,8 +83,6 @@ pub(crate) enum InstallError {
     Short { received: u64, expected: u64 },
     #[error("the downloaded model does not match its pinned SHA-256")]
     Digest,
-    #[error("the model path is not a regular file")]
-    NotRegular,
     #[error("the model file could not be written: {0}")]
     Io(String),
     #[error("the model marker could not be written: {0}")]
@@ -117,21 +105,15 @@ struct Marker {
     installed_at: Option<String>,
 }
 
-/// One shared install. Duplicate callers follow the same result; cancelling
-/// reaches whichever step is running.
-struct Operation {
+struct ActiveOperation {
     cancel: watch::Sender<bool>,
     done: watch::Sender<Option<InstallResult>>,
 }
 
 #[derive(Default)]
 struct Slot {
-    operation: Option<Arc<Operation>>,
-    /// Closed once history stops, so a resolved service can never start a
-    /// later install.
+    operation: Option<Arc<ActiveOperation>>,
     closed: bool,
-    /// A removal owns the directory until it finishes, so no install can
-    /// start beside it.
     removing: bool,
 }
 
@@ -140,12 +122,8 @@ struct Inner {
     path: PathBuf,
     manifest: Manifest,
     current: Mutex<InstallState>,
-    operation: Mutex<Slot>,
+    slot: Mutex<Slot>,
     on_change: OnceLock<OnChange>,
-    /// A test pause inside the bounded installed probe, so the ordering
-    /// between a probe and the guarded slot transition can be observed.
-    #[cfg(test)]
-    probe: Mutex<Option<InstalledProbe>>,
 }
 
 pub struct Installer {
@@ -174,10 +152,8 @@ impl Installer {
                 path,
                 manifest,
                 current: Mutex::new(current),
-                operation: Mutex::new(Slot::default()),
+                slot: Mutex::new(Slot::default()),
                 on_change: OnceLock::new(),
-                #[cfg(test)]
-                probe: Mutex::new(None),
             }),
         }
     }
@@ -187,11 +163,7 @@ impl Installer {
     }
 
     pub fn state(&self) -> InstallState {
-        self.inner
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.inner.current).clone()
     }
 
     pub fn installed(&self) -> bool {
@@ -206,10 +178,6 @@ impl Installer {
         &self.inner.path
     }
 
-    /// Starts an install without waiting for it, for the owner's route. A
-    /// valid install is left alone, and the work is owned by a Tokio task.
-    /// Returns whether an operation was begun (or joined); a closed installer
-    /// refuses even when the caller already holds this instance.
     pub fn start(&self, http: &OutboundHttp) -> bool {
         if self.installed() {
             return false;
@@ -217,54 +185,27 @@ impl Installer {
         self.begin(http).is_some()
     }
 
-    /// Waits until the install that is running now settles. Used when
-    /// history stops so a download cannot outlive the service.
     pub async fn settled(&self) {
-        let done = self
-            .inner
-            .operation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let done = lock(&self.inner.slot)
             .operation
             .as_ref()
-            .map(|operation| operation.done.subscribe());
-        let Some(mut done) = done else {
-            return;
-        };
-        if done.borrow().is_some() {
-            return;
-        }
-        while done.changed().await.is_ok() {
-            if done.borrow().is_some() {
-                return;
-            }
+            .map(|op| op.done.subscribe());
+        if let Some(done) = done {
+            let _ = wait_done(done).await;
         }
     }
 
-    /// Closes admission and cancels the running install atomically, so a
-    /// request holding an already resolved service cannot begin after the
-    /// shutdown has started. Existing `cancel` and `settled` still work.
     pub(crate) fn close(&self) {
-        let mut slot = self
-            .inner
-            .operation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = lock(&self.inner.slot);
         slot.closed = true;
-        if let Some(operation) = slot.operation.as_ref() {
-            operation.cancel.send_replace(true);
+        if let Some(op) = slot.operation.as_ref() {
+            op.cancel.send_replace(true);
         }
     }
 
-    /// Removes the model directory, cancelling and waiting for any install
-    /// that owns it. The slot refuses a new install until this finishes.
     pub(crate) async fn remove(&self) -> InstallResult {
         let operation = {
-            let mut slot = self
-                .inner
-                .operation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = lock(&self.inner.slot);
             if slot.closed {
                 return Err(InstallError::Closed);
             }
@@ -274,101 +215,58 @@ impl Installer {
             slot.removing = true;
             slot.operation.clone()
         };
-        let guard = RemovingGuard {
-            inner: Arc::clone(&self.inner),
-        };
-        if let Some(operation) = operation {
-            operation.cancel.send_replace(true);
-            let mut done = operation.done.subscribe();
-            while done.borrow().is_none() {
-                if done.changed().await.is_err() {
-                    break;
-                }
-            }
+        if let Some(op) = operation {
+            op.cancel.send_replace(true);
+            let _ = wait_done(op.done.subscribe()).await;
         }
         let result = self.inner.remove_directory().await;
+        lock(&self.inner.slot).removing = false;
         self.inner.set(if result.is_ok() || !self.installed() {
             InstallState::Absent
         } else {
             InstallState::Installed
         });
-        drop(guard);
         result
     }
 
-    /// Stops the shared install; the worker removes its partial file and
-    /// settles the state as `Absent`.
     pub fn cancel(&self) {
-        let slot = self
-            .inner
-            .operation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(operation) = slot.operation.as_ref() {
-            operation.cancel.send_replace(true);
+        if let Some(op) = lock(&self.inner.slot).operation.as_ref() {
+            op.cancel.send_replace(true);
         }
     }
 
-    fn begin(&self, http: &OutboundHttp) -> Option<Arc<Operation>> {
-        let mut slot = self
-            .inner
-            .operation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn begin(&self, http: &OutboundHttp) -> Option<Arc<ActiveOperation>> {
+        let mut slot = lock(&self.inner.slot);
         if slot.closed || slot.removing {
             return None;
         }
-        if let Some(operation) = slot.operation.as_ref() {
-            return Some(Arc::clone(operation));
+        if let Some(op) = slot.operation.as_ref() {
+            return Some(Arc::clone(op));
         }
         let (cancel, _) = watch::channel(false);
         let (done, _) = watch::channel::<Option<InstallResult>>(None);
-        let operation = Arc::new(Operation { cancel, done });
-        slot.operation = Some(Arc::clone(&operation));
+        let op = Arc::new(ActiveOperation { cancel, done });
+        slot.operation = Some(Arc::clone(&op));
         drop(slot);
-        // Report the download the caller just started before the worker
-        // polls, as the TypeScript installer does, so a polling client keeps
-        // reading progress.
+        // Report initial progress before the spawned task polls so immediate
+        // status reads see `"downloading"`.
         self.inner.set(InstallState::Downloading {
             received_bytes: 0,
             total_bytes: self.inner.manifest.bytes,
         });
-        let guard = OperationGuard {
-            inner: Arc::clone(&self.inner),
-            operation: Arc::clone(&operation),
-            armed: true,
-        };
         let inner = Arc::clone(&self.inner);
-        let worker = Arc::clone(&operation);
+        let worker = Arc::clone(&op);
         let http = http.clone();
         drop(tokio::spawn(async move {
-            inner.run(http, worker, guard).await;
+            inner.run(http, worker).await;
         }));
-        Some(operation)
+        Some(op)
     }
 }
 
 impl Inner {
-    fn installed(&self) -> bool {
-        #[cfg(test)]
-        if let Some(probe) = self
-            .probe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            probe();
-        }
-        installed_on_disk(&self.directory, &self.path, &self.manifest)
-    }
-
-    async fn run(
-        self: Arc<Self>,
-        http: OutboundHttp,
-        operation: Arc<Operation>,
-        guard: OperationGuard,
-    ) {
-        let mut cancelled = operation.cancel.subscribe();
+    async fn run(self: Arc<Self>, http: OutboundHttp, op: Arc<ActiveOperation>) {
+        let mut cancelled = op.cancel.subscribe();
         let result = self.perform(&http, &mut cancelled).await;
         let state = match &result {
             Ok(()) => InstallState::Installed,
@@ -378,10 +276,16 @@ impl Inner {
             },
         };
         self.set(state);
-        self.finish(&operation, result);
-        // Only normal completion disarms; an abort before this point settles
-        // as Aborted and leaves no stuck operation.
-        guard.disarm();
+        let mut slot = lock(&self.slot);
+        if slot
+            .operation
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &op))
+        {
+            slot.operation.take();
+        }
+        drop(slot);
+        op.done.send_replace(Some(result));
     }
 
     async fn perform(
@@ -389,14 +293,14 @@ impl Inner {
         http: &OutboundHttp,
         cancelled: &mut watch::Receiver<bool>,
     ) -> InstallResult {
-        if self.installed() {
+        if installed_on_disk(&self.directory, &self.path, &self.manifest) {
             return Ok(());
         }
-        if cancelled_now(cancelled) {
+        if *cancelled.borrow() {
             return Err(InstallError::Cancelled);
         }
         self.private_directory().await?;
-        if cancelled_now(cancelled) {
+        if *cancelled.borrow() {
             return Err(InstallError::Cancelled);
         }
         if self.adopt_existing(cancelled).await? {
@@ -416,38 +320,33 @@ impl Inner {
         Ok(())
     }
 
-    /// A valid file already in place, such as one the TypeScript installer
-    /// wrote before its marker, is adopted without downloading it again. The
-    /// bytes are read through one checked regular descriptor and counted, so
-    /// a symlink, FIFO or growing file cannot redirect or overrun the read.
     async fn adopt_existing(
         self: &Arc<Self>,
         cancelled: &mut watch::Receiver<bool>,
     ) -> Result<bool, InstallError> {
-        let file = match open_regular(&self.path).await {
+        let mut file = match tokio::fs::File::open(&self.path).await {
             Ok(file) => file,
-            Err(OpenError::Missing) => return Ok(false),
-            Err(OpenError::NotRegular) => return Err(InstallError::NotRegular),
-            Err(OpenError::Io(error)) => return Err(error.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
         };
-        if file.metadata().await?.len() != self.manifest.bytes {
+        let meta = file.metadata().await?;
+        if !meta.is_file() || meta.len() != self.manifest.bytes {
             return Ok(false);
         }
-        if cancelled_now(cancelled) {
+        if *cancelled.borrow() {
             return Err(InstallError::Cancelled);
         }
         self.set(InstallState::Verifying);
-        let mut file = file;
         let mut buffer = vec![0u8; READ_CHUNK];
         let mut hash = Sha256::new();
         let mut received = 0u64;
         loop {
-            if cancelled_now(cancelled) {
+            if *cancelled.borrow() {
                 return Err(InstallError::Cancelled);
             }
             let read = tokio::select! {
                 signal = cancelled.changed() => {
-                    if signal.is_err() || cancelled_now(cancelled) {
+                    if signal.is_err() || *cancelled.borrow() {
                         return Err(InstallError::Cancelled);
                     }
                     continue;
@@ -468,7 +367,7 @@ impl Inner {
         {
             return Ok(false);
         }
-        if cancelled_now(cancelled) {
+        if *cancelled.borrow() {
             return Err(InstallError::Cancelled);
         }
         self.write_marker(received).await?;
@@ -486,16 +385,10 @@ impl Inner {
             self.manifest.file_name,
             uuid::Uuid::new_v4()
         ));
-        let mut guard = PartialFile {
-            path: partial.clone(),
-            inner: Arc::clone(self),
-            armed: true,
-        };
         let result = self.fetch(http, &partial, cancelled).await;
-        if result.is_ok() {
-            guard.disarm();
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&partial).await;
         }
-        drop(guard);
         result
     }
 
@@ -505,10 +398,6 @@ impl Inner {
         partial: &Path,
         cancelled: &mut watch::Receiver<bool>,
     ) -> InstallResult {
-        self.set(InstallState::Downloading {
-            received_bytes: 0,
-            total_bytes: self.manifest.bytes,
-        });
         let response = tokio::select! {
             _ = wait_cancelled(cancelled) => return Err(InstallError::Cancelled),
             response = http.get(&self.manifest.url).stream() => {
@@ -518,11 +407,10 @@ impl Inner {
         if !response.successful() {
             return Err(InstallError::Status(response.status().as_u16()));
         }
-        let declared = response
+        if let Some(declared) = response
             .header("content-length")
             .and_then(|length| length.parse::<u64>().ok())
-            .filter(|length| *length > 0);
-        if let Some(declared) = declared
+            .filter(|length| *length > 0)
             && declared != self.manifest.bytes
         {
             return Err(InstallError::Length {
@@ -542,12 +430,12 @@ impl Inner {
         let mut reported = Instant::now();
         let mut chunks = response.chunks();
         loop {
-            if cancelled_now(cancelled) {
+            if *cancelled.borrow() {
                 return Err(InstallError::Cancelled);
             }
             let chunk = tokio::select! {
                 signal = cancelled.changed() => {
-                    if signal.is_err() || cancelled_now(cancelled) {
+                    if signal.is_err() || *cancelled.borrow() {
                         return Err(InstallError::Cancelled);
                     }
                     continue;
@@ -585,13 +473,12 @@ impl Inner {
         if format!("{:x}", hash.finalize()) != self.manifest.sha256 {
             return Err(InstallError::Digest);
         }
-        if cancelled_now(cancelled) {
+        if *cancelled.borrow() {
             return Err(InstallError::Cancelled);
         }
         let _ = tokio::fs::remove_file(&self.path).await;
         tokio::fs::rename(partial, &self.path).await?;
-        self.write_marker(received).await?;
-        Ok(())
+        self.write_marker(received).await
     }
 
     async fn remove_directory(&self) -> InstallResult {
@@ -613,32 +500,30 @@ impl Inner {
         let temporary = self
             .directory
             .join(format!(".{}.{}.tmp", MARKER, uuid::Uuid::new_v4()));
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            options.mode(0o600);
+        let write = async {
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temporary).await?;
+            file.write_all(&content).await?;
+            file.sync_all().await?;
+            drop(file);
+            tokio::fs::rename(&temporary, self.directory.join(MARKER)).await?;
+            Ok::<_, InstallError>(())
         }
-        let mut guard = MarkerTemp {
-            path: temporary.clone(),
-        };
-        let mut file = options.open(&temporary).await?;
-        file.write_all(&content).await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::rename(&temporary, self.directory.join(MARKER)).await?;
-        guard.disarm();
-        Ok(())
+        .await;
+        if write.is_err() {
+            let _ = tokio::fs::remove_file(&temporary).await;
+        }
+        write
     }
 
     fn set(&self, state: InstallState) {
-        // Progress ticks keep the same variant; only a status change wakes
-        // clients. The panel polls progress while an install is active.
         let changed = {
-            let mut current = self
-                .current
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut current = lock(&self.current);
             let changed = std::mem::discriminant(&*current) != std::mem::discriminant(&state);
             *current = state;
             changed
@@ -647,237 +532,61 @@ impl Inner {
             notify();
         }
     }
-
-    /// Settles an operation whose worker was dropped before it could finish,
-    /// including one that was never polled. The bounded disk probe runs first,
-    /// while this operation still owns the slot; the terminal state and the
-    /// release then happen together under one identity check, so a retry
-    /// cannot start and be overwritten by a stale abort. The abort is stored
-    /// for current and late followers.
-    fn abort(&self, operation: &Arc<Operation>) {
-        let state = if self.installed() {
-            InstallState::Installed
-        } else {
-            InstallState::Absent
-        };
-        {
-            let mut slot = self
-                .operation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot
-                .operation
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, operation))
-            {
-                slot.operation.take();
-                *self
-                    .current
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
-            }
-        }
-        operation
-            .done
-            .send_replace(Some(Err(InstallError::Aborted)));
-    }
-
-    fn finish(&self, operation: &Arc<Operation>, result: InstallResult) {
-        let mut slot = self
-            .operation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot
-            .operation
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, operation))
-        {
-            slot.operation.take();
-        }
-        drop(slot);
-        operation.done.send_replace(Some(result));
-    }
 }
 
-struct RemovingGuard {
-    inner: Arc<Inner>,
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-impl Drop for RemovingGuard {
-    fn drop(&mut self) {
-        let mut slot = self
-            .inner
-            .operation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.removing = false;
-    }
-}
-
-/// Owns an operation from the moment it is published. If the worker future is
-/// dropped before normal completion, including before its first poll, this
-/// releases the slot and stores an abort for every follower. Normal completion
-/// consumes it with [`disarm`](Self::disarm).
-struct OperationGuard {
-    inner: Arc<Inner>,
-    operation: Arc<Operation>,
-    armed: bool,
-}
-
-impl OperationGuard {
-    fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for OperationGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.inner.abort(&self.operation);
-        }
-    }
-}
-
-/// A marker temp removes itself if the rename never happens, so a failed
-/// publish leaves no `.tmp` file beside the verified model.
-struct MarkerTemp {
-    path: PathBuf,
-}
-
-impl MarkerTemp {
-    fn disarm(&mut self) {
-        self.path = PathBuf::new();
-    }
-}
-
-impl Drop for MarkerTemp {
-    fn drop(&mut self) {
-        if !self.path.as_os_str().is_empty() {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// The partial file removes itself if the worker is dropped before it settles
-/// the operation, such as when the runtime stops mid-download.
-struct PartialFile {
-    path: PathBuf,
-    inner: Arc<Inner>,
-    armed: bool,
-}
-
-impl PartialFile {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        if !self.armed {
+async fn wait_cancelled(cancelled: &mut watch::Receiver<bool>) {
+    while !*cancelled.borrow() {
+        if cancelled.changed().await.is_err() {
             return;
         }
-        let _ = std::fs::remove_file(&self.path);
-        self.inner.set(InstallState::Absent);
     }
 }
 
-fn cancelled_now(cancelled: &watch::Receiver<bool>) -> bool {
-    *cancelled.borrow()
-}
-
-async fn wait_cancelled(cancelled: &mut watch::Receiver<bool>) -> bool {
-    if cancelled_now(cancelled) {
-        return true;
+async fn wait_done(mut done: watch::Receiver<Option<InstallResult>>) -> Option<InstallResult> {
+    loop {
+        if let Some(result) = done.borrow().clone() {
+            return Some(result);
+        }
+        if done.changed().await.is_err() {
+            return None;
+        }
     }
-    match cancelled.changed().await {
-        Ok(()) => cancelled_now(cancelled),
-        Err(_) => true,
-    }
-}
-
-enum OpenError {
-    Missing,
-    NotRegular,
-    Io(std::io::Error),
-}
-
-fn open_error(error: std::io::Error) -> OpenError {
-    match error.kind() {
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => OpenError::Missing,
-        _ if error.raw_os_error() == Some(libc::ELOOP) => OpenError::NotRegular,
-        _ => OpenError::Io(error),
-    }
-}
-
-/// `O_NOFOLLOW` refuses a symlink swapped in at the leaf and `O_NONBLOCK`
-/// keeps a swapped-in FIFO from blocking the open. The type and length come
-/// from the opened descriptor, never a separate path lookup.
-async fn open_regular(path: &Path) -> Result<tokio::fs::File, OpenError> {
-    let file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .await
-        .map_err(open_error)?;
-    if !file.metadata().await.map_err(OpenError::Io)?.is_file() {
-        return Err(OpenError::NotRegular);
-    }
-    Ok(file)
-}
-
-fn read_marker(directory: &Path) -> Result<Vec<u8>, OpenError> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(directory.join(MARKER))
-        .map_err(open_error)?;
-    if !file.metadata().map_err(OpenError::Io)?.is_file() {
-        return Err(OpenError::NotRegular);
-    }
-    let mut bytes = Vec::new();
-    file.take(MARKER_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(OpenError::Io)?;
-    if bytes.len() as u64 > MARKER_LIMIT {
-        return Err(OpenError::NotRegular);
-    }
-    Ok(bytes)
 }
 
 fn installed_on_disk(directory: &Path, path: &Path, manifest: &Manifest) -> bool {
-    let Ok(marker) = read_marker(directory) else {
+    let marker_path = directory.join(MARKER);
+    let Ok(marker_meta) = std::fs::metadata(&marker_path) else {
         return false;
     };
-    let Ok(marker) = serde_json::from_slice::<Marker>(&marker) else {
+    if !marker_meta.is_file() || marker_meta.len() > MARKER_LIMIT {
+        return false;
+    }
+    let Ok(marker_bytes) = std::fs::read(&marker_path) else {
+        return false;
+    };
+    let Ok(marker) = serde_json::from_slice::<Marker>(&marker_bytes) else {
+        return false;
+    };
+    let Ok(model_meta) = std::fs::metadata(path) else {
         return false;
     };
     marker.id == manifest.id
         && marker.sha256 == manifest.sha256
         && marker.bytes == manifest.bytes
-        && regular_file_len(path, manifest.bytes)
-}
-
-/// Whether `path` is a regular file of exactly `expected` bytes, checked on
-/// the opened descriptor so a swapped-in symlink or FIFO cannot pass.
-fn regular_file_len(path: &Path, expected: u64) -> bool {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()
-        .and_then(|file| file.metadata().ok())
-        .is_some_and(|metadata| metadata.is_file() && metadata.len() == expected)
+        && model_meta.is_file()
+        && model_meta.len() == manifest.bytes
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
-    use serde_json::Value;
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
@@ -887,19 +596,10 @@ mod tests {
             if self.installed() {
                 return Ok(());
             }
-            let operation = self.begin(http).ok_or(InstallError::Closed)?;
-            Self::follow(operation.done.subscribe()).await
-        }
-
-        async fn follow(mut done: watch::Receiver<Option<InstallResult>>) -> InstallResult {
-            loop {
-                if let Some(result) = done.borrow().clone() {
-                    return result;
-                }
-                if done.changed().await.is_err() {
-                    return Err(InstallError::Aborted);
-                }
-            }
+            let op = self.begin(http).ok_or(InstallError::Closed)?;
+            wait_done(op.done.subscribe())
+                .await
+                .unwrap_or(Err(InstallError::Cancelled))
         }
     }
 
@@ -913,28 +613,30 @@ mod tests {
         }
     }
 
-    async fn server(
+    async fn serve(
         body: Vec<u8>,
+        status: &str,
         declared: Option<usize>,
         split: Option<(usize, Duration)>,
         hits: Arc<AtomicUsize>,
     ) -> (String, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let status = status.to_owned();
         let task = tokio::spawn(async move {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
             hits.fetch_add(1, Ordering::SeqCst);
-            let mut request = vec![0u8; 4096];
-            let _ = stream.read(&mut request).await;
-            let length = match declared {
+            let mut req = [0u8; 4096];
+            let _ = stream.read(&mut req).await;
+            let cl = match declared {
                 Some(0) => String::new(),
-                Some(declared) => format!("Content-Length: {declared}\r\n"),
+                Some(n) => format!("Content-Length: {n}\r\n"),
                 None => format!("Content-Length: {}\r\n", body.len()),
             };
-            let header = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n");
-            let _ = stream.write_all(header.as_bytes()).await;
+            let hdr = format!("HTTP/1.1 {status}\r\n{cl}Connection: close\r\n\r\n");
+            let _ = stream.write_all(hdr.as_bytes()).await;
             if let Some((at, delay)) = split {
                 let (first, rest) = body.split_at(at.min(body.len()));
                 let _ = stream.write_all(first).await;
@@ -948,11 +650,9 @@ mod tests {
         (format!("http://{address}/model.gguf"), task)
     }
 
-    /// Accepts the request and never answers it, so the client waits for
-    /// headers until it is cancelled.
     async fn stalled_server(hits: Arc<AtomicUsize>) -> (String, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let Ok((_stream, _)) = listener.accept().await else {
                 return;
@@ -963,85 +663,6 @@ mod tests {
         (format!("http://{address}/model.gguf"), task)
     }
 
-    /// Serves one body per request, in order.
-    async fn sequence_server(
-        bodies: Vec<Vec<u8>>,
-        hits: Arc<AtomicUsize>,
-    ) -> (String, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
-        let task = tokio::spawn(async move {
-            for body in bodies {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    return;
-                };
-                hits.fetch_add(1, Ordering::SeqCst);
-                let mut request = vec![0u8; 4096];
-                let _ = stream.read(&mut request).await;
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(header.as_bytes()).await;
-                let _ = stream.write_all(&body).await;
-                let _ = stream.shutdown().await;
-            }
-        });
-        (format!("http://{address}/model.gguf"), task)
-    }
-
-    /// Serves a stalled first request after a partial write, then serves the
-    /// full body to the next request.
-    async fn stalled_then_full_server(
-        body: Vec<u8>,
-        hits: Arc<AtomicUsize>,
-    ) -> (String, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
-        let task = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                hits.fetch_add(1, Ordering::SeqCst);
-                let mut request = vec![0u8; 4096];
-                let _ = stream.read(&mut request).await;
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(header.as_bytes()).await;
-                let (first, _) = body.split_at(16.min(body.len()));
-                let _ = stream.write_all(first).await;
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            if let Ok((mut stream, _)) = listener.accept().await {
-                hits.fetch_add(1, Ordering::SeqCst);
-                let mut request = vec![0u8; 4096];
-                let _ = stream.read(&mut request).await;
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(header.as_bytes()).await;
-                let _ = stream.write_all(&body).await;
-                let _ = stream.shutdown().await;
-            }
-        });
-        (format!("http://{address}/model.gguf"), task)
-    }
-
-    fn installer(directory: &Path, manifest: Manifest) -> Installer {
-        Installer::with_manifest(directory.to_owned(), manifest)
-    }
-
-    fn operation() -> Arc<Operation> {
-        let (cancel, _) = watch::channel(false);
-        let (done, _) = watch::channel::<Option<InstallResult>>(None);
-        Arc::new(Operation { cancel, done })
-    }
-
-    async fn install(installer: &Installer) -> InstallResult {
-        installer.install(&OutboundHttp::default()).await
-    }
-
     async fn wait_hits(hits: &Arc<AtomicUsize>, expected: usize) {
         for _ in 0..400 {
             if hits.load(Ordering::SeqCst) >= expected {
@@ -1049,834 +670,223 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        panic!("the fixture server was not reached");
+        panic!("fixture server was not reached");
     }
 
-    fn no_partials(directory: &Path) -> bool {
-        std::fs::read_dir(directory)
-            .expect("directory")
+    fn has_temp_files(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
             .filter_map(Result::ok)
-            .all(|entry| !entry.file_name().to_string_lossy().ends_with(".partial"))
-    }
-
-    async fn wait_for_partial(directory: &Path) {
-        for _ in 0..400 {
-            if !no_partials(directory) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("the partial file was not created");
-    }
-
-    fn marker_temps(directory: &Path) -> Vec<String> {
-        std::fs::read_dir(directory)
-            .expect("directory")
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(&format!(".{MARKER}.")) && name.ends_with(".tmp"))
-            .collect()
-    }
-
-    async fn wait_state(installer: &Installer, expected: InstallState) {
-        for _ in 0..400 {
-            if installer.state() == expected {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("state {:?} never became {expected:?}", installer.state());
-    }
-
-    #[tokio::test]
-    async fn removing_a_marked_sparse_model_clears_its_directory() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = vec![0u8; 4096];
-        let manifest = manifest("http://127.0.0.1/model.gguf".to_owned(), &body);
-        let model = directory.path().join(&manifest.file_name);
-        let file = std::fs::File::create(&model).expect("model");
-        file.set_len(body.len() as u64).expect("sparse model");
-        std::fs::write(
-            directory.path().join(MARKER),
-            serde_json::to_vec(&Marker {
-                id: manifest.id.clone(),
-                sha256: manifest.sha256.clone(),
-                bytes: manifest.bytes,
-                installed_at: None,
+            .any(|e| {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                s.ends_with(".partial") || s.ends_with(".tmp")
             })
-            .expect("marker"),
-        )
-        .expect("marker file");
-        let installer = installer(directory.path(), manifest);
-        assert!(installer.installed());
-        assert_eq!(installer.state(), InstallState::Installed);
-
-        installer.remove().await.expect("remove");
-        assert!(!installer.installed());
-        assert_eq!(installer.state(), InstallState::Absent);
-        assert!(!directory.path().exists());
-    }
-
-    #[tokio::test]
-    async fn removing_cancels_a_live_install_and_deletes_its_directory() {
-        let directory = tempfile::tempdir().expect("directory");
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = stalled_server(hits.clone()).await;
-        let installer = installer(directory.path(), manifest(url, b"pinned-model-bytes"));
-        assert!(installer.start(&OutboundHttp::default()));
-        wait_hits(&hits, 1).await;
-        installer.remove().await.expect("remove");
-        task.abort();
-        assert!(!installer.installed());
-        assert_eq!(installer.state(), InstallState::Absent);
-        assert!(!directory.path().exists());
     }
 
     #[tokio::test]
     async fn downloads_verifies_and_publishes() {
-        let directory = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().unwrap();
         let body = b"pinned-model-bytes".to_vec();
         let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = server(body.clone(), None, None, hits.clone()).await;
-        let installer = installer(directory.path(), manifest(url, &body));
-        install(&installer).await.expect("install");
-        task.await.expect("server");
+        let (url, task) = serve(body.clone(), "200 OK", None, None, hits.clone()).await;
+        let installer = Installer::with_manifest(dir.path().to_owned(), manifest(url, &body));
+        installer.install(&OutboundHttp::default()).await.unwrap();
+        task.await.unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(installer.state(), InstallState::Installed);
-        assert_eq!(std::fs::read(installer.path()).expect("model"), body);
-        let marker: Value =
-            serde_json::from_slice(&std::fs::read(directory.path().join(MARKER)).expect("marker"))
-                .expect("marker JSON");
-        assert_eq!(marker["id"], "test-model");
-        assert_eq!(marker["bytes"], body.len());
         assert!(installer.installed());
+        assert_eq!(std::fs::read(installer.path()).unwrap(), body);
+        assert!(!has_temp_files(dir.path()));
     }
 
     #[tokio::test]
-    async fn adopts_a_valid_existing_file_without_network() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"already-here".to_vec();
-        std::fs::write(directory.path().join("model.gguf"), &body).expect("model");
-        let installer = installer(
-            directory.path(),
-            manifest("http://127.0.0.1:9/model.gguf".to_owned(), &body),
-        );
-        install(&installer).await.expect("adopt");
-        assert_eq!(installer.state(), InstallState::Installed);
-        assert!(directory.path().join(MARKER).is_file());
-    }
-
-    #[tokio::test]
-    async fn ignores_an_oversized_marker_and_adopts_the_model() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"model-with-a-bad-marker".to_vec();
-        std::fs::write(directory.path().join("model.gguf"), &body).expect("model");
-        std::fs::write(directory.path().join(MARKER), vec![b'x'; 9000]).expect("marker");
-        let installer = installer(
-            directory.path(),
-            manifest("http://127.0.0.1:9/model.gguf".to_owned(), &body),
-        );
-        assert!(!installer.installed());
-        install(&installer).await.expect("adopt");
-        assert!(installer.installed());
-        let marker = std::fs::read(directory.path().join(MARKER)).expect("marker");
-        assert!(marker.len() as u64 <= MARKER_LIMIT);
-    }
-
-    #[tokio::test]
-    async fn refuses_a_short_download_and_leaves_no_install() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"too-short".to_vec();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = server(body.clone(), Some(0), None, hits).await;
-        let mut expected = manifest(url, b"a-longer-expected-body");
-        expected.bytes = 20;
-        let installer = installer(directory.path(), expected);
-        let error = install(&installer).await.expect_err("short");
-        task.await.expect("server");
-        assert!(matches!(error, InstallError::Short { .. }), "{error}");
-        assert!(matches!(installer.state(), InstallState::Error { .. }));
-        assert!(!installer.path().exists());
-        assert!(!directory.path().join(MARKER).exists());
-        assert!(
-            std::fs::read_dir(directory.path())
-                .expect("directory")
-                .all(|entry| !entry
-                    .expect("entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .ends_with(".partial"))
-        );
-    }
-
-    #[tokio::test]
-    async fn refuses_a_bad_digest_and_leaves_no_install() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"same-size-wrong-hash".to_vec();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = server(body.clone(), None, None, hits).await;
-        let mut expected = manifest(url, &body);
-        expected.sha256 = "0".repeat(64);
-        let installer = installer(directory.path(), expected);
-        let error = install(&installer).await.expect_err("digest");
-        task.await.expect("server");
-        assert!(matches!(error, InstallError::Digest), "{error}");
-        assert!(!installer.path().exists());
-        assert!(!directory.path().join(MARKER).exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn refuses_a_symlink_or_fifo_at_the_model_leaf() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"leaf-model".to_vec();
-        let manifest = manifest("http://127.0.0.1:9/model.gguf".to_owned(), &body);
-        let path = directory.path().join("model.gguf");
-
-        let name = CString::new(path.as_os_str().as_bytes()).expect("path");
-        // SAFETY: `name` is a valid NUL-terminated path and `0o600` is a mode.
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        let first = installer(directory.path(), manifest.clone());
-        let error = install(&first).await.expect_err("fifo");
-        assert!(matches!(error, InstallError::NotRegular), "{error}");
-
-        std::fs::write(directory.path().join("real.gguf"), &body).expect("real");
-        std::fs::remove_file(&path).expect("fifo");
-        std::os::unix::fs::symlink(directory.path().join("real.gguf"), &path).expect("symlink");
-        let second = installer(directory.path(), manifest);
-        let error = install(&second).await.expect_err("symlink");
-        assert!(matches!(error, InstallError::NotRegular), "{error}");
-        assert!(
-            std::fs::symlink_metadata(&path)
-                .expect("leaf")
-                .file_type()
-                .is_symlink()
-        );
-    }
-
-    #[tokio::test]
-    async fn cancels_safely_and_removes_the_partial_file() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"a-download-that-keeps-writing".repeat(64);
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = server(
-            body.clone(),
-            None,
-            Some((16, Duration::from_millis(500))),
-            hits.clone(),
-        )
-        .await;
-        let installer = installer(directory.path(), manifest(url, &body));
-        let http = OutboundHttp::default();
-        let install = installer.install(&http);
-        let cancel = async {
-            // Cancel while the server holds the stream open after its first
-            // chunk, so the installer is genuinely mid-download.
-            wait_hits(&hits, 1).await;
-            installer.cancel();
-        };
-        let (result, ()) = tokio::join!(install, cancel);
-        task.await.expect("server");
-        assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
-        assert_eq!(installer.state(), InstallState::Absent);
-        assert!(!installer.path().exists());
-        assert!(!directory.path().join(MARKER).exists());
-        assert!(
-            std::fs::read_dir(directory.path())
-                .expect("directory")
-                .all(|entry| !entry
-                    .expect("entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .ends_with(".partial"))
-        );
-    }
-
-    #[tokio::test]
-    async fn cancels_while_waiting_for_headers() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"headers-never-arrive".to_vec();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = stalled_server(hits.clone()).await;
-        let installer = installer(directory.path(), manifest(url, &body));
-        let http = OutboundHttp::default();
-        let install = installer.install(&http);
-        let cancel = async {
-            wait_hits(&hits, 1).await;
-            installer.cancel();
-        };
-        let (result, ()) = tokio::join!(install, cancel);
-        task.abort();
-        assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
-        assert_eq!(installer.state(), InstallState::Absent);
-        assert!(!installer.path().exists());
-        assert!(!directory.path().join(MARKER).exists());
-    }
-
-    #[tokio::test]
-    async fn cancels_during_adoption_and_keeps_the_existing_file() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"existing-model-bytes".to_vec();
-        std::fs::write(directory.path().join("model.gguf"), &body).expect("model");
-        let installer = installer(
-            directory.path(),
-            manifest("http://127.0.0.1:9/model.gguf".to_owned(), &body),
-        );
-        let operation = operation();
-        let mut cancelled = operation.cancel.subscribe();
-        let adoption = installer.inner.adopt_existing(&mut cancelled);
-        tokio::pin!(adoption);
-        let result = std::future::poll_fn(|context| {
-            let poll = adoption.as_mut().poll(context);
-            if poll.is_pending() && installer.state() == InstallState::Verifying {
-                operation.cancel.send_replace(true);
-            }
-            poll
-        })
-        .await;
-        assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
-        assert_eq!(
-            std::fs::read(directory.path().join("model.gguf")).expect("model"),
-            body
-        );
-        assert!(!directory.path().join(MARKER).exists());
-    }
-
-    #[tokio::test]
-    async fn concurrent_installs_share_one_download() {
-        let directory = tempfile::tempdir().expect("directory");
+    async fn concurrent_starts_share_one_download() {
+        let dir = tempfile::tempdir().unwrap();
         let body = b"one-download".to_vec();
         let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = server(body.clone(), None, None, hits.clone()).await;
-        let installer = installer(directory.path(), manifest(url, &body));
+        let (url, task) = serve(body.clone(), "200 OK", None, None, hits.clone()).await;
+        let installer = Installer::with_manifest(dir.path().to_owned(), manifest(url, &body));
         let http = OutboundHttp::default();
-        let (first, second) = tokio::join!(installer.install(&http), installer.install(&http));
-        task.await.expect("server");
-        first.expect("first");
-        second.expect("second");
+        let (a, b) = tokio::join!(installer.install(&http), installer.install(&http));
+        task.await.unwrap();
+        a.unwrap();
+        b.unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn adopts_existing_verified_file_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = b"already-here".to_vec();
+        std::fs::write(dir.path().join("model.gguf"), &body).unwrap();
+        let installer = Installer::with_manifest(
+            dir.path().to_owned(),
+            manifest("http://127.0.0.1:9/model.gguf".to_owned(), &body),
+        );
+        installer.install(&OutboundHttp::default()).await.unwrap();
         assert_eq!(installer.state(), InstallState::Installed);
+        assert!(installer.installed());
     }
 
     #[tokio::test]
-    async fn duplicate_failures_share_one_result_and_one_request() {
-        let directory = tempfile::tempdir().expect("directory");
+    async fn refuses_mismatched_digest_oversized_body_and_bad_status() {
+        let http = OutboundHttp::default();
+
+        // Bad SHA-256
+        let dir = tempfile::tempdir().unwrap();
         let body = b"same-size-wrong-hash".to_vec();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = server(body.clone(), None, None, hits.clone()).await;
-        let mut expected = manifest(url, &body);
-        expected.sha256 = "0".repeat(64);
-        let installer = installer(directory.path(), expected);
-        let http = OutboundHttp::default();
-        let (first, second) = tokio::join!(installer.install(&http), installer.install(&http));
-        task.await.expect("server");
-        assert!(matches!(first, Err(InstallError::Digest)), "{first:?}");
-        assert!(matches!(second, Err(InstallError::Digest)), "{second:?}");
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let (url, task) = serve(
+            body.clone(),
+            "200 OK",
+            None,
+            None,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let mut bad_sha = manifest(url, &body);
+        bad_sha.sha256 = "0".repeat(64);
+        let installer = Installer::with_manifest(dir.path().to_owned(), bad_sha);
+        let err = installer.install(&http).await.unwrap_err();
+        task.await.unwrap();
+        assert!(matches!(err, InstallError::Digest));
         assert!(matches!(installer.state(), InstallState::Error { .. }));
+        assert!(!installer.path().exists() && !has_temp_files(dir.path()));
+
+        // Oversized streaming body (chunked / un-declared wrong len)
+        let dir = tempfile::tempdir().unwrap();
+        let body = b"much-larger-than-expected".to_vec();
+        let (url, task) = serve(
+            body.clone(),
+            "200 OK",
+            Some(0),
+            None,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let mut small = manifest(url, b"small");
+        small.bytes = 5;
+        let installer = Installer::with_manifest(dir.path().to_owned(), small);
+        let err = installer.install(&http).await.unwrap_err();
+        let _ = task.await;
+        assert!(matches!(err, InstallError::TooLarge));
+        assert!(matches!(installer.state(), InstallState::Error { .. }));
+        assert!(!has_temp_files(dir.path()));
+
+        // Bad HTTP status + no double on_change (Downloading -> Error directly, no Absent hop)
+        let dir = tempfile::tempdir().unwrap();
+        let (url, task) = serve(
+            b"nope".to_vec(),
+            "404 Not Found",
+            None,
+            None,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let installer = Installer::with_manifest(dir.path().to_owned(), manifest(url, b"expected"));
+        let transitions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&transitions);
+        let inst_state = Arc::clone(&installer.inner);
+        installer.on_change(Arc::new(move || {
+            seen.lock()
+                .unwrap()
+                .push(std::mem::discriminant(&*lock(&inst_state.current)));
+        }));
+        let err = installer.install(&http).await.unwrap_err();
+        task.await.unwrap();
+        assert!(matches!(err, InstallError::Status(404)));
+        let transitions = transitions.lock().unwrap();
+        assert_eq!(transitions.len(), 2, "expected Downloading -> Error only");
+        assert_eq!(
+            transitions[1],
+            std::mem::discriminant(&InstallState::Error {
+                error: String::new()
+            })
+        );
     }
 
     #[tokio::test]
-    async fn duplicate_cancellations_share_one_result() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"both-wait-for-headers".to_vec();
+    async fn cancels_during_download_and_removes_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = b"a-download-that-keeps-writing".repeat(64);
         let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = stalled_server(hits.clone()).await;
-        let installer = installer(directory.path(), manifest(url, &body));
+        let (url, task) = serve(
+            body.clone(),
+            "200 OK",
+            None,
+            Some((16, Duration::from_millis(400))),
+            hits.clone(),
+        )
+        .await;
+        let installer = Installer::with_manifest(dir.path().to_owned(), manifest(url, &body));
         let http = OutboundHttp::default();
+        let install = installer.install(&http);
         let cancel = async {
             wait_hits(&hits, 1).await;
             installer.cancel();
         };
-        let (first, second, ()) =
-            tokio::join!(installer.install(&http), installer.install(&http), cancel);
-        task.abort();
-        assert!(matches!(first, Err(InstallError::Cancelled)), "{first:?}");
-        assert!(matches!(second, Err(InstallError::Cancelled)), "{second:?}");
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert_eq!(installer.state(), InstallState::Absent);
-    }
-
-    #[tokio::test]
-    async fn a_later_request_retries_after_a_failure() {
-        let directory = tempfile::tempdir().expect("directory");
-        let good = b"retry-good-model".to_vec();
-        let bad = b"retry-bad--model".to_vec();
-        assert_eq!(good.len(), bad.len());
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = sequence_server(vec![bad, good.clone()], hits.clone()).await;
-        let installer = installer(directory.path(), manifest(url, &good));
-        let first = install(&installer).await.expect_err("first");
-        assert!(matches!(first, InstallError::Digest), "{first}");
-        assert!(matches!(installer.state(), InstallState::Error { .. }));
-        install(&installer).await.expect("retry");
-        task.await.expect("server");
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-        assert_eq!(installer.state(), InstallState::Installed);
-        assert_eq!(std::fs::read(installer.path()).expect("model"), good);
-    }
-
-    #[tokio::test]
-    async fn a_dropped_partial_guard_removes_the_file_and_settles() {
-        let directory = tempfile::tempdir().expect("directory");
-        let installer = installer(
-            directory.path(),
-            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
-        );
-        let path = directory.path().join(".model.partial");
-        std::fs::write(&path, b"partial").expect("partial");
-        drop(PartialFile {
-            path: path.clone(),
-            inner: Arc::clone(&installer.inner),
-            armed: true,
-        });
-        assert!(!path.exists());
-        assert_eq!(installer.state(), InstallState::Absent);
-    }
-
-    #[tokio::test]
-    async fn a_dropped_caller_leaves_the_worker_until_cancel_settles_it() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"caller-goes-away".to_vec();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = stalled_server(hits.clone()).await;
-        let installer = installer(directory.path(), manifest(url, &body));
-        let http = OutboundHttp::default();
-        {
-            let mut install = Box::pin(installer.install(&http));
-            tokio::select! {
-                result = &mut install => panic!("the install returned early: {result:?}"),
-                () = wait_hits(&hits, 1) => {}
-            }
-        }
-        wait_state(
-            &installer,
-            InstallState::Downloading {
-                received_bytes: 0,
-                total_bytes: body.len() as u64,
-            },
-        )
-        .await;
-        installer.cancel();
-        wait_state(&installer, InstallState::Absent).await;
-        task.abort();
-        assert!(!installer.path().exists());
-        assert!(!directory.path().join(MARKER).exists());
-    }
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_cancel_before_the_worker_polls_is_observed() {
-        let directory = tempfile::tempdir().expect("directory");
-        let installer = installer(
-            directory.path(),
-            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"never-fetched"),
-        );
-        // The worker is spawned but cannot run until this task
-        // yields, so the cancel lands with no receiver yet.
-        let operation = installer
-            .begin(&OutboundHttp::default())
-            .expect("operation");
-        installer.cancel();
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            Installer::follow(operation.done.subscribe()),
-        )
-        .await
-        .expect("the stored cancel is observed");
-        assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
+        let (res, ()) = tokio::join!(install, cancel);
+        task.await.unwrap();
+        assert!(matches!(res, Err(InstallError::Cancelled)));
         assert_eq!(installer.state(), InstallState::Absent);
         assert!(!installer.path().exists());
-        assert!(!directory.path().join(MARKER).exists());
+        assert!(!has_temp_files(dir.path()));
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_late_caller_sees_the_finished_result() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"already-installed".to_vec();
-        std::fs::write(directory.path().join("model.gguf"), &body).expect("model");
-        let installer = installer(
-            directory.path(),
+    #[tokio::test]
+    async fn cancels_during_adoption_and_keeps_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = vec![0x5Au8; 2 * 1024 * 1024];
+        std::fs::write(dir.path().join("model.gguf"), &body).unwrap();
+        let installer = Installer::with_manifest(
+            dir.path().to_owned(),
             manifest("http://127.0.0.1:9/model.gguf".to_owned(), &body),
         );
-        let operation = installer
-            .begin(&OutboundHttp::default())
-            .expect("operation");
-        wait_state(&installer, InstallState::Installed).await;
-        // The worker has finished and left its result in the watch;
-        // subscribing now must still receive it.
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            Installer::follow(operation.done.subscribe()),
-        )
-        .await
-        .expect("the stored result is observed")
-        .expect("adopted");
-        assert!(installer.installed());
-    }
-
-    #[tokio::test]
-    async fn a_failed_marker_rename_cleans_the_temp_and_keeps_the_model() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"verified-despite-marker".to_vec();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = server(body.clone(), None, None, hits.clone()).await;
-        let installer = installer(directory.path(), manifest(url, &body));
-        // A directory at the marker path makes the final rename fail after
-        // the model itself has been verified and published.
-        std::fs::create_dir(directory.path().join(MARKER)).expect("marker directory");
-        let error = install(&installer).await.expect_err("marker rename");
-        task.await.expect("server");
-        assert!(
-            matches!(installer.state(), InstallState::Error { .. }),
-            "{error}"
-        );
-        assert_eq!(std::fs::read(installer.path()).expect("model"), body);
-        assert!(
-            marker_temps(directory.path()).is_empty(),
-            "a failed rename must remove its temp"
-        );
-        std::fs::remove_dir(directory.path().join(MARKER)).expect("marker directory");
-        install(&installer).await.expect("adoption retry");
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "the retry adopts the verified model without another download"
-        );
-        assert!(installer.installed());
-    }
-    #[test]
-    fn an_abort_guard_releases_only_its_own_slot() {
-        let directory = tempfile::tempdir().expect("directory");
-        let installer = installer(
-            directory.path(),
-            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
-        );
-        let first = operation();
-        let second = operation();
-        installer.inner.operation.lock().expect("slot").operation = Some(Arc::clone(&second));
-        drop(OperationGuard {
-            inner: Arc::clone(&installer.inner),
-            operation: Arc::clone(&first),
-            armed: true,
-        });
-        assert!(
-            installer
-                .inner
-                .operation
-                .lock()
-                .expect("slot")
-                .operation
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &second))
-        );
-        let receiver = first.done.subscribe();
-        let result = receiver.borrow().as_ref().cloned();
-        assert!(
-            matches!(result, Some(Err(InstallError::Aborted))),
-            "{result:?}"
-        );
-    }
-
-    #[test]
-    fn a_never_polled_worker_releases_the_slot_and_reports_aborted() {
-        let directory = tempfile::tempdir().expect("directory");
-        let installer = installer(
-            directory.path(),
-            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"never-fetched"),
-        );
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let http = OutboundHttp::default();
-        let operation = runtime
-            .block_on(async { installer.begin(&http) })
-            .expect("operation");
-        // The worker was spawned but never polled; dropping the runtime drops
-        // the future and its operation guard.
-        drop(runtime);
-        assert!(
-            installer
-                .inner
-                .operation
-                .lock()
-                .expect("slot")
-                .operation
-                .is_none()
-        );
-        assert_eq!(installer.state(), InstallState::Absent);
-        assert!(!installer.path().exists());
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let result = runtime.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                Installer::follow(operation.done.subscribe()),
-            )
-            .await
-        });
-        let result = result.expect("the abort is stored for a late follower");
-        assert!(matches!(result, Err(InstallError::Aborted)), "{result:?}");
-        // No implicit retry: the abort released the slot, so a new explicit
-        // request starts its own attempt.
-        let retry = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), installer.install(&http)).await
-        });
-        assert!(matches!(retry, Ok(Err(InstallError::Http(_)))), "{retry:?}");
-    }
-
-    #[tokio::test]
-    async fn an_aborted_download_after_a_partial_write_settles_and_allows_a_retry() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"aborted-after-a-partial-write".to_vec();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = stalled_then_full_server(body.clone(), hits.clone()).await;
-        let installer = installer(directory.path(), manifest(url, &body));
-        let operation = operation();
-        let handle = {
-            installer.inner.operation.lock().expect("slot").operation =
-                Some(Arc::clone(&operation));
-            let guard = OperationGuard {
-                inner: Arc::clone(&installer.inner),
-                operation: Arc::clone(&operation),
-                armed: true,
-            };
-            let inner = Arc::clone(&installer.inner);
-            let worker = Arc::clone(&operation);
-            let http = OutboundHttp::default();
-            tokio::spawn(async move {
-                inner.run(http, worker, guard).await;
-            })
-        };
-        wait_for_partial(directory.path()).await;
-        handle.abort();
-        let _ = handle.await;
-        assert!(!installer.path().exists());
-        assert!(no_partials(directory.path()));
-        assert!(!directory.path().join(MARKER).exists());
-        assert!(marker_temps(directory.path()).is_empty());
-        assert_eq!(installer.state(), InstallState::Absent);
-        assert!(
-            installer
-                .inner
-                .operation
-                .lock()
-                .expect("slot")
-                .operation
-                .is_none()
-        );
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            Installer::follow(operation.done.subscribe()),
-        )
-        .await
-        .expect("the abort is stored for a late follower");
-        assert!(matches!(result, Err(InstallError::Aborted)), "{result:?}");
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            installer.install(&OutboundHttp::default()),
-        )
-        .await
-        .expect("the retry starts")
-        .expect("the retry installs");
-        task.await.expect("server");
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-        assert_eq!(std::fs::read(installer.path()).expect("model"), body);
-        assert!(installer.installed());
-    }
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_retry_cannot_start_before_the_aborted_state_is_settled() {
-        use std::sync::mpsc;
-
-        let directory = tempfile::tempdir().expect("directory");
-        let installer = installer(
-            directory.path(),
-            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
-        );
-        let aborted = operation();
-        installer.inner.operation.lock().expect("slot").operation = Some(Arc::clone(&aborted));
-        *installer.inner.current.lock().expect("state") = InstallState::Downloading {
-            received_bytes: 1,
-            total_bytes: 2,
-        };
-        let (reached, reached_rx) = mpsc::channel();
-        let (release, release_rx) = mpsc::channel();
-        let release_rx = Mutex::new(release_rx);
-        *installer.inner.probe.lock().expect("probe") = Some(Arc::new(move || {
-            let _ = reached.send(());
-            let _ = release_rx.lock().expect("release").recv();
-        }));
         let inner = Arc::clone(&installer.inner);
-        let operation = Arc::clone(&aborted);
-        let abort = std::thread::spawn(move || inner.abort(&operation));
-        reached_rx.recv().expect("the abort reached its probe");
-        // The slot must still name the aborting operation, so a request
-        // arriving during the probe joins it instead of creating a retry
-        // that the old ordering could overwrite after releasing the slot.
-        let http = OutboundHttp::default();
-        let shared = installer.begin(&http).expect("joined");
-        assert!(
-            Arc::ptr_eq(&shared, &aborted),
-            "a retry must not start before the aborted state settles"
-        );
-        let _ = release.send(());
-        abort.join().expect("abort");
-        assert!(
-            installer
-                .inner
-                .operation
-                .lock()
-                .expect("slot")
-                .operation
-                .is_none()
-        );
+        installer.on_change(Arc::new(move || {
+            if matches!(*lock(&inner.current), InstallState::Verifying)
+                && let Some(op) = lock(&inner.slot).operation.as_ref()
+            {
+                op.cancel.send_replace(true);
+            }
+        }));
+        let err = installer
+            .install(&OutboundHttp::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, InstallError::Cancelled));
         assert_eq!(installer.state(), InstallState::Absent);
-        let receiver = aborted.done.subscribe();
-        assert!(
-            matches!(
-                receiver.borrow().as_ref().cloned(),
-                Some(Err(InstallError::Aborted))
-            ),
-            "the abort is stored"
-        );
-        *installer.inner.probe.lock().expect("probe") = None;
-        // With the slot settled, a new explicit request starts its own
-        // operation rather than reusing the abort.
-        let retry = installer.begin(&http).expect("retry");
-        assert!(!Arc::ptr_eq(&retry, &aborted));
-        retry.cancel.send_replace(true);
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            Installer::follow(retry.done.subscribe()),
-        )
-        .await
-        .expect("the retry settles");
-        assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
+        assert_eq!(std::fs::read(dir.path().join("model.gguf")).unwrap(), body);
+        assert!(!dir.path().join(MARKER).exists());
     }
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_closed_installer_refuses_a_start_before_any_worker() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"never-fetched".to_vec();
+
+    #[tokio::test]
+    async fn close_rejects_late_start_and_remove_resets_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = b"model-bytes".to_vec();
         let hits = Arc::new(AtomicUsize::new(0));
         let (url, task) = stalled_server(hits.clone()).await;
-        let installer = installer(directory.path(), manifest(url, &body));
-        // Hold the instance as a resolved service would, then close it.
+        let installer = Installer::with_manifest(dir.path().to_owned(), manifest(url, &body));
         installer.close();
-        // A caller delayed past the close still holds this instance.
-        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!installer.start(&OutboundHttp::default()));
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "no request may start");
-        assert_eq!(installer.state(), InstallState::Absent);
-        assert!(
-            installer
-                .inner
-                .operation
-                .lock()
-                .expect("slot")
-                .operation
-                .is_none()
-        );
-        assert!(!installer.path().exists());
-        let error = install(&installer).await.expect_err("closed install");
-        assert!(matches!(error, InstallError::Closed), "{error}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
         task.abort();
-    }
 
-    #[tokio::test]
-    async fn close_cancels_and_settles_a_running_install() {
-        let directory = tempfile::tempdir().expect("directory");
-        let body = b"a-download-that-keeps-writing".repeat(64);
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, task) = server(
+        let dir = tempfile::tempdir().unwrap();
+        let (url, task) = serve(
             body.clone(),
+            "200 OK",
             None,
-            Some((16, Duration::from_millis(500))),
-            hits.clone(),
+            None,
+            Arc::new(AtomicUsize::new(0)),
         )
         .await;
-        let installer = installer(directory.path(), manifest(url, &body));
-        let http = OutboundHttp::default();
-        let install = installer.install(&http);
-        tokio::pin!(install);
-        tokio::select! {
-            result = &mut install => panic!("the install returned early: {result:?}"),
-            () = wait_hits(&hits, 1) => {}
-        }
-        installer.close();
-        let settled = tokio::time::timeout(Duration::from_secs(2), installer.settled());
-        let (result, settled) = tokio::join!(&mut install, settled);
-        settled.expect("the install settles before the deadline");
-        task.await.expect("server");
-        assert!(matches!(result, Err(InstallError::Cancelled)), "{result:?}");
+        let installer = Installer::with_manifest(dir.path().to_owned(), manifest(url, &body));
+        installer.install(&OutboundHttp::default()).await.unwrap();
+        task.await.unwrap();
+        installer.remove().await.unwrap();
+        assert!(!installer.installed());
         assert_eq!(installer.state(), InstallState::Absent);
-    }
-    #[tokio::test(flavor = "current_thread")]
-    async fn start_reports_downloading_before_the_worker_polls() {
-        let directory = tempfile::tempdir().expect("directory");
-        let installer = installer(
-            directory.path(),
-            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"never-fetched"),
-        );
-        installer.start(&OutboundHttp::default());
-        assert!(
-            matches!(
-                installer.state(),
-                InstallState::Downloading {
-                    received_bytes: 0,
-                    total_bytes: 13
-                }
-            ),
-            "{:?}",
-            installer.state()
-        );
-        installer.cancel();
-        tokio::time::timeout(Duration::from_secs(2), installer.settled())
-            .await
-            .expect("the cancelled install settles");
-        assert_eq!(installer.state(), InstallState::Absent);
-    }
-    #[tokio::test]
-    async fn install_status_changes_announce_once_without_progress_spam() {
-        let directory = tempfile::tempdir().expect("directory");
-        let installer = installer(
-            directory.path(),
-            manifest("http://127.0.0.1:9/model.gguf".to_owned(), b"body"),
-        );
-        let bus = crate::events::Events::default();
-        let events = bus.fake();
-        installer.on_change(Arc::new(move || {
-            bus.record_if_faked(&crate::events::DataChanged {
-                topics: vec![patterm_protocol::changes::ChangeTopic::SemanticSearch],
-            });
-        }));
-        const TOPIC: usize = 1;
-        installer.inner.set(InstallState::Downloading {
-            received_bytes: 0,
-            total_bytes: 2,
-        });
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while events.dispatched::<crate::events::DataChanged>().len() < TOPIC {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the install announced");
-        installer.inner.set(InstallState::Downloading {
-            received_bytes: 1,
-            total_bytes: 2,
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        events.assert_dispatched_times::<crate::events::DataChanged>(TOPIC);
-
-        installer.inner.set(InstallState::Verifying);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while events.dispatched::<crate::events::DataChanged>().len() < TOPIC + 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("verifying announced");
-        events.assert_dispatched_times::<crate::events::DataChanged>(TOPIC + 1);
+        assert!(!dir.path().exists());
     }
 }

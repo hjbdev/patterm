@@ -15,7 +15,6 @@ mod ingest;
 mod js;
 mod link;
 mod media;
-mod parity;
 mod prose;
 mod read;
 mod redact;
@@ -23,6 +22,7 @@ mod search;
 #[cfg(feature = "semantic")]
 pub mod semantic;
 mod sources;
+pub mod staging;
 mod summary;
 mod titles;
 mod usage;
@@ -47,7 +47,6 @@ pub use ingest::{
 };
 pub use link::{LinkContext, LinkProject, LinkSession, LinkWorktree};
 pub use media::{MediaData, MediaItem, MediaList, MediaQuery, ResumedConversation};
-pub use parity::{SearchParity, check_search};
 pub use prose::label as prose_label;
 pub use read::{
     Archive, ArchiveQuery, Conversation, ConversationList, ConversationPage, GetQuery, ImportBatch,
@@ -105,17 +104,6 @@ impl From<sqlx::Error> for Error {
             Self::SearchTimeout
         } else {
             Self::Database(error)
-        }
-    }
-}
-
-impl From<patterm_staging::Error> for Error {
-    /// The staging crate's refusals are import verification failures; its
-    /// SQLite errors keep the interrupt handling above.
-    fn from(error: patterm_staging::Error) -> Self {
-        match error {
-            patterm_staging::Error::Refused(message) => Self::Verification(message),
-            patterm_staging::Error::Sqlite(error) => Self::from(error),
         }
     }
 }

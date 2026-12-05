@@ -13,7 +13,6 @@ default-members = [
     "crates/patterm-mcp-shim",
     "crates/patterm-protocol",
     "crates/patterm-server",
-    "crates/patterm-staging",
     "crates/patterm-terminal",
 ]
 # Vendored upstream code: built through [patch.crates-io], never formatted or

@@ -141,22 +141,27 @@ pub fn copy(
 }
 
 /// Replaces the staged copy of the wrapped `secrets.key` with the owner's
-/// exported plain key. The source stays untouched; the staged bytes are what
-/// the output snapshot and later reuse pin.
+/// exported plain key via atomic temp+rename with `0o600` permissions.
 pub fn replace_secret_key(staging: &Path, key: &[u8]) -> anyhow::Result<()> {
     let path = staging.join("secrets.key");
+    let tmp = patterm_history::staging::sidecar(&path, ".tmp");
+    let _ = std::fs::remove_file(&tmp);
     let mut output = std::fs::OpenOptions::new()
         .write(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&path)?;
-    if !output.metadata()?.is_file() {
-        bail!("{} is not a regular file", path.display());
+        .open(&tmp)?;
+    let write = (|| -> std::io::Result<()> {
+        output.write_all(key)?;
+        output.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.into());
     }
-    output.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    output.write_all(key)?;
-    output.sync_all()?;
+    drop(output);
+    std::fs::rename(&tmp, &path)?;
     Ok(())
 }
 
@@ -192,7 +197,11 @@ fn copy_entry(from: &Path, to: &Path, reserve: u64, report: &mut Report) -> anyh
             std::fs::Permissions::from_mode(meta.permissions().mode()),
         )?;
     } else if kind.is_file() {
-        patterm_staging::check_free(to, reserve, meta.len().saturating_add(FILE_HEADROOM))?;
+        patterm_history::staging::check_free(
+            to,
+            reserve,
+            meta.len().saturating_add(FILE_HEADROOM),
+        )?;
         let written = copy_file(from, to, &meta)?;
         if hash(to)? != written {
             bail!("{} doesn't match its source after copying", to.display());

@@ -3547,9 +3547,9 @@ dependencies = [
  "fancy-regex 0.16.2",
  "hex",
  "libsqlite3-sys",
+ "nix 0.31.4",
  "notify",
  "patterm-llama",
- "patterm-staging",
  "regex",
  "serde",
  "serde_json",
@@ -3662,7 +3662,6 @@ dependencies = [
  "patterm-history",
  "patterm-mcp-client",
  "patterm-protocol",
- "patterm-staging",
  "percent-encoding",
  "psychoscript",
  "pulldown-cmark",
@@ -3710,18 +3709,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "wry",
-]
-
-[[package]]
-name = "patterm-staging"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "thiserror 2.0.21",
 ]
 
 [[package]]

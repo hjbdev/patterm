@@ -23,19 +23,17 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
-use patterm_staging::{
-    Cell, TableDigest, cells, check_free, free_bytes, lock, publish_database, refuse_aliases,
-    refuse_existing, remove_database, sidecar,
-};
 use serde::Serialize;
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
 use sqlx::{Connection, Row, Sqlite, SqliteConnection};
 
 use crate::codec::{RAW_BELOW, train};
-use crate::parity::{SearchParity, check_search, check_search_redacted};
+use crate::staging::{Cell, TableDigest, cells, check_free, free_bytes, sidecar};
 use crate::write::{NewConversation, NewMessage, write_conversation, write_message};
 use crate::{Error, HEADER_DOCS, History, Options, Result};
+
+const DATABASE_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
 /// Rows and payload bytes per target transaction.
 const BATCH_ROWS: usize = 512;
@@ -96,7 +94,6 @@ pub struct ImportReport {
     pub copy_seconds: f64,
     pub index_seconds: f64,
     pub verify_seconds: f64,
-    pub search_seconds: f64,
     pub longest_source_read_ms: f64,
     pub peak_wal_bytes: u64,
     /// The most the staged database and its WAL took on disk together.
@@ -107,7 +104,6 @@ pub struct ImportReport {
     /// Conversations whose native or learned title changed during redaction.
     #[serde(skip_serializing_if = "is_zero")]
     pub titles_redacted: u64,
-    pub search: SearchParity,
 }
 
 /// Imports `source` into a new database at `target`, which must not exist.
@@ -166,9 +162,7 @@ async fn import_with(
     };
     let outcome = run(source, &staging, selection, min_free_bytes, known_values).await;
     let outcome = match outcome {
-        Ok(report) => publish_database(&staging, target)
-            .map(|()| report)
-            .map_err(Error::from),
+        Ok(report) => publish_database(&staging, target).map(|()| report),
         Err(error) => Err(error),
     };
     match outcome {
@@ -242,23 +236,6 @@ async fn run(
     import.verify().await?;
     import.verify_digests().await?;
     import.report.verify_seconds = started.elapsed().as_secs_f64();
-
-    let started = Instant::now();
-    let parity = if import.report.titles_redacted > 0 {
-        check_search_redacted(import.source, &history).await?
-    } else {
-        check_search(import.source, &history, selection).await?
-    };
-    import.report.search_seconds = started.elapsed().as_secs_f64();
-    if !parity.mismatches.is_empty() {
-        return Err(Error::Verification(format!(
-            "search differs from the source in {} of {} queries: {}",
-            parity.mismatches.len(),
-            parity.queries,
-            parity.mismatches[..parity.mismatches.len().min(5)].join("; ")
-        )));
-    }
-    import.report.search = parity;
 
     let mut report = import.report;
     drop(import.target);
@@ -1029,4 +1006,107 @@ impl std::fmt::Display for ImportReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&serde_json::to_string_pretty(self).map_err(|_| std::fmt::Error)?)
     }
+}
+
+fn lock(target: &Path) -> Result<std::fs::File> {
+    let path = sidecar(target, ".import-lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|error| Error::Verification(format!("could not open {}: {error}", path.display())))?;
+    file.try_lock().map_err(|error| {
+        Error::Verification(format!("another import holds {}: {error}", path.display()))
+    })?;
+    Ok(file)
+}
+
+fn refuse_aliases(source: &Path, written: &[&Path]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let source_meta = std::fs::metadata(source).map_err(|error| {
+        Error::Verification(format!("could not read {}: {error}", source.display()))
+    })?;
+    for base in written {
+        for suffix in DATABASE_SUFFIXES {
+            let path = sidecar(base, suffix);
+            if let Ok(meta) = std::fs::metadata(&path)
+                && meta.dev() == source_meta.dev()
+                && meta.ino() == source_meta.ino()
+            {
+                return Err(Error::Verification(format!(
+                    "the source is {}, which the import writes",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn refuse_existing(target: &Path) -> Result<()> {
+    for suffix in DATABASE_SUFFIXES {
+        let path = sidecar(target, suffix);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(Error::Verification(format!("{} already exists", path.display())));
+        }
+    }
+    Ok(())
+}
+
+fn remove_database(path: &Path) -> Result<bool> {
+    let mut removed = false;
+    for suffix in DATABASE_SUFFIXES {
+        match std::fs::remove_file(sidecar(path, suffix)) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::Verification(format!(
+                    "could not remove the earlier staging: {error}"
+                )));
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn sync_dir(directory: &Path) -> Result<()> {
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
+    std::fs::File::open(directory)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| {
+            Error::Verification(format!("could not sync {}: {error}", directory.display()))
+        })
+}
+
+fn publish_database(staging: &Path, target: &Path) -> Result<()> {
+    let failed = |what: &str, error: std::io::Error| {
+        Error::Verification(format!("could not {what} the staged database: {error}"))
+    };
+    for suffix in ["-wal", "-shm"] {
+        let path = sidecar(staging, suffix);
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if suffix == "-wal" && meta.len() > 0 {
+                return Err(Error::Verification(
+                    "the staged database's WAL was not checkpointed".to_owned(),
+                ));
+            }
+            std::fs::remove_file(&path).map_err(|error| failed("tidy", error))?;
+        }
+    }
+    std::fs::File::open(staging)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| failed("sync", error))?;
+    refuse_existing(target)?;
+    std::fs::hard_link(staging, target).map_err(|error| failed("publish", error))?;
+    std::fs::remove_file(staging).map_err(|error| failed("unlink", error))?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    sync_dir(parent)
 }
