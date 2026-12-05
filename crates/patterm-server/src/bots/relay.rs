@@ -1123,6 +1123,7 @@ mod tests {
         let items: Vec<NotificationRecord> = (0..14)
             .map(|index| NotificationRecord {
                 id: format!("notification_{index}"),
+                host: None,
                 project_id: None,
                 process_id: None,
                 session_id: None,

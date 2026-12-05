@@ -1604,6 +1604,7 @@ mod focus_tests {
     ) -> patterm_protocol::notifications::NotificationRecord {
         patterm_protocol::notifications::NotificationRecord {
             id: format!("notification_{title}"),
+            host: None,
             project_id: project_id.map(str::to_owned),
             process_id: None,
             session_id: None,
@@ -1944,6 +1945,7 @@ mod focus_tests {
             let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
             let notification = patterm_protocol::notifications::NotificationRecord {
                 id: "notification_1".to_owned(),
+                host: None,
                 project_id: None,
                 process_id: None,
                 session_id: None,
