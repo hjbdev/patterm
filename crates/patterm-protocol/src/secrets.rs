@@ -6,25 +6,35 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(description = "")
+)]
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "secrets.ts")]
 pub enum SecretKind {
-    /// One value, such as an API key or token.
+    // One value, such as an API key or token.
     ApiKey,
-    /// A username and password.
+    // A username and password.
     Login,
 }
 
 /// How the agent may use a secret, which the owner decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(description = "")
+)]
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "secrets.ts")]
 pub enum SecretUse {
-    /// In a command's environment or a dotenv file.
+    // In a command's environment or a dotenv file.
     Env,
-    /// Added by Patterm's egress proxy to requests for the allowed hosts.
+    // Added by Patterm's egress proxy to requests for the allowed hosts.
     Proxy,
-    /// Typed into a page in the agent's browser.
+    // Typed into a page in the agent's browser.
     Browser,
 }
 
@@ -38,6 +48,11 @@ pub enum SecretStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(description = "")
+)]
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "secrets.ts")]
 pub enum InjectionPlace {
@@ -48,6 +63,12 @@ pub enum InjectionPlace {
 /// Where the proxy puts the credential: a header or query parameter called
 /// `name`, holding `prefix` then the value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(description = "")
+)]
+#[serde(deny_unknown_fields)]
 #[ts(export_to = "secrets.ts")]
 pub struct SecretInjection {
     #[serde(rename = "in")]

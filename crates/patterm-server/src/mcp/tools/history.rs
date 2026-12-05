@@ -2,6 +2,7 @@
 //! and `search_conversation_history`.
 
 use patterm_history::{GetQuery, ListQuery, MessageSearch, Provider};
+use patterm_protocol::harnesses::HarnessId;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -45,39 +46,12 @@ pub fn register(registry: &mut Registry) {
         .handle(get);
 }
 
-// A CLI whose history Patterm imports.
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum HistoryProvider {
-    Claude,
-    Codex,
-    Opencode,
-    Agy,
-}
-
-impl From<HistoryProvider> for Provider {
-    fn from(provider: HistoryProvider) -> Self {
-        match provider {
-            HistoryProvider::Claude => Self::Claude,
-            HistoryProvider::Codex => Self::Codex,
-            HistoryProvider::Opencode => Self::Opencode,
-            HistoryProvider::Agy => Self::Agy,
-        }
-    }
-}
-
-async fn running(app: &App) -> AppResult<std::sync::Arc<Running>> {
-    app.history
-        .get()
-        .map_err(|error| AppError::msg(error.to_string()))
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
     #[schemars(length(min = 1))]
     query: String,
-    provider: Option<HistoryProvider>,
+    provider: Option<HarnessId>,
     #[serde(default = "twenty")]
     #[schemars(range(max = 50), extend("exclusiveMinimum" = 0))]
     limit: i64,
@@ -87,12 +61,27 @@ fn twenty() -> i64 {
     20
 }
 
+async fn running(app: &App) -> AppResult<std::sync::Arc<Running>> {
+    app.history
+        .get()
+        .map_err(|error| AppError::msg(error.to_string()))
+}
+
+fn history_provider(harness: HarnessId) -> Provider {
+    match harness {
+        HarnessId::Claude => Provider::Claude,
+        HarnessId::Codex => Provider::Codex,
+        HarnessId::OpenCode => Provider::Opencode,
+        HarnessId::Agy => Provider::Agy,
+    }
+}
+
 async fn search(call: Call, args: SearchArgs) -> AppResult<Value> {
     let history = running(&call.app).await?;
     let input = MessageSearch {
         query: args.query,
         project_id: call.caller.project_id.clone(),
-        provider: args.provider.map(Provider::from),
+        provider: args.provider.map(history_provider),
         limit: args.limit,
     };
     let semantic = history.semantic.query(&call.app.db, &input.query).await;
@@ -115,7 +104,7 @@ async fn search(call: Call, args: SearchArgs) -> AppResult<Value> {
 struct ListArgs {
     #[schemars(length(min = 1))]
     project_id: Option<String>,
-    provider: Option<HistoryProvider>,
+    provider: Option<HarnessId>,
     #[schemars(length(min = 1))]
     session_id: Option<String>,
     #[serde(default)]
@@ -148,7 +137,7 @@ async fn list(call: Call, args: ListArgs) -> AppResult<Value> {
         .list(
             &ListQuery {
                 project_id,
-                provider: args.provider.map(Provider::from),
+                provider: args.provider.map(history_provider),
                 session_id: args.session_id,
                 resumable: args.resumable,
                 limit: args.limit,

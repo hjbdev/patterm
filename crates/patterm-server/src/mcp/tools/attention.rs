@@ -5,7 +5,7 @@
 //! field descriptions, and doc comments would become them.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::AppResult;
@@ -56,25 +56,6 @@ pub fn register(registry: &mut Registry) {
         .handle(notification_list);
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum Urgency {
-    Low,
-    #[default]
-    Normal,
-    High,
-}
-
-impl From<Urgency> for NotificationUrgency {
-    fn from(urgency: Urgency) -> Self {
-        match urgency {
-            Urgency::Low => Self::Low,
-            Urgency::Normal => Self::Normal,
-            Urgency::High => Self::High,
-        }
-    }
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NotifyUser {
@@ -84,7 +65,7 @@ struct NotifyUser {
     #[schemars(length(max = 1000))]
     message: String,
     #[serde(default)]
-    urgency: Urgency,
+    urgency: NotificationUrgency,
 }
 
 /// Agents notify only as themselves.
@@ -104,7 +85,7 @@ async fn notify_user(call: Call, args: NotifyUser) -> AppResult<Value> {
         &call.app,
         Raise {
             process_id: Some(process_id),
-            urgency: Some(args.urgency.into()),
+            urgency: Some(args.urgency),
             title: Some(title),
             body: Some(&args.message),
             dedupe: Dedupe::Off,

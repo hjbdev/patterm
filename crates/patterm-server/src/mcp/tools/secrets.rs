@@ -8,11 +8,9 @@
 use std::collections::BTreeMap;
 
 use patterm_protocol::changes::ChangeTopic;
-use patterm_protocol::secrets::{
-    InjectionPlace, SecretInjection, SecretKind, SecretUse, SessionSecret,
-};
+use patterm_protocol::secrets::{SecretInjection, SecretKind, SecretUse, SessionSecret};
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::error::{AppError, AppResult};
@@ -92,39 +90,6 @@ pub fn register(registry: &mut Registry) {
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
 
-// The kinds, uses and placements as agents name them.
-#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum Kind {
-    ApiKey,
-    Login,
-}
-
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum Use {
-    Env,
-    Proxy,
-    Browser,
-}
-
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum Place {
-    Header,
-    Query,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Injection {
-    #[serde(rename = "in")]
-    place: Place,
-    name: String,
-    #[serde(default)]
-    prefix: String,
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RequestArgs {
@@ -133,7 +98,7 @@ struct RequestArgs {
     name: String,
     /// "login" holds a username and password; "api_key" one value.
     #[serde(default = "api_key")]
-    kind: Kind,
+    kind: SecretKind,
     /// What you need it for, shown to the user.
     #[schemars(length(min = 1, max = 500))]
     purpose: String,
@@ -141,13 +106,13 @@ struct RequestArgs {
     #[schemars(length(max = 20))]
     hosts: Option<Vec<String>>,
     /// How you want to use it: "proxy" (API requests through Patterm), "env" (values in secret_run and secret_write), "browser" (browser_fill_secret). The user decides.
-    uses: Option<Vec<Use>>,
+    uses: Option<Vec<SecretUse>>,
     /// Where the proxy puts the credential. Defaults to the header "Authorization: Bearer <value>".
-    injection: Option<Injection>,
+    injection: Option<SecretInjection>,
 }
 
-fn api_key() -> Kind {
-    Kind::ApiKey
+fn api_key() -> SecretKind {
+    SecretKind::ApiKey
 }
 
 /// Secrets belong to agents on this host, never another host's.
@@ -174,31 +139,12 @@ async fn request(call: Call, args: RequestArgs) -> AppResult<Value> {
     let injection = args
         .injection
         .map(|injection| {
-            crate::secrets::socket::injection(SecretInjection {
-                place: match injection.place {
-                    Place::Header => InjectionPlace::Header,
-                    Place::Query => InjectionPlace::Query,
-                },
-                name: injection.name,
-                prefix: injection.prefix,
-            })
-            .map_err(|_| invalid(tool, "injection name must match ^[A-Za-z0-9_-]{1,100}$"))
+            crate::secrets::socket::injection(injection)
+                .map_err(|_| invalid(tool, "injection name must match ^[A-Za-z0-9_-]{1,100}$"))
         })
         .transpose()?;
-    let kind = match args.kind {
-        Kind::ApiKey => SecretKind::ApiKey,
-        Kind::Login => SecretKind::Login,
-    };
-    let uses: Vec<SecretUse> = args
-        .uses
-        .unwrap_or_default()
-        .into_iter()
-        .map(|use_| match use_ {
-            Use::Env => SecretUse::Env,
-            Use::Proxy => SecretUse::Proxy,
-            Use::Browser => SecretUse::Browser,
-        })
-        .collect();
+    let kind = args.kind;
+    let uses = args.uses.unwrap_or_default();
     let uses = if !uses.is_empty() {
         uses
     } else if kind == SecretKind::Login {

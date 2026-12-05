@@ -166,30 +166,13 @@ struct Abandon {
     actor_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum Scope {
-    #[default]
-    Branch,
-    Uncommitted,
-}
-
-impl From<Scope> for DiffScope {
-    fn from(scope: Scope) -> Self {
-        match scope {
-            Scope::Branch => Self::Branch,
-            Scope::Uncommitted => Self::Uncommitted,
-        }
-    }
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Current {
     #[schemars(length(min = 1))]
     worktree_id: Option<String>,
     #[serde(default)]
-    scope: Scope,
+    scope: DiffScope,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -198,7 +181,7 @@ struct File {
     #[schemars(length(min = 1))]
     worktree_id: Option<String>,
     #[serde(default)]
-    scope: Scope,
+    scope: DiffScope,
     #[schemars(length(min = 1, max = 4096))]
     path: String,
 }
@@ -313,7 +296,7 @@ async fn diff_current(call: Call, args: Current) -> AppResult<Value> {
     Ok(serde_json::to_value(
         call.app
             .diffs
-            .current(&call.app.db, &worktree_id, args.scope.into())
+            .current(&call.app.db, &worktree_id, args.scope)
             .await?,
     )?)
 }
@@ -323,7 +306,7 @@ async fn diff_file(call: Call, args: File) -> AppResult<Value> {
     Ok(serde_json::to_value(
         call.app
             .diffs
-            .file(&call.app.db, &worktree_id, args.scope.into(), &args.path)
+            .file(&call.app.db, &worktree_id, args.scope, &args.path)
             .await?,
     )?)
 }

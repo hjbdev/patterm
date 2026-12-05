@@ -7,6 +7,11 @@ use ts_rs::TS;
 /// The face palette's hues and graphite, so labels match profile and bot
 /// faces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(description = "")
+)]
 #[serde(rename_all = "lowercase")]
 #[ts(export_to = "statusLabels.ts")]
 pub enum StatusLabelColor {

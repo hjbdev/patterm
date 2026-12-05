@@ -15,6 +15,11 @@ use ts_rs::TS;
 
 /// An agent CLI Patterm can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(description = "")
+)]
 #[serde(rename_all = "lowercase")]
 #[ts(export_to = "harnesses.ts")]
 pub enum HarnessId {
@@ -51,17 +56,6 @@ impl HarnessId {
 impl fmt::Display for HarnessId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-impl From<HarnessId> for crate::harness_host::Harness {
-    fn from(id: HarnessId) -> Self {
-        match id {
-            HarnessId::Claude => Self::Claude,
-            HarnessId::Codex => Self::Codex,
-            HarnessId::OpenCode => Self::OpenCode,
-            HarnessId::Agy => Self::Agy,
-        }
     }
 }
 

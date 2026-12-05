@@ -3,6 +3,7 @@
 //! none for a workspace routine.
 
 use patterm_protocol::changes::ChangeTopic;
+use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::routines::{
     RoutineChanges, RoutineDelivery, RoutineHarness, RoutineList, RoutineRecord, RoutineRunRecord,
     RoutineRuns,
@@ -141,46 +142,6 @@ pub fn register(registry: &mut Registry) {
         .handle(run);
 }
 
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum Harness {
-    Claude,
-    Codex,
-    Opencode,
-    Agy,
-}
-
-impl From<Harness> for RoutineHarness {
-    fn from(harness: Harness) -> Self {
-        match harness {
-            Harness::Claude => Self::Claude,
-            Harness::Codex => Self::Codex,
-            Harness::Opencode => Self::Opencode,
-            Harness::Agy => Self::Agy,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum Delivery {
-    Notification,
-    Assistant,
-    Bot,
-    None,
-}
-
-impl From<Delivery> for RoutineDelivery {
-    fn from(delivery: Delivery) -> Self {
-        match delivery {
-            Delivery::Notification => Self::Notification,
-            Delivery::Assistant => Self::Assistant,
-            Delivery::Bot => Self::Bot,
-            Delivery::None => Self::None,
-        }
-    }
-}
-
 /// A field that is present, even as null.
 fn present<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -188,11 +149,20 @@ fn present<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+fn routine_harness(harness: HarnessId) -> RoutineHarness {
+    match harness {
+        HarnessId::Claude => RoutineHarness::Claude,
+        HarnessId::Codex => RoutineHarness::Codex,
+        HarnessId::OpenCode => RoutineHarness::Opencode,
+        HarnessId::Agy => RoutineHarness::Agy,
+    }
+}
+
 /// The launch and delivery fields every routine tool that saves one takes.
 #[derive(Deserialize, JsonSchema)]
 struct Launch {
     /// Agent CLI to start (harness_list).
-    harness: Option<Harness>,
+    harness: Option<HarnessId>,
     /// Preset name (harness_presets); null for a model or the harness default.
     #[serde(
         default,
@@ -226,7 +196,7 @@ struct Launch {
     #[schemars(extend("x-nullable" = true))]
     service_tier: Option<Option<String>>,
     /// On report: notify the user, let the assistant or a specific bot filter it (problems still notify; no_findings stays quiet), or nothing.
-    delivery: Option<Delivery>,
+    delivery: Option<RoutineDelivery>,
     /// Target bot ID when delivery is bot. Must cover the routine's project (or all projects for a workspace routine).
     #[serde(
         default,
@@ -247,12 +217,12 @@ struct Launch {
 
 impl Launch {
     fn into_changes(self, changes: &mut RoutineChanges) {
-        changes.harness = self.harness.map(Into::into);
+        changes.harness = self.harness.map(routine_harness);
         changes.preset = self.preset;
         changes.model = self.model;
         changes.reasoning = self.reasoning;
         changes.service_tier = self.service_tier;
-        changes.delivery = self.delivery.map(Into::into);
+        changes.delivery = self.delivery;
         changes.delivery_bot_id = self.delivery_bot_id;
         changes.worktree_id = self.worktree_id;
     }

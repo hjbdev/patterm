@@ -36,27 +36,6 @@ pub fn register(registry: &mut Registry) {
         .handle(spawn);
 }
 
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum Agent {
-    Claude,
-    Codex,
-    #[serde(rename = "opencode")]
-    OpenCode,
-    Agy,
-}
-
-impl From<Agent> for HarnessId {
-    fn from(agent: Agent) -> Self {
-        match agent {
-            Agent::Claude => HarnessId::Claude,
-            Agent::Codex => HarnessId::Codex,
-            Agent::OpenCode => HarnessId::OpenCode,
-            Agent::Agy => HarnessId::Agy,
-        }
-    }
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend(
@@ -64,7 +43,7 @@ impl From<Agent> for HarnessId {
     "anyOf" = [{ "required": ["agent"] }, { "required": ["preset"] }, { "required": ["conversation_id"] }]
 ))]
 struct Spawn {
-    agent: Option<Agent>,
+    agent: Option<HarnessId>,
     #[schemars(length(min = 1))]
     conversation_id: Option<String>,
     #[schemars(length(min = 1, max = 160))]
@@ -191,7 +170,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
     let launched = start::start(
         &call.app,
         Request {
-            harness: args.agent.map(HarnessId::from),
+            harness: args.agent,
             preset: trimmed(&args.preset),
             model: trimmed(&args.model),
             reasoning: trimmed(&args.reasoning),

@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::status_labels::{StatusLabel, StatusLabelColor};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::{AppError, AppResult};
@@ -64,7 +64,7 @@ pub fn register(registry: &mut Registry) {
             let (label, created) = status_labels::create(
                 &call.app,
                 &args.name,
-                args.color.into(),
+                args.color,
                 args.description.as_deref(),
             )
             .await?;
@@ -136,55 +136,12 @@ struct StatusSet {
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
 
-// The colours, as their names, for the input schema.
-#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum Color {
-    Red,
-    Orange,
-    Amber,
-    Yellow,
-    Lime,
-    Green,
-    Teal,
-    Cyan,
-    Sky,
-    Blue,
-    Indigo,
-    Violet,
-    Purple,
-    Pink,
-    Graphite,
-}
-
-impl From<Color> for StatusLabelColor {
-    fn from(color: Color) -> Self {
-        match color {
-            Color::Red => Self::Red,
-            Color::Orange => Self::Orange,
-            Color::Amber => Self::Amber,
-            Color::Yellow => Self::Yellow,
-            Color::Lime => Self::Lime,
-            Color::Green => Self::Green,
-            Color::Teal => Self::Teal,
-            Color::Cyan => Self::Cyan,
-            Color::Sky => Self::Sky,
-            Color::Blue => Self::Blue,
-            Color::Indigo => Self::Indigo,
-            Color::Violet => Self::Violet,
-            Color::Purple => Self::Purple,
-            Color::Pink => Self::Pink,
-            Color::Graphite => Self::Graphite,
-        }
-    }
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct StatusLabelCreate {
     #[schemars(length(min = 1, max = 40))]
     name: String,
-    color: Color,
+    color: StatusLabelColor,
     /// When agents should use it.
     #[schemars(length(max = 200))]
     description: Option<String>,

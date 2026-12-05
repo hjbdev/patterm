@@ -1652,17 +1652,16 @@ async fn context_read(
     mut arguments: Value,
 ) -> AppResult<Value> {
     use crate::context::{ContextActor, operations};
-    let schema = operations::schema(tool).ok_or_else(|| {
+    if let Value::Object(fields) = &mut arguments {
+        fields.insert("project_id".to_owned(), json!(project_id));
+    }
+    let checked = operations::validate(tool, &arguments).ok_or_else(|| {
         AppError::http(
             StatusCode::FORBIDDEN,
             format!("{tool} cannot run for another host."),
         )
     })?;
-    if let Value::Object(fields) = &mut arguments {
-        fields.insert("project_id".to_owned(), json!(project_id));
-    }
-    crate::mcp::schema::validate(&schema, &arguments)
-        .map_err(|problem| refused(format!("invalid arguments for {tool}: {problem}")))?;
+    checked.map_err(|problem| refused(format!("invalid arguments for {tool}: {problem}")))?;
     let actor = ContextActor::user(&app.db, project_id).await?;
     operations::run_as_user(app, tool, &actor, arguments).await
 }

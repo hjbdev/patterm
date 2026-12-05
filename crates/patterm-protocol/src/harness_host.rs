@@ -122,25 +122,7 @@ pub struct Handshake {
     pub pid: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Harness {
-    Claude,
-    Codex,
-    OpenCode,
-    Agy,
-}
-
-impl Harness {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-            Self::Agy => "agy",
-        }
-    }
-}
+pub use crate::harnesses::HarnessId as Harness;
 
 /// Restarts the machine's shared OpenCode server with `executable`, such
 /// as after a CLI update left it on an older version. Every running

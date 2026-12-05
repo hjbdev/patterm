@@ -29,6 +29,14 @@ pub enum TargetType {
 }
 
 impl TargetType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::Scratchpad => "scratchpad",
+            Self::Session => "session",
+        }
+    }
+
     fn table(self) -> Table {
         match self {
             Self::Todo => Table::Todos,

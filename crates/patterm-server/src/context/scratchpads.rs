@@ -50,12 +50,15 @@ impl Row {
     }
 }
 
-/// What a read returns of the body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// What a read returns of the body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[schemars(description = "")]
+#[serde(rename_all = "snake_case")]
 pub enum ReadMode {
+    #[default]
     Full,
     Content,
-    /// Markdown heading lines only.
+    // Markdown heading lines only.
     Headings,
 }
 

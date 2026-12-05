@@ -32,6 +32,7 @@ pub enum NotificationKind {
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS,
 )]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "notifications.ts")]
 pub enum NotificationUrgency {

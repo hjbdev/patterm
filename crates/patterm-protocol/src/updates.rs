@@ -140,9 +140,12 @@ pub struct UpdateState {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[ts(export_to = "updates.ts")]
 pub struct UpdateApply {
+    #[serde(default)]
     #[ts(type = "true")]
     pub confirmed: bool,
+    #[serde(default)]
     pub version: String,
+    #[serde(default)]
     pub sha256: String,
 }
 

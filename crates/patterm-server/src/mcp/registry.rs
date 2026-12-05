@@ -385,7 +385,10 @@ impl ToolBuilder<'_> {
         let name = self.name;
         let precheck = self.precheck;
         let handler = Arc::new(handler);
-        let input_schema = Arc::new(schema::input_schema::<A>());
+        let input_schema = schema::input_schema::<A>();
+        let validator = Arc::new(
+            schema::compile(&input_schema).expect("registered MCP tool schema is valid"),
+        );
         let tool = Tool {
             name,
             namespace: self.namespace,
@@ -397,10 +400,10 @@ impl ToolBuilder<'_> {
             changes: self.changes,
             unavailable: self.unavailable,
             describe: self.describe,
-            input_schema: Value::clone(&input_schema),
+            input_schema,
             handler: Arc::new(move |call, args| {
                 let handler = Arc::clone(&handler);
-                let input_schema = Arc::clone(&input_schema);
+                let validator = Arc::clone(&validator);
                 Box::pin(async move {
                     let args = if args.is_null() {
                         Value::Object(Default::default())
@@ -410,7 +413,7 @@ impl ToolBuilder<'_> {
                     if let Some(refusal) = precheck.and_then(|precheck| precheck(&args)) {
                         return Err(refused(refusal));
                     }
-                    schema::validate(&input_schema, &args).map_err(|problem| {
+                    schema::validate_compiled(&validator, &args).map_err(|problem| {
                         refused(format!("invalid arguments for {name}: {problem}"))
                     })?;
                     let args: A = serde_json::from_value(args).map_err(|error| {

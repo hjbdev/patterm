@@ -7,9 +7,11 @@
 
 use std::fmt::Write as _;
 
+use jsonschema::error::ValidationErrorKind;
+use jsonschema::{Draft, Validator};
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// Marks an optional field that also takes `null`, as in
 /// `#[schemars(extend("x-nullable" = true))]`. Other optional fields refuse
@@ -153,218 +155,86 @@ fn optional(property: &mut Value) {
     }
 }
 
+/// Compiles `schema` as Draft 7 without format validation.
+pub fn compile(schema: &Value) -> Result<Validator, String> {
+    jsonschema::options()
+        .with_draft(Draft::Draft7)
+        .should_validate_formats(false)
+        .build(schema)
+        .map_err(|error| error.to_string())
+}
+
+/// Checks `value` against a pre-compiled schema, naming the first field that
+/// doesn't fit.
+pub fn validate_compiled(validator: &Validator, value: &Value) -> Result<(), String> {
+    validator
+        .validate(value)
+        .map_err(|error| format_validation_error(&error))
+}
+
 /// Checks `value` against `schema`, naming the first field that doesn't fit.
 pub fn validate(schema: &Value, value: &Value) -> Result<(), String> {
-    check(schema, value, "")
+    let validator = compile(schema)?;
+    validate_compiled(&validator, value)
 }
 
-fn check(schema: &Value, value: &Value, at: &str) -> Result<(), String> {
-    let Some(schema) = schema.as_object() else {
-        return Ok(());
-    };
-    let field = |problem: &str| {
-        if at.is_empty() {
-            format!("arguments {problem}")
+fn format_validation_error(error: &jsonschema::ValidationError<'_>) -> String {
+    let pointer = error.instance_path().as_str();
+    match error.kind() {
+        ValidationErrorKind::Required { property } => {
+            let prop = property
+                .as_str()
+                .map_or_else(|| property.to_string(), str::to_owned);
+            format!(
+                "{} is required",
+                format_instance_path(pointer, Some(&prop), "arguments")
+            )
+        }
+        ValidationErrorKind::AdditionalProperties { unexpected } => {
+            if let Some(field) = unexpected.first() {
+                format!(
+                    "{} is not an accepted argument",
+                    format_instance_path(pointer, Some(field), "arguments")
+                )
+            } else {
+                format!(
+                    "{} has unexpected fields",
+                    format_instance_path(pointer, None, "arguments")
+                )
+            }
+        }
+        _ => format!("{} {error}", format_instance_path(pointer, None, "arguments")),
+    }
+}
+
+/// A JSON Pointer path rendered in JS dot/bracket notation, falling back to
+/// `empty` at the root.
+pub fn format_instance_path(pointer: &str, child: Option<&str>, empty: &str) -> String {
+    let mut parts: Vec<String> = pointer
+        .split('/')
+        .skip(1)
+        .map(|part| part.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    if let Some(child) = child {
+        parts.push(child.to_owned());
+    }
+    let mut path = String::new();
+    for part in parts {
+        if !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()) {
+            let _ = write!(path, "[{part}]");
+        } else if is_identifier(&part) {
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(&part);
         } else {
-            format!("{at} {problem}")
-        }
-    };
-    if let Some(kind) = schema.get("type") {
-        let fits = match kind {
-            Value::String(kind) => is_type(kind, value),
-            Value::Array(kinds) => kinds
-                .iter()
-                .any(|kind| kind.as_str().is_some_and(|kind| is_type(kind, value))),
-            _ => true,
-        };
-        if !fits {
-            return Err(field(&format!("must be {}", describe_type(kind))));
+            let _ = write!(path, "[{}]", Value::from(part));
         }
     }
-    if let Some(Value::Array(allowed)) = schema.get("enum")
-        && !allowed.contains(value)
-    {
-        let list: Vec<String> = allowed.iter().map(Value::to_string).collect();
-        return Err(field(&format!("must be one of {}", list.join(", "))));
-    }
-    if let Some(constant) = schema.get("const")
-        && constant != value
-    {
-        return Err(field(&format!("must be {constant}")));
-    }
-    for key in ["anyOf", "oneOf"] {
-        if let Some(Value::Array(variants)) = schema.get(key)
-            && !variants
-                .iter()
-                .any(|variant| check(variant, value, at).is_ok())
-        {
-            return Err(field("does not match any allowed form"));
-        }
-    }
-    match value {
-        Value::String(text) => check_string(schema, text).map_err(|problem| field(&problem)),
-        Value::Number(_) => check_number(schema, value).map_err(|problem| field(&problem)),
-        Value::Array(items) => {
-            let count = items.len() as u64;
-            if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
-                && count < min
-            {
-                return Err(field(&format!(
-                    "must have at least {min} {}",
-                    plural(min, "item")
-                )));
-            }
-            if let Some(max) = schema.get("maxItems").and_then(Value::as_u64)
-                && count > max
-            {
-                return Err(field(&format!(
-                    "must have at most {max} {}",
-                    plural(max, "item")
-                )));
-            }
-            if let Some(item) = schema.get("items") {
-                for (index, entry) in items.iter().enumerate() {
-                    check(item, entry, &format!("{}[{index}]", display(at)))?;
-                }
-            }
-            Ok(())
-        }
-        Value::Object(fields) => check_object(schema, fields, at),
-        Value::Null | Value::Bool(_) => Ok(()),
-    }
-}
-
-fn check_object(
-    schema: &Map<String, Value>,
-    fields: &Map<String, Value>,
-    at: &str,
-) -> Result<(), String> {
-    let properties = schema.get("properties").and_then(Value::as_object);
-    if let Some(Value::Array(required)) = schema.get("required") {
-        for name in required.iter().filter_map(Value::as_str) {
-            if !fields.contains_key(name) {
-                return Err(format!("{} is required", join(at, name)));
-            }
-        }
-    }
-    for (name, entry) in fields {
-        match properties.and_then(|properties| properties.get(name)) {
-            Some(property) => check(property, entry, &join(at, name))?,
-            None => match schema.get("additionalProperties") {
-                Some(Value::Bool(false)) => {
-                    return Err(format!("{} is not an accepted argument", join(at, name)));
-                }
-                Some(other @ Value::Object(_)) => check(other, entry, &join(at, name))?,
-                _ => {}
-            },
-        }
-    }
-    Ok(())
-}
-
-fn check_string(schema: &Map<String, Value>, text: &str) -> Result<(), String> {
-    // Lengths count UTF-16 units, as JSON Schema validators in JavaScript do.
-    let length = text.encode_utf16().count() as u64;
-    if let Some(min) = schema.get("minLength").and_then(Value::as_u64)
-        && length < min
-    {
-        return Err(format!(
-            "must be at least {min} {}",
-            plural(min, "character")
-        ));
-    }
-    if let Some(max) = schema.get("maxLength").and_then(Value::as_u64)
-        && length > max
-    {
-        return Err(format!(
-            "must be at most {max} {}",
-            plural(max, "character")
-        ));
-    }
-    if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
-        let fits = regex::Regex::new(pattern).is_ok_and(|pattern| pattern.is_match(text));
-        if !fits {
-            return Err(format!("must match {pattern}"));
-        }
-    }
-    Ok(())
-}
-
-fn check_number(schema: &Map<String, Value>, value: &Value) -> Result<(), String> {
-    let Some(number) = value.as_f64() else {
-        return Ok(());
-    };
-    if let Some(min) = schema.get("minimum").and_then(Value::as_f64)
-        && number < min
-    {
-        return Err(format!("must be at least {min}"));
-    }
-    if let Some(max) = schema.get("maximum").and_then(Value::as_f64)
-        && number > max
-    {
-        return Err(format!("must be at most {max}"));
-    }
-    if let Some(min) = schema.get("exclusiveMinimum").and_then(Value::as_f64)
-        && number <= min
-    {
-        return Err(format!("must be greater than {min}"));
-    }
-    if let Some(max) = schema.get("exclusiveMaximum").and_then(Value::as_f64)
-        && number >= max
-    {
-        return Err(format!("must be less than {max}"));
-    }
-    Ok(())
-}
-
-fn plural(count: u64, noun: &str) -> String {
-    if count == 1 {
-        noun.to_owned()
+    if path.is_empty() {
+        empty.to_owned()
     } else {
-        format!("{noun}s")
-    }
-}
-
-fn is_type(kind: &str, value: &Value) -> bool {
-    match kind {
-        "string" => value.is_string(),
-        "boolean" => value.is_boolean(),
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "null" => value.is_null(),
-        "number" => value.is_number(),
-        "integer" => value.as_f64().is_some_and(|number| number.fract() == 0.0),
-        _ => true,
-    }
-}
-
-fn describe_type(kind: &Value) -> String {
-    let article = |kind: &str| match kind {
-        "integer" | "object" | "array" => format!("an {kind}"),
-        "null" => "null".to_owned(),
-        _ => format!("a {kind}"),
-    };
-    match kind {
-        Value::String(kind) => article(kind),
-        Value::Array(kinds) => kinds
-            .iter()
-            .filter_map(Value::as_str)
-            .map(article)
-            .collect::<Vec<_>>()
-            .join(" or "),
-        _ => "valid".to_owned(),
-    }
-}
-
-fn display(at: &str) -> &str {
-    if at.is_empty() { "arguments" } else { at }
-}
-
-fn join(at: &str, name: &str) -> String {
-    if at.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{at}.{name}")
+        path
     }
 }
 

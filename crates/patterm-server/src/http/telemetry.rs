@@ -3,7 +3,6 @@
 //! [`count_route`], which counts calls to every other API route.
 
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
 use std::time::Instant;
 
 use axum::extract::{MatchedPath, Request, State};
@@ -13,19 +12,14 @@ use axum::routing::get;
 use axum::{Json, Router};
 use patterm_protocol::telemetry::{
     TelemetryAccepted, TelemetryFeedback, TelemetryHost, TelemetryRecord, TelemetrySettings,
-    TelemetrySettingsUpdate,
+    TelemetrySettingsUpdate, project_key,
 };
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, json};
 
 use super::ApiJson;
 use crate::app::App;
 use crate::error::{AppError, AppResult};
-
-static API_KEY_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:phc_[A-Za-z0-9_-]{1,196})?\s*$").expect("api key regex is valid")
-});
 
 /// Browser form input for [`TelemetrySettingsUpdate`]. The wire type stays
 /// the generated one; these rules check the project key before it becomes
@@ -41,7 +35,7 @@ struct TelemetryForm {
 impl TelemetryForm {
     fn validate(&self) -> AppResult<()> {
         let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if !API_KEY_PATTERN.is_match(&self.api_key) {
+        if !self.api_key.trim().is_empty() && project_key(&self.api_key).is_err() {
             errors.insert(
                 "apiKey".to_owned(),
                 vec!["The project API key format is invalid.".to_owned()],

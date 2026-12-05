@@ -7,8 +7,9 @@
 //! assistant and bots are refused as the TypeScript server refused them
 //! without its relay.
 
+use patterm_protocol::routines::RoutineReportStatus;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::agent_messages::{self, Typed};
@@ -354,45 +355,13 @@ fn sender_actor(sender: &Caller) -> Actor {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum ReportStatus {
-    #[default]
-    Completed,
-    Blocked,
-    Failed,
-    NoFindings,
-}
-
-impl From<ReportStatus> for patterm_protocol::routines::RoutineReportStatus {
-    fn from(status: ReportStatus) -> Self {
-        match status {
-            ReportStatus::Completed => Self::Completed,
-            ReportStatus::Blocked => Self::Blocked,
-            ReportStatus::Failed => Self::Failed,
-            ReportStatus::NoFindings => Self::NoFindings,
-        }
-    }
-}
-
-impl ReportStatus {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::Blocked => "blocked",
-            Self::Failed => "failed",
-            Self::NoFindings => "no_findings",
-        }
-    }
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReportToParent {
     #[schemars(length(min = 1))]
     body: String,
     #[serde(default)]
-    status: ReportStatus,
+    status: RoutineReportStatus,
     title: Option<String>,
 }
 
@@ -412,7 +381,7 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> AppResult<Value> 
         .report(
             &call.app,
             process_id,
-            args.status.into(),
+            args.status,
             args.title.as_deref(),
             &args.body,
         )

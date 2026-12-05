@@ -9,6 +9,11 @@ use crate::worktrees::Worktree;
 /// `branch` is everything on the worktree's branch since it split from the
 /// default branch, committed or not; `uncommitted` compares with `HEAD`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(description = "")
+)]
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "diffs.ts")]
 pub enum DiffScope {

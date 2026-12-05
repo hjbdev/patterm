@@ -14,7 +14,7 @@ use super::ApiJson;
 use crate::app::App;
 use crate::context::{ContextActor, operations};
 use crate::error::{AppError, AppResult};
-use crate::mcp::{refused, schema};
+use crate::mcp::refused;
 
 pub fn routes() -> Router<App> {
     Router::new().route("/api/projects/{project}/context/{operation}", post(run))
@@ -25,12 +25,6 @@ async fn run(
     Path((project_id, operation)): Path<(String, String)>,
     ApiJson(args): ApiJson<Value>,
 ) -> AppResult<Json<Value>> {
-    let Some(input_schema) = operations::schema(&operation) else {
-        return Err(AppError::http(
-            StatusCode::NOT_FOUND,
-            format!("unknown context operation: {operation}"),
-        ));
-    };
     let mut args = match args {
         Value::Null => Value::Object(Default::default()),
         args => args,
@@ -38,8 +32,13 @@ async fn run(
     if let Value::Object(fields) = &mut args {
         fields.insert("project_id".to_owned(), Value::String(project_id.clone()));
     }
-    schema::validate(&input_schema, &args)
-        .map_err(|problem| refused(format!("invalid arguments for {operation}: {problem}")))?;
+    let Some(checked) = operations::validate(&operation, &args) else {
+        return Err(AppError::http(
+            StatusCode::NOT_FOUND,
+            format!("unknown context operation: {operation}"),
+        ));
+    };
+    checked.map_err(|problem| refused(format!("invalid arguments for {operation}: {problem}")))?;
     let actor = ContextActor::user(&app.db, &project_id).await?;
     Ok(Json(
         operations::run_as_user(&app, &operation, &actor, args).await?,

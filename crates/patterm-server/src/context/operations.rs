@@ -4,13 +4,17 @@
 //! so a todo created with an assignee, or a scratchpad with a session,
 //! isn't kept when the link fails.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use jsonschema::Validator;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::context::{
     Page, Reference, ScratchpadStatus, SessionContext, SessionWorktree, TodoPriority, TodoStatus,
 };
 use schemars::JsonSchema;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::references::{NewReference, ReferenceChanges, TargetType};
@@ -88,12 +92,26 @@ macro_rules! operations {
             }
         }
 
-        /// The operation's input schema, for checking the owner's calls.
-        pub fn schema(operation: &str) -> Option<Value> {
-            match operation {
-                $($name => Some(crate::mcp::schema::input_schema::<$args>()),)+
-                _ => None,
-            }
+        static VALIDATORS: LazyLock<HashMap<&'static str, Validator>> = LazyLock::new(|| {
+            HashMap::from([
+                $(
+                    (
+                        $name,
+                        crate::mcp::schema::compile(
+                            &crate::mcp::schema::input_schema::<$args>(),
+                        )
+                        .expect("registered context operation schema is valid"),
+                    ),
+                )+
+            ])
+        });
+
+        /// Checks `args` against `operation`'s cached compiled schema, or returns
+        /// `None` if `operation` does not exist.
+        pub fn validate(operation: &str, args: &Value) -> Option<Result<(), String>> {
+            VALIDATORS
+                .get(operation)
+                .map(|validator| crate::mcp::schema::validate_compiled(validator, args))
         }
     };
 }
@@ -213,76 +231,21 @@ fn session(actor: &ContextActor, session_id: Option<String>) -> AppResult<String
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum Status {
-    Backlog,
-    #[default]
-    Open,
-    InProgress,
-    Completed,
-}
-
-impl From<Status> for TodoStatus {
-    fn from(status: Status) -> Self {
-        match status {
-            Status::Backlog => Self::Backlog,
-            Status::Open => Self::Open,
-            Status::InProgress => Self::InProgress,
-            Status::Completed => Self::Completed,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum Priority {
-    Low,
-    #[default]
-    Medium,
-    High,
-}
-
-impl From<Priority> for TodoPriority {
-    fn from(priority: Priority) -> Self {
-        match priority {
-            Priority::Low => Self::Low,
-            Priority::Medium => Self::Medium,
-            Priority::High => Self::High,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum PadStatus {
-    Active,
-    Archived,
-}
-
-impl From<PadStatus> for ScratchpadStatus {
-    fn from(status: PadStatus) -> Self {
-        match status {
-            PadStatus::Active => Self::Active,
-            PadStatus::Archived => Self::Archived,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum Mode {
-    #[default]
-    Full,
-    Content,
-    Headings,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
 enum Provider {
     #[default]
     Generic,
     Linear,
     Github,
+}
+
+impl Provider {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Linear => "linear",
+            Self::Github => "github",
+        }
+    }
 }
 
 // `preview` is a dev server, preview deploy or other page the user opens
@@ -297,11 +260,14 @@ enum ResourceType {
     Preview,
 }
 
-/// A unit enum as the text it's stored as.
-fn text<T: Serialize>(value: T) -> String {
-    match serde_json::to_value(value) {
-        Ok(Value::String(text)) => text,
-        _ => String::new(),
+impl ResourceType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Issue => "issue",
+            Self::PullRequest => "pull_request",
+            Self::Preview => "preview",
+        }
     }
 }
 
@@ -328,9 +294,9 @@ struct TodoCreate {
     #[schemars(length(max = 262144))]
     notes: String,
     #[serde(default)]
-    status: Status,
+    status: TodoStatus,
     #[serde(default)]
-    priority: Priority,
+    priority: TodoPriority,
     #[schemars(length(min = 1, max = 200))]
     assignee_id: Option<String>,
 }
@@ -346,8 +312,8 @@ struct TodoList {
     #[serde(default)]
     #[schemars(range(min = 0))]
     offset: i64,
-    status: Option<Status>,
-    priority: Option<Priority>,
+    status: Option<TodoStatus>,
+    priority: Option<TodoPriority>,
     #[schemars(length(min = 1, max = 200))]
     assignee_id: Option<String>,
     blocked: Option<bool>,
@@ -377,8 +343,8 @@ struct TodoUpdate {
     title: Option<String>,
     #[schemars(length(max = 262144))]
     notes: Option<String>,
-    status: Option<Status>,
-    priority: Option<Priority>,
+    status: Option<TodoStatus>,
+    priority: Option<TodoPriority>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -474,7 +440,7 @@ struct ScratchpadList {
     #[serde(default)]
     #[schemars(range(min = 0))]
     offset: i64,
-    status: Option<PadStatus>,
+    status: Option<ScratchpadStatus>,
     #[schemars(length(max = 500))]
     query: Option<String>,
 }
@@ -487,7 +453,7 @@ struct ScratchpadGet {
     #[schemars(length(min = 1, max = 200))]
     scratchpad_id: String,
     #[serde(default)]
-    mode: Mode,
+    mode: ReadMode,
     #[serde(default)]
     #[schemars(range(min = 0))]
     offset: i64,
@@ -509,7 +475,7 @@ struct ScratchpadUpdate {
     title: Option<String>,
     #[schemars(length(max = 262144))]
     body: Option<String>,
-    status: Option<PadStatus>,
+    status: Option<ScratchpadStatus>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -695,12 +661,7 @@ fn trimmed_option(
 
 /// A lease token is a UUID, as TypeScript's schema required.
 fn token<'a>(operation: &str, token: &'a str) -> AppResult<&'a str> {
-    let groups: Vec<&str> = token.split('-').collect();
-    let fits = groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12])
-        && groups
-            .iter()
-            .all(|group| group.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    if fits {
+    if patterm_protocol::telemetry::is_uuid(token) {
         Ok(token)
     } else {
         Err(invalid(operation, "token", "must be a UUID"))
@@ -711,8 +672,8 @@ async fn todo_create(app: &App, actor: &ContextActor, args: TodoCreate) -> AppRe
     let new_todo = NewTodo {
         title: trimmed("todo_create", "title", args.title)?,
         notes: args.notes,
-        status: args.status.into(),
-        priority: args.priority.into(),
+        status: args.status,
+        priority: args.priority,
         assignee_id: args.assignee_id,
     };
     tx_json!(app, tx, todos::create(tx, actor, new_todo).await?)
@@ -720,8 +681,8 @@ async fn todo_create(app: &App, actor: &ContextActor, args: TodoCreate) -> AppRe
 
 async fn todo_list(app: &App, actor: &ContextActor, args: TodoList) -> AppResult<Value> {
     let filter = todos::ListFilter {
-        status: args.status.map(Into::into),
-        priority: args.priority.map(Into::into),
+        status: args.status,
+        priority: args.priority,
         assignee_id: args.assignee_id,
         blocked: args.blocked,
         query: args.query.filter(|query| !query.is_empty()),
@@ -742,8 +703,8 @@ async fn todo_update(app: &App, actor: &ContextActor, args: TodoUpdate) -> AppRe
         revision: args.revision,
         title: trimmed_option("todo_update", "title", args.title)?,
         notes: args.notes,
-        status: args.status.map(Into::into),
-        priority: args.priority.map(Into::into),
+        status: args.status,
+        priority: args.priority,
     };
     tx_json!(app, tx, todos::update(tx, actor, &args.todo_id, changes).await?)
 }
@@ -871,7 +832,7 @@ async fn scratchpad_list(
     args: ScratchpadList,
 ) -> AppResult<Value> {
     let filter = scratchpads::ListFilter {
-        status: args.status.map(Into::into),
+        status: args.status,
         query: args.query.filter(|query| !query.is_empty()),
         session_id: None,
     };
@@ -881,17 +842,12 @@ async fn scratchpad_list(
 }
 
 async fn scratchpad_get(app: &App, actor: &ContextActor, args: ScratchpadGet) -> AppResult<Value> {
-    let mode = match args.mode {
-        Mode::Full => ReadMode::Full,
-        Mode::Content => ReadMode::Content,
-        Mode::Headings => ReadMode::Headings,
-    };
     Ok(serde_json::to_value(
         scratchpads::get(
             &app.db,
             actor,
             &args.scratchpad_id,
-            mode,
+            args.mode,
             paging(args.limit, args.offset),
         )
         .await?,
@@ -907,7 +863,7 @@ async fn scratchpad_update(
         revision: Some(args.revision),
         title: trimmed_option("scratchpad_update", "title", args.title)?,
         body: args.body,
-        status: args.status.map(Into::into),
+        status: args.status,
     };
     tx_json!(
         app,
@@ -985,7 +941,7 @@ fn target(
     target_id.or(session).ok_or_else(|| {
         refused(match target_type {
             TargetType::Session => "target_id is required for owner requests".to_owned(),
-            other => format!("target_id is required for {} targets", text(other)),
+            other => format!("target_id is required for {} targets", other.as_str()),
         })
     })
 }
@@ -1006,8 +962,8 @@ async fn reference_attach(
     let target_id = target(actor, args.target_type, args.target_id)?;
     let reference = NewReference {
         url: args.url,
-        provider: text(args.provider),
-        resource_type: text(args.resource_type),
+        provider: args.provider.as_str().to_owned(),
+        resource_type: args.resource_type.as_str().to_owned(),
         external_id: args.external_id,
         identifier: args.identifier,
         title: trimmed_option("reference_attach", "title", args.title)?,
@@ -1043,7 +999,7 @@ async fn reference_update(
     let changes = ReferenceChanges {
         revision: args.revision,
         url: args.url,
-        resource_type: args.resource_type.map(text),
+        resource_type: args.resource_type.map(|kind| kind.as_str().to_owned()),
         title: args.title,
         identifier: args.identifier,
         external_id: args.external_id,
