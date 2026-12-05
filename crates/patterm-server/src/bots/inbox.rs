@@ -21,8 +21,8 @@ use crate::timeline::{Actor, ActorKind, TimelineEvent};
 const BODY_LIMIT: usize = 64 * 1024;
 const RETENTION: &str = "julianday('now', '-30 days')";
 const SELECT: &str =
-    "select id, kind, source_process_id, source_scope, dedupe_key, title, body, occurrences,
-       created_at, updated_at, digest_id, dispatch_started_at, delivered_at, delivery
+    "select id, kind, source_process_id, source_scope, source_scopes, dedupe_key, title, body,
+       occurrences, created_at, updated_at, digest_id, dispatch_started_at, delivered_at, delivery
      from assistant_inbox";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,8 +85,11 @@ impl Delivery {
 pub struct Input {
     pub kind: Kind,
     pub source_process_id: Option<String>,
-    /// `workspace` or `project:<id>`.
+    /// `workspace` or `project:<id>`; the primary scope for dedupe and older
+    /// rows.
     pub source_scope: String,
+    /// Every project this item draws from. Empty means `source_scope` alone.
+    pub source_scopes: Vec<String>,
     pub title: String,
     pub body: String,
     /// Pending items with one key coalesce; null keeps every item.
@@ -106,6 +109,8 @@ pub struct Item {
     pub kind: Kind,
     pub source_process_id: Option<String>,
     pub source_scope: Option<String>,
+    /// The full set, or `source_scope` alone for older rows.
+    pub source_scopes: Vec<String>,
     pub dedupe_key: Option<String>,
     pub title: String,
     pub body: String,
@@ -175,6 +180,7 @@ struct Row {
     kind: String,
     source_process_id: Option<String>,
     source_scope: Option<String>,
+    source_scopes: Option<String>,
     dedupe_key: Option<String>,
     title: String,
     body: String,
@@ -189,11 +195,22 @@ struct Row {
 
 impl Row {
     fn item(self) -> Item {
+        let mut source_scopes: Vec<String> = self
+            .source_scopes
+            .as_deref()
+            .and_then(|scopes| serde_json::from_str(scopes).ok())
+            .unwrap_or_default();
+        if source_scopes.is_empty()
+            && let Some(scope) = &self.source_scope
+        {
+            source_scopes.push(scope.clone());
+        }
         Item {
             id: self.id,
             kind: Kind::parse(&self.kind).unwrap_or(Kind::AgentNotice),
             source_process_id: self.source_process_id,
             source_scope: self.source_scope,
+            source_scopes,
             dedupe_key: self.dedupe_key,
             title: self.title,
             body: self.body,
@@ -317,6 +334,19 @@ fn focus_key(bot_id: &str) -> String {
     format!("bot.focus.v1:{bot_id}")
 }
 
+impl Input {
+    /// Every scope this item draws from, primary first.
+    fn scopes(&self) -> Vec<&str> {
+        let mut scopes = vec![self.source_scope.as_str()];
+        for scope in &self.source_scopes {
+            if !scopes.contains(&scope.as_str()) {
+                scopes.push(scope);
+            }
+        }
+        scopes
+    }
+}
+
 /// Whether a producer may hold for this bot now: Focus must be allowed and
 /// on, or an earlier backlog must still be waiting. The decision and the
 /// insert share one writer transaction.
@@ -327,10 +357,12 @@ pub async fn hold_for(bot_id: &str, input: Input) -> laravel::Result<bool> {
             if !hold_allowed(tx, bot_id, bot.as_ref()).await? {
                 return Ok(false);
             }
-            if !scope_exists(tx, &input.source_scope).await? {
-                return Err(crate::mcp::refused(
-                    "Focus items need a workspace or existing project:<id> source scope",
-                ));
+            for scope in input.scopes() {
+                if !scope_exists(tx, scope).await? {
+                    return Err(crate::mcp::refused(
+                        "Focus items need a workspace or existing project:<id> source scope",
+                    ));
+                }
             }
             enqueue_in(tx, bot_id, input).await?;
             Ok(true)
@@ -431,6 +463,7 @@ pub async fn hold_direct(
                     kind: Kind::AgentMessage,
                     source_process_id: Some(process_id.to_owned()),
                     source_scope,
+                    source_scopes: Vec::new(),
                     title: source.title,
                     body: body.to_owned(),
                     dedupe_key: None,
@@ -660,6 +693,16 @@ pub async fn scope_is_live(scope: &str) -> laravel::Result<bool> {
         .is_some())
 }
 
+/// Whether every `scope` is still live and inside `bot`'s current purview.
+pub async fn scopes_allowed(bot: &Bot, scopes: &[&str]) -> laravel::Result<bool> {
+    for scope in scopes {
+        if !scope_allowed(bot, scope).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether `scope` is still live and inside `bot`'s current purview.
 pub async fn scope_allowed(bot: &Bot, scope: &str) -> laravel::Result<bool> {
     if scope == "workspace" {
@@ -684,6 +727,7 @@ async fn enqueue_in(
     bot_id: &str,
     input: Input,
 ) -> laravel::Result<String> {
+    let scopes = serde_json::to_string(&input.scopes())?;
     let mut body = input.body;
     if body.chars().count() > BODY_LIMIT {
         body = format!(
@@ -696,13 +740,14 @@ async fn enqueue_in(
     let persisted: Option<String> = tx
         .query(
             "insert into assistant_inbox
-               (id, bot_id, kind, source_process_id, source_scope, title, body, dedupe_key,
-                created_at, updated_at)
-             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               (id, bot_id, kind, source_process_id, source_scope, source_scopes, title, body,
+                dedupe_key, created_at, updated_at)
+             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              on conflict (bot_id, source_scope, dedupe_key)
                where dedupe_key is not null and digest_id is null
              do update set title = excluded.title, body = excluded.body,
                source_process_id = excluded.source_process_id,
+               source_scopes = excluded.source_scopes,
                occurrences = occurrences + 1, updated_at = excluded.updated_at
              returning id",
         )
@@ -711,6 +756,7 @@ async fn enqueue_in(
         .bind(input.kind.as_str())
         .bind(input.source_process_id)
         .bind(input.source_scope)
+        .bind(scopes)
         .bind(input.title)
         .bind(body)
         .bind(input.dedupe_key)
@@ -730,14 +776,20 @@ fn scope_predicate(bot: &Bot) -> (String, i64, i64, String) {
         _ => "[]".to_owned(),
     };
     (
-        "coalesce(
-           (source_scope = 'workspace' and ?)
-           or source_scope in (
-             select 'project:' || id from projects
-             where kind in ('workspace', 'personal')
-               and (? or id in (select value from json_each(?)))
-           ), 0)"
-            .to_owned(),
+        "not exists (
+           select 1 from json_each(
+             coalesce(source_scopes, json_array(source_scope))
+           ) scope
+           where not (
+             (scope.value = 'workspace' and ?)
+             or scope.value in (
+               select 'project:' || id from projects
+               where kind in ('workspace', 'personal')
+                 and (? or id in (select value from json_each(?)))
+             )
+           )
+         )"
+        .to_owned(),
         all,
         all,
         visible,

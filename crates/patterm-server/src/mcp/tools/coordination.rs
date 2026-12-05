@@ -462,6 +462,7 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
                     kind: Kind::Report,
                     source_process_id: Some(process_id.to_owned()),
                     source_scope: scope,
+                    source_scopes: Vec::new(),
                     title: format!(
                         "Report from {process_id}: {status}{}",
                         title.map(|title| format!(" — {title}")).unwrap_or_default()

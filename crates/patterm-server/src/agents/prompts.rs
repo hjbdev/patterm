@@ -69,13 +69,31 @@ pub struct Resolved {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_attention: bool,
     /// A bot-bound prompt's immutable source scope, rechecked after wake,
-    /// memory and on held-queue replay.
+    /// memory and on held-queue replay. `source_scope` is the older
+    /// single-scope form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_scope: Option<String>,
+    /// Every project the prompt draws from, for multi-project timer and
+    /// notification digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_scopes: Vec<String>,
     /// A routine report's user fallback if its project is revoked before
     /// native acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine_fallback: Option<crate::routines::launch::Fallback>,
+}
+
+impl Resolved {
+    /// Every source scope this prompt must still satisfy, primary first.
+    pub(crate) fn scope_set(&self) -> Vec<&str> {
+        let mut scopes: Vec<&str> = self.source_scopes.iter().map(String::as_str).collect();
+        if let Some(scope) = self.source_scope.as_deref()
+            && !scopes.contains(&scope)
+        {
+            scopes.push(scope);
+        }
+        scopes
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -468,7 +486,7 @@ impl Agents {
                 self.push_memory(&harnesses, process_id, &session_id).await;
                 // The source scope is checked again after waking and memory,
                 // immediately before the native handoff.
-                if resolved.source_scope.is_some()
+                if !resolved.scope_set().is_empty()
                     && !crate::bots::relay::Relay::allow_held_prompt(process_id, resolved)
                         .await
                         .map_err(Failed::Rejected)?
@@ -548,20 +566,20 @@ impl Agents {
         .await
     }
 
-    /// A bot-bound prompt with its immutable source scope and, for a routine
+    /// A bot-bound prompt with its immutable source scopes and, for a routine
     /// report, the user fallback a revoked project needs.
     pub async fn send_scoped(
         self: &Arc<Self>,
         process_id: &str,
         text: &str,
-        source_scope: Option<String>,
+        source_scopes: Vec<String>,
         routine_fallback: Option<crate::routines::launch::Fallback>,
     ) -> laravel::Result<AgentSent> {
         self.send(
             process_id,
             Resolved {
                 text: text.to_owned(),
-                source_scope,
+                source_scopes,
                 routine_fallback,
                 ..Resolved::default()
             },
@@ -1588,6 +1606,35 @@ mod focus_tests {
         }
     }
 
+    fn notification(
+        project_id: Option<&str>,
+        title: &str,
+    ) -> patterm_protocol::notifications::NotificationRecord {
+        patterm_protocol::notifications::NotificationRecord {
+            id: format!("notification_{title}"),
+            project_id: project_id.map(str::to_owned),
+            process_id: None,
+            session_id: None,
+            source: patterm_protocol::notifications::NotificationSource::Runtime,
+            kind: patterm_protocol::notifications::NotificationKind::Message,
+            urgency: patterm_protocol::notifications::NotificationUrgency::Normal,
+            delivery: patterm_protocol::notifications::NotificationDelivery::InApp,
+            held: false,
+            audience: patterm_protocol::notifications::NotificationAudience::User,
+            routed_to_process_id: None,
+            title: title.to_owned(),
+            body: format!("{title} body"),
+            occurrences: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+            read_at: None,
+            resolved_at: None,
+            url: String::new(),
+            project_name: project_id.map(str::to_owned),
+            process_name: None,
+        }
+    }
+
     async fn write_response(
         write: &mut (impl AsyncWrite + Unpin),
         id: Option<u64>,
@@ -1811,6 +1858,7 @@ mod focus_tests {
                     kind: Kind::AgentMessage,
                     source_process_id: Some("process_sender".to_owned()),
                     source_scope: scope.to_owned(),
+                    source_scopes: Vec::new(),
                     title: "Message".to_owned(),
                     body: body.to_owned(),
                     dedupe_key: None,
@@ -1967,6 +2015,135 @@ mod focus_tests {
     }
 
     #[tokio::test]
+    async fn timer_holds_every_watched_project_and_withholds_after_revoke() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            seed_wake(&app).await?;
+            db::connection(APP)?
+                .query(
+                    "insert into projects (id, name, path, kind, created_at, updated_at) values
+                       ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+                     insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                       ('process_a', 'project_a', 'agent', 'A', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z'),
+                       ('process_b', 'project_b', 'agent', 'B', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z');",
+                )
+                .statement()
+                .await?;
+            inbox::set_focus("assistant", true).await?;
+            let timers = laravel::resolve::<crate::timers::Timers>().await?;
+            timers.activate();
+            timers
+                .set_idle(
+                    patterm_protocol::timers::TimerKind::IdleAny,
+                    vec!["process_a".to_owned(), "process_b".to_owned()],
+                    Some("process_assistant".to_owned()),
+                    "watch both".to_owned(),
+                    None,
+                    None,
+                )
+                .await?;
+            timers.fire_due_now().await?;
+            let held = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(held.total, 1);
+            assert_eq!(held.items[0].kind, inbox::Kind::Timer);
+            assert_eq!(
+                held.items[0].source_scopes,
+                ["project:project_a", "project:project_b"]
+            );
+
+            // B leaves the bot's accessible projects: the held digest must
+            // not show either excerpt, because it carries both sources.
+            db::connection(APP)?
+                .query("delete from processes where id = 'process_b'")
+                .statement()
+                .await?;
+            db::connection(APP)?
+                .query("delete from projects where id = 'project_b'")
+                .statement()
+                .await?;
+            assert_eq!(inbox::list("assistant", None, 100, 0).await?.total, 0);
+            let claim = inbox::claim("assistant").await?.expect("claim");
+            assert_eq!(
+                inbox::list("assistant", Some(&claim.digest_id), 100, 0)
+                    .await?
+                    .total,
+                0
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("timer scopes");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held timer reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_batch_holds_scoped_prompt_until_purview_recheck() {
+        let (app, _data, script) = test_app().await;
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Busy);
+        app.scope(async || {
+            seed_wake(&app).await?;
+            db::connection(APP)?
+                .query(
+                    "insert into projects (id, name, path, kind, created_at, updated_at) values
+                       ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+                )
+                .statement()
+                .await?;
+            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+            relay
+                .handle_notification(notification(Some("project_a"), "A notice"))
+                .await?;
+            relay
+                .handle_notification(notification(Some("project_b"), "B notice"))
+                .await?;
+            relay.flush_pending_digest("assistant").await;
+            assert_eq!(count_op(&script, "prompt"), 1);
+            let payload: String = db::connection(APP)?
+                .query(
+                    "select payload from integrated_held_prompts where process_id = 'process_assistant'",
+                )
+                .scalar()
+                .await?
+                .expect("held notification digest");
+            let held: Resolved = serde_json::from_str(&payload)?;
+            assert_eq!(
+                held.scope_set(),
+                ["project:project_a", "project:project_b"]
+            );
+
+            db::connection(APP)?
+                .query("delete from projects where id = 'project_b'")
+                .statement()
+                .await?;
+            let agents: Arc<Agents> = app.resolve::<Agents>().await.into();
+            agents.deliver_held("process_assistant", false).await?;
+            let remaining: i64 = db::connection(APP)?
+                .query(
+                    "select count(*) from integrated_held_prompts where process_id = 'process_assistant'",
+                )
+                .scalar()
+                .await?
+                .unwrap_or(0);
+            assert_eq!(remaining, 0);
+            assert_eq!(
+                count_op(&script, "prompt"),
+                1,
+                "a revoked held notification must not reach the native host"
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("notification replay guard");
+    }
+
+    #[tokio::test]
     async fn direct_assistant_message_holds_without_timers_or_prompt() {
         let (app, _data, script) = test_app().await;
         app.scope(async || {
@@ -2043,6 +2220,7 @@ mod focus_tests {
                         kind: inbox::Kind::Notification,
                         source_process_id: None,
                         source_scope: "workspace".to_owned(),
+                        source_scopes: Vec::new(),
                         title: "Held".to_owned(),
                         body: "held body".to_owned(),
                         dedupe_key: None,
