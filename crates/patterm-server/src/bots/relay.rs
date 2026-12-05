@@ -335,7 +335,7 @@ impl Relay {
             let scope = inbox::scope_for_process(from_process_id).await?;
             if let Some(scope) = scope.clone() {
                 let (heading, body) = text.split_once('\n').unwrap_or((text, ""));
-                if inbox::hold_for(
+                let held = inbox::hold_for(
                     &bot_id,
                     Input {
                         kind: Kind::AgentNotice,
@@ -346,12 +346,15 @@ impl Relay {
                         dedupe_key: Some(format!("notice:{from_process_id}:{text}")),
                     },
                 )
-                .await?
-                {
+                .await?;
+                if held {
                     if let Ok(relay) = laravel::resolve::<Relay>().await {
                         relay.launched(&bot_id);
                     }
                     return Ok(Typed::Queued(focus_detail(&bot_id)));
+                }
+                if inbox::holds_now(&bot_id).await? {
+                    return Ok(Typed::Dropped);
                 }
             } else if inbox::holds_now(&bot_id).await? {
                 return Ok(Typed::Dropped);
@@ -370,7 +373,7 @@ impl Relay {
     ) -> laravel::Result<Typed> {
         if let Some(bot_id) = inbox::bot_for(owner_process_id).await? {
             if let Some(scope) = timer_scope(&bot_id, watched).await? {
-                if inbox::hold_for(
+                let held = inbox::hold_for(
                     &bot_id,
                     Input {
                         kind: Kind::Timer,
@@ -381,12 +384,15 @@ impl Relay {
                         dedupe_key: Some(format!("timer:{timer_id}")),
                     },
                 )
-                .await?
-                {
+                .await?;
+                if held {
                     if let Ok(relay) = laravel::resolve::<Relay>().await {
                         relay.launched(&bot_id);
                     }
                     return Ok(Typed::Queued(focus_detail(&bot_id)));
+                }
+                if inbox::holds_now(&bot_id).await? {
+                    return Ok(Typed::Dropped);
                 }
             } else if inbox::holds_now(&bot_id).await? {
                 return Ok(Typed::Dropped);

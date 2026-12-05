@@ -456,7 +456,7 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
     if let Some(bot_id) = bot_of(parent).await? {
         let scope = inbox::scope_for_project(Some(&sender.project_id)).await?;
         if let Some(scope) = scope {
-            if inbox::hold_for(
+            let held = inbox::hold_for(
                 &bot_id,
                 Input {
                     kind: Kind::Report,
@@ -470,8 +470,8 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
                     dedupe_key: Some(format!("report:{event_id}")),
                 },
             )
-            .await?
-            {
+            .await?;
+            if held {
                 if let Ok(relay) = laravel::resolve::<crate::bots::relay::Relay>().await {
                     relay.launched(&bot_id);
                 }
@@ -480,6 +480,14 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
                     "event_id": event_id,
                     "delivery": "queued",
                     "detail": "Your parent is in Focus mode. The report is saved and reaches it when focus ends; do not resend it.",
+                }));
+            }
+            if inbox::holds_now(&bot_id).await? {
+                return Ok(json!({
+                    "ok": true,
+                    "event_id": event_id,
+                    "delivery": "dropped",
+                    "detail": "Your parent is in Focus mode, but this project is no longer in its purview. The report is saved for watchers.",
                 }));
             }
         } else if inbox::holds_now(&bot_id).await? {
