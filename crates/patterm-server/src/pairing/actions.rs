@@ -91,7 +91,7 @@ pub fn cancel_pairing_code(peers: &Peers) {
 /// Tailnet hosts are reached over HTTPS. Plain HTTP is only for this
 /// machine, such as a second server in a test. The origin, as stored.
 pub fn host_url(value: &str) -> AppResult<String> {
-    let value = crate::secrets::js_trim(value);
+    let value = crate::util::js_trim(value);
     let url = (value.encode_utf16().count() <= 2000)
         .then(|| url::Url::parse(value).ok())
         .flatten()
@@ -120,7 +120,7 @@ struct PairReply {
 /// the credential it issues.
 pub async fn pair(app: &App, input: PairHost) -> AppResult<HostOverview> {
     let url = host_url(&input.url)?;
-    let code = crate::secrets::js_trim(&input.code);
+    let code = crate::util::js_trim(&input.code);
     if code.is_empty() || code.encode_utf16().count() > 40 {
         return Err(invalid("Enter the pairing code the other host shows."));
     }

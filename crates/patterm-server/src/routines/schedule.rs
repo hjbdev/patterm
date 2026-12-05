@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 use jiff::Timestamp;
 use jiff::civil;
+use jiff::fmt::temporal::{Pieces, PiecesOffset};
 use jiff::tz::{Offset, TimeZone};
 use regex::Regex;
 
@@ -19,7 +20,6 @@ const WEEKDAYS: [&str; 7] = [
     "Friday",
     "Saturday",
 ];
-const DAY_MS: i64 = 86_400_000;
 
 static TIME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([01]\d|2[0-3]):[0-5]\d$").expect("time pattern"));
@@ -28,16 +28,6 @@ static OFFSET_ZONE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([+-])(\d{2})(?::?(\d{2}))?$").expect("offset pattern"));
 static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\{\{\s*(date|weekday|since|last_run_at)\s*\}\}").expect("placeholder pattern")
-});
-/// zod 3's `datetime({ offset: true })`, which checks leap years too.
-static DATETIME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"^(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29",
-        r"|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))",
-        r"T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?",
-        r"(?:Z|[+-]\d{2}:?\d{2})$",
-    ))
-    .expect("datetime pattern")
 });
 
 /// When a routine runs.
@@ -99,8 +89,10 @@ pub fn next_run(schedule: Schedule<'_>, after: i64) -> Option<i64> {
     }
     let zone = zone(schedule.timezone)?;
     let (hours, minutes) = hours_minutes(schedule.time)?;
-    let today = parts(after, &zone)?;
-    let start = civil::Date::new(today.year, today.month, today.day).ok()?;
+    let today = Timestamp::from_millisecond(after)
+        .ok()?
+        .to_zoned_datetime(zone.clone());
+    let start = today.date();
     for offset in 0..=7 {
         let day = start
             .checked_add(jiff::Span::new().days(offset))
@@ -109,7 +101,7 @@ pub fn next_run(schedule: Schedule<'_>, after: i64) -> Option<i64> {
         if !schedule.days.contains(&weekday) {
             continue;
         }
-        let at = zoned_to_utc(day.year(), day.month(), day.day(), hours, minutes, &zone)?;
+        let at = zoned_to_utc(day, hours, minutes, &zone)?;
         if at > after {
             return Some(at);
         }
@@ -133,10 +125,16 @@ pub fn render_prompt(template: &str, values: PromptValues<'_>) -> String {
     let Some(zone) = zone(values.timezone) else {
         return template.to_owned();
     };
-    let Some(today) = parts(values.scheduled_for, &zone) else {
+    let Ok(scheduled) = Timestamp::from_millisecond(values.scheduled_for) else {
         return template.to_owned();
     };
-    let date = format!("{}-{:02}-{:02}", today.year, today.month, today.day);
+    let today = scheduled.to_zoned_datetime(zone.clone());
+    let date = format!(
+        "{}-{:02}-{:02}",
+        today.year(),
+        today.month(),
+        today.day()
+    );
     let start_of_day = format!("{date} 00:00");
     let local = |at: Option<i64>| {
         at.and_then(|at| format_in(at, &zone))
@@ -144,7 +142,7 @@ pub fn render_prompt(template: &str, values: PromptValues<'_>) -> String {
     };
     let since = local(values.since);
     let last_run_at = local(values.last_run_at);
-    let weekday = WEEKDAYS[usize::try_from(today.weekday).unwrap_or(0)];
+    let weekday = WEEKDAYS[usize::try_from(today.weekday().to_sunday_zero_offset()).unwrap_or(0)];
     PLACEHOLDER
         .replace_all(template, |found: &regex::Captures<'_>| match &found[1] {
             "date" => date.clone(),
@@ -161,10 +159,16 @@ pub fn format_local(at: i64, timezone: &str) -> Option<String> {
 }
 
 fn format_in(at: i64, zone: &TimeZone) -> Option<String> {
-    let parts = parts(at, zone)?;
+    let local = Timestamp::from_millisecond(at)
+        .ok()?
+        .to_zoned_datetime(zone.clone());
     Some(format!(
         "{}-{:02}-{:02} {:02}:{:02}",
-        parts.year, parts.month, parts.day, parts.hour, parts.minute
+        local.year(),
+        local.month(),
+        local.day(),
+        local.hour(),
+        local.minute()
     ))
 }
 
@@ -177,43 +181,43 @@ pub fn parse_iso(text: &str) -> Option<i64> {
 /// instant. `Err` for one the pattern takes but `Date` doesn't, such as an
 /// offset of 24 hours.
 pub fn parse_run_at(text: &str) -> Option<Result<i64, ()>> {
-    if !DATETIME.is_match(text) {
+    if !text.contains('T') {
         return None;
     }
-    let (local, offset) = match text.strip_suffix('Z') {
-        Some(local) => (local, 0),
-        None => {
-            // The pattern ends in the offset; the date's dashes come before
-            // the `T`.
-            let split = text.rfind(['+', '-'])?;
-            let (local, offset) = text.split_at(split);
-            let sign = if offset.starts_with('-') { -1 } else { 1 };
-            let digits: String = offset.chars().filter(char::is_ascii_digit).collect();
-            let (hours, minutes) = digits.split_at(2);
-            let (hours, minutes): (i64, i64) = (hours.parse().ok()?, minutes.parse().ok()?);
-            if hours > 23 || minutes > 59 {
+    let pieces = Pieces::parse(text).ok()?;
+    if pieces.time_zone_annotation().is_some() {
+        return None;
+    }
+    let time = pieces.time()?;
+    let offset = match pieces.offset()? {
+        PiecesOffset::Zulu => {
+            if !text.ends_with('Z') {
+                return None;
+            }
+            Offset::UTC
+        }
+        PiecesOffset::Numeric(off) => {
+            let seconds = off.offset().seconds();
+            if seconds.abs() >= 86_400 {
                 return Some(Err(()));
             }
-            (local, sign * (hours * 60 + minutes))
+            if seconds % 60 != 0 {
+                return None;
+            }
+            // Zod's `datetime({ offset: true })` requires both hours and minutes.
+            let tail = text.rsplit(['+', '-']).next()?;
+            let digits = tail.bytes().filter(u8::is_ascii_digit).count();
+            if digits != 4 {
+                return None;
+            }
+            off.offset()
         }
+        _ => return None,
     };
-    let (date, time) = local.split_once('T')?;
-    let mut date = date.split('-').map(str::parse::<i64>);
-    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
-    let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
-    let mut clock = clock.split(':').map(str::parse::<i64>);
-    let (hour, minute) = (clock.next()?.ok()?, clock.next()?.ok()?);
-    let second = clock.next().transpose().ok()?.unwrap_or(0);
-    // `Date` keeps milliseconds and drops the rest.
-    let millis: i64 = format!("{fraction:0<3}")[..3].parse().ok()?;
-    let wall = utc_ms(
-        i16::try_from(year).ok()?,
-        i8::try_from(month).ok()?,
-        i8::try_from(day).ok()?,
-        i8::try_from(hour).ok()?,
-        i8::try_from(minute).ok()?,
-    )?;
-    Some(Ok(wall + second * 1_000 + millis - offset * 60_000))
+    let ts = TimeZone::fixed(offset)
+        .to_timestamp(pieces.date().to_datetime(time))
+        .ok()?;
+    Some(Ok(ts.as_millisecond()))
 }
 
 /// `toISOString`'s form of `at`.
@@ -231,65 +235,15 @@ fn hours_minutes(time: &str) -> Option<(i8, i8)> {
     Some((hours.parse().ok()?, minutes.parse().ok()?))
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Parts {
-    year: i16,
-    month: i8,
-    day: i8,
-    hour: i8,
-    minute: i8,
-    /// 0 is Sunday.
-    weekday: i8,
-}
-
-fn parts(at: i64, zone: &TimeZone) -> Option<Parts> {
-    let local = Timestamp::from_millisecond(at)
-        .ok()?
-        .to_zoned_datetime(zone.clone());
-    Some(Parts {
-        year: local.year(),
-        month: local.month(),
-        day: local.day(),
-        hour: local.hour(),
-        minute: local.minute(),
-        weekday: local.weekday().to_sunday_zero_offset(),
-    })
-}
-
-fn utc_ms(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> Option<i64> {
-    let wall = civil::DateTime::new(year, month, day, hour, minute, 0, 0).ok()?;
-    Some(TimeZone::UTC.to_timestamp(wall).ok()?.as_millisecond())
-}
-
 /// A wall-clock time in `zone` as an instant. A repeated time (when clocks
 /// go back) resolves to its first occurrence. A time skipped when clocks go
-/// forward resolves later by the size of the gap, in every zone: 02:30 in a
-/// one-hour gap starting at 02:00 becomes 03:30.
-fn zoned_to_utc(
-    year: i16,
-    month: i8,
-    day: i8,
-    hour: i8,
-    minute: i8,
-    zone: &TimeZone,
-) -> Option<i64> {
-    let wall = utc_ms(year, month, day, hour, minute)?;
-    // Offsets a day either side of the approximate instant bracket any
-    // transition near it, in zones up to UTC±14; transitions are never that
-    // close together.
-    let approximate = wall - offset_at(wall, zone)?;
-    let before = wall - offset_at(approximate - DAY_MS, zone)?;
-    let after = wall - offset_at(approximate + DAY_MS, zone)?;
-    let matches = [before, after].into_iter().filter(|at| {
-        parts(*at, zone).is_some_and(|parts| parts.hour == hour && parts.minute == minute)
-    });
-    // In a gap neither offset reproduces the time; the earlier offset lands
-    // after the gap.
-    Some(matches.min().unwrap_or(before))
-}
-
-fn offset_at(at: i64, zone: &TimeZone) -> Option<i64> {
-    let parts = parts(at, zone)?;
-    let as_utc = utc_ms(parts.year, parts.month, parts.day, parts.hour, parts.minute)?;
-    Some(as_utc - at.div_euclid(60_000) * 60_000)
+/// forward resolves later by the size of the gap.
+fn zoned_to_utc(day: civil::Date, hour: i8, minute: i8, zone: &TimeZone) -> Option<i64> {
+    let wall = day.at(hour, minute, 0, 0);
+    Some(
+        zone.to_ambiguous_timestamp(wall)
+            .compatible()
+            .ok()?
+            .as_millisecond(),
+    )
 }

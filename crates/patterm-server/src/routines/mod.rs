@@ -37,6 +37,7 @@ use crate::mcp::callers::is_user_project;
 use crate::memory::{ASSISTANT_BOT_ID, ASSISTANT_PROJECT_ID};
 use crate::notifications::{self, Dedupe, Raise};
 use crate::timeline::{Actor as TimelineActor, ActorKind, TimelineEvent};
+use crate::util::js_trim;
 use schedule::Schedule;
 
 /// A finished run's agent stops once it has reported and stayed idle this
@@ -2317,11 +2318,6 @@ fn excerpt_of(text: &str) -> String {
     } else {
         flat.to_owned()
     }
-}
-
-/// JavaScript's `trim`, which also drops the byte-order mark.
-fn js_trim(text: &str) -> &str {
-    text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
 
 /// A length as JavaScript counts it, in UTF-16 units.

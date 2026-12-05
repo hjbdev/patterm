@@ -37,7 +37,7 @@ pub fn lower_chars(text: &[char]) -> Vec<char> {
     text.iter().copied().map(lower_char).collect()
 }
 
-fn lower_char(character: char) -> char {
+pub(super) fn lower_char(character: char) -> char {
     let mut lowered = character.to_lowercase();
     match (lowered.next(), lowered.next()) {
         (Some(single), None) => single,

@@ -104,7 +104,7 @@ async fn open(call: Call, _args: NoArgs) -> AppResult<Value> {
 }
 
 async fn request_help(call: Call, args: HelpArgs) -> AppResult<Value> {
-    let reason = secrets::js_trim(&args.reason);
+    let reason = crate::util::js_trim(&args.reason);
     if reason.is_empty() {
         return Err(refused(
             "invalid arguments for browser_request_help: reason must be at least 1 character",

@@ -407,9 +407,9 @@ impl<'de> Deserialize<'de> for BrowserHelpReply {
     }
 }
 
-/// Trims as JavaScript's `String.prototype.trim` does.
+/// Trims as JavaScript's `String.prototype.trim` does (excludes U+0085, includes U+FEFF).
 fn js_trim(text: &str) -> &str {
-    text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+    text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
 /// Whether the user's browser request started the agent's browser, which

@@ -3,7 +3,7 @@
 //! snapshot joins the text in `launch::with_memory`; the assistant's and
 //! bots' come from `bots::Bots::context`, with their settings.
 
-use crate::secrets::js_trim;
+use crate::util::js_trim;
 
 /// The project agent's context. `code_mode` harnesses reach peripheral
 /// tools through `help` and `execute`; `figures` is whether `html_render`

@@ -168,7 +168,7 @@ async fn recent_turns(
 /// are never put down to the user. Close requests the bot answered are
 /// left out.
 fn author(role: &str, kind: &str, text: &str, metadata: &str) -> Option<&'static str> {
-    let trimmed = crate::secrets::js_trim(text);
+    let trimmed = crate::util::js_trim(text);
     let close = "[close requested by";
     let is_close = trimmed
         .get(..close.len())

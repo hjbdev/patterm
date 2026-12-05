@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use crate::error::{AppError, AppResult};
 use crate::mcp::{Call, Registry, refused};
 use crate::secrets::runner::{self, DEFAULT_RUN_SECONDS, MAX_RUN_SECONDS, RunEnv, RunInput};
-use crate::secrets::{SecretRequest, js_trim, usage};
+use crate::secrets::{SecretRequest, usage};
+use crate::util::js_trim;
 
 /// What agents read about secrets, in `help` and inline.
 pub const SECRET_INSTRUCTIONS: &[&str] = &[

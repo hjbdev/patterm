@@ -233,12 +233,12 @@ pub async fn enabled(db: &Database, caller: &MemoryCaller) -> AppResult<bool> {
 /// The store's revision.
 pub async fn revision(db: &Database) -> AppResult<i64> {
     let value = settings::read_raw(db, MEMORY_REVISION_KEY).await?;
-    Ok(value.map_or(0, |value| js_number(&value)))
+    Ok(value.map_or(0, |value| value.trim().parse().unwrap_or(0)))
 }
 
 async fn revision_in(conn: &mut SqliteConnection) -> AppResult<i64> {
     let value = settings::read_raw_in(conn, MEMORY_REVISION_KEY).await?;
-    Ok(value.map_or(0, |value| js_number(&value)))
+    Ok(value.map_or(0, |value| value.trim().parse().unwrap_or(0)))
 }
 
 /// The whole memory within `byte_limit`, or the caller's budget. Empty when
@@ -880,14 +880,6 @@ fn format_note(row: &Note) -> String {
         row.fact_at.get(..10).unwrap_or(&row.fact_at),
         serde_json::to_string(&row.text).unwrap_or_default()
     )
-}
-
-/// `Number(value)` for a stored revision.
-fn js_number(value: &str) -> i64 {
-    value
-        .trim()
-        .parse::<f64>()
-        .map_or(0, |number| number as i64)
 }
 
 /// The memory switch and budget of a bot, or `None` when it isn't

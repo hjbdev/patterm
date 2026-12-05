@@ -479,7 +479,7 @@ fn bound_result(value: Value) -> Option<Value> {
         Value::String(text) => Some(Value::String(bound_text(&text))),
         value => {
             let serialised = serde_json::to_string(&value).ok()?;
-            if serialised.encode_utf16().count() <= TEXT_LIMIT {
+            if serialised.chars().count() <= TEXT_LIMIT {
                 return Some(value);
             }
             let text: String = result_text(&value).chars().take(TEXT_LIMIT).collect();

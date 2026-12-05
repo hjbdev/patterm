@@ -253,7 +253,7 @@ impl OpenCodeProjection {
         if let Some(execution) = execution_event(kind, data) {
             let failure = present(data.get("error").and_then(|error| error.get("message")))
                 .or_else(|| present(data.get("message")))
-                .map(js_string)
+                .map(value_string)
                 .unwrap_or_default();
             let failure = failure.trim();
             if execution == Execution::Failed && !failure.is_empty() {
@@ -276,9 +276,9 @@ impl OpenCodeProjection {
                     return;
                 };
                 let error = present(data.get("error").and_then(|error| error.get("message")))
-                    .map_or_else(|| "Request failed".to_owned(), js_string);
+                    .map_or_else(|| "Request failed".to_owned(), value_string);
                 let attempt =
-                    present(data.get("attempt")).map_or_else(|| "?".to_owned(), js_string);
+                    present(data.get("attempt")).map_or_else(|| "?".to_owned(), value_string);
                 let notice = Message {
                     created_at: Some(at),
                     ..Message::notice(
@@ -297,7 +297,7 @@ impl OpenCodeProjection {
                     "Compacting the conversation…".to_owned()
                 } else if failed {
                     let reason = present(data.get("error").and_then(|error| error.get("message")))
-                        .map_or_else(|| "unknown error".to_owned(), js_string);
+                        .map_or_else(|| "unknown error".to_owned(), value_string);
                     format!("Compaction failed: {reason}")
                 } else {
                     "Conversation compacted".to_owned()
@@ -477,7 +477,7 @@ fn subagent_request(request: &PendingRequest, form: bool) -> Value {
             object.insert("detail".into(), "Requested by a subagent".into());
         } else {
             let action =
-                present(object.get("action")).map_or_else(|| "Request".to_owned(), js_string);
+                present(object.get("action")).map_or_else(|| "Request".to_owned(), value_string);
             object.insert("action".into(), format!("Subagent: {action}").into());
         }
     }
@@ -500,7 +500,7 @@ fn present(value: Option<&Value>) -> Option<&Value> {
     value.filter(|value| !value.is_null())
 }
 
-fn js_string(value: &Value) -> String {
+pub(super) fn value_string(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => other.to_string(),

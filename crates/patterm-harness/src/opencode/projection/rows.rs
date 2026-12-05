@@ -29,7 +29,11 @@ pub(super) fn project(rows: &[Value]) -> Vec<Message> {
                     id,
                     Role::Assistant,
                     MessageKind::Text,
-                    js_string(&row["text"]),
+                    if row["text"].is_null() {
+                        String::new()
+                    } else {
+                        super::value_string(&row["text"])
+                    },
                 ));
             }
             continue;
@@ -474,13 +478,4 @@ fn first<'a>(values: &[&'a Value]) -> &'a Value {
 
 pub(super) fn string(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.is_empty())
-}
-
-// `String(value ?? '')` as JavaScript writes it, for the values rows hold.
-fn js_string(value: &Value) -> String {
-    match value {
-        Value::Null => String::new(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
 }

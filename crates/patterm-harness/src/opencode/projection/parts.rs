@@ -285,7 +285,7 @@ impl Parts {
                     |value: Option<&Value>| value.filter(|value| !value.is_null()).cloned();
                 let message = present(data.get("error").and_then(|error| error.get("message")))
                     .or_else(|| present(data.get("message")))
-                    .map_or_else(|| row.text.clone(), |value| js_string(&value));
+                    .map_or_else(|| row.text.clone(), |value| super::value_string(&value));
                 let error = Map::from_iter([("message".to_owned(), Value::from(message))]);
                 row.state = Value::Object(Map::from_iter([
                     ("status".to_owned(), Value::from("error")),
@@ -475,13 +475,5 @@ fn number(value: f64) -> String {
         format!("{value:.0}")
     } else {
         value.to_string()
-    }
-}
-
-fn js_string(value: &Value) -> String {
-    match value {
-        Value::Null => "null".into(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
     }
 }

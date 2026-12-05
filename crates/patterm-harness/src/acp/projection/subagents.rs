@@ -171,7 +171,7 @@ fn first_line(value: &str) -> String {
         .unwrap_or_default()
         .trim_end_matches('\r')
         .trim();
-    if line.encode_utf16().count() > 140 {
+    if line.chars().count() > 140 {
         let cut: String = line.chars().take(137).collect();
         format!("{cut}…")
     } else {

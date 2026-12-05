@@ -191,7 +191,7 @@ impl Fields {
     }
 
     fn description(&self) -> AppResult<String> {
-        let description = figures::js_trim(self.text("description"));
+        let description = crate::util::js_trim(self.text("description"));
         if description.encode_utf16().count() > MAX_DESCRIPTION_CHARS {
             return Err(self.invalid(
                 "description",

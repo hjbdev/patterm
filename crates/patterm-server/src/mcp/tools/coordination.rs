@@ -106,7 +106,7 @@ async fn stay_quiet(call: Call, args: StayQuiet) -> AppResult<Value> {
     }
     let reason = match args.reason {
         Some(reason) => {
-            let reason = crate::secrets::js_trim(&reason);
+            let reason = crate::util::js_trim(&reason);
             if reason.is_empty() || reason.encode_utf16().count() > 200 {
                 return Err(refused("stay_quiet: reason must be 1–200 characters"));
             }

@@ -9,18 +9,19 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use axum::http::StatusCode;
-use jsonschema::error::{TypeKind, ValidationErrorKind};
-use jsonschema::{Draft, ValidationError};
+use jsonschema::Draft;
+use jsonschema::error::ValidationErrorKind;
 use patterm_protocol::figures::{TemplatePage, TemplatePublisher, TemplateVersion};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use sqlx::SqliteConnection;
 
-use super::{MAX_DATA_CHARS, js_json, js_number, utf16_len};
+use super::{MAX_DATA_CHARS, js_json, utf16_len};
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::mcp::Caller;
+use crate::mcp::schema::format_instance_path;
 
 const MAX_SCHEMA_CHARS: usize = 64_000;
 const MAX_ERRORS: usize = 8;
@@ -393,37 +394,43 @@ fn compile(schema: &Value) -> Result<jsonschema::Validator, String> {
         })
 }
 
-/// Field-level messages an agent can act on, worded as Ajv worded them,
-/// such as `findings[2].kind must be one of "must", "should"`.
+/// Field-level messages an agent can act on, such as
+/// `findings[2].kind ...` or `findings[0].text is required`.
 fn schema_errors(validator: &jsonschema::Validator, data: &Value) -> Vec<String> {
-    let mut found = Vec::new();
+    let mut messages = Vec::new();
     for error in validator.iter_errors(data) {
-        describe(&error, &mut found);
-    }
-    // Ajv reports an object's unknown fields before what is wrong inside
-    // it; this validator reports them after.
-    for index in 0..found.len() {
-        let Found {
-            pointer,
-            unknown: true,
-            ..
-        } = &found[index]
-        else {
-            continue;
-        };
-        let inside = format!("{pointer}/");
-        if let Some(first) = found[..index]
-            .iter()
-            .position(|earlier| earlier.pointer.starts_with(&inside))
-        {
-            let moved = found.remove(index);
-            found.insert(first, moved);
-        }
-    }
-    let mut messages: Vec<String> = Vec::new();
-    for Found { message, .. } in found {
-        if !messages.contains(&message) {
-            messages.push(message);
+        let pointer = error.instance_path().as_str();
+        match error.kind() {
+            ValidationErrorKind::Required { property } => {
+                let property = property
+                    .as_str()
+                    .map_or_else(|| property.to_string(), str::to_owned);
+                let message = format!(
+                    "{} is required",
+                    format_instance_path(pointer, Some(&property), "data")
+                );
+                if !messages.contains(&message) {
+                    messages.push(message);
+                }
+            }
+            ValidationErrorKind::AdditionalProperties { unexpected } => {
+                for field in unexpected {
+                    let at = format_instance_path(pointer, Some(field), "data");
+                    let message = format!("{at} is an unknown field");
+                    if !messages.contains(&message) {
+                        messages.push(message);
+                    }
+                }
+            }
+            _ => {
+                let message = format!(
+                    "{} {error}",
+                    format_instance_path(pointer, None, "data")
+                );
+                if !messages.contains(&message) {
+                    messages.push(message);
+                }
+            }
         }
     }
     if messages.len() <= MAX_ERRORS {
@@ -433,205 +440,4 @@ fn schema_errors(validator: &jsonschema::Validator, data: &Value) -> Vec<String>
     messages.truncate(MAX_ERRORS);
     messages.push(format!("and {more} more"));
     messages
-}
-
-/// One problem, where it is in the data, and whether it is an unknown
-/// field.
-struct Found {
-    pointer: String,
-    message: String,
-    unknown: bool,
-}
-
-fn describe(error: &ValidationError<'_>, found: &mut Vec<Found>) {
-    let pointer = error.instance_path().as_str();
-    let at = field_path(pointer, None);
-    let mut push = |message: String| {
-        found.push(Found {
-            pointer: pointer.to_owned(),
-            message,
-            unknown: false,
-        });
-    };
-    let quoted = |value: &Value| js_json(value);
-    match error.kind() {
-        ValidationErrorKind::Type { kind } => {
-            let names: Vec<String> = match kind {
-                TypeKind::Single(kind) => vec![kind.to_string()],
-                TypeKind::Multiple(kinds) => kinds.iter().map(|kind| kind.to_string()).collect(),
-            };
-            push(format!("{at} must be {}", names.join(",")));
-        }
-        ValidationErrorKind::Required { property } => {
-            let property = property
-                .as_str()
-                .map_or_else(|| property.to_string(), str::to_owned);
-            push(format!(
-                "{} is required",
-                field_path(pointer, Some(&property))
-            ));
-        }
-        ValidationErrorKind::AdditionalProperties { unexpected } => {
-            drop(push);
-            for field in unexpected {
-                found.push(Found {
-                    pointer: pointer.to_owned(),
-                    message: format!("{at} has an unknown field \"{field}\""),
-                    unknown: true,
-                });
-            }
-        }
-        ValidationErrorKind::UnevaluatedProperties { .. } => {
-            push(format!("{at} must NOT have unevaluated properties"));
-        }
-        ValidationErrorKind::Enum { options } => {
-            let allowed: Vec<String> = options
-                .as_array()
-                .map(|values| values.iter().map(quoted).collect())
-                .unwrap_or_default();
-            push(format!("{at} must be one of {}", allowed.join(", ")));
-        }
-        ValidationErrorKind::Constant { expected_value } => {
-            push(format!("{at} must be {}", quoted(expected_value)));
-        }
-        ValidationErrorKind::MinLength { limit } => {
-            push(format!("{at} must NOT have fewer than {limit} characters"));
-        }
-        ValidationErrorKind::MaxLength { limit } => {
-            push(format!("{at} must NOT have more than {limit} characters"));
-        }
-        ValidationErrorKind::Pattern { pattern } => {
-            push(format!("{at} must match pattern \"{pattern}\""));
-        }
-        ValidationErrorKind::Minimum { limit } => {
-            push(format!("{at} must be >= {}", number(limit)))
-        }
-        ValidationErrorKind::Maximum { limit } => {
-            push(format!("{at} must be <= {}", number(limit)))
-        }
-        ValidationErrorKind::ExclusiveMinimum { limit } => {
-            push(format!("{at} must be > {}", number(limit)));
-        }
-        ValidationErrorKind::ExclusiveMaximum { limit } => {
-            push(format!("{at} must be < {}", number(limit)));
-        }
-        ValidationErrorKind::MultipleOf { multiple_of } => {
-            push(format!(
-                "{at} must be multiple of {}",
-                js_number(*multiple_of)
-            ));
-        }
-        ValidationErrorKind::MinItems { limit } => {
-            push(format!("{at} must NOT have fewer than {limit} items"));
-        }
-        ValidationErrorKind::MaxItems { limit } => {
-            push(format!("{at} must NOT have more than {limit} items"));
-        }
-        ValidationErrorKind::AdditionalItems { limit } => {
-            push(format!("{at} must NOT have more than {limit} items"));
-        }
-        ValidationErrorKind::UniqueItems => {
-            let (j, i) = duplicate(error.instance()).unwrap_or((0, 1));
-            push(format!(
-                "{at} must NOT have duplicate items (items ## {j} and {i} are identical)"
-            ));
-        }
-        ValidationErrorKind::MinProperties { limit } => {
-            push(format!("{at} must NOT have fewer than {limit} properties"));
-        }
-        ValidationErrorKind::MaxProperties { limit } => {
-            push(format!("{at} must NOT have more than {limit} properties"));
-        }
-        ValidationErrorKind::Contains => {
-            push(format!("{at} must contain at least 1 valid item(s)"))
-        }
-        ValidationErrorKind::MinContains { limit } => {
-            push(format!("{at} must contain at least {limit} valid item(s)"));
-        }
-        ValidationErrorKind::MaxContains { limit } => {
-            push(format!("{at} must contain at most {limit} valid item(s)"));
-        }
-        ValidationErrorKind::Not { .. } => push(format!("{at} must NOT be valid")),
-        ValidationErrorKind::FalseSchema => push(format!("{at} boolean schema is false")),
-        ValidationErrorKind::PropertyNames { .. } => {
-            push(format!("{at} property name must be valid"))
-        }
-        ValidationErrorKind::AnyOf { context } | ValidationErrorKind::OneOfNotValid { context } => {
-            // Ajv lists what each branch missed before the branch summary.
-            drop(push);
-            for branch in context {
-                for inner in branch {
-                    describe(inner, found);
-                }
-            }
-            let message = if matches!(error.kind(), ValidationErrorKind::AnyOf { .. }) {
-                format!("{at} must match a schema in anyOf")
-            } else {
-                format!("{at} must match exactly one schema in oneOf")
-            };
-            found.push(Found {
-                pointer: pointer.to_owned(),
-                message,
-                unknown: false,
-            });
-        }
-        ValidationErrorKind::OneOfMultipleValid { .. } => {
-            push(format!("{at} must match exactly one schema in oneOf"));
-        }
-        _ => push(format!("{at} {error}")),
-    }
-}
-
-fn number(value: &Value) -> String {
-    match value.as_f64() {
-        Some(float) if value.is_f64() => js_number(float),
-        _ => value.to_string(),
-    }
-}
-
-/// Ajv's report of the duplicate it found: the last item with an earlier
-/// equal, and the nearest such earlier one.
-fn duplicate(value: &Value) -> Option<(usize, usize)> {
-    let items = value.as_array()?;
-    (0..items.len())
-        .rev()
-        .find_map(|i| (0..i).rev().find(|&j| items[i] == items[j]).map(|j| (j, i)))
-}
-
-/// A JSON pointer as a path, such as `/findings/2/kind` as
-/// `findings[2].kind`, and `data` for the whole value.
-fn field_path(pointer: &str, child: Option<&str>) -> String {
-    let mut parts: Vec<String> = pointer
-        .split('/')
-        .skip(1)
-        .map(|part| part.replace("~1", "/").replace("~0", "~"))
-        .collect();
-    if let Some(child) = child {
-        parts.push(child.to_owned());
-    }
-    let mut path = String::new();
-    for part in parts {
-        let identifier = part
-            .chars()
-            .next()
-            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || first == '$')
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-        if !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()) {
-            path.push_str(&format!("[{part}]"));
-        } else if identifier {
-            if !path.is_empty() {
-                path.push('.');
-            }
-            path.push_str(&part);
-        } else {
-            path.push_str(&format!("[{}]", js_json(&part)));
-        }
-    }
-    if path.is_empty() {
-        "data".to_owned()
-    } else {
-        path
-    }
 }

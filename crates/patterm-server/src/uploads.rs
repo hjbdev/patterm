@@ -160,7 +160,7 @@ impl Uploads {
                     .chars()
                     .filter(|c| !matches!(*c, '\u{0}'..='\u{1f}' | '\u{7f}'))
                     .collect();
-                String::from_utf16_lossy(&clean.trim().encode_utf16().take(255).collect::<Vec<_>>())
+                clean.trim().chars().take(255).collect::<String>()
             })
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| {
@@ -231,13 +231,14 @@ fn safe_name(name: &str) -> String {
     // As `path.basename`: trailing separators don't count.
     let base = name.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     let safe: String = base
-        .encode_utf16()
+        .chars()
         .take(100)
-        .map(|unit| match char::from_u32(u32::from(unit)) {
-            Some(character) if character.is_ascii_alphanumeric() || "._-".contains(character) => {
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || "._-".contains(character) {
                 character
+            } else {
+                '_'
             }
-            _ => '_',
         })
         .collect();
     if safe.is_empty() {

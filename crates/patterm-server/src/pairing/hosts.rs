@@ -93,7 +93,7 @@ pub fn valid_host_id(host_id: &str) -> bool {
 }
 
 pub fn normalise_host_name(value: &str) -> AppResult<String> {
-    let name = crate::secrets::js_trim(value).to_lowercase();
+    let name = crate::util::js_trim(value).to_lowercase();
     if valid_host_name(&name) {
         Ok(name)
     } else {

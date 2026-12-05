@@ -30,7 +30,7 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged};
 use crate::harnesses::presets;
-use crate::secrets::js_trim;
+use crate::util::js_trim;
 use crate::settings;
 
 pub const KEY: &str = "bots.v1";

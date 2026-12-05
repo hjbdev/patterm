@@ -63,6 +63,7 @@ pub mod transcript_images;
 pub mod updates;
 pub mod uploads;
 pub mod usage;
+pub mod util;
 pub mod workbench;
 pub mod worktrees;
 

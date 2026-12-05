@@ -34,6 +34,7 @@ use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged, SecretAgentMessage, SecretRequested, SecretSettled};
+use crate::util::js_trim;
 use vault::{Vault, VaultError};
 
 /// A secret's name: what agents and commands call it.
@@ -926,12 +927,6 @@ pub fn name_pattern() -> &'static regex::Regex {
 pub fn lifetime_message() -> String {
     let days: Vec<String> = LIFETIME_DAYS.iter().map(u32::to_string).collect();
     format!("A secret lasts {} days", days.join(", "))
-}
-
-/// Trims as JavaScript's `String.prototype.trim` does: whitespace and line
-/// terminators, including the byte-order mark.
-pub fn js_trim(text: &str) -> &str {
-    text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
 
 /// The browser service's seam (M7): what `browser_fill_secret` hands the

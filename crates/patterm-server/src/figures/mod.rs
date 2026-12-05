@@ -32,6 +32,7 @@ use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged};
 use crate::mcp::Caller;
 use crate::settings;
+use crate::util::js_trim;
 use images::FigureImages;
 use videos::{FigureVideos, MAX_VIDEO_BYTES};
 
@@ -529,12 +530,6 @@ async fn touch(path: &Path) -> io::Result<()> {
 /// TypeScript server's limits did.
 fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
-}
-
-/// `String.prototype.trim`: white space and line terminators, with
-/// U+FEFF and without U+0085.
-pub fn js_trim(text: &str) -> &str {
-    text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
 /// JSON as JavaScript's `JSON.stringify` writes it, so stored pages and

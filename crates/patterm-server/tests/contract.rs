@@ -5882,6 +5882,35 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
             assert_eq!(history_rows(&reply), history_rows(&golden), "{name}");
         } else if case["request"]["tool"] == json!("search_conversation_history") {
             assert_eq!(unscored(&reply), unscored(&golden), "{name}");
+        } else if name == "template_publish refuses a bad example" {
+            let error = reply["error"].as_str().expect("error");
+            assert!(
+                error.starts_with(
+                    "template_publish: nothing was published. Fix these and call again:\n"
+                ),
+                "{name}: {error}"
+            );
+            for field in [
+                "extra",
+                "verdict",
+                "findings",
+                "findings[0].text",
+                "findings[1].kind",
+                "findings[1].text",
+                "score",
+            ] {
+                assert!(error.contains(field), "{name} missing {field}: {error}");
+            }
+        } else if name == "html_render refuses bad template data" {
+            let error = reply["error"].as_str().expect("error");
+            assert!(
+                error
+                    .starts_with("html_render: nothing was rendered. Fix these and call again:\n"),
+                "{name}: {error}"
+            );
+            for field in ["verdict", "findings[0].text", "score"] {
+                assert!(error.contains(field), "{name} missing {field}: {error}");
+            }
         } else {
             assert_eq!(as_read(&reply), as_read(&golden), "{name}");
         }

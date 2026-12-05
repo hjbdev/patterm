@@ -15,7 +15,7 @@ use crate::time::now_iso;
 /// `git@github.com:Org/Repo.git`, `ssh://git@github.com/Org/Repo` and
 /// `https://github.com/Org/Repo.git` all become `github.com/org/repo`.
 pub fn normalise_git_remote(value: &str) -> Option<String> {
-    let remote = crate::secrets::js_trim(value);
+    let remote = crate::util::js_trim(value);
     if remote.is_empty() {
         return None;
     }

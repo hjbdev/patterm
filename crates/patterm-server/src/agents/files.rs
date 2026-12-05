@@ -13,15 +13,15 @@
 mod fuzzy;
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
-use std::fs;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::http::StatusCode;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::WalkBuilder;
 use patterm_protocol::agents::{AgentAttachment, WorktreeFile};
+use tokio::sync::watch;
 
 use super::prompts::{ResolvedAttachment, ResolvedReference};
 use crate::app::App;
@@ -45,9 +45,6 @@ const IGNORED_DIRECTORIES: [&str; 15] = [
     "target",
     "venv",
 ];
-/// Tier 0 is the repository's `info/exclude`.
-const IGNORE_FILES: [(&str, u8); 2] = [(".gitignore", 1), (".ignore", 2)];
-const MAX_TIER: u8 = 2;
 const MAX_FILES: usize = 50_000;
 const MAX_DEPTH: usize = 24;
 const CACHE_TTL: Duration = Duration::from_secs(5);
@@ -72,7 +69,7 @@ type Listing = Arc<Vec<Listed>>;
 struct Cache {
     /// Oldest first, so the first is evicted.
     listings: Vec<(PathBuf, Instant, Listing)>,
-    walking: HashSet<PathBuf>,
+    walking: HashMap<PathBuf, watch::Sender<Option<Listing>>>,
 }
 
 /// The picker's cached listings, one per working directory. Held as an
@@ -131,7 +128,7 @@ impl WorktreeFiles {
     ) -> AppResult<Vec<WorktreeFile>> {
         let root = root(db, process_id).await?;
         let files = self.list(root).await?;
-        let needle: String = utf16_prefix(query.trim(), MAX_QUERY);
+        let needle: String = query.trim().chars().take(MAX_QUERY).collect();
         let bounded = limit.unwrap_or(20).clamp(1, 50) as usize;
         Ok(search(&files, &needle, bounded))
     }
@@ -139,7 +136,7 @@ impl WorktreeFiles {
     /// Serves the previous listing while a stale one refreshes, so only the
     /// first search in a worktree waits for the walk.
     async fn list(&self, root: PathBuf) -> AppResult<Listing> {
-        let (cached, walk) = {
+        let (cached, walk_tx, wait_rx) = {
             let mut cache = lock(&self.cache);
             let cached = cache
                 .listings
@@ -149,10 +146,18 @@ impl WorktreeFiles {
             let stale = cached
                 .as_ref()
                 .is_none_or(|(at, _)| at.elapsed() >= CACHE_TTL);
-            let walk = stale && cache.walking.insert(root.clone());
-            (cached.map(|(_, files)| files), walk)
+            if stale && let Some(existing) = cache.walking.get(&root) {
+                let rx = cached.is_none().then(|| existing.subscribe());
+                (cached.map(|(_, files)| files), None, rx)
+            } else if stale {
+                let (tx, _) = watch::channel(None);
+                cache.walking.insert(root.clone(), tx.clone());
+                (cached.map(|(_, files)| files), Some(tx), None)
+            } else {
+                (cached.map(|(_, files)| files), None, None)
+            }
         };
-        if walk {
+        if let Some(tx) = walk_tx {
             let cache = Arc::clone(&self.cache);
             let walked_root = root.clone();
             let walking = tokio::task::spawn_blocking(move || {
@@ -168,22 +173,28 @@ impl WorktreeFiles {
                 while cache.listings.len() > MAX_CACHED_ROOTS {
                     cache.listings.remove(0);
                 }
+                let _ = tx.send(Some(Arc::clone(&files)));
                 files
             });
-            if cached.is_none() {
-                return walking.await.map_err(AppError::internal);
+            if let Some(files) = cached {
+                return Ok(files);
             }
+            return walking.await.map_err(AppError::internal);
         }
-        match cached {
-            Some(files) => Ok(files),
-            // Another search is walking this root for the first time; this
-            // one walks too rather than wait on it.
-            None => Ok(Arc::new(
-                tokio::task::spawn_blocking(move || list_worktree(&root))
-                    .await
-                    .map_err(AppError::internal)?,
-            )),
+        if let Some(files) = cached {
+            return Ok(files);
         }
+        if let Some(mut rx) = wait_rx
+            && rx.wait_for(Option::is_some).await.is_ok()
+            && let Some(files) = rx.borrow().as_ref()
+        {
+            return Ok(Arc::clone(files));
+        }
+        Ok(Arc::new(
+            tokio::task::spawn_blocking(move || list_worktree(&root))
+                .await
+                .map_err(AppError::internal)?,
+        ))
     }
 }
 
@@ -191,17 +202,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The first `max` UTF-16 units of `text`, as JavaScript's `slice`.
-fn utf16_prefix(text: &str, max: usize) -> String {
-    let mut units = 0;
-    text.chars()
-        .take_while(|c| {
-            units += c.len_utf16();
-            units <= max
-        })
-        .collect()
 }
 
 /// A character index in `text` as a UTF-16 index, which the client uses.
@@ -212,16 +212,16 @@ fn utf16_index(text: &[char], index: usize) -> u32 {
         .sum::<usize>() as u32
 }
 
-/// JavaScript's `localeCompare` (ICU's root collation) near enough for
-/// paths: punctuation in ICU's order before digits before letters, case
-/// ignored first, then lower case before upper.
+/// ICU root-like path collation: punctuation in ICU's order before digits
+/// before letters, case ignored first, then lower case before upper.
 fn locale_cmp(left: &str, right: &str) -> Ordering {
-    let primary = |text: &str| text.chars().map(collation_rank).collect::<Vec<u32>>();
-    primary(left)
-        .cmp(&primary(right))
+    left.chars()
+        .map(collation_rank)
+        .cmp(right.chars().map(collation_rank))
         .then_with(|| {
-            let case = |text: &str| text.chars().map(char::is_uppercase).collect::<Vec<bool>>();
-            case(left).cmp(&case(right))
+            left.chars()
+                .map(char::is_uppercase)
+                .cmp(right.chars().map(char::is_uppercase))
         })
         .then_with(|| left.cmp(right))
 }
@@ -235,19 +235,8 @@ fn collation_rank(character: char) -> u32 {
     } else if let Some(digit) = character.to_digit(10) {
         100 + digit
     } else {
-        200 + lower_char(character) as u32
+        200 + fuzzy::lower_char(character) as u32
     }
-}
-
-fn lower_char(character: char) -> char {
-    fuzzy::lower(character.encode_utf8(&mut [0; 4]))
-        .first()
-        .copied()
-        .unwrap_or(character)
-}
-
-fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
 }
 
 fn found(file: &Listed, matches: Option<Vec<u32>>) -> WorktreeFile {
@@ -335,8 +324,8 @@ fn search(files: &[Listed], needle: &str, limit: usize) -> Vec<WorktreeFile> {
     ranked.sort_by(|(left, left_score, _), (right, right_score, _)| {
         right_score
             .cmp(left_score)
-            .then_with(|| utf16_len(&left.name).cmp(&utf16_len(&right.name)))
-            .then_with(|| utf16_len(&left.path).cmp(&utf16_len(&right.path)))
+            .then_with(|| left.name.chars().count().cmp(&right.name.chars().count()))
+            .then_with(|| left.path.chars().count().cmp(&right.path.chars().count()))
             .then_with(|| right.modified_at.total_cmp(&left.modified_at))
             .then_with(|| locale_cmp(&left.path, &right.path))
     });
@@ -350,286 +339,83 @@ fn search(files: &[Listed], needle: &str, limit: usize) -> Vec<WorktreeFile> {
 // ---------------------------------------------------------------------------
 // The walk
 
-#[derive(Clone)]
-struct IgnoreScope {
-    /// The directory the rules came from, relative to the root.
-    base: String,
-    lines: Arc<Vec<String>>,
-    rules: Arc<Gitignore>,
-    tier: u8,
-}
-
-impl IgnoreScope {
-    fn new(base: &str, lines: Vec<String>, tier: u8) -> Self {
-        Self {
-            base: base.to_owned(),
-            rules: Arc::new(build_rules(&lines)),
-            lines: Arc::new(lines),
-            tier,
-        }
-    }
-
-    fn local<'a>(&self, relative: &'a str) -> &'a str {
-        if self.base.is_empty() {
-            relative
-        } else {
-            relative.get(self.base.len() + 1..).unwrap_or_default()
-        }
-    }
-
-    /// As the npm `ignore` package's `test`: an ignored parent directory
-    /// ignores everything beneath it; otherwise the path's own last
-    /// matching rule decides. `(ignored, unignored)`.
-    fn test(&self, local: &str, directory: bool) -> (bool, bool) {
-        let mut parent = String::new();
-        let mut segments = local.split('/').peekable();
-        while let Some(segment) = segments.next() {
-            if segments.peek().is_none() {
-                break;
-            }
-            if !parent.is_empty() {
-                parent.push('/');
-            }
-            parent.push_str(segment);
-            if self.rules.matched(&parent, true).is_ignore() {
-                return (true, false);
-            }
-        }
-        let matched = self.rules.matched(local, directory);
-        (matched.is_ignore(), matched.is_whitelist())
-    }
-}
-
-/// Rules case-sensitive, as git and ripgrep read them on Linux. A line the
-/// parser refuses is skipped, as the npm package skipped it.
-fn build_rules(lines: &[String]) -> Gitignore {
-    let mut builder = GitignoreBuilder::new("");
-    builder.case_insensitive(false).ok();
-    for line in lines {
-        let _ = builder.add_line(None, line);
-    }
-    builder.build().unwrap_or_else(|_| Gitignore::empty())
-}
-
-/// Precedence follows ripgrep: any `.ignore` match beats any `.gitignore`
-/// match, which beats `info/exclude`. Within one kind, the deepest file with
-/// a matching rule decides, so a negated pattern can re-include what a
-/// shallower file of the same kind excluded.
-fn is_ignored(scopes: &[IgnoreScope], relative: &str, directory: bool) -> bool {
-    let mut ignored = false;
-    for tier in 0..=MAX_TIER {
-        for scope in scopes.iter().filter(|scope| scope.tier == tier) {
-            let (matched, unmatched) = scope.test(scope.local(relative), directory);
-            if matched {
-                ignored = true;
-            } else if unmatched {
-                ignored = false;
-            }
-        }
-    }
-    ignored
-}
-
-/// A rule such as `foo/` also excludes everything beneath `foo`. When a
-/// higher tier re-includes `foo/`, each scope that still excludes it gets a
-/// copy with an exact negation for that directory, so its other rules, such
-/// as `*.log`, still judge the children. Copies leave siblings unaffected.
-fn admit_directory(scopes: &[IgnoreScope], relative: &str) -> Vec<IgnoreScope> {
-    scopes
-        .iter()
-        .map(|scope| {
-            let local = scope.local(relative);
-            if !scope.test(local, true).0 {
-                return scope.clone();
-            }
-            let mut lines = scope.lines.as_ref().clone();
-            lines.push(format!("!/{}/", escape_pattern(local)));
-            IgnoreScope::new(&scope.base, lines, scope.tier)
-        })
-        .collect()
-}
-
-/// Escapes glob syntax and a trailing space so a name matches literally.
-fn escape_pattern(value: &str) -> String {
-    let mut escaped = String::new();
-    for character in value.chars() {
-        if matches!(character, '\\' | '*' | '?' | '[' | ']') {
-            escaped.push('\\');
-        }
-        escaped.push(character);
-    }
-    if escaped.ends_with(' ') {
-        escaped.pop();
-        escaped.push_str("\\ ");
-    }
-    escaped
-}
-
-fn read_lines(file: &Path) -> Option<Vec<String>> {
-    let content = fs::read_to_string(file)
-        .ok()
-        .filter(|content| !content.is_empty())?;
-    Some(content.lines().map(str::to_owned).collect())
-}
-
-fn read_ignore_scopes(root: &Path, relative: &str, exclude: Option<&Path>) -> Vec<IgnoreScope> {
-    let directory = root.join(relative);
-    let sources = exclude
-        .map(|exclude| (exclude.to_path_buf(), 0))
-        .into_iter()
-        .chain(
-            IGNORE_FILES
-                .iter()
-                .map(|(name, tier)| (directory.join(name), *tier)),
-        );
-    sources
-        .filter_map(|(file, tier)| Some(IgnoreScope::new(relative, read_lines(&file)?, tier)))
-        .collect()
-}
-
-/// A linked worktree's `.git` is a file pointing at its git directory,
-/// whose `commondir` names the shared repository that holds `info/exclude`.
-fn git_exclude_file(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    let metadata = fs::metadata(&dot_git).ok()?;
-    let git_directory = if metadata.is_file() {
-        let pointer = fs::read_to_string(&dot_git).ok()?;
-        let target = pointer
-            .lines()
-            .find_map(|line| line.strip_prefix("gitdir:"))
-            .map(str::trim)
-            .filter(|target| !target.is_empty())?;
-        lexical_resolve(root, Path::new(target))
-    } else {
-        dot_git
-    };
-    let common = fs::read_to_string(git_directory.join("commondir"))
-        .map(|common| common.trim().to_owned())
-        .unwrap_or_default();
-    let repository = if common.is_empty() {
-        git_directory
-    } else {
-        lexical_resolve(&git_directory, Path::new(&common))
-    };
-    Some(repository.join("info").join("exclude"))
-}
-
-struct Directory {
-    relative: String,
-    scopes: Vec<IgnoreScope>,
-}
-
 fn list_worktree(root: &Path) -> Vec<Listed> {
     let mut files = Vec::new();
-    let exclude = git_exclude_file(root);
-    let mut level = vec![Directory {
-        relative: String::new(),
-        scopes: read_ignore_scopes(root, "", exclude.as_deref()),
-    }];
-    let mut depth = 0;
-    // The cap counts directories too, so shallower entries are kept when a
-    // worktree is too large to list. Nothing is read past the budget.
-    while !level.is_empty() && depth <= MAX_DEPTH && files.len() < MAX_FILES {
-        let mut next = Vec::new();
-        for directory in &level {
-            if files.len() >= MAX_FILES {
-                break;
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .parents(false)
+        .git_global(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .ignore(true)
+        .require_git(false)
+        .follow_links(false)
+        .max_depth(Some(MAX_DEPTH + 1))
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
             }
-            let (listed, directories) = read_directory(root, directory);
-            for child in directories {
-                if files.len() >= MAX_FILES {
-                    break;
-                }
-                let name = child.relative.rsplit('/').next().unwrap_or_default();
-                files.push(Listed {
-                    path: format!("{}/", child.relative),
-                    name: format!("{name}/"),
-                    modified_at: 0.0,
-                    directory: true,
-                });
-                next.push(child);
+            let Some(kind) = entry.file_type() else {
+                return false;
+            };
+            if kind.is_symlink() {
+                return false;
             }
-            let budget = MAX_FILES.saturating_sub(files.len());
-            files.extend(stat_files(root, listed.into_iter().take(budget)));
-        }
-        level = next;
-        depth += 1;
-    }
-    files
-}
-
-fn read_directory(root: &Path, directory: &Directory) -> (Vec<String>, Vec<Directory>) {
-    let entries: Vec<(String, fs::FileType)> = fs::read_dir(root.join(&directory.relative))
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter_map(|entry| {
-                    Some((
-                        entry.file_name().into_string().ok()?,
-                        entry.file_type().ok()?,
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let has_ignore_file = entries
-        .iter()
-        .any(|(name, kind)| kind.is_file() && IGNORE_FILES.iter().any(|(file, _)| file == name));
-    let own = if !directory.relative.is_empty() && has_ignore_file {
-        read_ignore_scopes(root, &directory.relative, None)
-    } else {
-        Vec::new()
-    };
-    let scopes: Vec<IgnoreScope> = directory.scopes.iter().cloned().chain(own).collect();
-    let mut files = Vec::new();
-    let mut directories = Vec::new();
-    for (name, kind) in entries {
-        // A linked worktree's `.git` is a pointer file, not a directory.
-        if kind.is_symlink() || name == ".git" {
+            let name = entry.file_name().to_string_lossy();
+            if name == ".git" {
+                return false;
+            }
+            !(kind.is_dir() && IGNORED_DIRECTORIES.contains(&name.as_ref()))
+        });
+    for entry in builder.build().flatten() {
+        if entry.depth() == 0 {
             continue;
         }
-        let child = if directory.relative.is_empty() {
-            name.clone()
-        } else {
-            format!("{}/{name}", directory.relative)
+        let Some(kind) = entry.file_type() else {
+            continue;
         };
-        if kind.is_dir() {
-            if !IGNORED_DIRECTORIES.contains(&name.as_str()) && !is_ignored(&scopes, &child, true) {
-                directories.push(Directory {
-                    scopes: admit_directory(&scopes, &child),
-                    relative: child,
-                });
-            }
-        } else if kind.is_file() && !is_ignored(&scopes, &child, false) {
-            files.push(child);
+        if kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) {
+            continue;
         }
-    }
-    files.sort_by(|left, right| locale_cmp(left, right));
-    directories.sort_by(|left, right| locale_cmp(&left.relative, &right.relative));
-    (files, directories)
-}
-
-fn stat_files(root: &Path, relatives: impl Iterator<Item = String>) -> Vec<Listed> {
-    relatives
-        .filter_map(|relative| {
-            let metadata = fs::symlink_metadata(root.join(&relative)).ok()?;
-            if !metadata.is_file() {
-                return None;
-            }
-            let modified_at = metadata
-                .modified()
+        let Ok(stripped) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let relative: String = stripped
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if relative.is_empty() {
+            continue;
+        }
+        let base = entry.file_name().to_string_lossy();
+        if kind.is_dir() {
+            files.push(Listed {
+                path: format!("{relative}/"),
+                name: format!("{base}/"),
+                modified_at: 0.0,
+                directory: true,
+            });
+        } else {
+            let modified_at = entry
+                .metadata()
                 .ok()
+                .and_then(|metadata| metadata.modified().ok())
                 .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
                 .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
-            let name = relative.rsplit('/').next().unwrap_or_default().to_owned();
-            Some(Listed {
+            files.push(Listed {
                 path: relative,
-                name,
+                name: base.into_owned(),
                 modified_at,
                 directory: false,
-            })
-        })
-        .collect()
+            });
+        }
+        if files.len() >= MAX_FILES {
+            break;
+        }
+    }
+    files
 }
 
 // ---------------------------------------------------------------------------
@@ -795,6 +581,8 @@ fn relative_path(from: &Path, to: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn listing(root: &Path) -> Vec<String> {

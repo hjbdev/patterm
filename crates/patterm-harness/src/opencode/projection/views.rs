@@ -68,7 +68,7 @@ pub(super) fn permission(row: &Value) -> Option<Permission> {
         tool_kind: string(&row["tool_kind"]).map(str::to_owned),
         resources: row["resources"]
             .as_array()
-            .map(|resources| resources.iter().map(js_string).collect())
+            .map(|resources| resources.iter().map(super::value_string).collect())
             .unwrap_or_default(),
         once: row["once"].as_bool(),
         always: match &save {
@@ -316,13 +316,5 @@ fn option(choice: &super::super::Choice) -> ControlOption {
         value: choice.value.clone(),
         label: choice.label.clone(),
         description: None,
-    }
-}
-
-// `String(value)` as JavaScript writes the values requests hold.
-fn js_string(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
     }
 }

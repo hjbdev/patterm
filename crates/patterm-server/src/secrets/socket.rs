@@ -7,10 +7,11 @@ use patterm_protocol::secrets::{
     SessionSecrets,
 };
 
-use super::{LIFETIME_DAYS, SecretSave, fail, js_trim, lifetime_message, name_pattern};
+use super::{LIFETIME_DAYS, SecretSave, fail, lifetime_message, name_pattern};
 use crate::app::App;
 use crate::error::AppResult;
 use crate::socket::{Access, Caller, Lane, Operations};
+use crate::util::js_trim;
 
 pub fn register(operations: &mut Operations) {
     operations
