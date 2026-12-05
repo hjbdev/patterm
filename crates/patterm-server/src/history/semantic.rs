@@ -8,7 +8,7 @@
 //! model unloads after ten idle minutes.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -72,6 +72,9 @@ pub struct Semantic {
     loading: tokio::sync::Mutex<()>,
     /// One rebuild or removal at a time, and never beside an embed step.
     maintenance: tokio::sync::Mutex<()>,
+    /// Requests waiting for the maintenance lock. The embed loop stops
+    /// between inference batches while one is waiting.
+    maintenance_waiters: AtomicUsize,
     wake: Notify,
     stopped: AtomicBool,
 }
@@ -94,6 +97,7 @@ impl Semantic {
             }),
             loading: tokio::sync::Mutex::new(()),
             maintenance: tokio::sync::Mutex::new(()),
+            maintenance_waiters: AtomicUsize::new(0),
             wake: Notify::new(),
             stopped: AtomicBool::new(false),
         })
@@ -152,12 +156,25 @@ impl Semantic {
         self.history.reader().embedding_counts().await.ok()
     }
 
+    fn maintenance_wanted(&self) -> bool {
+        self.maintenance_waiters.load(Ordering::SeqCst) > 0
+    }
+
+    fn keep_indexing(&self) -> bool {
+        !self.is_stopped() && !self.maintenance_wanted()
+    }
+
+    fn wait_for_maintenance(&self) -> MaintenanceWait<'_> {
+        MaintenanceWait::new(&self.maintenance_waiters)
+    }
+
     /// Drops every passage and vector and queues all history again. The
     /// worker must be on with a verified model, as TypeScript's rebuild.
     pub async fn rebuild(&self) -> Result<u64, String> {
         if !self.enabled().await {
             return Err("Turn on semantic search to rebuild its index".to_owned());
         }
+        let _waiting = self.wait_for_maintenance();
         let _maintenance = self.maintenance.lock().await;
         if !self.enabled().await {
             return Err("Turn on semantic search to rebuild its index".to_owned());
@@ -178,10 +195,11 @@ impl Semantic {
     /// lock waits for an embed step, and the installer slot waits for and
     /// cancels a live install before deleting its directory.
     pub async fn remove(&self) -> Result<(), String> {
+        let _waiting = self.wait_for_maintenance();
+        let _maintenance = self.maintenance.lock().await;
         crate::settings::update(SemanticSearchSettings { enabled: false })
             .await
             .map_err(|error| error.to_string())?;
-        let _maintenance = self.maintenance.lock().await;
         self.installer
             .remove()
             .await
@@ -220,7 +238,7 @@ impl Semantic {
         if let Some(embedder) = self.state().embedder.clone() {
             return Some(embedder);
         }
-        if !self.enabled().await {
+        if !self.enabled().await || self.maintenance_wanted() {
             return None;
         }
         self.set(IndexState::Loading, None);
@@ -289,7 +307,7 @@ impl Semantic {
             }
             if !reconciled {
                 let _maintenance = self.maintenance.lock().await;
-                if !self.enabled().await {
+                if !self.enabled().await || self.maintenance_wanted() {
                     continue;
                 }
                 match self.history.writer().reconcile_embeddings().await {
@@ -318,11 +336,11 @@ impl Semantic {
             };
             let step = {
                 let _maintenance = self.maintenance.lock().await;
-                if !self.enabled().await {
+                if !self.enabled().await || self.maintenance_wanted() {
                     continue;
                 }
                 self.history
-                    .embed_next(&embedder, || !self.is_stopped())
+                    .embed_next(&embedder, || self.keep_indexing())
                     .await
             };
             drop(embedder);
@@ -371,6 +389,23 @@ impl Semantic {
     }
 }
 
+/// Counts a request waiting for the maintenance lock until it acquires or is
+/// dropped, so an abandoned HTTP request restores the embed loop.
+struct MaintenanceWait<'a>(&'a AtomicUsize);
+
+impl<'a> MaintenanceWait<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for MaintenanceWait<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +438,23 @@ mod tests {
             events.assert_dispatched_times::<crate::events::DataChanged>(1);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_waiting_maintenance_request_pauses_indexing_until_it_leaves() {
+        let directory = tempfile::tempdir().expect("directory");
+        let history = Arc::new(
+            History::open(&directory.path().join("history.db"), Options::default())
+                .await
+                .expect("history"),
+        );
+        let semantic = Semantic::new(history, directory.path());
+        assert!(semantic.keep_indexing());
+        let waiting = semantic.wait_for_maintenance();
+        assert!(!semantic.keep_indexing());
+        drop(waiting);
+        assert!(semantic.keep_indexing());
+        semantic.stop();
+        assert!(!semantic.keep_indexing());
     }
 }
