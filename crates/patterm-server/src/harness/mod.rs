@@ -20,9 +20,9 @@ use std::time::Duration;
 
 use patterm_protocol::conversation::{Event, OlderPage};
 use patterm_protocol::harness_host::{
-    Command, CommandRequest, EventBatch, FRAME_EVENTS, FRAME_SESSION, OlderRequest,
+    Command, CommandRequest, EventBatch, FRAME_EVENTS, FRAME_REALTIME, FRAME_SESSION, OlderRequest,
     OpenCodeRestart, OpenCodeRestarted, OpenCodeSessionDirectory, OpenCodeSessionLocated,
-    SessionInfo, SessionRef, Sessions, Start, Subscribed,
+    RealtimeEvent, SessionInfo, SessionRef, Sessions, Start, Subscribed,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -47,6 +47,12 @@ pub enum Update {
     },
     /// Events were missed: subscribe again for a fresh snapshot.
     Resync { session_id: String },
+    /// A native `thread/realtime/*` notification, passed through as sent.
+    Realtime {
+        session_id: String,
+        method: String,
+        params: serde_json::Map<String, Value>,
+    },
     /// A session ended or failed by itself.
     Session(SessionInfo),
 }
@@ -360,6 +366,17 @@ impl Harnesses {
                     }
                 }
             }
+            FRAME_REALTIME => match serde_json::from_slice::<RealtimeEvent>(&frame.payload) {
+                Ok(event) => Some(Update::Realtime {
+                    session_id: event.session_id,
+                    method: event.method,
+                    params: event.params,
+                }),
+                Err(error) => {
+                    tracing::warn!(%error, "a harness host sent an unreadable realtime event");
+                    None
+                }
+            },
             FRAME_SESSION => match serde_json::from_slice(&frame.payload) {
                 Ok(info) => Some(Update::Session(info)),
                 Err(error) => {

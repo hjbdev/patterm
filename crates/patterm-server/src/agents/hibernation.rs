@@ -175,6 +175,9 @@ impl Agents {
         if super::compaction::compacting(process_id).await? {
             return Ok(true);
         }
+        if crate::bots::voice::voice_active(process_id).await {
+            return Ok(true);
+        }
         let timers = laravel::resolve::<crate::timers::Timers>().await?;
         Ok(timers.list().iter().any(|timer| {
             timer.status == TimerStatus::Pending

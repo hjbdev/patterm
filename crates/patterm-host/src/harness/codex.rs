@@ -461,6 +461,12 @@ impl Pumped for Codex {
     }
 
     async fn apply(&self, event: Self::Event) -> bool {
+        if let codex::CodexEvent::Notification { method, params } = &event.event
+            && method.starts_with("thread/realtime/")
+            && let Value::Object(params) = params
+        {
+            self.sink.realtime(method, params);
+        }
         let driver = self.driver.get().ok().map(|driver| driver.snapshot());
         let mut projection = self.projection.lock().await;
         if let Some(driver) = &driver {
@@ -602,6 +608,16 @@ impl Live for Codex {
                 Command::Goal { action, objective } => self.goal(action, objective).await,
                 Command::Compact => self.slash("compact", "").await,
                 Command::Command { name, text } => self.slash(&name, &text).await,
+                Command::RealtimeStart(start) => self
+                    .driver
+                    .get()?
+                    .realtime_start(start)
+                    .await
+                    .map_err(|error| error.to_string()),
+                Command::RealtimeStop => done(self.driver.get()?.realtime_stop().await),
+                Command::RealtimeAppendText { text } => {
+                    done(self.driver.get()?.realtime_append_text(&text).await)
+                }
                 Command::UpdateQueued { .. } | Command::Tracked => {
                     Err("Codex has no prompt queue".into())
                 }

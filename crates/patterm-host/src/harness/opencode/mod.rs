@@ -325,6 +325,9 @@ impl OpenCode {
             }
             Command::Compact => started(session.compact().await),
             Command::Command { name, text } => started(session.command(&name, &text).await),
+            Command::RealtimeStart(_)
+            | Command::RealtimeStop
+            | Command::RealtimeAppendText { .. } => Err("Voice is only supported on Codex".into()),
             Command::Tracked => {
                 let tracked: Vec<TrackedPrompt> = session.tracked().iter().map(to_wire).collect();
                 serde_json::to_value(tracked).map_err(|error| error.to_string())

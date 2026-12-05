@@ -15,7 +15,10 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::unix::{EventLoopBuilderExtUnix, EventLoopWindowTargetExtUnix, WindowExtUnix};
 use tao::window::{UserAttentionType, WindowBuilder};
-use wry::{NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtUnix};
+use wry::{
+    NewWindowResponse, PermissionKind, PermissionResponse, WebContext, WebViewBuilder,
+    WebViewBuilderExtUnix,
+};
 
 use crate::desktop::{Message, Urgency};
 
@@ -120,6 +123,14 @@ fn main() -> Result<()> {
         .with_new_window_req_handler(|url, _features| {
             desktop::open_in_browser(&url);
             NewWindowResponse::Deny
+        })
+        // Assistant voice needs the microphone. Navigation above keeps every
+        // loaded frame on the configured server origin, and agent figures
+        // run in a sandbox, so only that trusted origin can ask. Camera,
+        // display capture and everything else keep WebKit's default denial.
+        .with_permission_handler(|kind| match kind {
+            PermissionKind::Microphone => PermissionResponse::Allow,
+            _ => PermissionResponse::Default,
         })
         .with_ipc_handler(move |request| {
             match serde_json::from_str::<(String, Message)>(request.body()) {

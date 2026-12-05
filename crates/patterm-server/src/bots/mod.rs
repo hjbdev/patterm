@@ -18,6 +18,9 @@ pub mod inbox;
 pub mod relay;
 pub mod settings;
 pub mod socket;
+pub mod voice;
+
+pub use voice::realtime;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -106,6 +109,7 @@ pub struct Bots {
     /// them, and pending output watches kept while a failed launch waits to
     /// be retried or explicitly stopped.
     held: Mutex<HashMap<String, Vec<String>>>,
+    voice: voice::Voice,
 }
 
 /// Why bots may or may not launch. Each closer sets and clears only its own
@@ -127,6 +131,7 @@ impl Bots {
             gate: Arc::default(),
             state: Mutex::default(),
             held: Mutex::default(),
+            voice: voice::Voice::default(),
         }
     }
 
@@ -211,13 +216,27 @@ impl Bots {
     /// What clients show for `bot_id`.
     pub async fn relay_state(&self, bot_id: &str) -> laravel::Result<BotRelayState> {
         let bot = settings::bot(bot_id).await?;
-        relay_state(bot_id, bot.as_ref()).await
+        let session = current(bot_id).await?;
+        let voice = self.voice_state(session.as_ref().map(|session| session.process_id.as_str()));
+        let voice = BotVoiceState {
+            available: self.voice_available_for(bot.as_ref(), session.as_ref()),
+            active: voice.active,
+        };
+        relay_state(bot_id, bot.as_ref(), session.as_ref(), voice).await
     }
 
     pub async fn relay_states(&self) -> laravel::Result<Vec<BotRelayState>> {
         let mut states = Vec::new();
-        for bot in settings::read().await?.bots {
-            states.push(relay_state(&bot.id, Some(&bot)).await?);
+        let settings = settings::read().await?;
+        for bot in &settings.bots {
+            let session = current(&bot.id).await?;
+            let voice =
+                self.voice_state(session.as_ref().map(|session| session.process_id.as_str()));
+            let voice = BotVoiceState {
+                available: self.voice_available_for(Some(bot), session.as_ref()),
+                active: voice.active,
+            };
+            states.push(relay_state(&bot.id, Some(bot), session.as_ref(), voice).await?);
         }
         Ok(states)
     }
@@ -312,6 +331,7 @@ impl Bots {
     }
 
     async fn reconcile_now(&self) -> laravel::Result<()> {
+        self.reconcile_voice().await;
         let configured = settings::read().await?;
         let enabled: Vec<String> = configured
             .bots
@@ -529,6 +549,9 @@ impl Bots {
         let _gate = self.open().await?;
         let timers = laravel::resolve::<Timers>().await?;
         let mut held = hold_timers(&timers, bot_id).await?;
+        if let Some(running) = &running {
+            self.stop_voice_process(&running.process_id).await;
+        }
         if let Some(running) = &running
             && let Err(error) = stop(&running.process_id).await
         {
@@ -632,6 +655,7 @@ impl Bots {
             .select_as()
             .await?;
         for (process_id,) in running {
+            self.stop_voice_process(&process_id).await;
             stop(&process_id).await?;
         }
         // Turning the bot off ends its replacement attempt, regardless of
@@ -833,16 +857,18 @@ async fn state(bot_id: &str) -> laravel::Result<BotState> {
 
 /// Focus mode as stored (`bot.focus.v1:<bot>`), shown but not yet allowed:
 /// the relay brings it.
-async fn relay_state(bot_id: &str, bot: Option<&Bot>) -> laravel::Result<BotRelayState> {
+async fn relay_state(
+    bot_id: &str,
+    bot: Option<&Bot>,
+    session: Option<&CurrentSession>,
+    voice: BotVoiceState,
+) -> laravel::Result<BotRelayState> {
     let focus = inbox::focus(bot_id).await?;
     Ok(BotRelayState {
         bot_id: bot_id.to_owned(),
         enabled: bot.is_some_and(|bot| bot.enabled),
-        process_id: current(bot_id).await?.map(|session| session.process_id),
-        voice: BotVoiceState {
-            available: false,
-            active: false,
-        },
+        process_id: session.map(|session| session.process_id.clone()),
+        voice,
         focus: BotFocusState {
             enabled: focus.enabled,
             since: focus.since,
@@ -857,7 +883,10 @@ async fn relay_state(bot_id: &str, bot: Option<&Bot>) -> laravel::Result<BotRela
 /// the live update; clients read it again on their next refresh.
 async fn emit(bot_id: &str) {
     let sent = async {
-        let state = relay_state(bot_id, settings::bot(bot_id).await?.as_ref()).await?;
+        let state = laravel::resolve::<Bots>()
+            .await?
+            .relay_state(bot_id)
+            .await?;
         laravel::resolve::<crate::socket::Sockets>()
             .await?
             .broadcast(&ServerEvent::AssistantEvent(BotEvent::State { state }));

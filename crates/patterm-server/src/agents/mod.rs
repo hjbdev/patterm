@@ -93,6 +93,11 @@ impl Agents {
                     }
                     self.follow(&session_id).await
                 }
+                Update::Realtime {
+                    session_id,
+                    method,
+                    params,
+                } => crate::bots::realtime(&session_id, method, params).await,
                 Update::Session(info) => self.session_changed(info).await,
             };
             if let Err(error) = result {

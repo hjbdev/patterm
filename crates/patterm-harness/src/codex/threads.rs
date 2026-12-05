@@ -132,6 +132,29 @@ impl State {
         let mut derived = Vec::new();
         let thread = params["threadId"].as_str().map(str::to_owned);
         let own = thread.as_deref() == Some(self.thread_id.as_str());
+        if own
+            && self
+                .realtime_wait
+                .as_ref()
+                .is_some_and(|wait| wait.thread_id == self.thread_id)
+        {
+            match method.as_str() {
+                "thread/realtime/sdp" => {
+                    if let Some(sdp) = params["sdp"].as_str()
+                        && let Some(wait) = self.realtime_wait.take()
+                    {
+                        let _ = wait.sender.send(Ok(serde_json::json!({ "sdp": sdp })));
+                    }
+                }
+                "thread/realtime/error" => {
+                    if let Some(wait) = self.realtime_wait.take() {
+                        let message = params.get("message").cloned().unwrap_or(Value::Null);
+                        let _ = wait.sender.send(Err(realtime_error(&message)));
+                    }
+                }
+                _ => {}
+            }
+        }
         match (method.as_str(), thread.as_deref()) {
             ("turn/started", Some(thread)) => {
                 self.drop_thread_requests(thread, &mut derived);

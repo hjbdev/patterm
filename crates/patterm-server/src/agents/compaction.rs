@@ -477,8 +477,12 @@ impl IdleCompaction {
         if !self.due(process_id, after).await? {
             return Ok(());
         }
-        // Bots and the assistant compact only with voice inactive, and the
-        // Rust server has no voice relay yet (M7).
+        // A bot or the assistant compacts only with its voice call inactive.
+        if crate::bots::voice::voice_active(process_id).await {
+            self.write(process_id, None, None).await?;
+            tracing::info!(process = process_id, %harness, reason = "voice", "idle compaction skipped");
+            return Ok(());
+        }
         tracing::info!(process = process_id, %harness, "idle compaction started");
         let attempt = format!(
             "{}:{}",

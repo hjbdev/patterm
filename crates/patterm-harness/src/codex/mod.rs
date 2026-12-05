@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
+use patterm_protocol::harness_host::RealtimeStart;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -37,6 +38,8 @@ pub use start::identity_file;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 // Codex answers "no active turn" to an interrupt sent before turn/started.
 const TURN_START_WAIT: Duration = Duration::from_secs(10);
+/// A voice call's SDP answer, or its error, must arrive within this.
+const REALTIME_ANSWER: Duration = Duration::from_secs(20);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const MESSAGE_WINDOW: u32 = 200;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
@@ -327,6 +330,9 @@ pub enum CodexError {
     /// configuration or a provider's reply, so only launch errors show it.
     #[error("Codex refused the request. Check the session and try again")]
     Rejected(String),
+    /// A native realtime call's own user-facing error.
+    #[error("{0}")]
+    Voice(String),
     /// The thread was started but never saved, so it has no rollout to
     /// resume. Only a start failure carries this: it can start fresh.
     #[error("Codex has not saved this conversation yet")]
@@ -402,6 +408,21 @@ impl RpcFailure {
     }
 }
 
+/// Realtime errors carry the upstream JSON error body as a string. Surface
+/// its message when there is one, as the TypeScript client did.
+fn realtime_error(message: &Value) -> String {
+    let Some(text) = message.as_str() else {
+        return "The voice session failed".to_owned();
+    };
+    if let Ok(body) = serde_json::from_str::<Value>(text)
+        && let Some(detail) = body["error"]["message"].as_str()
+        && !detail.is_empty()
+    {
+        return detail.to_owned();
+    }
+    text.to_owned()
+}
+
 /// App-server's answer to a method or value it doesn't know, as
 /// TypeScript recognised it.
 fn unsupported(message: &str) -> bool {
@@ -447,6 +468,12 @@ struct State {
     reported_mcp: BoundedSet,
     memory_stale: bool,
     models: Option<Value>,
+    realtime_wait: Option<RealtimeWait>,
+}
+
+struct RealtimeWait {
+    thread_id: String,
+    sender: oneshot::Sender<Result<Value, String>>,
 }
 
 impl CodexDriver {
@@ -484,6 +511,94 @@ impl CodexDriver {
         self.call(method, params)
             .await
             .map_err(RpcFailure::into_error)
+    }
+
+    /// Answers a WebRTC offer on this thread. Codex may put the SDP in the
+    /// reply or send it as a `thread/realtime/sdp` notification; the first
+    /// wins, as in the TypeScript client.
+    pub async fn realtime_start(&self, start: RealtimeStart) -> Result<Value, CodexError> {
+        let thread_id = self.thread_id();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut state = lock(&self.state);
+            if state.realtime_wait.is_some() {
+                return Err(CodexError::Voice(
+                    "A voice call is already starting".to_owned(),
+                ));
+            }
+            state.realtime_wait = Some(RealtimeWait {
+                thread_id: thread_id.clone(),
+                sender,
+            });
+        }
+        let mut params = json!({
+            "threadId": thread_id.clone(),
+            "outputModality": "audio",
+            "version": "v3",
+            "includeStartupContext": false,
+            "transport": { "type": "webrtc", "sdp": start.sdp },
+        });
+        if let Some(voice) = start.voice {
+            params["voice"] = json!(voice);
+        }
+        if let Some(options) = start.options
+            && let Ok(Value::Object(options)) = serde_json::to_value(options)
+        {
+            for (key, value) in options {
+                if !value.is_null() {
+                    params[key] = value;
+                }
+            }
+        }
+        if !start.initial_items.is_empty()
+            && let Ok(items) = serde_json::to_value(start.initial_items)
+        {
+            params["initialItems"] = items;
+        }
+        let answer = match self.call("thread/realtime/start", params).await {
+            Ok(answer) => answer,
+            Err(failure) => {
+                clear_realtime_wait(&self.state, &thread_id);
+                return Err(failure.into_error());
+            }
+        };
+        if let Some(sdp) = answer["sdp"].as_str().map(str::to_owned) {
+            clear_realtime_wait(&self.state, &thread_id);
+            return Ok(json!({ "sdp": sdp }));
+        }
+        match tokio::time::timeout(REALTIME_ANSWER, receiver).await {
+            Ok(Ok(Ok(answer))) => Ok(answer),
+            Ok(Ok(Err(message))) => Err(CodexError::Voice(message)),
+            Ok(Err(_)) | Err(_) => Err(CodexError::Voice(
+                "Codex did not answer the voice call".to_owned(),
+            )),
+        }
+    }
+
+    pub async fn realtime_stop(&self) -> Result<(), CodexError> {
+        self.thread_call("thread/realtime/stop", json!({}))
+            .await
+            .map(drop)
+    }
+
+    pub async fn realtime_append_text(&self, text: &str) -> Result<(), CodexError> {
+        self.thread_call(
+            "thread/realtime/appendText",
+            json!({ "text": text, "role": "user" }),
+        )
+        .await
+        .map(drop)
+    }
+}
+
+fn clear_realtime_wait(state: &Arc<Mutex<State>>, thread_id: &str) {
+    let mut state = lock(state);
+    if state
+        .realtime_wait
+        .as_ref()
+        .is_some_and(|wait| wait.thread_id == thread_id)
+    {
+        state.realtime_wait = None;
     }
 }
 

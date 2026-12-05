@@ -59,6 +59,9 @@ fn main() -> ExitCode {
             ("compaction_marks_memory_stale", || {
                 Box::pin(compaction_marks_memory_stale())
             }),
+            ("realtime_bridges_offer_answer_and_notifications", || {
+                Box::pin(realtime_bridges_offer_answer_and_notifications())
+            }),
         ],
     )
 }
@@ -126,6 +129,42 @@ fn prompt(text: &str) -> CodexPrompt {
         text: text.into(),
         ..CodexPrompt::default()
     }
+}
+
+async fn realtime_bridges_offer_answer_and_notifications() {
+    use patterm_protocol::harness_host::{
+        RealtimeInitialItem, RealtimeStart, RealtimeVoiceOptions,
+    };
+
+    let scratch = Scratch::new("codex-realtime");
+    let (driver, mut events) = start(&scratch).await;
+    let answer = driver
+        .realtime_start(RealtimeStart {
+            sdp: "offer-sdp".into(),
+            voice: Some("cove".into()),
+            options: Some(RealtimeVoiceOptions {
+                prompt: Some("synthetic prompt".into()),
+                ..RealtimeVoiceOptions::default()
+            }),
+            initial_items: vec![RealtimeInitialItem {
+                role: "developer".into(),
+                text: "synthetic brief".into(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer["sdp"], "answer-sdp");
+    driver.realtime_append_text("synthetic text").await.unwrap();
+    let event = next(&mut events, |event| {
+        notification(event, "thread/realtime/transcript/done").is_some()
+    })
+    .await;
+    assert_eq!(
+        notification(&event, "thread/realtime/transcript/done").unwrap()["text"],
+        "synthetic text"
+    );
+    driver.realtime_stop().await.unwrap();
+    driver.stop().await;
 }
 
 async fn starts_and_keeps_identity_off_argv() {
@@ -537,6 +576,30 @@ mod fake {
                     .map(|id| json!({ "item": { "type": "userMessage", "clientId": id } }))
                     .collect();
                 reply(json!({ "data": data, "nextCursor": null }));
+            }
+            "thread/realtime/start" => {
+                assert_eq!(params["transport"]["sdp"], "offer-sdp");
+                assert_eq!(params["outputModality"], "audio");
+                assert_eq!(params["version"], "v3");
+                assert_eq!(params["voice"], "cove");
+                assert_eq!(params["initialItems"][0]["role"], "developer");
+                assert_eq!(params["initialItems"][0]["text"], "synthetic brief");
+                reply(json!({}));
+                notify(
+                    out,
+                    "thread/realtime/sdp",
+                    json!({ "threadId": "thread-1", "sdp": "answer-sdp" }),
+                );
+            }
+            "thread/realtime/stop" => reply(json!({})),
+            "thread/realtime/appendText" => {
+                let text = params["text"].as_str().unwrap_or_default();
+                reply(json!({}));
+                notify(
+                    out,
+                    "thread/realtime/transcript/done",
+                    json!({ "threadId": "thread-1", "text": text }),
+                );
             }
             "turn/interrupt" => {
                 let turn = params["turnId"].as_str().unwrap().to_owned();

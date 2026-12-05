@@ -57,7 +57,7 @@ export type BotDiscord = { enabled: boolean, allowedUserIds: Array<string>, };
 /**
  * A change to a bot that clients show live.
  */
-export type BotEvent = { "type": "state", state: BotRelayState, };
+export type BotEvent = { "type": "state", state: BotRelayState, } | { "type": "realtime", bot_id: string, method: string, params: Record<string, unknown>, };
 
 export type BotFocusState = { enabled: boolean, since: string | null,
 /**

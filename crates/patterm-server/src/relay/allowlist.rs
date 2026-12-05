@@ -243,6 +243,9 @@ pub const ROUTES: &[Route] = &[
     route("PUT", "/api/settings/updates", "settings_updates_update"),
     route("POST", "/api/updates/check", "settings_updates_check"),
     route("POST", "/api/updates/apply", "settings_updates_apply"),
+    // BROWSER_TOOLS: bot voice, reached by `?host=`.
+    route("POST", "/api/bots/voice/start", "bot_voice_start"),
+    route("POST", "/api/bots/voice/stop", "bot_voice_stop"),
     // BROWSER_TOOLS: notification settings and the test notice, reached by
     // `?host=`. Phone push subscriptions stay on their own host.
     route(
@@ -539,8 +542,8 @@ pub const TOOLS: &[Tool] = &[
     later("settings_bots_update", "M7"),
     later("bot_start", "M7"),
     later("bot_state", "M7"),
-    later("bot_voice_start", "M7"),
-    later("bot_voice_stop", "M7"),
+    api("bot_voice_start", "POST", "/api/bots/voice/start"),
+    api("bot_voice_stop", "POST", "/api/bots/voice/stop"),
     later("bot_set_focus_mode", "M7"),
     // BROWSER_TOOLS: MCP_SERVER_TOOLS.
     api("mcp_servers_list", "GET", "/api/mcp-servers"),
