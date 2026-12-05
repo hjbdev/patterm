@@ -82,7 +82,6 @@ pub fn api_routes(route: &mut Router) {
             remote::routes(route);
             // Owner-local: the model and index never leave this host.
             semantic::routes(route);
-            bots::routes(route);
             hosts::routes(route);
             uploads::routes(route);
             // A request naming a paired host's record runs there
@@ -90,6 +89,7 @@ pub fn api_routes(route: &mut Router) {
             route
                 .middleware(crate::relay::client::routes)
                 .group(|route| {
+                    bots::routes(route);
                     browser::routes(route);
                     updates::routes(route);
                     settings::routes(route);

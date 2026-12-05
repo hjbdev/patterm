@@ -932,6 +932,9 @@ mod tests {
             tool("bot_restart").expect("restart is relayed").replacement,
             Replacement::Socket("patterm:bot:restart")
         ));
+        // Local-only bot routes stay local even with `?host=`.
+        assert!(route_for("GET", "/api/bots/state").is_none());
+        assert!(route_for("POST", "/api/bots/assistant/voice").is_none());
     }
 
     #[test]
