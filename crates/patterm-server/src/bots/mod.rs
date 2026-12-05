@@ -168,6 +168,47 @@ impl Bots {
     pub fn ready(&self) {
         lock(&self.state).ready = true;
         self.reconcile();
+        // A server restart loses the in-memory call record while a native
+        // Codex call can outlive it. Stop voice only; the agent sessions and
+        // their conversations continue untouched.
+        laravel::task::spawn(async {
+            let result = async {
+                let bots = laravel::resolve::<Self>().await?;
+                bots.stop_orphan_voice().await
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "orphan voice calls could not be stopped");
+            }
+        });
+    }
+
+    async fn stop_orphan_voice(&self) -> laravel::Result<()> {
+        let sessions: Vec<String> = db::connection(APP_READ)?
+            .query(
+                "select sessions.id from sessions
+                 join processes on processes.id = sessions.process_id
+                 where sessions.session_role in ('assistant', 'bot')
+                   and sessions.harness = 'codex' and sessions.exited_at is null
+                   and processes.status = 'running'",
+            )
+            .select_as()
+            .await?;
+        let Ok(harnesses) = laravel::resolve::<crate::harness::Harnesses>().await else {
+            return Ok(());
+        };
+        for session_id in sessions {
+            if let Err(error) = harnesses
+                .command(
+                    &session_id,
+                    patterm_protocol::harness_host::Command::RealtimeStop,
+                )
+                .await
+            {
+                tracing::debug!(%error, session = %session_id, "an orphan voice call was not stopped");
+            }
+        }
+        Ok(())
     }
 
     /// Quit: no bot launches from now on, and this returns once launches

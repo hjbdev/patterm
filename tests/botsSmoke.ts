@@ -7,6 +7,8 @@ import { isSingleEmoji } from '../app/Bots/BotAvatar';
 import { ASSISTANT_BOT_ID, botInput, botSettingsInput, parseBotSettings, purviewAllows, readBotSettings, type Bot } from '../app/Bots/BotSettings';
 import type { HarnessPreset } from '../app/Harness/HarnessPresets';
 import { restartBotFromSettings, restartNeed } from '../resources/js/lib/bots';
+import { botsApi } from '../resources/js/api/client';
+import { onBotRealtime, startBotEvents } from '../resources/js/lib/botRelay';
 import { WorkbenchRepository } from '../app/Repositories/WorkbenchRepository';
 import { AgentContextService, BOT_CONTEXT_BYTES } from '../app/Services/AgentContextService';
 import { BotService, botProjectId } from '../app/Services/BotService';
@@ -651,6 +653,55 @@ async function main(): Promise<void> {
   }
   assert.equal(hiddenFromBot('Can you check the deploy?'), false);
   assert.equal(hiddenFromBot('[Notification from GitHub]\nWhy was the workflow cancelled?'), false, 'a pasted heading stays');
+
+  // The Rust browser's voice controls use the typed routes, and the same
+  // renderer receives the native realtime event through botState events.
+  const requests: Array<{ url: string; body: unknown }> = [];
+  const realFetch = globalThis.fetch;
+  const realWindow = (globalThis as { window?: unknown }).window;
+  let emitAssistant: ((event: unknown) => void) | null = null;
+  (globalThis as { window?: unknown }).window = {
+    patterm: {
+      typedApi: true,
+      onAssistantEvent: (handler: (event: unknown) => void) => {
+        emitAssistant = handler;
+        return () => { emitAssistant = null; };
+      },
+      onConnectionChanged: () => () => {},
+      call: () => { throw new Error('legacy bot voice call used on a Rust page'); }
+    }
+  };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const body = init?.body ? JSON.parse(String(init.body)) as unknown : null;
+    requests.push({ url, body });
+    return new Response(JSON.stringify(url.endsWith('/api/bots/state') ? { bots: [] } : { sdp: 'synthetic-answer', call_id: 'call-1', ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  }) as typeof fetch;
+  try {
+    startBotEvents();
+    const events: unknown[] = [];
+    const release = onBotRealtime('assistant', (event) => events.push(event));
+    (emitAssistant as ((event: unknown) => void) | null)?.({ type: 'realtime', bot_id: 'assistant', method: 'thread/realtime/transcript/done', params: { text: 'hello' } });
+    assert.deepEqual(events, [{ botId: 'assistant', method: 'thread/realtime/transcript/done', params: { text: 'hello' } }]);
+    release();
+    assert.equal((await botsApi.voiceStart('workstation:assistant', 'offer-sdp', 'call-1')).sdp, 'synthetic-answer');
+    assert.deepEqual(requests.at(-1), {
+      url: '/api/bots/voice/start?host=workstation',
+      body: { bot_id: 'assistant', sdp: 'offer-sdp', call_id: 'call-1' }
+    });
+    await botsApi.voiceStop('call-1', 'workstation');
+    assert.deepEqual(requests.at(-1), {
+      url: '/api/bots/voice/stop?host=workstation',
+      body: { call_id: 'call-1' }
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+    if (realWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = realWindow;
+  }
 
   console.log('botsSmoke: ok');
 }

@@ -275,7 +275,19 @@ export const botsApi = {
   states: () => apiRequest<BotStates>('GET', '/api/bots/state'),
   state: (botId: string) => apiRequest<BotRelayState>('GET', `/api/bots/${id(botId)}/state`),
   start: (botId: string, input: BotStart) => apiRequest<BotState>('POST', `/api/bots/${id(botId)}/start`, input),
+  // A host-qualified bot ID names the paired host in the query, while the
+  // body keeps the host's own bot ID.
+  voiceStart: (botId: string, sdp: string, callId: string) => {
+    const [host, local] = qualifiedBot(botId);
+    return apiRequest<{ sdp: string; call_id: string }>('POST', on('/api/bots/voice/start', host), { bot_id: local, sdp, call_id: callId });
+  },
+  voiceStop: (callId: string, host?: Host) => apiRequest<{ ok: true }>('POST', on('/api/bots/voice/stop', host), { call_id: callId })
 };
+
+function qualifiedBot(botId: string): [string | null, string] {
+  const at = botId.indexOf(':');
+  return at > 0 ? [botId.slice(0, at), botId.slice(at + 1)] : [null, botId];
+}
 
 export const routinesApi = {
   list: (host?: Host) => apiRequest<RoutineList>('GET', on('/api/routines', host)),

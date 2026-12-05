@@ -1,4 +1,5 @@
 import { randomId } from './randomId';
+import { botsApi, typedApi } from '../api/client';
 
 // One GPT-Live voice call. The browser owns the microphone and the WebRTC peer;
 // Patterm relays only the offer and answer to the bot's Codex thread, so
@@ -17,13 +18,18 @@ export class AssistantVoiceSession {
   // Names this call to the server from the start, so hanging up ends only
   // this call, even one still connecting, and never a newer one.
   private readonly callId = randomId();
+  // A host-qualified bot belongs to a paired host; the typed route names it.
+  private readonly host: string | null;
 
   constructor(
     // The bot the call is with, and its name for the call controls.
     private readonly bot: { id: string; name: string },
     private readonly onStatus: (status: VoiceStatus, detail?: string) => void,
     private readonly controls: { hangUp(): void; toggleMute(): void } = { hangUp() {}, toggleMute() {} }
-  ) {}
+  ) {
+    const at = bot.id.indexOf(':');
+    this.host = at > 0 ? bot.id.slice(0, at) : null;
+  }
 
   async start(): Promise<void> {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -59,7 +65,9 @@ export class AssistantVoiceSession {
     // OpenAI's WebRTC endpoint expects the client to open its events channel.
     peer.createDataChannel('oai-events');
     await peer.setLocalDescription(await peer.createOffer());
-    const answer = await window.patterm.call('bot_voice_start', { bot_id: this.bot.id, sdp: peer.localDescription?.sdp ?? '', call_id: this.callId }) as { sdp?: unknown };
+    const answer = (typedApi()
+      ? await botsApi.voiceStart(this.bot.id, peer.localDescription?.sdp ?? '', this.callId)
+      : await window.patterm.call('bot_voice_start', { bot_id: this.bot.id, sdp: peer.localDescription?.sdp ?? '', call_id: this.callId })) as { sdp?: unknown };
     if (this.stopped) {
       // Hung up while it connected: end the call the server just started.
       await this.hangUp();
@@ -88,7 +96,9 @@ export class AssistantVoiceSession {
   }
 
   private async hangUp(): Promise<void> {
-    await window.patterm.call('bot_voice_stop', { call_id: this.callId }).catch(() => undefined);
+    await (typedApi()
+      ? botsApi.voiceStop(this.callId, this.host ?? undefined)
+      : window.patterm.call('bot_voice_stop', { call_id: this.callId })).catch(() => undefined);
   }
 
   private fail(detail: string): void {
